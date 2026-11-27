@@ -546,13 +546,23 @@ function sgCreateView(options) {
     } finally { sg.busy.delete(key); render(); }
   }
   async function sgScheduleCancel(s) {
+    const c = capture();
     const note = window.prompt('Cancel this scheduled work? An optional note for the agent:', '');
-    if (note === null) return;
+    if (note === null || !c) return;
+    const key = busyKey(c.slug, s);
+    sg.busy.set(key, {key, loading: true}); render();
     try {
-      const body = {signoff_id: s.id, ...(String(note).trim() ? {note: String(note).trim()} : {})};
-      await post('/root/operations/signoffs_cancel_scheduled', body);
-    } catch (error) { toast(error.message || 'Could not cancel it.'); }
-    sg.detailRequest++; sg.listRequest++; render();
+      // The root operations route, in Global scope with the Signoff's own project found from its id.
+      const body = {signoff_id: s.id, ...(String(note).trim() ? {note: String(note).trim()} : {}),
+        idempotency_key: newRequestId()};
+      const next = coreData(await post('/root/operations/signoffs_cancel_scheduled', body)).signoff;
+      if (!next || next.id !== s.id) throw new Error('The cancellation could not be verified.');
+      if (current(c)) { sg.detailRequest++; sg.listRequest++; sg.loading = false; merge(next);
+        sg.verified.set(next.id, next.status_revision); sg.detailErrors.delete(next.id); }
+      sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
+    } catch (error) {
+      if (current(c)) { sg.detailErrors.set(s.id, error); toast(error.message || 'Could not cancel it.'); }
+    } finally { sg.busy.delete(key); render(); }
   }
   function paintSchedule(detail, s, canReview, busy) {
     const schedule = s.schedule;
