@@ -26,11 +26,13 @@ NAME = 'signoff_schedule'
 TABLE = 'signoffs'
 TRIGGER = 'signoffs_schedule_pending_only'
 SCHEDULED_INDEX = 'signoffs_scheduled_run'
+SCHEDULED_JOB_INDEX = 'signoffs_scheduled_job'
+SCHEDULE_INDEXES = (SCHEDULED_INDEX, SCHEDULED_JOB_INDEX)
 COLUMN = 'run_at TEXT'
 INBOX_OWNER = 'inbox'
 # The three Signoff capture triggers carry the run time to the event finalizer and the history feed.
 CAPTURES = ('inbox_capture_signoffs_insert', 'inbox_capture_signoffs_update', 'inbox_capture_signoffs_delete')
-OBJECTS = frozenset({('trigger', TRIGGER), ('index', SCHEDULED_INDEX)})
+OBJECTS = frozenset({('trigger', TRIGGER), ('index', SCHEDULED_INDEX), ('index', SCHEDULED_JOB_INDEX)})
 # The table gains the column and the trigger; the three capture triggers name it.
 CHANGED = frozenset({('table', TABLE), *(('trigger', name) for name in CAPTURES)})
 EARLIER_END = '    request_key TEXT,\n    CHECK ('
@@ -85,9 +87,10 @@ def strip(contribution):
         return replace(contribution, schema=tuple(
             _earlier_capture(sql) if _capture(sql) else sql for sql in contribution.schema))
     if contribution.owner == QUEUE_OWNER:
-        earlier = [sql for sql in contribution.schema if not sql.lstrip().startswith(f'CREATE INDEX {SCHEDULED_INDEX} ')]
-        if len(earlier) != len(contribution.schema) - 1:
-            raise DomainError('invalid_database', 'The queue schema does not carry the scheduled run index')
+        earlier = [sql for sql in contribution.schema
+                   if not sql.lstrip().startswith(tuple(f'CREATE INDEX {name} ' for name in SCHEDULE_INDEXES))]
+        if len(earlier) != len(contribution.schema) - len(SCHEDULE_INDEXES):
+            raise DomainError('invalid_database', 'The queue schema does not carry the schedule indexes')
         return replace(contribution, schema=tuple(earlier))
     return contribution
 
@@ -118,7 +121,8 @@ def forward(connection, objects):
     for name in CAPTURES:
         connection.execute(f'DROP TRIGGER {name}')
         connection.execute(objects[('trigger', name)][1])
-    connection.execute(objects[('index', SCHEDULED_INDEX)][1])
+    for name in SCHEDULE_INDEXES:
+        connection.execute(objects[('index', name)][1])
 
 
 def backward(connection):
@@ -131,7 +135,8 @@ def backward(connection):
                                             (name,)).fetchone()[0]
         connection.execute(f'DROP TRIGGER {name}')
         connection.execute(_earlier_capture(stored_capture))
-    connection.execute(f'DROP INDEX {SCHEDULED_INDEX}')
+    for name in SCHEDULE_INDEXES:
+        connection.execute(f'DROP INDEX {name}')
     connection.execute(f'ALTER TABLE {TABLE} DROP COLUMN run_at')
     _replace(connection, earlier)
 

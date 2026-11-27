@@ -77,6 +77,18 @@ def storage_contribution() -> StorageContribution:
                                schema=DRAFT_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
 
 
+def scheduled_job(row, plan):
+    """``execution_json`` of a scheduled proposal whose apply filed one background job: the wait is gone, the job's
+    deadline stays on the proposal so the queue and this worker agree on it. None for unscheduled work."""
+    if row["run_at"] is None:
+        return None
+    jobs = [change for change in plan.changes if change.resource.resource_type == "jobs"]
+    if len(jobs) != 1:
+        return None
+    return {"scheduled": True, "state": "queued", "job_id": jobs[0].resource.resource_id,
+            "run_at": row["run_at"], "expire_at": stamp(instant(row["run_at"]) + RUN_WINDOW)}
+
+
 class SignoffService:
     """Assembly installs reads in the registry and starts/stops this service's worker.
 
@@ -978,8 +990,12 @@ class SignoffService:
                 result = self.app.apply_prepared(context, plan, uow,
                     approval=ApprovalBinding(signoff_id, plan.payload_hash), receipt_id=signoff_id)
                 ApplyReceipts(uow).finish(signoff_id, result.to_dict())
-                row = self._update(row, {"state": "applied", "applied_at": self.clock(),
-                    "apply_result_json": result.to_dict(), "error_json": None}, uow)
+                change = {"state": "applied", "applied_at": self.clock(),
+                          "apply_result_json": result.to_dict(), "error_json": None}
+                queued = scheduled_job(row, plan)
+                if queued is not None:
+                    change["execution_json"] = queued
+                row = self._update(row, change, uow)
                 return self._dto(row, uow)
         except DomainError as exc:
             self._record_failure(signoff_id, exc)

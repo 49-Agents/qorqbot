@@ -11,10 +11,28 @@ import time
 from uuid import UUID, uuid5
 
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id, plain, utc_now
+from qorqut_operations.local_time import instant
+from qorqut_operations.signoffs.service import RUN_WINDOW
 from qorqut_operations.storage.executor import application_claim
 from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.storage.repositories import decode_row
 from .programs import ProgramPending, ProgramResult
+
+
+def scheduled_result(job, *, expired=False):
+    """How a scheduled send really ended, in the proposal's own words."""
+    error = job.get("error_json") or {}
+    if expired:
+        return {"state": "canceled", "reason": "run_window_missed",
+                "message": "Not run: its scheduled time passed before the job could start"}
+    if job["state"] == "succeeded":
+        return {"state": "completed", "reason": None, "message": "Ran at its scheduled time"}
+    if job["state"] == "cancelled":
+        return {"state": "canceled", "reason": "cancelled", "message": "Cancelled before its scheduled run"}
+    if error.get("code") == "external_unconfirmed":
+        return {"state": "reconciliation_required", "reason": "unconfirmed",
+                "message": "Not confirmed: the send may or may not have happened"}
+    return {"state": "failed", "reason": error.get("code") or "failed", "message": "Failed at its scheduled time"}
 
 
 @dataclass
@@ -136,12 +154,16 @@ class BackgroundService:
     def _next_job(self, uow, queue=None):
         predicate = "" if queue is None else "AND (" + self._queue_sql + ")=? "
         parameters = () if queue is None else (*self._queue_parameters, queue)
+        now = self.clock().isoformat().replace('+00:00','Z')
+        # A job filed by a scheduled Signoff is never started after the proposal's run window, and no retry repeats it.
         return decode_row(uow.connection.execute("SELECT * FROM jobs WHERE state IN "
             "('queued','running','applying','waiting_signoff','cancel_requested') "
-            "AND (next_retry_at IS NULL OR next_retry_at<=?) " + predicate + "ORDER BY "
+            "AND (next_retry_at IS NULL OR next_retry_at<=?) "
+            "AND NOT EXISTS (SELECT 1 FROM signoffs s WHERE json_extract(s.execution_json,'$.job_id')=jobs.id "
+            "AND json_extract(s.execution_json,'$.expire_at')<=?) " + predicate + "ORDER BY "
             "CASE WHEN next_retry_at IS NULL AND json_extract(definition_ref_json,'$.trigger')='manual' THEN 0 ELSE 1 END, "
             "COALESCE(next_retry_at,created_at),created_at,rowid LIMIT 1",
-            (self.clock().isoformat().replace('+00:00','Z'), *parameters)).fetchone())
+            (now, now, *parameters)).fetchone())
 
     def _update(self, row, values, uow):
         return uow.repository("jobs", project_id=row["project_id"]).update(row["id"], values, expected_revision=row["revision"])
@@ -171,6 +193,7 @@ class BackgroundService:
                 row = self._update(row, {"state": "cancelled" if error.code == "cancelled" else "failed",
                     "error_json": error.to_dict(), "claimed_by": None, "lease_until": None}, uow)
                 self._routine_finish(row, uow)
+                self._record_schedule_outcome(row, uow)
 
     def _freeze(self, row, result):
         if not isinstance(result, ProgramResult):
@@ -238,7 +261,53 @@ class BackgroundService:
             current = self._update(current, {"state": "failed" if error else "succeeded", "error_json": error,
                 "claimed_by": None, "lease_until": None}, uow)
             self._routine_finish(current, uow)
+            self._record_schedule_outcome(current, uow)
         return True
+
+    def _scheduled_signoff(self, uow, job_id):
+        """The scheduled proposal that filed this job, or None for any other job."""
+        row = uow.connection.execute("SELECT * FROM signoffs WHERE json_extract(execution_json,'$.job_id')=?",
+                                     (job_id,)).fetchone()
+        return decode_row(row) if row else None
+
+    def _record_schedule_outcome(self, job, uow, *, expired=False):
+        """Write a scheduled send's real result onto the proposal that filed it.
+
+        The proposal's own update is what tells the proposer (its capture feeds the event finalizer), so this never
+        writes an event itself. Unscheduled jobs are left exactly as they were."""
+        signoff = self._scheduled_signoff(uow, job["id"])
+        if signoff is None:
+            return None
+        execution = dict(signoff["execution_json"])
+        execution.update(scheduled_result(job, expired=expired))
+        return uow.repository("signoffs", project_id=signoff["review_project_id"]).update(signoff["id"],
+            {"execution_json": execution, "updated_sequence": uow.next_sequence("signoffs")},
+            expected_revision=signoff["status_revision"])
+
+    def _end_expired_scheduled(self, limit=50):
+        """End jobs filed by a scheduled proposal whose run window has passed, before the queue starts anything."""
+        with self.database.read() as uow:
+            now = self.clock().isoformat().replace('+00:00', 'Z')
+            ids = [row[0] for row in uow.connection.execute(
+                "SELECT j.id FROM jobs j JOIN signoffs s ON json_extract(s.execution_json,'$.job_id')=j.id "
+                "WHERE j.state='queued' AND json_extract(s.execution_json,'$.expire_at')<=? "
+                "ORDER BY j.created_at,j.id LIMIT ?", (now, limit))]
+        for job_id in ids:
+            self._expire_scheduled_job(job_id)
+        return len(ids)
+
+    def _expire_scheduled_job(self, job_id):
+        """End one job whose scheduled window has passed while it waited: it never starts, and it is not retried."""
+        with self.database.transaction() as uow:
+            row = decode_row(uow.connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+            if row is None or row["state"] != "queued":
+                return False
+            error = {"code": "run_window_missed", "message": "Its scheduled time passed before the job could start",
+                     "retryable": False}
+            row = self._update(row, {"state": "failed", "error_json": error, "claimed_by": None, "lease_until": None}, uow)
+            self._routine_finish(row, uow)
+            self._record_schedule_outcome(row, uow, expired=True)
+            return True
 
     def _defer(self, job_id, seconds, *, state="queued"):
         with self.database.transaction() as uow:
@@ -297,6 +366,9 @@ class BackgroundService:
         try:
             if self._stop.is_set():
                 return None
+            if not job_id:
+                # Before this pass starts anything: no job of a scheduled proposal runs after its window.
+                self._end_expired_scheduled()
             if not job_id:
                 # A queue worker polls every few seconds and usually finds nothing: look first, under the same maintenance
                 # check, so that an idle pass opens no write unit. The write unit below selects again; a job gone by
@@ -444,6 +516,13 @@ class BackgroundService:
             if self._stop.is_set() and self.is_running():
                 raise TimeoutError("Background workers are still stopping")
             self._stop.clear()
+            try:
+                self._end_expired_scheduled()
+            except DomainError as exc:
+                if exc.code != "maintenance":
+                    self.last_error = exc.code
+            except Exception as exc:
+                self.last_error = type(exc).__name__
             for queue in self.queues:
                 thread = self._threads.get(queue)
                 if not thread or not thread.is_alive():
