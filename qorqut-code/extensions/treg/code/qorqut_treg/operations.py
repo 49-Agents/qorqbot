@@ -120,7 +120,7 @@ def _door_input(tool_id, params, max_cost_usd):
     """Refuse a paid-lookup request its caller's schema did not check, with one fixed sentence."""
     if not isinstance(tool_id, str) or not tool_id:
         raise DomainError("validation_error", DOOR_INPUT)
-    if params is not None and not isinstance(params, (Mapping, list)):
+    if params is not None and not isinstance(params, (Mapping, list, tuple)):
         raise DomainError("validation_error", DOOR_INPUT)
     if max_cost_usd is not None and (isinstance(max_cost_usd, bool) or not isinstance(max_cost_usd, (int, float))
                                      or not max_cost_usd > 0):

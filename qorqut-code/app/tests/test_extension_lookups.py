@@ -247,6 +247,24 @@ class TregPaidTest(unittest.TestCase):
             self.assertEqual((caught.exception.code, caught.exception.message),
                              ("validation_error", operations.DOOR_INPUT))
 
+    def test_the_input_check_takes_a_tuple_of_inputs(self):
+        # The engine hands an operation its arguments frozen, and a frozen list is a tuple.
+        for params in ((), ({"keywords": ["seo"]},)):
+            operations._door_input(DATA["id"], params, None)
+
+    def test_a_frozen_list_is_sent_as_a_list_and_the_call_is_recorded(self):
+        self.buy(params=({"keywords": ["seo"]},))
+        self.assertEqual(self.client.calls[0].params, [{"keywords": ["seo"]}])
+        [row] = self.database.rows()
+        self.assertEqual((row["tool_id"], row["status"]), (DATA["id"], 200))
+
+    def test_a_tuple_on_a_get_tool_is_refused_and_nothing_is_sent_or_recorded(self):
+        with self.assertRaises(DomainError) as caught:
+            self.buy(tool_id=READ_GET["id"], params=({"q": "x"},))
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         ("validation_error", operations.GET_TAKES_AN_OBJECT))
+        self.assertEqual((self.client.calls, self.database.rows()), ([], []))
+
     def test_a_list_is_sent_as_it_is_and_the_call_is_recorded(self):
         sent = [{"keywords": ["seo"], "location_code": 2840}]
         self.buy(params=sent)
