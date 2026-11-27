@@ -9,12 +9,14 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import signal
 import socket
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_launch  # noqa: E402
@@ -55,6 +57,12 @@ class RestartTest(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGTERM, handlers[0])
         self.state = self.root / 'app.json'
         self.port = free_port()
+        if platform.system() == 'Darwin':
+            # On a Mac the launcher reads its own process identity through the installation's Python environment,
+            # which a source checkout does not have. The restart rules tested here do not depend on that identity.
+            patcher = mock.patch.object(native_launch, 'identity', return_value={'boot': 'test', 'start': '1'})
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def run_child(self, codes):
         (self.root / 'codes.json').write_text(json.dumps(codes))
