@@ -126,6 +126,24 @@ class SignoffNotifications:
              "individual", json.dumps([row["id"]]), now))
         return True
 
+    def acknowledge_ending(self, signoff_id, uow):
+        """The owner acknowledged a scheduled ending: stop its alert and its one delivery.
+
+        The queue's per-stage acknowledgement keeps the item out of the strip; this clears the urgent mark that reopens
+        the panel and dismisses the individual delivery that shows the toast again on every page load."""
+        owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
+        if owner is None:
+            return False
+        now = self.service.clock()
+        cleared = uow.connection.execute(
+            "UPDATE signoff_attention SET notify=0, urgent=0, reason='', next_notify_at=NULL, updated_at=? "
+            "WHERE signoff_id=? AND (notify=1 OR urgent=1)", (now, signoff_id)).rowcount
+        dismissed = uow.connection.execute(
+            "UPDATE signoff_notifications SET dismissed_at=? WHERE owner_id=? AND kind='individual' "
+            "AND dismissed_at IS NULL AND EXISTS(SELECT 1 FROM json_each(signoff_ids_json) WHERE value=?)",
+            (now, owner[0], signoff_id)).rowcount
+        return bool(cleared or dismissed)
+
     def overview(self, context, *, all_items=False):
         with self.database.read() as uow:
             context, projects, rows = self._rows(context, uow, include_managed=all_items)

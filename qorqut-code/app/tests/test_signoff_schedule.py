@@ -364,6 +364,18 @@ class ScheduleFixture(unittest.TestCase):
                 "WHERE e.source_type='signoffs' AND e.source_id=?", (ran,))}
         self.assertEqual(recipients, {proposer})
 
+    def test_the_agent_s_compact_list_rows_carry_the_run_time_and_the_outcome_word(self):
+        from qorqut.transport.mcp_presentation import present
+        too_late = self.scheduled(30)
+        ran = self.scheduled(60)
+        self.move_on(61)
+        self.signoffs.run_pending()
+        listed = present('signoffs_list', self.ok('signoffs_list', {}))
+        rows = {row['id']: row for row in (listed.get('data') or listed)['items']}
+        self.assertEqual((rows[ran]['run_at'] is not None, rows[ran]['schedule']['state']), (True, 'ran'))
+        self.assertEqual(rows[too_late]['run_at'] is not None, True)
+        self.assertIn(rows[too_late]['schedule']['state'], ('expired', 'too_late'))
+
     def test_the_list_filter_reads_scheduled_work_soonest_first_and_pages_by_its_time(self):
         later_work = self.scheduled(120)
         sooner_work = self.scheduled(60)

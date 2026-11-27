@@ -222,6 +222,19 @@ class ScheduledSendTests(unittest.TestCase):
         self.fixture.background.run_one(job_id)
         self.assertEqual(self.marked(ran), (0, []))
 
+    def test_acknowledging_an_ended_send_ends_its_alert_and_delivery(self):
+        identity, _ = self.scheduled(60)
+        self.move_on(11)
+        self.assertEqual(self.fixture.background._end_expired_scheduled(), 1)
+        self.assertEqual(self.marked(identity), (1, [identity]))
+        # The owner acknowledged the ending: no urgent mark and no delivery that would toast again.
+        with self.db.transaction() as uow:
+            self.fixture.background.app.signoffs.notifications.acknowledge_ending(identity, uow)
+        self.assertEqual(self.marked(identity), (0, []))
+        with self.db.read() as uow:
+            self.assertEqual(uow.connection.execute(
+                "SELECT notify,urgent FROM signoff_attention WHERE signoff_id=?", (identity,)).fetchone()[0:2], (0, 0))
+
     def test_an_unconfirmed_send_is_reported_as_not_confirmed(self):
         identity, job_id = self.scheduled(60)
 

@@ -156,7 +156,15 @@ def queue(runtime, ctx, change=None):
     # Only acknowledge exact versions the owner could see; a newer reply remains new. A waiting scheduled item is never
     # acknowledged away: it stays in the queue until it runs or is cancelled.
     allowed = {item['id'] for item in candidates if (item.get('schedule') or {}).get('state') != 'waiting'}
-    seen = viewed(runtime.paths.runtime, ctx.principal_id, [x for x in (change or {}).get('viewed', []) if x in allowed],
+    viewing = [x for x in (change or {}).get('viewed', []) if x in allowed]
+    # Acknowledging an ended scheduled item ends its alert too: the urgent mark and the one delivery it raised.
+    ending = [item for item in candidates if item['id'] in viewing and (item.get('schedule') or {}).get('state')
+              not in (None, 'waiting')]
+    if ending:
+        with runtime.database.transaction(operation='signoff_ending_acknowledged') as uow:
+            for item in ending:
+                runtime.signoffs.notifications.acknowledge_ending(item['signoff_id'], uow)
+    seen = viewed(runtime.paths.runtime, ctx.principal_id, viewing,
                   [x for x in (change or {}).get('unviewed', []) if x in allowed])
     gone = discarded(runtime.paths.runtime, ctx.principal_id, (change or {}).get('discarded', []))
     groups = {}
