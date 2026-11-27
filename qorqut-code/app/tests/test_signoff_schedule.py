@@ -144,6 +144,40 @@ class ScheduleFixture(unittest.TestCase):
             payload_hash=row['payload_hash'], expected_status_revision=row['status_revision'],
             idempotency_key=new_id())
 
+    def amend(self, identity, changes):
+        row = self.signoff(identity)
+        return self.signoffs.amend(self.ctx, identity, changes=changes, proposal_revision=row['proposal_revision'],
+            payload_hash=row['payload_hash'], expected_status_revision=row['status_revision'],
+            idempotency_key=new_id())
+
+    def test_the_owner_changes_the_time_of_a_waiting_proposal_without_touching_its_bytes(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        identity = plain(self.rename(run_at=later(60)).signoff)['id']
+        before = self.signoff(identity)
+        moved = later(120)
+        result = self.amend(identity, {'schedule': moved})
+        self.assertEqual(result.status, 'ok', result.error)
+        after = plain(result.data)['signoff']
+        self.assertEqual((after['id'], after['state']), (identity, 'pending'))
+        self.assertEqual((after['payload_hash'], after['proposal_revision']), (before['payload_hash'], before['proposal_revision']))
+        self.assertEqual(datetime.fromisoformat(after['run_at'].replace('Z', '+00:00')),
+                         datetime.fromisoformat(moved).replace(microsecond=0))
+        self.assertGreater(after['status_revision'], before['status_revision'])
+        # The tool's own editable fields are untouched, and the run time cannot travel with one of them.
+        mixed = self.amend(identity, {'schedule': moved, 'text': 'New text'})
+        self.assertEqual((mixed.status, mixed.error['code']), ('error', 'validation_error'))
+        past = self.amend(identity, {'schedule': (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()})
+        self.assertEqual((past.status, past.error['code']), ('error', 'validation_error'))
+        self.assertIn('future', past.error['message'])
+
+    def test_the_time_is_fixed_once_the_owner_approved(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        identity = plain(self.rename(run_at=later(60)).signoff)['id']
+        self.assertEqual(self.decide(identity, 'approve').status, 'accepted')
+        result = self.amend(identity, {'schedule': later(180)})
+        self.assertEqual((result.status, result.error['code']), ('error', 'stale_signoff'))
+        self.assertIn('changed', result.error['message'])
+
     def test_an_approval_after_its_time_is_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         identity = plain(self.rename(run_at=later(60)).signoff)['id']

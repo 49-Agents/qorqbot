@@ -16,7 +16,7 @@ from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationOptions, OperationResult,
-                                         canonical_bytes, canonical_hash, new_id, plain, utc_now)
+                                         canonical_bytes, canonical_hash, new_id, plain, utc_now, utc_time)
 from qorqut_operations.storage.assembly import AssemblyError, StorageContribution
 from qorqut_operations.storage.executor import application_claim
 from qorqut_operations.storage.locks import LockPaths
@@ -594,6 +594,22 @@ class SignoffService:
                         or row["status_revision"] != expected_status_revision
                         or not self._binding_matches(row, proposal_revision, payload_hash)):
                     raise self._stale(context, row, uow, "This proposal changed; reload it before editing")
+                if "schedule" in changes:
+                    # The run time is outside the approved payload, so the engine changes it itself: the proposal's
+                    # bytes, revision and hash stay as they are, and the tool's own ``revise`` never sees it.
+                    if set(changes) != {"schedule"}:
+                        raise DomainError("validation_error", "Change the run time on its own")
+                    try:
+                        run_at = utc_time(changes["schedule"])
+                    except ValueError as exc:
+                        raise DomainError("validation_error", str(exc)) from None
+                    if instant(run_at) <= instant(self.clock()):
+                        raise DomainError("validation_error", "A run time must be in the future")
+                    row = self._update(row, {"run_at": run_at}, uow)
+                    self.notes.append(context, row, "Changed the scheduled run time.", uow)
+                    result = self._decision_result(context, row, uow)
+                    receipts.save(context.principal_id, namespace, "signoffs_amend", idempotency_key, input_hash, result)
+                    return result
                 descriptor = self.app.registry.get(row["operation_name"])
                 if not descriptor.revise or not changes or set(changes) - set(descriptor.editable_fields):
                     raise DomainError("validation_error", "These proposal fields cannot be edited")
