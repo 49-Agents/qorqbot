@@ -33,6 +33,7 @@ from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_val
 from .notes import SignoffNotes, eligible, note_required
 from .notifications import SignoffNotifications, instant, stamp
 from .ports import ABSENT, SignoffPorts, checked_narrowing
+from .schedule import SCHEDULE_STATES, SCHEDULE_WAITING, SCHEDULE_URGENT, schedule_view  # noqa: F401  (re-exported)
 from .rejection import Rejection
 from .reports import ReportTasks
 from .sources import SignoffSources
@@ -75,47 +76,6 @@ def storage_contribution() -> StorageContribution:
     contributes immutable draft versions here. These host-created tables must also exist in the composed target."""
     return StorageContribution("signoffs", {"signoff_draft_revisions": TableSpec(("signoff_id", "revision"), mutable=False, revision_column=None)},
                                schema=DRAFT_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
-
-
-# What a scheduled proposal has come to, in one word a reader can act on.
-SCHEDULE_WAITING = "waiting"
-SCHEDULE_STATES = ("waiting", "ran", "failed", "not_confirmed", "expired", "cancelled", "too_late", "conflicted")
-
-
-def schedule_view(row):
-    """``{state, at, needs_approval}`` for a proposal that carries a run time, else None.
-
-    ``waiting`` means the work has not run yet: either the owner still has to approve it (``needs_approval``), or it
-    was approved for later (``approved_by_policy`` says the owner was never asked). Every other word is a finished schedule: ran, failed, not_confirmed, expired (never
-    run because its window passed), cancelled, too_late (its time passed before anyone approved it) or conflicted
-    (things changed at its time)."""
-    if row["run_at"] is None:
-        return None
-    decision = row["decision_json"] or {}
-    error = row["error_json"] or {}
-    execution = row["execution_json"] or {}
-    state = row["state"]
-    if state == "pending":
-        outcome = "waiting"
-    elif state == "approved":
-        outcome = "waiting"
-    elif state == "applied":
-        outcome = {"queued": "waiting", "completed": "ran", "failed": "failed",
-                   "reconciliation_required": "not_confirmed",
-                   "canceled": "expired" if execution.get("reason") == "run_window_missed" else "cancelled"}.get(
-                       execution.get("state"), "ran")
-    elif state == "failed":
-        outcome = "expired" if error.get("code") == "run_window_missed" else "failed"
-    elif state == "cancelled":
-        outcome = "too_late" if error.get("code") == "approval_too_late" else "cancelled"
-    elif state == "conflicted":
-        outcome = "conflicted"
-    else:
-        return None
-    return {"state": outcome, "at": row["run_at"], "needs_approval": state == "pending",
-            # A call policy allows files an approved proposal without the owner: the queue says "Scheduled", not
-            # "Approved in advance".
-            "approved_by_policy": bool(decision.get("allowed_by_policy"))}
 
 
 def scheduled_job(row, plan):

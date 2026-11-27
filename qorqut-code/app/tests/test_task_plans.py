@@ -806,6 +806,12 @@ class CheckTests(PlanFixture):
         task = self.checked({'kind': 'signoff', 'signoff_id': scheduled['id']})
         self.refused(self.step(self.worker, 'done', task, step_id='s1'), 'waiting for that time')
         self.assertEqual(self.first(task), ('s1', 'pending'))
+        # Applied with its job still queued, the work has still not run.
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE signoffs SET state='applied', execution_json=? WHERE id=?",
+                                   ('{"scheduled":true,"state":"queued","job_id":"job-1"}', scheduled['id']))
+        self.refused(self.step(self.worker, 'done', task, step_id='s1'), 'waiting for that time')
+        self.assertEqual(self.first(task), ('s1', 'pending'))
 
     def test_a_signoff_named_as_evidence(self):
         answered, approved = self.question(), self.proposal()

@@ -505,6 +505,27 @@ class ScheduleFixture(unittest.TestCase):
                          (False, True, False))
         self.assertEqual((states[waiting]['yellow'], states[waiting]['urgent']), (True, True))
 
+    def test_a_task_waits_while_a_job_has_not_run_and_moves_on_when_it_completed(self):
+        task = self.task()
+        self.policy.modes['tasks_update'] = 'signoff'
+        identity = self.scheduled(60)
+        self.ok('signoffs_source_link', {'source': {'type': 'task', 'id': task['id']}, 'signoff_id': identity})
+        self.assertEqual(self.decide(identity, 'approve').status, 'accepted')
+        self.policy.modes.pop('tasks_update')
+        queued = {'scheduled': True, 'state': 'queued', 'job_id': new_id(), 'expire_at': self.at(70)}
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE signoffs SET state='applied', execution_json=? WHERE id=?",
+                                   (json.dumps(queued), identity))
+        waiting = self.task()
+        self.assertEqual((waiting['status'], waiting['paused'], waiting['input_needed']), ('waiting', True, False))
+        self.assertEqual((waiting['input_requests'][0]['waiting'], waiting['input_requests'][0]['needs_approval']),
+                         (True, False))
+        # The job completed: the work really ran, so the Task goes back to its own work status.
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE signoffs SET execution_json=? WHERE id=?",
+                                   (json.dumps({**queued, 'state': 'completed'}), identity))
+        self.assertEqual((self.task()['status'], self.task()['input_needed']), ('working', False))
+
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         reads = self.invoke('tasks_get', {'task_id': 'work'}, run_at=later())
