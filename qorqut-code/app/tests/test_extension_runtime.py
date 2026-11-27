@@ -317,11 +317,13 @@ class KeyedRuntimeTest(RuntimeCase):
                          "instead type them on the Keyed card in Settings, under Connections.")
         self.assertEqual(plain(started.data)["guide"], (KEYED / "plugin" / "instructions" / "set-up.md").read_text().strip())
         self.assertEqual(plain(started.data)["fields"], [{"id": "token", "label": "Token", "secret": True}])
-        # He hands in a token the check refuses: the check's note, and the value is kept nowhere.
+        # He hands in a token the check refuses: the check's note and how to hand in again, and the value is kept nowhere.
         wrong = self.call(runtime, ordubashy, "extensions_setup",
                           {"extension": "keyed", "action": "give", "values": {"token": "wrong-token-canary"}})
         self.assertEqual((plain(wrong.data)["extension"]["status"], plain(wrong.data)["next"]),
-                         ("needs_attention", "Keyed did not accept this token."))
+                         ("needs_attention", "Keyed did not accept this token. Hand in the values again with the action "
+                                             "give and a new idempotency_key, or ask the owner to type them on the Keyed "
+                                             "card in Settings, under Connections."))
         # The owner types the token on the card.
         client = self.owner_client(runtime)
 

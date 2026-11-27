@@ -385,7 +385,8 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
    the image to show for `pairing` (a PNG), cancel, and disconnect. Qorqbot supplies the tool, the routes and the card.
    The values reach `accept` the same way from the owner's card and from Ordubashy's hand-in.
 7. Nothing of set-up that is secret (a key, a code image, its file path) appears in a tool result, a log, the action
-   log or a stored plan. A key Ordubashy hands in is held in memory only, until it reaches `accept`.
+   log or a stored plan. A key Ordubashy hands in is held in memory only, until it reaches `accept` or a minute has
+   passed.
 
 **Dormancy**
 
@@ -638,14 +639,14 @@ All dates are 26 November 2026, unless a point gives its own.
    extension's private folder keeps it.
 9. 27 November 2026, likewise: signing in and scanning a code stay the owner's, on the Connections card. Ordubashy hands
    in only the values of a `key` set-up.
+10. 27 November 2026, likewise: Ordubashy's hand-in of a key has no approval card.
 
 **Written into the draft and shown to the owner, who did not object**
 
 The owner's word changes any of these.
 
-1. Connecting an account has no approval card of its own: the owner's step on the Connections card, or for a key his
-   request that Ordubashy hand it in, is the approval, as with WhatsApp today. The owner had earlier agreed to a card
-   before connecting an account.
+1. Connecting an account has no approval card of its own: the owner's step on the Connections card is the approval, as
+   with WhatsApp today. The owner had earlier agreed to a card before connecting an account.
 2. Removing a downloadable extension shows an approval card. Its private part and tables are kept unless the owner asks
    for them to be deleted.
 3. Background work stops when the extension is off for every agent, and the connection is kept.

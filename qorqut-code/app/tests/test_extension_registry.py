@@ -1174,14 +1174,17 @@ class SetupToolTest(Case):
         self.ok({"action": "give", "values": {"token": SECRET}})
         refused = self.ok({"action": "give", "values": {"token": WRONG}})
         self.assertEqual((refused["extension"]["status"], refused["extension"]["note"], refused["next"]),
-                         ("needs_attention", "Keyed did not accept this token.", "Keyed did not accept this token."))
+                         ("needs_attention", "Keyed did not accept this token.",
+                          "Keyed did not accept this token. Hand in the values again with the action give and a new "
+                          "idempotency_key, or ask the owner to type them on the Keyed card in Settings, under "
+                          "Connections."))
         self.assertEqual(json.loads((self.folder.path / "setup.json").read_text()), {"token": SECRET})
         # While it needs attention the guide and the fields are given again.
         status = self.ok({"action": "status"})
         self.assertEqual((sorted(status), status["next"]), (
             ["extension", "fields", "guide", "next"],
-            "Keyed needs attention: see its note. Hand in the values again with the action give, or ask the owner to "
-            "type them on its card in Settings, under Connections."))
+            "Keyed needs attention: see its note. Hand in the values again with the action give and a new idempotency_key, "
+            "or ask the owner to type them on its card in Settings, under Connections."))
         self.assertEqual(self.ops.held, {})
         self.assertEqual(self.holding(WRONG), [])
         self.assertEqual(self.holding(SECRET), [])
@@ -1212,6 +1215,45 @@ class SetupToolTest(Case):
         self.assertNotIn(SECRET, json.dumps(error))
         self.assertEqual(self.checked, [])
         self.assertEqual(self.found.get("keyed").status, "not_set_up")
+        self.assertEqual(self.holding(SECRET), [])
+
+    def test_a_repeat_with_a_new_key_runs_the_check_again(self):
+        from qorqut_operations.contracts import new_id
+        key = new_id()
+        first = self.ok({"action": "give", "values": {"token": WRONG}}, key=key)
+        self.assertEqual((first["extension"]["status"], len(self.checked)), ("needs_attention", 1))
+        # The same call with the same key is answered from its record, so the check is not asked again.
+        again = self.ok({"action": "give", "values": {"token": WRONG}}, key=key)
+        self.assertEqual((again, len(self.checked)), (first, 1))
+        fixed = self.ok({"action": "give", "values": {"token": SECRET}}, key=new_id())
+        self.assertEqual((fixed["extension"]["status"], self.checked[-1], len(self.checked)),
+                         ("ready", {"token": SECRET}, 2))
+
+    def test_values_sent_as_json_text_reach_the_set_up_and_no_other_place(self):
+        given = self.ok({"action": "give", "values": json.dumps({"token": SECRET})})
+        self.assertEqual(given["extension"]["status"], "ready")
+        self.assertEqual(self.checked, [{"token": SECRET}])
+        self.assertEqual(json.loads((self.folder.path / "setup.json").read_text()), {"token": SECRET})
+        self.assertEqual(self.holding(SECRET), [])
+
+    def test_values_as_text_that_is_not_an_object_are_refused_without_the_value(self):
+        from qorqut.extension_operations import VALUES_SHAPE
+        bare = "bare-value-789"
+        error = self.refused({"action": "give", "values": bare})
+        self.assertEqual((error["code"], error["message"]), ("validation_error", VALUES_SHAPE))
+        self.assertNotIn(bare, json.dumps(error))
+        self.assertEqual((self.checked, self.holding(bare)), ([], []))
+
+    def test_a_missing_field_id_is_refused_without_quoting_a_value(self):
+        from qorqut.extension_contract import SetupField
+        original = self.found.found
+        self.addCleanup(setattr, self.found, "found", original)
+        manifest = self.found.get("keyed").manifest
+        manifest = replace(manifest, setup_fields=(SetupField("token", "Token", True), SetupField("account", "Account")))
+        self.found.found = tuple(replace(item, manifest=manifest) if item.id == "keyed" else item for item in original)
+        error = self.refused({"action": "give", "values": {"token": SECRET}})
+        self.assertEqual((error["code"], error["message"]), ("validation_error", "These values are missing: account"))
+        self.assertNotIn(SECRET, json.dumps(error))
         self.assertEqual(self.holding(SECRET), [])
 
     def test_give_is_refused_for_every_other_setup_kind(self):
@@ -1249,8 +1291,8 @@ class SetupToolTest(Case):
         error = self.refused({"action": "give", "values": {"token": SECRET}}, ctx=self.runtime.worker)
         self.assertEqual(error, {"code": "forbidden", "message": "Extensions are managed by the owner and Ordubashy.",
                                  "retryable": False})
-        # The owner's dashboard has no such tool: the engine refuses before the set-up is asked, and the value it held
-        # stays in memory only until it goes stale.
+        # The owner's dashboard has no such tool: the engine refuses before the set-up is asked, and the call's own
+        # timer forgets the value HELD_SECONDS later.
         error = self.refused({"action": "give", "values": {"token": SECRET}}, ctx=self.runtime.owner, prepared=False)
         self.assertNotIn(SECRET, json.dumps(error))
         self.assertEqual((self.checked, self.found.get("keyed").status), ([], "not_set_up"))
@@ -1259,6 +1301,7 @@ class SetupToolTest(Case):
 
     def test_held_values_are_bounded_and_go_stale(self):
         from qorqut import extension_operations
+        self.ops.later = lambda seconds, function: None
         now = [0.0]
         self.ops.clock = lambda: now[0]
         for number in range(extension_operations.HELD_LIMIT + 5):
@@ -1270,6 +1313,51 @@ class SetupToolTest(Case):
         self.assertNotIn(SECRET, json.dumps(args))
         now[0] += extension_operations.HELD_SECONDS + 1
         self.assertIsNone(self.ops._take(args["values"]))
+        self.assertEqual(self.ops.held, {})
+
+    def test_each_held_value_is_forgotten_when_its_time_is_up(self):
+        """The engine may end a call between ``hold`` and the set-up, so the call itself arranges the forgetting."""
+        from qorqut import extension_operations
+        from qorqut_operations.contracts import new_id
+        calls = []
+        self.ops.later = lambda seconds, function: calls.append((seconds, function))
+        key = new_id()
+
+        def refused_owner_give(value):
+            self.refused({"action": "give", "values": {"token": value}}, ctx=self.runtime.owner, prepared=False,
+                         key=key)
+
+        # The owner's dashboard has no such tool: the engine refuses after hold, before prepare_setup can forget.
+        refused_owner_give(SECRET)
+        self.assertEqual((len(self.ops.held), calls[0][0]), (1, extension_operations.HELD_SECONDS))
+        calls.pop()[1]()
+        self.assertEqual(self.ops.held, {})
+        # The same key and value hold the same reference again: one entry, forgotten by its own call's function.
+        refused_owner_give(SECRET)
+        self.assertEqual(len(self.ops.held), 1)
+        calls.pop()[1]()
+        self.assertEqual(self.ops.held, {})
+        # The same key with another value holds a second entry.
+        refused_owner_give(SECRET)
+        refused_owner_give(WRONG)
+        self.assertEqual(len(self.ops.held), 2)
+        for _, function in calls:
+            function()
+        self.assertEqual(self.ops.held, {})
+
+    def test_a_reference_held_again_survives_the_earlier_calls_function(self):
+        calls, now = [], [0.0]
+        self.ops.later = lambda seconds, function: calls.append(function)
+        self.ops.clock = lambda: now[0]
+        first = self.ops.hold({"action": "give", "values": {"token": SECRET}})
+        earlier = calls.pop()
+        now[0] = 1.0
+        second = self.ops.hold({"action": "give", "values": {"token": SECRET}})
+        later = calls.pop()
+        self.assertEqual(first["values"], second["values"])
+        earlier()
+        self.assertEqual(set(self.ops.held), set(second["values"].values()))
+        later()
         self.assertEqual(self.ops.held, {})
 
     def test_a_guide_the_layer_copy_breaks_refuses_the_extension(self):

@@ -52,7 +52,8 @@ SETUP_ACTIONS = ("status", "start", "give", "cancel")
 VALUES = {"description": "Only with give: an object with each field's id and its value as text."}
 # The statuses at which status and start give the guide and the fields.
 GUIDED = ("not_set_up", "setting_up", "needs_attention")
-# Held values: at most this many, each for at most this many seconds (a call hands them on within the same call).
+# Values held between ``hold`` and ``external_setup``: at most this many at once, each forgotten this many seconds after
+# it was held, whether or not a later call takes it.
 HELD_LIMIT = 64
 HELD_SECONDS = 60.0
 LIST_DESCRIPTION = ("List the extensions found on this computer. For each one it gives its id, name, summary, delivery, "
@@ -72,10 +73,13 @@ NEXT = {
             "{name} card in Settings, under Connections.",
     "setting_up": "{guide}Ask the owner to open Settings, then Connections, and finish setting up {name} on its card.",
     "needs_attention": "{name} needs attention. Ask the owner to open Settings, then Connections, and look at its card.",
-    "again": "{name} needs attention: see its note. Hand in the values again with the action give, or ask the owner to "
-             "type them on its card in Settings, under Connections.",
+    "again": "{name} needs attention: see its note. Hand in the values again with the action give and a new "
+             "idempotency_key, or ask the owner to type them on its card in Settings, under Connections.",
 }
 FOLLOW = "Follow the guide. "
+# What follows a refused check: its answer is in the record, so the same key would give that answer again.
+GIVE_AGAIN = ("Hand in the values again with the action give and a new idempotency_key, or ask the owner to type them on "
+              "the {name} card in Settings, under Connections.")
 GIVE_ONLY = "values is given only with the action give."
 NO_VALUES = "The action give needs values: each field's id with its value as text."
 VALUES_SHAPE = "The values are text, each under the id of its field."
@@ -90,14 +94,23 @@ def entry_view(item) -> dict:
             "version": item.version, "status": item.status, "note": item.note, "agents": list(item.agents)}
 
 
+def _later(seconds, function):
+    """Run ``function`` once, ``seconds`` from now, on a daemon thread: a value that reached no set-up is forgotten."""
+    timer = threading.Timer(seconds, function)
+    timer.daemon = True
+    timer.start()
+
+
 class ExtensionOperations:
-    def __init__(self, extensions, restarts=None, *, runtime=None, clock=time.monotonic):
-        # ``runtime`` gives the application and ``extension_setups``, read when a call needs them.
+    def __init__(self, extensions, restarts=None, *, runtime=None, clock=time.monotonic, later=None):
+        # ``runtime`` gives the application and ``extension_setups``, read when a call needs them. ``later`` runs a
+        # function once after a number of seconds.
         self.extensions, self.restarts, self.runtime = extensions, restarts, runtime
         self.outcomes, self.guard = {}, threading.Lock()
         # Values of give between ``hold`` and ``external_setup``: ``{reference: (value, held at)}``, oldest first. The key
         # of the references is this process's own, so a reference says nothing about its value.
         self.held, self.clock, self._key = {}, clock, secrets.token_bytes(32)
+        self.later = later or _later
 
     def register(self, registry):
         registry.register(OperationDescriptor("extensions_list", schema(SCOPE), description=LIST_DESCRIPTION,
@@ -146,12 +159,18 @@ class ExtensionOperations:
 
     def hold(self, arguments):
         """The registry's ``normalize_arguments``: runs on the checked arguments before the engine hashes them, looks
-        anything up or builds a plan. Each typed value is put in ``held`` and replaced by its reference, so only the field
-        ids and the references go further. ``values`` of any other shape becomes None, refused by ``prepare_setup`` with
-        a fixed sentence."""
+        anything up or builds a plan. The engine may still end the call before a set-up takes the values, so each of them
+        is also forgotten ``HELD_SECONDS`` after this call. ``values`` sent as text (a client showing the untyped
+        argument as text) is read as JSON; any other shape becomes None, refused by ``prepare_setup`` with a fixed
+        sentence."""
         if "values" not in arguments:
             return arguments
         values = arguments["values"]
+        if isinstance(values, str):
+            try:
+                values = json.loads(values)
+            except ValueError:
+                values = None
         if not (isinstance(values, Mapping)
                 and all(isinstance(name, str) and isinstance(value, str) for name, value in values.items())):
             return {**arguments, "values": None}
@@ -167,11 +186,20 @@ class ExtensionOperations:
                 references[name] = reference
             while len(self.held) > HELD_LIMIT:
                 self.held.pop(next(iter(self.held)))
+            held = list(references.values())
+        self.later(HELD_SECONDS, lambda: self._forget(held, now))
         return {**arguments, "values": references}
 
     def _prune(self, now):
         for reference in [key for key, (_, at) in self.held.items() if now - at > HELD_SECONDS]:
             del self.held[reference]
+
+    def _forget(self, references, at):
+        """Forget the values one call held, each only while no later call has held its reference again."""
+        with self.guard:
+            for reference in references:
+                if reference in self.held and self.held[reference][1] == at:
+                    del self.held[reference]
 
     def _take(self, references) -> dict | None:
         """The held values of ``references`` by field id, each dropped from ``held``; None when any of them is gone."""
@@ -280,12 +308,15 @@ class ExtensionOperations:
 
     @staticmethod
     def next(entry, action, shown) -> str | None:
-        """The one sentence on what comes next. After give, the check's fixed note when the values were refused."""
+        """The one sentence on what comes next. After give, the check's note and how to hand in again when the values
+        were refused."""
         name = entry.manifest.name if entry.manifest else entry.id
         kind = entry.manifest.setup_kind if entry.manifest else None
         status, guided = entry.status, "guide" in shown
         if action == "give" and status != "ready":
-            return entry.note or NEXT["again"].format(name=name)
+            if entry.note:
+                return entry.note + " " + GIVE_AGAIN.format(name=name)
+            return NEXT["again"].format(name=name)
         # Only start and status answer with the guide and the fields, so only they say to hand them in.
         if action in ("start", "status") and status in ("not_set_up", "setting_up") and can_set_up(entry) and (
                 kind == "key" or status == "setting_up" or guided):
