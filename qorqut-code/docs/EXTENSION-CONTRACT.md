@@ -655,14 +655,18 @@ The owner's word changes any of these.
    a missing file means the default and a file that cannot be read or holds a value outside the rules is refused with one
    fixed sentence at the call.
 3. An installation made before treg came under the contract is carried over by its launcher. The key in `config/treg-key`
-   becomes the set-up's saved value in treg's private folder, an own ceiling in the old selection entry becomes
-   `settings.json` there, and then the old entry in `config/extensions.json` and the key file are removed. The new files are
-   written first and keep the private-file rules (folders 0700, files 0600); the old key file is removed only after them. No
-   key is printed, logged or put into an error. The installation starts and updates without being refused for treg; treg
-   shows as `ready` when a key was there and `not_set_up` otherwise, and nobody sets it up again. The old `qorqut_treg`
-   package of that download does not stay importable in place of the folder's code: an update replaces the runtime and its
-   Python environment, and the new environment carries no treg package. The `qorqut_treg` name an old configuration entry
-   uses is accepted by the update step only so that such an installation can update.
+   becomes the set-up's saved value in treg's private folder when it can be read privately, an own ceiling in the old
+   selection entry becomes `settings.json` there, and every selection entry that names the old factory leaves
+   `config/extensions.json`. The new files are written first and keep the private-file rules (folders 0700, files 0600).
+   The old key file is removed only once `setup.json` holds a key; otherwise it stays exactly as it is and the next start
+   tries again. No key is printed, logged or put into an error or a note. The installation starts and updates without
+   being refused for treg; treg shows as `ready` when a key was there and `not_set_up` otherwise, and nobody sets it up
+   again. Nothing in the carry-over raises: a folder that is not private, a selection that cannot be read and a write
+   that fails stop what they can and say so in one fixed line. The old `qorqut_treg` package of that download does not
+   stay importable in place of the folder's code: the updater's switch (`native_update.main`) renames `runtime/` to
+   `.previous-runtime/` and moves the staged runtime in, so the old environment, with any such package, is never on the
+   new runtime's path, and a new preparation builds no treg wheel. The `qorqut_treg` name an old configuration entry uses
+   is accepted by the update step only so that such an installation can update.
 4. An extension buys an outside lookup only through the paid-lookup door (`runtime.paid_lookups`), and only under treg's
    ceiling. It never holds treg's key; the door hands its request to treg, which applies the ceiling and the key.
 5. The door does not look at the per-agent switches of treg. The caller's own switch decides which agents reach the

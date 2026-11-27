@@ -138,12 +138,13 @@ class Client:
     """treg's requests, replaced: no send ever reaches the network."""
 
     def __init__(self):
-        self.calls = []
+        self.calls, self.tool_reads = [], []
         self.answer = Answer(200, {"x-treg-cost-micro": "500", "x-treg-call-id": "call-1",
                                    "x-treg-served-by": "serpstat"}, {"rows": [1, 2]})
         self.failure = None
 
     def tool(self, tool_id):
+        self.tool_reads.append(tool_id)
         entry = TOOLS.get(tool_id)
         return None if entry is None else {"endpoint": entry}
 
@@ -220,6 +221,21 @@ class TregPaidTest(unittest.TestCase):
         # treg_lookup itself stays unrecorded, as it was.
         self.extension.operations.lookup({"tool_id": DATA["id"], "params": {}})
         self.assertEqual(len(self.database.rows()), 1)
+
+    def test_the_door_checks_its_inputs_before_it_reads_the_key_or_the_catalogue(self):
+        self.extension.folder.remove("setup.json")       # a key read would answer NOT_SET_UP instead
+        for kwargs in ({"max_cost_usd": 0}, {"max_cost_usd": -0.01}, {"max_cost_usd": "0.05"},
+                       {"max_cost_usd": True}, {"tool_id": ""}, {"tool_id": 5}, {"params": []}, {"params": "x"}):
+            with self.subTest(kwargs):
+                with self.assertRaises(DomainError) as caught:
+                    self.buy(**kwargs)
+                self.assertEqual((caught.exception.code, caught.exception.message),
+                                 ("validation_error", operations.DOOR_INPUT))
+        self.assertEqual((self.client.calls, self.client.tool_reads, self.database.rows()), ([], [], []))
+        # With valid inputs the key is read again, and its absence is the answer.
+        with self.assertRaises(DomainError) as caught:
+            self.buy()
+        self.assertEqual(caught.exception.message, operations.NOT_SET_UP)
 
     def test_the_ceiling_is_the_lower_of_tregs_and_the_callers(self):
         self.extension.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')

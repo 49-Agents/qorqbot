@@ -35,8 +35,9 @@ The owner types the key on the treg card in Settings, Connections, or gives it t
 values in `private/extensions/treg/setup.json` with the installation's private-file rules (folders 0700, files 0600).
 The extension reads the key only for a call that needs treg; nothing returns it to the dashboard or an agent. An
 installation that had treg before the contract (an entry in `config/extensions.json`, a key in `config/treg-key`) is
-carried over by the launcher: the key moves into the private folder, its own ceiling moves into `settings.json`, and the
-old entry and key file are removed.
+carried over by the launcher: the key moves into the private folder when it can be read privately, its own ceiling moves
+into `settings.json`, and the old entry leaves in every case. The old key file is removed only once `setup.json` holds a
+key; otherwise it stays exactly as it is, and the next start tries again.
 
 ## What may run, and what it may cost
 

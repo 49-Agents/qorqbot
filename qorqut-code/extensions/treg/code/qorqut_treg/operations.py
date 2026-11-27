@@ -7,11 +7,12 @@ lookup, so no single lookup can cost more than the ceiling; treg refuses the cal
 action is refused here.
 
 The key comes from the set-up's saved values only (``setup.json`` in treg's private folder), read when a call needs it.
-The ceiling comes from ``settings.json`` beside it, read when a call needs it. A lookup is never stored; nothing here
-owns a table."""
+The ceiling comes from ``settings.json`` beside it, read when a call needs it. An agent's lookup is not stored. The one
+table, ``treg_calls``, records the lookups another extension bought through the paid-lookup door."""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -40,6 +41,8 @@ MAX_RESULT_BYTES = 200 * 1024       # what one lookup may put in an agent's cont
 PREVIEW_CHARACTERS = 20_000
 MAX_INPUT_BYTES = 24 * 1024
 MAX_EXAMPLE_CHARACTERS = 4_000
+DOOR_INPUT = ("The paid-lookup door takes a tool_id as a non-empty string, params as an object or absent, and "
+              "max_cost_usd as a number above 0 or absent.")
 # The record of lookups another extension bought through the paid-lookup door, declared by ``tables()``.
 CALLS_TABLE = "treg_calls"
 CALLS_STATEMENTS = (f"CREATE TABLE {CALLS_TABLE} (id TEXT PRIMARY KEY NOT NULL, at TEXT NOT NULL, "
@@ -110,6 +113,17 @@ def _cost_usd(answer):
     """What treg said this call cost, in US dollars, or None when it did not say."""
     micro = answer.headers.get("x-treg-cost-micro")
     return round(int(micro) / 1_000_000, 6) if isinstance(micro, str) and micro.isdigit() else None
+
+
+def _door_input(tool_id, params, max_cost_usd):
+    """Refuse a paid-lookup request its caller's schema did not check, with one fixed sentence."""
+    if not isinstance(tool_id, str) or not tool_id:
+        raise DomainError("validation_error", DOOR_INPUT)
+    if params is not None and not isinstance(params, Mapping):
+        raise DomainError("validation_error", DOOR_INPUT)
+    if max_cost_usd is not None and (isinstance(max_cost_usd, bool) or not isinstance(max_cost_usd, (int, float))
+                                     or not max_cost_usd > 0):
+        raise DomainError("validation_error", DOOR_INPUT)
 
 
 def refusal(answer):
@@ -282,7 +296,12 @@ class TregOperations:
     # -- the paid-lookup door ------------------------------------------------------------------------------------------
     def paid(self, context, *, extension, tool_id, params, max_cost_usd=None):
         """Buy one lookup for another extension's code, as the paid-lookup door asks. The same dispatch as
-        ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer."""
+        ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer.
+
+        The door's caller is code, not an agent, so its inputs are checked here, before the key or the catalogue is
+        read: ``tool_id`` is a non-empty string, ``params`` an object or absent, and ``max_cost_usd`` a number above 0
+        or absent (``None`` means treg's ceiling). Anything else is refused and nothing is sent or recorded."""
+        _door_input(tool_id, params, max_cost_usd)
         attempted = {}
         try:
             tool_id, ceiling, answer = self._dispatch(tool_id, params, max_cost_usd, attempted=attempted)

@@ -3,7 +3,9 @@ runtime carries no ``qorqut_treg`` package beside the folder's code.
 
     python3.12 -m unittest discover -s tools/distribution/tests -v
 """
+from contextlib import redirect_stderr
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_launch import TREG_FACTORY, migrate_treg  # noqa: E402
+from native_launch import TREG_CARRY_FAILED, TREG_FACTORY, migrate_treg  # noqa: E402
 
 CALENDAR = {'factory': 'qorqut_google_calendar.extension:create', 'config': {}}
 # A made-up value in the shape of a key. It is assembled from words so a secret scanner does not read it as a real one.
@@ -100,13 +102,64 @@ class TregCarryOverTests(unittest.TestCase):
         self.assertEqual(self.selected(), [CALENDAR])
         self.assertFalse((self.instance / 'private').exists())
 
-    def test_a_key_file_that_is_not_private_is_not_carried_and_is_removed(self):
+    def test_a_key_file_that_is_not_private_is_neither_carried_nor_removed(self):
         self.old_installation(KEY)
         os.chmod(self.key_file, 0o644)
-        self.assertTrue(migrate_treg(self.root))
-        self.assertFalse(self.key_file.exists())
+        line = self.carried()
+        self.assertIn(TREG_CARRY_FAILED, line)
+        self.assertTrue(self.key_file.exists())
+        self.assertEqual(stat.S_IMODE(self.key_file.stat().st_mode), 0o644)
         self.assertFalse(self.setup.exists())
         self.assertEqual(self.selected(), [CALENDAR])
+
+    def carried(self):
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertTrue(migrate_treg(self.root))
+        return errors.getvalue()
+
+    def test_a_private_folder_with_group_access_stops_the_writes_and_leaves_the_key_file(self):
+        self.old_installation(KEY, 0.5)
+        (self.instance / 'private').mkdir(mode=0o700)
+        os.chmod(self.instance / 'private', 0o700)
+        (self.instance / 'private/extensions').mkdir(mode=0o700)
+        os.chmod(self.instance / 'private/extensions', 0o700)
+        self.folder.mkdir(mode=0o755)
+        os.chmod(self.folder, 0o755)
+        line = self.carried()
+        self.assertIn(TREG_CARRY_FAILED, line)
+        self.assertTrue(self.key_file.exists())
+        self.assertFalse(self.setup.exists())
+        self.assertFalse(self.settings.exists())
+        self.assertEqual(self.selected(), [CALENDAR])
+
+    def test_a_set_up_file_that_cannot_be_read_leaves_the_old_key_file(self):
+        self.old_installation(KEY)
+        self.folder.mkdir(parents=True, mode=0o700)
+        for directory in (self.instance / 'private', self.instance / 'private/extensions', self.folder):
+            os.chmod(directory, 0o700)
+        self.setup.write_bytes(b'not a set-up')
+        os.chmod(self.setup, 0o600)
+        line = self.carried()
+        self.assertIn(TREG_CARRY_FAILED, line)
+        self.assertTrue(self.key_file.exists())
+        self.assertEqual(self.setup.read_bytes(), b'not a set-up')
+        self.assertEqual(self.selected(), [CALENDAR])
+
+    def test_a_selection_that_cannot_be_read_is_said_and_raises_nothing(self):
+        self.config.write_text("not json")
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertFalse(migrate_treg(self.root))
+        self.assertEqual(errors.getvalue().strip(), TREG_CARRY_FAILED)
+        self.assertEqual(self.config.read_text(), "not json")
+
+    def test_every_entry_that_names_treg_leaves(self):
+        entry = {'factory': TREG_FACTORY, 'config': {'lookup_ceiling_usd': 0.5}}
+        self.config.write_text(json.dumps({'extensions': [CALENDAR, entry, dict(entry)]}))
+        self.assertTrue(migrate_treg(self.root))
+        self.assertEqual(self.selected(), [CALENDAR])
+        self.assertEqual(json.loads(self.settings.read_bytes()), {'lookup_ceiling_usd': 0.5})
 
     def test_a_new_set_up_already_in_the_folder_is_not_replaced(self):
         self.old_installation(KEY, 0.5)
@@ -124,8 +177,8 @@ class TregCarryOverTests(unittest.TestCase):
 
 
 class NoTregWheelTests(unittest.TestCase):
-    """The old ``qorqut_treg`` wheel cannot stand in for the folder's code: a preparation builds no treg wheel, and an
-    update replaces the whole runtime, its Python environment included."""
+    """A preparation builds no treg wheel: the folder's code is what an installation loads. An update's switch replaces
+    the whole runtime, its Python environment included, as the contract's section 15 says."""
 
     def test_a_preparation_builds_no_treg_wheel_and_carries_the_folder(self):
         preparer = load_prepare_local().Preparer(Path('/no-such-export'), Path('/no-such-output'), False, False,
@@ -135,21 +188,6 @@ class NoTregWheelTests(unittest.TestCase):
         repository = Path(__file__).resolve().parents[4]
         self.assertTrue((repository / 'qorqut-code/extensions/treg/code/qorqut_treg/extension.py').is_file())
 
-    def test_an_update_replaces_the_environment_that_held_the_old_wheel(self):
-        # The updater's switch is ``runtime -> .previous-runtime`` then the staged runtime into ``runtime``; the old
-        # environment, and the package in it, goes with the first rename. Only the new environment is ever run.
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        root = Path(temporary.name).resolve()
-        site = root / 'runtime/venv/lib/python3.12/site-packages'
-        (site / 'qorqut_treg').mkdir(parents=True)
-        (site / 'qorqut_treg/__init__.py').write_text('')
-        staged = root / '.update-staging/qorqbot/runtime/venv/lib/python3.12/site-packages'
-        staged.mkdir(parents=True)
-        root.joinpath('runtime').rename(root / '.previous-runtime')
-        root.joinpath('.update-staging/qorqbot/runtime').rename(root / 'runtime')
-        self.assertFalse((root / 'runtime/venv/lib/python3.12/site-packages/qorqut_treg').exists())
-        self.assertTrue((root / '.previous-runtime/venv/lib/python3.12/site-packages/qorqut_treg').exists())
 
 
 if __name__ == '__main__':

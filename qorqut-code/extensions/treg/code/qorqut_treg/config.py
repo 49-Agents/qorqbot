@@ -22,7 +22,8 @@ SETTINGS_FILE = "settings.json"
 KEYS = frozenset({"lookup_ceiling_usd"})
 DEFAULT_CEILING_USD = 0.10
 MAX_CEILING_USD = 1.00
-INVALID = "treg's saved settings cannot be read. The owner sets the lookup ceiling again on the treg card in Settings, Connections."
+INVALID = ("treg's lookup ceiling cannot be read: settings.json in treg's private folder is damaged or holds a value "
+           "outside 0 to 1.00. Tell the owner.")
 
 
 def ceiling(folder) -> float:

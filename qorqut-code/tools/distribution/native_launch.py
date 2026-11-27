@@ -806,21 +806,28 @@ def select_openrouter(root):
 # -- carrying over an installation made before treg came under the extension contract ---------------------------------
 PRIVATE_DIRECTORY_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
+TREG_CARRY_FAILED = ("treg's old settings could not be fully carried over; what was left in place is tried again at "
+                     "the next start.")
 
 
 def _private_directories(folder):
-    """``folder`` and its parents below ``private/``, each a 0700 directory owned by this user; made only when absent.
+    """Make ``folder`` and its parents below ``private/``, each a 0700 directory owned by this user; True when they are
+    private.
 
     The same rules as the app's private files (``qorqut.private_files``): a symlink, another owner or any group or world
-    access is refused, never quietly fixed."""
-    for directory in (folder.parents[1], folder.parent, folder):
-        if not os.path.lexists(directory):
-            directory.mkdir()
-            os.chmod(directory, PRIVATE_DIRECTORY_MODE)
-        info = os.lstat(directory)
-        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077):
-            raise RuntimeError('treg\'s private folder is not private, so its old settings were not moved')
+    access is refused, never quietly fixed, and a failure to make or read one is no failure of the start."""
+    try:
+        for directory in (folder.parents[1], folder.parent, folder):
+            if not os.path.lexists(directory):
+                directory.mkdir()
+                os.chmod(directory, PRIVATE_DIRECTORY_MODE)
+            info = os.lstat(directory)
+            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def _write_private(folder, name, data):
@@ -839,7 +846,11 @@ def _write_private(folder, name, data):
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    sync = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    _sync_directory(folder)
+
+
+def _sync_directory(path):
+    sync = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(sync)
     finally:
@@ -850,15 +861,12 @@ def _old_treg_key(path):
     """The key an earlier installation kept in ``config/treg-key``, or None.
 
     Only a private regular file (0600, this user, no symlink) is read; a key file that does not meet the rules was never
-    usable by the old extension either, and the file is removed without its value being carried anywhere."""
+    usable by the old extension either, and is left exactly as it is."""
     try:
         info = os.lstat(path)
-    except OSError:
-        return None
-    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-            or info.st_mode & 0o077):
-        return None
-    try:
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            return None
         with path.open('rb') as stream:
             data = stream.read(4097)
         value = data.decode('ascii').strip()
@@ -867,8 +875,25 @@ def _old_treg_key(path):
     return value if len(data) <= 4096 and TREG_KEY.fullmatch(value) else None
 
 
+def _kept_key(folder):
+    """Whether treg's private folder holds a readable set-up key: the folder and ``setup.json`` are private, and the file
+    holds exactly ``{"key": <a non-empty string>}``, as the set-up reads it."""
+    try:
+        for path, kind in ((folder, stat.S_ISDIR), (folder / 'setup.json', stat.S_ISREG)):
+            info = os.lstat(path)
+            if (stat.S_ISLNK(info.st_mode) or not kind(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                return False
+        with (folder / 'setup.json').open('rb') as stream:
+            data = stream.read(4097)
+        saved = json.loads(data) if len(data) <= 4096 else None
+    except (OSError, ValueError):
+        return False
+    return isinstance(saved, dict) and set(saved) == {'key'} and isinstance(saved['key'], str) and bool(saved['key'])
+
+
 def _old_treg_ceiling(entry):
-    """The ceiling in the old entry's ``config``, when it holds one the old extension accepted."""
+    """The ceiling in an old entry's ``config``, when it holds one the old extension accepted."""
     config = entry.get('config') if isinstance(entry, dict) else None
     value = config.get('lookup_ceiling_usd') if isinstance(config, dict) else None
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= MAX_TREG_CEILING_USD:
@@ -877,46 +902,69 @@ def _old_treg_ceiling(entry):
 
 
 def migrate_treg(root):
-    """Carry one installation made before treg came under the extension contract over to it; True when it did.
+    """Carry one installation made before treg came under the extension contract over to it; True when it changed it.
 
-    The key the old extension kept in ``config/treg-key`` becomes the set-up's saved value (``setup.json`` in treg's
-    private folder) and the entry's own ceiling becomes ``settings.json`` beside it. A file that is already there is left
-    alone, so a second run cannot lose a newer set-up. The new files are written first; only then is the entry taken out of
-    ``config/extensions.json`` and the old key file removed. Nothing here reads the key into a log, an error or a note, and
-    nothing contacts treg: the status is what the extension's set-up reports at the next start."""
+    Every entry that names the old factory leaves ``config/extensions.json``, in every case. The key the old extension
+    kept in ``config/treg-key`` becomes the set-up's saved value (``setup.json`` in treg's private folder) and the entry's
+    own ceiling becomes ``settings.json`` beside it. A set-up file that is already there is left alone, so a second run
+    cannot lose a newer one. The old key file is removed only once ``setup.json`` holds a key; otherwise it stays exactly
+    as it is, and the next start tries again. Nothing here raises: a folder that is not private, a selection that cannot
+    be read and a write that fails stop what they can and say so in one fixed line. Nothing reads the key into a log, an
+    error or a note, and nothing contacts treg: the status is what the extension's set-up reports at the next start."""
     instance = root / 'instance'
     config = instance / 'config/extensions.json'
-    if not config.is_file():
-        return False
-    selected = read_json(config)
-    if not isinstance(selected, dict):
-        raise RuntimeError('The extension selection is not readable, so treg could not be carried over')
-    entries = selected.get('extensions') or []
-    old = next((item for item in entries if isinstance(item, dict) and item.get('factory') == TREG_FACTORY), None)
     key_path = instance / 'config/treg-key'
-    if old is None and not os.path.lexists(key_path):
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(TREG_CARRY_FAILED, file=sys.stderr)
         return False
-    kept = _old_treg_key(key_path)
-    ceiling = _old_treg_ceiling(old)
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == TREG_FACTORY]
+    if not old and not os.path.lexists(key_path):
+        return False
+    failed = False
+    kept = None
+    ceiling = _old_treg_ceiling(old[0]) if old else None
     folder = instance / 'private' / 'extensions' / TREG_ID
-    if kept and not os.path.lexists(folder / 'setup.json'):
-        _private_directories(folder)
-        _write_private(folder, 'setup.json', json.dumps({'key': kept}, sort_keys=True).encode())
-    if ceiling is not None and not os.path.lexists(folder / 'settings.json'):
-        _private_directories(folder)
-        _write_private(folder, 'settings.json', json.dumps({'lookup_ceiling_usd': ceiling}, sort_keys=True).encode())
-    if old is not None:
-        mode = stat.S_IMODE(os.lstat(config).st_mode)
-        selected['extensions'] = [item for item in entries if item is not old]
-        save_json(config, selected)
-        os.chmod(config, mode)
-    if os.path.lexists(key_path):
-        os.unlink(key_path)
-        sync = os.open(key_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        kept = _old_treg_key(key_path)
+        if kept and not os.path.lexists(folder / 'setup.json'):
+            if _private_directories(folder):
+                _write_private(folder, 'setup.json', json.dumps({'key': kept}, sort_keys=True).encode())
+            else:
+                failed = True
+        if ceiling is not None and not os.path.lexists(folder / 'settings.json'):
+            if _private_directories(folder):
+                _write_private(folder, 'settings.json', json.dumps({'lookup_ceiling_usd': ceiling}, sort_keys=True).encode())
+            else:
+                failed = True
+    except (OSError, ValueError):
+        failed = True
+    if old:
         try:
-            os.fsync(sync)
-        finally:
-            os.close(sync)
+            mode = stat.S_IMODE(os.lstat(config).st_mode)
+            selected['extensions'] = [item for item in entries
+                                      if not (isinstance(item, dict) and item.get('factory') == TREG_FACTORY)]
+            save_json(config, selected)
+            os.chmod(config, mode)
+        except (OSError, ValueError):
+            failed = True
+    if os.path.lexists(key_path):
+        try:
+            if _kept_key(folder):
+                os.unlink(key_path)
+                _sync_directory(key_path.parent)
+            else:
+                failed = True                     # the old file stays exactly where it is, for the next start
+        except OSError:
+            failed = True
+    if failed:
+        print(TREG_CARRY_FAILED, file=sys.stderr)
     return True
 
 
