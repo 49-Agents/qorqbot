@@ -177,12 +177,20 @@ const attentionQueue=(()=>{
   // A scheduled item says where its time stands, in this browser's zone: waiting, ran, or the yellow ending that needs
   // an acknowledgement. A waiting chip stays until the item runs or is cancelled; the others until acknowledged.
   const scheduledWhen=at=>{const when=new Date(at);return Number.isNaN(when.getTime())?String(at||''):when.toLocaleString([],{dateStyle:'medium',timeStyle:'short'});};
-  const scheduledWords=schedule=>schedule.state==='waiting'?(schedule.needs_approval?'Waiting':schedule.approved_by_policy?'Scheduled':'Approved in advance')
-    :schedule.state==='ran'?'Ran, to read':{failed:'Failed',not_confirmed:'Not confirmed',expired:'Not run',too_late:'Too late',conflicted:'Things changed'}[schedule.state]||'Finished';
-  const scheduledLabel=item=>{const schedule=item.schedule;if(!schedule||!schedule.state)return null;
-    return scheduledWords(schedule)+' · '+(schedule.at?scheduledWhen(schedule.at):'')+' · ';};
-  const label=item=>item.kind==='signoff'?(scheduledLabel(item)||(toRead(item)?'Attention · ':askKind(item)==='question'?'Question · ':askKind(item)==='request'?'Request · ':askKind(item)==='browser_action'?'Browser · ':'Review · '))+item.title:item.agent_name+' · '+item.text;
-  const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}"${item.yellow?' data-yellow="true"':''}${item.urgent?' data-urgent="true"':''} title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?(scheduledLabel(item)?scheduledLabel(item).replace(/ · $/,'')+' · '+item.title:item.title):item.text)}</span></button>`;
+  // A scheduled item still to approve is a decision to make, not something waiting: it keeps its ordinary label and
+  // gains the run time. Only an approved item is "waiting" (Scheduled, or Approved in advance when the owner said yes).
+  const scheduledWords=schedule=>schedule.state!=='waiting'?(schedule.state==='ran'?'Ran, to read'
+      :{failed:'Failed',not_confirmed:'Not confirmed',expired:'Not run',too_late:'Too late',conflicted:'Things changed'}[schedule.state]||'Finished')
+    :schedule.needs_approval?null:(schedule.approved_by_policy?'Scheduled':'Approved in advance');
+  const scheduledRuns=schedule=>schedule&&schedule.at?'runs '+scheduledWhen(schedule.at):'';
+  const decisionWord=item=>toRead(item)?'Read':askKind(item)==='question'?'Question':askKind(item)==='request'?'Request':askKind(item)==='browser_action'?'Browser action':'Review';
+  const pendingScheduleItem = item => !!(item.schedule && item.schedule.state==='waiting' && item.schedule.needs_approval);
+  const scheduledLabel=item=>{const words=scheduledWords(item.schedule||{});
+    return words?words+' · '+(item.schedule.at?scheduledWhen(item.schedule.at):'')+' · ':null;};
+  const label=item=>item.kind==='signoff'?(item.schedule&&item.schedule.state
+      ?(pendingScheduleItem(item)?decisionWord(item)+' · '+scheduledRuns(item.schedule)+' · ':(scheduledLabel(item)||''))
+      :(toRead(item)?'Attention · ':askKind(item)==='question'?'Question · ':askKind(item)==='request'?'Request · ':askKind(item)==='browser_action'?'Browser · ':'Review · '))+item.title:item.agent_name+' · '+item.text;
+  const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}"${item.yellow?' data-yellow="true"':''}${item.urgent?' data-urgent="true"':''} title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?(item.schedule&&item.schedule.state?(pendingScheduleItem(item)?decisionWord(item)+' · '+scheduledRuns(item.schedule):scheduledLabel(item).replace(/ · $/,'')+' · '+item.title):item.title):item.text)}</span></button>`;
   function paint(host){
     if(!host.isConnected){mounts.delete(host);return;}
     const current=remaining(),visible=current.slice(0,visibleLimit);
@@ -316,12 +324,17 @@ const attentionQueue=(()=>{
         .map(item=>({...item,id:item.signoff_id,scheduleKey:item.id}));
       scheduledStrip=scheduledChips;
       const strip=[...signoffs,...scheduledStrip];
-      const chipText=s=>{const schedule=s.schedule||{};return schedule.state?scheduledWords(schedule)+(schedule.at?' · '+scheduledWhen(schedule.at):''):(mount.name?.(s.id)||s.title);};
+      const chipText=s=>{const schedule=s.schedule||{};
+        if(schedule.state&&schedule.needs_approval)return decisionWord(s)+' · '+scheduledRuns(schedule);
+        return schedule.state?scheduledWords(schedule)+(schedule.at?' · '+scheduledWhen(schedule.at):''):(mount.name?.(s.id)||s.title);};
       const markup=due+recovery+(grouped?filingsChip():'')+[...strip.filter(s=>!toRead(s) && !(grouped && isFiling(s))),...strip.filter(toRead)].map(s=>{const title=mount.name?.(s.id)||s.title,schedule=s.schedule||{},unread=schedule.state?false:signoffUnread(s.id);const blocking=signoffBlocking(s);
         const words=schedule.state?scheduledWords(schedule):'',when=schedule.at?scheduledWhen(schedule.at):'';
-        const kindLabel=toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review';
-        const aria=schedule.state?`${words}${when?' at '+when:''}: ${title}${s.urgent?' · Urgent':''}`:`${kindLabel} ${title}${blocking?' · Blocking':''}${unread?' · Unread':''}`;
-        const hint=schedule.state?(schedule.state==='waiting'?'Stays until it runs or is cancelled':'Right-click to acknowledge'):`Right-click to mark ${unread?'read':'unread'}`;
+        const aria=schedule.needs_approval?`${decisionWord(s)} ${title} · ${scheduledRuns(schedule)}${s.urgent?' · Urgent':''}`
+          :schedule.state?`${words}${when?' at '+when:''}: ${title}${s.urgent?' · Urgent':''}`
+          :`${decisionWord(s)} ${title}${blocking?' · Blocking':''}${unread?' · Unread':''}`;
+        const hint=schedule.needs_approval?'Decide it, or change its time'
+          :schedule.state?(schedule.state==='waiting'?'Stays until it runs or is cancelled':'Right-click to acknowledge')
+          :`Right-click to mark ${unread?'read':'unread'}`;
         return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${signoffScheduleKey(s)}${blocking?' data-blocking="true"':''}${s.yellow?' data-yellow="true"':''}${s.urgent?' data-urgent="true"':''} aria-label="${esc(aria)}" title="${esc(title)}${when?'\n'+esc(words+' · '+when):''}${s.urgent?' (urgent)':''}\n${esc(hint)}">${signoffIcon(s)}<span class="attention-label">${esc(chipText(s))}</span></button>`;}).join('')+agenda;
       const html=markup+(signoffsError?'<button type="button" class="quiet" data-signoffs-retry>Retry signoffs</button>':'')+(remindersError?'<button type="button" class="quiet" data-reminders-retry>Retry reminders</button>':'')+(calendarError?'<button type="button" class="quiet" data-calendar-retry title="'+esc(calendarError)+'">Retry calendar</button>':'');
       if(host._signoffHTML!==html){

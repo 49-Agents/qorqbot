@@ -332,7 +332,9 @@ test('a scheduled chip keeps its place in the row, says when it runs and turns y
     {id:'signoff:s2:1:h:ran',kind:'signoff',signoff_id:'s2',title:'Ran note',created_at:'2026-11-27T09:00:00.000000Z',to_read:true,
       schedule:{state:'ran',at:'2026-11-27T08:00:00.000000Z'}},
     {id:'signoff:s3:1:h:expired',kind:'signoff',signoff_id:'s3',title:'Old note',created_at:'2026-11-26T08:00:00.000000Z',yellow:true,urgent:true,
-      schedule:{state:'expired',at:'2026-11-26T08:00:00.000000Z'}}]};
+      schedule:{state:'expired',at:'2026-11-26T08:00:00.000000Z'}},
+    {id:'signoff:s4:1:h:waiting',kind:'signoff',signoff_id:'s4',title:'Ask the owner',created_at:'2026-11-27T11:00:00.000000Z',
+      schedule:{state:'waiting',at:'2026-11-28T09:00:00.000000Z',needs_approval:true}}]};
   const context={document:{addEventListener(){},createElement:()=>({}),dispatchEvent(){}},
     window:{addEventListener(){},removeEventListener(){}},state:{session:{principal_id:'owner'},projects:[]},
     loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),newRequestId:()=>'key',
@@ -355,6 +357,9 @@ test('a scheduled chip keeps its place in the row, says when it runs and turns y
   assert.match(host.innerHTML,/Ran, to read/);
   assert.match(host.innerHTML,/data-yellow="true"/);
   assert.match(host.innerHTML,/data-urgent="true"/);
+  // One still to approve is a decision to make, not something waiting: its ordinary label and the run time, never Waiting.
+  assert.match(host.innerHTML,/Review · runs /);
+  assert.doesNotMatch(host.innerHTML,/Waiting/);
   // Right-click on a waiting chip acknowledges nothing: it stays until the item runs or is cancelled.
   const chip=key=>({dataset:{signoffKey:key.split(':')[1],scheduleKey:key},
     closest(selector){return selector.includes('signoff-key')?this:null;}});
