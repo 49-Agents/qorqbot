@@ -500,7 +500,7 @@ class GoogleChromeLookupTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("QORQUT_CHROME_EXECUTABLE", None)
-        patcher = mock.patch.object(native_paths, "sys", SimpleNamespace(platform="linux"))
+        patcher = mock.patch.object(native_paths.platform, "family", lambda: "linux")
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -530,7 +530,7 @@ class GoogleChromeLookupTest(unittest.TestCase):
         application = program_file(self.bin.parent / (self.bin.name + "-Google Chrome"))
         with mock.patch.object(native_paths, "MAC_CHROME", application):
             self.assertIsNone(self.lookup(), "only on a Mac")
-            with mock.patch.object(native_paths, "sys", SimpleNamespace(platform="darwin")):
+            with mock.patch.object(native_paths.platform, "family", lambda: "mac"):
                 self.assertEqual(self.lookup(), application)
                 self.assertEqual(native_paths.installed_chrome(), application)
                 program_file(self.bin / "chromium")

@@ -2,7 +2,8 @@
 import os
 from pathlib import Path
 import shutil
-import sys
+
+from qorqut_system import platform
 
 
 MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -46,7 +47,7 @@ def installed_google_chrome():
 
 
 def _mac_chrome():
-    if sys.platform == 'darwin' and Path(MAC_CHROME).is_file() and os.access(MAC_CHROME, os.X_OK):
+    if platform.family() == 'mac' and Path(MAC_CHROME).is_file() and os.access(MAC_CHROME, os.X_OK):
         return MAC_CHROME
     return None
 
