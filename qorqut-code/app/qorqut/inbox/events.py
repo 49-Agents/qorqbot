@@ -17,6 +17,7 @@ from qorqut.extensions import NO_SOURCES
 from qorqut_operations.discussion import emit_event
 from qorqut_operations.inbox import EventFinalizer
 from qorqut_operations.inbox.events import assigned, row_for, source_summary
+from qorqut_operations import local_time
 
 ITEM_TYPES = {'signoffs': 'signoff', 'documents': 'material',
               'data_tables': 'table',
@@ -164,7 +165,58 @@ class HostEventRouting:
         return bool(allowed)
 
     def presentation_summary(self, record):
-        return record.get('focus_summary')
+        return record.get('focus_summary') or schedule_summary(record)
+
+
+def _object(value):
+    """A captured JSON column as an object: the finalizer hands over stored text, readers hand over plain values."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def schedule_cause(record):
+    """Short words naming why a proposal with a run time reached its proposer now, or None for any other record."""
+    if not record.get('run_at'):
+        return None
+    state = record.get('state')
+    error = _object(record.get('error_json'))
+    if state == 'applied':
+        return 'ran at its scheduled time'
+    if state == 'conflicted':
+        return 'things changed at its run time'
+    if state == 'cancelled':
+        return {'approval_too_late': 'too late, its time passed before approval',
+                'cancelled_by_owner': 'cancelled by the owner before its time',
+                'cancelled_by_proposer': 'cancelled by the agent before its time',
+                'cancelled_by_coordinator': 'cancelled by the coordinator before its time'}.get(
+                    error.get('code'), 'cancelled before its time')
+    if state == 'failed':
+        return 'not run, its time passed' if error.get('code') == 'run_window_missed' else 'failed at its run time'
+    decision = _object(record.get('decision_json'))
+    when = scheduled_time(record['run_at'])
+    return 'approved in advance for ' + when if decision.get('kind') == 'approve' else 'scheduled for ' + when
+
+
+def scheduled_time(value):
+    """A run time in the owner's zone, with its short zone name; the stored UTC text when it cannot be read."""
+    local = local_time.local(value)
+    return local.strftime('%Y-%m-%d %H:%M %Z') if local else str(value)
+
+
+def schedule_summary(record):
+    """The event title of a proposal that carries a run time (None for every other record).
+
+    Most schedule changes ride on the existing outcome event; only this title names the schedule as the cause."""
+    cause = schedule_cause(record)
+    if cause is None:
+        return None
+    preview = _object(record.get('preview_json'))
+    title = str(preview.get('title') or 'Scheduled work')[:400]
+    return f'{title} — {cause}'
 
 
 def finalize_events(uow, sources=NO_SOURCES):

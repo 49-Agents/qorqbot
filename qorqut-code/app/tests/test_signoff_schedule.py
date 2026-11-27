@@ -217,9 +217,9 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual(self.signoff(identity)['state'], 'pending')
         self.assertEqual(self.title(), 'Example work')
 
-    def scheduled(self, minutes=60):
+    def scheduled(self, minutes=60, **options):
         """File a scheduled rename under the current policy mode, and return the proposal id."""
-        result = self.rename(run_at=later(minutes))
+        result = self.rename(run_at=later(minutes), **options)
         self.assertIn(result.status, ('accepted', 'signoff_required'), result.error)
         return (plain(result.data)['signoff'] if result.data else plain(result.signoff))['id']
 
@@ -309,6 +309,34 @@ class ScheduleFixture(unittest.TestCase):
         result = self.cancel(waiting)
         self.assertEqual(result.error['code'], 'stale_signoff')
         self.assertIn('waiting', result.error['message'])
+
+    def event_titles(self, identity):
+        with self.db.read() as uow:
+            return [row[0] for row in uow.connection.execute(
+                "SELECT summary FROM inbox_events WHERE source_type='signoffs' AND source_id=? ORDER BY id", (identity,))]
+
+    def test_the_proposer_is_told_of_every_schedule_change_with_its_cause(self):
+        proposer = self.add_agent()
+        self.policy.modes['tasks_update'] = 'signoff'
+        ran = self.scheduled(60, as_principal=proposer)
+        too_late = self.scheduled(60, as_principal=proposer)
+        self.assertEqual(self.decide(ran, 'approve').status, 'accepted')
+        self.move_on(61)
+        self.signoffs.run_pending()
+        self.move_on(120)
+        self.signoffs.sweep_schedule()
+        self.assertEqual((self.signoff(ran)['state'], self.signoff(too_late)['state']), ('applied', 'cancelled'))
+        titles = ' | '.join(self.event_titles(ran))
+        self.assertIn('approved in advance for', titles)
+        self.assertIn('ran at its scheduled time', titles)
+        late = ' | '.join(self.event_titles(too_late))
+        self.assertIn('too late, its time passed before approval', late)
+        # Whoever asked for the work hears it; the events are the proposer's.
+        with self.db.read() as uow:
+            recipients = {row[0] for row in uow.connection.execute(
+                "SELECT DISTINCT d.agent_id FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id "
+                "WHERE e.source_type='signoffs' AND e.source_id=?", (ran,))}
+        self.assertEqual(recipients, {proposer})
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
