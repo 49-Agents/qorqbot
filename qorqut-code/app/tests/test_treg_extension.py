@@ -31,7 +31,13 @@ DATA = {"id": "serpstat.google.keywords.volume", "kind": "data", "method": "POST
 ACTION = {"id": "x.tweet.create", "kind": "action", "method": "POST", "name": "Post a tweet", "cost": {"usd": 0.01}}
 READ_GET = {"id": "scrape.x.profile", "kind": "data", "method": "GET", "name": "Profile", "cost": {"usd": 0.002}}
 DELETE = {"id": "odd.data.remove", "kind": "data", "method": "DELETE", "name": "Odd"}
-TOOLS = {entry["id"]: entry for entry in (DATA, ACTION, READ_GET, DELETE)}
+# The example request is a list of one item, as DataForSEO tools have it in treg's catalogue.
+POST_LIST = {"id": "dataforseo.google.domain.ranked_keywords", "kind": "data", "method": "POST",
+             "name": "Ranked keywords", "cost": {"usd": 0.001},
+             "test_request": {"body": [{"target": "moz.com", "location_code": 2840, "language_code": "en", "limit": 2}]}}
+POST_OBJECT = {"id": "moz.backlinks.list", "kind": "data", "method": "POST", "name": "Backlinks",
+               "cost": {"usd": 0.002}, "test_request": {"body": {"target": "moz.com"}}}
+TOOLS = {entry["id"]: entry for entry in (DATA, ACTION, READ_GET, DELETE, POST_LIST, POST_OBJECT)}
 
 
 class FakeClient:
@@ -239,6 +245,30 @@ class CeilingTest(Base):
         self.assertEqual([call.ceiling for call in self.client.calls], [0.05, 0.25])
 
 
+class RequestBodyTest(unittest.TestCase):
+    """Requirement A's one rule alone: the inputs one lookup sends, in the shape the tool takes."""
+
+    def test_the_body_is_the_shape_the_tool_takes(self):
+        cases = (
+            ("GET with an object", READ_GET, {"q": "x"}, {"q": "x"}),
+            ("GET with a list is refused", READ_GET, [{"q": "x"}], operations.GET_TAKES_AN_OBJECT),
+            ("POST whose example is a list, with an object", POST_LIST, {"target": "moz.com"}, [{"target": "moz.com"}]),
+            ("POST whose example is a list, with a list", POST_LIST, [{"target": "moz.com"}], [{"target": "moz.com"}]),
+            ("POST whose example is a list, with absent params", POST_LIST, None, [{}]),
+            ("POST whose example is an object", POST_OBJECT, {"target": "moz.com"}, {"target": "moz.com"}),
+            ("POST with no test_request", DATA, {"keywords": ["seo"]}, {"keywords": ["seo"]}),
+        )
+        for label, entry, params, expected in cases:
+            with self.subTest(label):
+                if isinstance(expected, str):
+                    with self.assertRaises(DomainError) as caught:
+                        operations._request_body(entry, params)
+                    self.assertEqual((caught.exception.code, caught.exception.message),
+                                     ("validation_error", expected))
+                else:
+                    self.assertEqual(operations._request_body(entry, params), expected)
+
+
 class LookupTest(Base):
     def setUp(self):
         super().setUp()
@@ -257,6 +287,18 @@ class LookupTest(Base):
         self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.9})
         self.assertEqual([call.ceiling for call in self.client.calls], [0.01, 0.10])
         self.assertEqual(self.client.calls[0].method, "GET")
+
+    def test_a_lookup_sends_the_inputs_in_the_shape_the_tools_example_request_shows(self):
+        self.invoke(operations.LOOKUP, {"tool_id": POST_LIST["id"], "params": {"target": "moz.com"}})
+        self.invoke(operations.LOOKUP, {"tool_id": POST_OBJECT["id"], "params": {"target": "moz.com"}})
+        self.assertEqual([call.params for call in self.client.calls],
+                         [[{"target": "moz.com"}], {"target": "moz.com"}])
+
+    def test_a_get_tool_given_a_list_is_refused_and_nothing_is_sent(self):
+        error = self.refused("validation_error", self.invoke, operations.LOOKUP,
+                             {"tool_id": READ_GET["id"], "params": [{"q": "x"}]})
+        self.assertEqual(error.message, operations.GET_TAKES_AN_OBJECT)
+        self.assertEqual(self.client.calls, [])
 
     def test_an_action_or_an_unusual_method_never_reaches_treg(self):
         for tool_id in (ACTION["id"], DELETE["id"]):
@@ -372,6 +414,11 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((get.path, get.query), ("/call/a.b", "q=x+y&tags=a&tags=b&deep=true"))
         self.assertEqual(get.headers, {"X-Treg-Token": KEY, "X-Treg-Route-Max-Cost": "0.1"})
         self.assertEqual((post.body, post.headers["X-Treg-Route-Max-Cost"]), ({"q": "x"}, "0.05"))
+
+    def test_an_empty_list_body_is_sent_as_a_list(self):
+        self.answers = [Answer(200, {}, {})]
+        self.client.call("a.b", "POST", [], key=KEY, ceiling_usd=0.1)
+        self.assertEqual(self.sent[0].body, [])
 
     def test_the_catalog_is_read_without_the_key(self):
         self.answers = [Answer(200, {}, {"endpoint": {"id": "a.b", "kind": "data"}}), Answer(404, {}, {"detail": {}}),

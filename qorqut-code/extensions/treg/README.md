@@ -22,7 +22,8 @@ nothing.
 
 - `treg_search` finds tools in treg's catalog. Free, no key.
 - `treg_tool_get` shows one tool's inputs and price. Free, no key.
-- `treg_lookup` runs one lookup with the owner's key and returns its answer and what it cost.
+- `treg_lookup` runs one lookup with the owner's key and returns its answer and what it cost. A tool whose example
+  request in treg's catalogue is a list gets the inputs as a one-item list.
 - `treg_balance` reports the owner's remaining balance.
 
 Under the contract a tool of an extension reaches an agent only while the extension is `ready` and switched on for that

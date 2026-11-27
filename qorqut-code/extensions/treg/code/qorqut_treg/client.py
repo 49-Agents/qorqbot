@@ -123,7 +123,8 @@ class TregClient:
         path = "/call/" + quote(tool_id, safe="")
         if method == "GET":
             return self.send("GET", path, query=query_string(params), headers=headers, timeout=CALL_TIMEOUT, limit=CALL_LIMIT)
-        return self.send(method, path, body=params or {}, headers=headers, timeout=CALL_TIMEOUT, limit=CALL_LIMIT)
+        return self.send(method, path, body={} if params is None else params, headers=headers, timeout=CALL_TIMEOUT,
+                         limit=CALL_LIMIT)
 
     def account(self, key):
         """``{"org_id", "org"}`` of the team this key spends from. A refused key raises ``invalid_key``."""

@@ -41,8 +41,9 @@ MAX_RESULT_BYTES = 200 * 1024       # what one lookup may put in an agent's cont
 PREVIEW_CHARACTERS = 20_000
 MAX_INPUT_BYTES = 24 * 1024
 MAX_EXAMPLE_CHARACTERS = 4_000
-DOOR_INPUT = ("The paid-lookup door takes a tool_id as a non-empty string, params as an object or absent, and "
+DOOR_INPUT = ("The paid-lookup door takes a tool_id as a non-empty string, params as an object, a list or absent, and "
               "max_cost_usd as a number above 0 or absent.")
+GET_TAKES_AN_OBJECT = ("This treg tool is read with GET and takes its inputs as an object, not a list.")
 # The record of lookups another extension bought through the paid-lookup door, declared by ``tables()``.
 CALLS_TABLE = "treg_calls"
 CALLS_STATEMENTS = (f"CREATE TABLE {CALLS_TABLE} (id TEXT PRIMARY KEY NOT NULL, at TEXT NOT NULL, "
@@ -119,11 +120,26 @@ def _door_input(tool_id, params, max_cost_usd):
     """Refuse a paid-lookup request its caller's schema did not check, with one fixed sentence."""
     if not isinstance(tool_id, str) or not tool_id:
         raise DomainError("validation_error", DOOR_INPUT)
-    if params is not None and not isinstance(params, Mapping):
+    if params is not None and not isinstance(params, (Mapping, list)):
         raise DomainError("validation_error", DOOR_INPUT)
     if max_cost_usd is not None and (isinstance(max_cost_usd, bool) or not isinstance(max_cost_usd, (int, float))
                                      or not max_cost_usd > 0):
         raise DomainError("validation_error", DOOR_INPUT)
+
+
+def _request_body(entry, params):
+    """What one lookup sends as the tool's inputs: an object for a tool read with GET (a list is refused), a list as it
+    is, and for a tool whose example request in the catalogue is a list, the one object as that list's one item."""
+    params = {} if params is None else params
+    if str(entry.get("method") or "").upper() == "GET":
+        if isinstance(params, list):
+            raise DomainError("validation_error", GET_TAKES_AN_OBJECT)
+        return params
+    if isinstance(params, list):
+        return params
+    example = entry.get("test_request")
+    example_body = example.get("body") if isinstance(example, Mapping) else None
+    return [params] if isinstance(example_body, list) else params
 
 
 def refusal(answer):
@@ -243,7 +259,7 @@ class TregOperations:
         """The one path a lookup takes: the catalog label check, the key, the ceiling and the call.
         Answers ``(tool_id, ceiling, answer)``. ``attempted``, given by the paid-lookup door, is filled just before the
         request so a call that was tried and not answered can be recorded."""
-        params = plain(params or {})                        # the engine may hand over frozen values
+        params = plain({} if params is None else params)     # absent inputs are an empty object; frozen values become fresh
         if len(json.dumps(params, default=str)) > MAX_PARAMS_BYTES:
             raise DomainError("validation_error", "params is too large for one lookup")
         key = self.key()
@@ -251,10 +267,11 @@ class TregOperations:
         if not runs_here(entry):
             raise DomainError("forbidden", f"treg labels {tool_id} as \"{entry.get('kind')}\", not a lookup. treg_lookup runs "
                                            "lookups only; ask the owner if this action is needed.")
+        body = _request_body(entry, params)
         ceiling = min(self.ceiling(), max_cost_usd or settings.MAX_CEILING_USD)
         if attempted is not None:
             attempted.update(tool_id=tool_id, ceiling=ceiling, sent=True)
-        answer = self.extension.client.call(tool_id, entry["method"].upper(), params, key=key, ceiling_usd=ceiling)
+        answer = self.extension.client.call(tool_id, entry["method"].upper(), body, key=key, ceiling_usd=ceiling)
         return tool_id, ceiling, answer
 
     def lookup(self, args):
@@ -299,8 +316,9 @@ class TregOperations:
         ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer.
 
         The door's caller is code, not an agent, so its inputs are checked here, before the key or the catalogue is
-        read: ``tool_id`` is a non-empty string, ``params`` an object or absent, and ``max_cost_usd`` a number above 0
-        or absent (``None`` means treg's ceiling). Anything else is refused and nothing is sent or recorded."""
+        read: ``tool_id`` is a non-empty string, ``params`` the tool's inputs as an object or a list (or absent), and
+        ``max_cost_usd`` a number above 0 or absent (``None`` means treg's ceiling). Anything else is refused and nothing
+        is sent or recorded."""
         _door_input(tool_id, params, max_cost_usd)
         attempted = {}
         try:
@@ -316,6 +334,7 @@ class TregOperations:
             raise DomainError("operation_unavailable", BAD_KEY)
         return {"tool_id": tool_id, "ok": answer.ok, "status": answer.status, "cost_usd": _cost_usd(answer),
                 "call_id": answer.headers.get("x-treg-call-id"), "served_by": answer.headers.get("x-treg-served-by"),
+                "upstream_failed": answer.headers.get("x-treg-upstream-failed"),
                 "refused": None if refused is None else refused,
                 "body": None if answer.truncated else answer.body, "truncated": answer.truncated}
 

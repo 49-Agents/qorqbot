@@ -34,9 +34,10 @@ KEY = "-".join(("made", "up", "treg", "key", "for", "tests"))
 DATA = {"id": "serpstat.google.keywords.volume", "kind": "data", "method": "POST", "name": "Keyword volume",
         "cost": {"usd": 0.0005}}
 ACTION = {"id": "x.tweet.create", "kind": "action", "method": "POST", "name": "Post a tweet"}
-TOOLS = {entry["id"]: entry for entry in (DATA, ACTION)}
+READ_GET = {"id": "scrape.x.profile", "kind": "data", "method": "GET", "name": "Profile", "cost": {"usd": 0.002}}
+TOOLS = {entry["id"]: entry for entry in (DATA, ACTION, READ_GET)}
 BOUGHT = {"tool_id": DATA["id"], "ok": True, "status": 200, "cost_usd": 0.0005, "call_id": "call-1",
-          "served_by": "serpstat", "refused": None, "body": {"rows": [1, 2]}, "truncated": False}
+          "served_by": "serpstat", "upstream_failed": None, "refused": None, "body": {"rows": [1, 2]}, "truncated": False}
 
 
 class Entry:
@@ -206,8 +207,8 @@ class TregPaidTest(unittest.TestCase):
     def test_a_bought_lookup_is_answered_in_full_and_recorded_without_inputs_or_answer(self):
         result = self.buy(params={"keywords": ["seo"]})
         self.assertEqual(result, {**BOUGHT, "body": {"rows": [1, 2]}})
-        self.assertEqual(set(result), {"tool_id", "ok", "status", "cost_usd", "call_id", "served_by", "refused",
-                                       "body", "truncated"})
+        self.assertEqual(set(result), {"tool_id", "ok", "status", "cost_usd", "call_id", "served_by", "upstream_failed",
+                                       "refused", "body", "truncated"})
         call = self.client.calls[0]
         self.assertEqual((call.tool_id, call.method, call.params, call.key, call.ceiling),
                          (DATA["id"], "POST", {"keywords": ["seo"]}, KEY, 0.10))
@@ -225,7 +226,7 @@ class TregPaidTest(unittest.TestCase):
     def test_the_door_checks_its_inputs_before_it_reads_the_key_or_the_catalogue(self):
         self.extension.folder.remove("setup.json")       # a key read would answer NOT_SET_UP instead
         for kwargs in ({"max_cost_usd": 0}, {"max_cost_usd": -0.01}, {"max_cost_usd": "0.05"},
-                       {"max_cost_usd": True}, {"tool_id": ""}, {"tool_id": 5}, {"params": []}, {"params": "x"}):
+                       {"max_cost_usd": True}, {"tool_id": ""}, {"tool_id": 5}, {"params": "x"}):
             with self.subTest(kwargs):
                 with self.assertRaises(DomainError) as caught:
                     self.buy(**kwargs)
@@ -236,6 +237,37 @@ class TregPaidTest(unittest.TestCase):
         with self.assertRaises(DomainError) as caught:
             self.buy()
         self.assertEqual(caught.exception.message, operations.NOT_SET_UP)
+
+    def test_the_input_check_takes_an_object_a_list_or_nothing_and_refuses_text(self):
+        for params in ({}, [], [{"keywords": ["seo"]}], None):
+            operations._door_input(DATA["id"], params, None)
+        for params in ("x", 5, True):
+            with self.assertRaises(DomainError) as caught:
+                operations._door_input(DATA["id"], params, None)
+            self.assertEqual((caught.exception.code, caught.exception.message),
+                             ("validation_error", operations.DOOR_INPUT))
+
+    def test_a_list_is_sent_as_it_is_and_the_call_is_recorded(self):
+        sent = [{"keywords": ["seo"], "location_code": 2840}]
+        self.buy(params=sent)
+        self.assertEqual(self.client.calls[0].params, sent)
+        [row] = self.database.rows()
+        self.assertEqual((row["tool_id"], row["status"]), (DATA["id"], 200))
+
+    def test_a_list_on_a_get_tool_is_refused_and_nothing_is_sent_or_recorded(self):
+        with self.assertRaises(DomainError) as caught:
+            self.buy(tool_id=READ_GET["id"], params=[{"q": "x"}])
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         ("validation_error", operations.GET_TAKES_AN_OBJECT))
+        self.assertEqual((self.client.calls, self.database.rows()), ([], []))
+
+    def test_the_answer_names_an_upstream_failure_with_the_headers_text_or_none(self):
+        self.assertIsNone(self.buy()["upstream_failed"])
+        self.client.answer = Answer(200, {"x-treg-cost-micro": "500",
+                                          "x-treg-upstream-failed": "tasks.0.status_code=40501"}, {"tasks": []})
+        self.assertEqual(self.buy()["upstream_failed"], "tasks.0.status_code=40501")
+        # treg_lookup's own result is unchanged.
+        self.assertNotIn("upstream_failed", self.extension.operations.lookup({"tool_id": DATA["id"], "params": {}}))
 
     def test_the_ceiling_is_the_lower_of_tregs_and_the_callers(self):
         self.extension.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')

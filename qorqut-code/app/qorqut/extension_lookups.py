@@ -40,13 +40,16 @@ class PaidLookups:
         return self
 
     def buy(self, context, *, extension, tool_id, params, max_cost_usd=None) -> dict:
-        """Buy one lookup for the extension ``extension``, as the agent in ``context`` and under the provider's ceiling.
+        """Buy one lookup for the extension ``extension``, as the agent in ``context`` and under the provider's ceiling:
+        ``params`` is the tool's inputs as an object or a list.
 
         Refuses with ``forbidden`` when ``extension`` is not a loaded contract extension that is ``ready`` and names the
         provider in ``requires.extensions``; with ``operation_unavailable`` when no provider is installed or it is not
         ``ready``. Otherwise answers what the provider answers: ``tool_id``, ``ok``, ``status``, ``cost_usd``,
-        ``call_id``, ``served_by``, ``refused`` (``None``, ``"over_ceiling"``, ``"no_funds"`` or ``"other"``),
-        ``body`` (the whole answer, or ``None`` when it was larger than the client read) and ``truncated``."""
+        ``call_id``, ``served_by``, ``upstream_failed`` (the provider's own report that it refused the request, for
+        example ``"tasks.0.status_code=40501"``, or ``None``), ``refused`` (``None``, ``"over_ceiling"``, ``"no_funds"``
+        or ``"other"``), ``body`` (the whole answer, or ``None`` when it was larger than the client read) and
+        ``truncated``."""
         provider_id = self._provider()
         caller = self._entry(extension)
         if (caller is None or caller.manifest is None or caller.status != "ready"
