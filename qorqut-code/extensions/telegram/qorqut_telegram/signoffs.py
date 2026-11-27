@@ -198,13 +198,12 @@ class SignoffBridge:
                     f"{dto.get('project_name') or 'Global'} · requested by {dto.get('proposer_display_name') or 'an agent'}"]
             tail = []
             schedule = dto.get("schedule") or {}
-            if schedule.get("at"):
-                # One line, in the owner's zone: Telegram never offers to change or cancel the time.
+            if dto.get("state") == "pending" and schedule.get("at"):
+                # One line, the time it runs, in the owner's zone: Telegram never offers to change or cancel it.
                 from qorqut_operations import local_time
-                when = local_time.local(schedule["at"], local_time.current_zone())
+                when = local_time.local(schedule["at"], local_time.agent_zone())
                 if when is not None:
-                    tail.append(("Scheduled for " if schedule.get("state") == "waiting" else "Ran at ")
-                                + when.strftime("%Y-%m-%d %H:%M %Z"))
+                    tail.append("Runs at " + when.strftime("%Y-%m-%d %H:%M %Z"))
             if attention.get("reason"):
                 tail.append("Why now: " + budget.clip(attention["reason"], 400))
             if attention.get("deadline"):
