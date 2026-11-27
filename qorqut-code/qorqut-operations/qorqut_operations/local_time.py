@@ -25,6 +25,9 @@ except (ValueError, ZoneInfoNotFoundError) as exc:
 # The owner's choice (Settings) comes first, then QORQUT_TIMEZONE, then UTC. It changes at runtime, so every reader asks
 # ``current_zone()``/``current_timezone()``/``current_label()`` instead of keeping a copy.
 _owner = {"name": None}
+# The last browser zone the dashboard reported. Agent-facing text ("the owner's zone") prefers it, because that is the
+# clock the owner reads; Settings > Timezone applies while no browser has been seen since the app started.
+_browser = {"name": None}
 
 
 def valid_zone(name):
@@ -65,6 +68,29 @@ def current_zone():
 
 def current_label():
     return current_timezone() + " time"
+
+
+def set_agent_timezone(name):
+    """Apply (or with None, clear) the last browser zone the dashboard reported to agent-facing text."""
+    _browser["name"] = None if name is None else valid_zone(name)
+
+
+def browser_timezone():
+    """The last browser zone reported, or None when none has been seen since the app started."""
+    return _browser["name"]
+
+
+def agent_timezone():
+    """The zone agents state a time in: the last browser zone seen, else the installation's zone."""
+    return _browser["name"] or current_timezone()
+
+
+def agent_zone():
+    return ZoneInfo(agent_timezone())
+
+
+def agent_label():
+    return agent_timezone() + " time"
 
 
 def __getattr__(name):

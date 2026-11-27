@@ -203,7 +203,7 @@ def schedule_cause(record):
 
 def scheduled_time(value):
     """A run time in the owner's zone, with its short zone name; the stored UTC text when it cannot be read."""
-    local = local_time.local(value)
+    local = local_time.local(value, local_time.agent_zone())
     return local.strftime('%Y-%m-%d %H:%M %Z') if local else str(value)
 
 

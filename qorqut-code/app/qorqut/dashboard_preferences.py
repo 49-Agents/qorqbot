@@ -205,6 +205,47 @@ def operational_timezone(runtime_directory, change=None):
     return view()
 
 
+def browser_timezone(runtime_directory, change=None):
+    """The last browser time zone the owner's dashboard reported, kept for agent-facing text only.
+
+    ``change`` is ``{'timezone': name}`` and replaces it at once; ``None`` reads it. It never replaces Settings >
+    Timezone: that zone still governs every stored date and reminder. Returns ``{'timezone'}`` where ``timezone`` is
+    the reported name, or None when no browser has reported one since the app started.
+    """
+    from qorqut.atomic_write import atomic_write
+    from qorqut_operations import local_time
+    path = Path(runtime_directory) / 'dashboard-preferences' / 'browser-timezone.json'
+
+    def view():
+        return {'timezone': local_time.browser_timezone(), 'effective': local_time.agent_timezone()}
+
+    if change is None:
+        return view()
+    if not isinstance(change, dict) or set(change) != {'timezone'}:
+        raise DomainError('validation_error', 'Supply exactly a timezone name')
+    name = local_time.valid_zone(change['timezone'])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix('.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        atomic_write(path, json.dumps({'timezone': name}).encode(), mode=0o600)
+        local_time.set_agent_timezone(name)
+    return view()
+
+
+def apply_browser_timezone(runtime_directory):
+    """At startup: apply the last browser time zone, if any. Unreadable or unknown values are ignored."""
+    from qorqut_operations import local_time
+    path = Path(runtime_directory) / 'dashboard-preferences' / 'browser-timezone.json'
+    try:
+        saved = json.loads(path.read_text())
+        local_time.set_agent_timezone(saved['timezone'])
+    except FileNotFoundError:
+        local_time.set_agent_timezone(None)
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError, DomainError):
+        logging.getLogger(__name__).warning('The saved browser timezone is not usable; agents use the owner zone')
+        local_time.set_agent_timezone(None)
+
+
 def apply_operational_timezone(runtime_directory):
     """At startup: apply the saved owner timezone, if any. An unreadable or no longer installed value is logged and ignored
     (the environment or UTC applies) rather than stopping the service."""

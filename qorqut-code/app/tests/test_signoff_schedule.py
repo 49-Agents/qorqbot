@@ -9,13 +9,16 @@ import unittest
 
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
-from qorqut_operations.contracts import InvocationContext, Principal, PolicyDecision, new_id, plain, utc_now
+from qorqut_operations.contracts import (DomainError, InvocationContext, Principal, PolicyDecision, new_id, plain,
+    utc_now)
+from qorqut_operations import local_time
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
 from qorqut_operations.signoffs.service import SignoffService
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.tasks import TaskOperations, TaskPorts
+from qorqut.agents.scheduled_work import ScheduledWork
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
 from qorqut.signoffs.ports import HostExecution, HostPeers, HostTasks, HostReferences, HostInputSources
@@ -379,6 +382,58 @@ class ScheduleFixture(unittest.TestCase):
         self.signoffs.sweep_schedule()
         outcomes = {item['id']: item['schedule']['state'] for item in self.ok('signoffs_list', {'scheduled': True})['items']}
         self.assertEqual(outcomes, {ran: 'ran', cancelled: 'cancelled', too_late: 'too_late', missed: 'expired'})
+
+    def context_of(self, identity):
+        return self.policy.context_for(identity)
+
+    def principal_of(self, identity):
+        return Principal(identity, self.kinds.get(identity, 'agent'))
+
+    def test_the_start_section_shows_this_agent_s_waiting_work_and_the_coordinator_sees_everyone_s(self):
+        self.addCleanup(local_time.set_agent_timezone, None)
+        local_time.set_agent_timezone('America/Puerto_Rico')
+        proposer = self.add_agent()
+        other = self.add_agent()
+        coordinator = self.add_agent('ordubashy', coordinator=True)
+        soon = plain(self.rename(run_at=self.at(60), as_principal=proposer).data)['signoff']
+        late = plain(self.rename(run_at=self.at(180), as_principal=proposer).data)['signoff']
+        plain(self.rename(run_at=self.at(90), as_principal=other).data)
+        section = ScheduledWork(NS(application=self.app)).startup(self.principal_of(proposer),
+                                                                 self.context_of(proposer))
+        lines = section.splitlines()
+        self.assertEqual(lines[0], 'SCHEDULED WORK WAITING (times in America/Puerto_Rico time):')
+        # Own work only, soonest first, each with its local time and its waiting state.
+        self.assertEqual(len(lines), 4)
+        self.assertIn(self.at(60).split('T')[0], lines[1])
+        self.assertIn('approved, runs at its time', lines[1])
+        self.assertIn(self.at(180).split('T')[0], lines[2])
+        self.assertIn('Tasks Update', lines[1])
+        self.assertNotIn('proposed by', section)
+        # The coordinator sees every agent's waiting work, marked as another agent's.
+        everyone = ScheduledWork(NS(application=self.app)).startup(self.principal_of(coordinator),
+                                                                   self.context_of(coordinator))
+        self.assertEqual(len(everyone.splitlines()), 5)
+        self.assertIn('proposed by', everyone)
+        for identity in (soon['id'], late['id']):
+            self.assertEqual(self.cancel(identity, as_principal=proposer).status, 'ok')
+        self.assertEqual(ScheduledWork(NS(application=self.app)).startup(self.principal_of(proposer),
+                                                                        self.context_of(proposer)), '')
+
+    def test_the_app_keeps_the_last_browser_zone_for_agent_text(self):
+        from qorqut.dashboard_preferences import apply_browser_timezone, browser_timezone
+        self.addCleanup(local_time.set_agent_timezone, None)
+        runtime = self.root / 'runtime'
+        self.assertEqual(browser_timezone(runtime), {'timezone': None, 'effective': local_time.current_timezone()})
+        self.assertEqual(browser_timezone(runtime, {'timezone': 'Europe/Berlin'})['timezone'], 'Europe/Berlin')
+        self.assertEqual(local_time.agent_label(), 'Europe/Berlin time')
+        # A restart keeps the last zone the browser reported.
+        local_time.set_agent_timezone(None)
+        apply_browser_timezone(runtime)
+        self.assertEqual(local_time.agent_label(), 'Europe/Berlin time')
+        with self.assertRaises(DomainError):
+            browser_timezone(runtime, {'timezone': 'Nowhere/Nope'})
+        # Settings > Timezone still governs stored dates: the agent zone is a separate value.
+        self.assertNotEqual(local_time.current_timezone(), 'Europe/Berlin')
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'

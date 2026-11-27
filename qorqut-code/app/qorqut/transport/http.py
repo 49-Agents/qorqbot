@@ -607,6 +607,24 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            if parts == ["root", "browser-timezone"] and request.method in {"GET", "POST"}:
+                # The dashboard reports the browser's zone on load. It is the clock the owner reads, so agent-facing
+                # text states times in it; Settings > Timezone still governs stored dates and reminders.
+                if request.headers.get("authorization") is not None:
+                    raise DomainError("forbidden", "The timezone is for the owner's dashboard")
+                from qorqut.dashboard_preferences import browser_timezone
+                body = await read_json(request, limit=4096) if request.method == "POST" else None
+                if body is not None and not isinstance(body, dict):
+                    raise DomainError("validation_error", "The timezone must be an object")
+                if body is not None:
+                    with self.runtime.database.read() as uow:
+                        installation = uow.repository("installation").get("service")
+                    if not installation or installation["owner_principal_id"] != actor.principal.id:
+                        raise DomainError("forbidden", "Only the installation owner reports the browser timezone")
+                data = await anyio.to_thread.run_sync(partial(browser_timezone, self.runtime.paths.runtime, body))
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
             if parts == ["root", "display-preferences"] and request.method == "GET":
                 # Theme, text size and desktop alerts the coordinator set for the owner (``settings_set``). Read only: a
                 # browser applies them to its own stored choice; the owner's own changes stay in the browser.

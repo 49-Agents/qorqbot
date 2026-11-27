@@ -407,8 +407,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     exact composition (``build_runtime`` validates it against the selected target). Nothing here starts a service,
     takes ownership or admits a mutation."""
     root, workspace = paths.operations, Path(workspace).resolve()
-    from qorqut.dashboard_preferences import apply_operational_timezone
+    from qorqut.dashboard_preferences import apply_browser_timezone, apply_operational_timezone
     apply_operational_timezone(paths.runtime)      # the owner's saved timezone, before anything reads the clock
+    apply_browser_timezone(paths.runtime)          # the last browser zone the dashboard reported, for agent text
     from qorqut.agents.terminal_control import validate_package as validate_terminal_package
     from qorqut.bootstrap.email_guidance import validate_package as validate_email_guidance_package
     core_validators = {"agent-terminal-control": validate_terminal_package, "email-management": validate_email_guidance_package}
@@ -638,8 +639,10 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     from qorqut.owner_bootstrap import OwnerSessionBootstrap
     runtime.owner_bootstrap = OwnerSessionBootstrap(domains.documents, paths).register(registry)
     from qorqut.agents.activity import AgentActivity
+    from qorqut.agents.scheduled_work import ScheduledWork
     runtime.activity = AgentActivity(runtime).register()
     resolver.activity = runtime.activity
+    resolver.scheduled_work = ScheduledWork(runtime)
     from qorqut.agents.checkpoints import AgentCheckpoints
     runtime.checkpoints = AgentCheckpoints(runtime)
     from qorqut.agents.attention import register_attention
