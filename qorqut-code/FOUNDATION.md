@@ -30,8 +30,9 @@ JSON values are defensively copied/frozen, not references to caller-owned dicts.
   construct this from authenticated registrations. None of these authority facts
   are supplied by an operation argument or trusted because they appeared in JSON.
 - `InvocationOptions`: `expected_revision`, `idempotency_key`, `project_id`,
-  `review_project_id`, `supersedes_signoff_id`, and
-  `expected_superseded_status_revision`. The last two must appear together.
+  `review_project_id`, `supersedes_signoff_id`,
+  `expected_superseded_status_revision`, and `run_at` (the time the call runs,
+  outside the approved payload). The two superseded fields must appear together.
   Review context chooses a queue, never grants target scope.
 - `ResourceRef(resource_type, resource_id, project_id=None, namespace=None)`;
   `ExpectedTarget(resource, revision=None, content_hash=None, exists=True)`.
