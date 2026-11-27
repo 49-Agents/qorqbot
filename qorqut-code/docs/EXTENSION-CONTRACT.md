@@ -528,7 +528,7 @@ files hold, it reports a problem and never fails.
 | Piece | State on `dev` |
 | --- | --- |
 | Code loaded at start through the `Extension` declaration | Exists |
-| Built-in and dormant, set up by asking Ordubashy | Exists for WhatsApp only, written for it alone |
+| Built-in and dormant, set up by asking Ordubashy | Exists: for WhatsApp, written for it alone, and for treg under this contract |
 | Installer for a stopped installation (adds code, tables and the plugin text) | Exists; accepts two extensions by name, terminal only |
 | Removing an extension | Exists for a downloadable extension under this contract. Not for today's extensions |
 | App update on an installation with a downloaded extension | Goes ahead for an extension under this contract: one that no longer fits shows as `unsupported` and keeps its folder and data. Still refused for the two of today's extensions that are installed from a bundle file |
@@ -536,15 +536,15 @@ files hold, it reports a problem and never fails.
 | Finding extension folders at start, with a status for each | Exists for folders that hold an `extension.yaml`. Index entries with no folder show as `not_installed`, or `unsupported` |
 | The plugin part copied into the agentic layer, kept in its history | Exists |
 | On and off per agent, with the session restart | Exists; switched by the owner or by Ordubashy |
-| The code part of an extension loaded from its folder | Exists for tools, services, the set-up handler and tables. A code part that uses any other part of the declaration is refused until that is built |
+| The code part of an extension loaded from its folder | Exists for tools, services, the set-up handler and tables; treg uses the tools, the key set-up and its private folder. A code part that uses any other part of the declaration is refused until that is built |
 | Packages an extension brings | Exist: judged against the running Qorqbot, unpacked at install, one version across extensions. Not tried yet with a real download on a running installation, nor on a Mac or Windows disk |
 | Tables of an extension's own | Exist: declared by the code, made at a start or before a staged folder is moved in, recorded in the database, read wherever the database is opened (start, upgrade, app update, recovery), kept over a removal. Not built: deleting them, which waits for the owner's decision; changing or dropping a table in an update, which the contract forbids |
 | Skill discovery line and the skill-read gate | Exist |
 | Approved Learning Applier proposals being applied | To build; nothing is applied today |
 | The manifest and the generated files | The manifest is read and checked. The agentic-layer package manifest is generated, the Connections card is drawn from it, and the bundle and the index entry are built from the folder |
 | The `extensions_*` tools | Exist: list, set-up, switch, install and remove. The owner's Install, Update and Remove are on the Connections card |
-| The Connections card drawn from the manifest | Exists for the set-up kinds `none` and `key`; `sign-in` and `pairing` are to build. Three of today's extensions are still written into the screen by hand |
-| One private folder per extension | Exists for extensions under this contract; each of today's extensions picks its own files |
+| The Connections card drawn from the manifest | Exists for the set-up kinds `none` and `key`; `sign-in` and `pairing` are to build. Two of today's extensions, OpenRouter and WhatsApp, are still written into the screen by hand; treg's card is drawn from its manifest |
+| One private folder per extension | Exists for extensions under this contract; treg keeps its key set-up and its lookup ceiling there. Each of today's extensions picks its own files |
 | Hooks and nudges list | Exists for extensions. Qorqbot's own points, about thirty, are still written separately |
 | Record types | Exist. A record is a Task of the type's base with `record_type` set and its extra values as custom fields. The Type editor, the CRM row form, `tasks_create`, `tasks_update` and `crm_entries_add` take it, and `tasks_list` filters by it. No table |
 | The index of downloadable extensions | Qorqbot reads the file next to the app, and a tool writes it from the extension folders and their bundles. No release step runs that tool yet, so no release carries an index |
@@ -556,19 +556,20 @@ Bringing these under the contract is a separate job.
 
 | Extension | Difference |
 | --- | --- |
-| All | No manifest. Each is named by hand in up to thirteen core files |
+| All but treg | No manifest. Each is named by hand in up to thirteen core files |
+| treg | Under this contract since 27 November 2026: one built-in folder with a manifest, a plugin part and `code/`, found at start. Its tools reach no agent before it is set up, which is accepted ([section 15](#15-decisions-and-open-points)) |
 | All with agent text | The text is kept away from the code, in `qorqut-agentic/.../source-instructions/<name>` |
-| treg, OpenRouter | The key can be set by Ordubashy through Global Settings, where agents can read it. Each keeps its own copy of the key-saving code |
-| treg, OpenRouter, Google Calendar | No plugin part: agents learn them from tool descriptions alone |
+| OpenRouter | The key can be set by Ordubashy through Global Settings, where agents can read it. It keeps its own copy of the key-saving code |
+| OpenRouter, Google Calendar | No plugin part: agents learn them from tool descriptions alone |
 | WhatsApp | Its own set-up tool, card code and launcher step. Reading goes through a tool server attached to Ordubashy |
 | Telegram | Set up from a terminal. Its skill ships, and no default role selects it |
 | Fastmail, Telegram | Installed from a terminal with a bundle file |
-| All public ones | The folders are in the main repository, under `qorqut-code/extensions/<id>` and, for Fastmail, `extensions/qorqut-fastmail`; there is no extensions repository. The code package sits directly in the folder, not under `code/`. Their tests are in `qorqut-code/app/tests/` |
+| All public ones but treg | The folders are in the main repository, under `qorqut-code/extensions/<id>` and, for Fastmail, `extensions/qorqut-fastmail`; there is no extensions repository. The code package sits directly in the folder, not under `code/`. Their tests are in `qorqut-code/app/tests/` |
 | Paper, content creation | Outside this publication repository; installed by hand |
 
 ## 15. Decisions and open points
 
-All dates are 26 November 2026.
+All dates are 26 November 2026 unless a heading gives its own.
 
 **Decided by the owner**
 
@@ -641,6 +642,26 @@ The owner's word changes any of these.
 13. The plural of a record type is carried for agents. The dashboard has no new list by type.
 14. The list and the Connections card drawn from the manifest show extensions under this contract only. Today's
     extensions keep their own cards until they are brought under it.
+
+**Written by the builder and not ruled by the owner, 27 November 2026**
+
+1. treg's tools reach no agent before it is set up. Under the contract Qorqbot gives an extension's tools only while it is
+   `ready`, so `treg_search` and `treg_tool_get` no longer work without a key. The builder accepted this rather than add a
+   way round it.
+2. treg's lookup ceiling moved from its selection entry in the installation configuration to the optional file
+   `settings.json` in treg's private folder (`{"lookup_ceiling_usd": 0.25}`). The rules are the same: 0.10 US dollars by
+   default, at most 1.00, an agent can only lower it for one call. The file is read when a call needs it, never at start;
+   a missing file means the default and a file that cannot be read or holds a value outside the rules is refused with one
+   fixed sentence at the call.
+3. An installation made before treg came under the contract is carried over by its launcher. The key in `config/treg-key`
+   becomes the set-up's saved value in treg's private folder, an own ceiling in the old selection entry becomes
+   `settings.json` there, and then the old entry in `config/extensions.json` and the key file are removed. The new files are
+   written first and keep the private-file rules (folders 0700, files 0600); the old key file is removed only after them. No
+   key is printed, logged or put into an error. The installation starts and updates without being refused for treg; treg
+   shows as `ready` when a key was there and `not_set_up` otherwise, and nobody sets it up again. The old `qorqut_treg`
+   package of that download does not stay importable in place of the folder's code: an update replaces the runtime and its
+   Python environment, and the new environment carries no treg package. The `qorqut_treg` name an old configuration entry
+   uses is accepted by the update step only so that such an installation can update.
 
 **Not decided**
 

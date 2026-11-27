@@ -1,0 +1,18 @@
+contract: 1
+id: treg
+name: treg
+summary: Agents look up live data when a task needs it, through one treg key and thousands of outside lookup tools, each paid from the owner's balance. Tools that post, send or buy are refused.
+version: 1.0.0
+delivery: built-in
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+code:
+  factory: qorqut_treg.extension:create
+setup:
+  kind: key
+  fields:
+    - {id: key, label: treg key, secret: true}
+agents:
+  allowed: [ordubashy, global-worker]
+  on_after_setup: [ordubashy, global-worker]

@@ -597,6 +597,8 @@ class ExtensionRegistry:
         self._lingering: dict[str, str] = {}
         # Extensions whose id names a layer package that was not made from them: that package is not theirs to route.
         self._foreign: set[str] = set()
+        # The ids ``sync`` recorded for the first time in this process (``recorded_now``).
+        self._recorded: list[str] = []
         self._subscribers = []
         self._pending = threading.local()
         if changes is not None:
@@ -621,6 +623,13 @@ class ExtensionRegistry:
         """The ``SetupHandler`` of a loaded extension (asked for after ``install``), or None."""
         item = self.code.get(ext_id)
         return item.extension.setup_handler() if item is not None else None
+
+    def recorded_now(self):
+        """The ids ``sync`` recorded for the first time in this process, in the order it recorded them.
+
+        A start uses them to write the status each set-up reports for a private folder that already holds one
+        (``ExtensionSetups.kept_new``), as an install that finds a kept folder does."""
+        return tuple(self._recorded)
 
     def refuse_code(self, ext_id, finding, *, stray=()):
         """Refuse a loaded code part at start: it is no longer loaded, its folder is taken off the import path, and it
@@ -906,6 +915,7 @@ class ExtensionRegistry:
         is in effect now."""
         self.database, self.layer = database, layer
         self._refusals, self._lingering, self._foreign = {}, {}, set()
+        self._recorded = []
         with database.read() as uow:
             rows = self._rows(uow.connection)
         before = {ext_id: (tuple(row["in_effect_json"]), row["package_revision"]) for ext_id, row in rows.items()}
@@ -984,6 +994,7 @@ class ExtensionRegistry:
             return None
         with self.database.transaction() as uow:
             if row is None:
+                self._recorded.append(item.id)
                 uow.repository(TABLE).insert({"id": item.id, "status": "not_set_up", "note": None, "switches_json": {},
                                               "in_effect_json": [], **recorded})
                 if manifest.setup_kind == "none":

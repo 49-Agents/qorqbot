@@ -7,7 +7,7 @@ let chromium;
 try { ({chromium} = require('playwright')); } catch (_) { /* optional local browser test dependency */ }
 const available = !!chromium && fs.existsSync(chromium.executablePath());
 
-test('Connections renders browser readiness and the extensions, with treg set up by a key', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+test('Connections renders browser readiness and the extensions, with treg set up by a key on its contract card', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
   const browser = await chromium.launch({headless: true});
   try {
     const page = await browser.newPage({viewport: {width: 1120, height: 900}});
@@ -19,11 +19,18 @@ test('Connections renders browser readiness and the extensions, with treg set up
       window.coreData = value => value;
       window.browserState = {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: false, state: 'missing',
         explanation: 'The browser hasn’t been set up yet. Press Retry setup.', agents: [{name: 'Ordubashy', connected: false}]};
-      window.tregStatus = 'not_set_up';
+      window.treg = {status: 'not_set_up', note: null};
       window.sent = [];
+      // treg follows the extension contract: one card drawn from its entry, its key typed on that card.
+      window.tregEntry = () => ({id: 'treg', kind: 'contract', name: 'treg',
+        summary: 'Agents look up live data when a task needs it, through one treg key.', version: '1.0.0', delivery: 'built-in',
+        status: window.treg.status, note: window.treg.note, can_set_up: true, restarting: false, result: null, failed: false,
+        setup: {kind: 'key', fields: [{id: 'key', label: 'treg key', secret: true}]},
+        agents: [{agent_id: 'a1', name: 'Ordubashy', role: 'ordubashy', on: true, in_effect: window.treg.status === 'ready'}],
+        offers: []});
       window.api = async url => url === '/root/browser-setup' ? window.browserState : url === '/root/browser-accounts' ? {sites: []} :
         {platform: 'linux', clients: [],
-          connectors: [{id: 'treg', kind: 'extension', status: window.tregStatus}, {id: 'whatsapp', kind: 'extension', status: 'not_installed'}]};
+          connectors: [window.tregEntry(), {id: 'whatsapp', kind: 'extension', status: 'not_installed'}]};
       window.post = async (url, body) => {
         window.sent.push({url, body});
         if (url === '/root/browser-setup' && body.action === 'retry') {
@@ -31,14 +38,15 @@ test('Connections renders browser readiness and the extensions, with treg set up
             agents: [{name: 'Ordubashy', connected: true}]};
           return window.browserState;
         }
-        if (url === '/root/extensions/treg/key') {
-          if (body.key === 'refused-by-treg-0000') throw new Error('treg did not accept this key');
-          window.tregStatus = body.key === null ? 'not_set_up' : 'connected';
-          return {status: window.tregStatus};
+        if (url === '/root/connections/treg') {
+          if (body.values.key === 'refused-by-treg-0000') throw new Error('treg did not accept this key.');
+          window.treg = {status: 'ready', note: null};
+          return window.tregEntry();
         }
         return window.api(url);
       };
     });
+    await page.addScriptTag({path: path.join(__dirname, '../js/extension-cards.js')});
     await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
     await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
     await assert.doesNotReject(() => page.locator('[data-cx-browser-status]').getByText('Setup needed').waitFor());
@@ -49,19 +57,21 @@ test('Connections renders browser readiness and the extensions, with treg set up
     assert.equal(await page.locator('[data-cx-browser] [data-cx-action]').count(), 0);
     await page.locator('[data-cx-browser-retry]').click();
     await page.locator('[data-cx-browser-status]').getByText('Ready').waitFor();
-    // The treg key: the field opens from Add key, a refused key stays in the open field with the reason, a good one connects.
+    // treg's key: the form opens from Set up, a refused key stays in the open form with the reason, a good one makes it ready.
     const tregCard = page.locator('[data-cx-card="treg"]');
-    assert.equal(await tregCard.locator('[data-cx-key]').isVisible(), false);
-    await tregCard.getByRole('button', {name: 'Add key'}).click();
+    assert.equal(await tregCard.locator('[data-ext-form]').count(), 1);
+    assert.equal(await tregCard.locator('[data-ext-form]').isVisible(), false);
+    await tregCard.getByRole('button', {name: 'Set up'}).click();
     await tregCard.locator('input[name="key"]').fill('refused-by-treg-0000');
-    await tregCard.getByRole('button', {name: 'Save key'}).click();
-    await tregCard.locator('[data-cx-key-error]').getByText('treg did not accept this key').waitFor();
+    await tregCard.getByRole('button', {name: 'Save', exact: true}).click();
+    await tregCard.locator('[data-ext-error]').getByText('treg did not accept this key.').waitFor();
     assert.equal(await tregCard.locator('.cx-status').textContent(), 'Not set up');
     await tregCard.locator('input[name="key"]').fill('  made-up-treg-key-for-tests  ');
-    await tregCard.getByRole('button', {name: 'Save key'}).click();
-    await tregCard.locator('.cx-status').getByText('Connected').waitFor();
-    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), {url: '/root/extensions/treg/key', body: {key: 'made-up-treg-key-for-tests'}});
-    assert.equal(await tregCard.locator('input[name="key"]').inputValue(), '', 'a saved key is never shown again');
+    await tregCard.getByRole('button', {name: 'Save', exact: true}).click();
+    await tregCard.locator('.cx-status').getByText('Ready').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)),
+      {url: '/root/connections/treg', body: {action: 'accept', values: {key: 'made-up-treg-key-for-tests'}}});
+    assert.equal(await tregCard.locator('[data-ext-form]').count(), 0, 'a ready key set-up keeps no form');
     assert.equal(await page.locator('[data-cx-card="whatsapp"] [data-cx-action]').count(), 0);
     assert.equal(await page.locator('[data-cx-browser]').evaluate(element => element.scrollWidth <= element.clientWidth), true);
     if (process.env.CONNECTIONS_SCREENSHOT_DIR)

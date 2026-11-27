@@ -26,9 +26,12 @@ Chrome (`instance/operations/.runtime/chrome/`) stays in place; a release that
 pins a newer Chrome downloads it after the next start.
 
 The first updater supports unchanged database schemas and unchanged managed
-instruction contents with core, the bundled Google Calendar provider and the
-bundled treg, OpenRouter and WhatsApp extensions. An installation that does
-not have WhatsApp yet adopts it once at the next start. A
+instruction contents with core, the bundled Google Calendar provider, the
+OpenRouter and WhatsApp extensions and the built-in treg extension folder. An
+installation that still selects the earlier treg is carried over at its first
+start: its key and ceiling move into treg's private folder and the old entry
+and key file are removed. An installation that does not have WhatsApp yet adopts
+it once at the next start. A
 read-only managed plan checks the retained binding before the new application
 can start. A new build always changes the provenance its catalogs record for packaged
 sources (commit, tree, snapshot and manifest hashes, source root) even when no

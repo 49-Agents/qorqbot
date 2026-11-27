@@ -249,7 +249,9 @@ def _profile_grants(paths, *, immutable=False):
 
 
 # ``google_calendar`` is a provider-only extension id: it is recorded with the installation selection like any other, and it
-# adds no Agentic source, package or binding (``OPTIONAL`` has no entry for it). ``treg`` and ``openrouter`` are the same: operations only.
+# adds no Agentic source, package or binding (``OPTIONAL`` has no entry for it). ``openrouter`` is the same: operations
+# only. ``treg`` is under the extension contract now and its plugin part is copied by the extension registry, not here;
+# its id stays readable so a binding made while it was still selected can be upgraded.
 SELECTION_IDS = frozenset({"content", "paper", "fastmail", "telegram", "whatsapp", "google_calendar", "treg", "openrouter", "email-management", "agent-terminal-control"})
 
 

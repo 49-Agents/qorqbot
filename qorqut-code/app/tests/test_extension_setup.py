@@ -18,7 +18,7 @@ from qorqut_operations.contracts import DomainError
 
 # Today's extensions are bundled source beside the host; they are not installed in the test environment.
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
-for name in ("whatsapp", "treg", "openrouter"):
+for name in ("whatsapp", "openrouter"):
     sys.path.insert(0, str(EXTENSIONS / name))
 
 TOKEN = "canary-token-5b1e0d"
@@ -52,9 +52,8 @@ class SetupTypesTest(unittest.TestCase):
 
     def test_todays_extensions_have_no_handler(self):
         from qorqut_openrouter.extension import create as openrouter
-        from qorqut_treg.extension import create as treg
         from qorqut_whatsapp.extension import create as whatsapp
-        for factory in (whatsapp, treg, openrouter):
+        for factory in (whatsapp, openrouter):
             extension = factory()
             self.assertIsNone(extension.setup_handler(), extension.id)
         self.assertIsNone(whatsapp().setup)       # WhatsApp's own attribute keeps its name and meaning

@@ -1,9 +1,10 @@
 """Extensions the owner sets up for their agents: what each one is and whether it is ready.
 
-Each entry is a Qorqbot extension (OpenRouter, treg, WhatsApp), set up through that extension. Extensions that follow
-the contract follow them, one entry each of kind ``contract`` (``qorqut.extension_connections``). Its tools reach the agents through
+Each entry is a Qorqbot extension written into this screen by hand (OpenRouter, WhatsApp), set up through that
+extension. Extensions that follow the contract follow them, one entry each of kind ``contract``
+(``qorqut.extension_connections``); treg is one of those, drawn from its manifest. Its tools reach the agents through
 Qorqbot, so they work for every agent client. The core never contacts these services and keeps no copy of their data; an
-extension makes its own requests (treg's are described in ``qorqut_treg``, OpenRouter's in ``qorqut_openrouter``).
+extension makes its own requests (OpenRouter's are described in ``qorqut_openrouter``).
 
 Connectors of the owner's Claude account are not listed or set up here. An agent running in Claude Code still receives
 whatever that account has connected, and ``qorqut.connector_gate`` keeps such a call from changing anything before the
@@ -18,7 +19,6 @@ import shutil
 SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 CATALOG = (
     {"id": "openrouter", "kind": "extension", "clients": ["claude-code", "codex"]},
-    {"id": "treg", "kind": "extension", "clients": ["claude-code", "codex"]},
     {"id": "whatsapp", "kind": "extension", "clients": ["claude-code", "codex"]},
 )
 HAND_WRITTEN = frozenset(entry["id"] for entry in CATALOG)
@@ -43,8 +43,9 @@ def _probe_environment(environ=None):
     return base
 
 
-# Extensions the owner turns on by saving a key; each reports its own ``status()``.
-KEYED = frozenset({"openrouter", "treg"})
+# Extensions written into this screen by hand that the owner turns on by saving a key; each reports its own
+# ``status()``. A contract extension's key is set up through its own card and its set-up handler.
+KEYED = frozenset({"openrouter"})
 
 
 def _keyed_status(runtime, identity) -> dict:

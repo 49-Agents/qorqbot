@@ -271,6 +271,10 @@ class Runtime:
             # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
             if self.extension_registry is not None:
                 self.extension_registry.sync(self.database, self.agentic_layer)
+                # A newly recorded extension whose private folder already holds a set-up reports what its set-up knows, as
+                # an install that finds a kept private folder does. Only the private folder is read; no service is asked.
+                if self.extension_setups is not None:
+                    self.extension_setups.kept_new()
                 # The worker of the extension change program, then the result of a change applied at this start to the
                 # one who asked.
                 with self.database.transaction() as uow:

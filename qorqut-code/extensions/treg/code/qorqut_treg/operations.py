@@ -1,24 +1,25 @@
 """The ``treg_*`` operations: treg's catalog of outside tools, offered through the central Qorqut MCP.
 
-Every operation is a Global read available to the configured Ordubashy and to general workers. Searching the catalog
-and reading one tool cost nothing and need no key. ``treg_lookup`` runs one tool with the owner's key and is limited
-to what treg's own catalog labels a lookup (``data``, ``routed`` or ``utility``): it reads outside data and changes
-nothing. The service, not the agent, sets treg's cost ceiling on every lookup, so no single lookup can cost more than
-the configured amount; treg refuses the call instead. A tool the catalog labels an action is refused here.
+Every operation is a Global read available to the configured Ordubashy and to general workers. ``treg_lookup`` runs one
+tool with the owner's key and is limited to what treg's own catalog labels a lookup (``data``, ``routed`` or
+``utility``): it reads outside data and changes nothing. The service, not the agent, sets treg's cost ceiling on every
+lookup, so no single lookup can cost more than the ceiling; treg refuses the call instead. A tool the catalog labels an
+action is refused here.
 
-Nothing is stored: no table, no job and no copy of a result."""
+The key comes from the set-up's saved values only (``setup.json`` in treg's private folder), read when a call needs it.
+The ceiling comes from ``settings.json`` beside it, read when a call needs it. A lookup is never stored; nothing here
+owns a table."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
-import re
 import threading
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import schema
 from qorqut_operations.application.registry import CatalogEntry
-from qorqut_operations.contracts import DomainError, PolicyDecision, plain
+from qorqut_operations.contracts import DomainError, plain
 
 from . import config as settings
 
@@ -26,7 +27,6 @@ SEARCH, TOOL_GET, LOOKUP, BALANCE = "treg_search", "treg_tool_get", "treg_lookup
 NAMES = (SEARCH, TOOL_GET, LOOKUP, BALANCE)
 EXPOSURE = frozenset({"mcp"})
 CAPABILITY = "read_global_context"      # the capability every registered global agent holds; ``access`` narrows it
-ROLES = frozenset({"ordubashy", "global-worker"})
 LOOKUP_KINDS = frozenset({"data", "routed", "utility"})
 LOOKUP_METHODS = frozenset({"GET", "POST"})
 # A catalog id is dotted lowercase words, e.g. "serpstat.google.keywords.volume".
@@ -38,8 +38,10 @@ MAX_RESULT_BYTES = 200 * 1024       # what one lookup may put in an agent's cont
 PREVIEW_CHARACTERS = 20_000
 MAX_INPUT_BYTES = 24 * 1024
 MAX_EXAMPLE_CHARACTERS = 4_000
-NOT_SET_UP = ("treg is not set up yet. The owner adds a treg key in Settings, Connectors; searching the tool list "
-              "with treg_search works without it.")
+NOT_SET_UP = ("treg is not set up yet. The owner adds the key on the treg card in Settings, Connections, or Ordubashy "
+              "hands it in with extensions_setup.")
+BAD_KEY = ("treg did not accept the saved key. The owner adds a new one on the treg card in Settings, Connections, or "
+           "Ordubashy hands it in with extensions_setup.")
 
 ARGUMENTS = {
     SEARCH: schema({"query": {"type": "string", "minLength": 1, "maxLength": 300,
@@ -128,10 +130,16 @@ class TregOperations:
             raise refusal
 
     def key(self):
-        key = settings.read_key(self.extension.instance_root)
-        if key is None:
+        """The owner's key, from the set-up's saved values only. A key treg keeps as an empty set-up is ``NOT_SET_UP``."""
+        saved = self.extension.handler.values() if self.extension.handler is not None else None
+        if saved is None:
             raise DomainError("operation_unavailable", NOT_SET_UP)
-        return key
+        # The card trims what it sends; a value typed elsewhere is stripped here, as the old key file's reader did.
+        return saved["key"].strip()
+
+    def ceiling(self) -> float:
+        """The most one lookup may cost, read from the private folder now; ``settings.ceiling`` refuses a broken file."""
+        return settings.ceiling(self.extension.folder)
 
     # -- registration ------------------------------------------------------------------------------------------------
     def register(self, registry):
@@ -175,7 +183,7 @@ class TregOperations:
         answer = self.tool(args["tool_id"])
         entry = answer["endpoint"]
         result = {**_summary(entry), "method": entry.get("method"),
-                  "lookup_ceiling_usd": self.extension.config.lookup_ceiling_usd}
+                  "lookup_ceiling_usd": self.ceiling()}
         inputs = _bounded(entry.get("input"), MAX_INPUT_BYTES)
         result["input"] = inputs if inputs is not None else "This tool's input description is too long to show here."
         example = answer.get("example_response")
@@ -188,8 +196,10 @@ class TregOperations:
         return result
 
     # -- one lookup ----------------------------------------------------------------------------------------------------
-    def lookup(self, args):
-        tool_id, params = args["tool_id"], plain(args.get("params") or {})       # the engine may hand over frozen values
+    def _dispatch(self, tool_id, params, max_cost_usd):
+        """The one path a lookup takes: the catalog label check, the key, the ceiling and the call.
+        Answers ``(tool_id, ceiling, answer)``."""
+        params = plain(params or {})                        # the engine may hand over frozen values
         if len(json.dumps(params, default=str)) > MAX_PARAMS_BYTES:
             raise DomainError("validation_error", "params is too large for one lookup")
         key = self.key()
@@ -197,8 +207,12 @@ class TregOperations:
         if not runs_here(entry):
             raise DomainError("forbidden", f"treg labels {tool_id} as \"{entry.get('kind')}\", not a lookup. treg_lookup runs "
                                            "lookups only; ask the owner if this action is needed.")
-        ceiling = min(self.extension.config.lookup_ceiling_usd, args.get("max_cost_usd") or settings.MAX_CEILING_USD)
+        ceiling = min(self.ceiling(), max_cost_usd or settings.MAX_CEILING_USD)
         answer = self.extension.client.call(tool_id, entry["method"].upper(), params, key=key, ceiling_usd=ceiling)
+        return tool_id, ceiling, answer
+
+    def lookup(self, args):
+        tool_id, ceiling, answer = self._dispatch(args["tool_id"], args.get("params"), args.get("max_cost_usd"))
         return self.outcome(tool_id, answer, ceiling)
 
     @staticmethod
@@ -206,8 +220,7 @@ class TregOperations:
         refused = answer.headers.get("x-treg-error") is not None        # treg's own refusal, not the provider's answer
         code = _error_code(answer.body)
         if refused and answer.status in (401, 403) and code not in ("funds_required", "tag_blocked"):
-            raise DomainError("operation_unavailable", "treg did not accept the saved key. The owner adds a new one in "
-                                                       "Settings, Connectors.")
+            raise DomainError("operation_unavailable", BAD_KEY)
         micro = answer.headers.get("x-treg-cost-micro")
         result = {"tool_id": tool_id, "ok": answer.ok, "status": answer.status,
                   "cost_usd": round(int(micro) / 1_000_000, 6) if isinstance(micro, str) and micro.isdigit() else None,
@@ -230,10 +243,10 @@ class TregOperations:
         return result
 
     def balance(self, args):
-        return self.extension.client.balance(self.key())
+        try:
+            return self.extension.client.balance(self.key())
+        except DomainError as problem:
+            if problem.code == "invalid_key":
+                raise DomainError("operation_unavailable", BAD_KEY) from None
+            raise
 
-
-def policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    """Before any override: the tools exist for Ordubashy and general workers only. For them the ordinary policy decides
-    (allowed by default; the owner can still deny one in an agent's settings)."""
-    return None if role_id in ROLES else PolicyDecision("deny", "treg_roles")

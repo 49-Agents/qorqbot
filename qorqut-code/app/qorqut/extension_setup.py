@@ -156,8 +156,19 @@ class ExtensionSetups:
 
     def kept(self, ext_id):
         """After an install that found the extension's private folder kept from an earlier removal: write the status its
-        set-up reports now, so a kept key that still fits the fields is ``ready`` again. Called for nothing else."""
+        set-up reports now, so a kept key that still fits the fields is ``ready`` again. A newly recorded extension whose
+        private folder already holds a set-up is the same case (``kept_new``)."""
         return self._run(ext_id, "kept", lambda handler: handler.status())
+
+    def kept_new(self):
+        """After a start recorded extensions for the first time: the status each new set-up reports now, as ``kept`` does
+        after an install that found its private folder kept. Only the private folder is read; nothing contacts the
+        extension's service. One whose set-up cannot work here keeps the status the start wrote."""
+        for ext_id in self.registry.recorded_now():
+            try:
+                self.kept(ext_id)
+            except DomainError:
+                pass  # no code loaded, refused or unsupported here: the status stays as the start found it
 
     def _run(self, ext_id, action, call, *, starting=False, screen=lambda text: text):
         entry = self._usable(ext_id)

@@ -1,4 +1,6 @@
-"""The treg extension: what may run, what it may cost, who may call it and how the owner's key is kept."""
+"""The treg extension under the extension contract: the tools and what they check, the key set-up that keeps the owner's
+key in the private folder, the lookup ceiling in ``settings.json``, and a dormant factory and install."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -8,14 +10,16 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut.extension_private import PrivateFolder
+from qorqut.extension_setup import KeySetup
 from qorqut.extensions import ExtensionSet
 
-# The extension is bundled source beside the host (qorqut-code/extensions/treg); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg"))
+# The extension is bundled source beside the host (qorqut-code/extensions/treg/code).
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg" / "code"))
 
 from qorqut_treg import config as settings, operations
 from qorqut_treg.client import Answer, TregClient, query_string
-from qorqut_treg.extension import create
+from qorqut_treg.extension import REFUSED, Treg, create
 
 # A made-up value in the shape of a key. It is assembled from words so a secret scanner does not read it as a real one.
 KEY = "-".join(("made", "up", "treg", "key", "for", "tests"))
@@ -54,6 +58,7 @@ class FakeClient:
         return {"org_id": 7, "org": "team"}
 
     def balance(self, key):
+        self.account(key)
         return {"balance_usd": 4.2}
 
 
@@ -73,13 +78,20 @@ class Base(unittest.TestCase):
         (self.root / "config").mkdir(parents=True, mode=0o700)
         os.chmod(self.root, 0o700)
         self.client = FakeClient()
-        self.extension = create(None, client=self.client)
+        self.extension = Treg(client=self.client)
         self.registry = Registry()
         self.profile = NS(data={"role": {"id": "global-worker"}, "status": "active"}, scope=NS(kind="ecosystem"))
         resolver = NS(profile=lambda principal, connection=None: (self.profile, None))
-        self.extension.install(NS(paths=NS(instance_root=self.root), registry=self.registry, resolver=resolver))
+        self.runtime = NS(paths=NS(instance_root=self.root), registry=self.registry, resolver=resolver,
+                          extension_private=lambda ext_id: PrivateFolder(self.root, ext_id))
+        self.extension.install(self.runtime)
         self.ops = self.extension.operations
+        self.folder = self.extension.folder
         self.agent = NS(principal_kind="agent", principal_id="agent-1", principal=object(), project_id=None)
+
+    def save_key(self, key=KEY):
+        """The set-up's saved value, as ``KeySetup.accept`` writes it."""
+        self.folder.write("setup.json", json.dumps({"key": key}, sort_keys=True).encode())
 
     def invoke(self, name, args, *, worker=True, coordinator=None, context=None):
         with mock.patch("qorqut.agents.worker_access.is_worker", return_value=worker), \
@@ -94,7 +106,7 @@ class Base(unittest.TestCase):
 
 
 class DeclarationTest(Base):
-    def test_the_selection_accepts_the_extension_and_its_four_global_reads(self):
+    def test_the_extension_gives_the_contract_parts_and_its_four_global_reads(self):
         ExtensionSet((create(),))
         self.assertEqual(set(self.registry.descriptors), set(operations.NAMES))
         for descriptor in self.registry.descriptors.values():
@@ -102,31 +114,42 @@ class DeclarationTest(Base):
                              ("read", "allow", True, False))
             self.assertEqual(set(descriptor.exposure), {"mcp"})
             self.assertEqual(set(descriptor.scope_kinds), {"global"})
+        # Only the parts a contract extension may give: its catalog, its install and its key set-up. No route, policy
+        # rule, error status, storage contribution or private signing rule.
+        self.assertIsInstance(self.extension.setup_handler(), KeySetup)
+        self.assertEqual((self.extension.owner_routes(), self.extension.integration_routes(),
+                          self.extension.agent_routes()), ((), (), ()))
+        self.assertEqual((self.extension.error_statuses(), self.extension.policy_rules()), ({}, {}))
+        self.assertIsNone(self.extension.assets())
 
-    def test_the_hosts_own_registry_and_policy_offer_the_tools_to_the_two_roles(self):
-        from qorqut.composition.catalog import builtin_registry
-        from qorqut.composition.policy import resolve_operation_policy
-        extension = create(None, client=FakeClient())
-        registry = builtin_registry(ExtensionSet((extension,)))
-        extension.install(NS(paths=NS(instance_root=self.root), registry=registry, resolver=None))
-        for role, mode in (("ordubashy", "allow"), ("global-worker", "allow"), ("learning-applier", "deny")):
-            for name in operations.NAMES:
-                self.assertEqual(resolve_operation_policy(name, {}, {}, registry, role_id=role).mode, mode, (role, name))
-        denied = resolve_operation_policy(operations.LOOKUP, {}, {operations.LOOKUP: "deny"}, registry, role_id="ordubashy")
-        self.assertEqual(denied.mode, "deny")              # the owner can still switch a tool off for one agent
+    def test_the_factory_takes_no_configuration(self):
+        self.assertEqual(create().id, "treg")
+        create({})                                  # an empty entry changes nothing
+        refused = self.refused("invalid_installation", create, {"lookup_ceiling_usd": 0.5})
+        self.assertIn("takes no configuration", refused.message)
 
-    def test_only_ordubashy_and_general_workers_are_offered_the_tools(self):
-        rule = self.extension.policy_rules()[operations.LOOKUP]
-        for role in ("ordubashy", "global-worker"):
-            self.assertIsNone(rule(operations.LOOKUP, {}, {}, None, role_id=role, scope="global", resolve=None))
-        decision = rule(operations.LOOKUP, {}, {}, None, role_id="learning-applier", scope="global", resolve=None)
-        self.assertEqual(decision.mode, "deny")
+    def test_the_four_tools_keep_their_names(self):
+        self.assertEqual(operations.NAMES, ("treg_search", "treg_tool_get", "treg_lookup", "treg_balance"))
 
-    def test_configuration_allows_only_a_bounded_ceiling(self):
-        self.assertEqual(settings.from_config(None).lookup_ceiling_usd, 0.10)
-        self.assertEqual(settings.from_config({"lookup_ceiling_usd": 0.5}).lookup_ceiling_usd, 0.5)
-        for wrong in ({"lookup_ceiling_usd": 0}, {"lookup_ceiling_usd": 5}, {"lookup_ceiling_usd": True}, {"key": KEY}, []):
-            self.refused("invalid_installation", settings.from_config, wrong)
+
+class DormancyTest(Base):
+    def test_the_factory_and_install_read_no_key_and_no_settings_file_start_nothing_and_contact_nothing(self):
+        # Damaged files in the private folder: a factory or an install that read one would refuse here.
+        self.folder.write("setup.json", b"not a set-up")
+        self.folder.write("settings.json", b"not settings")
+        extension = Treg(client=self.client)
+        extension.install(self.runtime)
+        self.assertEqual((self.client.accounts, self.client.calls, self.client.tool_reads), ([], [], []))
+        # The ceiling is read at a call, not at start: the damaged file refuses the call with one fixed sentence.
+        self.save_key()
+        refused = self.refused("invalid_configuration", extension.operations.lookup, {"tool_id": DATA["id"]})
+        self.assertEqual(refused.message, settings.INVALID)
+        self.assertEqual(self.client.calls, [])
+
+    def test_an_install_creates_no_private_folder(self):
+        self.assertFalse(self.folder.path.exists())
+        self.assertEqual(self.extension.setup_handler().status().state, "not_set_up")
+        self.assertFalse(self.folder.path.exists())
 
 
 class AccessTest(Base):
@@ -169,6 +192,10 @@ class CatalogTest(Base):
         self.assertFalse(action["runs_with_treg_lookup"])
         self.assertIn("action", action["why_not"])
 
+    def test_a_tools_price_ceiling_is_read_from_the_private_settings_file(self):
+        self.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')
+        self.assertEqual(self.invoke(operations.TOOL_GET, {"tool_id": DATA["id"]})["lookup_ceiling_usd"], 0.25)
+
     def test_an_unknown_tool_is_not_found_and_a_known_one_is_read_from_treg_once(self):
         self.refused("not_found", self.invoke, operations.TOOL_GET, {"tool_id": "no.such.tool"})
         self.invoke(operations.TOOL_GET, {"tool_id": DATA["id"]})
@@ -176,10 +203,40 @@ class CatalogTest(Base):
         self.assertEqual(self.client.tool_reads.count(DATA["id"]), 1)
 
 
+class CeilingTest(Base):
+    def test_a_missing_file_means_the_default(self):
+        self.assertEqual(self.ops.ceiling(), 0.10)
+
+    def test_the_file_sets_the_ceiling(self):
+        for saved, expected in ((b'{"lookup_ceiling_usd": 0.25}', 0.25), (b'{"lookup_ceiling_usd": 1}', 1.0),
+                                (b"{}", 0.10)):
+            self.folder.write("settings.json", saved)
+            self.assertEqual(self.ops.ceiling(), expected)
+
+    def test_a_file_that_cannot_be_read_or_holds_another_value_is_refused_with_one_fixed_sentence(self):
+        for saved in (b"not json", b'{"lookup_ceiling_usd": 0}', b'{"lookup_ceiling_usd": 5}',
+                      b'{"lookup_ceiling_usd": true}', b'{"lookup_ceiling_usd": "0.2"}', b'{"other": 0.2}', b"[]"):
+            self.folder.write("settings.json", saved)
+            refused = self.refused("invalid_configuration", self.ops.ceiling)
+            self.assertEqual(refused.message, settings.INVALID)
+
+    def test_a_settings_file_other_users_can_read_is_refused(self):
+        self.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')
+        os.chmod(self.folder.path / "settings.json", 0o644)
+        self.refused("invalid_configuration", self.ops.ceiling)
+
+    def test_an_agent_can_only_lower_the_ceiling_for_one_call(self):
+        self.save_key()
+        self.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')
+        self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.05})
+        self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.9})
+        self.assertEqual([call.ceiling for call in self.client.calls], [0.05, 0.25])
+
+
 class LookupTest(Base):
     def setUp(self):
         super().setUp()
-        settings.save_key(self.root, KEY)
+        self.save_key()
 
     def test_a_lookup_runs_with_the_owners_key_the_catalogs_method_and_the_service_ceiling(self):
         result = self.invoke(operations.LOOKUP, {"tool_id": DATA["id"], "params": {"keywords": ["seo"]}})
@@ -201,10 +258,12 @@ class LookupTest(Base):
         self.refused("not_found", self.invoke, operations.LOOKUP, {"tool_id": "no.such.tool"})
         self.assertEqual(self.client.calls, [])
 
-    def test_without_a_key_nothing_is_called_and_the_agent_is_told_who_sets_it_up(self):
-        settings.remove_key(self.root)
+    def test_without_a_key_nothing_is_called_and_the_agent_is_told_where_it_is_set_up(self):
+        self.folder.remove("setup.json")
         error = self.refused("operation_unavailable", self.invoke, operations.LOOKUP, {"tool_id": DATA["id"]})
-        self.assertIn("owner adds a treg key", error.message)
+        self.assertEqual(error.message, operations.NOT_SET_UP)
+        self.assertIn("treg card in Settings, Connections", error.message)
+        self.assertIn("extensions_setup", error.message)
         self.assertEqual(self.client.calls, [])
 
     def test_tregs_refusals_are_explained(self):
@@ -216,8 +275,9 @@ class LookupTest(Base):
         self.client.answer = Answer(402, refused, {"detail": {"error": "insufficient_balance"}})
         self.assertIn("balance is too low", self.invoke(operations.LOOKUP, {"tool_id": DATA["id"]})["note"])
         self.client.answer = Answer(401, refused, {"error": "invalid_token"})
-        self.assertIn("did not accept the saved key",
-                      self.refused("operation_unavailable", self.invoke, operations.LOOKUP, {"tool_id": DATA["id"]}).message)
+        error = self.refused("operation_unavailable", self.invoke, operations.LOOKUP, {"tool_id": DATA["id"]})
+        self.assertEqual(error.message, operations.BAD_KEY)
+        self.assertIn("treg card in Settings, Connections", error.message)
         # The provider's own 401, relayed by treg, is an answer and not a key problem.
         self.client.answer = Answer(401, {}, {"message": "profile is private"})
         self.assertEqual(self.invoke(operations.LOOKUP, {"tool_id": DATA["id"]})["status"], 401)
@@ -230,35 +290,62 @@ class LookupTest(Base):
         self.assertNotIn("result", result)
         self.assertEqual(result["cost_usd"], 0.001)
 
+    def test_a_saved_key_treg_no_longer_accepts_is_reported_without_the_key(self):
+        self.client.refuse_key = True
+        error = self.refused("operation_unavailable", self.invoke, operations.BALANCE, {})
+        self.assertEqual(error.message, operations.BAD_KEY)
+        self.assertNotIn(KEY, error.message)
+
     def test_the_balance_is_read_with_the_key(self):
         self.assertEqual(self.invoke(operations.BALANCE, {}), {"balance_usd": 4.2})
 
 
 class KeyTest(Base):
-    def test_a_key_is_checked_with_treg_then_kept_in_a_private_file_and_never_returned(self):
-        self.assertEqual(self.extension.status(), "not_set_up")
-        self.assertEqual(self.extension.change_key({"key": f"  {KEY}\n"}), {"status": "connected"})
+    def files(self, value):
+        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*")
+                      if path.is_file() and value.encode() in path.read_bytes())
+
+    def test_a_key_is_checked_with_treg_then_kept_in_the_private_folder_and_never_returned(self):
+        setup = self.extension.setup_handler()
+        self.assertEqual(setup.status().state, "not_set_up")
+        self.assertEqual(setup.accept({"key": f"  {KEY}\n"}).state, "ready")
         self.assertEqual(self.client.accounts, [KEY])
-        path = settings.key_path(self.root)
-        self.assertEqual((path.stat().st_mode & 0o777, path.read_text()), (0o600, KEY + "\n"))
-        self.assertEqual(settings.read_key(self.root), KEY)
-        self.assertEqual(self.extension.change_key({"key": KEY + "2"}), {"status": "connected"})     # replaced, not appended
-        self.assertEqual(settings.read_key(self.root), KEY + "2")
-        self.assertEqual(self.extension.change_key({"key": None}), {"status": "not_set_up"})
-        self.assertIsNone(settings.read_key(self.root))
+        path = self.folder.path / "setup.json"
+        self.assertEqual(json.loads(path.read_bytes()), {"key": f"  {KEY}\n"})      # what the owner typed
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.ops.key(), KEY)                                       # stripped for the call
+        self.assertEqual(self.files(KEY), ["private/extensions/treg/setup.json"])
+        self.assertEqual(os.stat(self.folder.path).st_mode & 0o777, 0o700)
+        setup.accept({"key": KEY + "2"})            # replaced, not appended
+        self.assertEqual(setup.values(), {"key": KEY + "2"})
+        self.assertEqual(setup.disconnect().state, "not_set_up")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.files(KEY), [])
 
-    def test_a_key_treg_refuses_or_a_malformed_one_is_not_saved(self):
+    def test_a_key_treg_refuses_or_a_malformed_one_is_not_saved_and_names_no_part_of_it(self):
+        setup = self.extension.setup_handler()
         self.client.refuse_key = True
-        self.refused("invalid_key", self.extension.change_key, {"key": KEY})
+        refused = setup.accept({"key": KEY})
+        self.assertEqual((refused.state, refused.note), ("needs_attention", REFUSED))
+        self.assertNotIn(KEY, refused.note)
         self.client.refuse_key = False
-        for wrong in ({"key": "short"}, {"key": "has a space in the middle of it"}, {"key": 5}, {"token": KEY}, None):
-            self.refused("validation_error", self.extension.change_key, wrong)
-        self.assertEqual(self.extension.status(), "not_set_up")
+        self.client.accounts.clear()
+        for wrong in ("short", "has a space in the middle of it"):
+            refused = setup.accept({"key": wrong})
+            self.assertEqual((refused.state, refused.note), ("needs_attention", REFUSED))
+        self.assertEqual(self.client.accounts, [])          # a malformed value never reaches treg
+        self.assertEqual(setup.status().state, "not_set_up")
+        self.assertEqual(self.files(KEY), [])
 
-    def test_a_key_file_others_can_read_is_refused(self):
-        settings.save_key(self.root, KEY)
-        os.chmod(settings.key_path(self.root), 0o644)
-        self.refused("invalid_configuration", settings.read_key, self.root)
+    def test_a_treg_that_cannot_be_reached_keeps_its_own_sentence(self):
+        setup = self.extension.setup_handler()
+
+        def unreachable(key):
+            raise DomainError("operation_unavailable", "treg could not be reached. Try again in a moment.")
+        self.extension.client.account = unreachable
+        refused = setup.accept({"key": KEY})
+        self.assertEqual((refused.state, refused.note),
+                         ("needs_attention", "treg could not be reached. Try again in a moment."))
 
 
 class ClientTest(unittest.TestCase):
