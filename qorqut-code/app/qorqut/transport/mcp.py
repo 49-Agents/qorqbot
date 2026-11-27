@@ -113,6 +113,8 @@ OPTION_SCHEMAS = {
     "review_project_id": {"type": "string", "format": "uuid"},
     "supersedes_signoff_id": {"type": "string", "format": "uuid"},
     "expected_superseded_status_revision": {"type": "integer", "minimum": 1},
+    "run_at": {"type": "string", "minLength": 1, "maxLength": 64,
+               "description": instruction_text('mcp-optional-time-to-run-this-call-with-its-utc-offset')},
 }
 
 

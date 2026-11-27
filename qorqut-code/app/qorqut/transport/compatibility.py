@@ -21,7 +21,8 @@ from .http import check_body_length, checked_fields, read_json, revalidated
 from .results import response
 from .routine_views import recent_runs, run_view, hourly_runs
 
-OPTIONS = {"expected_revision", "idempotency_key", "supersedes_signoff_id", "expected_superseded_status_revision"}
+OPTIONS = {"expected_revision", "idempotency_key", "supersedes_signoff_id", "expected_superseded_status_revision",
+           "run_at"}
 # What the dashboard draws for an agent whose profile chose no icon or color.
 DEFAULT_AGENT_ICON, DEFAULT_AGENT_COLOR = "bot", "#949BA5"
 

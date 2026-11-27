@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import json
 
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
-    OperationResult, PolicyDecision, canonical_hash, plain)
+    OperationResult, PolicyDecision, canonical_hash, plain, utc_now)
 from qorqut_operations.global_agents import effective_project_ids, global_profile
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
@@ -516,6 +516,15 @@ class Application:
             raise DomainError("invalid_principal", "An authenticated invocation context is required")
         options = options if isinstance(options, InvocationOptions) else InvocationOptions.from_mapping(options)
         descriptor = self.registry.get(operation_name)
+        if options.run_at is not None:
+            # A run time waits as an approved Signoff, so a read has nothing to wait for and a store keeps the time only
+            # on a proposal the owner may still decide.
+            if descriptor.effect_kind == "read":
+                raise DomainError("validation_error", "A read call cannot carry a run time")
+            if not descriptor.supports_signoff:
+                raise DomainError("validation_error", "This operation cannot be scheduled; it runs at once")
+            if options.run_at <= utc_now():
+                raise DomainError("validation_error", "A run time must be in the future")
         if descriptor.transport_only:
             raise DomainError("operation_unavailable", "This tool requires its authenticated MCP dispatcher")
         arguments = self.registry.bind_arguments(operation_name, {} if arguments is None else arguments)

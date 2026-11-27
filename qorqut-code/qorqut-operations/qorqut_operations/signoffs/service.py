@@ -221,7 +221,7 @@ class SignoffService:
         keys = ("id", "review_project_id", "proposal_revision", "payload_hash", "status_revision",
                 "state", "operation_name", "operation_version", "proposer_principal_id", "proposer_agent_id",
                 "initiated_by_principal_id", "created_at", "updated_at", "updated_sequence",
-                "supersedes_id", "superseded_by_id")
+                "supersedes_id", "superseded_by_id", "run_at")
         value = {key: row[key] for key in keys}
         value["rejection_requires_message"] = note_required(self.app, uow, row)
         value["note_count"] = uow.connection.execute("SELECT count(*) FROM signoff_notes WHERE signoff_id=?", (row["id"],)).fetchone()[0]
@@ -484,7 +484,7 @@ class SignoffService:
             "proposal_revision": revision, "payload_hash": plan.payload_hash, "change_set": plan.canonical,
             "preview_json": plain(plan.preview), "expected_targets_json": plain(plan.expected_targets),
             "policy_binding_json": plain(plan.policy_binding), "affected_scope_json": plain(plan.affected_scope),
-            "state": "pending", "updated_sequence": uow.next_sequence("signoffs"),
+            "state": "pending", "run_at": options.run_at, "updated_sequence": uow.next_sequence("signoffs"),
             "supersedes_id": old["id"] if old else None, "created_at": self.clock(), "updated_at": self.clock()})
         if descriptor.name == "project_archive":
             self.inputs.attention(row["id"], {"notify": True, "urgent": True, "blocking": False,

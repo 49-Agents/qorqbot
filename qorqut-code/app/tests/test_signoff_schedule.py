@@ -1,0 +1,139 @@
+"""Scheduled work through the real engine: the run time option, its refusals, and the waiting proposal."""
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+
+from qorqut_operations.application.engine import Application
+from qorqut_operations.application.registry import OperationRegistry
+from qorqut_operations.contracts import InvocationContext, Principal, PolicyDecision, new_id, plain, utc_now
+from qorqut_operations.items import ItemContribution, ItemResolver
+from qorqut_operations.signoffs import ABSENT, SignoffPorts
+from qorqut_operations.signoffs.service import SignoffService
+from qorqut_operations.storage.database import Database
+from qorqut_operations.storage.locks import LockPaths
+from qorqut_operations.tasks import TaskOperations, TaskPorts
+from qorqut.composition.assembly import host_assembly
+from qorqut.service.changes import ChangeFeed
+from qorqut.signoffs.ports import HostExecution, HostPeers, HostTasks, HostReferences, HostInputSources
+
+
+def later(minutes=60):
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec='seconds')
+
+
+class Policy:
+    def __init__(self):
+        self.modes = {}
+
+    def resolve(self, ctx, descriptor, targets, uow):
+        return PolicyDecision(self.modes.get(descriptor.name, 'allow'), 'synthetic',
+                              {'global_capability': descriptor.global_capability} if descriptor.global_capability else {})
+
+
+def noop(*args, **kwargs):
+    return None
+
+
+class ScheduleFixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.feed = ChangeFeed()
+        self.db = Database(self.root / 'state.sqlite', assembly=host_assembly(self.feed)).initialize_target()
+        self.addCleanup(self.db.close)
+        self.owner, self.project = new_id(), new_id()
+        self.ctx = InvocationContext(Principal(self.owner, 'human'), source='dashboard',
+            global_capabilities=frozenset({'read_global_context'}), allowed_project_ids=frozenset({self.project}),
+            project_id=self.project, review_project_id=self.project)
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert({'id': self.owner, 'kind': 'human', 'display_name': 'Synthetic owner'})
+            uow.repository('installation').insert({'id': 'service', 'installation_id': new_id(), 'owner_principal_id': self.owner})
+            uow.repository('projects').insert({'id': self.project, 'name': 'Example project', 'slug': 'example', 'workspace': 'example'})
+            uow.repository('tasks', project_id=self.project).insert({'id': 'work', 'title': 'Example work', 'status': 'working',
+                                                                     'created_by': self.owner})
+        ports = SignoffPorts(execution=HostExecution(), peers=HostPeers(), tasks=HostTasks(), references=HostReferences(),
+                             platform=ABSENT, email=ABSENT, management=ABSENT, focus=ABSENT, sources=HostInputSources())
+        self.signoffs = SignoffService(self.db, ports, locks=LockPaths.under(self.root / 'locks'))
+        self.registry, self.policy = OperationRegistry(), Policy()
+        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
+            self.ctx, project_id=project_id, review_project_id=review_project_id)
+        self.app = Application(self.db, self.registry, policy=self.policy, signoffs=self.signoffs)
+        self.signoffs.bind(self.app)
+        lookup = NS(resource=noop, resolve=noop, relationship_item=noop, fingerprint=noop)
+        items = ItemResolver(self.app, [ItemContribution('test', ('task',), lookup)], candidates=NS(candidates=lambda *_: []))
+        task_ports = TaskPorts(assignees=NS(protect=noop, owner_directed=lambda *_: False, worker_excluded=lambda *_: False),
+            references=NS(types=(), host_types=(), resolve=noop, derived=noop),
+            routing=NS(routes=lambda *_: ((), ()), snooze_routes=lambda *_: ()))
+        self.tasks = TaskOperations(self.app, items, task_ports)
+        for contribution in (self.signoffs.contribution(), self.tasks.contribution()):
+            for entry in contribution.entries:
+                self.registry.declare(entry)
+            for descriptor in contribution.descriptors:
+                self.registry.register(descriptor)
+        self.registry.freeze()
+
+    def invoke(self, name, args, **options):
+        return self.app.invoke(self.ctx, name, args, {'idempotency_key': new_id(), **options})
+
+    def ok(self, name, args, **options):
+        result = self.invoke(name, args, **options)
+        self.assertEqual(result.status, 'ok', result.error)
+        return plain(result.data)
+
+    def title(self):
+        return self.ok('tasks_get', {'task_id': 'work'})['task']['title']
+
+    def task(self):
+        return self.ok('tasks_get', {'task_id': 'work'})['task']
+
+    def rename(self, title='New title', **options):
+        return self.invoke('tasks_update', {'task_id': 'work', 'changes': {'title': title}}, **options)
+
+    def signoff(self, identity):
+        return self.ok('signoffs_get', {'signoff_id': identity})['signoff']
+
+    def test_a_scheduled_call_waits_as_a_pending_proposal_with_its_time(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        time = later()
+        result = self.rename(run_at=time)
+        self.assertEqual(result.status, 'signoff_required', result.error)
+        summary = plain(result.signoff)
+        row = self.signoff(summary['id'])
+        stored = datetime.fromisoformat(row['run_at'].replace('Z', '+00:00'))
+        self.assertEqual((row['state'], stored, row['decision_state']),
+                         ('pending', datetime.fromisoformat(time).replace(microsecond=0), 'pending'))
+        self.assertEqual(self.title(), 'Example work')
+        # The time travels with the proposal to every reader, listed rows included.
+        listed = self.ok('signoffs_list', {})['items']
+        self.assertEqual([(item['id'], item['run_at']) for item in listed], [(summary['id'], row['run_at'])])
+
+    def test_the_run_time_is_utc_whatever_offset_the_caller_sent(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        local = (datetime.now(timezone.utc) + timedelta(hours=2)).astimezone(
+            timezone(timedelta(hours=3))).replace(microsecond=0)
+        row = self.signoff(plain(self.rename(run_at=local.isoformat(timespec='seconds')).signoff)['id'])
+        self.assertEqual(datetime.fromisoformat(row['run_at'].replace('Z', '+00:00')), local)
+
+    def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        reads = self.invoke('tasks_get', {'task_id': 'work'}, run_at=later())
+        self.assertEqual((reads.status, reads.error['code']), ('error', 'validation_error'))
+        self.assertIn('read call', reads.error['message'])
+        past = self.rename(run_at=(datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat(timespec='seconds'))
+        self.assertEqual((past.status, past.error['code']), ('error', 'validation_error'))
+        self.assertIn('future', past.error['message'])
+        no_offset = self.rename(run_at='2030-01-01T09:00:00')
+        self.assertEqual((no_offset.status, no_offset.error['code']), ('error', 'validation_error'))
+        self.assertIn('offset', no_offset.error['message'])
+        # A call that stages no proposal has nothing to wait with.
+        unsupported = self.invoke('signoffs_list', {}, run_at=later())
+        self.assertEqual((unsupported.status, unsupported.error['code']), ('error', 'validation_error'))
+        self.assertEqual(self.title(), 'Example work')
+
+
+if __name__ == '__main__':
+    unittest.main()
