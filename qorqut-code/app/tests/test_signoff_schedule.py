@@ -526,6 +526,28 @@ class ScheduleFixture(unittest.TestCase):
                                    (json.dumps({**queued, 'state': 'completed'}), identity))
         self.assertEqual((self.task()['status'], self.task()['input_needed']), ('working', False))
 
+    def test_the_summary_names_what_still_waits_to_run_today_in_the_owner_zone(self):
+        from zoneinfo import ZoneInfo
+        self.addCleanup(local_time.set_agent_timezone, None)
+        self.policy.modes['tasks_update'] = 'signoff'
+        still_to_approve = self.scheduled(60)
+        self.policy.modes.pop('tasks_update')
+        ready = self.scheduled(23 * 60)
+        for zone in ('Pacific/Kiritimati', 'Etc/GMT+12'):
+            local_time.set_agent_timezone(zone)
+            with self.db.read() as uow:
+                items = self.signoffs.notifications.scheduled_today(self.ctx, uow)
+            now = local_time.local(self.signoffs.clock(), ZoneInfo(zone)).date()
+            at = local_time.local(self.signoff(ready)['run_at'], ZoneInfo(zone)).date()
+            self.assertEqual([item['id'] for item in items], [ready] if at == now else [], zone)
+        self.assertNotIn(still_to_approve, [item['id'] for item in items])
+        # Once it ran it is not scheduled to run any more.
+        local_time.set_agent_timezone('UTC')
+        self.move_on(24 * 60)
+        self.signoffs.run_pending()
+        with self.db.read() as uow:
+            self.assertEqual(self.signoffs.notifications.scheduled_today(self.ctx, uow), [])
+
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         reads = self.invoke('tasks_get', {'task_id': 'work'}, run_at=later())

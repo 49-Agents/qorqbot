@@ -158,7 +158,8 @@ function sgAttentionPaint() {
   // A card closes itself after the notes' 10 seconds and stays closed in this tab until a new delivery arrives;
   // the delivery itself stays open on the server.
   if (host._hidden===delivery.id) { if (host.children.length) host.replaceChildren(); host.dataset.delivery=delivery.id; return; }
-  const identity=JSON.stringify(delivery);
+  // The daily summary's scheduled line is part of what this toast shows, so a new line repaints it.
+  const identity=JSON.stringify([delivery,(sgAttention.scheduledToday||[]).map(item=>item.id+item.at)]);
   if (host._identity===identity && host.children.length) return;
   host._identity=identity; host.dataset.delivery=delivery.id;
   clearTimeout(host._timer);
@@ -172,11 +173,13 @@ function sgAttentionPaint() {
   const scheduled=(sgAttention.scheduledToday||[]).map(item=>{let at=item.at;
     try{at=new Date(item.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch(_){}
     return at+' '+item.title;});
-  const title=individual ? row.title : `${delivery.items.length} signoffs need your response${scheduled.length?'\nScheduled today: '+scheduled.join(' · '):''}`;
+  const title=individual ? row.title : `${delivery.items.length} signoffs need your response`;
+  // What still waits to run today is its own line under the summary, never part of the title.
+  const scheduledLine=scheduled.length ? `<span class="reply-preview sg-scheduled-today">Scheduled today: ${esc(scheduled.join(' · '))}</span>` : '';
   if(typeof desktopNotify!=='undefined')desktopNotify.send({kind:'signoffs',title:individual?row.title:'Waiting on you',
     body:reading?(row.attention?.reason||'For your attention'):individual?(row.attention?.reason||row.project_name||''):`${delivery.items.length} signoffs need your response`,tag:'signoff:'+delivery.id});
   // Share the reply notification card styling; signoff delivery and decision behavior stay independent.
-  host.innerHTML=`<div class="toast reply-toast sg-toast has-x" role="button" tabindex="0" aria-keyshortcuts="Shift+F10" aria-label="${heading}: ${esc(title)}. Press Shift+F10 for dismiss and snooze options."><span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name">${heading}</span><span class="reply-preview">${esc(title)}</span></span><button type="button" class="toast-x" aria-label="Dismiss notification">${SVG_X}</button></div>`;
+  host.innerHTML=`<div class="toast reply-toast sg-toast has-x" role="button" tabindex="0" aria-keyshortcuts="Shift+F10" aria-label="${heading}: ${esc(title)}. Press Shift+F10 for dismiss and snooze options."><span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name">${heading}</span><span class="reply-preview">${esc(title)}</span>${scheduledLine}</span><button type="button" class="toast-x" aria-label="Dismiss notification">${SVG_X}</button></div>`;
 }
 window.sgAttentionRefresh = async () => {
   if (sgAttention.loading) return;

@@ -82,16 +82,23 @@ class SignoffNotifications:
         return rows
 
     def scheduled_today(self, context, uow):
-        """What is scheduled to run today, in the installation's own calendar and zone, soonest first."""
+        """What is still waiting to run today, in the owner's zone (the last browser zone, else Settings), soonest first.
+
+        One already approved for later or filed by policy counts; one still to approve is an ordinary decision and the
+        summary already lists it. One that ran or ended is not scheduled to run any more."""
         from qorqut_operations import local_time
-        today = local_time.local(self.service.clock(), local_time.current_zone()).date()
+        zone = local_time.agent_zone()
+        today = local_time.local(self.service.clock(), zone).date()
         items = []
         for row in self.scheduled_rows(context, uow):
-            at = local_time.local(row['run_at'], local_time.current_zone())
+            schedule = row['schedule'] or {}
+            if schedule.get('state') != 'waiting' or schedule.get('needs_approval'):
+                continue
+            at = local_time.local(row['run_at'], zone)
             if at is None or at.date() != today:
                 continue
             items.append({'id': row['id'], 'title': row['title'], 'at': row['run_at'],
-                          'state': (row['schedule'] or {}).get('state'), 'project': row.get('project_name')})
+                          'state': schedule.get('state'), 'project': row.get('project_name')})
         return sorted(items, key=lambda item: item['at'])
 
     def overview(self, context, *, all_items=False):
