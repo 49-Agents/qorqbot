@@ -167,7 +167,9 @@ function sgAttentionPaint() {
   const row=delivery.items[0], individual=delivery.kind==='individual';
   // Something to read is announced as that, and a tab to act in as that, never as an approval.
   const reading=individual && row.input?.kind==='acknowledge', browser=individual && row.input?.kind==='browser_action';
-  const heading=reading?'For your attention':browser?'Browser action needed':'Approval needed';
+  // A scheduled item that ended without running as planned is something to read, not an approval and not a decision.
+  const schedule=row.schedule||{}, ended=!!schedule.state && schedule.state!=='waiting';
+  const heading=reading||ended?'For your attention':browser?'Browser action needed':'Approval needed';
   const icon=browser && typeof CHAT_VIEW_ICONS==='object' && CHAT_VIEW_ICONS.browser ? CHAT_VIEW_ICONS.browser : SG_CLIPBOARD;
   // The daily summary adds its own line: what is scheduled to run today.
   const scheduled=(sgAttention.scheduledToday||[]).map(item=>{let at=item.at;
@@ -177,7 +179,7 @@ function sgAttentionPaint() {
   // What still waits to run today is its own line under the summary, never part of the title.
   const scheduledLine=scheduled.length ? `<span class="reply-preview sg-scheduled-today">Scheduled today: ${esc(scheduled.join(' · '))}</span>` : '';
   if(typeof desktopNotify!=='undefined')desktopNotify.send({kind:'signoffs',title:individual?row.title:'Waiting on you',
-    body:reading?(row.attention?.reason||'For your attention'):individual?(row.attention?.reason||row.project_name||''):`${delivery.items.length} signoffs need your response`,tag:'signoff:'+delivery.id});
+    body:reading||ended?(row.attention?.reason||'For your attention'):individual?(row.attention?.reason||row.project_name||''):`${delivery.items.length} signoffs need your response`,tag:'signoff:'+delivery.id});
   // Share the reply notification card styling; signoff delivery and decision behavior stay independent.
   host.innerHTML=`<div class="toast reply-toast sg-toast has-x" role="button" tabindex="0" aria-keyshortcuts="Shift+F10" aria-label="${heading}: ${esc(title)}. Press Shift+F10 for dismiss and snooze options."><span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name">${heading}</span><span class="reply-preview">${esc(title)}</span>${scheduledLine}</span><button type="button" class="toast-x" aria-label="Dismiss notification">${SVG_X}</button></div>`;
 }

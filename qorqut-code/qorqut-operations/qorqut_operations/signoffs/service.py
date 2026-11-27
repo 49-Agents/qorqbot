@@ -486,6 +486,11 @@ class SignoffService:
             self.ports.require("platform", PLATFORM_UNAVAILABLE).transition(row, updated, uow)
         if self.ports.focus is not ABSENT:
             self.ports.focus.release_signoff(row, updated, uow)
+        # Every ending of a scheduled item passes through here: one that did not run as planned is told at once.
+        if updated["run_at"] is not None:
+            schedule = schedule_view(updated)
+            if schedule["state"] in SCHEDULE_URGENT:
+                self.notifications.raise_ending(updated, schedule, uow)
         return updated
 
     def stage(self, context, descriptor, plan, options, uow):
@@ -1077,6 +1082,20 @@ class SignoffService:
                 ApplyReceipts(uow).release_unapplied(signoff_id, domain, verified_before={})
             self._update(row, {"state": "failed" if state == "approved" else "cancelled", "error_json": error}, uow)
             return True
+
+    def raise_scheduled_notice(self, signoff_id, uow):
+        """Tell the owner at once when a scheduled item's ending needs it: the urgent mark and one delivery.
+
+        Called for an ending written outside ``_update`` (a job that failed or never ran). A waiting or cancelled item
+        is not announced."""
+        raw = uow.connection.execute("SELECT * FROM signoffs WHERE id=?", (signoff_id,)).fetchone()
+        if raw is None:
+            return False
+        row = decode_row(raw)
+        schedule = schedule_view(row)
+        if schedule is None or schedule["state"] not in SCHEDULE_URGENT:
+            return False
+        return self.notifications.raise_ending(row, schedule, uow)
 
     def _recover_pending_files(self, *, limit=50):
         """Retry retained file applications while the service worker is alive.

@@ -196,6 +196,32 @@ class ScheduledSendTests(unittest.TestCase):
             self.assertIsNone(self.fixture.background._next_job(uow))
         self.assertEqual(self.job(job_id)['state'], 'queued')
 
+    def marked(self, identity):
+        with self.db.read() as uow:
+            row = uow.connection.execute('SELECT urgent,reason FROM signoff_attention WHERE signoff_id=?',
+                                         (identity,)).fetchone()
+            delivery = uow.connection.execute("SELECT signoff_ids_json FROM signoff_notifications "
+                "WHERE kind='individual' AND dismissed_at IS NULL AND json_extract(signoff_ids_json,'$[0]')=?",
+                (identity,)).fetchone()
+        return (dict(row)['urgent'] if row else 0, [identity] if delivery else [])
+
+    def test_an_ended_send_raises_the_urgent_mark_and_one_delivery(self):
+        # Never run: the job's window passed while it waited.
+        expired, _ = self.scheduled(60)
+        self.move_on(11)
+        self.assertEqual(self.fixture.background._end_expired_scheduled(), 1)
+        self.assertEqual(self.marked(expired), (1, [expired]))
+        # Not confirmed after its time.
+        unconfirmed, job_id = self.scheduled(60)
+        self.unconfirmed = True
+        self.fixture.background.run_one(job_id)
+        self.assertEqual(self.marked(unconfirmed), (1, [unconfirmed]))
+        # One that ran is to read, not urgent.
+        ran, job_id = self.scheduled(60)
+        self.unconfirmed = False
+        self.fixture.background.run_one(job_id)
+        self.assertEqual(self.marked(ran), (0, []))
+
     def test_an_unconfirmed_send_is_reported_as_not_confirmed(self):
         identity, job_id = self.scheduled(60)
 

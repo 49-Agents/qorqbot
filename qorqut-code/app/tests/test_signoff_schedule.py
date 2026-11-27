@@ -565,6 +565,29 @@ class ScheduleFixture(unittest.TestCase):
         section = ScheduledWork(NS(application=self.app)).startup(Principal(proposer, 'agent'), start)
         self.assertIn('Tasks Update', section)
 
+    def test_an_ending_that_needs_the_owner_raises_the_urgent_mark_and_one_delivery(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        too_late = self.scheduled(20)
+        self.policy.modes.pop('tasks_update')
+        missed = self.scheduled(20)
+        self.assertEqual(self.decide(missed, 'approve').status, 'accepted')
+        self.move_on(31)
+        self.assertEqual(self.signoffs.sweep_schedule(), 2)
+        with self.db.read() as uow:
+            marks = {row['signoff_id']: dict(row) for row in uow.connection.execute(
+                'SELECT * FROM signoff_attention WHERE signoff_id IN (?,?)', (too_late, missed))}
+            rows = {row['id']: row for row in self.signoffs.notifications.scheduled_rows(self.ctx, uow)}
+            deliveries = self.signoffs.notifications.deliveries_in(self.ctx, uow)
+        # One that never ran needs the owner at once: the existing urgent mark and one individual delivery.
+        self.assertEqual(marks[missed]['urgent'], 1)
+        self.assertEqual(marks[missed]['reason'], 'It did not run at its scheduled time.')
+        self.assertTrue(scheduled_candidate(rows[missed])['urgent'])
+        self.assertIn(missed, [item['id'] for delivery in deliveries['items'] for item in delivery['items']])
+        # Too late is yellow alone: no urgent mark, no notice.
+        self.assertEqual(marks.get(too_late, {}).get('urgent', 0), 0)
+        self.assertNotIn(too_late, [item['id'] for delivery in deliveries['items'] for item in delivery['items']])
+        self.assertFalse(scheduled_candidate(rows[too_late])['urgent'])
+
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         reads = self.invoke('tasks_get', {'task_id': 'work'}, run_at=later())

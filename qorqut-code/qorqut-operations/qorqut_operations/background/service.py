@@ -280,9 +280,15 @@ class BackgroundService:
             return None
         execution = dict(signoff["execution_json"])
         execution.update(scheduled_result(job, expired=expired))
-        return uow.repository("signoffs", project_id=signoff["review_project_id"]).update(signoff["id"],
+        updated = uow.repository("signoffs", project_id=signoff["review_project_id"]).update(signoff["id"],
             {"execution_json": execution, "updated_sequence": uow.next_sequence("signoffs")},
             expected_revision=signoff["status_revision"])
+        # A send that failed, was not confirmed or never ran needs the owner at once: the same urgent mark and
+        # delivery the Signoff service raises for its own endings.
+        notices = getattr(self.app, "signoffs", None)
+        if notices is not None:
+            notices.raise_scheduled_notice(signoff["id"], uow)
+        return updated
 
     def _end_expired_scheduled(self, limit=50):
         """End jobs filed by a scheduled proposal whose run window has passed, before the queue starts anything."""

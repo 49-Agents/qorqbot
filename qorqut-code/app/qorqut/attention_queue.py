@@ -37,7 +37,9 @@ def scheduled_candidate(row):
             'project_id': row['review_project_id'], 'project': row.get('project_slug'),
             'created_at': row.get('updated_at') or row.get('created_at'), 'schedule': schedule,
             'to_read': state in SCHEDULED_READ, 'yellow': state in SCHEDULED_YELLOW,
-            'urgent': state in ('expired', 'failed', 'conflicted', 'not_confirmed')}
+            # The ending paths store the existing urgent mark; the state alone still says it for a row read before that.
+            'urgent': bool((row.get('attention') or {}).get('urgent')) or state in ('expired', 'failed', 'conflicted',
+                                                                                    'not_confirmed')}
 
 
 def reminder_key(row):
