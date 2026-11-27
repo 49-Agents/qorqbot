@@ -77,6 +77,47 @@ def storage_contribution() -> StorageContribution:
                                schema=DRAFT_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
 
 
+# What a scheduled proposal has come to, in one word a reader can act on.
+SCHEDULE_WAITING = "waiting"
+SCHEDULE_STATES = ("waiting", "ran", "failed", "not_confirmed", "expired", "cancelled", "too_late", "conflicted")
+
+
+def schedule_view(row):
+    """``{state, at, needs_approval}`` for a proposal that carries a run time, else None.
+
+    ``waiting`` means the work has not run yet: either the owner still has to approve it (``needs_approval``), or it
+    was approved for later (``approved_by_policy`` says the owner was never asked). Every other word is a finished schedule: ran, failed, not_confirmed, expired (never
+    run because its window passed), cancelled, too_late (its time passed before anyone approved it) or conflicted
+    (things changed at its time)."""
+    if row["run_at"] is None:
+        return None
+    decision = row["decision_json"] or {}
+    error = row["error_json"] or {}
+    execution = row["execution_json"] or {}
+    state = row["state"]
+    if state == "pending":
+        outcome = "waiting"
+    elif state == "approved":
+        outcome = "waiting"
+    elif state == "applied":
+        outcome = {"queued": "waiting", "completed": "ran", "failed": "failed",
+                   "reconciliation_required": "not_confirmed",
+                   "canceled": "expired" if execution.get("reason") == "run_window_missed" else "cancelled"}.get(
+                       execution.get("state"), "ran")
+    elif state == "failed":
+        outcome = "expired" if error.get("code") == "run_window_missed" else "failed"
+    elif state == "cancelled":
+        outcome = "too_late" if error.get("code") == "approval_too_late" else "cancelled"
+    elif state == "conflicted":
+        outcome = "conflicted"
+    else:
+        return None
+    return {"state": outcome, "at": row["run_at"], "needs_approval": state == "pending",
+            # A call policy allows files an approved proposal without the owner: the queue says "Scheduled", not
+            # "Approved in advance".
+            "approved_by_policy": bool(decision.get("allowed_by_policy"))}
+
+
 def scheduled_job(row, plan):
     """``execution_json`` of a scheduled proposal whose apply filed one background job: the wait is gone, the job's
     deadline stays on the proposal so the queue and this worker agree on it. None for unscheduled work."""
@@ -159,6 +200,7 @@ class SignoffService:
                 **common, "responded": {"type": "boolean"}, "include_managed": {"type": "boolean"}, "category": {"enum": list(CATEGORIES)},
                 "execution_states": {"type": "array", "items": {"enum": list(self.ports.execution.execution_states)}, "uniqueItems": True},
                 "states": {"type": "array", "items": {"enum": list(STATES)}, "uniqueItems": True},
+                "scheduled": {"type": "boolean"},
                 "proposer_principal_id": UUID_SCHEMA, "initiated_by_principal_id": UUID_SCHEMA,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "cursor": {"type": "string", "maxLength": 4096},
@@ -281,6 +323,7 @@ class SignoffService:
             value["decision_state"] = "acknowledged"
         value["actionable"] = row["state"] == "pending" and not row["superseded_by_id"]
         value["execution_state"] = self.ports.execution.execution_state(row, uow)
+        value["schedule"] = schedule_view(row)
         if row["category"] == "platform_action":
             if self.ports.platform is ABSENT:
                 # Removing an optional integration must not make retained Signoffs,
@@ -379,7 +422,7 @@ class SignoffService:
         # Pending read-and-acknowledge requests inside ``counts["pending"]``: something to read, not a decision to make.
         to_read = uow.connection.execute(f"SELECT COUNT(*) FROM signoffs s WHERE {clause} AND s.state='pending' "
             f"AND s.superseded_by_id IS NULL AND {ACKNOWLEDGE_SQL}", params).fetchone()[0]
-        filters = {key: arguments[key] for key in ("states", "proposer_principal_id", "initiated_by_principal_id", "category", "execution_states", "responded", "include_managed") if key in arguments}
+        filters = {key: arguments[key] for key in ("states", "proposer_principal_id", "initiated_by_principal_id", "category", "execution_states", "responded", "include_managed", "scheduled") if key in arguments}
         if "states" in filters:
             filters["states"] = sorted(filters["states"])
             if filters["states"]:
@@ -389,6 +432,9 @@ class SignoffService:
             if name in filters:
                 clause += f" AND s.{name} = ?"
                 params.append(filters[name])
+        scheduled = filters.get("scheduled")
+        if scheduled is not None:
+            clause += " AND s.run_at IS " + ("NOT NULL" if scheduled else "NULL")
         binding = canonical_hash({"principal": context.principal_id, "project": context.project_id, "filters": filters})
         limit = arguments.get("limit", 50)
         high_water = uow.connection.execute("SELECT value FROM change_sequences WHERE name = 'signoffs'").fetchone()[0]
@@ -401,6 +447,15 @@ class SignoffService:
             clause += " AND s.updated_sequence > ?"
             params.append(position)
             order = "s.updated_sequence, s.id"
+        elif scheduled is not None:
+            # Scheduled work is read by its time, soonest first, whatever its state.
+            order = "s.run_at, s.id"
+            if arguments.get("cursor"):
+                position = self._position(arguments["cursor"], "scheduled", binding)
+                if not isinstance(position, list) or len(position) != 2 or not all(isinstance(x, str) for x in position):
+                    raise DomainError("validation_error", "Invalid scheduled cursor position")
+                clause += " AND (s.run_at, s.id) > (?, ?)"
+                params.extend(position)
         else:
             order = "CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id"
             if arguments.get("cursor"):
@@ -419,8 +474,9 @@ class SignoffService:
             updated_cursor = self._cursor("updated", binding, rows[-1]["updated_sequence"] if rows else position)
         elif rows and has_more:
             last = rows[-1]
-            next_cursor = self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
-                                                         last["created_at"], last["id"]])
+            next_cursor = (self._cursor("scheduled", binding, [last["run_at"], last["id"]]) if scheduled is not None
+                           else self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
+                                                                last["created_at"], last["id"]]))
         return {"review_scope": {"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"},
                 "review_project_id": context.project_id, "items": [self._dto(row, uow, detail=False) for row in rows],
                 "counts": counts, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more}

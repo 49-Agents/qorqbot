@@ -163,6 +163,11 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual([(item['id'], item['state'], item['actionable']) for item in listed],
                          [(row['id'], 'approved', False)])
 
+    def at(self, minutes=60):
+        """A run time counted from this test's own clock, so a moved clock and the store always agree."""
+        return (datetime.fromisoformat(self.now.replace('Z', '+00:00'))
+                + timedelta(minutes=minutes)).isoformat(timespec='seconds')
+
     def move_on(self, minutes):
         self.now = (datetime.fromisoformat(self.now.replace('Z', '+00:00'))
                     + timedelta(minutes=minutes)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
@@ -181,9 +186,9 @@ class ScheduleFixture(unittest.TestCase):
 
     def test_the_owner_changes_the_time_of_a_waiting_proposal_without_touching_its_bytes(self):
         self.policy.modes['tasks_update'] = 'signoff'
-        identity = plain(self.rename(run_at=later(60)).signoff)['id']
+        identity = plain(self.rename(run_at=self.at(60)).signoff)['id']
         before = self.signoff(identity)
-        moved = later(120)
+        moved = self.at(120)
         result = self.amend(identity, {'schedule': moved})
         self.assertEqual(result.status, 'ok', result.error)
         after = plain(result.data)['signoff']
@@ -201,15 +206,15 @@ class ScheduleFixture(unittest.TestCase):
 
     def test_the_time_is_fixed_once_the_owner_approved(self):
         self.policy.modes['tasks_update'] = 'signoff'
-        identity = plain(self.rename(run_at=later(60)).signoff)['id']
+        identity = plain(self.rename(run_at=self.at(60)).signoff)['id']
         self.assertEqual(self.decide(identity, 'approve').status, 'accepted')
-        result = self.amend(identity, {'schedule': later(180)})
+        result = self.amend(identity, {'schedule': self.at(180)})
         self.assertEqual((result.status, result.error['code']), ('error', 'stale_signoff'))
         self.assertIn('changed', result.error['message'])
 
     def test_an_approval_after_its_time_is_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
-        identity = plain(self.rename(run_at=later(60)).signoff)['id']
+        identity = plain(self.rename(run_at=self.at(60)).signoff)['id']
         self.move_on(120)
         result = self.decide(identity, 'approve')
         self.assertEqual((result.status, result.error['code']), ('error', 'stale_signoff'))
@@ -219,7 +224,7 @@ class ScheduleFixture(unittest.TestCase):
 
     def scheduled(self, minutes=60, **options):
         """File a scheduled rename under the current policy mode, and return the proposal id."""
-        result = self.rename(run_at=later(minutes), **options)
+        result = self.rename(run_at=self.at(minutes), **options)
         self.assertIn(result.status, ('accepted', 'signoff_required'), result.error)
         return (plain(result.data)['signoff'] if result.data else plain(result.signoff))['id']
 
@@ -275,7 +280,7 @@ class ScheduleFixture(unittest.TestCase):
         stranger = self.add_agent()
         identities = []
         for _ in range(3):
-            result = self.rename(run_at=later(60), as_principal=proposer)
+            result = self.rename(run_at=self.at(60), as_principal=proposer)
             self.assertEqual(result.status, 'accepted', result.error)
             identities.append(plain(result.data)['signoff']['id'])
         for who, canceller, code in (('owner', None, 'cancelled_by_owner'),
@@ -290,7 +295,7 @@ class ScheduleFixture(unittest.TestCase):
             self.assertIn('Not this week after all.', json.dumps(self.ok('signoffs_notes_list', {'signoff_id': identity})))
         self.assertEqual(self.title(), 'Example work')
         # Only the three may cancel: another agent is refused and the row still waits.
-        other = self.rename(run_at=later(60), as_principal=proposer)
+        other = self.rename(run_at=self.at(60), as_principal=proposer)
         other_id = plain(other.data)['signoff']['id']
         refused = self.cancel(other_id, as_principal=stranger)
         self.assertEqual((refused.status, refused.error['code']), ('error', 'forbidden'))
@@ -337,6 +342,43 @@ class ScheduleFixture(unittest.TestCase):
                 "SELECT DISTINCT d.agent_id FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id "
                 "WHERE e.source_type='signoffs' AND e.source_id=?", (ran,))}
         self.assertEqual(recipients, {proposer})
+
+    def test_the_list_filter_reads_scheduled_work_soonest_first_and_pages_by_its_time(self):
+        later_work = self.scheduled(120)
+        sooner_work = self.scheduled(60)
+        listed = self.ok('signoffs_list', {'scheduled': True})['items']
+        self.assertEqual([item['id'] for item in listed], [sooner_work, later_work])
+        self.assertEqual([(item['schedule']['state'], item['schedule']['needs_approval'],
+                           item['schedule']['approved_by_policy']) for item in listed],
+                         [('waiting', False, True), ('waiting', False, True)])
+        self.assertEqual(self.ok('signoffs_list', {'scheduled': False})['items'], [])
+        page = self.ok('signoffs_list', {'scheduled': True, 'limit': 1})
+        self.assertTrue(page['has_more'])
+        rest = self.ok('signoffs_list', {'scheduled': True, 'limit': 1, 'cursor': page['next_cursor']})
+        self.assertEqual([item['id'] for item in rest['items']], [later_work])
+        # A cursor of the ordinary browse order is not this query's.
+        browse = self.ok('signoffs_list', {'limit': 1})['next_cursor']
+        refused = self.invoke('signoffs_list', {'scheduled': True, 'cursor': browse})
+        self.assertEqual((refused.status, refused.error['code']), ('error', 'validation_error'))
+
+    def test_each_row_says_what_its_run_time_came_to(self):
+        ran = self.scheduled(60)
+        self.move_on(61)
+        self.signoffs.run_pending()
+        cancelled = self.scheduled(60)
+        self.assertEqual(self.cancel(cancelled).status, 'ok')
+        self.policy.modes['tasks_update'] = 'signoff'
+        too_late = self.scheduled(30)
+        missed = self.scheduled(60)
+        self.assertEqual(self.decide(missed, 'approve').status, 'accepted')
+        self.assertEqual((self.signoff(missed)['schedule']['needs_approval'],
+                          self.signoff(missed)['schedule']['approved_by_policy']), (False, False))
+        self.move_on(31)
+        self.signoffs.sweep_schedule()
+        self.move_on(60)
+        self.signoffs.sweep_schedule()
+        outcomes = {item['id']: item['schedule']['state'] for item in self.ok('signoffs_list', {'scheduled': True})['items']}
+        self.assertEqual(outcomes, {ran: 'ran', cancelled: 'cancelled', too_late: 'too_late', missed: 'expired'})
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
