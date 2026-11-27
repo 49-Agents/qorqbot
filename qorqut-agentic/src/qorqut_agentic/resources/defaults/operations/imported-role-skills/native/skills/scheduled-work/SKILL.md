@@ -42,5 +42,9 @@ from the dashboard. Only work approved and still waiting for its time can be can
 When its time comes it runs: the owner reads "Ran, to read" and you are told. A yellow ending
 means it did not run as planned: too late to approve, not run because its ten-minute window
 passed, or things changed at its time. Tell the owner in plain words and propose again when
-they want it. When the owner comments a new time on a too-late item, propose again with that
-time.
+they want it.
+
+When the owner writes a new time for a too-late item in the conversation, Ordubashy hears it,
+sometimes with the item attached as its source. If the item was Ordubashy's, he proposes it
+again with that time. If another agent proposed it, he tells that agent to propose it again
+with the new time.

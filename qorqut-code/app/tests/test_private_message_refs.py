@@ -1,5 +1,6 @@
 """Private owner–Ordubashy messages link records the way Signoff notes do: same vocabulary, checks and display."""
 from pathlib import Path
+import json
 import tempfile
 import unittest
 
@@ -36,6 +37,25 @@ class PrivateMessageRefsTests(unittest.TestCase):
             self.assertEqual(first['refs'], [{'type': 'signoff', 'id': pricing['id']}])
             self.assertEqual(answer['refs'], [{'type': 'signoff', 'id': chat['id']}, {'type': 'signoff', 'id': pricing['id']}])
             self.assertNotIn('refs_json', answer)
+
+    def test_the_owner_can_tell_ordubashy_a_new_time_on_a_too_late_item(self):
+        # An item whose time passed before approval, in the state the schedule sweep leaves it.
+        runtime = self.runtime
+        late = approval(runtime, 'Send the note')
+        with runtime.database.transaction() as uow:
+            uow.connection.execute("UPDATE signoffs SET state='cancelled', error_json=? WHERE id=?",
+                (json.dumps({'code': 'approval_too_late', 'message': 'Its time passed before approval',
+                             'retryable': False}), late['id']))
+        sent = invoke(runtime, 'owner_conversation_send', {'source': source(late),
+            'text': 'Please propose it for tomorrow at nine.'})
+        self.assertIn('Please propose it for tomorrow at nine.', json.dumps(sent))
+        # It is stored in the one owner–Ordubashy conversation for that Signoff, and both sides read it.
+        with runtime.database.read() as uow:
+            stored = [dict(row) for row in uow.connection.execute(
+                "SELECT source_type, source_id, audience FROM owner_conversations WHERE source_id=?", (late['id'],))]
+        self.assertEqual([(row['source_type'], row['audience']) for row in stored], [('signoff', 'owner_ordubashy')])
+        for ctx in (runtime.owner, runtime.coordinator):
+            self.assertIn('Please propose it for tomorrow at nine.', json.dumps(messages(runtime, late, ctx)))
 
     def test_a_message_without_references_reads_an_empty_list(self):
         chat = create(self.runtime)
