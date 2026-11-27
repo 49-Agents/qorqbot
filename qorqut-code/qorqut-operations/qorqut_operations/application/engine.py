@@ -556,7 +556,7 @@ class Application:
                 self._validate_replay(context, descriptor, arguments, replay, uow)
                 return self.result(context, replay)
             pending = (self.file_executor.pending(context, descriptor, options, input_hash, uow, namespace=namespace)
-                       if self.file_executor and hasattr(self.file_executor, "pending") else None)
+                       if self.file_executor and hasattr(self.file_executor, "pending") and options.run_at is None else None)
             if context.delegation_assignment_id is not None and pending is not None:
                 raise DomainError("forbidden", "Delegated operations cannot resume out-of-transaction file effects")
             if pending is None:
@@ -588,11 +588,11 @@ class Application:
                     descriptor.validate_targets(context, plan, uow)
         if pending is not None:
             return self.result(context, self.file_executor.execute(self, context, descriptor, pending, options, input_hash))
-        if not needs_signoff and any(change.kind == "file" for change in plan.changes):
+        if options.run_at is None and not needs_signoff and any(change.kind == "file" for change in plan.changes):
             if self.file_executor is None:
                 raise DomainError("operation_unavailable", "Durable file execution is not installed")
             return self.result(context, self.file_executor.execute(self, context, descriptor, plan, options, input_hash))
-        if descriptor.external is not None and not needs_signoff:
+        if options.run_at is None and descriptor.external is not None and not needs_signoff:
             descriptor.external(context, plan)  # Slow provider calls never hold SQLite's write lock.
         with self.database.transaction() as uow:
             self.ensure_writes_open(uow)
@@ -615,6 +615,18 @@ class Application:
                 result = self.result(context, self.signoffs.stage(context, descriptor, plan, options, uow))
                 if result.status != "signoff_required":
                     raise DomainError("invalid_result", "Signoff staging must return a proposal reference")
+            elif options.run_at is not None:
+                # Policy allows this call now, and the caller asked for a time: it waits as a Signoff that is already
+                # approved, so the one worker carries it out at that time and every reader sees the same record.
+                current = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
+                if not self._binding_matches(self._binding(context, current), plan.policy_binding):
+                    raise DomainError("revision_conflict", "Authority configuration changed after preparation")
+                self.check_targets(context, plan, uow)
+                if self.signoffs is None:
+                    raise DomainError("operation_unavailable", "Owner signoff staging is not installed")
+                result = self.result(context, self.signoffs.stage_allowed(context, descriptor, plan, options, uow))
+                if result.status != "accepted":
+                    raise DomainError("invalid_result", "Scheduled staging must return an approved proposal")
             else:
                 # The maintenance state was read at this unit's start and nothing has been written since.
                 result = self.apply_prepared(context, plan, uow, _writes_checked=True)

@@ -118,6 +118,20 @@ class ScheduleFixture(unittest.TestCase):
         row = self.signoff(plain(self.rename(run_at=local.isoformat(timespec='seconds')).signoff)['id'])
         self.assertEqual(datetime.fromisoformat(row['run_at'].replace('Z', '+00:00')), local)
 
+    def test_a_call_policy_allows_files_an_approved_proposal_instead_of_applying_it(self):
+        time = later()
+        result = self.rename(run_at=time)
+        self.assertEqual(result.status, 'accepted', result.error)
+        row = plain(result.data)['signoff']
+        self.assertEqual((row['state'], row['decision_state']), ('approved', 'approved'))
+        self.assertTrue(row['decision']['allowed_by_policy'])
+        self.assertIsNone(row['decision']['by'])
+        self.assertEqual(self.title(), 'Example work')
+        # The approved row keeps the exact proposal an approval would bind, and no owner decision was asked for.
+        listed = self.ok('signoffs_list', {})['items']
+        self.assertEqual([(item['id'], item['state'], item['actionable']) for item in listed],
+                         [(row['id'], 'approved', False)])
+
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         reads = self.invoke('tasks_get', {'task_id': 'work'}, run_at=later())

@@ -501,6 +501,20 @@ class SignoffService:
         summary["category"] = row["category"]
         return OperationResult(context.request_id, "signoff_required", signoff=summary)
 
+    def stage_allowed(self, context, descriptor, plan, options, uow):
+        """File a call policy allows now as an approved proposal that runs at its run time.
+
+        No owner decision is recorded; the proposal keeps the same exact change set, targets and binding an approval
+        would, so the one worker applies it through ``run_pending`` when its time comes.
+        """
+        staged = self.stage(context, descriptor, plan, options, uow)
+        identity = staged.signoff["id"]
+        row = uow.repository("signoffs", project_id=plan.review_project_id).get(identity, required=True)
+        ApplyReceipts(uow).create(plan, receipt_id=identity, signoff_id=identity)
+        row = self._update(row, {"state": "approved", "error_json": None,
+            "decision_json": {"kind": "approve", "by": None, "at": self.clock(), "allowed_by_policy": True}}, uow)
+        return OperationResult(context.request_id, "accepted", data={"signoff": self._dto(row, uow)})
+
     def _proposer_context(self, plan, uow):
         loader = getattr(self.app.policy, "context_for", None)
         if loader is None:
