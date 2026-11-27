@@ -17,7 +17,7 @@ from private_thread_runtime import build_runtime, invoke
 
 
 class Keyed:
-    """A keyed extension as ``qorqut_openrouter`` and ``qorqut_treg`` declare one."""
+    """A keyed extension as ``qorqut_openrouter`` declares one."""
     def __init__(self, identity):
         self.id, self.saved, self.refuse = identity, None, False
 
@@ -105,9 +105,9 @@ class SettingsToolsTests(unittest.TestCase):
         self.assertEqual(self.refused(lead, "settings_set", args({"extension": "openrouter", "environment_key": "OPENROUTER_API_KEY"})),
                          "openrouter_key_refused")
         self.assertIsNone(self.openrouter.saved)
-        # treg is a keyed extension, but it is not selected in this installation.
+        # treg is under the extension contract: its key is set up on its own card or with extensions_setup, not here.
         self.assertEqual(self.refused(lead, "settings_set", args({"extension": "treg", "environment_key": "OPENROUTER_API_KEY"})),
-                         "operation_unavailable")
+                         "validation_error")
         self.assertEqual(self.refused(lead, "settings_set", args({"extension": "whatsapp", "environment_key": "X"})), "validation_error")
         # A key itself is never an accepted value.
         self.assertEqual(self.refused(lead, "settings_set", args({"extension": "openrouter", "key": "sk-or-v1-abc"})), "validation_error")

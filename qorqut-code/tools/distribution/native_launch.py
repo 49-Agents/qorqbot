@@ -15,15 +15,18 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.request
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -729,6 +732,9 @@ def initialize(root, env):
         if record.get('state') != 'initialized' or record.get('instance_root') != str(instance):
             raise RuntimeError('The existing instance is incomplete or belongs to a different folder')
         ensure_context_repository(root, env, record)
+        # An installation made before treg came under the extension contract is carried over before anything starts, and
+        # before an update's admission check reads the extension selection (an update runs this ``initialize`` too).
+        migrate_treg(root)
         return record
     if instance.exists() and any(instance.iterdir()):
         raise RuntimeError('The instance folder is not empty and has no successful initialization receipt; nothing was replaced')
@@ -744,6 +750,7 @@ def initialize(root, env):
     (instance / 'config/operational-timezone').write_text(env['QORQUT_TIMEZONE'] + '\n')
     # A new installation keeps Claude Code and Codex in folders of its own from its first start (``client_homes``).
     (root / OWN_CLIENT_HOMES).write_text('1\n')
+    migrate_treg(root)
     return read_json(receipt)
 
 
@@ -758,7 +765,15 @@ def ensure_context_repository(root, env, record):
     run(command, env=env, cwd=root)
 
 
+# treg came under the extension contract after it first shipped, so an installation made before that names its factory
+# in config/extensions.json, keeps its key in config/treg-key and perhaps its own ceiling in the entry's config. Nothing
+# selects treg any more: the built-in folder is found at start. ``migrate_treg`` moves the old key and ceiling into
+# treg's private folder once and removes the old entry and file. The update step accepts the old factory for the same
+# reason: an installation that has it must update, not be refused.
 TREG_FACTORY = 'qorqut_treg.extension:create'
+TREG_ID = 'treg'
+TREG_KEY = re.compile(r'[A-Za-z0-9._~+/=:-]{16,2048}')
+MAX_TREG_CEILING_USD = 1.00
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
 WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
 GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'
@@ -781,17 +796,176 @@ def select_bundled(root, name, factory):
     return True
 
 
-def select_treg(root):
-    """The treg toolkit ships in the runtime and belongs to every installation, new or updated. Selecting it adds its
-    tools only; it contacts nothing and stays idle until the owner adds a treg key in the dashboard."""
-    return select_bundled(root, 'treg', TREG_FACTORY)
-
-
 def select_openrouter(root):
     """The OpenRouter extension ships in the runtime and belongs to every installation, new or updated. Selecting it adds
     the OpenRouter card and the Chat microphone only; it contacts nothing and stays idle until the owner connects their own
     OpenRouter account in the dashboard."""
     return select_bundled(root, 'openrouter', OPENROUTER_FACTORY)
+
+
+# -- carrying over an installation made before treg came under the extension contract ---------------------------------
+PRIVATE_DIRECTORY_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+TREG_CARRY_FAILED = ("treg's old settings could not be fully carried over; what was left in place is tried again at "
+                     "the next start.")
+
+
+def _private_directories(folder):
+    """Make ``folder`` and its parents below ``private/``, each a 0700 directory owned by this user; True when they are
+    private.
+
+    The same rules as the app's private files (``qorqut.private_files``): a symlink, another owner or any group or world
+    access is refused, never quietly fixed, and a failure to make or read one is no failure of the start."""
+    try:
+        for directory in (folder.parents[1], folder.parent, folder):
+            if not os.path.lexists(directory):
+                directory.mkdir()
+                os.chmod(directory, PRIVATE_DIRECTORY_MODE)
+            info = os.lstat(directory)
+            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _write_private(folder, name, data):
+    """Replace ``folder/name`` with ``data``: a new 0600 temporary file, an atomic rename, the folder synced."""
+    temporary = folder / ('.' + name + '-' + uuid.uuid4().hex)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, PRIVATE_FILE_MODE)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(descriptor, view):]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    try:
+        os.replace(temporary, folder / name)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _sync_directory(folder)
+
+
+def _sync_directory(path):
+    sync = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(sync)
+    finally:
+        os.close(sync)
+
+
+def _old_treg_key(path):
+    """The key an earlier installation kept in ``config/treg-key``, or None.
+
+    Only a private regular file (0600, this user, no symlink) is read; a key file that does not meet the rules was never
+    usable by the old extension either, and is left exactly as it is."""
+    try:
+        info = os.lstat(path)
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            return None
+        with path.open('rb') as stream:
+            data = stream.read(4097)
+        value = data.decode('ascii').strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return value if len(data) <= 4096 and TREG_KEY.fullmatch(value) else None
+
+
+def _kept_key(folder):
+    """Whether treg's private folder holds a readable set-up key: the folder and ``setup.json`` are private, and the file
+    holds exactly ``{"key": <a non-empty string>}``, as the set-up reads it."""
+    try:
+        for path, kind in ((folder, stat.S_ISDIR), (folder / 'setup.json', stat.S_ISREG)):
+            info = os.lstat(path)
+            if (stat.S_ISLNK(info.st_mode) or not kind(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                return False
+        with (folder / 'setup.json').open('rb') as stream:
+            data = stream.read(4097)
+        saved = json.loads(data) if len(data) <= 4096 else None
+    except (OSError, ValueError):
+        return False
+    return isinstance(saved, dict) and set(saved) == {'key'} and isinstance(saved['key'], str) and bool(saved['key'])
+
+
+def _old_treg_ceiling(entry):
+    """The ceiling in an old entry's ``config``, when it holds one the old extension accepted."""
+    config = entry.get('config') if isinstance(entry, dict) else None
+    value = config.get('lookup_ceiling_usd') if isinstance(config, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= MAX_TREG_CEILING_USD:
+        return None
+    return float(value)
+
+
+def migrate_treg(root):
+    """Carry one installation made before treg came under the extension contract over to it; True when it changed it.
+
+    Every entry that names the old factory leaves ``config/extensions.json``, in every case. The key the old extension
+    kept in ``config/treg-key`` becomes the set-up's saved value (``setup.json`` in treg's private folder) and the entry's
+    own ceiling becomes ``settings.json`` beside it. A set-up file that is already there is left alone, so a second run
+    cannot lose a newer one. The old key file is removed only once ``setup.json`` holds a key; otherwise it stays exactly
+    as it is, and the next start tries again. Nothing here raises: a folder that is not private, a selection that cannot
+    be read and a write that fails stop what they can and say so in one fixed line. Nothing reads the key into a log, an
+    error or a note, and nothing contacts treg: the status is what the extension's set-up reports at the next start."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    key_path = instance / 'config/treg-key'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(TREG_CARRY_FAILED, file=sys.stderr)
+        return False
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == TREG_FACTORY]
+    if not old and not os.path.lexists(key_path):
+        return False
+    failed = False
+    kept = None
+    ceiling = _old_treg_ceiling(old[0]) if old else None
+    folder = instance / 'private' / 'extensions' / TREG_ID
+    try:
+        kept = _old_treg_key(key_path)
+        if kept and not os.path.lexists(folder / 'setup.json'):
+            if _private_directories(folder):
+                _write_private(folder, 'setup.json', json.dumps({'key': kept}, sort_keys=True).encode())
+            else:
+                failed = True
+        if ceiling is not None and not os.path.lexists(folder / 'settings.json'):
+            if _private_directories(folder):
+                _write_private(folder, 'settings.json', json.dumps({'lookup_ceiling_usd': ceiling}, sort_keys=True).encode())
+            else:
+                failed = True
+    except (OSError, ValueError):
+        failed = True
+    if old:
+        try:
+            mode = stat.S_IMODE(os.lstat(config).st_mode)
+            selected['extensions'] = [item for item in entries
+                                      if not (isinstance(item, dict) and item.get('factory') == TREG_FACTORY)]
+            save_json(config, selected)
+            os.chmod(config, mode)
+        except (OSError, ValueError):
+            failed = True
+    if os.path.lexists(key_path):
+        try:
+            if _kept_key(folder):
+                os.unlink(key_path)
+                _sync_directory(key_path.parent)
+            else:
+                failed = True                     # the old file stays exactly where it is, for the next start
+        except OSError:
+            failed = True
+    if failed:
+        print(TREG_CARRY_FAILED, file=sys.stderr)
+    return True
 
 
 def shipped_whatsapp(runtime):
@@ -1010,7 +1184,6 @@ def main(argv=None):
         require_prerequisites(env, self_contained=bool(bundled(runtime)))
         prepare(root, env)
         record = initialize(root, env)
-        select_treg(root)
         select_openrouter(root)
         select_whatsapp(root, env)
         # First launch installs the agents' browser tool; later launches find it in place.

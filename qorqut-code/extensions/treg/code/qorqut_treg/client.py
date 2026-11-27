@@ -20,7 +20,8 @@ CATALOG_TIMEOUT = 10
 ACCOUNT_TIMEOUT = 15
 CALL_TIMEOUT = 100
 CATALOG_LIMIT = 4 * 1024 * 1024
-CALL_LIMIT = 8 * 1024 * 1024
+# The largest answer seen is DataForSEO's 9.9 MB list of places for the United States, which 8 MiB cut.
+CALL_LIMIT = 16 * 1024 * 1024
 CEILING_HEADER = "X-Treg-Route-Max-Cost"
 
 
@@ -123,7 +124,8 @@ class TregClient:
         path = "/call/" + quote(tool_id, safe="")
         if method == "GET":
             return self.send("GET", path, query=query_string(params), headers=headers, timeout=CALL_TIMEOUT, limit=CALL_LIMIT)
-        return self.send(method, path, body=params or {}, headers=headers, timeout=CALL_TIMEOUT, limit=CALL_LIMIT)
+        return self.send(method, path, body={} if params is None else params, headers=headers, timeout=CALL_TIMEOUT,
+                         limit=CALL_LIMIT)
 
     def account(self, key):
         """``{"org_id", "org"}`` of the team this key spends from. A refused key raises ``invalid_key``."""

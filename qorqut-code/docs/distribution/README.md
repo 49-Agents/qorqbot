@@ -106,8 +106,9 @@ Back up the whole folder while Qorqbot and its agents are stopped. Update with:
 ```
 
 This release supports only updates with unchanged schemas and managed instruction
-contents, with core and the bundled Google Calendar, treg, OpenRouter and WhatsApp
-extensions only. Updates with separately installed
+contents, with core and the bundled Google Calendar, OpenRouter and WhatsApp
+extensions and the built-in treg extension folder only. An installation that still
+selects the earlier treg is carried over at its first start. Updates with separately installed
 connectors are refused until compatible updates are qualified. Instance data is
 never replaced. An interrupted update can be recovered with
 `./qorqbot update --recover` before the new app is admitted to run.

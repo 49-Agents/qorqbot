@@ -1,0 +1,17 @@
+contract: 1
+id: lookupuser
+name: Lookup User
+summary: A test extension that buys one outside lookup through the paid-lookup door and answers what it cost and whether it worked.
+version: 1.0.0
+delivery: downloadable
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+  extensions: [treg]
+code:
+  factory: qorqut_lookupuser.extension:create
+setup:
+  kind: none
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

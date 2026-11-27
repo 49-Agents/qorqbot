@@ -1,0 +1,1 @@
+"""Lookup User, the test extension that buys one lookup through the paid-lookup door."""

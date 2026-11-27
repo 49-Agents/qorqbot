@@ -27,10 +27,10 @@ history, while recomputed snapshot digests identify the selected runtime bytes.
 The default selection contains host, Operations, Context, dashboard, Agentic,
 roles, document history and provider-neutral Email Management. Google Calendar
 remains under the host's `extensions/google-calendar` directory. Selecting its
-source does not configure an account or activate a provider. The treg toolkit
-is under the host's `extensions/treg` directory in the same way; the launcher
-selects it for every installation, and it contacts nothing until the owner adds
-a treg key in the dashboard. The OpenRouter extension is under the host's
+source does not configure an account or activate a provider. treg is a built-in
+extension folder under the host's `extensions/treg`; the registry finds it at
+every start, and it contacts nothing until the owner adds a key on its
+Connections card or hands one in through `extensions_setup`. The OpenRouter extension is under the host's
 `extensions/openrouter` directory in the same way; the launcher selects it for
 every installation, and it contacts nothing until the owner connects their own
 OpenRouter account in the dashboard. The WhatsApp connector is under

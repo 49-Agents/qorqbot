@@ -97,7 +97,10 @@ REQUIRED_RUNTIME_ASSETS = {
     "core-instructions": ("qorqut-agentic/src/qorqut_agentic/resources/defaults/roles/imported-roles",
                           "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml", "qorqut-code/app/qorqut/release_worker/lifetime.py"),
     "google-calendar": ("qorqut-code/extensions/google-calendar/pyproject.toml",),
-    "treg": ("qorqut-code/extensions/treg/pyproject.toml",),
+    # A built-in extension under the extension contract ships as its whole folder: manifest, plugin part, code part and
+    # licence files. The folder's code/ is loaded from there, so no wheel is built from its pyproject.
+    "treg": ("qorqut-code/extensions/treg/extension.yaml", "qorqut-code/extensions/treg/code/qorqut_treg/extension.py",
+             "qorqut-code/extensions/treg/plugin/skills/treg/SKILL.md", "qorqut-code/extensions/treg/LICENSE"),
     "openrouter": ("qorqut-code/extensions/openrouter/pyproject.toml",),
     "whatsapp": ("qorqut-code/extensions/whatsapp/pyproject.toml", "qorqut-code/extensions/whatsapp/LICENSE",
                  "qorqut-code/extensions/whatsapp/LICENSES/GPL-3.0.txt", "qorqut-code/extensions/whatsapp/SOURCE-AVAILABILITY.md"),
@@ -651,10 +654,23 @@ def normalize(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def extension_folder_project(root, relative):
+    """Whether ``relative`` is the ``code/pyproject.toml`` of a built-in extension folder that holds an ``extension.yaml``.
+
+    Such an extension's code is loaded from its folder (``qorqut-code/extensions/<id>/code/``), so it is no first-party
+    project to build a wheel from: it ships with the folder like the manifest and the plugin part."""
+    path = PurePosixPath(relative)
+    return (len(path.parts) == 5 and path.parts[:2] == ("qorqut-code", "extensions")
+            and path.parts[3] == "code" and path.name == "pyproject.toml"
+            and (Path(root) / "qorqut-code" / "extensions" / path.parts[2] / "extension.yaml").is_file())
+
+
 def _projects(root, files, find):
     """{normalized project name: pyproject} and every ``tool.setuptools.package-data`` pattern with its matching files."""
     projects, rows, fileset = {}, [], set(files)
     for relative in sorted(f for f in files if PurePosixPath(f).name == "pyproject.toml"):
+        if extension_folder_project(root, relative):
+            continue
         try:
             data = tomllib.loads((Path(root) / relative).read_text())
         except (tomllib.TOMLDecodeError, UnicodeDecodeError, OSError) as exc:

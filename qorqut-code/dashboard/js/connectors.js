@@ -1,4 +1,4 @@
-// Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, treg, WhatsApp).
+// Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, WhatsApp).
 // `connectorsModel` is pure (unit tested with `node --test dashboard/tests/*.test.js`); `connectorsPanel` renders the
 // panel shown in Settings. Extension status comes from /root/connectors (qorqut.connectors); WhatsApp is linked through its
 // own owner route, /root/extensions/whatsapp/setup, and shows its code from /root/extensions/whatsapp/qr. An extension that
@@ -8,7 +8,6 @@ const connectorsModel = (() => {
   const ICONS = {
     openrouter: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>'),
     whatsapp: icon('<path d="M20 11.6a8 8 0 0 1-11.8 7L4 20l1.4-4.1A8 8 0 1 1 20 11.6z"/>'),
-    treg: icon('<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><path d="M17 14v6M14 17h6"/>'),
   };
   // Owner-facing copy. `does` is what agents can do with it, `why` why it helps, `privacy` what it can see and where it runs.
   const COPY = {
@@ -21,12 +20,6 @@ const connectorsModel = (() => {
       privacy: 'Only what you record goes to OpenRouter and the speech model it runs, and only when you press the microphone. Recordings are not kept on this computer. Your key is kept in a private file on this computer and is never shown to your agents.',
       needs: 'Your own OpenRouter account with a small balance. OpenRouter charges your account for each recording, usually a fraction of a cent.',
       steps: ['Press Connect. OpenRouter opens in this tab.', 'Sign in or create an account there, set a spending limit if you like, and approve.', 'You come back here connected. If you already have an OpenRouter key, press Paste a key instead.']},
-    // A Qorqbot extension: the owner pastes a treg key here and the tools reach every agent through Qorqbot itself.
-    treg: {name: 'treg', does: 'Agents look up live data when a task needs it: search results, keyword and backlink numbers, company and contact details, social profiles and web pages. Lookups run on their own, each capped at $0.10. treg tools that post, send or buy stay switched off.',
-      why: 'One key gives your agents thousands of data tools, so they don’t need a separate account for each service. It works with Claude Code and Codex alike.',
-      privacy: 'What your agents look up goes to treg and the data provider it picks. Your key is kept in a private file on this computer and is never shown to your agents.',
-      needs: 'A treg account and a key from it. treg charges per lookup from a balance you top up there.',
-      steps: ['Create an account at treg.to and add a small balance.', 'Create an API key in your treg account and copy it.', 'Press Add key here, paste the key and save.']},
   };
   const STATUS = {
     connected: {label: 'Connected', tone: 'ok'}, unknown: {label: 'Unknown', tone: 'idle'},
@@ -53,10 +46,6 @@ const connectorsModel = (() => {
       if (item.status === 'connected') return {kind: 'key', label: 'Change key', quiet: true};
       return item.status === 'not_set_up' ? {kind: 'connect', label: 'Connect', key: 'Paste a key'} : {kind: 'none'};
     }
-    if (item.id === 'treg') {
-      if (item.status === 'connected') return {kind: 'key', label: 'Change key', quiet: true};
-      return item.status === 'not_set_up' ? {kind: 'key', label: 'Add key'} : {kind: 'none'};
-    }
     return {kind: 'none'};
   }
   // Explains a status: {text, tone} where tone 'warn' means the owner has to act; null when the card's own copy is enough.
@@ -68,8 +57,6 @@ const connectorsModel = (() => {
   function noteText(item) {
     if (item.id === 'openrouter' && item.status === 'not_installed') return 'Comes with the OpenRouter extension, which isn’t part of this Qorqbot yet.';
     if (item.id === 'openrouter' && item.status === 'not_set_up') return 'Connect your OpenRouter account to turn on voice input.';
-    if (item.id === 'treg' && item.status === 'not_installed') return 'Comes with the treg extension, which isn’t part of this Qorqbot yet.';
-    if (item.id === 'treg' && item.status === 'not_set_up') return 'Add your treg key to turn it on.';
     if (item.id === 'whatsapp') {
       if (item.status === 'not_installed') return 'Comes with the WhatsApp extension, which isn’t part of this Qorqbot.';
       if (item.status === 'unsupported') return 'WhatsApp can’t be linked on this computer yet.';

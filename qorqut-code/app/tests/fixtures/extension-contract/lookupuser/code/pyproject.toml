@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qorqut-lookupuser"
+version = "1.0.0"
+description = "Lookup User, a test extension that buys one lookup through the paid-lookup door"
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qorqut_lookupuser*"]

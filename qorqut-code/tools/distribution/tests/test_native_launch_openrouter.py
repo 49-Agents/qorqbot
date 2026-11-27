@@ -9,11 +9,11 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from native_launch import OPENROUTER_FACTORY, TREG_FACTORY, select_openrouter, select_treg  # noqa: E402
+from native_launch import OPENROUTER_FACTORY, select_openrouter  # noqa: E402
 
 CALENDAR = {'factory': 'qorqut_google_calendar.extension:create', 'config': {}}
 OPENROUTER = {'factory': OPENROUTER_FACTORY, 'config': {}}
-TREG = {'factory': TREG_FACTORY, 'config': {}}
+OTHER = {'factory': 'qorqut_keyed.extension:create', 'config': {}}
 
 
 class OpenRouterSelectionTests(unittest.TestCase):
@@ -30,13 +30,11 @@ class OpenRouterSelectionTests(unittest.TestCase):
     def selected(self):
         return json.loads(self.config.read_text())['extensions']
 
-    def test_a_new_or_updated_installation_gets_openrouter_once_beside_treg(self):
-        self.install({'google_calendar': True, 'treg': True, 'openrouter': True}, [CALENDAR])
-        self.assertTrue(select_treg(self.root))
+    def test_a_new_or_updated_installation_gets_openrouter_once_beside_another_selection(self):
+        self.install({'google_calendar': True, 'keyed': True, 'openrouter': True}, [CALENDAR, OTHER])
         self.assertTrue(select_openrouter(self.root))
-        self.assertEqual(self.selected(), [CALENDAR, TREG, OPENROUTER])
+        self.assertEqual(self.selected(), [CALENDAR, OTHER, OPENROUTER])
         self.assertFalse(select_openrouter(self.root))
-        self.assertFalse(select_treg(self.root))
         self.assertEqual(len(self.selected()), 3)
 
     def test_an_owners_own_openrouter_configuration_is_left_alone(self):
@@ -46,7 +44,7 @@ class OpenRouterSelectionTests(unittest.TestCase):
         self.assertEqual(self.selected(), [own])
 
     def test_a_runtime_without_the_openrouter_wheel_selects_nothing(self):
-        self.install({'google_calendar': True, 'treg': True}, [])
+        self.install({'google_calendar': True, 'keyed': True}, [])
         self.assertFalse(select_openrouter(self.root))
         self.assertEqual(self.selected(), [])
         (self.root / 'runtime/PREPARATION-RECEIPT.json').unlink()

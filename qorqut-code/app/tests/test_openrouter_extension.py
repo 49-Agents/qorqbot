@@ -13,7 +13,7 @@ from qorqut.extensions import ExtensionSet
 
 # The extension is bundled source beside the host (qorqut-code/extensions/openrouter); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "openrouter"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg" / "code"))
 
 from qorqut_openrouter import config as settings, operations
 from qorqut_openrouter.client import Answer, OpenRouterClient, multipart

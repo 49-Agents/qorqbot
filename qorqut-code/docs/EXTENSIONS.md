@@ -6,7 +6,9 @@ build for that, is in [EXTENSION-CONTRACT.md](EXTENSION-CONTRACT.md).
 The core host starts and serves with no extension. Google Calendar is bundled without an account. WhatsApp is built into every
 download and stays dormant until the owner asks Ordubashy to set it up (or uses Settings > Connections); Fastmail and
 Telegram are separate optional installations. Paper and content creation remain outside the publication repository.
-Installed distributions are selected once by the trusted installation configuration, for example:
+treg is the first extension under the [contract](EXTENSION-CONTRACT.md): it is one built-in folder that Qorqbot finds at
+start, not a distribution to select (see the last bullet). Installed distributions are selected once by the trusted
+installation configuration, for example:
 
 ```json
 "extensions": [{"factory": "qorqut_fastmail.extension:create",
@@ -48,6 +50,11 @@ Installed distributions are selected once by the trusted installation configurat
   `openrouter_status` for Ordubashy and three owner routes under `/api/root/extensions/openrouter/` (`key`, `connect`,
   `transcribe`). It reads no key and contacts nothing when selected, and it owns no table or worker. See its
   [README](../extensions/openrouter/README.md).
+- **Contract extensions**: a built-in one is a folder under `extensions/<id>/` beside the app, with `extension.yaml`,
+  `plugin/` and `code/`, found at start by `qorqut.extension_registry`; none of it is named in `config/extensions.json`
+  and no wheel is built for its code. treg is the first: `qorqut-code/extensions/treg/` ships in every download, its
+  `code/` is loaded from the folder, and its card and key set-up are Qorqbot's. See its
+  [README](../extensions/treg/README.md).
 - **Native connections**: an extension that provides an MCP connection names the roles it serves (`NativeConnection.roles`); the
   default role packages do not name any extension.
 
