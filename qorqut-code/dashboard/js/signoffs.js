@@ -512,6 +512,81 @@ function sgCreateView(options) {
     const draft = questionDraft(s); draft.errors = {}; draft.conflict = '';
     sgViews.forEach(peer => peer.render());
   }
+  // A scheduled item says when it runs, in this browser's zone. While it is pending the owner may change that time;
+  // once it is approved the time cannot move, only be canceled and proposed again.
+  const SG_SCHEDULE_WORDS = {ran: 'Ran', failed: 'Failed', not_confirmed: 'Not confirmed', expired: 'Not run',
+    cancelled: 'Cancelled', too_late: 'Too late', conflicted: 'Things changed'};
+  const SG_SCHEDULE_YELLOW = ['failed', 'not_confirmed', 'expired', 'too_late', 'conflicted'];
+  function sgScheduleAt(value) {
+    const when = new Date(value);
+    return Number.isNaN(when.getTime()) ? String(value || '') : when.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
+  }
+  function sgScheduleText(s) {
+    const schedule = s.schedule;
+    if (!schedule) return '';
+    const at = sgScheduleAt(schedule.at);
+    if (schedule.state === 'waiting') return at + ' · ' + (schedule.needs_approval ? 'waiting for your approval'
+      : schedule.approved_by_policy ? 'Scheduled' : 'Approved in advance');
+    return at + ' · ' + (SG_SCHEDULE_WORDS[schedule.state] || 'Finished');
+  }
+  async function sgScheduleChange(s, value, busy) {
+    const c = capture(), at = new Date(value);
+    if (!c || !s || Number.isNaN(at.getTime()) || busy) return;
+    const key = busyKey(c.slug, s);
+    sg.busy.set(key, {key, loading: true}); render();
+    try {
+      const next = coreData(await post(path(c.slug, s.id) + '/amend', {changes: {schedule: at.toISOString()},
+        proposal_revision: s.proposal_revision, payload_hash: s.payload_hash,
+        expected_status_revision: s.status_revision, idempotency_key: newRequestId()})).signoff;
+      if (!next || next.id !== s.id) throw new Error('The new time could not be verified.');
+      if (current(c)) { sg.detailRequest++; sg.listRequest++; sg.loading = false; merge(next); sg.verified.set(next.id, next.status_revision); sg.detailErrors.delete(next.id); }
+      sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
+    } catch (error) {
+      if (current(c)) { sg.detailErrors.set(s.id, error); toast(error.message || 'Could not change the time.'); }
+    } finally { sg.busy.delete(key); render(); }
+  }
+  async function sgScheduleCancel(s) {
+    const note = window.prompt('Cancel this scheduled work? An optional note for the agent:', '');
+    if (note === null) return;
+    try {
+      const body = {signoff_id: s.id, ...(String(note).trim() ? {note: String(note).trim()} : {})};
+      await post('/root/operations/signoffs_cancel_scheduled', body);
+    } catch (error) { toast(error.message || 'Could not cancel it.'); }
+    sg.detailRequest++; sg.listRequest++; render();
+  }
+  function paintSchedule(detail, s, canReview, busy) {
+    const schedule = s.schedule;
+    let box = detail.querySelector('.sg-schedule');
+    if (!schedule) { box?.remove(); return; }
+    if (!box) { box = document.createElement('div'); box.className = 'sg-schedule sg-content';
+      detail.querySelector('.sg-attention-meta')?.after(box); }
+    const waiting = schedule.state === 'waiting';
+    const editable = waiting && s.state === 'pending' && canReview && !busy;
+    const signature = [schedule.state, schedule.at, editable, !!busy].join(':');
+    if (box._schedule === signature) return;
+    box._schedule = signature;
+    box.innerHTML = '<p class="sg-meta sg-when-line"><strong>When:</strong> ' + esc(sgScheduleText(s)) + '</p>';
+    if (editable) {
+      const when = new Date(schedule.at), pad = n => String(n).padStart(2, '0');
+      const field = document.createElement('input');
+      field.type = 'datetime-local'; field.className = 'sg-when';
+      field.setAttribute('aria-label', 'Scheduled time, in this browser\'s zone');
+      field.value = when.getFullYear() + '-' + pad(when.getMonth() + 1) + '-' + pad(when.getDate()) + 'T' + pad(when.getHours()) + ':' + pad(when.getMinutes());
+      const change = document.createElement('button');
+      change.type = 'button'; change.className = 'sg-command'; change.textContent = 'Change time';
+      change.onclick = () => void sgScheduleChange(s, field.value, busy);
+      box.append(field, change);
+    }
+    if (waiting && s.state === 'approved' && owner()) {
+      const cancel = document.createElement('button');
+      cancel.type = 'button'; cancel.className = 'sg-reject'; cancel.textContent = 'Cancel';
+      cancel.onclick = () => void sgScheduleCancel(s);
+      box.append(cancel);
+    }
+    const yellow = SG_SCHEDULE_YELLOW.includes(schedule.state);
+    box.classList.toggle('sg-yellow', yellow);
+    detail.querySelector('.sg-row')?.classList.toggle('sg-yellow', yellow);
+  }
   function paintQuestions(detail, s, canReview, busy) {
     let host = detail.querySelector('.sg-questions');
     if (!sgQuestionFormValid(s)) { host?.remove(); return; }
@@ -892,6 +967,7 @@ function sgCreateView(options) {
     paintMessageEditor(detail,s);
     if (completePreview(s)) paintDraftReview(detail, s, canReview, busy);
     paintQuestions(detail, s, canReview, busy);
+    paintSchedule(detail, s, canReview, busy);
     paintBrowserTab(detail, s);
     const peek = detail.querySelector('[data-sg-email-peek]'), bodyField = detail.querySelector('[data-sg-edit-field="body"]');
     if (peek && bodyField) { const text = bodyField.tagName === 'TEXTAREA' ? bodyField.value : bodyField.textContent; if (peek.textContent !== text) peek.textContent = text; }

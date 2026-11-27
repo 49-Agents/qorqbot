@@ -471,3 +471,8 @@
 .sg-attachment-fields dt { color:var(--fg-2); }
 .sg-attachment-fields dd { margin:0; overflow-wrap:anywhere; }
 .sg-attachment-overview { margin:0; }
+/* A scheduled item says when it runs; one that ended yellow needs the owner's acknowledgement, not a decision. */
+.sg-schedule { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.sg-schedule .sg-when-line { margin: 0; }
+.sg-schedule .sg-when { width: auto; max-width: 100%; }
+.sg .sg-row.sg-yellow { background: color-mix(in srgb, var(--warn) 12%, transparent); border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); }

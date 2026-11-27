@@ -168,7 +168,11 @@ function sgAttentionPaint() {
   const reading=individual && row.input?.kind==='acknowledge', browser=individual && row.input?.kind==='browser_action';
   const heading=reading?'For your attention':browser?'Browser action needed':'Approval needed';
   const icon=browser && typeof CHAT_VIEW_ICONS==='object' && CHAT_VIEW_ICONS.browser ? CHAT_VIEW_ICONS.browser : SG_CLIPBOARD;
-  const title=individual ? row.title : `${delivery.items.length} signoffs need your response`;
+  // The daily summary adds its own line: what is scheduled to run today.
+  const scheduled=(sgAttention.scheduledToday||[]).map(item=>{let at=item.at;
+    try{at=new Date(item.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});}catch(_){}
+    return at+' '+item.title;});
+  const title=individual ? row.title : `${delivery.items.length} signoffs need your response${scheduled.length?'\nScheduled today: '+scheduled.join(' · '):''}`;
   if(typeof desktopNotify!=='undefined')desktopNotify.send({kind:'signoffs',title:individual?row.title:'Waiting on you',
     body:reading?(row.attention?.reason||'For your attention'):individual?(row.attention?.reason||row.project_name||''):`${delivery.items.length} signoffs need your response`,tag:'signoff:'+delivery.id});
   // Share the reply notification card styling; signoff delivery and decision behavior stay independent.
@@ -179,7 +183,8 @@ window.sgAttentionRefresh = async () => {
   sgAttention.loading=true;
   try {
     const [overview, deliveries] = await Promise.all([api('/me/attention'), api('/me/attention/deliveries')]);
-    Object.assign(sgAttention,coreData(overview),{deliveries:coreData(deliveries).items,error:null});
+    const deliveryData=coreData(deliveries);
+    Object.assign(sgAttention,coreData(overview),{deliveries:deliveryData.items,scheduledToday:deliveryData.scheduled_today||[],error:null});
     sgAttentionPaint();
     window.sgAttentionViewsPaint?.();
   } catch (error) { sgAttention.error=error; }
