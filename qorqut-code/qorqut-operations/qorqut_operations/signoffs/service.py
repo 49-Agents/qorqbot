@@ -6,6 +6,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import base64
 from contextlib import nullcontext
+from datetime import timedelta
 import json
 from dataclasses import replace
 from threading import Event, RLock, Thread
@@ -28,7 +29,7 @@ from .lookup import LOCATED, SignoffLookup
 from . import questions
 from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_values
 from .notes import SignoffNotes, eligible, note_required
-from .notifications import SignoffNotifications, instant
+from .notifications import SignoffNotifications, instant, stamp
 from .ports import ABSENT, SignoffPorts, checked_narrowing
 from .rejection import Rejection
 from .reports import ReportTasks
@@ -42,6 +43,10 @@ CONFLICTS = frozenset({"revision_conflict", "forbidden", "policy_denied", "inact
                        "operation_unavailable", "profile_conflict", "document_conflict",
                        "artifact_conflict"})
 FILE_RECOVERY_INTERVAL = 5.0
+# The owner's number: an approved proposal that is later than this after its run time is never applied.
+RUN_WINDOW = timedelta(minutes=10)
+# How many stale scheduled rows one sweep ends.
+SWEEP_LIMIT = 100
 PLATFORM_UNAVAILABLE = "Platform action domain is not installed"
 UUID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
 _UNSET = object()
@@ -904,6 +909,10 @@ class SignoffService:
                 row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
                 if row is None or row["state"] != "approved":
                     return None
+                if row["run_at"] is not None and instant(row["run_at"]) < instant(self.clock()) - RUN_WINDOW:
+                    # Selected before its window closed and claimed after: the late row is never applied.
+                    raise DomainError("run_window_missed", "Its run time passed while the work could not run; "
+                                      "propose it again")
                 context, plan = self._validate(row, uow, approved=True)
                 has_files = any(change.kind == "file" for change in plan.changes)
                 if has_files and self.file_applier is None:
@@ -931,14 +940,59 @@ class SignoffService:
     def run_pending(self, *, limit=50):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Application batch must contain 1-100 proposals")
+        # The sweeps come first, in this same pass, so no restart can apply work whose time cannot be met.
+        self.sweep_schedule()
+        run_by = stamp(instant(self.clock()))
         with self.database.read() as uow:
             ids = [row[0] for row in uow.connection.execute(
-                "SELECT id FROM signoffs WHERE state = 'approved' ORDER BY updated_sequence, id LIMIT ?", (limit,))]
+                "SELECT id FROM signoffs WHERE state = 'approved' AND (run_at IS NULL OR run_at <= ?) "
+                "ORDER BY updated_sequence, id LIMIT ?", (run_by, limit))]
         for signoff_id in ids:
             if self._stop.is_set():
                 break
             self.run_one(signoff_id)
         return len(ids)
+
+    def sweep_schedule(self, *, limit=SWEEP_LIMIT):
+        """End proposals whose scheduled time cannot be met, before this pass applies anything.
+
+        A ``pending`` proposal whose run time has passed can no longer be approved, so it ends ``cancelled`` with
+        ``approval_too_late``. An ``approved`` proposal more than ``RUN_WINDOW`` past its run time is never applied and
+        ends ``failed`` with ``run_window_missed``, which cannot be retried.
+        """
+        now = instant(self.clock())
+        with self.database.read() as uow:
+            too_late = [row[0] for row in uow.connection.execute(
+                "SELECT id FROM signoffs WHERE state = 'pending' AND run_at IS NOT NULL AND run_at <= ? "
+                "ORDER BY run_at, id LIMIT ?", (stamp(now), limit))]
+            missed = [row[0] for row in uow.connection.execute(
+                "SELECT id FROM signoffs WHERE state = 'approved' AND run_at IS NOT NULL AND run_at < ? "
+                "ORDER BY run_at, id LIMIT ?", (stamp(now - RUN_WINDOW), limit))]
+        for signoff_id in too_late:
+            self._end_scheduled(signoff_id, state="pending", error={
+                "code": "approval_too_late", "message": "Its scheduled time passed before it was approved; "
+                "comment a new time and ask the agent to propose it again", "retryable": False})
+        for signoff_id in missed:
+            self._end_scheduled(signoff_id, state="approved", error={
+                "code": "run_window_missed", "message": "Its run time passed while the work could not run; "
+                "propose it again", "retryable": False, "effect_status": "none"})
+        return len(too_late) + len(missed)
+
+    def _end_scheduled(self, signoff_id, *, state, error):
+        """End one stale scheduled proposal the sweeps found, rechecking it inside the writing transaction."""
+        with self.database.transaction() as uow:
+            row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
+            if row is None or row["state"] != state or row["run_at"] is None:
+                return False
+            now = instant(self.clock())
+            late = instant(row["run_at"])
+            if (state == "pending" and late > now) or (state == "approved" and late >= now - RUN_WINDOW):
+                return False
+            domain = DomainError(error["code"], error["message"], retryable=False)
+            if state == "approved":
+                ApplyReceipts(uow).release_unapplied(signoff_id, domain, verified_before={})
+            self._update(row, {"state": "failed" if state == "approved" else "cancelled", "error_json": error}, uow)
+            return True
 
     def _recover_pending_files(self, *, limit=50):
         """Retry retained file applications while the service worker is alive.
@@ -960,6 +1014,14 @@ class SignoffService:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        # A restart after a long stop ends work whose time cannot be met before anything is applied.
+        try:
+            self.sweep_schedule()
+        except DomainError as exc:
+            if exc.code != "maintenance":
+                self.last_worker_error = exc.code
+        except Exception as exc:
+            self.last_worker_error = type(exc).__name__
         self._next_file_recovery_tick = 0
         self._thread = Thread(target=self._work, name="operations-signoffs", daemon=True)
         self._thread.start()

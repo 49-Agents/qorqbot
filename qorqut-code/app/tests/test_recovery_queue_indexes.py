@@ -15,7 +15,7 @@ def queue_fixture(connection):
     for statement in CORE_SCHEMA:
         if statement.startswith(('CREATE TABLE apply_receipts', 'CREATE TABLE resource_claims')):
             connection.execute(statement)
-    connection.execute('CREATE TABLE signoffs(id TEXT PRIMARY KEY,state TEXT,updated_sequence INTEGER UNIQUE)')
+    connection.execute('CREATE TABLE signoffs(id TEXT PRIMARY KEY,state TEXT,updated_sequence INTEGER UNIQUE,run_at TEXT)')
 
 
 def add_receipt(connection, identifier, state, *, error=None, signoff=None, created='same', payload=b'plan'):
@@ -73,7 +73,7 @@ class QueueSelectionTests(unittest.TestCase):
         self.assertLess(after, 100)
 
     def test_approved_signoffs_remain_ordered_and_use_the_partial_index(self):
-        self.connection.executemany('INSERT INTO signoffs VALUES(?,?,?)',
+        self.connection.executemany('INSERT INTO signoffs VALUES(?,?,?,NULL)',
             ((str(i), 'approved' if i % 11 == 0 else 'applied', 1000-i) for i in range(200)))
         query = "SELECT id FROM signoffs WHERE state='approved' ORDER BY updated_sequence,id LIMIT 50"
         expected = self.connection.execute(query).fetchall()

@@ -134,9 +134,9 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual([(item['id'], item['state'], item['actionable']) for item in listed],
                          [(row['id'], 'approved', False)])
 
-    def move_on(self, hours):
+    def move_on(self, minutes):
         self.now = (datetime.fromisoformat(self.now.replace('Z', '+00:00'))
-                    + timedelta(hours=hours)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+                    + timedelta(minutes=minutes)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
     def decide(self, identity, decision):
         row = self.signoff(identity)
@@ -181,11 +181,63 @@ class ScheduleFixture(unittest.TestCase):
     def test_an_approval_after_its_time_is_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         identity = plain(self.rename(run_at=later(60)).signoff)['id']
-        self.move_on(2)
+        self.move_on(120)
         result = self.decide(identity, 'approve')
         self.assertEqual((result.status, result.error['code']), ('error', 'stale_signoff'))
         self.assertIn('time has passed', result.error['message'])
         self.assertEqual(self.signoff(identity)['state'], 'pending')
+        self.assertEqual(self.title(), 'Example work')
+
+    def scheduled(self, minutes=60):
+        """File a scheduled rename under the current policy mode, and return the proposal id."""
+        result = self.rename(run_at=later(minutes))
+        self.assertIn(result.status, ('accepted', 'signoff_required'), result.error)
+        return (plain(result.data)['signoff'] if result.data else plain(result.signoff))['id']
+
+    def error_of(self, identity):
+        return self.signoff(identity)['error']
+
+    def test_approved_work_runs_only_when_its_time_comes(self):
+        identity = self.scheduled(60)
+        self.assertEqual(self.signoffs.run_pending(), 0)
+        self.assertEqual((self.signoff(identity)['state'], self.title()), ('approved', 'Example work'))
+        self.move_on(61)
+        self.assertEqual(self.signoffs.run_pending(), 1)
+        self.assertEqual((self.signoff(identity)['state'], self.title()), ('applied', 'New title'))
+
+    def test_a_pending_proposal_whose_time_passed_ends_approval_too_late(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        identity = self.scheduled(30)
+        self.move_on(31)
+        self.assertEqual(self.signoffs.sweep_schedule(), 1)
+        row = self.signoff(identity)
+        self.assertEqual((row['state'], row['error']['code'], row['error']['retryable']), ('cancelled', 'approval_too_late', False))
+        self.assertEqual(self.title(), 'Example work')
+
+    def test_approved_work_more_than_the_window_late_is_never_applied(self):
+        identity = self.scheduled(60)
+        self.move_on(65)
+        # Inside the window it still runs.
+        self.assertEqual(self.signoffs.sweep_schedule(), 0)
+        self.move_on(10)
+        # More than ten minutes past its time it ends failed, and the next pass leaves it alone.
+        self.assertEqual(self.signoffs.sweep_schedule(), 1)
+        row = self.signoff(identity)
+        self.assertEqual((row['state'], row['error']['code'], row['error']['retryable']), ('failed', 'run_window_missed', False))
+        self.assertEqual(self.signoffs.run_pending(), 0)
+        self.assertEqual((self.signoff(identity)['state'], self.title()), ('failed', 'Example work'))
+
+    def test_a_restart_after_a_long_stop_ends_stale_work_before_it_applies_anything(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        pending = self.scheduled(30)
+        approved = self.scheduled(30)
+        self.assertEqual(self.decide(approved, 'approve').status, 'accepted')
+        self.move_on(180)
+        # Starting the service sweeps first: nothing is applied, both stale rows end.
+        self.signoffs.start()
+        self.addCleanup(self.signoffs.stop)
+        self.assertEqual((self.signoff(pending)['error']['code'], self.signoff(approved)['error']['code']),
+                         ('approval_too_late', 'run_window_missed'))
         self.assertEqual(self.title(), 'Example work')
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):

@@ -9,10 +9,9 @@ This transform is a step of the ordered upgrade and has no command of its own:
     python -m qorqut.migration.upgrade inspect|apply|revert --instance-root ROOT
 
 It adds the nullable column with ``ALTER TABLE``, which leaves every stored row as it was (no proposal made before this
-step waits for a time), adds the trigger that keeps the time editable only while pending, replaces the approved-work
-queue index so it carries the run time, and adds the index the two schedule sweeps read. The stored definition of
-``signoffs`` is then replaced with this build's own compiled one. Reverting drops the column, the trigger and the new
-index and restores the earlier queue index. Waiting proposals are the rows this transform holds: the ordered upgrade
+step waits for a time), adds the trigger that keeps the time editable only while pending and the index the worker's schedule reads use.
+The stored definition of ``signoffs`` is then replaced with this build's own compiled one. Reverting drops the column,
+the trigger and the index. Waiting proposals are the rows this transform holds: the ordered upgrade
 refuses to revert while any exist unless told to discard them.
 """
 from __future__ import annotations
@@ -26,22 +25,16 @@ from qorqut_operations.storage.queue_indexes import OWNER as QUEUE_OWNER
 NAME = 'signoff_schedule'
 TABLE = 'signoffs'
 TRIGGER = 'signoffs_schedule_pending_only'
-QUEUE_INDEX = 'signoffs_approved_queue'
 SCHEDULED_INDEX = 'signoffs_scheduled_run'
 COLUMN = 'run_at TEXT'
 INBOX_OWNER = 'inbox'
 # The three Signoff capture triggers carry the run time to the event finalizer and the history feed.
 CAPTURES = ('inbox_capture_signoffs_insert', 'inbox_capture_signoffs_update', 'inbox_capture_signoffs_delete')
 OBJECTS = frozenset({('trigger', TRIGGER), ('index', SCHEDULED_INDEX)})
-# The table gains the column and the trigger; the approved-work queue index gains the run time; the three capture
-# triggers name it.
-CHANGED = frozenset({('table', TABLE), ('index', QUEUE_INDEX), *(( 'trigger', name) for name in CAPTURES)})
+# The table gains the column and the trigger; the three capture triggers name it.
+CHANGED = frozenset({('table', TABLE), *(('trigger', name) for name in CAPTURES)})
 EARLIER_END = '    request_key TEXT,\n    CHECK ('
 CURRENT_END = '    request_key TEXT,\n    run_at TEXT,\n    CHECK ('
-CURRENT_QUEUE = f"""CREATE INDEX {QUEUE_INDEX} ON signoffs(run_at,updated_sequence,id)
-WHERE state='approved'"""
-EARLIER_QUEUE = f"""CREATE INDEX {QUEUE_INDEX} ON signoffs(updated_sequence,id)
-WHERE state='approved'"""
 TRIGGER_SQL = f"""CREATE TRIGGER {TRIGGER} BEFORE UPDATE OF run_at ON signoffs
 WHEN OLD.run_at IS NOT NEW.run_at AND OLD.state <> 'pending'
 BEGIN SELECT RAISE(ABORT, 'signoff run time may change only while pending'); END"""
@@ -92,13 +85,10 @@ def strip(contribution):
         return replace(contribution, schema=tuple(
             _earlier_capture(sql) if _capture(sql) else sql for sql in contribution.schema))
     if contribution.owner == QUEUE_OWNER:
-        if contribution.schema.count(CURRENT_QUEUE) != 1:
-            raise DomainError('invalid_database', 'The queue schema does not carry the scheduled approved-work index')
         earlier = [sql for sql in contribution.schema if not sql.lstrip().startswith(f'CREATE INDEX {SCHEDULED_INDEX} ')]
         if len(earlier) != len(contribution.schema) - 1:
             raise DomainError('invalid_database', 'The queue schema does not carry the scheduled run index')
-        return replace(contribution, schema=tuple(
-            EARLIER_QUEUE if sql == CURRENT_QUEUE else sql for sql in earlier))
+        return replace(contribution, schema=tuple(earlier))
     return contribution
 
 
@@ -128,8 +118,6 @@ def forward(connection, objects):
     for name in CAPTURES:
         connection.execute(f'DROP TRIGGER {name}')
         connection.execute(objects[('trigger', name)][1])
-    connection.execute(f'DROP INDEX {QUEUE_INDEX}')
-    connection.execute(objects[('index', QUEUE_INDEX)][1])
     connection.execute(objects[('index', SCHEDULED_INDEX)][1])
 
 
@@ -144,8 +132,6 @@ def backward(connection):
         connection.execute(f'DROP TRIGGER {name}')
         connection.execute(_earlier_capture(stored_capture))
     connection.execute(f'DROP INDEX {SCHEDULED_INDEX}')
-    connection.execute(f'DROP INDEX {QUEUE_INDEX}')
-    connection.execute(EARLIER_QUEUE)
     connection.execute(f'ALTER TABLE {TABLE} DROP COLUMN run_at')
     _replace(connection, earlier)
 

@@ -29,7 +29,6 @@ PROJECTS = ('table', 'projects')
 OPEN_HEAD = ('index', context_step_aside.OLD_INDEX)
 SINGLE_PROCESSING = ('index', context_step_aside.NEW_INDEX)
 SIGNOFFS = ('table', 'signoffs')
-APPROVED_QUEUE = ('index', signoff_schedule.QUEUE_INDEX)
 CAPTURES = tuple(('trigger', name) for name in signoff_schedule.CAPTURES)
 
 
@@ -117,10 +116,9 @@ class UpgradeTests(unittest.TestCase):
                           {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, SCHEDULE: 0}))
         after = read_objects(self.connection)
         # Every changed or added object is one a transform declares: the two tables later steps alter, the Context
-        # queue's open-input index, the Signoffs table with its approved-work queue index, and the three Signoff
-        # capture triggers that carry the run time.
+        # queue's open-input index, the Signoffs table and the three capture triggers that carry the run time.
         self.assertEqual({key for key in objects if after.get(key) != objects[key]},
-                         {OBSERVATIONS, PROJECTS, OPEN_HEAD, SIGNOFFS, APPROVED_QUEUE, *CAPTURES})
+                         {OBSERVATIONS, PROJECTS, OPEN_HEAD, SIGNOFFS, *CAPTURES})
         self.assertEqual(set(after) - set(objects), {SINGLE_PROCESSING, *action_digest.OBJECTS, *signoff_schedule.OBJECTS})
         self.assertEqual(after, dict(self.states[-1][1]) | {key: value for key, value in after.items() if key[1] == 'synthetic_records'})
         self.assertEqual(self.observation(), {'id': 'rule', 'run_id': None, 'cluster_id': 'filed-by-agents', 'kind': 'owner_complaint',
@@ -244,7 +242,6 @@ class UpgradeTests(unittest.TestCase):
         after = read_objects(self.connection)
         self.assertNotIn(('trigger', signoff_schedule.TRIGGER), after)
         self.assertNotIn(('index', signoff_schedule.SCHEDULED_INDEX), after)
-        self.assertEqual(after[APPROVED_QUEUE][1], signoff_schedule.EARLIER_QUEUE)
         self.assertNotIn('run_at', {row[1] for row in self.connection.execute('PRAGMA table_info(signoffs)')})
         self.assertEqual(self.connection.execute("SELECT state FROM signoffs WHERE id='scheduled'").fetchone()[0], 'approved')
         self.assertEqual(self.connection.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
