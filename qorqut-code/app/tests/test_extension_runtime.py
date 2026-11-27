@@ -113,7 +113,7 @@ class RuntimeCase(unittest.TestCase):
 
     def start(self, before=None):
         from qorqut.service.runtime import build_runtime
-        runtime = build_runtime(self.export, paths=self.paths)
+        runtime = build_runtime(self.export, paths=self.paths, make_tables=True)   # the service's start
         if before is not None:
             before(runtime)
         runtime.start()

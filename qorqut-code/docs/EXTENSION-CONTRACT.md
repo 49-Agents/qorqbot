@@ -443,6 +443,7 @@ An extension author writes none of the following.
 | `extensions_switch` | On or off for an agent |
 | The Connections card | One card per extension in Settings > Connections: name, summary, status, the set-up step, on and off |
 | Private storage | One private folder per extension and helpers to read and write it |
+| Paid lookups | One door (`runtime.paid_lookups`) through which an extension's code buys an outside lookup through another extension, such as treg, without ever holding its key. The provider applies its ceiling and records every call |
 | The index of downloadable extensions | One file next to the app, written for each app release: for each extension its id, version, name, summary, app versions, platforms, set-up kind and required extensions, and for each bundle its platform, address, checksum and size |
 | Hooks and nudges | Reads every switched-on extension's `hooks.yaml` and delivers the texts at the five points |
 | Record types | Reads every installed extension's `records.yaml` |
@@ -536,7 +537,7 @@ files hold, it reports a problem and never fails.
 | Finding extension folders at start, with a status for each | Exists for folders that hold an `extension.yaml`. Index entries with no folder show as `not_installed`, or `unsupported` |
 | The plugin part copied into the agentic layer, kept in its history | Exists |
 | On and off per agent, with the session restart | Exists; switched by the owner or by Ordubashy |
-| The code part of an extension loaded from its folder | Exists for tools, services, the set-up handler and tables; treg uses the tools, the key set-up and its private folder. A code part that uses any other part of the declaration is refused until that is built |
+| The code part of an extension loaded from its folder | Exists for tools, services, the set-up handler and tables; treg uses the tools, the key set-up, its private folder and its table of bought lookups, and offers the paid-lookup door. A code part that uses any other part of the declaration is refused until that is built |
 | Packages an extension brings | Exist: judged against the running Qorqbot, unpacked at install, one version across extensions. Not tried yet with a real download on a running installation, nor on a Mac or Windows disk |
 | Tables of an extension's own | Exist: declared by the code, made at a start or before a staged folder is moved in, recorded in the database, read wherever the database is opened (start, upgrade, app update, recovery), kept over a removal. Not built: deleting them, which waits for the owner's decision; changing or dropping a table in an update, which the contract forbids |
 | Skill discovery line and the skill-read gate | Exist |
@@ -662,6 +663,13 @@ The owner's word changes any of these.
    package of that download does not stay importable in place of the folder's code: an update replaces the runtime and its
    Python environment, and the new environment carries no treg package. The `qorqut_treg` name an old configuration entry
    uses is accepted by the update step only so that such an installation can update.
+4. An extension buys an outside lookup only through the paid-lookup door (`runtime.paid_lookups`), and only under treg's
+   ceiling. It never holds treg's key; the door hands its request to treg, which applies the ceiling and the key.
+5. The door does not look at the per-agent switches of treg. The caller's own switch decides which agents reach the
+   caller's tools, and treg's ceiling still limits every lookup the caller buys.
+6. Every lookup bought through the door is recorded in treg's own table, `treg_calls`: the caller, the agent, the tool,
+   the ceiling, the cost and the outcome, without the inputs or the answer. A record that cannot be written is logged by
+   kind only, and the answer is still returned.
 
 **Not decided**
 

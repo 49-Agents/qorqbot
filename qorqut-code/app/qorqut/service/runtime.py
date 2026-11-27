@@ -77,6 +77,7 @@ class Runtime:
     extension_registry: object = None  # the installed extensions (``qorqut.extension_registry``); recorded at start
     extension_restarts: object = None  # restarts the sessions whose extensions in effect changed
     extension_setups: object = None  # runs the set-up of the installed extensions (``qorqut.extension_setup``)
+    paid_lookups: object = None  # the door a contract extension's code buys paid outside lookups through
     # By extension id, the ``GatedService`` of each service of a loaded contract extension, in place of its own.
     extension_gates: object = None
     agentic_inbox_bridge: object = None
@@ -793,6 +794,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         if extension.id not in contract:
             extension.install(runtime)
     if extension_registry is not None:
+        # The paid-lookup door exists before any code part is installed, so a provider's install can offer it.
+        from qorqut.extension_lookups import PaidLookups
+        runtime.paid_lookups = PaidLookups(extension_registry)
         from qorqut.extension_registry import NOT_LOADED, install_code
         install_code(runtime, extension_registry, registry)
         # Set-ups run through one place, for the owner's card and Ordubashy's tool alike. A loaded contract extension's

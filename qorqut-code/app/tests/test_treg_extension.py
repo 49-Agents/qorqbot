@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut.extension_lookups import PaidLookups
 from qorqut.extension_private import PrivateFolder
 from qorqut.extension_setup import KeySetup
 from qorqut.extensions import ExtensionSet
@@ -82,8 +83,10 @@ class Base(unittest.TestCase):
         self.registry = Registry()
         self.profile = NS(data={"role": {"id": "global-worker"}, "status": "active"}, scope=NS(kind="ecosystem"))
         resolver = NS(profile=lambda principal, connection=None: (self.profile, None))
-        self.runtime = NS(paths=NS(instance_root=self.root), registry=self.registry, resolver=resolver,
-                          extension_private=lambda ext_id: PrivateFolder(self.root, ext_id))
+        # The paid-lookup door is core's; treg offers it its provider at install, and these tests never buy through it.
+        self.door = PaidLookups(NS())
+        self.runtime = NS(paths=NS(instance_root=self.root), registry=self.registry, resolver=resolver, database=None,
+                          extension_private=lambda ext_id: PrivateFolder(self.root, ext_id), paid_lookups=self.door)
         self.extension.install(self.runtime)
         self.ops = self.extension.operations
         self.folder = self.extension.folder
@@ -117,6 +120,8 @@ class DeclarationTest(Base):
         # Only the parts a contract extension may give: its catalog, its install and its key set-up. No route, policy
         # rule, error status, storage contribution or private signing rule.
         self.assertIsInstance(self.extension.setup_handler(), KeySetup)
+        self.assertEqual([(item.owner, set(item.tables)) for item in self.extension.tables()],
+                         [("treg", {operations.CALLS_TABLE})])
         self.assertEqual((self.extension.owner_routes(), self.extension.integration_routes(),
                           self.extension.agent_routes()), ((), (), ()))
         self.assertEqual((self.extension.error_statuses(), self.extension.policy_rules()), ({}, {}))
@@ -138,6 +143,7 @@ class DormancyTest(Base):
         self.folder.write("setup.json", b"not a set-up")
         self.folder.write("settings.json", b"not settings")
         extension = Treg(client=self.client)
+        self.runtime.paid_lookups = PaidLookups(NS())        # a start builds a new runtime, and so a new door
         extension.install(self.runtime)
         self.assertEqual((self.client.accounts, self.client.calls, self.client.tool_reads), ([], [], []))
         # The ceiling is read at a call, not at start: the damaged file refuses the call with one fixed sentence.

@@ -14,15 +14,17 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import threading
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import schema
 from qorqut_operations.application.registry import CatalogEntry
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import DomainError, new_id, plain, utc_now
 
 from . import config as settings
 
+LOGGER = logging.getLogger(__name__)
 SEARCH, TOOL_GET, LOOKUP, BALANCE = "treg_search", "treg_tool_get", "treg_lookup", "treg_balance"
 NAMES = (SEARCH, TOOL_GET, LOOKUP, BALANCE)
 EXPOSURE = frozenset({"mcp"})
@@ -38,6 +40,11 @@ MAX_RESULT_BYTES = 200 * 1024       # what one lookup may put in an agent's cont
 PREVIEW_CHARACTERS = 20_000
 MAX_INPUT_BYTES = 24 * 1024
 MAX_EXAMPLE_CHARACTERS = 4_000
+# The record of lookups another extension bought through the paid-lookup door, declared by ``tables()``.
+CALLS_TABLE = "treg_calls"
+CALLS_STATEMENTS = (f"CREATE TABLE {CALLS_TABLE} (id TEXT PRIMARY KEY NOT NULL, at TEXT NOT NULL, "
+                    "extension TEXT NOT NULL, agent_id TEXT, tool_id TEXT NOT NULL, ceiling_usd REAL NOT NULL, "
+                    "cost_usd REAL, status INTEGER, ok INTEGER, call_id TEXT, revision INTEGER NOT NULL DEFAULT 1)",)
 NOT_SET_UP = ("treg is not set up yet. The owner adds the key on the treg card in Settings, Connections, or Ordubashy "
               "hands it in with extensions_setup.")
 BAD_KEY = ("treg did not accept the saved key. The owner adds a new one on the treg card in Settings, Connections, or "
@@ -99,6 +106,27 @@ def _bounded(value, limit):
         return None
 
 
+def _cost_usd(answer):
+    """What treg said this call cost, in US dollars, or None when it did not say."""
+    micro = answer.headers.get("x-treg-cost-micro")
+    return round(int(micro) / 1_000_000, 6) if isinstance(micro, str) and micro.isdigit() else None
+
+
+def refusal(answer):
+    """``None`` for an answer, otherwise treg's own kind of refusal: ``"bad_key"``, ``"over_ceiling"``, ``"no_funds"``
+    or ``"other"``. The same reading serves ``treg_lookup`` and the paid-lookup door."""
+    if answer.headers.get("x-treg-error") is None:
+        return None
+    code = _error_code(answer.body)
+    if answer.status in (401, 403) and code not in ("funds_required", "tag_blocked"):
+        return "bad_key"
+    if answer.status == 402 and code == "route_max_cost":
+        return "over_ceiling"
+    if answer.status == 402:
+        return "no_funds"
+    return "other"
+
+
 def _error_code(body):
     """treg's short error word, from ``{"error": ...}`` or ``{"detail": {"error": ...}}``."""
     if not isinstance(body, dict):
@@ -111,6 +139,7 @@ def _error_code(body):
 class TregOperations:
     def __init__(self, runtime, extension, *, clock=None):
         self.runtime, self.extension = runtime, extension
+        self.database = runtime.database
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._tools, self._lock = {}, threading.Lock()
 
@@ -196,9 +225,10 @@ class TregOperations:
         return result
 
     # -- one lookup ----------------------------------------------------------------------------------------------------
-    def _dispatch(self, tool_id, params, max_cost_usd):
+    def _dispatch(self, tool_id, params, max_cost_usd, *, attempted=None):
         """The one path a lookup takes: the catalog label check, the key, the ceiling and the call.
-        Answers ``(tool_id, ceiling, answer)``."""
+        Answers ``(tool_id, ceiling, answer)``. ``attempted``, given by the paid-lookup door, is filled just before the
+        request so a call that was tried and not answered can be recorded."""
         params = plain(params or {})                        # the engine may hand over frozen values
         if len(json.dumps(params, default=str)) > MAX_PARAMS_BYTES:
             raise DomainError("validation_error", "params is too large for one lookup")
@@ -208,6 +238,8 @@ class TregOperations:
             raise DomainError("forbidden", f"treg labels {tool_id} as \"{entry.get('kind')}\", not a lookup. treg_lookup runs "
                                            "lookups only; ask the owner if this action is needed.")
         ceiling = min(self.ceiling(), max_cost_usd or settings.MAX_CEILING_USD)
+        if attempted is not None:
+            attempted.update(tool_id=tool_id, ceiling=ceiling, sent=True)
         answer = self.extension.client.call(tool_id, entry["method"].upper(), params, key=key, ceiling_usd=ceiling)
         return tool_id, ceiling, answer
 
@@ -217,18 +249,15 @@ class TregOperations:
 
     @staticmethod
     def outcome(tool_id, answer, ceiling):
-        refused = answer.headers.get("x-treg-error") is not None        # treg's own refusal, not the provider's answer
-        code = _error_code(answer.body)
-        if refused and answer.status in (401, 403) and code not in ("funds_required", "tag_blocked"):
+        refused = refusal(answer)
+        if refused == "bad_key":
             raise DomainError("operation_unavailable", BAD_KEY)
-        micro = answer.headers.get("x-treg-cost-micro")
-        result = {"tool_id": tool_id, "ok": answer.ok, "status": answer.status,
-                  "cost_usd": round(int(micro) / 1_000_000, 6) if isinstance(micro, str) and micro.isdigit() else None,
+        result = {"tool_id": tool_id, "ok": answer.ok, "status": answer.status, "cost_usd": _cost_usd(answer),
                   "call_id": answer.headers.get("x-treg-call-id"), "served_by": answer.headers.get("x-treg-served-by")}
-        if refused and answer.status == 402 and code == "route_max_cost":
+        if refused == "over_ceiling":
             result["note"] = (f"treg refused: this lookup would cost more than the ${ceiling:.2f} ceiling for lookups "
                               "without approval. Use a cheaper tool or a smaller request, or ask the owner.")
-        elif refused and answer.status == 402:
+        elif refused == "no_funds":
             result["note"] = "The owner's treg balance is too low for this lookup. Ask the owner to add funds at treg.to."
         elif refused:
             result["note"] = "treg refused this call; its answer says why."
@@ -249,4 +278,41 @@ class TregOperations:
             if problem.code == "invalid_key":
                 raise DomainError("operation_unavailable", BAD_KEY) from None
             raise
+
+    # -- the paid-lookup door ------------------------------------------------------------------------------------------
+    def paid(self, context, *, extension, tool_id, params, max_cost_usd=None):
+        """Buy one lookup for another extension's code, as the paid-lookup door asks. The same dispatch as
+        ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer."""
+        attempted = {}
+        try:
+            tool_id, ceiling, answer = self._dispatch(tool_id, params, max_cost_usd, attempted=attempted)
+        except DomainError:
+            if attempted.get("sent"):
+                self._record(extension, getattr(context, "agent_id", None), attempted["tool_id"],
+                             attempted["ceiling"])
+            raise
+        self._record(extension, getattr(context, "agent_id", None), tool_id, ceiling, answer)
+        refused = refusal(answer)
+        if refused == "bad_key":
+            raise DomainError("operation_unavailable", BAD_KEY)
+        return {"tool_id": tool_id, "ok": answer.ok, "status": answer.status, "cost_usd": _cost_usd(answer),
+                "call_id": answer.headers.get("x-treg-call-id"), "served_by": answer.headers.get("x-treg-served-by"),
+                "refused": None if refused is None else refused,
+                "body": None if answer.truncated else answer.body, "truncated": answer.truncated}
+
+    def _record(self, extension, agent_id, tool_id, ceiling, answer=None):
+        """Record one sent call, in a short transaction of its own; a record that cannot be written is logged by kind
+        only and never loses the answer."""
+        try:
+            with self.database.transaction(operation="treg.call") as uow:
+                uow.connection.execute(
+                    f"INSERT INTO {CALLS_TABLE} (id, at, extension, agent_id, tool_id, ceiling_usd, cost_usd, status, ok, "
+                    "call_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (new_id(), utc_now(), extension, agent_id, tool_id, ceiling,
+                     None if answer is None else _cost_usd(answer),
+                     None if answer is None else answer.status,
+                     None if answer is None else int(answer.ok),
+                     None if answer is None else answer.headers.get("x-treg-call-id")))
+        except Exception as exc:  # noqa: BLE001 - any failure in the record must leave the answer intact
+            LOGGER.warning("treg_call_not_recorded error=%s", type(exc).__name__)
 

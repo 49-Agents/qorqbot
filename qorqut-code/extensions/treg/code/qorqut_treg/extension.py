@@ -5,8 +5,8 @@ Qorqut MCP as four Global read operations (``treg_search``, ``treg_tool_get``, `
 every agent client reaches it the same way and the service, not the agent, decides what may run and what it may cost.
 
 treg follows the extension contract (``docs/EXTENSION-CONTRACT.md``): it is one built-in folder, it gives Qorqbot only
-its tools, its install, its key set-up and, later, its own table, and Qorqbot supplies the routes, the card and the
-private folder. The owner types the key on the treg card in Settings, Connections, or Ordubashy hands it in with
+its tools, its install, its key set-up and its own table, and Qorqbot supplies the routes, the card and the private
+folder. The owner types the key on the treg card in Settings, Connections, or Ordubashy hands it in with
 ``extensions_setup``; ``KeySetup`` checks it with treg and keeps it in ``setup.json`` in treg's private folder. The
 one optional setting, the lookup ceiling, lives beside it in ``settings.json``.
 
@@ -19,6 +19,8 @@ import re
 
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.assembly import StorageContribution
+from qorqut_operations.storage.specs import TableSpec
 
 from qorqut.extension_contract import SetupField
 from qorqut.extension_setup import KeySetup
@@ -47,11 +49,16 @@ class Treg(Extension):
     def catalog(self):
         return (CatalogContribution(ID, entries=operations.catalog_entries()),)
 
+    def tables(self):
+        return (StorageContribution(ID, {operations.CALLS_TABLE: TableSpec(("id",))},
+                                    schema=operations.CALLS_STATEMENTS),)
+
     # -- runtime wiring --------------------------------------------------------------------------------------------
     def install(self, runtime):
         self.folder = runtime.extension_private(ID)
         self.handler = KeySetup(self.folder, FIELDS, self.check)
         self.operations = operations.TregOperations(runtime, self).register(runtime.registry)
+        runtime.paid_lookups.provide(ID, self.operations.paid)
 
     def setup_handler(self):
         return self.handler

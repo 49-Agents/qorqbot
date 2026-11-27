@@ -57,6 +57,13 @@ holds a value outside the rule is refused with one fixed sentence at the call.
 Lookups run without the owner's approval. The owner can still switch any of the four tools off for one agent in that
 agent's tool settings.
 
+## Lookups bought by another extension
+
+Another extension's code can buy one lookup through Qorqbot's paid-lookup door (`runtime.paid_lookups`) without ever
+holding the key: treg offers the door at install, applies the same ceiling and makes the same call, and the caller gets
+the answer and what it cost. The door does not look at treg's per-agent switches; the caller's own switch decides which
+agents reach the caller's tools.
+
 ## What it sends to treg
 
 - Catalog reads (`treg_search`, `treg_tool_get`, and the label check before a lookup) carry the search words or the tool
@@ -67,8 +74,9 @@ agent's tool settings.
 ## What it stores
 
 The set-up's saved values in `private/extensions/treg/setup.json` (the key) and the optional
-`private/extensions/treg/settings.json` (the ceiling), and nothing else. It owns no database table, keeps no copy of an
-answer and records nothing in the host's history. It does not run treg actions, upload files, use treg's CLI or MCP
+`private/extensions/treg/settings.json` (the ceiling). Lookups another extension buys through the door are recorded in
+`treg_calls`: the caller, the agent, the tool, the ceiling, the cost and the outcome, without the inputs or the answer.
+Agent lookups are not recorded. It keeps no copy of an answer and records nothing in the host's history. It does not run treg actions, upload files, use treg's CLI or MCP
 server, or add treg as a connector of the owner's Claude account. It does not top up the balance or create the treg
 account.
 
