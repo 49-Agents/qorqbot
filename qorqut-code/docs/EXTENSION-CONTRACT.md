@@ -2,7 +2,8 @@
 
 Draft 4, 27 November 2026. The owner was walked through draft 1 and agreed to the contract with the changes recorded in
 [section 15](#15-decisions-and-open-points). Draft 3 follows what the first build pieces settled. Draft 4 adds the owner's
-ruling of 27 November: Ordubashy hands in keys, and an extension can ship a set-up guide.
+ruling of 27 November: Ordubashy hands in keys, and an extension can ship a set-up guide that reaches him before it is
+set up.
 
 This page says how every Qorqbot extension must look and behave. It is the target. Parts marked **to build** do not exist
 yet; [section 13](#13-what-exists-and-what-is-to-build) lists them. Bringing today's extensions under this contract is
@@ -614,9 +615,8 @@ All dates are 26 November 2026, unless a point gives its own.
 21. The approval card for a removal has two buttons: "Remove", and "Remove and delete its data".
 22. An app update goes ahead when an installed extension no longer fits the new version. That extension stays installed
     and shows as `unsupported`.
-23. 27 November 2026: Ordubashy handles keys, and an extension can ship a set-up guide. In the owner's words: "key
-    handling, we want Ordubashy to manage that. We want him to be able to handle keys. And let's wire in the thing. The
-    setup guide." His example of what a guide is for: "register and buy credits for openseo".
+23. 27 November 2026: Ordubashy may hand in a key, and an extension may ship a set-up guide that reaches him before its
+    set-up is done.
 
 **Built and put to the owner, who has not answered yet**
 
@@ -633,15 +633,19 @@ All dates are 26 November 2026, unless a point gives its own.
 6. 27 November 2026, built on decision 23, not chosen by the owner: Ordubashy hands in a key with the action `give` of
    `extensions_setup`.
 7. 27 November 2026, likewise: the guide is named in the manifest by the field `setup.guide`.
-8. 27 November 2026, likewise: signing in and scanning a code stay the owner's, on the Connections card. Ordubashy hands
+8. 27 November 2026, likewise: a typed value is kept out of every record Qorqbot makes of the call. No plan, stored
+   arguments, database table, action log, receipt, Signoff, tool result, note, error or log line holds it; only the
+   extension's private folder keeps it.
+9. 27 November 2026, likewise: signing in and scanning a code stay the owner's, on the Connections card. Ordubashy hands
    in only the values of a `key` set-up.
 
 **Written into the draft and shown to the owner, who did not object**
 
 The owner's word changes any of these.
 
-1. Connecting an account has no approval card of its own: the owner's step on the Connections card is the approval, as
-   with WhatsApp today. The owner had earlier agreed to a card before connecting an account.
+1. Connecting an account has no approval card of its own: the owner's step on the Connections card, or for a key his
+   request that Ordubashy hand it in, is the approval, as with WhatsApp today. The owner had earlier agreed to a card
+   before connecting an account.
 2. Removing a downloadable extension shows an approval card. Its private part and tables are kept unless the owner asks
    for them to be deleted.
 3. Background work stops when the extension is off for every agent, and the connection is kept.
