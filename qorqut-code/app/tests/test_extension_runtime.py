@@ -228,8 +228,9 @@ class ExtensionRuntimeTest(RuntimeCase):
 
 
 class KeyedRuntimeTest(RuntimeCase):
-    """The ``keyed`` example end to end: its code is loaded at start and stays dormant until the owner types its token on
-    the Connections card; then its tool is Ordubashy's and its service runs, until the owner disconnects it."""
+    """The ``keyed`` example end to end: its code is loaded at start and stays dormant until Ordubashy hands its token in
+    with ``give`` or the owner types it on the Connections card; then its tool is Ordubashy's and its service runs,
+    until the owner disconnects it."""
     FOLDER = KEYED
 
     def setUp(self):
@@ -306,7 +307,9 @@ class KeyedRuntimeTest(RuntimeCase):
         self.assertEqual(plain(self.call(runtime, ordubashy, STATUS_TOOL).error)["code"], "policy_denied")
         self.assertFalse((self.paths.instance_root / "private" / "extensions" / "keyed").exists())
 
-        # Ordubashy starts the set-up and is given the guide from the agentic layer and the field to hand in.
+        # Ordubashy starts the set-up and is given the guide from the agentic layer and the field to hand in. The
+        # extension is in effect for nobody yet, so its skill and tool are not his; the guide reaches him past that.
+        self.assertEqual(registry.on_for(ordubashy), ())
         started = self.call(runtime, ordubashy, "extensions_setup", {"extension": "keyed", "action": "start"})
         self.assertEqual(started.status, "ok", plain(started.error))
         self.assertEqual(plain(started.data)["next"],

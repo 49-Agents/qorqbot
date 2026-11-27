@@ -286,7 +286,8 @@ class ExtensionOperations:
         status, guided = entry.status, "guide" in shown
         if action == "give" and status != "ready":
             return entry.note or NEXT["again"].format(name=name)
-        if status in ("not_set_up", "setting_up") and can_set_up(entry) and (
+        # Only start and status answer with the guide and the fields, so only they say to hand them in.
+        if action in ("start", "status") and status in ("not_set_up", "setting_up") and can_set_up(entry) and (
                 kind == "key" or status == "setting_up" or guided):
             step = NEXT["give" if kind == "key" else "setting_up"].format(name=name, guide=FOLLOW if guided else "")
             return NEXT["not_set_up"].format(name=name) + " " + step if status == "not_set_up" else step

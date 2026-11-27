@@ -1,6 +1,7 @@
 """The registry of installed extensions: finding their folders, recording them in the store, and copying their plugin
 parts into a real agentic layer (docs/EXTENSION-CONTRACT.md)."""
 from collections import OrderedDict
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
@@ -1212,6 +1213,37 @@ class SetupToolTest(Case):
         self.assertEqual(self.checked, [])
         self.assertEqual(self.found.get("keyed").status, "not_set_up")
         self.assertEqual(self.holding(SECRET), [])
+
+    def test_give_is_refused_for_every_other_setup_kind(self):
+        from qorqut.extension_operations import NOT_KEY
+        for kind in ("none", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.rekind(kind)
+                error = self.refused({"action": "give", "values": {"token": SECRET}})
+                self.assertEqual((error["code"], error["message"]), ("validation_error", NOT_KEY))
+                self.assertNotIn(SECRET, json.dumps(error))
+                self.assertEqual(self.checked, [])
+                self.assertEqual(self.holding(SECRET), [])
+
+    def test_the_guide_reaches_the_other_setable_kinds_without_fields(self):
+        guide = (EXAMPLE.parent / "keyed" / "plugin" / "instructions" / "set-up.md").read_text().strip()
+        for kind in ("sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.rekind(kind)
+                shown = self.ok({"action": "status"})
+                self.assertEqual(set(shown), {"extension", "guide", "next"})
+                self.assertEqual(shown["guide"], guide)
+                self.assertEqual(shown["next"], "Keyed is not set up. Follow the guide. Ask the owner to open Settings, "
+                                                 "then Connections, and finish setting up Keyed on its card.")
+
+    def rekind(self, kind):
+        """The keyed extension as if its manifest carried the set-up kind ``kind``, restored after the test."""
+        original = self.found.found
+        self.addCleanup(setattr, self.found, "found", original)
+        manifest = self.found.get("keyed").manifest
+        manifest = replace(manifest, setup_kind=kind, setup_fields=(),
+                           setup_guide=None if kind == "none" else manifest.setup_guide)
+        self.found.found = tuple(replace(item, manifest=manifest) if item.id == "keyed" else item for item in original)
 
     def test_only_ordubashy_gives(self):
         error = self.refused({"action": "give", "values": {"token": SECRET}}, ctx=self.runtime.worker)

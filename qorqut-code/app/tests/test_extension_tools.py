@@ -700,6 +700,10 @@ class ToolSchemaTest(ToolsCase):
         descriptor = rules.get("extensions_setup")
         self.assertFalse(descriptor.supports_signoff)
         self.assertNotIn("Never ask the owner for a key", descriptor.description)
+        # The description tells the new rule: follow the guide, hand in the values, or the owner types them himself.
+        for sentence in ("Follow the guide", "hand in the values with give", "type them himself on the extension's card",
+                         "Signing in and scanning a code are the owner's"):
+            self.assertIn(sentence, descriptor.description)
 
 
 class NothingNewTest(ToolsCase):
