@@ -1,6 +1,6 @@
 schema_version: 1
 id: global-worker
-version: 1.19.0
+version: 1.20.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/global-worker/BRIEF.md
@@ -14,6 +14,9 @@ skills:
   path: operations/imported-role-skills/native/skills/personal-record/SKILL.md
 - id: environment
   path: operations/imported-role-skills/native/skills/environment/SKILL.md
+- id: scheduled-work
+  path: operations/imported-role-skills/native/skills/scheduled-work/SKILL.md
+
 default_tool_policy:
   signoffs_input_create: allow
   signoffs_source_link: allow
@@ -21,6 +24,7 @@ default_tool_policy:
   signoffs_input_cancel: allow
   signoffs_get: allow
   signoffs_list: allow
+  signoffs_cancel_scheduled: allow
   agent_config_get: allow
   context_list: allow
   context_search: allow

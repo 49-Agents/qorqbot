@@ -136,6 +136,26 @@ class GateTests(unittest.TestCase):
         self.assertIsNone(hook.skill_gate(call(Q + "browser_turn"), space.registration, now=101))
         self.assertEqual(space.record()["read"], ["qorqut-role-browser-control"])
 
+    def test_a_call_carrying_a_run_time_needs_the_scheduled_work_skill(self):
+        space = Workspace(self).install(skill(policy.SCHEDULED_WORK_SKILL,
+            "Sending for a later time with run_at, or cancelling with `signoffs_cancel_scheduled`"))
+        scheduled = {**call(Q + "browser_turn"), "tool_input": {"run_at": "2026-12-01T09:00:00-04:00"}}
+        self.assertIn(policy.SCHEDULED_WORK_SKILL, reason(hook.skill_gate(scheduled, space.registration, now=100)))
+        hook.skill_gate_read(read(policy.SCHEDULED_WORK_SKILL), space.registration)
+        self.assertIsNone(hook.skill_gate(scheduled, space.registration, now=101))
+        # The same call without a run time needs no such skill.
+        self.assertIsNone(hook.skill_gate(call(Q + "browser_turn"), space.registration, now=102))
+
+    def test_a_run_time_call_still_needs_the_tool_s_own_skill(self):
+        space = Workspace(self).install(BROWSER, skill(policy.SCHEDULED_WORK_SKILL,
+            "Sending for a later time with run_at, or cancelling with `signoffs_cancel_scheduled`"))
+        scheduled = {**call(Q + "browser_turn"), "tool_input": {"run_at": "2026-12-01T09:00:00-04:00"}}
+        text = reason(hook.skill_gate(scheduled, space.registration, now=100))
+        self.assertIn("qorqut-role-browser-control", text)
+        self.assertIn(policy.SCHEDULED_WORK_SKILL, text)
+        hook.skill_gate_read(read("qorqut-role-browser-control"), space.registration)
+        self.assertIn(policy.SCHEDULED_WORK_SKILL, reason(hook.skill_gate(scheduled, space.registration, now=101)))
+
     def test_a_prefixed_skill_name_counts_as_read(self):
         space = Workspace(self).install(REMINDERS)
         hook.skill_gate_read(read("project:qorqut-role-reminders"), space.registration)

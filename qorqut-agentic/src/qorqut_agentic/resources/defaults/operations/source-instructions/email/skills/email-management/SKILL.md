@@ -29,6 +29,10 @@ These hold even before you open the local files:
   Save only revises it. Do not use a generic question or send again after approval. This native tool
   contract takes precedence over older local instructions that say to send manually after an
   owner-input answer.
+- To send later, add `run_at` with the exact time and its offset in the owner's zone (for example
+  `2026-12-01T09:00:00-04:00`). The owner approves the same exact message now and it is sent at that
+  time. Never invent a time: ask when the owner gave none. After approval nothing changes; cancel
+  with `signoffs_cancel_scheduled` and propose again when the owner wants another time.
 - Outgoing mail through other access methods (new, reply, forward) waits for the owner's saved approval unless the local
   instructions explicitly say otherwise. A draft, a queued action or an unconfirmed send is never
   reported as delivered.

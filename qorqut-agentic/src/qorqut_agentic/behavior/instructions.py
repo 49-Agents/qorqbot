@@ -277,6 +277,17 @@ def skill_gate_map(workspace, runtime, loaded=()):
             for pattern in skill_gate_tools(front.get("read_for"))]
 
 
+# The on-demand skill a call carrying a run time requires: it teaches the exact time, the owner's zone, and that
+# nothing changes after approval.
+SCHEDULED_WORK_SKILL = "qorqut-role-scheduled-work"
+
+
+def scheduled_work_skill(workspace, runtime, loaded=()):
+    """The scheduled work skill's name when this agent's discovery lists it, else None."""
+    return next((name for name, front in discovery_entries(workspace, runtime, loaded)
+                 if name == SCHEDULED_WORK_SKILL or str(front.get("id") or "") == "scheduled-work"), None)
+
+
 def skill_gate_covers(pattern, tool):
     return tool.startswith(pattern[:-1]) if pattern.endswith("_*") else tool == pattern
 

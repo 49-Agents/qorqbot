@@ -1,6 +1,6 @@
 schema_version: 1
 id: learning-applier
-version: 1.30.0
+version: 1.31.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/learning-applier/BRIEF.md
@@ -24,6 +24,9 @@ skills:
   path: operations/imported-role-skills/native/skills/personal-record/SKILL.md
 - id: environment
   path: operations/imported-role-skills/native/skills/environment/SKILL.md
+- id: scheduled-work
+  path: operations/imported-role-skills/native/skills/scheduled-work/SKILL.md
+
 default_tool_policy:
   actions_config_get: allow
   actions_get: allow
@@ -55,6 +58,7 @@ default_tool_policy:
   roles_get: allow
   plugins_list: allow
   signoffs_list: allow
+  signoffs_cancel_scheduled: allow
   signoffs_get: allow
   signoffs_notes_list: allow
   signoffs_comment: allow

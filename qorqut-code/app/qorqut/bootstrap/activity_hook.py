@@ -678,10 +678,18 @@ def skill_gate(hook, registration_path, *, now=None):
     loaded = (*policy.ALWAYS_SKILLS, *policy.FIRST_CONVERSATION_SKILLS) if registration.get('operational_intake_enabled') is True else ()
     listed = policy.skill_gate_map(workspace, 'claude-code', loaded)
     checks = []
-    for name in skill_gate_operations(operation, hook.get('tool_input')):
+    operations = skill_gate_operations(operation, hook.get('tool_input'))
+    for name in operations:
         covering = sorted({skill for pattern, skill in listed if policy.skill_gate_covers(pattern, name)})
         if covering:
             checks.append((name, covering))
+    # A call that carries a run time needs the scheduled work skill as well, whatever tool it is.
+    if isinstance(hook.get('tool_input'), dict) and 'run_at' in hook['tool_input']:
+        scheduled = policy.scheduled_work_skill(workspace, 'claude-code', loaded)
+        if scheduled is not None:
+            if not checks:
+                checks.append((operations[0] if operations else operation, []))
+            checks = [(name, sorted({*covering, scheduled})) for name, covering in checks]
     if not checks:
         return None
     now = time.time() if now is None else now
