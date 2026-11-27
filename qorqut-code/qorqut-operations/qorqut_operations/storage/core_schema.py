@@ -94,6 +94,7 @@ CORE_SCHEMA = (
     execution_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(execution_json) AND json_type(execution_json)='object'),
     legacy_evidence_json TEXT CHECK(legacy_evidence_json IS NULL OR json_valid(legacy_evidence_json)),
     request_key TEXT,
+    run_at TEXT,
     CHECK ((review_scope_kind = 'project' AND review_project_id IS NOT NULL) OR (review_scope_kind = 'global' AND review_project_id IS NULL))
 )""",
     """CREATE INDEX signoffs_category_queue ON signoffs(review_project_id, category, state, created_at, id)""",
@@ -118,6 +119,9 @@ BEGIN
 END""",
     """CREATE TRIGGER signoffs_immutable_request_key BEFORE UPDATE OF request_key ON signoffs
 BEGIN SELECT RAISE(ABORT, 'signoff request key is immutable'); END""",
+    """CREATE TRIGGER signoffs_schedule_pending_only BEFORE UPDATE OF run_at ON signoffs
+WHEN OLD.run_at IS NOT NEW.run_at AND OLD.state <> 'pending'
+BEGIN SELECT RAISE(ABORT, 'signoff run time may change only while pending'); END""",
     """CREATE TRIGGER signoffs_immutable_response BEFORE UPDATE OF decision_json ON signoffs
 WHEN OLD.decision_json IS NOT NULL AND NEW.decision_json IS NOT OLD.decision_json
 BEGIN SELECT RAISE(ABORT, 'submitted owner response is immutable'); END""",

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from qorqut.composition.assembly import host_assembly
 from qorqut.extensions import Extension, ExtensionSet
-from qorqut.migration import action_digest, context_step_aside, project_hierarchy, rule_checks, upgrade
+from qorqut.migration import action_digest, context_step_aside, project_hierarchy, rule_checks, signoff_schedule, upgrade
 from qorqut.service.changes import ChangeFeed
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import StorageContribution
@@ -20,7 +20,7 @@ from qorqut_operations.storage.inventory import IDENTITY_TABLE, read_objects
 from qorqut_operations.storage.specs import TableSpec
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
-BASE, RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST = upgrade.STATES
+BASE, RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE = upgrade.STATES
 # The composition, with no extension selected, of the last build before the first transform of the chain (dev at 24 November
 # 2026).
 RELEASED_BASE_DIGEST = '6b63091fac1eb65975ae566b61abc66a90145cce931317fcda1262972d602988'
@@ -28,6 +28,9 @@ OBSERVATIONS = ('table', 'experience_observations')
 PROJECTS = ('table', 'projects')
 OPEN_HEAD = ('index', context_step_aside.OLD_INDEX)
 SINGLE_PROCESSING = ('index', context_step_aside.NEW_INDEX)
+SIGNOFFS = ('table', 'signoffs')
+APPROVED_QUEUE = ('index', signoff_schedule.QUEUE_INDEX)
+CAPTURES = tuple(('trigger', name) for name in signoff_schedule.CAPTURES)
 
 
 class SyntheticExtension(Extension):
@@ -49,7 +52,8 @@ class ChainTests(unittest.TestCase):
                 self.assertEqual(set(new) - set(old), set(transform.OBJECTS))
                 self.assertEqual({key for key in old if new.get(key) != old[key]}, set(getattr(transform, 'CHANGED', ())))
             self.assertEqual(len({assembly.target.digest for assembly, _ in states}), len(upgrade.STATES))
-        self.assertEqual(upgrade.STATES, ('base', 'rule_checks', 'project_hierarchy', 'context_step_aside', 'action_digest'))
+        self.assertEqual(upgrade.STATES, ('base', 'rule_checks', 'project_hierarchy', 'context_step_aside', 'action_digest',
+                                          'signoff_schedule'))
         self.assertEqual(upgrade.chain(ExtensionSet(()))[0][0].target.digest, RELEASED_BASE_DIGEST)
 
 
@@ -105,17 +109,19 @@ class UpgradeTests(unittest.TestCase):
     def test_a_store_at_the_base_gets_the_rule_check_columns_and_keeps_every_row(self):
         objects = read_objects(self.connection)
         self.assertEqual(upgrade.inspect(self.connection, self.extensions), {
-            'store': BASE, 'applied': [], 'pending': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST], 'held_rows': {},
+            'store': BASE, 'applied': [], 'pending': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE], 'held_rows': {},
             'digest': self.states[0][0].target.digest, 'target_digest': self.states[-1][0].target.digest})
         result = upgrade.apply(self.connection, self.extensions)
         self.assertEqual((result['from'], result['added'], result['store'], result['held_rows']),
-                         (BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST], ACTION_DIGEST,
-                          {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0}))
+                         (BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE], SCHEDULE,
+                          {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, SCHEDULE: 0}))
         after = read_objects(self.connection)
-        # Only the observations and projects tables changed and the queue's open-input index was replaced, each exactly
-        # as the compiled target defines it.
-        self.assertEqual({key for key in objects if after.get(key) != objects[key]}, {OBSERVATIONS, PROJECTS, OPEN_HEAD})
-        self.assertEqual(set(after) - set(objects), {SINGLE_PROCESSING, *action_digest.OBJECTS})
+        # Every changed or added object is one a transform declares: the two tables later steps alter, the Context
+        # queue's open-input index, the Signoffs table with its approved-work queue index, and the three Signoff
+        # capture triggers that carry the run time.
+        self.assertEqual({key for key in objects if after.get(key) != objects[key]},
+                         {OBSERVATIONS, PROJECTS, OPEN_HEAD, SIGNOFFS, APPROVED_QUEUE, *CAPTURES})
+        self.assertEqual(set(after) - set(objects), {SINGLE_PROCESSING, *action_digest.OBJECTS, *signoff_schedule.OBJECTS})
         self.assertEqual(after, dict(self.states[-1][1]) | {key: value for key, value in after.items() if key[1] == 'synthetic_records'})
         self.assertEqual(self.observation(), {'id': 'rule', 'run_id': None, 'cluster_id': 'filed-by-agents', 'kind': 'owner_complaint',
             'subject': 'all agents', 'text': 'Never send mail unasked.', 'evidence_json': '[]', 'occurred_at': None, 'created_by': 'agent',
@@ -136,7 +142,7 @@ class UpgradeTests(unittest.TestCase):
                       "VALUES('p2','beta','/w/alpha/subprojects/beta','Beta','now','now','p1','alpha/subprojects/beta')")
         again = upgrade.apply(self.connection, self.extensions)
         self.assertEqual((again['from'], again['added'], again['held_rows']),
-                         (ACTION_DIGEST, [], {RULE_CHECKS: 1, PROJECT_HIERARCHY: 1, STEP_ASIDE: 0, ACTION_DIGEST: 0}))
+                         (SCHEDULE, [], {RULE_CHECKS: 1, PROJECT_HIERARCHY: 1, STEP_ASIDE: 0, ACTION_DIGEST: 0, SCHEDULE: 0}))
         # A store opened by this build's database at its own target.
         database = Database(self.path, assembly=self.states[-1][0])
         database.close()
@@ -152,8 +158,8 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(read_objects(self.connection), target)
         result = upgrade.revert(self.connection, self.extensions, to=BASE, discard_rows=True)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows'], result['store']),
-                         (ACTION_DIGEST, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST],
-                          {ACTION_DIGEST: 0, STEP_ASIDE: 0, PROJECT_HIERARCHY: 0, RULE_CHECKS: 1}, BASE))
+                         (SCHEDULE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE],
+                          {SCHEDULE: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0, PROJECT_HIERARCHY: 0, RULE_CHECKS: 1}, BASE))
         self.assertEqual(read_objects(self.connection), objects)
         # The rule itself stays; only the mark went with its columns. Forward again, it has none.
         self.assertEqual(self.observation()['text'], 'Never send mail unasked.')
@@ -175,11 +181,12 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {PROJECT_HIERARCHY: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=RULE_CHECKS, discard_rows=True)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows'], result['store']),
-                         (ACTION_DIGEST, [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST], {ACTION_DIGEST: 0, STEP_ASIDE: 0, PROJECT_HIERARCHY: 1}, RULE_CHECKS))
+                         (SCHEDULE, [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE],
+                          {SCHEDULE: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0, PROJECT_HIERARCHY: 1}, RULE_CHECKS))
         self.assertNotIn('parent_id', self.project())
         # Both projects remain, now as an earlier build sees them.
         self.assertEqual(self.connection.execute('SELECT count(*) FROM projects').fetchone()[0], 2)
-        self.assertEqual(upgrade.inspect(self.connection, self.extensions)['pending'], [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST])
+        self.assertEqual(upgrade.inspect(self.connection, self.extensions)['pending'], [PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE])
         upgrade.apply(self.connection, self.extensions)
         self.assertIsNone(self.project()['parent_id'])
 
@@ -200,11 +207,50 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {ACTION_DIGEST: 1}})
         result = upgrade.revert(self.connection, self.extensions, to=STEP_ASIDE, discard_rows=True)
         self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
-                         ([ACTION_DIGEST], {ACTION_DIGEST: 1}, STEP_ASIDE))
+                         ([ACTION_DIGEST, SCHEDULE], {SCHEDULE: 0, ACTION_DIGEST: 1}, STEP_ASIDE))
         self.assertNotIn(('table', 'context_action_backlog'), read_objects(self.connection))
         self.assertNotIn(('trigger', 'context_action_digest_inputs'), read_objects(self.connection))
         upgrade.apply(self.connection, self.extensions)
         self.assertEqual(action_digest.held_rows(self.connection), 0)
+
+    def insert_signoff(self, state):
+        self.connection.execute(
+            "INSERT INTO signoffs(id,review_project_id,proposer_principal_id,operation_name,operation_version,"
+            "proposal_revision,payload_hash,change_set,preview_json,expected_targets_json,policy_binding_json,"
+            "affected_scope_json,state,updated_sequence,created_at,updated_at) VALUES('scheduled','p1','agent',"
+            "'example_operation',1,1,'hash',x'00','{\"title\":\"Example\"}','[]','{}','{}',?,1,'now','now')", (state,))
+
+    def test_the_schedule_step_adds_a_run_time_that_only_a_pending_proposal_may_change(self):
+        upgrade.apply(self.connection, self.extensions)
+        self.assertIn(('trigger', signoff_schedule.TRIGGER), read_objects(self.connection))
+        self.assertIn(('index', signoff_schedule.SCHEDULED_INDEX), read_objects(self.connection))
+        self.insert_signoff('pending')
+        self.connection.execute("UPDATE signoffs SET run_at='2030-01-01T09:00:00Z' WHERE id='scheduled'")
+        self.assertEqual(self.connection.execute("SELECT run_at FROM signoffs WHERE id='scheduled'").fetchone()[0],
+                         '2030-01-01T09:00:00Z')
+        # Once the proposal is decided its run time is fixed.
+        self.connection.execute("UPDATE signoffs SET state='approved' WHERE id='scheduled'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute("UPDATE signoffs SET run_at='2030-01-02T09:00:00Z' WHERE id='scheduled'")
+        self.assertEqual(signoff_schedule.held_rows(self.connection), 1)
+        objects = read_objects(self.connection)
+        with self.assertRaises(DomainError) as refusal:
+            upgrade.revert(self.connection, self.extensions, to=ACTION_DIGEST)
+        self.assertEqual(refusal.exception.to_dict()['details'], {'held_rows': {SCHEDULE: 1}})
+        self.assertEqual(read_objects(self.connection), objects)
+        result = upgrade.revert(self.connection, self.extensions, to=ACTION_DIGEST, discard_rows=True)
+        self.assertEqual((result['removed'], result['dropped_rows'], result['store']),
+                         ([SCHEDULE], {SCHEDULE: 1}, ACTION_DIGEST))
+        after = read_objects(self.connection)
+        self.assertNotIn(('trigger', signoff_schedule.TRIGGER), after)
+        self.assertNotIn(('index', signoff_schedule.SCHEDULED_INDEX), after)
+        self.assertEqual(after[APPROVED_QUEUE][1], signoff_schedule.EARLIER_QUEUE)
+        self.assertNotIn('run_at', {row[1] for row in self.connection.execute('PRAGMA table_info(signoffs)')})
+        self.assertEqual(self.connection.execute("SELECT state FROM signoffs WHERE id='scheduled'").fetchone()[0], 'approved')
+        self.assertEqual(self.connection.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+        upgrade.apply(self.connection, self.extensions)
+        self.assertIsNone(self.connection.execute("SELECT run_at FROM signoffs WHERE id='scheduled'").fetchone()[0])
+        self.assertEqual(signoff_schedule.held_rows(self.connection), 0)
 
     def test_a_store_at_the_target_is_recognised_and_left_as_it_is(self):
         connection = self.at_target()
@@ -212,16 +258,17 @@ class UpgradeTests(unittest.TestCase):
         objects = read_objects(connection)
         digest = self.states[-1][0].target.digest
         self.assertEqual(upgrade.inspect(connection, self.extensions), {
-            'store': ACTION_DIGEST, 'applied': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST], 'pending': [],
-            'held_rows': {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0}, 'digest': digest, 'target_digest': digest})
+            'store': SCHEDULE, 'applied': [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE], 'pending': [],
+            'held_rows': {RULE_CHECKS: 0, PROJECT_HIERARCHY: 0, STEP_ASIDE: 0, ACTION_DIGEST: 0, SCHEDULE: 0},
+            'digest': digest, 'target_digest': digest})
         result = upgrade.apply(connection, self.extensions)
-        self.assertEqual((result['from'], result['added'], result['store']), (ACTION_DIGEST, [], ACTION_DIGEST))
+        self.assertEqual((result['from'], result['added'], result['store']), (SCHEDULE, [], SCHEDULE))
         self.assertEqual(read_objects(connection), objects)
         # Walked back, the base it reaches is exactly the one an earlier build creates.
         result = upgrade.revert(connection, self.extensions, to=BASE)
         self.assertEqual((result['from'], result['removed'], result['dropped_rows']),
-                         (ACTION_DIGEST, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST],
-                          {ACTION_DIGEST: 0, STEP_ASIDE: 0, PROJECT_HIERARCHY: 0, RULE_CHECKS: 0}))
+                         (SCHEDULE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE],
+                          {SCHEDULE: 0, ACTION_DIGEST: 0, STEP_ASIDE: 0, PROJECT_HIERARCHY: 0, RULE_CHECKS: 0}))
         self.assertEqual(read_objects(connection), read_objects(self.connection))
         self.assertEqual(connection.execute('SELECT value FROM synthetic_records').fetchall(), [('kept',)])
 
@@ -286,12 +333,12 @@ class UpgradeTests(unittest.TestCase):
         objects = read_objects(self.connection)
         status, response, owner = self.command('inspect')
         self.assertEqual((status, response['ok'], response['result']['store'], response['result']['pending']),
-                         (0, True, BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST]))
+                         (0, True, BASE, [RULE_CHECKS, PROJECT_HIERARCHY, STEP_ASIDE, ACTION_DIGEST, SCHEDULE]))
         owner.assert_not_called()
         self.assertEqual(read_objects(self.connection), objects)
 
     def test_cli_apply_and_revert_hold_exclusive_ownership_and_release_it(self):
-        for arguments, store in ((('apply',), ACTION_DIGEST), (('revert', '--to', BASE), BASE)):
+        for arguments, store in ((('apply',), SCHEDULE), (('revert', '--to', BASE), BASE)):
             status, response, owner = self.command(*arguments)
             self.assertEqual((status, response['ok'], response['result']['store']), (0, True, store))
             owner.return_value.acquire.assert_called_once_with()
