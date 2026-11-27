@@ -19,7 +19,7 @@ from qorqut.extensions import ExtensionSet
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg" / "code"))
 
 from qorqut_treg import config as settings, operations
-from qorqut_treg.client import Answer, TregClient, query_string
+from qorqut_treg.client import Answer, CALL_LIMIT, TregClient, query_string
 from qorqut_treg.extension import REFUSED, Treg, create
 
 # A made-up value in the shape of a key. It is assembled from words so a secret scanner does not read it as a real one.
@@ -463,6 +463,13 @@ class ClientTest(unittest.TestCase):
         self.answers = [Answer(200, {}, {})]
         self.client.call("a.b", "POST", [], key=KEY, ceiling_usd=0.1)
         self.assertEqual(self.sent[0].body, [])
+
+    def test_a_call_reads_up_to_sixteen_mebibytes_for_a_get_and_a_post(self):
+        self.assertEqual(CALL_LIMIT, 16 * 1024 * 1024)
+        self.answers = [Answer(200, {}, {}), Answer(200, {}, {})]
+        self.client.call("a.b", "GET", {"q": "x"}, key=KEY, ceiling_usd=0.1)
+        self.client.call("a.b", "POST", {"q": "x"}, key=KEY, ceiling_usd=0.1)
+        self.assertEqual([request.limit for request in self.sent], [CALL_LIMIT, CALL_LIMIT])
 
     def test_the_catalog_is_read_without_the_key(self):
         self.answers = [Answer(200, {}, {"endpoint": {"id": "a.b", "kind": "data"}}), Answer(404, {}, {"detail": {}}),

@@ -20,7 +20,8 @@ CATALOG_TIMEOUT = 10
 ACCOUNT_TIMEOUT = 15
 CALL_TIMEOUT = 100
 CATALOG_LIMIT = 4 * 1024 * 1024
-CALL_LIMIT = 8 * 1024 * 1024
+# The largest answer seen is DataForSEO's 9.9 MB list of places for the United States, which 8 MiB cut.
+CALL_LIMIT = 16 * 1024 * 1024
 CEILING_HEADER = "X-Treg-Route-Max-Cost"
 
 
