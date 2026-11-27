@@ -4,6 +4,7 @@ It is built fresh at every start from the work that has not run yet, and it is a
 its own items; the configured Global Ordubashy sees everyone's. Times are stated in the owner's zone (the last browser
 zone the dashboard reported, else Settings > Timezone)."""
 from qorqut_operations import local_time
+from qorqut_operations.contracts import DomainError
 from qorqut_operations.global_agents import is_coordinator
 
 TITLE = 'SCHEDULED WORK WAITING'
@@ -30,7 +31,7 @@ class ScheduledWork:
         try:
             with self.app.database.read() as uow:
                 return is_coordinator(uow.connection, principal.id)
-        except Exception:
+        except DomainError:
             return False
 
     def waiting(self, context):
@@ -39,7 +40,8 @@ class ScheduledWork:
                           {'scheduled': True, 'limit': LIMIT}):
             try:
                 result = self.app.invoke(context, 'signoffs_list', arguments)
-            except Exception:
+            except DomainError:
+                # Global scope is refused for an agent without it: the project scope of this start is the fallback.
                 continue
             if result.status == 'ok':
                 return [item for item in result.data.get('items', ())

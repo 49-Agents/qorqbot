@@ -11,10 +11,10 @@ carries it out at that time. Only one-off times exist; there is no repeating sch
 
 ## Sending
 
-Give the exact time, with its offset, in the owner's zone. Two shapes work:
-`2026-12-01T09:00:00-04:00`. Never invent a time. If the owner said "tomorrow at nine", work
-out tomorrow and nine o'clock from today's date, then write the offset. If the owner gave no
-time, or the time is not clear, ask; do not pick one.
+Give the exact time, with its offset, in the owner's zone, like `2026-12-01T09:00:00-04:00`.
+Never invent a time. If the owner said "tomorrow at nine", work out tomorrow and nine o'clock
+from today's date, then write the offset. If the owner gave no time, or the time is not clear,
+ask; do not pick one.
 
 The call waits as a Signoff the owner can see and edit. A call that needs no approval waits
 on its own and runs at its time. A call that needs approval waits for both: the owner's

@@ -548,6 +548,23 @@ class ScheduleFixture(unittest.TestCase):
         with self.db.read() as uow:
             self.assertEqual(self.signoffs.notifications.scheduled_today(self.ctx, uow), [])
 
+    def test_an_agent_starting_in_another_project_still_sees_its_own_waiting_work(self):
+        proposer = self.add_agent()
+        other_project = new_id()
+        with self.db.transaction() as uow:
+            uow.repository('projects').insert({'id': other_project, 'name': 'Other project', 'slug': 'other',
+                                               'workspace': 'other'})
+        plain(self.rename(run_at=self.at(60), as_principal=proposer).data)
+        # The agent may work in both projects; its start session is in the other one.
+        both = replace(self.ctx, allowed_project_ids=frozenset({self.project, other_project}))
+        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
+            both, principal=Principal(principal_id, self.kinds.get(principal_id, 'agent')),
+            profile_revision=self.revisions.get(principal_id),
+            project_id=project_id, review_project_id=review_project_id)
+        start = self.policy.context_for(proposer, project_id=other_project, review_project_id=other_project)
+        section = ScheduledWork(NS(application=self.app)).startup(Principal(proposer, 'agent'), start)
+        self.assertIn('Tasks Update', section)
+
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
         reads = self.invoke('tasks_get', {'task_id': 'work'}, run_at=later())
