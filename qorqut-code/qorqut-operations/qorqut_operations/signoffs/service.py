@@ -28,7 +28,7 @@ from .lookup import LOCATED, SignoffLookup
 from . import questions
 from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_values
 from .notes import SignoffNotes, eligible, note_required
-from .notifications import SignoffNotifications
+from .notifications import SignoffNotifications, instant
 from .ports import ABSENT, SignoffPorts, checked_narrowing
 from .rejection import Rejection
 from .reports import ReportTasks
@@ -555,6 +555,10 @@ class SignoffService:
     def _binding_matches(row, proposal_revision, payload_hash):
         return row["proposal_revision"] == proposal_revision and row["payload_hash"] == payload_hash
 
+    def scheduled_time_passed(self, row):
+        """Whether this proposal's run time has already come, so an approval now would be too late."""
+        return row["run_at"] is not None and instant(row["run_at"]) <= instant(self.clock())
+
     @staticmethod
     def decision_text(decision, uow):
         if decision.get('message_id'):
@@ -672,6 +676,9 @@ class SignoffService:
                     required_state = "failed" if decision == "retry" else "pending"
                     if row["state"] != required_state or row["status_revision"] != expected_status_revision:
                         raise self._stale(context, row, uow, "Proposal state changed; read its current outcome")
+                    if decision == "approve" and self.scheduled_time_passed(row):
+                        raise self._stale(context, row, uow, "Its scheduled time has passed, so it cannot be approved; "
+                                          "comment a new time and ask the agent to propose it again")
                     if decision == "retry" and (not previous or previous["kind"] != "approve"
                                                   or not (row["error_json"] or {}).get("retryable")):
                         raise self._stale(context, row, uow, "This application cannot be safely retried")

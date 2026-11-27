@@ -57,7 +57,9 @@ class ScheduleFixture(unittest.TestCase):
                                                                      'created_by': self.owner})
         ports = SignoffPorts(execution=HostExecution(), peers=HostPeers(), tasks=HostTasks(), references=HostReferences(),
                              platform=ABSENT, email=ABSENT, management=ABSENT, focus=ABSENT, sources=HostInputSources())
-        self.signoffs = SignoffService(self.db, ports, locks=LockPaths.under(self.root / 'locks'))
+        self.now = utc_now()
+        self.signoffs = SignoffService(self.db, ports, locks=LockPaths.under(self.root / 'locks'),
+                                       clock=lambda: self.now)
         self.registry, self.policy = OperationRegistry(), Policy()
         self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
             self.ctx, project_id=project_id, review_project_id=review_project_id)
@@ -131,6 +133,26 @@ class ScheduleFixture(unittest.TestCase):
         listed = self.ok('signoffs_list', {})['items']
         self.assertEqual([(item['id'], item['state'], item['actionable']) for item in listed],
                          [(row['id'], 'approved', False)])
+
+    def move_on(self, hours):
+        self.now = (datetime.fromisoformat(self.now.replace('Z', '+00:00'))
+                    + timedelta(hours=hours)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+    def decide(self, identity, decision):
+        row = self.signoff(identity)
+        return self.signoffs.review(self.ctx, identity, decision=decision, proposal_revision=row['proposal_revision'],
+            payload_hash=row['payload_hash'], expected_status_revision=row['status_revision'],
+            idempotency_key=new_id())
+
+    def test_an_approval_after_its_time_is_refused(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        identity = plain(self.rename(run_at=later(60)).signoff)['id']
+        self.move_on(2)
+        result = self.decide(identity, 'approve')
+        self.assertEqual((result.status, result.error['code']), ('error', 'stale_signoff'))
+        self.assertIn('time has passed', result.error['message'])
+        self.assertEqual(self.signoff(identity)['state'], 'pending')
+        self.assertEqual(self.title(), 'Example work')
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
