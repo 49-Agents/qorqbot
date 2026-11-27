@@ -59,6 +59,41 @@ class SignoffNotifications:
                 rows.append(row)
         return context, projects, rows
 
+    def scheduled_rows(self, context, uow):
+        """The scheduled Signoffs the owner still has to read, in every scope they can see.
+
+        One waiting for its time, one that ran, or one that ended yellow (too late, never run, things changed, failed).
+        One still to approve, one cancelled by someone else, and a replaced one are not here: the first is an ordinary
+        decision and the others are gone."""
+        context, projects = self._scopes(context, uow)
+        rows = []
+        for project in projects:
+            scoped = replace(context, project_id=project['id'], review_project_id=project['id'])
+            clause, params = self.service._visibility(scoped, uow)
+            found = uow.connection.execute(f'''SELECT s.* FROM signoffs s WHERE {clause}
+                AND s.review_project_id IS ? AND s.run_at IS NOT NULL AND s.superseded_by_id IS NULL
+                AND (s.state IN ('approved','applied','failed','conflicted')
+                     OR (s.state='cancelled' AND coalesce(json_extract(s.error_json,'$.code'),'')='approval_too_late'))
+                ORDER BY s.run_at,s.id''', [*params, project['id']])
+            for raw in found:
+                row = self.service._dto(decode_row(raw), uow, detail=False)
+                row.update(project_slug=project['slug'], project_name=project['name'])
+                rows.append(row)
+        return rows
+
+    def scheduled_today(self, context, uow):
+        """What is scheduled to run today, in the installation's own calendar and zone, soonest first."""
+        from qorqut_operations import local_time
+        today = local_time.local(self.service.clock(), local_time.current_zone()).date()
+        items = []
+        for row in self.scheduled_rows(context, uow):
+            at = local_time.local(row['run_at'], local_time.current_zone())
+            if at is None or at.date() != today:
+                continue
+            items.append({'id': row['id'], 'title': row['title'], 'at': row['run_at'],
+                          'state': (row['schedule'] or {}).get('state'), 'project': row.get('project_name')})
+        return sorted(items, key=lambda item: item['at'])
+
     def overview(self, context, *, all_items=False):
         with self.database.read() as uow:
             context, projects, rows = self._rows(context, uow, include_managed=all_items)
@@ -171,7 +206,11 @@ class SignoffNotifications:
                      == (raw['kind']=='individual')]
             if items:
                 deliveries.append({'id':raw['id'], 'kind':raw['kind'], 'created_at':raw['created_at'], 'items':items})
-        return {'items':deliveries}
+        # The daily summary says what is scheduled to run today as its own line; an individual notice does not.
+        result = {'items': deliveries}
+        if any(delivery['kind'] == 'summary' for delivery in deliveries):
+            result['scheduled_today'] = self.scheduled_today(context, uow)
+        return result
 
     def dismiss(self, context, identity):
         with self.database.transaction(operation="signoffs_notification_dismiss") as uow:

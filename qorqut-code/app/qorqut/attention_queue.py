@@ -19,6 +19,27 @@ def signoff_key(row):
     return f"signoff:{row['id']}:{row['proposal_revision']}:{row['payload_hash']}"
 
 
+# A scheduled Signoff the owner still has to read is acknowledged by its own stage, not by the version it was proposed
+# with: seeing it before its time does not acknowledge the result when it ran.
+SCHEDULED_READ = ('waiting', 'ran')
+SCHEDULED_YELLOW = ('failed', 'expired', 'too_late', 'conflicted', 'not_confirmed')
+
+
+def scheduled_candidate(row):
+    """A queue row for a scheduled Signoff that has not run yet, ran, or ended yellow.
+
+    The strip says its time in the browser's zone; ``yellow`` is the short-lived state that needs the owner's
+    acknowledgement, and an ending that needs an urgent notice (never run, things changed, failed) is ``urgent``."""
+    schedule = row.get('schedule') or {}
+    state = schedule.get('state')
+    return {'id': signoff_key(row) + ':' + str(state), 'kind': 'signoff', 'signoff_id': row['id'],
+            'title': row['title'], 'text': row['title'], 'category': row['category'],
+            'project_id': row['review_project_id'], 'project': row.get('project_slug'),
+            'created_at': row.get('updated_at') or row.get('created_at'), 'schedule': schedule,
+            'to_read': state in SCHEDULED_READ, 'yellow': state in SCHEDULED_YELLOW,
+            'urgent': state in ('expired', 'failed', 'conflicted', 'not_confirmed')}
+
+
 def reminder_key(row):
     return f"reminder:{row['reminder_id']}:{row['occurrence_id']}:{row['revision']}"
 
@@ -106,6 +127,7 @@ def queue(runtime, ctx, change=None):
                 data = json.loads(profile[0])
                 item['presentation'] = {k: data[k] for k in ('role', 'icon', 'name', 'scope') if k in data}
         _, _, signoffs = runtime.signoffs.notifications._rows(ctx, uow)
+        scheduled = runtime.signoffs.notifications.scheduled_rows(ctx, uow)
         # Reuse the reminder reader's scope and recipient checks. Each recurrence
         # and edit gets its own read marker; viewing never dismisses the reminder.
         runtime.application.authorize(ctx, runtime.application.registry.get('reminders_list'), (), uow, namespace='global')
@@ -127,6 +149,8 @@ def queue(runtime, ctx, change=None):
             # shows as one.
             **({'to_read': True} if row.get('input_kind') == 'acknowledge' else {}),
             **({'asks': row['input_kind']} if row.get('input_kind') in ('question', 'request', 'browser_action') else {})})
+    for row in scheduled:
+        candidates.append(scheduled_candidate(row))
     # Only acknowledge exact versions the owner could see; a newer reply remains new.
     allowed = {item['id'] for item in candidates}
     seen = viewed(runtime.paths.runtime, ctx.principal_id, [x for x in (change or {}).get('viewed', []) if x in allowed],

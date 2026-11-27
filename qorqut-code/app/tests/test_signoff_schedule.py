@@ -19,6 +19,7 @@ from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.tasks import TaskOperations, TaskPorts
 from qorqut.agents.scheduled_work import ScheduledWork
+from qorqut.attention_queue import scheduled_candidate
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
 from qorqut.signoffs.ports import HostExecution, HostPeers, HostTasks, HostReferences, HostInputSources
@@ -468,6 +469,41 @@ class ScheduleFixture(unittest.TestCase):
         # The item ran: the Task is back to its own work status, with no input need left.
         self.assertEqual((self.task()['status'], self.task()['input_needed'], self.task()['paused']),
                          ('working', False, False))
+
+    def test_the_owner_queue_keeps_waiting_ran_and_yellow_scheduled_work(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        too_late = self.scheduled(45)
+        self.policy.modes.pop('tasks_update')
+        this_policy = self.scheduled(20, as_principal=self.add_agent())
+        waiting = self.scheduled(30)
+        with self.db.read() as uow:
+            rows = self.signoffs.notifications.scheduled_rows(self.ctx, uow)
+            today = self.signoffs.notifications.scheduled_today(self.ctx, uow)
+        # The proposal still to approve is an ordinary decision and is not in this list; the approved ones are.
+        self.assertEqual([row['id'] for row in rows], [this_policy, waiting])
+        self.assertEqual([item['id'] for item in today], [this_policy, waiting])
+        self.assertEqual(today[0]['state'], 'waiting')
+        for row in rows:
+            candidate = scheduled_candidate(row)
+            self.assertEqual((candidate['to_read'], candidate['yellow'], candidate['urgent']), (True, False, False))
+            self.assertIn(':%s' % row['schedule']['state'], candidate['id'])
+        # One that ran is to read, at its own stage key.
+        self.move_on(21)
+        self.signoffs.run_pending()
+        with self.db.read() as uow:
+            rows = self.signoffs.notifications.scheduled_rows(self.ctx, uow)
+        ran = scheduled_candidate(next(row for row in rows if row['id'] == this_policy))
+        self.assertEqual((ran['to_read'], ran['yellow'], ran['urgent']), (True, False, False))
+        self.assertTrue(ran['id'].endswith(':ran'))
+        # One whose time passed before anyone approved it is yellow alone; one whose window was missed is yellow and urgent.
+        self.move_on(30)
+        self.assertEqual(self.signoffs.sweep_schedule(), 2)
+        with self.db.read() as uow:
+            rows = self.signoffs.notifications.scheduled_rows(self.ctx, uow)
+        states = {row['id']: scheduled_candidate(row) for row in rows}
+        self.assertEqual((states[too_late]['to_read'], states[too_late]['yellow'], states[too_late]['urgent']),
+                         (False, True, False))
+        self.assertEqual((states[waiting]['yellow'], states[waiting]['urgent']), (True, True))
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
