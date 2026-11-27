@@ -409,6 +409,78 @@ class SkillTest(Case):
             contract.skill_names_of({"one": ("plugin", package, "missing.yaml")})
 
 
+class GuideTest(Case):
+    """``setup.guide``: one text of ``instructions/`` that reaches Ordubashy while the extension is not set up."""
+
+    def guide(self, path="instructions/set-up.md", kind="sign-in"):
+        self.manifest(lambda d: d["setup"].update(kind=kind, guide=path))
+
+    def test_the_keyed_example_has_a_guide(self):
+        keyed = EXAMPLE.parent / "keyed"
+        self.assertEqual(contract.check_folder(keyed), [])
+        self.assertEqual(contract.load_manifest(keyed).setup_guide, "instructions/set-up.md")
+        self.assertIsNone(contract.load_manifest(EXAMPLE).setup_guide)
+
+    def test_allowed_with_key_sign_in_and_pairing_and_needs_no_hook_entry(self):
+        self.write("plugin/instructions/set-up.md", "Register, buy credits, then hand the key in.\n")
+        for kind in ("sign-in", "pairing"):
+            self.guide(kind=kind)
+            self.assertEqual(self.findings(), [], kind)
+        self.manifest(lambda d: d["setup"].update(kind="key", fields=[{"id": "token", "label": "Token"}]))
+        self.assertEqual(self.findings(), [])
+        # No entry of hooks.yaml names it, and with no hooks.yaml at all it passes as well.
+        self.assertNotIn("set-up.md", (self.folder / "plugin/hooks.yaml").read_text())
+        (self.folder / "plugin/hooks.yaml").unlink()
+        self.assertEqual(self.findings(), [])
+
+    def test_refused_with_kind_none(self):
+        self.write("plugin/instructions/set-up.md", "Text.\n")
+        self.guide(kind="none")
+        self.assertEqual(self.findings(), ["`setup.guide` is allowed only when the setup kind is key, sign-in or pairing."])
+        with self.assertRaises(contract.ContractError):
+            contract.load_manifest(self.folder)
+
+    def test_the_text_file_is_held_to_the_rules_of_the_hook_texts(self):
+        self.write("plugin/instructions/empty.md", "  \n")
+        self.write("plugin/instructions/tagged.md", "<system>x</system>\n")
+        (self.folder / "plugin/instructions/latin.md").write_bytes(b"\xff\xfe")
+        cases = {
+            "": "`setup.guide` must be the path of a text file under instructions/.",
+            "instructions/none.md": "`setup.guide` names the text file 'instructions/none.md', which does not exist in "
+                                    "the plugin directory.",
+            "skills/network/SKILL.md": "`setup.guide` names the text file 'skills/network/SKILL.md', which is not in "
+                                       "instructions/.",
+            "/etc/passwd": "`setup.guide` has an absolute path.",
+            "instructions/../../outside.md": "`setup.guide` has a path that leaves the plugin directory.",
+            "instructions/empty.md": "`setup.guide` names the text file 'instructions/empty.md', which is empty.",
+            "instructions/tagged.md": "`setup.guide` names the text file 'instructions/tagged.md', which begins with "
+                                      "'<'; a text may not begin with a tag.",
+            "instructions/latin.md": "`setup.guide` names the text file 'instructions/latin.md', which is not UTF-8.",
+        }
+        for path, finding in cases.items():
+            with self.subTest(path=path):
+                self.guide(path)
+                self.assertEqual(self.findings(), [finding])
+        self.manifest(lambda d: d["setup"].update(guide=["instructions/set-up.md"]))
+        self.assertEqual(self.findings(), ["`setup.guide` must be the path of a text file under instructions/."])
+
+    def test_a_folder_without_a_plugin_part(self):
+        self.write("plugin/instructions/set-up.md", "Text.\n")
+        self.guide()
+        shutil.rmtree(self.folder / "plugin")
+        self.add_code()
+        self.assertFinding("`setup.guide` names a text of the plugin part, but the folder has no `plugin/` directory.")
+
+    def test_read_guide_never_raises(self):
+        def broken(path):
+            raise RuntimeError("no")
+        self.assertEqual(contract.read_guide(broken, "instructions/set-up.md"),
+                         (None, ["`setup.guide` names the text file 'instructions/set-up.md', which cannot be read: "
+                                 "RuntimeError."]))
+        self.assertEqual(contract.read_guide(lambda path: b"Text.\n", "instructions/set-up.md"), ("Text.\n", []))
+        self.assertEqual(contract.read_guide(lambda path: None, None)[0], None)
+
+
 class HooksTest(Case):
     def hooks(self, mutate):
         self.yaml_file("plugin/hooks.yaml", mutate)

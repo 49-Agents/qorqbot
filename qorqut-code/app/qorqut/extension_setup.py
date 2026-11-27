@@ -7,8 +7,9 @@ list shows the status the registry holds. ``GatedService`` keeps an extension's 
 the extension is ``ready`` and in effect for at least one agent.
 
 ``KeySetup`` is the ready-made ``SetupHandler`` for set-up kind ``key``: the owner types the values the manifest lists in
-``setup.fields`` on the Connections card, and they go straight to the extension's private folder as ``setup.json``. A
-typed value is never logged, never returned and never put into a note or an error.
+``setup.fields`` on the Connections card, or Ordubashy hands them in with ``extensions_setup`` and the action ``give``,
+and they go straight to the extension's private folder as ``setup.json``. A typed value is never logged, never returned
+and never put into a note or an error.
 """
 
 from __future__ import annotations
@@ -62,11 +63,11 @@ class KeySetup:
         return SetupStatus("not_set_up" if saved is None else "ready")
 
     def start(self, request) -> SetupStatus:
-        # The owner types the values on the card; Qorqbot holds "setting up" meanwhile.
+        # The values are typed on the card or given by Ordubashy; Qorqbot holds "setting up" meanwhile.
         return self.status()
 
     def accept(self, values: Mapping[str, str]) -> SetupStatus:
-        """Keep the owner's values when ``check`` accepts them. A refused check keeps what was saved before and gives
+        """Keep the typed values when ``check`` accepts them. A refused check keeps what was saved before and gives
         ``needs_attention`` with the check's fixed message."""
         if not isinstance(values, Mapping) or any(name not in self.fields for name in values):
             raise DomainError("validation_error", "Only these values are accepted: " + ", ".join(self.fields))
@@ -128,12 +129,13 @@ class ExtensionSetups:
     the loaded extension's ``setup_handler()``, or None when its code is not loaded.
 
     Each action takes the extension's own lock, calls its handler and writes what the handler reports as the status, in
-    one transaction of the registry's store. A start that the handler answers with ``not_set_up`` (the owner still has to
-    type a key or sign in) is written as ``setting_up``. A ``DomainError`` from a handler is a refusal: it is raised again
-    and the status is left as it was. ``accept`` holds the typed values, so it is the one place that screens them: a note
-    or a refusal message that contains a whole typed value is replaced by a fixed sentence. Any other error writes ``needs_attention`` with a fixed note; only the kind of error
-    is logged. For set-up kind ``none`` there is nothing to do and every action answers the status as it is. Every
-    action answers the extension as the registry now lists it (``InstalledExtension``)."""
+    one transaction of the registry's store. A start that the handler answers with ``not_set_up`` (a key still has to be
+    given, or the owner has to sign in) is written as ``setting_up``. A ``DomainError`` from a handler is a refusal: it is
+    raised again and the status is left as it was. ``accept`` holds the typed values, so it is the one place that screens
+    them: a note or a refusal message that contains a whole typed value is replaced by a fixed sentence. Any other error
+    writes ``needs_attention`` with a fixed note; only the kind of error is logged. For set-up kind ``none`` there is
+    nothing to do and every action answers the status as it is. Every action answers the extension as the registry now
+    lists it (``InstalledExtension``)."""
 
     def __init__(self, registry, handler: Callable[[str], object]):
         self.registry, self._handler = registry, handler
@@ -191,7 +193,8 @@ class ExtensionSetups:
         return self._run(ext_id, "start", lambda handler: handler.start(request), starting=True)
 
     def accept(self, ext_id, values: Mapping[str, str]):
-        """The owner's values from the card; they reach the handler only and are never logged or answered."""
+        """The typed values, from the owner's card or Ordubashy's ``give``; they reach the handler only and are never
+        logged or answered."""
         typed = [value for value in (values.values() if isinstance(values, Mapping) else ())
                  if isinstance(value, str) and value]
 

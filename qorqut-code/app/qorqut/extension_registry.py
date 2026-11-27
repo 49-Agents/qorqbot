@@ -944,11 +944,15 @@ class ExtensionRegistry:
 
     def _judge(self, item):
         """Refuse an extension whose layer copy the readers would refuse, so it is out of effect before any session is
-        composed: a skill as the composer reads it (``AgenticView.extension_skills``), and ``hooks.yaml`` and
-        ``records.yaml`` as the checker's readers read them, with their first finding."""
+        composed: a skill as the composer reads it (``AgenticView.extension_skills``), and ``hooks.yaml``, ``records.yaml``
+        and the set-up guide as the checker's readers read them, with their first finding."""
         read = lambda path: self.plugin_file(item.id, path)  # noqa: E731
         for reader in (contract.read_hooks, contract.read_record_types):
             _, findings = reader(read, extension_id=item.id)
+            if findings:
+                return self._refuse(item, f"Its plugin part in the agentic layer cannot be used: {findings[0]}")
+        if item.manifest is not None and item.manifest.setup_guide is not None:
+            _, findings = contract.read_guide(read, item.manifest.setup_guide)
             if findings:
                 return self._refuse(item, f"Its plugin part in the agentic layer cannot be used: {findings[0]}")
         if self.view is None:

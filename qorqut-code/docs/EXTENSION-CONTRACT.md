@@ -1,7 +1,8 @@
 # Extension contract
 
-Draft 3, 26 November 2026. The owner was walked through draft 1 and agreed to the contract with the changes recorded in
-[section 15](#15-decisions-and-open-points). Draft 3 follows what the first build pieces settled.
+Draft 4, 27 November 2026. The owner was walked through draft 1 and agreed to the contract with the changes recorded in
+[section 15](#15-decisions-and-open-points). Draft 3 follows what the first build pieces settled. Draft 4 adds the owner's
+ruling of 27 November: Ordubashy hands in keys, and an extension can ship a set-up guide.
 
 This page says how every Qorqbot extension must look and behave. It is the target. Parts marked **to build** do not exist
 yet; [section 13](#13-what-exists-and-what-is-to-build) lists them. Bringing today's extensions under this contract is
@@ -16,7 +17,7 @@ An extension is one add-on with one id, kept in one folder. It has up to three p
 | --- | --- | --- | --- |
 | **Plugin** | What agents are told and given: skills, instructions, workflows, hooks and nudges, record types | The agentic layer, under `plugins/<id>/` | The Learning Applier, after the owner approves each change |
 | **Code** | Tools, the connection to an outside service, database tables, background work, dashboard parts | Installed program code, loaded when Qorqbot starts | Only a release from us |
-| **Private part** | Keys, sign-in state, the extension's own data | Private files of the installation, under `private/extensions/<id>/` | The owner, through set-up |
+| **Private part** | Keys, sign-in state, the extension's own data | Private files of the installation, under `private/extensions/<id>/` | The owner or Ordubashy, through set-up |
 
 An extension may have a plugin only, code only, or both. The private part is never in the extension's folder: it is made
 on the installation.
@@ -47,7 +48,7 @@ An extension has one status for the whole installation, and is on or off for eac
 | `not_installed` | Downloadable and not on this installation |
 | `unsupported` | Cannot run on this computer or with this version of Qorqbot; the note says why |
 | `not_set_up` | Installed and dormant |
-| `setting_up` | The owner is connecting it |
+| `setting_up` | The owner or Ordubashy is connecting it |
 | `ready` | Set up, or needs no set-up |
 | `needs_attention` | Set-up failed, the connection broke, or the folder breaks this contract; the note says why |
 
@@ -104,22 +105,23 @@ already there, when the index has a higher version.
 | --- | --- | --- | --- | --- |
 | See the list and each status | Yes | Yes | Yes | No |
 | Install or update a downloadable extension | Yes, on its card | Yes, after an approval card | No | No |
-| Start set-up | Yes | Yes; the owner completes it on the card | No | No |
-| Give a key, sign in, scan a code | Yes, on the card | Never | Never | Never |
+| Start set-up | Yes | Yes | No | No |
+| Give a key | Yes, on the card | Yes, with `extensions_setup` | Never | Never |
+| Sign in, scan a code | Yes, on the card | Never | Never | Never |
 | Switch on or off for an agent | Yes | Yes, no card | No | No |
 | Remove a downloadable extension | Yes, on its card | Yes, after an approval card | No | No |
 | Change the plugin | No | Never | Proposes; applied after the owner approves | File observations |
 | Change the code | No | Never | Never | Never |
 
 - Ordubashy operates extensions. He never edits one.
-- Connecting an account always needs the owner's own step on the Connections card (typing a key, signing in, scanning a
-  code). That step is the approval; there is no second card.
+- A key is typed by the owner on the Connections card or handed in by Ordubashy with `extensions_setup`. Signing in and
+  scanning a code always need the owner's own step on the card. None of these makes an approval card.
 - The approval card for an install or update is short: name, version, the one-line summary, and that Qorqbot restarts
   once. The card for a removal has two buttons: "Remove", and "Remove and delete its data".
 - The owner's own click on Install, Update or Remove on the Connections card makes no approval card. Remove offers the
   same two choices there.
-- A secret goes from the owner's card straight to the private part. It never passes through an agent, a tool result, a
-  log line or Global Settings.
+- A secret reaches the private part from the owner's card or from Ordubashy's hand-in. Qorqbot never writes it to a tool
+  result, a log line, the action log or Global Settings.
 
 ## 5. The folder
 
@@ -177,6 +179,7 @@ code:
   factory: qorqut_whatsapp.extension:create
 setup:
   kind: pairing               # none | key | sign-in | pairing
+  guide: instructions/set-up.md
 agents:
   allowed: [ordubashy]
   on_after_setup: [ordubashy]
@@ -195,18 +198,19 @@ agents:
 | `requires.extensions` | No | Ids of extensions that must be installed first |
 | `code.factory` | With a code part | The function that returns the extension's declaration |
 | `setup.kind` | Yes | See below |
-| `setup.fields` | With `key` | The values the owner types: `id`, `label`, and `secret: true` for a key |
+| `setup.fields` | With `key` | The values to give: `id`, `label`, and `secret: true` for a key |
+| `setup.guide` | No | With `key`, `sign-in` or `pairing`: one text file of the plugin part under `instructions/` that tells Ordubashy how to set the extension up, such as where to register and buy credits ([section 7](#7-the-plugin-part)) |
 | `agents.allowed` | Yes | The roles the extension may be switched on for, by Qorqbot's role ids: `ordubashy`, `global-worker`, `learning-applier` |
 | `agents.on_after_setup` | No | The roles it is on for once it is `ready`, until somebody switches it. Empty means nobody until asked |
 
 Set-up kinds:
 
-| Kind | What the owner does on the card |
+| Kind | What is done |
 | --- | --- |
 | `none` | Nothing. The status is `ready` once installed |
-| `key` | Types the values listed in `setup.fields` |
-| `sign-in` | Signs in to the outside service in a browser window |
-| `pairing` | Scans a code shown on the card |
+| `key` | The owner types the values listed in `setup.fields` on the card, or Ordubashy hands them in with `extensions_setup` |
+| `sign-in` | The owner signs in to the outside service in a browser window |
+| `pairing` | The owner scans a code shown on the card |
 
 ## 7. The plugin part
 
@@ -225,8 +229,12 @@ gives agents nothing of that extension, and the extension shows as `needs_attent
 
 **Instructions**
 
-- Short texts in `instructions/`. A text reaches an agent only through an entry in `hooks.yaml`.
-- An extension gives agents no text outside its skills and those entries.
+- Short texts in `instructions/`. A text reaches an agent only through an entry in `hooks.yaml` or as the set-up guide.
+- An extension gives agents no text outside its skills, those entries and the guide.
+- The set-up guide is the text `setup.guide` names. It needs no entry in `hooks.yaml`. It reaches Ordubashy alone, through
+  `extensions_setup`, while the extension is `not_set_up`, `setting_up` or `needs_attention`, whether or not the
+  extension is on for anyone. It is read from the copy under `plugins/<id>/`, like the other texts. Reading it contacts
+  nothing, so the extension stays dormant.
 
 **Workflows**
 
@@ -372,9 +380,11 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
 
 **Set-up**
 
-6. The extension implements one set-up interface: report the status with a note, start, accept the owner's values, give
+6. The extension implements one set-up interface: report the status with a note, start, accept the typed values, give
    the image to show for `pairing` (a PNG), cancel, and disconnect. Qorqbot supplies the tool, the routes and the card.
-7. Nothing of set-up that is secret (a key, a code image, its file path) appears in a tool result or a log.
+   The values reach `accept` the same way from the owner's card and from Ordubashy's hand-in.
+7. Nothing of set-up that is secret (a key, a code image, its file path) appears in a tool result, a log, the action
+   log or a stored plan. A key Ordubashy hands in is held in memory only, until it reaches `accept`.
 
 **Dormancy**
 
@@ -439,7 +449,7 @@ An extension author writes none of the following.
 | `extensions_list` | Every extension with kind, version, status, note and which agents it is on for |
 | `extensions_install`, `extensions_remove` | For downloadable extensions: Ordubashy's ask, held for the owner on an approval card. After approval Qorqbot downloads the bundle, restarts once and applies the change |
 | Install, update and removal | The bundle check, the staged change, one restart for each change, a backup of the folder that is replaced or removed, and the result in one sentence |
-| `extensions_setup` | Status, start, cancel. Start opens the set-up step on the owner's Connections card |
+| `extensions_setup` | Status, start, give, cancel. While the extension is not set up, status and start give the set-up guide and, for `key`, the fields to hand in. Give hands in the values of a `key` set-up. Start opens the set-up step on the owner's Connections card |
 | `extensions_switch` | On or off for an agent |
 | The Connections card | One card per extension in Settings > Connections: name, summary, status, the set-up step, on and off |
 | Private storage | One private folder per extension and helpers to read and write it |
@@ -448,11 +458,12 @@ An extension author writes none of the following.
 | Record types | Reads every installed extension's `records.yaml` |
 | The checker | [Section 12](#12-the-checker) |
 
-`extensions_setup` is Ordubashy's: the owner sets up on the Connections card. `extensions_list` and `extensions_switch`
-are Ordubashy's and the owner's, and the Learning Applier may read the list. `extensions_install` and
-`extensions_remove` are Ordubashy's alone and are always held for the owner's approval; the owner installs, updates and
-removes on the Connections card. None of the five reaches an agent while no extension is installed and the index offers
-none. The list and the card show extensions under this contract only, with the index entries that are not installed.
+`extensions_setup` is Ordubashy's: the owner sets up on the Connections card, the only place to sign in or scan a code.
+`extensions_list` and `extensions_switch` are Ordubashy's and the owner's, and the Learning Applier may read the list.
+`extensions_install` and `extensions_remove` are Ordubashy's alone and are always held for the owner's approval; the
+owner installs, updates and removes on the Connections card. None of the five reaches an agent while no extension is
+installed and the index offers none. The list and the card show extensions under this contract only, with the index
+entries that are not installed.
 
 ## 12. The checker
 
@@ -509,7 +520,8 @@ these checks and says so in one line.
    ships with Qorqbot, and its files pass the rules Qorqbot has for every skill.
 5. Every tool name starts with `<id>_`, and every tool is covered by one skill's `read_for`.
 6. Every `hooks.yaml` entry has a known point, a text file under `instructions/` that exists and is not empty, and
-   only known conditions, given only where a condition is allowed ([section 8](#8-hooks-and-nudges)).
+   only known conditions, given only where a condition is allowed ([section 8](#8-hooks-and-nudges)). `setup.guide` is
+   given only with a set-up kind other than `none` and names such a text file too; no entry needs to name it.
 7. Every record type has a known base type, known field types and a unique id.
 8. The factory loads and returns a declaration whose id equals the manifest id.
 9. A test shows the extension is dormant when selected: no key read, no process, no outside request.
@@ -543,6 +555,7 @@ files hold, it reports a problem and never fails.
 | Approved Learning Applier proposals being applied | To build; nothing is applied today |
 | The manifest and the generated files | The manifest is read and checked. The agentic-layer package manifest is generated, the Connections card is drawn from it, and the bundle and the index entry are built from the folder |
 | The `extensions_*` tools | Exist: list, set-up, switch, install and remove. The owner's Install, Update and Remove are on the Connections card |
+| Ordubashy's hand-in of a key, and the set-up guide | Exist: `give` of `extensions_setup` for set-up kind `key`, and `setup.guide`, checked by the checker and at start, given with status and start |
 | The Connections card drawn from the manifest | Exists for the set-up kinds `none` and `key`; `sign-in` and `pairing` are to build. Three of today's extensions are still written into the screen by hand |
 | One private folder per extension | Exists for extensions under this contract; each of today's extensions picks its own files |
 | Hooks and nudges list | Exists for extensions. Qorqbot's own points, about thirty, are still written separately |
@@ -568,7 +581,7 @@ Bringing these under the contract is a separate job.
 
 ## 15. Decisions and open points
 
-All dates are 26 November 2026.
+All dates are 26 November 2026, unless a point gives its own.
 
 **Decided by the owner**
 
@@ -601,6 +614,9 @@ All dates are 26 November 2026.
 21. The approval card for a removal has two buttons: "Remove", and "Remove and delete its data".
 22. An app update goes ahead when an installed extension no longer fits the new version. That extension stays installed
     and shows as `unsupported`.
+23. 27 November 2026: Ordubashy handles keys, and an extension can ship a set-up guide. In the owner's words: "key
+    handling, we want Ordubashy to manage that. We want him to be able to handle keys. And let's wire in the thing. The
+    setup guide." His example of what a guide is for: "register and buy credits for openseo".
 
 **Built and put to the owner, who has not answered yet**
 
@@ -614,6 +630,11 @@ All dates are 26 November 2026.
    data" deletes the private part and keeps the tables; kept data is deleted by installing again and removing with
    "delete its data", which today still keeps the tables; a built-in extension gets its tables at the first start that
    has it, before it is set up; the database is copied in full before a start makes tables, and every copy stays.
+6. 27 November 2026, built on decision 23, not chosen by the owner: Ordubashy hands in a key with the action `give` of
+   `extensions_setup`.
+7. 27 November 2026, likewise: the guide is named in the manifest by the field `setup.guide`.
+8. 27 November 2026, likewise: signing in and scanning a code stay the owner's, on the Connections card. Ordubashy hands
+   in only the values of a `key` set-up.
 
 **Written into the draft and shown to the owner, who did not object**
 

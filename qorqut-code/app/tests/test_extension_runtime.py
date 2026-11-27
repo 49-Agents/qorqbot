@@ -306,11 +306,20 @@ class KeyedRuntimeTest(RuntimeCase):
         self.assertEqual(plain(self.call(runtime, ordubashy, STATUS_TOOL).error)["code"], "policy_denied")
         self.assertFalse((self.paths.instance_root / "private" / "extensions" / "keyed").exists())
 
-        # Ordubashy starts the set-up; the owner types the token on the card.
+        # Ordubashy starts the set-up and is given the guide from the agentic layer and the field to hand in.
         started = self.call(runtime, ordubashy, "extensions_setup", {"extension": "keyed", "action": "start"})
         self.assertEqual(started.status, "ok", plain(started.error))
         self.assertEqual(plain(started.data)["next"],
-                         "Ask the owner to open Settings, then Connections, and finish setting up Keyed on its card.")
+                         "Follow the guide. Hand in the values listed in fields with the action give. The owner can "
+                         "instead type them on the Keyed card in Settings, under Connections.")
+        self.assertEqual(plain(started.data)["guide"], (KEYED / "plugin" / "instructions" / "set-up.md").read_text().strip())
+        self.assertEqual(plain(started.data)["fields"], [{"id": "token", "label": "Token", "secret": True}])
+        # He hands in a token the check refuses: the check's note, and the value is kept nowhere.
+        wrong = self.call(runtime, ordubashy, "extensions_setup",
+                          {"extension": "keyed", "action": "give", "values": {"token": "wrong-token-canary"}})
+        self.assertEqual((plain(wrong.data)["extension"]["status"], plain(wrong.data)["next"]),
+                         ("needs_attention", "Keyed did not accept this token."))
+        # The owner types the token on the card.
         client = self.owner_client(runtime)
 
         def post(body):
@@ -365,6 +374,27 @@ class KeyedRuntimeTest(RuntimeCase):
         self.assertNotIn(STATUS_TOOL, self.tools(runtime, ordubashy))
         self.assertEqual(plain(self.call(runtime, ordubashy, STATUS_TOOL).error)["code"], "policy_denied")
         self.assertTrue(self.until(lambda: not extension.ticker.running()))
+        self.assertEqual(self.holding(TEST_TOKEN), [])
+
+        # Ordubashy hands the token in himself: ready, and the token is in the private file only, in no table of the
+        # store, no other file of the instance and no log line.
+        given = self.call(runtime, ordubashy, "extensions_setup",
+                          {"extension": "keyed", "action": "give", "values": {"token": TEST_TOKEN}})
+        self.assertEqual((given.status, plain(given.data)["next"]), ("ok", "Keyed is set up."), plain(given.error))
+        self.assertEqual(registry.get("keyed").status, "ready")
+        self.assertIn(STATUS_TOOL, self.tools(runtime, ordubashy))
+        status = self.call(runtime, ordubashy, "extensions_setup", {"extension": "keyed", "action": "status"})
+        self.assertFalse({"guide", "fields"} & set(plain(status.data)))
+        self.assertEqual(self.holding(TEST_TOKEN), [saved])
+        with runtime.database.read() as uow:
+            tables = [row[0] for row in uow.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                rows = [tuple(row) for row in uow.connection.execute(f'SELECT * FROM "{table}"')]
+                for value in (TEST_TOKEN, "wrong-token-canary"):
+                    self.assertFalse([row for row in rows if any(value.encode() in item if isinstance(item, bytes)
+                                                                 else value in str(item) for item in row)], table)
+        self.assertNotIn(TEST_TOKEN, json.dumps([plain(given.to_dict()), plain(status.to_dict())]))
+        self.assertEqual(post({"action": "disconnect"}).json()["data"]["status"], "not_set_up")
         self.assertEqual(self.holding(TEST_TOKEN), [])
         runtime.stop()
         self.assertFalse(any(TEST_TOKEN in line or "wrong-token-canary" in line for line in logs.lines))

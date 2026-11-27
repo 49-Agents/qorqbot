@@ -350,8 +350,8 @@ class SetupStart:
 class SetupHandler(Protocol):
     """The one set-up interface of a contract extension (rule 6). Every method returns what the handler now knows; the
     status itself is stored by the registry. ``status`` reads the extension's own private files only and contacts
-    nothing; while nothing is saved it reads nothing. ``accept`` takes the owner's values (the typed fields of a key, the
-    returned parameters of a sign-in) and never returns or raises them. Every ``note`` and every error message is shown
+    nothing; while nothing is saved it reads nothing. ``accept`` takes the values (the fields of a key, typed by the owner
+    or handed in by Ordubashy, or the returned parameters of a sign-in) and never returns or raises them. Every ``note`` and every error message is shown
     to the owner and to Ordubashy, so it never contains any part of a value. ``image`` is the PNG code image of a
     pairing, for the owner's route only."""
 

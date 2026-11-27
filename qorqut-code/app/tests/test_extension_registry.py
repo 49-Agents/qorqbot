@@ -1039,5 +1039,216 @@ class OperationsTest(Case):
         self.assertEqual(post("extensions_list", {})["data"]["extensions"][0]["agents"], [coordinator])
 
 
+SECRET = "s3cret-value-123"
+WRONG = "wr0ng-value-456"
+
+
+class SetupToolTest(Case):
+    """``extensions_setup`` for Ordubashy on a small runtime, with the ``keyed`` example (a key) and ``network`` (no
+    set-up): the guide and the fields while it is not set up, and his own hand-in with ``give``, whose values reach the
+    private folder and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        import logging
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from private_thread_runtime import build_runtime
+        from qorqut.extension_operations import register
+        from qorqut.extension_private import PrivateFolder
+        from qorqut.extension_setup import ExtensionSetups, KeySetup
+        self.runtime = build_runtime(self.root)
+        self.addCleanup(self.runtime.database.close)
+        self.layer = AgenticLayer.initialize(self.root / "agentic", self.root / "agentic-state", git_user=IDENTITY,
+                                             attribution_source="host_authenticated")
+        self.place()
+        shutil.copytree(EXAMPLE.parent / "keyed", self.downloaded / "keyed")
+        self.found = registry.ExtensionRegistry(self.discover(), changes=self.runtime.database.assembly.change_publisher)
+        self.found.sync(self.runtime.database, self.layer)
+        self.checked = []
+
+        def check(values):
+            self.checked.append(dict(values))
+            if values["token"] != SECRET:
+                raise DomainError("validation_error", "Keyed did not accept this token.")
+        self.folder = PrivateFolder(self.paths.instance_root, "keyed")
+        manifest = self.found.get("keyed").manifest
+        handlers = {"keyed": KeySetup(self.folder, manifest.setup_fields, check)}
+        self.setups = ExtensionSetups(self.found, handlers.get)
+        self.ops = register(self.runtime.application.registry, self.found,
+                            runtime=SimpleNamespace(application=self.runtime.application, extension_setups=self.setups))
+        self.lines = []
+        test = self
+
+        class Lines(logging.Handler):
+            def emit(self, record):
+                test.lines.append(self.format(record))
+        root, handler = logging.getLogger(), Lines(logging.DEBUG)
+        level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.setLevel, level)
+        self.addCleanup(root.removeHandler, handler)
+
+    def setup(self, args, ctx=None, key=None):
+        from qorqut_operations.contracts import InvocationOptions, new_id
+        return self.runtime.application.invoke(ctx or self.runtime.coordinator, "extensions_setup",
+                                               {"scope": "global", "extension": "keyed", **args},
+                                               InvocationOptions(idempotency_key=key or new_id()))
+
+    def ok(self, args, **options):
+        from qorqut_operations.contracts import plain
+        result = self.setup(args, **options)
+        self.assertEqual(result.status, "ok", plain(result.error))
+        return plain(result.data)
+
+    def refused(self, args, *, prepared=True, **options):
+        """The error of a refused call. One refused by ``prepare_setup`` or later holds no value afterwards."""
+        from qorqut_operations.contracts import plain
+        result = self.setup(args, **options)
+        self.assertNotEqual(result.status, "ok")
+        if prepared:
+            self.assertEqual(self.ops.held, {})
+        return plain(result.error)
+
+    def holding(self, value):
+        """Every place outside the extension's private folder that holds ``value``: a row of any table of the store, a
+        file under the temporary folder (the store's files included), or a log line."""
+        found = []
+        with self.runtime.database.read() as uow:
+            tables = [row[0] for row in uow.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                for row in uow.connection.execute(f'SELECT * FROM "{table}"'):
+                    if any(value.encode() in item if isinstance(item, bytes) else value in str(item) for item in row):
+                        found.append("table " + table)
+        found += ["file " + str(path.relative_to(self.root)) for path in self.root.rglob("*")
+                  if path.is_file() and not path.is_symlink() and path != self.folder.path / "setup.json"
+                  and value.encode() in path.read_bytes()]
+        found += ["log " + line for line in self.lines if value in line]
+        return found
+
+    def test_start_and_status_give_the_guide_and_the_fields_until_it_is_ready(self):
+        guide = (EXAMPLE.parent / "keyed" / "plugin" / "instructions" / "set-up.md").read_text().strip()
+        fields = [{"id": "token", "label": "Token", "secret": True}]
+        status = self.ok({"action": "status"})
+        self.assertEqual((status["extension"]["status"], status["guide"], status["fields"]), ("not_set_up", guide, fields))
+        self.assertEqual(status["next"], "Keyed is not set up. Follow the guide. Hand in the values listed in fields with "
+                         "the action give. The owner can instead type them on the Keyed card in Settings, under "
+                         "Connections.")
+        started = self.ok({"action": "start"})
+        self.assertEqual((started["extension"]["status"], started["guide"], started["fields"]),
+                         ("setting_up", guide, fields))
+        self.assertEqual(started["next"], "Follow the guide. Hand in the values listed in fields with the action give. "
+                         "The owner can instead type them on the Keyed card in Settings, under Connections.")
+        # The guide is the agentic layer's copy, not the folder's.
+        copy = self.layer.root / "plugins" / "keyed" / "instructions" / "set-up.md"
+        self.assertTrue(copy.is_file())
+        given = self.ok({"action": "give", "values": {"token": SECRET}})
+        self.assertEqual((given["extension"]["status"], given["next"]), ("ready", "Keyed is set up."))
+        self.assertNotIn("guide", given)
+        for action in ("status", "start"):
+            shown = self.ok({"action": action})
+            self.assertEqual(shown["extension"]["status"], "ready")
+            self.assertFalse({"guide", "fields"} & set(shown), action)
+        # An extension without set-up has neither.
+        network = self.ok({"action": "status", "extension": "network"})
+        self.assertFalse({"guide", "fields"} & set(network))
+
+    def test_give_is_accepted_and_the_value_is_kept_only_in_the_private_folder(self):
+        from qorqut_operations.contracts import new_id
+        key = new_id()
+        given = self.ok({"action": "give", "values": {"token": SECRET}}, key=key)
+        self.assertEqual((given["extension"]["status"], given["extension"]["note"]), ("ready", None))
+        self.assertEqual(self.checked, [{"token": SECRET}])
+        self.assertEqual(self.found.get("keyed").status, "ready")
+        self.assertEqual(json.loads((self.folder.path / "setup.json").read_text()), {"token": SECRET})
+        self.assertEqual(self.ops.held, {})
+        # The same call again is answered from its receipt; the check is not asked again.
+        again = self.ok({"action": "give", "values": {"token": SECRET}}, key=key)
+        self.assertEqual((again, self.checked), (given, [{"token": SECRET}]))
+        self.assertNotIn(SECRET, json.dumps([given, again]))
+        self.assertEqual(self.holding(SECRET), [])
+
+    def test_a_refused_check_needs_attention_and_keeps_the_values_saved_before(self):
+        self.ok({"action": "give", "values": {"token": SECRET}})
+        refused = self.ok({"action": "give", "values": {"token": WRONG}})
+        self.assertEqual((refused["extension"]["status"], refused["extension"]["note"], refused["next"]),
+                         ("needs_attention", "Keyed did not accept this token.", "Keyed did not accept this token."))
+        self.assertEqual(json.loads((self.folder.path / "setup.json").read_text()), {"token": SECRET})
+        # While it needs attention the guide and the fields are given again.
+        status = self.ok({"action": "status"})
+        self.assertEqual((sorted(status), status["next"]), (
+            ["extension", "fields", "guide", "next"],
+            "Keyed needs attention: see its note. Hand in the values again with the action give, or ask the owner to "
+            "type them on its card in Settings, under Connections."))
+        self.assertEqual(self.ops.held, {})
+        self.assertEqual(self.holding(WRONG), [])
+        self.assertEqual(self.holding(SECRET), [])
+        # The search finds what is kept: the note is in the registry's table.
+        self.assertIn("table extensions", self.holding("Keyed did not accept this token."))
+
+    def test_what_give_refuses_names_no_value(self):
+        from qorqut.extension_operations import GIVE_ONLY, NO_VALUES, NOT_KEY, VALUES_SHAPE
+        cases = (
+            ({"action": "give", "values": {"token": SECRET}, "extension": "network"}, NOT_KEY),
+            ({"action": "status", "values": {"token": SECRET}}, GIVE_ONLY),
+            ({"action": "start", "values": SECRET}, GIVE_ONLY),
+            ({"action": "give"}, NO_VALUES),
+            ({"action": "give", "values": {}}, NO_VALUES),
+            ({"action": "give", "values": SECRET}, VALUES_SHAPE),
+            ({"action": "give", "values": [SECRET]}, VALUES_SHAPE),
+            ({"action": "give", "values": {"token": 5, SECRET: SECRET}}, VALUES_SHAPE),
+            ({"action": "give", "values": {"token": SECRET, "other": SECRET}}, "Only these values are accepted: token"),
+            ({"action": "give", "values": {"other": SECRET}}, "Only these values are accepted: token"),
+        )
+        for args, message in cases:
+            with self.subTest(args=args):
+                error = self.refused(args)
+                self.assertEqual((error["code"], error["message"]), ("validation_error", message))
+                self.assertNotIn(SECRET, json.dumps(error))
+        # A value given at the top level is refused by the schema, which names the field and not the value.
+        error = self.refused({"action": "give", "token": SECRET})
+        self.assertNotIn(SECRET, json.dumps(error))
+        self.assertEqual(self.checked, [])
+        self.assertEqual(self.found.get("keyed").status, "not_set_up")
+        self.assertEqual(self.holding(SECRET), [])
+
+    def test_only_ordubashy_gives(self):
+        error = self.refused({"action": "give", "values": {"token": SECRET}}, ctx=self.runtime.worker)
+        self.assertEqual(error, {"code": "forbidden", "message": "Extensions are managed by the owner and Ordubashy.",
+                                 "retryable": False})
+        # The owner's dashboard has no such tool: the engine refuses before the set-up is asked, and the value it held
+        # stays in memory only until it goes stale.
+        error = self.refused({"action": "give", "values": {"token": SECRET}}, ctx=self.runtime.owner, prepared=False)
+        self.assertNotIn(SECRET, json.dumps(error))
+        self.assertEqual((self.checked, self.found.get("keyed").status), ([], "not_set_up"))
+        self.assertFalse((self.folder.path / "setup.json").exists())
+        self.assertEqual(self.holding(SECRET), [])
+
+    def test_held_values_are_bounded_and_go_stale(self):
+        from qorqut import extension_operations
+        now = [0.0]
+        self.ops.clock = lambda: now[0]
+        for number in range(extension_operations.HELD_LIMIT + 5):
+            self.ops.hold({"action": "give", "values": {"token": f"value-{number}"}})
+        self.assertEqual(len(self.ops.held), extension_operations.HELD_LIMIT)
+        args = self.ops.hold({"action": "give", "values": {"token": SECRET}})
+        self.assertEqual(set(args["values"]), {"token"})
+        self.assertTrue(args["values"]["token"].startswith("held:"))
+        self.assertNotIn(SECRET, json.dumps(args))
+        now[0] += extension_operations.HELD_SECONDS + 1
+        self.assertIsNone(self.ops._take(args["values"]))
+        self.assertEqual(self.ops.held, {})
+
+    def test_a_guide_the_layer_copy_breaks_refuses_the_extension(self):
+        (self.layer.root / "plugins" / "keyed" / "instructions" / "set-up.md").write_text("   \n")
+        status = self.ok({"action": "status"})
+        self.assertEqual(status["extension"]["status"], "needs_attention")
+        self.assertEqual(status["extension"]["note"], "Its plugin part in the agentic layer cannot be used: "
+                         "`setup.guide` names the text file 'instructions/set-up.md', which is empty.")
+        self.assertFalse({"guide", "fields"} & set(status))
+        self.assertEqual(self.found.on_for(self.runtime.coordinator.principal_id), ())
+
+
 if __name__ == "__main__":
     unittest.main()

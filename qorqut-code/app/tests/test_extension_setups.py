@@ -84,6 +84,19 @@ class ExtensionSetupsTest(KeyedCase):
         self.handlers = {"keyed": self.spy}
         self.setups = ExtensionSetups(self.found, self.handlers.get)
 
+    def test_a_start_refuses_a_layer_copy_whose_guide_breaks_the_rules(self):
+        copy = self.layer.root / "plugins" / "keyed" / "instructions" / "set-up.md"
+        self.assertEqual(copy.read_text(), (KEYED / "plugin" / "instructions" / "set-up.md").read_text())
+        copy.write_text("<b>Set up</b>\n")
+        found = self.start()
+        entry = found.get("keyed")
+        self.assertEqual((entry.status, entry.note), (
+            "needs_attention", "Its plugin part in the agentic layer cannot be used: `setup.guide` names the text file "
+            "'instructions/set-up.md', which begins with '<'; a text may not begin with a tag."))
+        with self.assertRaises(DomainError):
+            ExtensionSetups(found, self.handlers.get).start("keyed", OWNER)
+        self.assertEqual(self.spy.calls, [])
+
     def test_listing_asks_no_handler(self):
         self.assertEqual(self.setups.status("keyed").status, "not_set_up")
         self.read(lambda connection: extension_connections.items(self.found, connection))
