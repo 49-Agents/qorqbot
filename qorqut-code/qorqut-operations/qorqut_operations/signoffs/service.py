@@ -13,8 +13,10 @@ from threading import Event, RLock, Thread
 from time import monotonic
 
 from qorqut_operations.application.catalog import CatalogContribution
+from qorqut_operations.application.plans import PlanBuilder
 from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
+from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationOptions, OperationResult,
                                          canonical_bytes, canonical_hash, new_id, plain, utc_now, utc_time)
@@ -58,7 +60,8 @@ SIGNOFF_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in ("signoffs_list", "signoffs_get", "signoffs_notes_list")),
     *(CatalogEntry(name, False, "records") for name in (
         "signoffs_comment", "signoffs_reject", "signoffs_input_create", "signoffs_input_cancel",
-        "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink")),
+        "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink",
+        "signoffs_cancel_scheduled")),
     *(CatalogEntry(name, False, "records", frozenset({"dashboard", "worker"}), True)
       for name in ("signoffs_review", "signoffs_retry_apply")),
 )
@@ -150,6 +153,13 @@ class SignoffService:
                 "updated_after": {"oneOf": [{"const": 0}, {"type": "string", "maxLength": 4096}]} }},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._list_operation,
                 description=instruction_text('service-list-visible-proposals-in-the-selected-project-or')),
+            OperationDescriptor("signoffs_cancel_scheduled", {"type": "object",
+                "required": ["signoff_id"], "properties": {
+                    **common, "signoff_id": {"type": "string", "format": "uuid"},
+                    "note": {"type": "string", "maxLength": 8000}}},
+                **scopes, effect_kind="records", supports_signoff=False, locate_scope=self.lookup,
+                prepare=self._cancel_prepare, apply=self._cancel_apply,
+                description=instruction_text('service-cancel-work-that-waits-for-its-scheduled-time') + ' ' + LOCATED),
             *self.notes.descriptors(), *self.inputs.descriptors(), *self.sources.descriptors(), *self.rejection.descriptors())
 
     def contribution(self) -> CatalogContribution:
@@ -739,6 +749,47 @@ class SignoffService:
             return result
         except DomainError as exc:
             return OperationResult.failure(exc, request_id=context.request_id)
+
+    def _cancel_target(self, context, arguments, uow):
+        """The waiting approved proposal this caller may cancel, and the error code naming who is cancelling."""
+        if arguments.get("scope") == "global":
+            context = replace(context, project_id=None, review_project_id=None)
+        context = self._context(context, uow)
+        self._review_selector(context, arguments)
+        row = self._row(context, arguments["signoff_id"], uow)
+        if row["run_at"] is None or row["state"] != "approved" or self.scheduled_time_passed(row):
+            raise self._stale(context, row, uow, "Only work still waiting for its scheduled time can be cancelled")
+        if context.principal_kind == "human":
+            self._context(context, uow, owner=True)
+            return context, row, "cancelled_by_owner"
+        if row["proposer_principal_id"] == context.principal_id:
+            return context, row, "cancelled_by_proposer"
+        if not context.delegation_assignment_id and is_coordinator(uow.connection, context.principal_id):
+            return context, row, "cancelled_by_coordinator"
+        raise DomainError("forbidden", "Only the owner, the proposing agent or the coordinator can cancel this work")
+
+    def _cancel_prepare(self, context, arguments, options, uow):
+        context, row, who = self._cancel_target(context, arguments, uow)
+        builder = PlanBuilder(context, "signoffs_cancel_scheduled", plain(arguments), "Cancel scheduled work",
+            namespace="project:" + context.project_id if context.project_id else "global",
+            affected_scope={"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"})
+        builder.record("signoffs", row["id"], row, {}, action="cancel")
+        return builder.build()
+
+    def _cancel_apply(self, context, plan, uow):
+        arguments = plain(plan.arguments)
+        context, row, who = self._cancel_target(context, arguments, uow)
+        note = (arguments.get("note") or "").strip()
+        if note:
+            self.notes.append(context, row, note, uow)
+        error = {"code": who, "message": {"cancelled_by_owner": "The owner cancelled this work before its time.",
+                                          "cancelled_by_proposer": "The proposing agent cancelled this work before its time.",
+                                          "cancelled_by_coordinator": "The coordinator cancelled this work before its time."}[who],
+                 "retryable": False}
+        ApplyReceipts(uow).release_unapplied(row["id"], DomainError("cancelled", error["message"], retryable=False),
+                                             verified_before={})
+        row = self._update(row, {"state": "cancelled", "error_json": error}, uow)
+        return {"signoff": self._dto(row, uow)}
 
     def save_draft(self, context, signoff_id, *, values, proposal_revision, payload_hash,
                    expected_status_revision, idempotency_key):

@@ -351,6 +351,7 @@
     "move-the-project-to-move-with-its-subprojects": "The active project to move; its subprojects move with it.",
     "move-the-new-parent-project-or-null-for-the-top": "The new parent: an active project that is not this project or one of its subprojects, or null for the top level.",
     "move-owner-and-configured-ordubashy-place-a-project-under-another": "Owner and configured Ordubashy: place a project under another project, making it a subproject, or back at the top level with parent_project_id null. Call in Global. The project's folder moves on disk with it (inside the new parent's folder, or back to projects/<slug>), and so do its subprojects' folders; Tasks, documents, tables and other records stay in the project. Refused for an archived project or parent, and under the project itself or one of its subprojects. Returns project_id, parent_id, revision and path (root first).",
-    "mcp-optional-time-to-run-this-call-with-its-utc-offset": "Optional time to run this call, with its UTC offset, in the owner's time zone. Approving it now keeps the work waiting until that time with this exact proposal. Nothing changes after approval: to change the time, cancel and propose again."
+    "mcp-optional-time-to-run-this-call-with-its-utc-offset": "Optional time to run this call, with its UTC offset, in the owner's time zone. Approving it now keeps the work waiting until that time with this exact proposal. Nothing changes after approval: to change the time, cancel and propose again.",
+    "service-cancel-work-that-waits-for-its-scheduled-time": "Cancel work that waits for its scheduled time: the owner, the proposing agent, or the coordinator on anyone’s. Only an approved item whose time has not come. The note is optional."
   }
 }

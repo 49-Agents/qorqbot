@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
+import json
 import unittest
 
 from qorqut_operations.application.engine import Application
@@ -61,8 +62,11 @@ class ScheduleFixture(unittest.TestCase):
         self.signoffs = SignoffService(self.db, ports, locks=LockPaths.under(self.root / 'locks'),
                                        clock=lambda: self.now)
         self.registry, self.policy = OperationRegistry(), Policy()
+        self.kinds, self.revisions = {self.owner: 'human'}, {}
         self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
-            self.ctx, project_id=project_id, review_project_id=review_project_id)
+            self.ctx, principal=Principal(principal_id, self.kinds.get(principal_id, 'agent')),
+            profile_revision=self.revisions.get(principal_id),
+            project_id=project_id, review_project_id=review_project_id)
         self.app = Application(self.db, self.registry, policy=self.policy, signoffs=self.signoffs)
         self.signoffs.bind(self.app)
         lookup = NS(resource=noop, resolve=noop, relationship_item=noop, fingerprint=noop)
@@ -78,8 +82,33 @@ class ScheduleFixture(unittest.TestCase):
                 self.registry.register(descriptor)
         self.registry.freeze()
 
-    def invoke(self, name, args, **options):
-        return self.app.invoke(self.ctx, name, args, {'idempotency_key': new_id(), **options})
+    def invoke(self, name, args, *, as_principal=None, **options):
+        ctx = self.ctx if as_principal is None else replace(
+            self.ctx, principal=Principal(as_principal, 'agent'), profile_revision=self.revisions.get(as_principal))
+        return self.app.invoke(ctx, name, args, {'idempotency_key': new_id(), **options})
+
+    def add_agent(self, role='global-worker', coordinator=False):
+        """An active agent principal with a profile, and optionally the installation's management coordinator."""
+        identity = new_id()
+        self.kinds[identity] = 'agent'
+        profile = {'status': 'active', 'role': {'id': role},
+                   'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']},
+                   'display_name': 'Synthetic agent'}
+        self.revisions[identity] = 1
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': 'Synthetic agent',
+                                                 'active': 1})
+            uow.connection.execute('INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,'
+                                   'created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+                                   (identity, identity, 'agent-' + identity[:8], '/agents/' + identity[:8],
+                                    json.dumps(profile), utc_now(), utc_now()))
+            if coordinator:
+                uow.connection.execute("UPDATE installation SET management_coordinator_id=? WHERE id='service'", (identity,))
+        return identity
+
+    def cancel(self, identity, *, as_principal=None, note=None):
+        arguments = {'signoff_id': identity, **({'note': note} if note else {})}
+        return self.invoke('signoffs_cancel_scheduled', arguments, as_principal=as_principal)
 
     def ok(self, name, args, **options):
         result = self.invoke(name, args, **options)
@@ -239,6 +268,47 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual((self.signoff(pending)['error']['code'], self.signoff(approved)['error']['code']),
                          ('approval_too_late', 'run_window_missed'))
         self.assertEqual(self.title(), 'Example work')
+
+    def test_a_waiting_proposal_is_cancelled_by_the_owner_the_proposer_or_the_coordinator(self):
+        proposer = self.add_agent()
+        coordinator = self.add_agent('ordubashy', coordinator=True)
+        stranger = self.add_agent()
+        identities = []
+        for _ in range(3):
+            result = self.rename(run_at=later(60), as_principal=proposer)
+            self.assertEqual(result.status, 'accepted', result.error)
+            identities.append(plain(result.data)['signoff']['id'])
+        for who, canceller, code in (('owner', None, 'cancelled_by_owner'),
+                                     ('the proposer', proposer, 'cancelled_by_proposer'),
+                                     ('the coordinator', coordinator, 'cancelled_by_coordinator')):
+            identity = identities.pop(0)
+            result = self.cancel(identity, as_principal=canceller, note='Not this week after all.')
+            self.assertEqual(result.status, 'ok', (who, result.error))
+            row = self.signoff(identity)
+            self.assertEqual((row['state'], row['error']['code']), ('cancelled', code), who)
+            self.assertFalse(row['error']['retryable'])
+            self.assertIn('Not this week after all.', json.dumps(self.ok('signoffs_notes_list', {'signoff_id': identity})))
+        self.assertEqual(self.title(), 'Example work')
+        # Only the three may cancel: another agent is refused and the row still waits.
+        other = self.rename(run_at=later(60), as_principal=proposer)
+        other_id = plain(other.data)['signoff']['id']
+        refused = self.cancel(other_id, as_principal=stranger)
+        self.assertEqual((refused.status, refused.error['code']), ('error', 'forbidden'))
+        self.assertEqual(self.signoff(other_id)['state'], 'approved')
+
+    def test_only_approved_work_still_waiting_can_be_cancelled(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        pending = self.scheduled(60)
+        self.assertEqual(self.cancel(pending).error['code'], 'stale_signoff')
+        unscheduled = plain(self.rename().signoff)['id']
+        self.assertEqual(self.decide(unscheduled, 'approve').status, 'accepted')
+        self.assertEqual(self.cancel(unscheduled).error['code'], 'stale_signoff')
+        waiting = self.scheduled(60)
+        self.assertEqual(self.decide(waiting, 'approve').status, 'accepted')
+        self.move_on(61)
+        result = self.cancel(waiting)
+        self.assertEqual(result.error['code'], 'stale_signoff')
+        self.assertIn('waiting', result.error['message'])
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
