@@ -485,7 +485,8 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual(today[0]['state'], 'waiting')
         for row in rows:
             candidate = scheduled_candidate(row)
-            self.assertEqual((candidate['to_read'], candidate['yellow'], candidate['urgent']), (True, False, False))
+            # A waiting row is not something to read: it stays in the queue until it runs or is cancelled.
+            self.assertEqual((candidate['to_read'], candidate['yellow'], candidate['urgent']), (False, False, False))
             self.assertIn(':%s' % row['schedule']['state'], candidate['id'])
         # One that ran is to read, at its own stage key.
         self.move_on(21)
