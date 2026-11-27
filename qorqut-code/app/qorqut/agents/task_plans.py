@@ -75,7 +75,9 @@ FINISHED = ('completed', 'skipped')
 AWAITING, REJECTED = 'awaiting_review', 'rejected'
 # The Signoff states that finish a ``signoff`` step: the owner responded to it. A proposal was approved (``approved``,
 # and ``applied`` once it was carried out) or a request was answered (``answered``); what the answer says is not read.
-# Pending, rejected, failed, conflicted and cancelled do not, and neither does a replaced Signoff.
+# An approved proposal with a run time waits for that time (``approved`` and not yet run), so it does not finish a step
+# yet: the step is about the work, not only the owner's word. Pending, rejected, failed, conflicted and cancelled do not
+# finish a step either, and neither does a replaced Signoff.
 SIGNOFF_DECIDED = ('approved', 'applied', 'answered')
 OUTCOME_LIMIT = 256
 TITLE_CLIP, TEXT_CLIP, NOTE_CLIP = 60, 100, 150
@@ -502,6 +504,10 @@ class TaskPlans:
         if row['state'] == 'pending':
             raise DomainError('validation_error', f"{this} is finished once the owner has responded to the Signoff {target}; "
                                                   'it is pending. Go on with your next Task meanwhile')
+        if row['state'] == 'approved' and row['run_at'] is not None:
+            raise DomainError('validation_error', f"{this} is finished once the Signoff {target} has run at its scheduled "
+                                                  'time; it is approved and waiting for that time. Go on with your next Task '
+                                                  'meanwhile')
         if row['state'] not in SIGNOFF_DECIDED:
             raise DomainError('validation_error', f"{this} is finished once the owner has approved or answered the Signoff "
                                                   f"{target}; it is {row['state']}, which never passes. {release}")

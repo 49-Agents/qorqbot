@@ -53,11 +53,15 @@ def task_projection(task, requests, version):
     missing = work_status == 'needs_input'
     if missing:
         work_status = 'open'
-    status = 'needs_input' if requests else work_status
+    # A scheduled approval the owner already gave is not an input need: the Task waits for its time (``waiting``) and
+    # moves on when the item ran. Only a decision still to be made makes it ``needs_input``.
+    deciding = [request for request in requests if not request.get('waiting')]
+    waiting = len(deciding) < len(requests)
+    status = 'needs_input' if deciding else ('waiting' if waiting else work_status)
     return {**task, 'work_status': work_status, 'status': status,
             'closed': status in {'done', 'cancelled'}, 'paused': status == 'waiting',
-            'input_requests': requests, 'input_needed': bool(requests), 'input_version': version,
-            'input_request_missing': missing and not requests}
+            'input_requests': requests, 'input_needed': bool(deciding), 'input_waiting': bool(waiting),
+            'input_version': version, 'input_request_missing': missing and not requests}
 
 
 class SignoffSources:
@@ -174,8 +178,12 @@ class SignoffSources:
         for offset in range(0, len(sources), 150):
             batch = sources[offset:offset + 150]
             wanted = ' OR '.join('(l.source_type=? AND l.source_id=? AND l.source_project_id IS ?)' for _ in batch)
-            candidates.extend(uow.connection.execute('SELECT l.*,s.review_project_id,s.created_at AS requested_at FROM signoff_source_links l '
-                'JOIN signoffs s ON s.id=l.signoff_id WHERE (' + wanted + ") AND s.state='pending' AND s.superseded_by_id IS NULL ORDER BY s.created_at,l.id",
+            # A pending proposal still needs the owner's word; an approved one that carries a run time waits for that
+            # time (``waiting``), so the record waits without looking like a decision to make.
+            candidates.extend(uow.connection.execute('SELECT l.*,s.review_project_id,s.created_at AS requested_at,'
+                "s.state AS signoff_state,s.run_at FROM signoff_source_links l JOIN signoffs s ON s.id=l.signoff_id "
+                'WHERE (' + wanted + ") AND s.superseded_by_id IS NULL AND (s.state='pending' OR "
+                "(s.state='approved' AND s.run_at IS NOT NULL)) ORDER BY s.created_at,l.id",
                 [value for source in batch for value in source_key(source)]).fetchall())
         visible = self.readable(ctx, candidates, uow)
         for row in candidates:
@@ -183,6 +191,8 @@ class SignoffSources:
             if row['signoff_id'] in visible:
                 entry.update(type='signoff', id=row['signoff_id'], project_id=row['review_project_id'],
                              title=visible[row['signoff_id']], created_at=row['requested_at'])
+                if row['signoff_state'] == 'approved':
+                    entry.update(waiting=True, run_at=row['run_at'])
             else:
                 entry['unavailable'] = True
             result[(row['source_type'], row['source_id'], row['source_project_id'])].append(entry)

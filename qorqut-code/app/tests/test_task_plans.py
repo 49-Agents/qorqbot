@@ -1,5 +1,6 @@
 """A delegated Task's plan and the worker's queue: hand-over, step tools, who may do what, and the Todo order."""
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import threading
@@ -787,6 +788,24 @@ class CheckTests(PlanFixture):
         done = self.ok(self.step(self.worker, 'done', task, step_id='s1', note='Answered this morning'))
         self.assertEqual(self.states(done['plan_steps'])[0], ('s1', 'completed'))
         self.assertEqual(self.output(task), {'check': 'signoff', 'signoff_id': asked['id']})
+
+    def test_an_approved_proposal_scheduled_for_later_waits_for_its_time(self):
+        run_at = (datetime.now(timezone.utc) + timedelta(minutes=60)).isoformat(timespec='seconds')
+        target = self.task(self.lead, 'Scheduled change ' + str(uuid4()))
+        self.policy.modes['tasks_update'] = 'signoff'
+        staged = self.app.invoke(self.ctx(self.worker), 'tasks_update', {'scope': 'global', 'task_id': target['id'],
+                                                                          'changes': {'next_step': 'Later'}},
+                                 {'idempotency_key': str(uuid4()), 'run_at': run_at,
+                                  'expected_revision': self.rows('SELECT revision FROM tasks WHERE id=?', target['id'])[0][0]})
+        self.policy.modes.pop('tasks_update')
+        self.assertEqual(staged.status, 'signoff_required', staged.to_dict())
+        scheduled = plain(staged.signoff)
+        self.decide(scheduled, 'approve')
+        self.assertEqual(self.signoff_state(scheduled)[0], 'approved')
+        # Approved, but the work has not run: the step is not finished yet.
+        task = self.checked({'kind': 'signoff', 'signoff_id': scheduled['id']})
+        self.refused(self.step(self.worker, 'done', task, step_id='s1'), 'waiting for that time')
+        self.assertEqual(self.first(task), ('s1', 'pending'))
 
     def test_a_signoff_named_as_evidence(self):
         answered, approved = self.question(), self.proposal()

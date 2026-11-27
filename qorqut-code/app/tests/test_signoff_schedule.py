@@ -41,6 +41,22 @@ def noop(*args, **kwargs):
     return None
 
 
+class Conversations:
+    """The source check for a Task link: the Task's own project, which this fixture's synthetic policy may write."""
+
+    @staticmethod
+    def select(context, project_id, uow):
+        return replace(context, project_id=project_id, review_project_id=project_id)
+
+    @staticmethod
+    def source_check(selected, kind, identity, uow):
+        return None
+
+    @staticmethod
+    def role(selected, uow):
+        return None
+
+
 class ScheduleFixture(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
@@ -71,6 +87,7 @@ class ScheduleFixture(unittest.TestCase):
             profile_revision=self.revisions.get(principal_id),
             project_id=project_id, review_project_id=review_project_id)
         self.app = Application(self.db, self.registry, policy=self.policy, signoffs=self.signoffs)
+        self.app.private_conversations = Conversations()
         self.signoffs.bind(self.app)
         lookup = NS(resource=noop, resolve=noop, relationship_item=noop, fingerprint=noop)
         items = ItemResolver(self.app, [ItemContribution('test', ('task',), lookup)], candidates=NS(candidates=lambda *_: []))
@@ -434,6 +451,23 @@ class ScheduleFixture(unittest.TestCase):
             browser_timezone(runtime, {'timezone': 'Nowhere/Nope'})
         # Settings > Timezone still governs stored dates: the agent zone is a separate value.
         self.assertNotEqual(local_time.current_timezone(), 'Europe/Berlin')
+
+    def test_a_task_waits_while_its_approval_waits_and_moves_on_when_the_item_ran(self):
+        self.policy.modes['tasks_update'] = 'signoff'
+        task = self.task()
+        identity = self.scheduled(60)
+        self.ok('signoffs_source_link', {'source': {'type': 'task', 'id': task['id']}, 'signoff_id': identity})
+        self.assertEqual(self.task()['status'], 'needs_input')
+        self.assertEqual(self.decide(identity, 'approve').status, 'accepted')
+        waiting = self.task()
+        self.assertEqual((waiting['status'], waiting['paused'], waiting['input_needed']), ('waiting', True, False))
+        self.assertEqual(waiting['input_requests'][0]['id'], identity)
+        self.assertTrue(waiting['input_requests'][0]['waiting'])
+        self.move_on(61)
+        self.signoffs.run_pending()
+        # The item ran: the Task is back to its own work status, with no input need left.
+        self.assertEqual((self.task()['status'], self.task()['input_needed'], self.task()['paused']),
+                         ('working', False, False))
 
     def test_a_read_a_past_time_and_an_unschedulable_operation_are_refused(self):
         self.policy.modes['tasks_update'] = 'signoff'
