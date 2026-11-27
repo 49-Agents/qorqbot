@@ -18,6 +18,7 @@ from qorqut.composition.delegation import (HOST_DELEGATED_CREATION_GROUPS, HOST_
 from qorqut.composition.files import FileTargetResolver, lock_paths
 from qorqut.composition.policy import HOST_POLICY_RULES
 from qorqut.composition.transactions import require_change_feed
+from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import NO_EXTENSIONS, ExtensionSet, arrange, installed_selection
 from qorqut.instance_paths import InstancePaths
 from qorqut_operations.background.authority import BackgroundAuthority
@@ -73,6 +74,11 @@ class Runtime:
     signoff_domains: object = None  # the retained domains the Signoff ports resolve
     agentic_layer: object = None
     agentic_view: object = None
+    extension_registry: object = None  # the installed extensions (``qorqut.extension_registry``); recorded at start
+    extension_restarts: object = None  # restarts the sessions whose extensions in effect changed
+    extension_setups: object = None  # runs the set-up of the installed extensions (``qorqut.extension_setup``)
+    # By extension id, the ``GatedService`` of each service of a loaded contract extension, in place of its own.
+    extension_gates: object = None
     agentic_inbox_bridge: object = None
     overseer_retention: object = None
     overseer: object = None
@@ -123,6 +129,12 @@ class Runtime:
         """Resolve the agent's invocation context (or, with ``diagnostic``, its runtime context) from the authenticated identity."""
         method = self.resolver.runtime_context if diagnostic else self.resolver.invocation_context
         return method(principal, **options)
+
+    def extension_private(self, extension_id):
+        """The private folder of one extension; nothing is created until its first write."""
+        if self.paths is None:
+            raise DomainError("invalid_configuration", "This runtime has no instance folder")
+        return PrivateFolder(self.paths.instance_root, extension_id)
 
     @contextmanager
     def recovery_quiescence(self, **kwargs):
@@ -180,9 +192,17 @@ class Runtime:
                 writers[name] = KnownZeroWriters(name, verify=lambda attribute=attribute: getattr(self, attribute, None) is None)
         return self.recovery_quiescer
 
+    def extension_services(self):
+        """The service declarations of the selected extensions, in id order. A loaded contract extension's services are
+        its gated ones (``extension_gates``), which run only while the extension is ready and in effect for an agent."""
+        gates = self.extension_gates or {}
+        return tuple(declaration for extension in self.selection.extensions
+                     for declaration in ((gate.declaration() for gate in gates[extension.id]) if extension.id in gates
+                                         else extension.services()))
+
     def extension_writers(self):
         """The lifecycle names of the selected extensions' services: required recovery writers of the barrier."""
-        return tuple(declaration.name for extension in self.selection.extensions for declaration in extension.services())
+        return tuple(declaration.name for declaration in self.extension_services())
 
     def register_recovery_writers(self, *, host_writers, browser_writers=None):
         """Install trusted controller ports; caller-provided booleans are rejected."""
@@ -247,6 +267,23 @@ class Runtime:
                 with self.database.transaction(operation="browser.turn.recover") as uow:
                     self.browser_turns.recover(uow)
 
+        def sync_extensions():
+            # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
+            if self.extension_registry is not None:
+                self.extension_registry.sync(self.database, self.agentic_layer)
+                # The worker of the extension change program, then the result of a change applied at this start to the
+                # one who asked.
+                with self.database.transaction() as uow:
+                    self.extension_tools.register_worker(uow)
+                from qorqut.bootstrap.extension_change import finish
+                finish(self.paths, report=self.extension_tools.report)
+
+        def start_chat(chat):
+            chat.start()
+            # The sessions whose extensions changed at this start can be restarted now that the opener can open them.
+            if self.extension_restarts is not None:
+                self.extension_restarts.release()
+
         def thread_running(attribute):
             return lambda service: bool(getattr(service, attribute, None) and getattr(service, attribute).is_alive())
 
@@ -257,7 +294,7 @@ class Runtime:
             return ServiceStep(declaration.name, declaration.service, lambda: (declaration.start or (lambda x: x.start()))(declaration.service),
                                declaration.stop or stop_with_timeout, None, declaration.timeout, True, "writer", declaration.running)
         steps = (
-            step("native_chat", self.native_chat, lambda x: x.start(), stopping.void(lambda x, timeout: x.stop_observer(timeout=timeout)),
+            step("native_chat", self.native_chat, start_chat, stopping.void(lambda x, timeout: x.stop_observer(timeout=timeout)),
                  "no native chat", required=True, running=lambda x: worker_alive(x.backend)),
             # Advisory inbox notices to running native sessions; independent of any Chat view. It only sends through the
             # native input arbiter and never starts, resumes or stops an agent.
@@ -302,13 +339,12 @@ class Runtime:
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
         # recovery writer: it drains and resumes through the same stop adapter and start the lifetime uses.
-        steps, stop_order = arrange(steps, stop_order, (declaration for extension in self.selection.extensions
-                                                        for declaration in extension.services()), extension_step)
+        steps, stop_order = arrange(steps, stop_order, self.extension_services(), extension_step)
         if self.lifetime_state is None:
             self.lifetime_state = LifetimeState(ownership=self.ownership, running=self.running)
         return ServiceLifetime(
             self.database, self.application.writer_admission, prepare_target,
-            (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application)),
+            (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application), sync_extensions),
             steps, stop_order, self.lifetime_state)
 
     def start(self):
@@ -348,9 +384,24 @@ class Runtime:
         return self.lifetime().stop()
 
 
+SERVICES_DO_NOT_FIT = ("Its background services could not be added: a name is already taken, or it names a step to run "
+                      "before that this Qorqbot does not have.")
+
+
+class _Declared:
+    """A service declaration standing in for its gate while the lifetime is arranged as a check."""
+
+    def __init__(self, declaration):
+        self._declaration = declaration
+
+    def declaration(self):
+        return self._declaration
+
+
 def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
                   job_consequence_verifier=None, global_capabilities_provider=human_global_capabilities,
-                  job_programs=None, register_domains=None, context=None, extensions=None):
+                  job_programs=None, register_domains=None, context=None, extensions=None, extension_code=True,
+                  make_tables=False):
     """Compose the retained host over the Operations engine for the instance named by ``paths``.
 
     The operational root is ``paths.operations`` and the database only ``paths.database``: an already initialised
@@ -367,7 +418,13 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
     ``extensions`` is the owner's startup ``ExtensionSet`` (``qorqut.extensions.select``); omitted, it is read from the
     trusted installation configuration. The selected storage is part of the target fingerprint, so a supplied ``database``
     must have been opened for exactly this selection. Every selected extension is installed once, here, on the still
-    open registry: ``freeze_registry`` is the caller's."""
+    open registry: ``freeze_registry`` is the caller's.
+
+    ``make_tables=True`` (the service's start, and the runtime tests) makes the tables of the loaded contract extensions
+    whose declared tables add to the store's record, before the store is opened (``bootstrap.extension_tables.make``),
+    so it needs ``database=None``; an extension whose tables cannot be made is refused and Qorqbot starts without it.
+    Every other caller keeps ``False`` and writes nothing: a loaded extension whose tables are missing is then refused
+    for that run, as the open finds the store without them."""
     from qorqut_operations.background.programs import ProgramRegistry
 
     if not isinstance(paths, InstancePaths):
@@ -381,31 +438,62 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
     selection = installed_selection() if extensions is None else extensions
     if not isinstance(selection, ExtensionSet):
         raise DomainError("invalid_configuration", "Extensions are the owner's startup selection")
+    from qorqut import extension_registry
+    # Extensions that follow the contract are found next to today's selection; an id selected both ways is refused.
+    version, platform = extension_registry.app_version(), extension_registry.current_platform()
+    found = extension_registry.discover(
+        paths, selected=selection.ids, app_version=version, platform=platform,
+        # The names come from this installation's own package map, wherever the app's files are.
+        shipped=lambda: extension_registry.contract.skill_names_of(load_sources(workspace, paths=paths)))
+    configured = selection
+    # The code part of each fine folder joins the selection; only its factory and its catalog run here. With no such
+    # folder the selection and the import path are as they were. A command that needs no extension code (``seed_instance``,
+    # the package adoption) passes ``extension_code=False`` and loads none.
+    loaded = {}
+    from qorqut.composition.extension_tables import recorded
+    if make_tables and database is not None:
+        raise DomainError("invalid_configuration", "Tables are made only before the store is opened here")
+    if extension_code:
+        found, selection, loaded = extension_registry.load_code(found, selection, recorded=recorded(paths.database))
+    if make_tables:
+        from qorqut.bootstrap.extension_tables import make
+        for ext_id, finding in make(paths, selection, loaded).items():
+            found, selection, loaded = extension_registry.unload(found, selection, loaded, ext_id, finding)
+    elif any(item.tables is not None for item in loaded.values()):
+        # Without the step, tables that are not in the store cannot be opened; those extensions sit this run out.
+        for ext_id in [ext_id for ext_id, item in loaded.items() if item.tables is not None]:
+            found, selection, loaded = extension_registry.unload(
+                found, selection, loaded, ext_id, extension_registry.TABLES_AT_NEXT_START)
     from qorqut.agentic.installation import open_installation
-    agentic_layer, agentic_view = open_installation(paths, selection.ids)
+    agentic_layer, agentic_view = open_installation(paths, configured.ids)
     if database is None:
         from qorqut.service.changes import ChangeFeed
-        database = open_database(paths, host_assembly(ChangeFeed(), selection))
+        database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
     else:
         if database.path != paths.database:
             raise DomainError("invalid_configuration", "The database is not the selected instance database")
         database = database.open_existing()
-        require_selected_storage(database.assembly, selection)
+        require_selected_storage(database.assembly, selection, tables=recorded(paths.database))
+    from qorqut import extension_index
+    offered = extension_index.offered(extension_index.app_index(paths), found, app_version=version, platform=platform)
+    installed = extension_registry.ExtensionRegistry(found, changes=require_change_feed(database.assembly.change_publisher),
+                                                     code=loaded, offered=offered)
     return compose_runtime(workspace, paths=paths, database=database, selection=selection, agentic_layer=agentic_layer,
-                           agentic_view=agentic_view, registry=builtin_registry(selection), worker_profiles=worker_profiles,
+                           agentic_view=agentic_view, registry=builtin_registry(configured), worker_profiles=worker_profiles,
                            job_consequence_verifier=job_consequence_verifier,
                            global_capabilities_provider=global_capabilities_provider, job_programs=job_programs,
-                           register_domains=register_domains, context=context)
+                           register_domains=register_domains, context=context, extension_registry=installed)
 
 
 def compose_runtime(workspace, *, paths, database, selection, agentic_layer, agentic_view, registry, worker_profiles=None,
                     job_consequence_verifier=None, global_capabilities_provider=human_global_capabilities,
-                    job_programs, register_domains=None, context=None):
+                    job_programs, register_domains=None, context=None, extension_registry=None):
     """The inert common composition body of ``build_runtime``: everything after the explicit inputs are validated and the
     store is opened. ``registry`` is the still open operation registry the host then registers every handler on; the
     ordinary runtime passes the strict target registry. ``database`` is whatever store the caller opened for its own
     exact composition (``build_runtime`` validates it against the selected target). Nothing here starts a service,
-    takes ownership or admits a mutation."""
+    takes ownership or admits a mutation. ``extension_registry`` is the installed extensions found at this start; their
+    records are written by ``Runtime.start``."""
     root, workspace = paths.operations, Path(workspace).resolve()
     from qorqut.dashboard_preferences import apply_browser_timezone, apply_operational_timezone
     apply_operational_timezone(paths.runtime)      # the owner's saved timezone, before anything reads the clock
@@ -420,6 +508,11 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     resolver = AgentConfigResolver(database, paths, registry, catalog=catalog, native_connections=selection.native_connections,
         plugin_handlers={**core_validators, **selection.package_validators})
     resolver.agentic_view = agentic_view
+    resolver.extensions = extension_registry
+    if agentic_view is not None:
+        agentic_view.extensions = extension_registry
+        if extension_registry is not None:
+            extension_registry.view = agentic_view
     from qorqut.agentic.access import AgenticAccess
     AgenticAccess(resolver, agentic_view).register(registry)
     if global_capabilities_provider is human_global_capabilities:
@@ -470,6 +563,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     domains = register_domains(registry, application, paths, catalog=catalog, agent_resolver=resolver, job_programs=job_programs,
                                filing=composed.filing, graph_edits=composed.graph_edits, queue=composed.queue,
                                on_revision=composed.on_revision, extensions=selection)
+    if extension_registry is not None and getattr(domains, "tasks", None) is not None:
+        from qorqut.extension_records import HostRecordTypes
+        domains.tasks.record_types = HostRecordTypes(extension_registry)
 
     from qorqut.inbox.service import InboxService
     inbox = InboxService(application, domains, resolver=resolver, sources=selection.sources).register()
@@ -480,7 +576,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     from qorqut.browser.turns import BrowserTurnQueue
     runtime = Runtime(database, root, workspace, registry, resolver, policy, application,
                    agents, catalog, publisher, domains, file_applier, signoffs, inbox=inbox, management=management,
-                   agentic_layer=agentic_layer, agentic_view=agentic_view,
+                   agentic_layer=agentic_layer, agentic_view=agentic_view, extension_registry=extension_registry,
                    programs=job_programs, authority=authority, signoff_domains=signoff_domains,
                    delegation=delegation, delegation_operations=delegation_operations, paths=paths, locks=locks,
                    browser_turns=BrowserTurnQueue(delegation=delegation),
@@ -517,6 +613,16 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     from qorqut.managed_runtime.manager import ManagedRuntime
     runtime.managed_runtime = ManagedRuntime(runtime)
     runtime.native_chat = NativeChat.build(runtime, managed=runtime.managed_runtime)
+    if extension_registry is not None:
+        # A switch, or a status change into or out of ``ready``, restarts the open sessions whose extensions in effect changed.
+        # Changes recorded while the service starts are held until Chat has started (``Runtime.lifetime``).
+        from qorqut.native_chat.extension_restart import ExtensionRestarts
+        runtime.extension_restarts = ExtensionRestarts(runtime.native_chat, extension_registry, held=True)
+        from qorqut.extension_operations import register as register_extension_operations
+        register_extension_operations(registry, extension_registry, runtime.extension_restarts, runtime=runtime)
+        # Ordubashy's asks to install, update or remove a downloaded extension, held for the owner's approval.
+        from qorqut.domains.extension_tools import ExtensionTools
+        runtime.extension_tools = ExtensionTools(runtime, extension_registry).register()
     # The terminal backend is installed later by service composition and read late (``runtime.terminal_control.backend``), so it
     # is not needed here. The switch reads everything late too; the service recovers an interrupted one once all of it exists.
     from qorqut.native_chat.runtime_switch import RuntimeSwitch
@@ -678,6 +784,51 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     from qorqut.agents.diagnostics import AgentDiagnostics
     AgentDiagnostics(runtime).register()
     # The selected extensions are installed once, on the open registry, before any caller freezes it or serves traffic.
-    selection.install(runtime)
+    # Today's extensions fail the start as they always did; a contract extension's code part is installed apart
+    # (``install_code``): a fault in it leaves Qorqbot running and the extension needing attention, with nothing of it
+    # registered. Its tools are declared only then, so ``builtin_registry`` above has today's selection only.
+    contract = extension_registry.loaded if extension_registry is not None else frozenset()
+    for extension in selection.extensions:
+        if extension.id not in contract:
+            extension.install(runtime)
+    if extension_registry is not None:
+        from qorqut.extension_registry import NOT_LOADED, install_code
+        install_code(runtime, extension_registry, registry)
+        # Set-ups run through one place, for the owner's card and Ordubashy's tool alike. A loaded contract extension's
+        # services are gated by its status and the agents it is in effect for; nothing of it starts before that.
+        from qorqut.extension_setup import ExtensionSetups, GatedService
+        runtime.extension_setups = ExtensionSetups(extension_registry, extension_registry.setup_handler)
+        # Every loaded code part has an entry, empty for one refused, so its own services never run. Its services join
+        # only when the lifetime can still be arranged with them (their names and anchors fit the steps that will really
+        # run); otherwise the extension needs attention and Qorqbot starts without it.
+        from qorqut.extensions import ServiceDeclaration
+        runtime.extension_gates = dict.fromkeys(contract, ())
+        state = runtime.lifetime_state      # the check builds the lifetime early; its shared state is made at start
+        arranged = False
+        if extension_registry.code:         # with no code part loaded the lifetime is not built here at all
+            try:
+                runtime.lifetime()
+                arranged = True
+            except Exception:  # noqa: BLE001 - today's extensions fail the start as they always did
+                pass
+        for ext_id, item in list(extension_registry.code.items()):
+            try:
+                declared = tuple(item.extension.services())
+                if not all(isinstance(declaration, ServiceDeclaration) for declaration in declared):
+                    raise TypeError("not a service declaration")
+            except Exception as fault:  # noqa: BLE001 - only the kind of fault is said
+                extension_registry.refuse_code(ext_id, NOT_LOADED.format(type(fault).__name__))
+                continue
+            if arranged and declared:
+                runtime.extension_gates[ext_id] = tuple(_Declared(declaration) for declaration in declared)
+                try:
+                    runtime.lifetime()
+                except Exception:  # noqa: BLE001 - a name or an anchor that does not fit
+                    runtime.extension_gates[ext_id] = ()
+                    extension_registry.refuse_code(ext_id, SERVICES_DO_NOT_FIT)
+                    continue
+            runtime.extension_gates[ext_id] = tuple(
+                GatedService(ext_id, declaration, extension_registry, changes=changes) for declaration in declared)
+        runtime.lifetime_state = state
     runtime.recovery_quiescer.required = (*RECOVERY_REQUIRED, *runtime.extension_writers())
     return runtime

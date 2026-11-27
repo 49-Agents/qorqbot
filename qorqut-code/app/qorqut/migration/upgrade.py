@@ -10,7 +10,9 @@ later transforms taken out, so a store at any state of the chain is recognised
 and walked to the build's target. The chain is empty while the stores in use
 match the build's target; its only state is then ``base``. It holds ``rule_checks`` (the owner's check of a rule an agent
 filed), ``project_hierarchy`` (subprojects), ``context_step_aside`` (a blocked Context input no longer holds the queue),
-``action_digest`` (the daily Action digest's backlog and cursor) and ``signoff_schedule`` (a Signoff's run time).
+``action_digest`` (the daily Action digest's backlog and cursor), ``installed_extensions`` (the status of each installed
+extension and the agents it is switched on for), ``extension_deliveries`` (the record of extension texts delivered to
+agents) and ``signoff_schedule`` (a Signoff's run time).
 
 Run ``python -m qorqut.migration.upgrade COMMAND --instance-root ROOT`` with the
 target component selection and optional --extensions-config.
@@ -48,8 +50,10 @@ from qorqut_operations.storage.inventory import IDENTITY_TABLE, compile_target, 
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
 from qorqut.composition.assembly import HostComposition, host_contributions
+from qorqut.composition.extension_tables import recorded
 from qorqut.extensions import NO_EXTENSIONS
-from qorqut.migration import action_digest, context_step_aside, project_hierarchy, rule_checks, signoff_schedule
+from qorqut.migration import (action_digest, context_step_aside, extension_deliveries, installed_extensions,
+                              project_hierarchy, rule_checks, signoff_schedule)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -57,7 +61,8 @@ from qorqut.service.ownership import InstanceOwnership
 # Release order, oldest first. A new schema transform is appended here; it provides NAME, OBJECTS (what it adds),
 # strip(contribution), forward(connection, objects), backward(connection) and held_rows(connection). One that changes
 # the definition of an existing object also names it in CHANGED.
-TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, signoff_schedule)
+TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions,
+              extension_deliveries, signoff_schedule)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 
@@ -72,15 +77,16 @@ def _before(contribution, transforms):
     return contribution
 
 
-def chain(extensions=NO_EXTENSIONS):
+def chain(extensions=NO_EXTENSIONS, *, tables):
     """``(assembly, objects)`` for every state, oldest first: entry k is this build's composition with every transform
-    after the first k taken out. The last entry is the build's own target."""
+    after the first k taken out. The last entry is the build's own target. ``tables`` is what the store records of
+    extension tables (``extension_tables.recorded``); it is part of every state, and no transform touches it."""
     states = []
     for applied in range(len(TRANSFORMS) + 1):
         later = TRANSFORMS[applied:]
         # The engine seeds its own schema, so the transforms see it here and not among the host contributions.
         builder = HostComposition(core_schema=_before(StorageContribution(CORE_OWNER, schema=CORE_SCHEMA), later).schema)
-        for contribution in host_contributions(ChangeFeed(), extensions):
+        for contribution in host_contributions(ChangeFeed(), extensions, tables=tables):
             contribution = _before(contribution, later)
             if contribution is not None:
                 builder.add(contribution)
@@ -129,16 +135,17 @@ def _settle(connection, states, position):
 
 
 def inspect(connection, extensions=NO_EXTENSIONS):
-    states = chain(extensions)
+    states = chain(extensions, tables=recorded(connection))
     return _report(connection, states, recognise(connection, states))
 
 
 def apply(connection, extensions=NO_EXTENSIONS):
-    """Caller holds InstanceOwnership. Every pending transform and the target identity advance atomically."""
-    states = chain(extensions)
+    """Caller holds InstanceOwnership. Every pending transform and the target identity advance atomically. The store's
+    record of extension tables is read inside the same transaction."""
     install_sql_functions(connection)
     connection.execute('BEGIN IMMEDIATE')
     try:
+        states = chain(extensions, tables=recorded(connection))
         start = recognise(connection, states)
         for position in range(start + 1, len(states)):
             TRANSFORMS[position - 1].forward(connection, states[position][1])
@@ -158,10 +165,10 @@ def revert(connection, extensions=NO_EXTENSIONS, *, to, discard_rows=False):
     if to not in STATES:
         raise DomainError('validation_error', f'Revert goes to one of: {", ".join(STATES)}')
     goal = STATES.index(to)
-    states = chain(extensions)
     install_sql_functions(connection)
     connection.execute('BEGIN IMMEDIATE')
     try:
+        states = chain(extensions, tables=recorded(connection))
         start = recognise(connection, states)
         if start < goal:
             raise DomainError('validation_error', f'The store is at {STATES[start]}, which is before {to}; revert only walks back')

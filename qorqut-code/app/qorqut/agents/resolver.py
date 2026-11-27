@@ -18,13 +18,15 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from qorqut.catalog.packages import Catalog, content_hash, declared_plugin_tools, files_digest, relative_path, visible_plugin_tools
+from qorqut.catalog.packages import (Catalog, content_hash, declared_plugin_tools, files_digest, relative_path,
+                                     visible_plugin_tools)
 from qorqut_operations.contracts import ArtifactRef, DomainError, InvocationContext, Principal, canonical_hash, new_id, plain, utc_now
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.policy import AgentPolicyBasis
 from qorqut_operations.storage.database import unit_memo
 from qorqut_operations.storage.structured import parse_yaml
 from qorqut.composition.files import lock_paths
+from qorqut.extension_package import package_id as extension_package_id
 from qorqut.composition.locations import agent_workspace, project_code, project_root
 from qorqut.inbox.defaults import legacy_inbox_skill
 from qorqut.instance_paths import InstancePaths
@@ -51,7 +53,30 @@ BOOTSTRAP_KEYS = frozenset({"foundation", "ecosystem-agent", "ecosystem"})
 EXPLICIT_CAPABILITY_OPERATIONS = frozenset({"manage_calendar"})
 
 
-def effective_tool_policy(profile: AgentProfile, role: Any, registry: Any, *, packages=()) -> list[dict]:
+def contract_tools_in_effect(extensions, profile: AgentProfile, *, connection=None, in_effect=None):
+    """Whether a tool on extensions is the agent's now: ``check(name)`` is False for a tool of an extension that follows
+    the contract while that extension is not in effect for the agent, and for the tools that manage extensions
+    (``qorqut.extension_operations.MANAGING``) while the registry has nothing in use. Every other tool is True. ``in_effect`` is
+    what a snapshot already read (the ``ExtensionRegistry.in_effect`` triples); without it the registry is read on
+    ``connection``."""
+    from qorqut.extension_operations import MANAGING
+    if extensions is None or not extensions.in_use():
+        return lambda name: name not in MANAGING
+    if not extensions.routes_tools():
+        return lambda name: True
+    if in_effect is None:
+        in_effect = extensions.in_effect(profile.agent_id, connection=connection, role=profile.data["role"]["id"])
+    ids = {item[0] for item in in_effect}
+
+    def check(name):
+        owner = extensions.extension_of(name)
+        return owner is None or owner in ids
+    return check
+
+
+def effective_tool_policy(profile: AgentProfile, role: Any, registry: Any, *, packages=(), contract=None) -> list[dict]:
+    """``contract`` is ``contract_tools_in_effect`` for the agent: a tool of a contract extension that is not in effect for
+    it is not listed. Every caller that lists an agent's tools gives it."""
     from qorqut.composition.policy import GLOBAL_DISCOVERY_OPERATIONS, HOST_STAGED_OPERATIONS, resolve_operation_policy
     overrides = profile.data["tool_policy"]["overrides"]
     defaults = role.manifest["default_tool_policy"]
@@ -63,6 +88,8 @@ def effective_tool_policy(profile: AgentProfile, role: Any, registry: Any, *, pa
     for metadata in registry.entries():
         if metadata.name in HOST_STAGED_OPERATIONS:
             # The host stages these as an agent's proposal itself; no agent calls them.
+            continue
+        if contract is not None and not contract(metadata.name):
             continue
         decision = resolve_operation_policy(metadata.name, defaults, overrides, registry, role_id=profile.data["role"]["id"])
         modes = None
@@ -231,6 +258,8 @@ class AgentConfigResolver:
         self.native_connections = dict(native_connections or {})
         # Installed explicitly after opening and verifying the managed layer.
         self.agentic_view = None
+        # The installed extensions (``qorqut.extension_registry``), set by runtime composition; None composes none.
+        self.extensions = None
         self._cache: OrderedDict[str, EffectiveAgentConfig] = OrderedDict()
         self._lock = RLock()
         self._profiles: OrderedDict[tuple[str, str], AgentProfile] = OrderedDict()
@@ -344,6 +373,17 @@ class AgentConfigResolver:
         return AgentPolicyBasis(defaults=defaults, overrides=overrides,
                                 role=profile.data["role"], revision=profile.revision)
 
+    def operation_available(self, context: InvocationContext, basis: AgentPolicyBasis, descriptor, uow) -> bool:
+        """False for a tool of a contract extension that is not in effect for the calling agent, read in the caller's
+        transaction, and for the tools that manage extensions while nothing is in use (``contract_tools_in_effect``)."""
+        from qorqut.extension_operations import MANAGING
+        extensions = getattr(self, "extensions", None)
+        if descriptor.name in MANAGING:
+            return extensions is not None and extensions.in_use()
+        owner = extensions.extension_of(descriptor.name) if extensions is not None else None
+        return owner is None or extensions.is_on(owner, context.principal_id, connection=uow.connection,
+                                                 role=basis.role["id"])
+
     def plugin_declares(self, context: InvocationContext, basis: AgentPolicyBasis, descriptor, uow) -> bool:
         """The profile holds the descriptor's plugin grant and that pinned plugin package declares this tool."""
         profile, _ = self.profile(context.principal, connection=uow.connection)
@@ -444,6 +484,10 @@ class AgentConfigResolver:
                 if artifact is None:
                     raise DomainError("missing_artifact", f"Missing pinned {kind}: {ref['id']}@{ref['version']}")
                 artifacts.append(dict(artifact))
+            extensions = getattr(self, "extensions", None)
+            # The extensions in effect for the agent, each with its version and package revision.
+            in_effect = (extensions.in_effect(profile.agent_id, connection=connection, role=profile.data["role"]["id"])
+                         if extensions is not None else ())
 
         selected_docs, signatures = {}, []
         if "read_global_context" not in profile.scope.global_capabilities:
@@ -476,6 +520,7 @@ class AgentConfigResolver:
                 "projects": projects, "owners": owner_names,
                 "sources": [(key, doc["id"], doc["revision"], doc["content_hash"], doc["availability"]) for key, doc in sorted(selected_docs.items())],
                 "artifacts": [(item["kind"], item["artifact_id"], item["version"], item["digest"]) for item in artifacts],
+                **({"extensions": [list(item) for item in in_effect]} if in_effect else {}),
                 "operations": [(item.name, item.version, [(alias, self.registry.required_plugin_for(alias)) for alias in item.aliases],
                                 item.plugin_requirement) for item in self.registry.installed()]})
             return fingerprint, canonical_hash({"fingerprint": fingerprint, "signatures": signatures})
@@ -489,7 +534,7 @@ class AgentConfigResolver:
             try:
                 inputs = (agentic_revision, principal.id, row["profile_json"], row["workspace"], target, tuple(tuple(item.items()) for item in projects), tuple(owner_names),
                           tuple((item["kind"], item["artifact_id"], item["version"], item["digest"]) for item in artifacts),
-                          tuple(signatures))
+                          tuple(signatures), in_effect)
                 hash(inputs)
             except TypeError:
                 inputs = None
@@ -498,7 +543,7 @@ class AgentConfigResolver:
                 "documents": selected_docs, "owner_name": ", ".join(owner_names) or "Owner",
                 "agentic_catalog_revision": agentic_revision,
                 "registration": dict(registration) if registration else None, "fingerprint": fingerprint,
-                "cache_key": cache_key}
+                "cache_key": cache_key, "extensions": in_effect}
 
     def resolve_agent_config(self, principal: Principal, *, project_id: str | None = None,
                              session_registration: Mapping | str | None = None,
@@ -659,8 +704,9 @@ class AgentConfigResolver:
 
         return view.consistent(read)
 
-    def managed_skills(self, profile, *, selection):
-        """Current instruction bodies with the immutable native names and grants."""
+    def managed_skills(self, profile, *, selection, in_effect=()):
+        """Current instruction bodies with the immutable native names and grants. ``in_effect`` is what
+        ``ExtensionRegistry.in_effect`` gave for the agent in the read that composed its configuration."""
         view = self.require_agentic_view()
         if isinstance(profile, Mapping):
             profile = AgentProfile(profile)
@@ -696,9 +742,43 @@ class AgentConfigResolver:
                         "digest": package.digest, "generated_path": ".claude/skills/" + skill["name"] + "/SKILL.md",
                         "expected_discoverability": "project_skill_after_preparation"})
                     bodies[skill["name"]] = content
+            for item, content in self._extension_skills(view, selection, in_effect, taken=bodies):
+                metadata.append(item)
+                bodies[item["name"]] = content
             return metadata, bodies
 
         return view.consistent(read)
+
+    def _extension_skills(self, view, selection, in_effect, *, taken):
+        """``(metadata, files)`` of each skill of the extensions ``in_effect``, named ``qorqut-plugin-<entry id>``, under
+        the file rules of a package skill. The Learning Applier reads every extension's package but gets these only for
+        an extension in effect for him. A skill that breaks the rules, or takes a name already in ``taken``, takes its
+        extension out of effect (``ExtensionRegistry.refuse``) and asks for the composition to be retried."""
+        extensions = getattr(self, "extensions", None)
+        if extensions is None:
+            return []
+        found, names = [], set(taken)
+        for ext_id, version, revision in in_effect:
+            package = extension_package_id(ext_id)
+            if not revision or package not in (selection.get("package_ids") or ()):
+                continue
+            skills, problem = view.extension_skills(package, selection=selection)
+            problem = problem or next((f"another skill is already named {name}" for name, *_ in skills if name in names), None)
+            if problem:
+                # Only a later edit of the layer copy, or a skill of the same name made later, gets here (the checker
+                # refuses such a folder, and the start judges the copy). The extension alone is taken out, for every
+                # agent, and the configuration is composed again without it.
+                extensions.refuse(ext_id, f"A skill of its plugin part in the agentic layer cannot be used: {problem}")
+                raise DomainError("agentic_revision_conflict", "An extension was taken out of effect during composition",
+                                  retryable=True)
+            for name, frontmatter, entry, content in skills:
+                names.add(name)
+                found.append(({"id": entry["entry_id"], "name": name, "description": frontmatter["description"],
+                               "materialization_hash": files_digest(content), "owner": {"kind": "extension", "id": ext_id},
+                               "version": version, "digest": revision,
+                               "generated_path": ".claude/skills/" + name + "/SKILL.md",
+                               "expected_discoverability": "project_skill_after_preparation"}, content))
+        return found
 
     def code_workspace(self, project) -> str | None:
         """The project's folder when it holds a code folder, else ``None``."""
@@ -734,12 +814,15 @@ class AgentConfigResolver:
         view = self.require_agentic_view()
         from .preferences import load_preferences
         sources["user-preferences/preferences"] = load_preferences(view)
-        selection = view.selection(profile, project_id=snapshot["project"]["id"] if snapshot["project"] else None)
-        skills, _ = self.managed_skills(profile, selection=selection)
+        in_effect = snapshot["extensions"]
+        selection = view.selection(profile, project_id=snapshot["project"]["id"] if snapshot["project"] else None,
+                                   in_effect=in_effect)
+        skills, _ = self.managed_skills(profile, selection=selection, in_effect=in_effect)
         native_guidance_digest = self.native_guidance_digest(profile.to_dict())
         config_id = "sha256:" + canonical_hash({"fingerprint": snapshot["fingerprint"],
                                                "native_guidance_digest": native_guidance_digest})
-        tools = effective_tool_policy(profile, role, self.registry, packages=packages)
+        tools = effective_tool_policy(profile, role, self.registry, packages=packages, contract=contract_tools_in_effect(
+            getattr(self, "extensions", None), profile, in_effect=in_effect))
         tools = view.tool_instructions().metadata(tools)
         mandatory = compose_context(profile, role, sources, effective_config_id=config_id,
             workspace=snapshot["row"]["workspace"], project=snapshot["project"],
@@ -760,6 +843,7 @@ class AgentConfigResolver:
             "effective_config_id": config_id, "configuration_revision": config_id, "context_refresh_required": False,
             "agentic_catalog_revision": snapshot["agentic_catalog_revision"], "agentic_selection": selection,
             "inbox_session_note": session_note,
+            **({"extensions_in_effect": [list(item) for item in in_effect]} if in_effect else {}),
             "native_guidance_digest": native_guidance_digest,
             "mandatory_context": mandatory, "skills": skills, "tools": tools,
             "preparation": {}, "delivery": None})
