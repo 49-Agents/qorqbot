@@ -21,7 +21,7 @@ def signoff_key(row):
 
 # A scheduled Signoff the owner still has to read is acknowledged by its own stage, not by the version it was proposed
 # with: seeing it before its time does not acknowledge the result when it ran.
-SCHEDULED_READ = ('waiting', 'ran')
+SCHEDULED_READ = ('ran',)
 SCHEDULED_YELLOW = ('failed', 'expired', 'too_late', 'conflicted', 'not_confirmed')
 
 
@@ -153,15 +153,17 @@ def queue(runtime, ctx, change=None):
             **({'asks': row['input_kind']} if row.get('input_kind') in ('question', 'request', 'browser_action') else {})})
     for row in scheduled:
         candidates.append(scheduled_candidate(row))
-    # Only acknowledge exact versions the owner could see; a newer reply remains new.
-    allowed = {item['id'] for item in candidates}
+    # Only acknowledge exact versions the owner could see; a newer reply remains new. A waiting scheduled item is never
+    # acknowledged away: it stays in the queue until it runs or is cancelled.
+    allowed = {item['id'] for item in candidates if (item.get('schedule') or {}).get('state') != 'waiting'}
     seen = viewed(runtime.paths.runtime, ctx.principal_id, [x for x in (change or {}).get('viewed', []) if x in allowed],
                   [x for x in (change or {}).get('unviewed', []) if x in allowed])
     gone = discarded(runtime.paths.runtime, ctx.principal_id, (change or {}).get('discarded', []))
     groups = {}
     order = lambda item: (item['created_at'] or '', item.get('placement_sequence', 0), item['id'])
     for item in sorted(candidates, key=order):
-        if item['id'] in seen or item.get('unread') is False:
+        waiting = (item.get('schedule') or {}).get('state') == 'waiting'
+        if item.get('unread') is False or (item['id'] in seen and not waiting):
             continue
         source = item.get('source', {})
         if item['kind'] == 'viewbox':

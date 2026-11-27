@@ -11,7 +11,7 @@ const attentionQueue=(()=>{
   // Signoffs the owner just marked unread from the strip, shown unread until the server answers.
   const pendingUnread=new Set();
   let queueOkAt=0;
-  let signoffs=[],signoffsLoading=false,signoffsError='';
+  let signoffs=[],scheduledStrip=[],signoffsLoading=false,signoffsError='';
   // Due reminders addressed to the owner. Opening or reading one never changes it; only an explicit dismiss/snooze/cancel does.
   let dueReminders=[],remindersError='',recoveryCount=0,recoveryError=false,recoveryGeneration=0;
   async function refreshReminderRecovery(){
@@ -31,8 +31,10 @@ const attentionQueue=(()=>{
       .map(item=>({kind:'reminder',id:item.reminder_id,item})),
     ...[...signoffs.filter(s=>!toRead(s)),...signoffs.filter(toRead)]
       .map(item=>({kind:'signoff',id:item.id,item})),
+    ...scheduledStrip.map(item=>({kind:'signoff',id:item.id,item})),
   ];
   const chipKey = chip => chip.dataset.reminderKey ? `reminder:${chip.dataset.reminderKey}` : `signoff:${chip.dataset.signoffKey}`;
+  const signoffScheduleKey = signoff => signoff.scheduleKey ? ` data-schedule-key="${esc(signoff.scheduleKey)}"` : '';
   function paintSelection() {
     for (const host of signoffMounts.keys()) for (const chip of host.querySelectorAll?.('[data-signoff-key],[data-reminder-key]') || []) {
       if (selected?.host === host && selected.key === chipKey(chip)) chip.setAttribute('aria-current','true');
@@ -172,13 +174,15 @@ const attentionQueue=(()=>{
     ? signoffIcon(item)
     : item.kind==='viewbox' ? '<span class="attention-viewbox" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg></span>'
     : typeof identityAvatar==='function' ? identityAvatar('agent',item.agent_name,{agent_id:item.agent_id,...(typeof globalAgentProfile==='function'?globalAgentProfile(item.agent_id):null),...item.presentation}) : '<span aria-hidden="true">✉</span>';
-  // A scheduled item says where its time stands: waiting, ran, or the yellow ending that needs an acknowledgement.
-  const scheduledLabel=item=>{const schedule=item.schedule;if(!schedule)return null;
-    if(schedule.state==='waiting')return schedule.needs_approval?'Waiting · ':schedule.approved_by_policy?'Scheduled · ':'Approved in advance · ';
-    if(schedule.state==='ran')return 'Ran, to read · ';
-    return {failed:'Failed · ',not_confirmed:'Not confirmed · ',expired:'Not run · ',too_late:'Too late · ',conflicted:'Things changed · '}[schedule.state]||'Finished · ';};
+  // A scheduled item says where its time stands, in this browser's zone: waiting, ran, or the yellow ending that needs
+  // an acknowledgement. A waiting chip stays until the item runs or is cancelled; the others until acknowledged.
+  const scheduledWhen=at=>{const when=new Date(at);return Number.isNaN(when.getTime())?String(at||''):when.toLocaleString([],{dateStyle:'medium',timeStyle:'short'});};
+  const scheduledWords=schedule=>schedule.state==='waiting'?(schedule.needs_approval?'Waiting':schedule.approved_by_policy?'Scheduled':'Approved in advance')
+    :schedule.state==='ran'?'Ran, to read':{failed:'Failed',not_confirmed:'Not confirmed',expired:'Not run',too_late:'Too late',conflicted:'Things changed'}[schedule.state]||'Finished';
+  const scheduledLabel=item=>{const schedule=item.schedule;if(!schedule||!schedule.state)return null;
+    return scheduledWords(schedule)+' · '+(schedule.at?scheduledWhen(schedule.at):'')+' · ';};
   const label=item=>item.kind==='signoff'?(scheduledLabel(item)||(toRead(item)?'Attention · ':askKind(item)==='question'?'Question · ':askKind(item)==='request'?'Request · ':askKind(item)==='browser_action'?'Browser · ':'Review · '))+item.title:item.agent_name+' · '+item.text;
-  const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}" title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?item.title:item.text)}</span></button>`;
+  const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}"${item.yellow?' data-yellow="true"':''}${item.urgent?' data-urgent="true"':''} title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?(scheduledLabel(item)?scheduledLabel(item).replace(/ · $/,'')+' · '+item.title:item.title):item.text)}</span></button>`;
   function paint(host){
     if(!host.isConnected){mounts.delete(host);return;}
     const current=remaining(),visible=current.slice(0,visibleLimit);
@@ -304,7 +308,21 @@ const attentionQueue=(()=>{
       const due=bells.sort((a,b)=>a.at-b.at).map(item=>item.html).join(''),agenda=events.sort((a,b)=>a.at-b.at).map(item=>item.html).join('');
       const recovery=recoveryCount ? '<button type="button" class="quiet" data-reminder-recovery>Unconfirmed reminder changes</button>' : recoveryError ? '<button type="button" class="quiet" data-reminder-recovery-check>Retry reminder session</button>' : '';
       const grouped=signoffs.filter(isFiling).length>1;
-      const markup=due+recovery+(grouped?filingsChip():'')+[...signoffs.filter(s=>!toRead(s) && !(grouped && isFiling(s))),...signoffs.filter(toRead)].map(s=>{const title=mount.name?.(s.id)||s.title,unread=signoffUnread(s.id);const blocking=signoffBlocking(s);return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''} aria-label="${(scheduledLabel(s)||'').replace(' · ','')||(toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review')} ${esc(title)}${blocking?' · Blocking':''}${unread?' · Unread':''}" title="${esc(title)}${blocking?' (blocking)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(s)}</button>`;}).join('')+agenda;
+      // A scheduled item keeps its chip while it waits, and until the owner acknowledges that it ran or ended yellow.
+      // The owner's queue already applies that rule and its ids carry the stage, so the chip is read from those rows at
+      // every paint (the queue read and the signoff read finish in either order).
+      const scheduledChips=queueRows.filter(item=>item.kind==='signoff' && item.signoff_id && item.schedule && item.schedule.state)
+        .filter(item=>!signoffs.some(row=>row.id===item.signoff_id))
+        .map(item=>({...item,id:item.signoff_id,scheduleKey:item.id}));
+      scheduledStrip=scheduledChips;
+      const strip=[...signoffs,...scheduledStrip];
+      const chipText=s=>{const schedule=s.schedule||{};return schedule.state?scheduledWords(schedule)+(schedule.at?' · '+scheduledWhen(schedule.at):''):(mount.name?.(s.id)||s.title);};
+      const markup=due+recovery+(grouped?filingsChip():'')+[...strip.filter(s=>!toRead(s) && !(grouped && isFiling(s))),...strip.filter(toRead)].map(s=>{const title=mount.name?.(s.id)||s.title,schedule=s.schedule||{},unread=schedule.state?false:signoffUnread(s.id);const blocking=signoffBlocking(s);
+        const words=schedule.state?scheduledWords(schedule):'',when=schedule.at?scheduledWhen(schedule.at):'';
+        const kindLabel=toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review';
+        const aria=schedule.state?`${words}${when?' at '+when:''}: ${title}${s.urgent?' · Urgent':''}`:`${kindLabel} ${title}${blocking?' · Blocking':''}${unread?' · Unread':''}`;
+        const hint=schedule.state?(schedule.state==='waiting'?'Stays until it runs or is cancelled':'Right-click to acknowledge'):`Right-click to mark ${unread?'read':'unread'}`;
+        return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${signoffScheduleKey(s)}${blocking?' data-blocking="true"':''}${s.yellow?' data-yellow="true"':''}${s.urgent?' data-urgent="true"':''} aria-label="${esc(aria)}" title="${esc(title)}${when?'\n'+esc(words+' · '+when):''}${s.urgent?' (urgent)':''}\n${esc(hint)}">${signoffIcon(s)}<span class="attention-label">${esc(chipText(s))}</span></button>`;}).join('')+agenda;
       const html=markup+(signoffsError?'<button type="button" class="quiet" data-signoffs-retry>Retry signoffs</button>':'')+(remindersError?'<button type="button" class="quiet" data-reminders-retry>Retry reminders</button>':'')+(calendarError?'<button type="button" class="quiet" data-calendar-retry title="'+esc(calendarError)+'">Retry calendar</button>':'');
       if(host._signoffHTML!==html){
         const focused=document.activeElement, key=host.contains?.(focused) && focused?.matches?.('[data-signoff-key],[data-reminder-key]') ? chipKey(focused) : null;
@@ -328,7 +346,8 @@ const attentionQueue=(()=>{
         if(cursor && seen.has(cursor))throw new Error('Repeated signoff page');
         seen.add(cursor);
       }while(cursor);
-      signoffs=[...new Map(rows.filter(s=>s.state==='pending' && !resolved.has(occurrenceKey({kind:'signoff',id:s.id,item:s}))).map(s=>[s.id,s])).values()];signoffsError='';sources.signoffs.okAt=Date.now();
+      const pending=[...new Map(rows.filter(s=>s.state==='pending' && !resolved.has(occurrenceKey({kind:'signoff',id:s.id,item:s}))).map(s=>[s.id,s])).values()];
+      signoffs=pending;signoffsError='';sources.signoffs.okAt=Date.now();
     }catch(e){signoffsError=e.message;if(accessLost(e)){signoffs=[];sources.signoffs.okAt=0;}}
     finally{signoffsLoading=false;paintSignoffs();}
   }
@@ -380,8 +399,9 @@ const attentionQueue=(()=>{
   // unread forgets the current version's viewed marker so the server lists it as new again. Neither decides the Signoff.
   function signoffContextMenu(event){
     const chip=event.target.closest('[data-signoff-key]');if(!chip || !event.currentTarget.contains(chip))return;
-    const s=signoffs.find(item=>item.id===chip.dataset.signoffKey);if(!s)return;
+    const s=signoffs.find(item=>item.id===chip.dataset.signoffKey)||scheduledStrip.find(item=>item.id===chip.dataset.signoffKey);if(!s)return;
     event.preventDefault();
+    if(s.schedule){void acknowledgeScheduled(s);return;}
     if(signoffUnread(s.id)){
       if(pendingUnread.delete(s.id))paintSignoffs();
       void acknowledge([`signoff:${s.id}:${s.proposal_revision}:${s.payload_hash}`,...signoffRows(s.id).flatMap(viewedIds)]);
@@ -392,6 +412,14 @@ const attentionQueue=(()=>{
     const settle=()=>pendingUnread.delete(s.id);
     void persist({unviewed:[key]},settle,settle,'Could not mark unread');
   }
+  // The per-stage key the owner's queue uses; the server ignores it for a waiting item, which stays.
+  function acknowledgeScheduled(signoff){
+    if(!signoff.scheduleKey || signoff.schedule?.state==='waiting')return Promise.resolve();
+    return persist({viewed:[signoff.scheduleKey]},()=>{},()=>{signoffs=signoffs.filter(row=>row!==signoff);paintSignoffs();},'Could not acknowledge it');
+  }
+  // The Signoff panel's own Acknowledge button calls this, so its chip leaves the row at once.
+  window.sgAttentionAcknowledged = id => {signoffs=signoffs.filter(row=>row.id!==id);
+    scheduledStrip=scheduledStrip.filter(row=>row.id!==id);paintSignoffs();};
   function reminderContextMenu(event){
     const calendar=event.target.closest('[data-calendar-key]');
     if(calendar && event.currentTarget.contains(calendar)){event.preventDefault();void discardCalendar(calendar.dataset.calendarKey);return;}
