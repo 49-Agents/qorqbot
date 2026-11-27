@@ -337,8 +337,8 @@ class SignoffScopeLookupTests(Harness):
         located = {descriptor.name: descriptor for descriptor in self.registry.installed()
                    if isinstance(descriptor.locate_scope, SignoffLookup)}
         self.assertEqual(set(located), {'signoffs_get', 'signoffs_notes_list', 'signoffs_comment', 'signoffs_attention_set',
-                                        'signoffs_input_cancel', 'signoffs_source_link', 'signoffs_source_unlink',
-                                        'signoffs_reject'})
+                                        'signoffs_input_cancel', 'signoffs_cancel_scheduled', 'signoffs_source_link',
+                                        'signoffs_source_unlink', 'signoffs_reject'})
         for name, descriptor in located.items():
             self.assertIs(descriptor.locate_scope, self.signoffs.lookup, name)
             self.assertTrue(descriptor.description.endswith(LOCATED), name)
