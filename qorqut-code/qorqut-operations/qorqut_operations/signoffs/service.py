@@ -823,6 +823,9 @@ class SignoffService:
                                           "cancelled_by_proposer": "The proposing agent cancelled this work before its time.",
                                           "cancelled_by_coordinator": "The coordinator cancelled this work before its time."}[who],
                  "retryable": False}
+        if note and who == "cancelled_by_owner":
+            # The proposer's own event text carries the reason: a worker agent cannot read Signoff notes.
+            error["note"] = note[:300]
         ApplyReceipts(uow).release_unapplied(row["id"], DomainError("cancelled", error["message"], retryable=False),
                                              verified_before={})
         row = self._update(row, {"state": "cancelled", "error_json": error}, uow)

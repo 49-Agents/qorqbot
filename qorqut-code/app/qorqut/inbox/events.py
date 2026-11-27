@@ -196,11 +196,14 @@ def schedule_cause(record):
     if state == 'conflicted':
         return 'things changed at its run time'
     if state == 'cancelled':
-        return {'approval_too_late': 'too late, its time passed before approval',
-                'cancelled_by_owner': 'cancelled by the owner before its time',
-                'cancelled_by_proposer': 'cancelled by the agent before its time',
-                'cancelled_by_coordinator': 'cancelled by the coordinator before its time'}.get(
-                    error.get('code'), 'cancelled before its time')
+        cause = {'approval_too_late': 'too late, its time passed before approval',
+                 'cancelled_by_owner': 'cancelled by the owner before its time',
+                 'cancelled_by_proposer': 'cancelled by the agent before its time',
+                 'cancelled_by_coordinator': 'cancelled by the coordinator before its time'}.get(
+                     error.get('code'), 'cancelled before its time')
+        note = str(error.get('note') or '').strip() if error.get('code') == 'cancelled_by_owner' else ''
+        # The owner's reason reaches the proposer here: the note itself is not readable by a worker agent.
+        return cause + (': ' + note[:300] if note else '')
     if state == 'failed':
         return 'not run, its time passed' if error.get('code') == 'run_window_missed' else 'failed at its run time'
     decision = _object(record.get('decision_json'))

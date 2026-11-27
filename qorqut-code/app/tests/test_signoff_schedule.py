@@ -376,6 +376,19 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual(rows[too_late]['run_at'] is not None, True)
         self.assertIn(rows[too_late]['schedule']['state'], ('expired', 'too_late'))
 
+    def test_the_owner_s_cancel_note_reaches_the_proposer_in_its_event(self):
+        proposer = self.add_agent()
+        noted = self.scheduled(60, as_principal=proposer)
+        plain_word = self.scheduled(60, as_principal=proposer)
+        self.assertEqual(self.cancel(noted, note='Please propose it for tomorrow at nine.').status, 'ok')
+        self.assertEqual(self.cancel(plain_word).status, 'ok')
+        # The owner's reason is in the proposer's own event, after the cause; without a note the words are as before.
+        different = self.event_titles(noted)
+        self.assertTrue(any('cancelled by the owner before its time: Please propose it for tomorrow at nine.' in title
+                            for title in different), different)
+        self.assertTrue(any(title.endswith('cancelled by the owner before its time') for title in self.event_titles(plain_word)))
+        self.assertNotIn('Please propose it for tomorrow at nine.', ' '.join(self.event_titles(plain_word)))
+
     def test_the_list_filter_reads_scheduled_work_soonest_first_and_pages_by_its_time(self):
         later_work = self.scheduled(120)
         sooner_work = self.scheduled(60)
