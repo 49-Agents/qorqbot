@@ -37,6 +37,8 @@ const row=(id,project=null)=>({id:'signoff:'+id+':2:hash-'+id+':'+items[id].sche
 let queueRows=[row('pending'),row('approved'),row('ran'),row('expired'),row('project','b1'),row('today')];
 const posts=[];
 const api=async url=>{
+  if(url==='/me/attention')return {data:{projects:[],urgent:[]}};
+  if(url==='/me/attention/deliveries')return {data:{items:[endedDelivery],scheduled_today:[]}};
   if(url==='/session')return {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}};
   if(url==='/root/attention-queue')return {data:{items:queueRows,side_chats:[]}};
   if(url.startsWith('/root/signoffs?'))return {data:{items:[],review_project_id:null,counts:{pending:0},to_read:0,next_cursor:null}};
@@ -54,6 +56,11 @@ window.focusExpansion={open(spec){const host=document.createElement('div');host.
 </script>
 <script>
 window.IntersectionObserver=undefined;
+const onChange=()=>{}, visibleInterval=()=>{}, onTabBack=()=>{};
+const endedDelivery={id:'delivery-1',kind:'individual',created_at:'2026-11-27T09:05:00Z',
+  items:[{id:'expired',title:'Old note',category:'platform_action',input:null,schedule:{state:'expired'},
+    attention:{reason:'Not run'}}]};
+window.NOTE_MS=60000;
 </script>
 <script src="../../js/signoffs.js"></script>
 <script src="../../js/signoff-attention.js"></script>
@@ -67,7 +74,11 @@ const when=()=>panel().querySelector('.sg-when-line')?.textContent||'';
 const button=name=>[...panel().querySelectorAll('button')].find(b=>b.textContent.trim()===name);
 (async()=>{try{
   const dispose=attentionQueue.mountSignoffs(document.getElementById('row'));
-  await wait(400);
+  await wait(600);
+  // The alert for an ended item is a toast of its own, whether or not its panel is open.
+  const toastText=()=>document.getElementById('sg-toast-host')?.textContent||'';
+  out.toastWhileClosed=/For your attention/.test(toastText())&&/Old note/.test(toastText());
+  out.toastHeadline=toastText();
   const text=id=>chip(id)?.querySelector('.attention-label')?.textContent||'';
   // 2 and 6: chips say the decision and time as words, never "null" or the year.
   out.pendingText=/^Review · runs .+\d{1,2}:\d{2} [AP]M$/.test(text('pending'));
@@ -92,6 +103,10 @@ const button=name=>[...panel().querySelectorAll('button')].find(b=>b.textContent
   button('Change time')?.click();await wait(350);
   out.changedWhen=when();
   out.changePosted=posts.some(p=>p.url.endsWith('/amend'));
+  // The toast is still there while the panel of that same item is open.
+  chip('expired')?.click();await wait(400);
+  out.toastWhileOpen=/For your attention/.test(toastText())&&/Old note/.test(toastText());
+  panel().replaceChildren();
   // 3: Acknowledge ends the item's strip chip and clears the alert on the server call.
   chip('expired')?.click();await wait(250);
   button('Acknowledge')?.click();await wait(300);

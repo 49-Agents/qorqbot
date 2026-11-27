@@ -30,6 +30,9 @@ test('scheduled chips open their panel, say their time and clear their alert', {
   // 5: the new time replaces the old one in the panel.
   assert.equal(out.changePosted, true);
   assert.ok(/2026|29 Nov|Nov 29|6:30/.test(out.changedWhen || ''), out.changedWhen);
+  // The ended item's own alert toast is painted while its panel is closed and while it is open.
+  assert.equal(out.toastWhileClosed, true, out.toastHeadline);
+  assert.equal(out.toastWhileOpen, true, out.toastHeadline);
   // 3: Acknowledge is a viewed write and its chip leaves the strip.
   assert.equal(out.ackPosted, true);
   assert.equal(out.ackChipGone, true);

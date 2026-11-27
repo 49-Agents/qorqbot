@@ -235,6 +235,44 @@ class ScheduledSendTests(unittest.TestCase):
             self.assertEqual(uow.connection.execute(
                 "SELECT notify,urgent FROM signoff_attention WHERE signoff_id=?", (identity,)).fetchone()[0:2], (0, 0))
 
+    def queue_alert(self, viewed):
+        """Ask the owner's queue to acknowledge ``viewed``, as the dashboard does, with only the reads this path needs."""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from qorqut import attention_queue
+        runtime = SimpleNamespace(database=self.db, paths=SimpleNamespace(runtime=self.root),
+            signoffs=SimpleNamespace(notifications=self.fixture.background.app.signoffs.notifications),
+            reminders=SimpleNamespace(list=lambda *args, **kwargs: {'reminders': [], 'next_cursor': None}),
+            application=SimpleNamespace(authorize=lambda *args, **kwargs: None,
+                registry=SimpleNamespace(get=lambda name: object())))
+        with patch.object(attention_queue, 'replies', lambda *args, **kwargs: {'items': []}):
+            return attention_queue.queue(runtime, self.ctx, {'viewed': viewed})
+
+    def alerts(self):
+        return self.fixture.background.app.signoffs.notifications.deliveries(self.ctx)['items']
+
+    def test_the_alert_stays_until_its_own_stage_is_acknowledged(self):
+        identity, _ = self.scheduled(60)
+        plain = 'signoff:%s:1:%s' % (identity, self.signoff(identity)['payload_hash'])
+        self.move_on(11)
+        self.assertEqual(self.fixture.background._end_expired_scheduled(), 1)
+        # One individual delivery holding the ended item.
+        self.assertEqual([(d['kind'], [i['id'] for i in d['items']]) for d in self.alerts()], [('individual', [identity])])
+        # Opening the panel posts the plain key: the server does not accept it, so the alert stays.
+        self.queue_alert([plain])
+        self.assertEqual([(d['kind'], [i['id'] for i in d['items']]) for d in self.alerts()], [('individual', [identity])])
+        self.assertEqual(self.marked(identity), (1, [identity]))
+        # Acknowledging the stage removes both.
+        self.queue_alert([plain + ':expired'])
+        self.assertEqual(self.alerts(), [])
+        self.assertEqual(self.marked(identity), (0, []))
+        # A second ending still gets its own delivery after the first was acknowledged.
+        later, _ = self.scheduled(30)
+        self.move_on(11)
+        self.assertEqual(self.fixture.background._end_expired_scheduled(), 1)
+        self.assertEqual([(d['kind'], [i['id'] for i in d['items']]) for d in self.alerts()],
+                         [('individual', [later])])
+
     def test_an_unconfirmed_send_is_reported_as_not_confirmed(self):
         identity, job_id = self.scheduled(60)
 
