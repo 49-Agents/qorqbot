@@ -45,6 +45,7 @@ class FakeClient:
         self.calls, self.tool_reads, self.accounts = [], [], []
         self.answer = Answer(200, {"x-treg-cost-micro": "500", "x-treg-call-id": "call-1", "x-treg-served-by": "serpstat"}, {"rows": [1, 2]})
         self.refuse_key = False
+        self.balance_failure = None
 
     def search(self, query, limit):
         return {"total": 40, "results": [DATA, ACTION, "junk"], "hints": ["treg call something"]}
@@ -66,6 +67,8 @@ class FakeClient:
 
     def balance(self, key):
         self.account(key)
+        if self.balance_failure is not None:
+            raise self.balance_failure
         return {"balance_usd": 4.2}
 
 
@@ -346,6 +349,47 @@ class LookupTest(Base):
 
     def test_the_balance_is_read_with_the_key(self):
         self.assertEqual(self.invoke(operations.BALANCE, {}), {"balance_usd": 4.2})
+
+
+class StateTest(Base):
+    """What treg tells the paid-lookup door, without buying a lookup, calling ``/call/`` or recording one."""
+
+    def state(self):
+        return self.ops.state(self.agent)
+
+    def test_without_a_saved_key_it_is_not_set_up(self):
+        self.assertEqual(self.state(), {"ready": False, "reason": operations.NOT_SET_UP, "balance_usd": None,
+                                        "ceiling_usd": None})
+        self.assertEqual((self.client.accounts, self.client.calls), ([], []))
+
+    def test_a_ceiling_that_cannot_be_read_is_reported_and_the_balance_is_not_asked(self):
+        self.save_key()
+        self.folder.write("settings.json", b"not settings")
+        self.assertEqual(self.state(), {"ready": False, "reason": settings.INVALID, "balance_usd": None,
+                                        "ceiling_usd": None})
+        self.assertEqual((self.client.accounts, self.client.calls), ([], []))
+
+    def test_a_key_treg_refuses_is_bad_key_with_the_ceiling(self):
+        self.save_key()
+        self.client.refuse_key = True
+        self.assertEqual(self.state(), {"ready": False, "reason": operations.BAD_KEY, "balance_usd": None,
+                                        "ceiling_usd": 0.10})
+        self.assertEqual(self.client.calls, [])
+
+    def test_a_balance_that_cannot_be_read_is_ready_with_the_error_and_the_ceiling(self):
+        self.save_key()
+        for message in ("treg could not be reached. Try again in a moment.",
+                        "treg did not report the balance. Try again in a moment."):
+            with self.subTest(message=message):
+                self.client.balance_failure = DomainError("operation_unavailable", message)
+                self.assertEqual(self.state(), {"ready": True, "reason": message, "balance_usd": None,
+                                                "ceiling_usd": 0.10})
+                self.assertEqual(self.client.calls, [])
+
+    def test_a_readable_balance_answers_it_and_the_ceiling(self):
+        self.save_key()
+        self.assertEqual(self.state(), {"ready": True, "reason": None, "balance_usd": 4.2, "ceiling_usd": 0.10})
+        self.assertEqual((self.client.accounts, self.client.calls), ([KEY], []))
 
 
 class KeyTest(Base):

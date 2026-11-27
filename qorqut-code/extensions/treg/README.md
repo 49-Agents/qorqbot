@@ -63,8 +63,9 @@ agent's tool settings.
 
 Another extension's code can buy one lookup through Qorqbot's paid-lookup door (`runtime.paid_lookups`) without ever
 holding the key: treg offers the door at install, applies the same ceiling and makes the same call, and the caller gets
-the answer and what it cost. The door does not look at treg's per-agent switches; the caller's own switch decides which
-agents reach the caller's tools.
+the answer and what it cost. Before anything is spent, the door's `state` answers whether a lookup can be bought now,
+the remaining balance and the most one lookup may cost, and buys nothing. The door does not look at treg's per-agent
+switches; the caller's own switch decides which agents reach the caller's tools.
 
 ## What it sends to treg
 

@@ -16,7 +16,7 @@ import unittest
 from qorqut_operations.contracts import DomainError, new_id
 from qorqut_operations.storage.database import ACTIVE_ASSEMBLY
 
-from qorqut.extension_lookups import FORBIDDEN, NOT_READY, PaidLookups
+from qorqut.extension_lookups import FORBIDDEN, NOT_PROVIDED, NOT_READY, SEVERAL, UNREPORTED, PaidLookups
 from qorqut.extension_private import PrivateFolder
 
 # The two packages under test: the built-in treg and the example that buys through it.
@@ -24,10 +24,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "tre
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "lookupuser" / "code"))
 
 from qorqut_lookupuser import extension as lookupuser  # noqa: E402
+from qorqut_treg import config as settings  # noqa: E402
 from qorqut_treg import operations  # noqa: E402
 from qorqut_treg.operations import BAD_KEY  # noqa: E402
 from qorqut_treg.client import Answer  # noqa: E402
 from qorqut_treg.extension import Treg  # noqa: E402
+
+# The five fields of the door's state answer, always in this order.
+STATE_FIELDS = ("provider", "ready", "reason", "balance_usd", "ceiling_usd")
 
 # A made-up value in the shape of a key. It is assembled from words so a secret scanner does not read it as a real one.
 KEY = "-".join(("made", "up", "treg", "key", "for", "tests"))
@@ -135,14 +139,122 @@ class DoorTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "operation_unavailable")
 
 
+class DoorStateTest(unittest.TestCase):
+    """The door's ``state``: one answer of five fields, and nothing bought."""
+
+    def setUp(self):
+        self.registry = Registry([Entry("treg"), Entry("lookupuser", requires=["treg"])])
+        self.context = NS(agent_id="agent-1")
+        self.asked, self.bought = [], []
+
+    def provider(self, context, *, extension, tool_id, params, max_cost_usd=None):
+        self.bought.append((context, extension, tool_id, params, max_cost_usd))
+        return dict(BOUGHT)
+
+    def provider_state(self, context):
+        self.asked.append(context)
+        return {"ready": True, "reason": None, "balance_usd": 4.2, "ceiling_usd": 0.1}
+
+    def assert_state(self, answer, provider, ready, reason, balance_usd, ceiling_usd):
+        self.assertEqual(tuple(answer), STATE_FIELDS)
+        self.assertEqual(answer, {"provider": provider, "ready": ready, "reason": reason, "balance_usd": balance_usd,
+                                  "ceiling_usd": ceiling_usd})
+        self.assertEqual(self.bought, [])
+
+    def test_with_no_provider_it_answers_not_provided_and_asks_nothing(self):
+        door = PaidLookups(self.registry)
+        self.assert_state(door.state(self.context, extension="lookupuser"), None, False, NOT_PROVIDED, None, None)
+        self.assertEqual(self.asked, [])
+
+    def test_with_several_providers_it_answers_several_and_chooses_none(self):
+        door = PaidLookups(self.registry)
+        door.provide("treg", self.provider, state=self.provider_state)
+        door.provide("another", self.provider, state=self.provider_state)
+        self.assert_state(door.state(self.context, extension="lookupuser"), None, False, SEVERAL, None, None)
+        self.assertEqual(self.asked, [])
+
+    def test_a_caller_that_is_not_a_loaded_ready_contract_extension_requiring_it_is_refused(self):
+        cases = {
+            "not installed": (Registry([Entry("treg")]), "lookupuser"),
+            "not set up": (Registry([Entry("treg"), Entry("lookupuser", status="not_set_up", requires=["treg"])]),
+                           "lookupuser"),
+            "not loaded": (Registry([Entry("treg"), Entry("lookupuser", requires=["treg"])], loaded={"treg"}),
+                           "lookupuser"),
+            "requires another": (Registry([Entry("treg"), Entry("lookupuser", requires=["someone"])]), "lookupuser"),
+            "no manifest": (Registry([Entry("treg"), Entry("lookupuser", manifest=False)]), "lookupuser"),
+        }
+        for label, (registry, caller) in cases.items():
+            with self.subTest(label):
+                door = PaidLookups(registry).provide("treg", self.provider, state=self.provider_state)
+                with self.assertRaises(DomainError) as caught:
+                    door.state(self.context, extension=caller)
+                self.assertEqual((caught.exception.code, caught.exception.message), ("forbidden", FORBIDDEN))
+        self.assertEqual((self.bought, self.asked), ([], []))
+
+    def test_a_provider_that_is_not_ready_or_missing_names_its_id_and_asks_nothing(self):
+        cases = {"not ready": Registry([Entry("treg", status="not_set_up"), Entry("lookupuser", requires=["treg"])]),
+                 "missing": Registry([Entry("lookupuser", requires=["treg"])])}
+        for label, registry in cases.items():
+            with self.subTest(label):
+                door = PaidLookups(registry).provide("treg", self.provider, state=self.provider_state)
+                self.assert_state(door.state(self.context, extension="lookupuser"), "treg", False, NOT_READY, None,
+                                  None)
+                self.assertEqual(self.asked, [])
+
+    def test_a_provider_without_a_state_callable_answers_ready_and_nothing_else(self):
+        door = PaidLookups(self.registry).provide("treg", self.provider)
+        self.assert_state(door.state(self.context, extension="lookupuser"), "treg", True, None, None, None)
+
+    def test_the_providers_report_is_asked_and_adds_the_provider(self):
+        door = PaidLookups(self.registry).provide("treg", self.provider, state=self.provider_state)
+        self.assert_state(door.state(self.context, extension="lookupuser"), "treg", True, None, 4.2, 0.1)
+        self.assertEqual(self.asked, [self.context])
+
+    def test_only_the_four_reported_fields_are_taken_and_ready_is_read_as_true_or_false(self):
+        def sparse(context):
+            return {"extra": "left out", "provider": "not the door's"}
+        door = PaidLookups(self.registry).provide("treg", self.provider, state=sparse)
+        self.assert_state(door.state(self.context, extension="lookupuser"), "treg", False, None, None, None)
+
+        def not_ready(context):
+            return {"ready": 0, "reason": "no funds", "balance_usd": 0, "ceiling_usd": 0.05}
+        door = PaidLookups(Registry([Entry("treg"), Entry("lookupuser", requires=["treg"])]))
+        door.provide("treg", self.provider, state=not_ready)
+        self.assert_state(door.state(self.context, extension="lookupuser"), "treg", False, "no funds", 0, 0.05)
+
+    def test_an_answer_that_is_not_a_mapping_is_refused_with_one_fixed_sentence(self):
+        for reported in ([], "ready", None, 5):
+            with self.subTest(reported=reported):
+                door = PaidLookups(self.registry).provide("treg", self.provider,
+                                                          state=lambda context, value=reported: value)
+                with self.assertRaises(DomainError) as caught:
+                    door.state(self.context, extension="lookupuser")
+                self.assertEqual((caught.exception.code, caught.exception.message), ("operation_unavailable", UNREPORTED))
+        self.assertEqual(self.bought, [])
+
+    def test_provide_refuses_a_state_that_is_not_callable(self):
+        for state in ("x", 5, True):
+            with self.subTest(state=state):
+                with self.assertRaises(DomainError) as caught:
+                    PaidLookups(self.registry).provide("treg", self.provider, state=state)
+                self.assertEqual(caught.exception.code, "invalid_installation")
+        door = PaidLookups(self.registry)
+        with self.assertRaises(DomainError):
+            door.provide("treg", self.provider, state="x")
+        self.assert_state(door.state(self.context, extension="lookupuser"), None, False, NOT_PROVIDED, None, None)
+
+
 class Client:
     """treg's requests, replaced: no send ever reaches the network."""
 
     def __init__(self):
         self.calls, self.tool_reads = [], []
+        self.accounts, self.balances = [], []
         self.answer = Answer(200, {"x-treg-cost-micro": "500", "x-treg-call-id": "call-1",
                                    "x-treg-served-by": "serpstat"}, {"rows": [1, 2]})
         self.failure = None
+        self.refuse_key = False
+        self.balance_failure = None
 
     def tool(self, tool_id):
         self.tool_reads.append(tool_id)
@@ -154,6 +266,18 @@ class Client:
             raise self.failure
         self.calls.append(NS(tool_id=tool_id, method=method, params=params, key=key, ceiling=ceiling_usd))
         return self.answer
+
+    def account(self, key):
+        self.accounts.append(key)
+        if self.refuse_key:
+            raise DomainError("invalid_key", "treg did not accept this key")
+
+    def balance(self, key):
+        self.account(key)
+        self.balances.append(key)
+        if self.balance_failure is not None:
+            raise self.balance_failure
+        return {"balance_usd": 4.2}
 
 
 class Database:
@@ -203,6 +327,15 @@ class TregPaidTest(unittest.TestCase):
     def buy(self, *, tool_id=DATA["id"], params=None, max_cost_usd=None):
         return self.extension.operations.paid(self.context, extension="lookupuser", tool_id=tool_id,
                                               params=params, max_cost_usd=max_cost_usd)
+
+    def state(self):
+        return self.door.state(self.context, extension="lookupuser")
+
+    def assert_state(self, answer, ready, reason, balance_usd, ceiling_usd):
+        self.assertEqual(tuple(answer), STATE_FIELDS)
+        self.assertEqual(answer, {"provider": "treg", "ready": ready, "reason": reason, "balance_usd": balance_usd,
+                                  "ceiling_usd": ceiling_usd})
+        self.assertEqual((self.client.calls, self.database.rows()), ([], []))
 
     def test_a_bought_lookup_is_answered_in_full_and_recorded_without_inputs_or_answer(self):
         result = self.buy(params={"keywords": ["seo"]})
@@ -351,18 +484,47 @@ class TregPaidTest(unittest.TestCase):
         self.assertEqual(len(logs.records), 1)
         self.assertIn("treg_call_not_recorded error=OSError", logs.output[0])
 
+    def test_state_without_a_saved_key_is_not_set_up_and_asks_treg_nothing(self):
+        self.extension.folder.remove("setup.json")
+        self.assert_state(self.state(), False, operations.NOT_SET_UP, None, None)
+        self.assertEqual((self.client.accounts, self.client.balances), ([], []))
+
+    def test_state_with_a_ceiling_that_cannot_be_read_reports_it_and_does_not_ask_the_balance(self):
+        self.extension.folder.write("settings.json", b"not settings")
+        self.assert_state(self.state(), False, settings.INVALID, None, None)
+        self.assertEqual((self.client.accounts, self.client.balances), ([], []))
+
+    def test_state_with_a_key_treg_refuses_is_bad_key_with_the_ceiling(self):
+        self.client.refuse_key = True
+        self.assert_state(self.state(), False, BAD_KEY, None, 0.10)
+        self.assertEqual(self.client.balances, [])
+
+    def test_state_with_a_balance_that_cannot_be_read_is_ready_with_the_error_and_the_ceiling(self):
+        for message in ("treg could not be reached. Try again in a moment.",
+                        "treg did not report the balance. Try again in a moment."):
+            with self.subTest(message=message):
+                self.client.balance_failure = DomainError("operation_unavailable", message)
+                self.assert_state(self.state(), True, message, None, 0.10)
+                self.assertEqual(self.client.balances, [KEY])
+                self.client.balances.clear()
+
+    def test_state_with_a_readable_balance_answers_it_and_the_ceiling(self):
+        self.assert_state(self.state(), True, None, 4.2, 0.10)
+        self.assertEqual((self.client.accounts, self.client.balances), ([KEY], [KEY]))
+
 
 class LookupUserTest(unittest.TestCase):
     FIXTURE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "lookupuser"
 
     def setUp(self):
-        self.bought = []
+        self.bought, self.asked = [], []
         self.registry = Registry([Entry("treg"), Entry("lookupuser", requires=["treg"])])
-        self.door = PaidLookups(self.registry).provide("treg", self.provider)
+        self.door = PaidLookups(self.registry).provide("treg", self.provider, state=self.provider_state)
         self.runtime = NS(registry=self.registry, paid_lookups=self.door)
         self.extension = lookupuser.create()
         self.extension.install(self.runtime)
-        [self.descriptor] = self.registry.descriptors
+        self.descriptors = {descriptor.name: descriptor for descriptor in self.registry.descriptors}
+        self.descriptor = self.descriptors[lookupuser.FETCH]
         self.context = NS(principal_id=new_id(), project_id=None, agent_id=new_id(), review_project_id=None)
         assembly = ACTIVE_ASSEMBLY.set(NS(tables={}))
         self.addCleanup(ACTIVE_ASSEMBLY.reset, assembly)
@@ -370,6 +532,10 @@ class LookupUserTest(unittest.TestCase):
     def provider(self, context, *, extension, tool_id, params, max_cost_usd=None):
         self.bought.append((extension, tool_id, params, max_cost_usd))
         return dict(BOUGHT)
+
+    def provider_state(self, context):
+        self.asked.append(context)
+        return {"ready": True, "reason": None, "balance_usd": 4.2, "ceiling_usd": 0.1}
 
     def prepare(self, args):
         return self.extension.prepare(self.context, args, None, None)
@@ -407,6 +573,27 @@ class LookupUserTest(unittest.TestCase):
             self.extension.apply(self.context, plan, None)
         self.assertEqual(caught.exception.code, "operation_failed")
         self.assertEqual(self.bought, [])
+
+    def test_the_catalog_and_the_docstring_name_the_state_tool(self):
+        [contribution] = self.extension.catalog()
+        self.assertEqual([(entry.name, entry.effect_kind) for entry in contribution.entries],
+                         [(lookupuser.FETCH, "records"), (lookupuser.STATE, "read")])
+        self.assertIn(lookupuser.STATE, lookupuser.__doc__)
+
+    def test_lookupuser_state_is_a_global_read_answering_the_five_fields_with_the_balance(self):
+        state = self.descriptors[lookupuser.STATE]
+        self.assertEqual((state.effect_kind, state.supports_signoff, state.external_read, state.default_mode),
+                         ("read", False, True, "allow"))
+        self.assertEqual((set(state.scope_kinds), state.global_capability, set(state.exposure)),
+                         ({"global"}, "read_global_context", set(lookupuser.EXPOSURE)))
+        self.assertEqual(state.input_schema["type"], "object")
+        self.assertFalse(state.input_schema["properties"])
+        self.assertFalse(state.input_schema["required"])
+        answer = state.read(self.context, {"scope": "global"}, None, None)
+        self.assertEqual(tuple(answer), STATE_FIELDS)
+        self.assertEqual(answer, {"provider": "treg", "ready": True, "reason": None, "balance_usd": 4.2,
+                                  "ceiling_usd": 0.1})
+        self.assertEqual((self.bought, self.asked), ([], [self.context]))
 
 
 class ChainTest(unittest.TestCase):

@@ -127,6 +127,11 @@ def _door_input(tool_id, params, max_cost_usd):
         raise DomainError("validation_error", DOOR_INPUT)
 
 
+def _state_answer(ready, reason, balance_usd=None, ceiling_usd=None) -> dict:
+    """One answer of ``TregOperations.state``, in the four fields the paid-lookup door takes from a provider."""
+    return {"ready": ready, "reason": reason, "balance_usd": balance_usd, "ceiling_usd": ceiling_usd}
+
+
 def _request_body(entry, params):
     """What one lookup sends as the tool's inputs: an object for a tool read with GET (a list is refused), a list as it
     is, and for a tool whose example request in the catalogue is a list, the one object as that list's one item."""
@@ -311,6 +316,30 @@ class TregOperations:
             raise
 
     # -- the paid-lookup door ------------------------------------------------------------------------------------------
+    def state(self, context):
+        """Answer whether a lookup can be bought now, what is left to spend and the most one lookup may cost, as the
+        paid-lookup door asks. It sends no ``/call/`` request and writes no row in ``treg_calls``, and it asks treg at
+        most for the balance.
+
+        No saved key is ``NOT_SET_UP``; a ceiling that cannot be read is reported with its own sentence and the balance
+        is not asked; a key treg refuses is ``BAD_KEY`` with the ceiling; a balance that cannot be read otherwise leaves
+        the answer ``ready`` with that error's sentence, no balance and the ceiling."""
+        try:
+            key = self.key()
+        except DomainError as problem:
+            return _state_answer(False, problem.message)
+        try:
+            ceiling = self.ceiling()
+        except DomainError as problem:
+            return _state_answer(False, problem.message)
+        try:
+            balance = self.extension.client.balance(key)
+        except DomainError as problem:
+            if problem.code == "invalid_key":
+                return _state_answer(False, BAD_KEY, ceiling_usd=ceiling)
+            return _state_answer(True, problem.message, ceiling_usd=ceiling)
+        return _state_answer(True, None, balance.get("balance_usd"), ceiling)
+
     def paid(self, context, *, extension, tool_id, params, max_cost_usd=None):
         """Buy one lookup for another extension's code, as the paid-lookup door asks. The same dispatch as
         ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer.

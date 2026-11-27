@@ -58,7 +58,7 @@ class Treg(Extension):
         self.folder = runtime.extension_private(ID)
         self.handler = KeySetup(self.folder, FIELDS, self.check)
         self.operations = operations.TregOperations(runtime, self).register(runtime.registry)
-        runtime.paid_lookups.provide(ID, self.operations.paid)
+        runtime.paid_lookups.provide(ID, self.operations.paid, state=self.operations.state)
 
     def setup_handler(self):
         return self.handler
