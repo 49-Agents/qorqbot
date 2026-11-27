@@ -517,6 +517,18 @@ function sgCreateView(options) {
   const SG_SCHEDULE_WORDS = {ran: 'Ran', failed: 'Failed', not_confirmed: 'Not confirmed', expired: 'Not run',
     cancelled: 'Cancelled', too_late: 'Too late', conflicted: 'Things changed'};
   const SG_SCHEDULE_YELLOW = ['failed', 'not_confirmed', 'expired', 'too_late', 'conflicted'];
+  // What the owner acknowledges: one that ran, or a yellow ending. A waiting one stays until it runs or is cancelled.
+  const sgScheduleAcknowledgeable = schedule => !!schedule && !!schedule.state && schedule.state !== 'waiting'
+    && schedule.state !== 'cancelled';
+  const sgScheduleAcknowledged = new Set();
+  async function sgScheduleAcknowledge(s) {
+    const key = ['signoff', s.id, s.proposal_revision, s.payload_hash, s.schedule.state].join(':');
+    try { await post('/root/attention-queue', {viewed: [key]}); }
+    catch (error) { toast(error.message || 'Could not acknowledge it.'); return; }
+    sgScheduleAcknowledged.add(s.id + ':' + s.schedule.state);
+    try { window.sgAttentionAcknowledged?.(s.id); } catch (_) {}
+    render();
+  }
   function sgScheduleAt(value) {
     const when = new Date(value);
     return Number.isNaN(when.getTime()) ? String(value || '') : when.toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'});
@@ -592,6 +604,13 @@ function sgCreateView(options) {
       cancel.type = 'button'; cancel.className = 'sg-reject'; cancel.textContent = 'Cancel';
       cancel.onclick = () => void sgScheduleCancel(s);
       box.append(cancel);
+    }
+    // A ran or yellow item is acknowledged here; a waiting one has no button, and a decided pending item keeps its own.
+    if (sgScheduleAcknowledgeable(schedule) && !sgScheduleAcknowledged.has(s.id + ':' + schedule.state)) {
+      const ack = document.createElement('button');
+      ack.type = 'button'; ack.className = 'sg-command'; ack.textContent = 'Acknowledge';
+      ack.onclick = () => void sgScheduleAcknowledge(s);
+      box.append(ack);
     }
     const yellow = SG_SCHEDULE_YELLOW.includes(schedule.state);
     box.classList.toggle('sg-yellow', yellow);
