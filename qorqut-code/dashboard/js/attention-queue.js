@@ -92,11 +92,13 @@ const attentionQueue=(()=>{
         if (next && (next.state !== 'due' || next.occurrence_id !== item.occurrence_id)) hooks.onResolved();
         if (op !== 'reminders_get') void refreshSignoffs(false,['reminders']);
       }});
+      // A queue row carries `project_id` (null in Global scope); the Signoff panel compares the review project.
+      const project = item.project_id ?? item.review_project_id ?? null;
       if (mount?.opener) return mount.opener({type:'signoff',id:item.id,title:item.title,label:item.title,
-        review_project_id:item.review_project_id??null,project_id:item.review_project_id??null,
+        review_project_id:project,project_id:project,
         category:item.category,review_scope:item.review_scope,status_revision:item.status_revision},hooks);
       return sgFocusOpen(item.title || 'Signoff',{workspace:()=> 'scope:global',global:true,
-        category:item.category,item:()=>({id:session.entry.id,projectId:session.entry.item.review_project_id}),
+        category:item.category,item:()=>({id:session.entry.id,projectId:session.entry.item.project_id ?? session.entry.item.review_project_id ?? null}),
         waitingOnly:false,execution:true,onResolved:hooks.onResolved,onSelectedItem:hooks.onSelectedItem,
         ...(item.proposal_revision != null && item.payload_hash ? {expectedBinding:{signoff_id:item.id,
           proposal_revision:item.proposal_revision,payload_hash:item.payload_hash,actionable:item.actionable!==false}} : {})},
@@ -176,7 +178,10 @@ const attentionQueue=(()=>{
     : typeof identityAvatar==='function' ? identityAvatar('agent',item.agent_name,{agent_id:item.agent_id,...(typeof globalAgentProfile==='function'?globalAgentProfile(item.agent_id):null),...item.presentation}) : '<span aria-hidden="true">✉</span>';
   // A scheduled item says where its time stands, in this browser's zone: waiting, ran, or the yellow ending that needs
   // an acknowledgement. A waiting chip stays until the item runs or is cancelled; the others until acknowledged.
-  const scheduledWhen=at=>{const when=new Date(at);return Number.isNaN(when.getTime())?String(at||''):when.toLocaleString([],{dateStyle:'medium',timeStyle:'short'});};
+  const scheduledWhen=at=>{const when=new Date(at),now=new Date();if(Number.isNaN(when.getTime()))return String(at||'');
+    const time=when.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+    if(when.getFullYear()===now.getFullYear()&&when.getMonth()===now.getMonth()&&when.getDate()===now.getDate())return time;
+    return when.toLocaleDateString([],{day:'numeric',month:'short'})+' · '+time;};
   // A scheduled item still to approve is a decision to make, not something waiting: it keeps its ordinary label and
   // gains the run time. Only an approved item is "waiting" (Scheduled, or Approved in advance when the owner said yes).
   const scheduledWords=schedule=>schedule.state!=='waiting'?(schedule.state==='ran'?'Ran, to read'
@@ -335,7 +340,7 @@ const attentionQueue=(()=>{
         const hint=schedule.needs_approval?'Decide it, or change its time'
           :schedule.state?(schedule.state==='waiting'?'Stays until it runs or is cancelled':'Right-click to acknowledge')
           :`Right-click to mark ${unread?'read':'unread'}`;
-        return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${signoffScheduleKey(s)}${blocking?' data-blocking="true"':''}${s.yellow?' data-yellow="true"':''}${s.urgent?' data-urgent="true"':''} aria-label="${esc(aria)}" title="${esc(title)}${when?'\n'+esc(words+' · '+when):''}${s.urgent?' (urgent)':''}\n${esc(hint)}">${signoffIcon(s)}<span class="attention-label">${esc(chipText(s))}</span></button>`;}).join('')+agenda;
+        return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${signoffScheduleKey(s)}${schedule.state?' data-schedule="true"':''}${blocking?' data-blocking="true"':''}${s.yellow?' data-yellow="true"':''}${s.urgent?' data-urgent="true"':''} aria-label="${esc(aria)}" title="${esc(schedule.state?(s.title||title):title)}\n${esc(chipText(s))}${s.urgent?' (urgent)':''}\n${esc(hint)}">${signoffIcon(s)}<span class="attention-label">${esc(chipText(s))}</span></button>`;}).join('')+agenda;
       const html=markup+(signoffsError?'<button type="button" class="quiet" data-signoffs-retry>Retry signoffs</button>':'')+(remindersError?'<button type="button" class="quiet" data-reminders-retry>Retry reminders</button>':'')+(calendarError?'<button type="button" class="quiet" data-calendar-retry title="'+esc(calendarError)+'">Retry calendar</button>':'');
       if(host._signoffHTML!==html){
         const focused=document.activeElement, key=host.contains?.(focused) && focused?.matches?.('[data-signoff-key],[data-reminder-key]') ? chipKey(focused) : null;
@@ -432,7 +437,9 @@ const attentionQueue=(()=>{
   }
   // The Signoff panel's own Acknowledge button calls this, so its chip leaves the row at once.
   window.sgAttentionAcknowledged = id => {signoffs=signoffs.filter(row=>row.id!==id);
-    scheduledStrip=scheduledStrip.filter(row=>row.id!==id);paintSignoffs();};
+    scheduledStrip=scheduledStrip.filter(row=>row.id!==id);
+    // The queue rows keep the strip's scheduled chips; drop the one just acknowledged so it leaves at once.
+    queueRows=queueRows.filter(row=>row.signoff_id!==id);paintSignoffs();};
   function reminderContextMenu(event){
     const calendar=event.target.closest('[data-calendar-key]');
     if(calendar && event.currentTarget.contains(calendar)){event.preventDefault();void discardCalendar(calendar.dataset.calendarKey);return;}

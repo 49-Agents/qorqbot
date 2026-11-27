@@ -1,0 +1,107 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="../../app.css">
+<link rel="stylesheet" href="../../css/signoffs.css">
+<style>body{margin:0;padding:16px;background:var(--bg)}#row{width:900px;max-width:100%}</style>
+<div id="panel"></div><div id="row"></div><pre id="out" hidden></pre>
+<script src="../../js/chat-view.js"></script>
+<script src="../../js/relative-time.js"></script>
+<script>
+const state={agents:[],project:'demo',projects:[{id:'b1',slug:'demo',name:'Demo'}],session:null,scope:'global'};
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const sjDateTime=d=>String(d), aicon=()=>'', coreData=r=>r.data;
+let sequence=0;const newRequestId=()=>'request-'+(++sequence);
+const globalAgentProfile=()=>null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
+const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const at=hour=>({yy:2026,mm:11,dd:28,hh:hour,mi:0});
+const stamp=(o)=>{const p=n=>String(n).padStart(2,'0');return `${o.yy}-${p(o.mm)}-${p(o.dd)}T${p(o.hh)}:${p(o.mi)}:00Z`;};
+const now=new Date('2026-11-27T12:00:00Z');
+const base=(id,state,title,schedule,attention={notify:1,urgent:0,blocking:0})=>({id,state,category:'platform_action',operation_name:'tasks_create',review_project_id:null,
+  status_revision:1,proposal_revision:2,payload_hash:'hash-'+id,actionable:state==='pending',title,created_at:'2026-11-27T09:00:00Z',
+  input_kind:null,schedule,attention,preview:{changes:[]},execution:{scheduled:true},
+  platform:{available:true,submission:{tool:'email.send',payload:{to:['agent@example.invalid'],subject:'A note',body:'Hello'}}}});
+const items={
+  pending:base('pending','pending','Ask the owner',{state:'waiting',at:stamp(at(15)),needs_approval:true,approved_by_policy:false},null),
+  approved:base('approved','approved','Approve a policy',{state:'waiting',at:stamp(at(14)),needs_approval:false,approved_by_policy:false}),
+  ran:base('ran','applied','Send the note',{state:'ran',at:stamp(at(10)),needs_approval:false,approved_by_policy:false}),
+  expired:base('expired','cancelled','Old note',{state:'expired',at:stamp(at(9)),needs_approval:false,approved_by_policy:false},{notify:1,urgent:1,blocking:0}),
+  project:base('project','approved','Project send',{state:'waiting',at:stamp(at(16)),needs_approval:false,approved_by_policy:false}),
+};
+// One whose time is today in this zone, to check the short form.
+items.today=base('today','approved','Runs today',{state:'waiting',at:new Date(Date.now()+3600e3).toISOString(),needs_approval:false,approved_by_policy:false});
+items.project.review_project_id='b1';
+const row=(id,project=null)=>({id:'signoff:'+id+':2:hash-'+id+':'+items[id].schedule.state,kind:'signoff',signoff_id:id,title:items[id].title,text:items[id].title,
+  category:items[id].category,project_id:project,project:project?'demo':null,created_at:'2026-11-27T09:00:00Z',schedule:{...items[id].schedule},
+  to_read:items[id].schedule.state==='ran',yellow:['failed','not_confirmed','expired','too_late','conflicted'].includes(items[id].schedule.state),
+  urgent:items[id].schedule.state==='expired'});
+let queueRows=[row('pending'),row('approved'),row('ran'),row('expired'),row('project','b1'),row('today')];
+const posts=[];
+const api=async url=>{
+  if(url==='/session')return {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}};
+  if(url==='/root/attention-queue')return {data:{items:queueRows,side_chats:[]}};
+  if(url.startsWith('/root/signoffs?'))return {data:{items:[],review_project_id:null,counts:{pending:0},to_read:0,next_cursor:null}};
+  if(url.startsWith('/root/signoffs/')){const id=url.split('/').pop();return {data:{signoff:structuredClone(items[id])}};}
+  return {data:{items:[],next_cursor:null}};
+};
+const post=async(url,body)=>{posts.push({url,body:structuredClone(body)});
+  if(url.endsWith('/amend')){const id=url.split('/').at(-2);items[id].schedule.at=body.changes.schedule;items[id].status_revision++;return {data:{signoff:structuredClone(items[id])}};}
+  if(url==='/root/attention-queue'){if(body.viewed)queueRows=queueRows.filter(r=>!body.viewed.includes(r.id));
+    return {data:{items:queueRows,side_chats:[]}};}
+  return {data:{}};
+};
+window.focusExpansion={open(spec){const host=document.createElement('div');host.className='focus';document.getElementById('panel').append(host);
+  const session={isCurrent:()=>true,setTitle(){},setBeforeLeave(){}};spec.mount(host,session);return {open(){},close(){}};}};
+</script>
+<script>
+window.IntersectionObserver=undefined;
+</script>
+<script src="../../js/signoffs.js"></script>
+<script src="../../js/signoff-attention.js"></script>
+<script src="../../js/attention-queue.js"></script>
+<script>
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const out={};
+const chip=id=>document.querySelector(`[data-signoff-key="${id}"]`);
+const panel=()=>document.getElementById('panel');
+const when=()=>panel().querySelector('.sg-when-line')?.textContent||'';
+const button=name=>[...panel().querySelectorAll('button')].find(b=>b.textContent.trim()===name);
+(async()=>{try{
+  const dispose=attentionQueue.mountSignoffs(document.getElementById('row'));
+  await wait(400);
+  const text=id=>chip(id)?.querySelector('.attention-label')?.textContent||'';
+  // 2 and 6: chips say the decision and time as words, never "null" or the year.
+  out.pendingText=/^Review · runs .+\d{1,2}:\d{2} [AP]M$/.test(text('pending'));
+  out.noNull=!/null/.test(document.getElementById('row').innerHTML);
+  out.todayText=/^Approved in advance · \d{1,2}:\d{2} [AP]M$/.test(text('today'));
+  out.otherText=/^Ran, to read · .+\d{1,2}:\d{2} [AP]M$/.test(text('ran'));
+  out.noYear=!/2026/.test(document.getElementById('row').querySelector('.attention-label').textContent+[...document.querySelectorAll('.attention-label')].map(e=>e.textContent).join(' '));
+  out.tooltipFirstLine=(chip('pending')?.title||'').split('\n')[0]==='Ask the owner';
+  // 1 and 6: every queue chip opens its panel at the When line, with the state's control.
+  for(const [id,control] of [['approved','Cancel'],['ran','Acknowledge'],['expired','Acknowledge'],['project','Cancel'],['pending','Change time'],['today','Cancel']]){
+    chip(id)?.click();await wait(250);
+    out['open_'+id]=when().includes(id==='project'?'Project send':'')||when()!=='';
+    out['when_'+id]=when();
+    out['control_'+id]=!!button(control);
+    // close it so the next chip opens its own panel
+    panel().replaceChildren();document.querySelectorAll('[data-signoff-key]').forEach(el=>el.classList.remove('selected'));
+  }
+  // 5: changing the time paints the new one.
+  chip('pending')?.click();await wait(250);
+  const field=panel().querySelector('.sg-when');
+  field.value='2026-11-29T18:30';
+  button('Change time')?.click();await wait(350);
+  out.changedWhen=when();
+  out.changePosted=posts.some(p=>p.url.endsWith('/amend'));
+  // 3: Acknowledge ends the item's strip chip and clears the alert on the server call.
+  chip('expired')?.click();await wait(250);
+  button('Acknowledge')?.click();await wait(300);
+  out.ackPosted=posts.some(p=>p.url==='/root/attention-queue'&&(p.body.viewed||[]).length);
+  out.ackChipGone=!chip('expired');
+  out.ackKeys=posts.filter(p=>p.url==='/root/attention-queue').map(p=>p.body.viewed);
+  out.chipsLeft=[...document.querySelectorAll('[data-signoff-key]')].map(e=>e.dataset.signoffKey);
+  out.ackLabel=text('expired');
+  dispose();
+}catch(error){out.error=error.stack;}
+document.getElementById('out').textContent=JSON.stringify(out);
+})();
+</script>

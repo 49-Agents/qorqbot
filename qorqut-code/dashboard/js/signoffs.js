@@ -566,6 +566,8 @@ function sgCreateView(options) {
       if (!next || next.id !== s.id) throw new Error('The new time could not be verified.');
       if (current(c)) { sg.detailRequest++; sg.listRequest++; sg.loading = false; merge(next); sg.verified.set(next.id, next.status_revision); sg.detailErrors.delete(next.id); }
       sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
+      // The panel's When line is painted from the open item; read it back so it shows the time the store kept.
+      if (current(c)) await loadDetail(next.id, true);
     } catch (error) {
       if (current(c)) { sg.detailErrors.set(s.id, error); toast(error.message || 'Could not change the time.'); }
     } finally { sg.busy.delete(key); render(); }
@@ -1247,7 +1249,8 @@ function sgCreateView(options) {
         if (!current(c) || request !== sg.listRequest) return;
         if (responses[1]) state.session = sg.session = coreData(responses[1]);
         const item = responses[0];
-        if (!item || item.review_project_id !== target.projectId || (!options.inline && options.category != null && item.category !== options.category)) throw new Error("The proposal did not match this workspace.");
+        // A queue row names the review project as null in Global scope; compare the two spellings of "none" alike.
+        if (!item || (item.review_project_id ?? null) !== (target.projectId ?? null) || (!options.inline && options.category != null && item.category !== options.category)) throw new Error("The proposal did not match this workspace.");
         sg.projectId = target.projectId;
         sg.items.clear(); sg.order = []; sg.verified.clear();
         merge(item); sg.selected = item.id; sg.verified.set(item.id, item.status_revision);
