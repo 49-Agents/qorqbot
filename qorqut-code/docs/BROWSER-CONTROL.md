@@ -77,8 +77,9 @@ Qorqut's prepared-change/signoff mechanism. The skill respects authorization
 already supplied by the owner and requests missing authority before external acts.
 Concurrent owner/agent workflows still need coordination; command serialization
 does not reserve a browser for a whole conversation. The owner can reserve the Shared browser from the
-dashboard's live view (Take over): until they hand it back, an agent command that acts on a page
-fails with `owner_in_control` before it runs, and read-only commands still work
+dashboard's live view (Take over): until they hand it back, an agent command that acts on a page of it
+fails with `owner_in_control` before it runs, and read-only commands still work; agents on a browser of
+their own are not held
 ([BROWSER-MANAGEMENT.md](BROWSER-MANAGEMENT.md#the-owner-takes-over)).
 
 ## Targeted observations

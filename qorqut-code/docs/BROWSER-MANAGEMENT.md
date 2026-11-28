@@ -208,7 +208,12 @@ something by hand, such as signing in or paying (`qorqut/browser/takeover.py`).
   tells the agent not to retry and to wait for the owner or ask in chat. Commands that only read still run: `tab-list`, `read`,
   `observe`, `snapshot`, `get`, `screenshot`, `console`, `find` with no action or with `text`, and `tab-reference`. A batch
   (`commands`) with one acting command is refused whole, before its first command runs. The check is in `BrowserAccess`
-  (single, batch and delegated-turn commands) for the agents' configured browsers, which are the Shared browser.
+  (single, batch and delegated-turn commands), and it applies only when the target agent's saved browser is the Shared
+  browser (`agent_browsers.uses_shared`, the choice the target file is also held to); an agent on a browser of its own
+  and a managed desktop are not held.
+* Ordubashy's `website_sign_in` `open` (a new tab) and `sign_out` (deleting the site's cookies and storage), and the same
+  sign-out through `settings_set` `website_sign_out`, are refused the same way before anything reaches the browser;
+  `website_sign_in` `status` still answers. The owner's own sign-out in Settings is not held.
 * The state is `owner-control.json` in the Shared browser's state directory (`{"owner_control": true, "since", "tab",
   "last_input"}`, mode 0600), so a restart of the service keeps it.
 * It ends when the owner presses Hand back, or by itself 30 minutes after the owner's last input in a live view (each
@@ -267,25 +272,41 @@ with browser control then signs in to that site itself, without asking, and with
 * **`sign-in-fill <ref> username|password [username]`** (alone, as `command`; refused inside `commands`) puts the saved
   value into the field `ref` of the caller's tab. The service runs `focus <ref>` with `agent-browser`, then connects to the
   session's own tab over DevTools on the loopback port (the tab the session is bound to, as for `captcha`), and, holding the
-  session's command lock, looks at the page's address and focused field in one evaluation. It fills only when the address is
+  session's command lock, makes an isolated world in the page (`Page.createIsolatedWorld`: the page's document with
+  JavaScript globals of its own, so the page's scripts cannot change what the check uses) and looks at the page's address
+  and focused field to choose the saved sign-in. Then one function, in one JavaScript task (`Runtime.callFunctionOn`, the
+  value passed as an argument, never written into the source), checks again and types: it fills only when the address is
   https and its host is the saved site or a subdomain of it (`google.com` covers `accounts.google.com`, never
-  `evilgoogle.com` or `google.com.evil.com`), a password only into an `input type=password`, and a username only into a
-  text, email or telephone input of the page itself (not a frame). The field's text is selected and the value typed with
-  `Input.insertText`, then the field's value length (never the value) is read back. The secret is on no command line, in
-  no file but the store, on no standard output or error, in no log line and in no reply. The reply is
+  `evilgoogle.com` or `google.com.evil.com`; the rule of `saved_sign_ins.matches`), a password only into an enabled,
+  writable `input type=password`, and a username only into a text, email or telephone input of the page itself (not a
+  frame). It selects the field's text, types with `document.execCommand('insertText')` and answers only the field's new
+  length (never the value). No navigation can fall between the check and the typing: one that came earlier removes the
+  world, and the call fails without typing. The secret is on no command line, in no file but the store, on no standard
+  output or error, in no log line and in no reply. The reply is
   `{"filled", "site", "username", "next"}`, or exit 1 with `{"reason"}`: not https, no saved sign-in for this site (a
   mismatching site gives the same answer), several saved for the site (the usernames are named; send the username as the
-  last word), wrong kind of field, a field in a frame, a read-only field, or a field that kept only part of the value.
-* **Agents are blocked from the store.** `bootstrap/preparation.py` (`sign_in_store_guard`) adds
+  last word), wrong kind of field, a field in a frame, a read-only field, a page that changed after the look, or a field
+  that kept only part of the value.
+* **No reply shows a saved password.** `BrowserAccess.worker`, which every agent browser call passes through (native and
+  delegated, MCP and HTTP), reads the store once per call (`saved_sign_ins.redactor`) and replaces every saved password of
+  4 characters or more, as typed and as JSON escapes it, with `[saved password hidden]` in the reply: `stdout` and
+  `stderr` of a command and of each batch result (before they are cut to size), a delegated turn's outcome (before it is
+  stored), an artifact's text (before it is paged) and an error's message. Image data passes unchanged. A store that
+  cannot be read refuses the reply. So `get value`, `eval` or `read` on a filled password field shows the marker, and
+  the agents' instructions say a password field cannot be read back.
+* **Claude Code agents are blocked from opening the store.** `bootstrap/preparation.py` (`sign_in_store_guard`) adds
   `Read(//<store>/**)`, `Edit(//<store>/**)` and `Bash(*private/sign-ins*)` to the `permissions.deny` of both Claude Code
   settings files every agent gets (`.claude/settings.local.json` and `.qorqut/claude-launch-settings.json`, the
   `bypassPermissions` launch file), and the store to Codex's `filesystem` deny list beside `.runtime`. Claude Code
   enforces deny rules in `bypassPermissions` mode as well. Codex binds its deny list only in its scoped permission mode:
   in Full Access (the default) Codex has no filesystem rules at all, so nothing but the instructions keeps it away.
 * **What it does not stop.** Agents run as the same computer user, so file modes keep the passwords from other users,
-  not from software running as the owner. A shell command that reaches the folder without naming it (a glob, a variable,
-  a script) passes the Bash rule; an agent that deliberately reads a filled field back with `eval` sees it. The agents'
-  instructions forbid both; the service does not police page JavaScript.
+  not from software running as the owner. The Claude Code Bash rule matches the command's text, so a shell command that
+  reaches the folder without naming it (`cd private; cat sign-ins/*`, a glob, a variable, a script) passes it, and Codex in
+  Full Access (its default) has no filesystem rules at all: an agent with full computer access could still read the file.
+  The reply redaction matches the password's text, so page script that changes the value before returning it (reversed,
+  encoded) is not caught, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
+  of these.
 * **Matching in Settings.** Each row says "Fills on <site> and its subdomains". The add form says to save `google.com`
   for Gmail or Google, and when the site typed is one whose sign-in page is elsewhere (`gmail.com`, `googlemail.com`,
   `mail.google.com`, `youtube.com`) it says that Google's sign-in page is `accounts.google.com` and offers a button that
