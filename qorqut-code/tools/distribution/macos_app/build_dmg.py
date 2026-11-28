@@ -31,6 +31,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ELECTRON = HERE / 'electron'
 ENTITLEMENTS = HERE / 'entitlements.plist'
+MICROPHONE_USE = 'Qorqbot uses the microphone only when you click the microphone button to dictate a message.'
 MARK = HERE.parents[2] / 'dashboard/css/brand/qorqbot-mark.svg'
 BACKGROUND = HERE / 'dmg-background.svg'
 # The disk image window, in points; the background is rendered at this size and at twice it.
@@ -41,7 +42,7 @@ ARCHIVE_NAME = re.compile(r'^qorqbot-(?P<version>[0-9A-Za-z.+-]+)-macos14-arm64\
 ICON_SIZES = (16, 32, 128, 256, 512)
 # Copied into the staged Electron project; tests, local builds and installed
 # modules are never packaged from the source tree.
-ELECTRON_SOURCES = ('package.json', 'package-lock.json', 'main.js', 'engine.js', 'placement.js', 'preload.js', 'ui')
+ELECTRON_SOURCES = ('package.json', 'package-lock.json', 'main.js', 'engine.js', 'placement.js', 'permissions.js', 'preload.js', 'ui')
 
 
 def run(argv, **kwargs):
@@ -164,6 +165,8 @@ def builder_config(project, work, version, icns, background, payload, identity):
             'LSArchitecturePriority': ['arm64'],
             'CFBundleDisplayName': 'Qorqbot',
             'NSHumanReadableCopyright': 'Copyright 49 Agents LLC. PolyForm Noncommercial License 1.0.0.',
+            # Voice input in the dashboard records from the microphone; macOS shows this when it asks.
+            'NSMicrophoneUsageDescription': MICROPHONE_USE,
         },
     }
     if signed:
@@ -173,7 +176,7 @@ def builder_config(project, work, version, icns, background, payload, identity):
         'productName': 'Qorqbot',
         'electronVersion': electron,
         'directories': {'output': str(work / 'dist'), 'buildResources': str(icns.parent)},
-        'files': ['package.json', 'main.js', 'engine.js', 'placement.js', 'preload.js', 'ui/**/*'],
+        'files': ['package.json', 'main.js', 'engine.js', 'placement.js', 'permissions.js', 'preload.js', 'ui/**/*'],
         'extraMetadata': {'version': version},
         'extraResources': [
             {'from': str(payload), 'to': 'qorqbot-payload'},
