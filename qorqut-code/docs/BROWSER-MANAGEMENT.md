@@ -237,9 +237,20 @@ with browser control then signs in to that site itself, without asking, and with
   `{"filled", "site", "username", "next"}`, or exit 1 with `{"reason"}`: not https, no saved sign-in for this site (a
   mismatching site gives the same answer), several saved for the site (the usernames are named; send the username as the
   last word), wrong kind of field, a field in a frame, a read-only field, or a field that kept only part of the value.
-* **What it does not stop.** Agents run as the same computer user, so file modes keep the passwords from other users, not
-  from a shell the agent runs; and an agent that deliberately reads a filled field back with `eval` sees it. The agents'
+* **Agents are blocked from the store.** `bootstrap/preparation.py` (`sign_in_store_guard`) adds
+  `Read(//<store>/**)`, `Edit(//<store>/**)` and `Bash(*private/sign-ins*)` to the `permissions.deny` of both Claude Code
+  settings files every agent gets (`.claude/settings.local.json` and `.qorqut/claude-launch-settings.json`, the
+  `bypassPermissions` launch file), and the store to Codex's `filesystem` deny list beside `.runtime`. Claude Code
+  enforces deny rules in `bypassPermissions` mode as well. Codex binds its deny list only in its scoped permission mode:
+  in Full Access (the default) Codex has no filesystem rules at all, so nothing but the instructions keeps it away.
+* **What it does not stop.** Agents run as the same computer user, so file modes keep the passwords from other users,
+  not from software running as the owner. A shell command that reaches the folder without naming it (a glob, a variable,
+  a script) passes the Bash rule; an agent that deliberately reads a filled field back with `eval` sees it. The agents'
   instructions forbid both; the service does not police page JavaScript.
+* **Matching in Settings.** Each row says "Fills on <site> and its subdomains". The add form says to save `google.com`
+  for Gmail or Google, and when the site typed is one whose sign-in page is elsewhere (`gmail.com`, `googlemail.com`,
+  `mail.google.com`, `youtube.com`) it says that Google's sign-in page is `accounts.google.com` and offers a button that
+  puts `google.com` in the field; what the owner typed is never changed without that click.
 
 ### Passkeys and security keys
 

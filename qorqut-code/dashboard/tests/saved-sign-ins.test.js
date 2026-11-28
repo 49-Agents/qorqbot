@@ -45,8 +45,29 @@ test('deleting asks once in the row, and an empty or partly unreadable store say
   assert.match(savedSignIns.listHtml(null), /No sign-ins saved yet/);
 });
 
-test('the section says where passwords are kept and that agents never see them', () => {
+test('the section says plainly what protects the passwords and what does not', () => {
   assert.match(savedSignIns.STORED, /on this computer/);
-  assert.match(savedSignIns.STORED, /only your user account can read/);
-  assert.match(savedSignIns.STORED, /agents never see them/);
+  assert.match(savedSignIns.STORED, /a file only your user account can read/);
+  assert.match(savedSignIns.STORED, /Agents are blocked from reading that file/);
+  assert.match(savedSignIns.STORED, /never receive a password in a reply/);
+  assert.match(savedSignIns.STORED, /other software running as your user account could still read it/);
+  assert.doesNotMatch(savedSignIns.STORED, /never see/);
+  assert.match(savedSignIns.GOOGLE_HINT, /Gmail or any Google account, save google\.com/);
+});
+
+test('each row says the sign-in fills on its site and the site\'s subdomains', () => {
+  const html = savedSignIns.listHtml({sign_ins: [{id: 'c'.repeat(32), site: 'google.com', username: 'ada'}]});
+  assert.match(html, /Fills on google\.com and its subdomains/);
+});
+
+test('a site whose sign-in page is on another host is named, with what to save instead; others get no advice', () => {
+  for (const typed of ['gmail.com', 'https://mail.google.com/mail/u/0/', 'www.gmail.com', 'googlemail.com', 'youtube.com']) {
+    const advice = savedSignIns.siteAdvice(typed);
+    assert.ok(advice, typed);
+    assert.equal(advice.suggest, 'google.com');
+    assert.match(advice.message, /accounts\.google\.com/);
+    assert.match(advice.message, /Save google\.com instead/);
+  }
+  assert.match(savedSignIns.siteAdvice('gmail.com').message, /^Gmail signs in on Google’s page, accounts\.google\.com, so a sign-in saved for gmail\.com would never be filled there/);
+  for (const typed of ['google.com', 'accounts.google.com', 'example.com', '', 'not a site', null]) assert.equal(savedSignIns.siteAdvice(typed), null, String(typed));
 });

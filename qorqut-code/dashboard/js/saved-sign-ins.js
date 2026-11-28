@@ -7,7 +7,13 @@
 const savedSignIns = (() => {
   const ROUTE = '/root/sign-ins';
   const INTRO = 'Agents sign in to these websites for you, so they do not have to ask. An agent fills the saved username and password into the site’s own https sign-in page, or a page of one of its subdomains, and never sees the password.';
-  const STORED = 'Passwords are stored on this computer, in files only your user account can read. They are not sent to Qorqbot’s servers, and agents never see them.';
+  const STORED = 'Passwords are stored on this computer, in a file only your user account can read, and never sent to Qorqbot’s servers. Agents are blocked from reading that file and never receive a password in a reply, but other software running as your user account could still read it.';
+  const GOOGLE_HINT = 'For Gmail or any Google account, save google.com.';
+  // Sites whose sign-in page is on another host, so a sign-in saved for them would never be filled. Said, never rewritten.
+  const SIGN_IN_ELSEWHERE = {
+    'gmail.com': ['Gmail', 'accounts.google.com', 'google.com'], 'googlemail.com': ['Gmail', 'accounts.google.com', 'google.com'],
+    'mail.google.com': ['Gmail', 'accounts.google.com', 'google.com'], 'youtube.com': ['YouTube', 'accounts.google.com', 'google.com'],
+  };
   const EMPTY = 'No sign-ins saved yet.';
   const KEEP = 'Leave empty to keep the saved password';
   const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -28,6 +34,14 @@ const savedSignIns = (() => {
     return labels.length > 1 && labels.every(label => LABEL.test(label)) ? host : '';
   }
 
+  // What to tell the owner about the site typed: null, or {message, suggest} when its sign-in page is on another host.
+  function siteAdvice(value) {
+    const site = siteOf(value), known = SIGN_IN_ELSEWHERE[site];
+    if (!known) return null;
+    const [name, page, suggest] = known;
+    return {suggest, message: `${name} signs in on Google’s page, ${page}, so a sign-in saved for ${site} would never be filled there. Save ${suggest} instead.`};
+  }
+
   const oneLine = value => !/[\u0000-\u001f\u007f]/.test(value);
   // What is wrong with the form, as {field: message}; empty when it can be sent. `editing` allows an empty password.
   function check({site, username, password}, editing = false) {
@@ -41,7 +55,7 @@ const savedSignIns = (() => {
   }
 
   const rowHtml = (item, confirming) => `<div class="st-row ssi-row" data-ssi-row="${esc(item.id)}" data-search="${esc(('saved sign-in password login ' + item.site + ' ' + item.username).toLowerCase())}">
-    <div class="st-row-text"><div class="st-label">${esc(item.site)}</div><div class="st-help">${esc(item.username)}</div></div>
+    <div class="st-row-text"><div class="st-label">${esc(item.site)}</div><div class="st-help">${esc(item.username)}</div><div class="st-help ssi-scope">Fills on ${esc(item.site)} and its subdomains</div></div>
     <div class="st-control">${confirming === item.id
       ? `<span class="st-help">Delete this sign-in?</span><button type="button" class="quiet danger" data-ssi-action="confirm-delete" data-ssi-id="${esc(item.id)}">Delete</button><button type="button" class="quiet" data-ssi-action="cancel-delete">Keep</button>`
       : `<button type="button" class="quiet" data-ssi-action="edit" data-ssi-id="${esc(item.id)}">Edit</button><button type="button" class="quiet" data-ssi-action="delete" data-ssi-id="${esc(item.id)}">Delete</button>`}</div></div>`;
@@ -54,7 +68,7 @@ const savedSignIns = (() => {
   }
 
   const formHtml = item => `<form class="ssi-form" data-ssi-form autocomplete="off" novalidate>
-    <label class="ssi-field"><span class="st-label">Website</span><input class="inp" name="site" placeholder="google.com" spellcheck="false" autocapitalize="off" value="${esc(item ? item.site : '')}"><span class="ssi-hint st-help" data-ssi-error="site"></span></label>
+    <label class="ssi-field"><span class="st-label">Website</span><input class="inp" name="site" placeholder="google.com" spellcheck="false" autocapitalize="off" value="${esc(item ? item.site : '')}"><span class="st-help">${GOOGLE_HINT}</span><span class="st-help ssi-advice" data-ssi-advice role="status"></span><span class="ssi-hint st-help" data-ssi-error="site"></span></label>
     <label class="ssi-field"><span class="st-label">Username or email</span><input class="inp" name="username" spellcheck="false" autocapitalize="off" autocomplete="off" value="${esc(item ? item.username : '')}"><span class="ssi-hint st-help" data-ssi-error="username"></span></label>
     <label class="ssi-field"><span class="st-label">Password</span><span class="ssi-secret"><input class="inp" name="password" type="password" autocomplete="new-password" spellcheck="false" placeholder="${item ? esc(KEEP) : ''}"><button type="button" class="quiet" data-ssi-action="toggle" aria-pressed="false">Show</button></span><span class="ssi-hint st-help" data-ssi-error="password"></span></label>
     <div class="ssi-buttons"><button type="submit" class="ef-btn ef-save" data-ssi-action="save">${item ? 'Save changes' : 'Save sign-in'}</button><button type="button" class="quiet" data-ssi-action="cancel">Cancel</button></div>
@@ -91,6 +105,7 @@ const savedSignIns = (() => {
       confirming = null;
       editor.innerHTML = formHtml(item);
       paint();
+      advise();
       editor.querySelector(item ? 'input[name="password"]' : 'input[name="site"]')?.focus();
     }
     function closeEditor() { editing = null; editor.innerHTML = ''; paint(); }
@@ -126,12 +141,23 @@ const savedSignIns = (() => {
       busy = false;
     }
     container.addEventListener('submit', event => { event.preventDefault(); void submit(); });
+    // Advice on the site as it is typed: shown beside the field with a button, and the field is changed only by that button.
+    function advise() {
+      const form = editor.querySelector('[data-ssi-form]'), slot = form && form.querySelector('[data-ssi-advice]');
+      if (!slot) return;
+      const advice = siteAdvice(form.site.value);
+      slot.innerHTML = advice ? `${esc(advice.message)} <button type="button" class="quiet" data-ssi-action="use-site" data-ssi-site="${esc(advice.suggest)}">Use ${esc(advice.suggest)}</button>` : '';
+    }
+    container.addEventListener('input', event => { if (event.target.name === 'site') advise(); });
     container.addEventListener('click', async event => {
       const button = event.target.closest('[data-ssi-action]');
       if (!button) return;
       const action = button.dataset.ssiAction, id = button.dataset.ssiId;
       const item = view && view.sign_ins && view.sign_ins.find(entry => entry.id === id);
-      if (action === 'add') openEditor(null);
+      if (action === 'use-site') {
+        const form = editor.querySelector('[data-ssi-form]');
+        if (form) { form.site.value = button.dataset.ssiSite; advise(); form.site.focus(); }
+      } else if (action === 'add') openEditor(null);
       else if (action === 'edit' && item) openEditor(item);
       else if (action === 'cancel') closeEditor();
       else if (action === 'retry') { failed = false; view = null; paint(); await refresh(); }
@@ -155,6 +181,6 @@ const savedSignIns = (() => {
     return {refresh};
   }
 
-  return {siteOf, check, listHtml, mount, INTRO, STORED};
+  return {siteOf, siteAdvice, check, listHtml, mount, INTRO, STORED, GOOGLE_HINT};
 })();
 if (typeof module !== 'undefined') module.exports = savedSignIns;

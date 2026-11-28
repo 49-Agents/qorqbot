@@ -465,7 +465,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     # when starting outside the prepared terminal.
     local["permissions"]["allow"] += ["Bash", "Edit", "Write", "Agent"]
     local["permissions"]["deny"] = []
-    local["permissions"]["deny"] = [*local["permissions"]["deny"], *connector_gate_guard(workspace)]
+    local["permissions"]["deny"] = [*local["permissions"]["deny"], *connector_gate_guard(workspace),
+                                    *sign_in_store_guard(resolver.paths)]
     if capture_transcripts:
         snapshot_command = shlex.join(helper('qorqut.bootstrap.transcript_snapshot', '--registration', str(registration_path)))
         for event in ("Stop", "SessionEnd"):
@@ -486,7 +487,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     codex_lifecycle = codex_entry + ' lifecycle'
     codex_config, codex_hooks = configuration(workspace=workspace, endpoint=endpoint,
         header_command=header_command, command=codex_command, snapshot_command=codex_lifecycle, mcp_command=mcp_command,
-        protected=protected, read_denied=[resolver.paths.runtime, workspace / ".qorqut/credential"],
+        protected=protected, read_denied=[resolver.paths.runtime, workspace / ".qorqut/credential", sign_in_store(resolver.paths)],
         write_roots=code_roots, delegate_operations=delegate_operations,
         external_servers=codex_servers, preserved_servers=preserved_codex, permission_mode=codex_permission_mode or "scoped",
         model_default=model_default)
@@ -582,7 +583,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     # outranks the owner's own Claude settings for that launch only and changes none of them.
     from qorqut.managed_runtime.clients import CLAUDE_MEMORY_SETTING
     claude_permissions = {"defaultMode": "bypassPermissions",
-                          "deny": [*DENIED_CLAUDE_TOOLS, *(ORDUBASHY_DENIED_CLAUDE_TOOLS if ordubashy else ())]}
+                          "deny": [*DENIED_CLAUDE_TOOLS, *(ORDUBASHY_DENIED_CLAUDE_TOOLS if ordubashy else ()),
+                                   *sign_in_store_guard(resolver.paths)]}
     files[".qorqut/claude-launch-settings.json"] = _bytes({"permissions": claude_permissions, **CLAUDE_MEMORY_SETTING})
     if terminal:
         # The prepared shell exists only while terminals are the mode, so a managed projection (and its hash) is untouched.
@@ -669,6 +671,20 @@ def connector_gate_guard(workspace: Path) -> list[str]:
     """Keep an agent from editing away its own approval hook. Every terminal open also rewrites these files."""
     files = (workspace / ".claude/settings.json", workspace / ".claude/settings.local.json", workspace / ".qorqut/activity-hook.py")
     return [*(f"Edit({_absolute_rule(path)})" for path in files), "Bash(*.claude/settings*)", "Bash(*.qorqut/activity-hook*)"]
+
+
+def sign_in_store(paths) -> Path:
+    """The owner's saved website sign-ins (``qorqut.saved_sign_ins``): passwords an agent must never read."""
+    from qorqut.saved_sign_ins import Store
+    return Store(paths.instance_root).path
+
+
+def sign_in_store_guard(paths) -> list[str]:
+    """Claude Code deny rules that keep an agent's own tools away from the saved sign-ins. Read and Edit rules bind Claude's
+    file tools; the Bash rule refuses any shell command that names the folder. A shell command that reaches it without
+    naming it is not caught: the agent runs as the owner's user, so this blocks the obvious ways, not every way."""
+    store = sign_in_store(paths)
+    return [f"Read({_absolute_rule(store)}/**)", f"Edit({_absolute_rule(store)}/**)", f"Bash(*{store.parent.name}/{store.name}*)"]
 
 
 def _write_file(path: Path, data: bytes, *, private=False, executable=False) -> None:

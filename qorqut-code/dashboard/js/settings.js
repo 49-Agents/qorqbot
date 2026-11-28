@@ -82,7 +82,7 @@ async function renderSettings(c) {
     about: settingsGroup('About', '<div class="st-rows" data-about><p class="st-help">Loading…</p></div>') +
       settingsGroup('Privacy', `<p class="st-label">Private by design. Your work stays on this computer.</p>
         <p class="st-help">Qorqbot’s servers know only your sign-in email, whether you use it for personal or work, and a daily check that it is running. Never your conversations, files, records or what your agents do.</p>
-        <ul class="st-help"><li>You sign in on each service’s own page, save a sign-in under Saved sign-ins for the agents to use, or give Ordubashy the password when it asks so it can sign in for you. Saved passwords stay on this computer, readable by your user account only, and agents never see them. Qorqbot’s servers never see your passwords; website sessions stay in your agents’ private browsers on this computer.</li>
+        <ul class="st-help"><li>You sign in on each service’s own page, save a sign-in under Saved sign-ins for the agents to use, or give Ordubashy the password when it asks so it can sign in for you. Saved passwords stay on this computer in a file only your user account can read; agents are blocked from reading it and never receive a password, though other software running as your user could still read it. Qorqbot’s servers never see your passwords; website sessions stay in your agents’ private browsers on this computer.</li>
           <li>Every connection is optional, and you can turn it off at any time.</li>
           <li>What you ask your agents goes to Claude or Codex under your own account, the same as when you use them directly.</li></ul>`,
         'privacy data collect tracking passwords private local'),

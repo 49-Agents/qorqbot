@@ -93,6 +93,8 @@ ul.st-help { padding-left: 18px; }
 .ssi-secret .inp { flex: 1; min-width: 0; }
 .ssi-hint:empty { display: none; }
 .ssi-hint, .ssi-error { color: var(--danger) !important; }
-.ssi-error:empty { display: none; }
+.ssi-error:empty, .ssi-advice:empty { display: none; }
+.ssi-advice { color: var(--fg) !important; }
+.ssi-advice button { margin-left: 6px; }
 .ssi-buttons { display: flex; gap: 8px; align-items: center; }
 .ssi-row .st-control button.danger { color: var(--danger); border-color: var(--danger); }
