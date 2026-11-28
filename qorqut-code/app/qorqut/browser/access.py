@@ -154,6 +154,7 @@ class BrowserAccess:
         if not isinstance(command, list) or not command or any(not isinstance(item, str) for item in command):
             raise DomainError("validation_error", "command must be a non-empty list of strings")
         run = self._runner(actor, command)
+        self._owner_gate(browser_key, [command])
         workspace = self._artifact_root(actor.principal.id, handle)
         owner = self._browser_owner(actor, browser_key)
         before = self._artifact_state(workspace)
@@ -201,6 +202,7 @@ class BrowserAccess:
                 browser.validate_arguments(command)
             except browser.BrowserError as exc:
                 raise DomainError("validation_error", f"commands[{index}]: {exc}") from exc
+        self._owner_gate(browser_key, commands)
         workspace = self._artifact_root(actor.principal.id, handle)
         owner = self._browser_owner(actor, browser_key)
         before = self._artifact_state(workspace)
@@ -507,6 +509,13 @@ class BrowserAccess:
             return self._turn_command(actor, body, turn_id=turn_id, lease_id=lease_id, requester=requester,
                 generation=generation, browser_key=browser_key, owner_id=assignment_id)
 
+    def _owner_gate(self, browser_key, commands):
+        """While the owner has taken over the Shared browser (``takeover``), a command that acts on a page is refused before
+        anything runs; one that only reads goes on. Only the agents' configured browsers are the Shared browser."""
+        if browser_key.startswith("configured:"):
+            from . import takeover
+            takeover.refuse_unless_free(self.runtime.paths, commands)
+
     @contextmanager
     def _managed_use(self, browser_key):
         """Shared hold of a registered agent browser's use lock for one command, so a manager's restart or stop is refused
@@ -534,6 +543,7 @@ class BrowserAccess:
         if not isinstance(command, list) or not command or any(not isinstance(item, str) for item in command):
             raise DomainError("validation_error", "command must be a non-empty list of strings")
         run = self._runner(actor, command)
+        self._owner_gate(browser_key, [command])
         with self.runtime.database.transaction(operation="browser.turn.intent") as uow:
             intent, fresh = self.turns.begin_action(uow, turn_id, parent_principal_id=actor.principal.id,
                 requester_id=requester, generation=generation, lease_id=lease_id,

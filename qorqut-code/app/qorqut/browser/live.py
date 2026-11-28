@@ -47,6 +47,11 @@ MIN_WIDTH, MAX_WIDTH = 200, 8192 # The picture width the dashboard may ask for, 
 ORDER_WAIT = 1.0                 # Seconds an input batch waits for the ones numbered before it; then it goes on without them.
 WATCH_MARK_EVERY = 60            # Seconds between renewals of an open view's "watched" mark; far below the idle limit.
 MAX_EVENTS, MAX_TEXT, MAX_KEY = 64, 10000, 64
+# The size the watched page is given, in its CSS pixels: the dashboard's stage, within these bounds. Below the minimum a
+# page lays out for a phone or hides its buttons; the dashboard then draws the picture smaller instead.
+PAGE_MIN, PAGE_MAX = (800, 600), (3840, 2400)
+NAVIGATION = {"back", "forward", "reload"}
+FIT_WAIT_LOOKS, FIT_WAIT_EVERY = 20, 0.025     # up to half a second for a resized page to take its size
 MAX_VIEWS_PER_AGENT, MAX_VIEWS = 4, 16    # Each view holds a DevTools connection, a server thread and a screencast.
 MOUSE = {"move": "mouseMoved", "down": "mousePressed", "up": "mouseReleased"}
 BUTTONS = {"none", "left", "middle", "right"}
@@ -186,7 +191,8 @@ def _connect(port_, tab_id):
 class View:
     """One open stream of one tab. ``next`` is called by the stream's own thread; ``send`` by any request thread."""
 
-    def __init__(self, agent_id, port_, tab_id, *, marks=None, width=None, connect=_connect, clock=time.monotonic):
+    def __init__(self, agent_id, port_, tab_id, *, marks=None, width=None, page=None, connect=_connect, clock=time.monotonic,
+                 fit=None):
         self.agent_id, self.tab_id, self.id = agent_id, tab_id, str(uuid.uuid4())
         width = picture_width(width)
         with _lock:     # The slot is taken before the connection is made, so concurrent requests cannot all pass the check.
@@ -201,6 +207,7 @@ class View:
         self._turn, self._order = threading.Condition(), 1      # the number of the next input batch to apply
         self._clock, self._calls, self._write = clock, 0, threading.Lock()
         self._marks, self._marked_at = marks, None
+        self._port, self._fit, self._page, self._window = port_, fit or fit_window, None, None
         try:
             self._socket = connect(port_, tab_id)
         except Exception as error:
@@ -210,6 +217,7 @@ class View:
         try:
             self._call("Page.bringToFront")
             self._call("Emulation.setFocusEmulationEnabled", {"enabled": True})     # stays drawn and focused when sent back
+            self.resize(page, restart=False)      # before the first picture, so that one already has the new size
             self._call("Page.startScreencast", self._screencast())
         except Closed as error:
             self.close()
@@ -256,12 +264,39 @@ class View:
         """Whether the dashboard still has to confirm earlier pictures before another is sent to it."""
         return self._paced and self._number - self._confirmed >= IN_FLIGHT and now - self._sent_at < CONFIRM_WAIT
 
-    def confirm(self, number, width=None):
+    def resize(self, page, restart=True):
+        """Give the watched page this size (``page_size``), by sizing the window its tab is in. The window gets its own size
+        back when the last view of it closes. A size that cannot be set leaves the page as it was: the dashboard still fits
+        the picture to the stage. A page that stands still sends no picture of itself at its new size, and the dashboard
+        maps the pointer by the size of the last picture, so the pictures start again (``restart``)."""
+        page = page_size(page)
+        if page is None or page == self._page:
+            return
+        try:
+            window = self._fit(self._port, self.tab_id, *page)
+        except Exception:
+            return
+        self._page = page
+        if window is not None and self._window is None:
+            self._window = window
+            _hold_window(window, self.id)
+        if restart:
+            self._call("Page.stopScreencast")
+            self._call("Page.startScreencast", self._screencast())
+
+    def confirm(self, number, width=None, page=None):
         """The dashboard has received picture ``number`` and every one before it, and draws the picture ``width`` wide (given
-        only when that changed). Chrome takes a new width only with a new screencast; it then sends the page afresh."""
+        only when that changed). Chrome takes a new width only with a new screencast; it then sends the page afresh.
+        ``page`` is the stage's new size in CSS pixels, for the page itself (``resize``)."""
         if isinstance(number, bool) or not isinstance(number, int) or number < 0:
             raise DomainError("validation_error", "Browser picture number is invalid")
         width = picture_width(width)
+        page = page_size(page)
+        if page is not None:
+            try:
+                self.resize(page, restart=width is None or width == self._width)    # a new width restarts them below
+            except Closed as error:
+                raise DomainError("browser_not_ready", "This tab is closed") from error
         self._paced = True
         self._confirmed = max(self._confirmed, min(number, self._number))
         if width is not None and width != self._width:
@@ -344,6 +379,9 @@ class View:
             self._socket.close()      # Chrome ends the screencast with the connection
         except Exception:
             pass
+        window, self._window = getattr(self, "_window", None), None
+        if window is not None:
+            _release_window(window, self.id, self._port)
 
 
 def view(agent_id, view_id):
@@ -355,12 +393,12 @@ def view(agent_id, view_id):
     return found
 
 
-def open_view(runtime, agent_id, tab_id, width=None):
+def open_view(runtime, agent_id, tab_id, width=None, page=None):
     """Open a view of one listed tab, its picture no wider than ``width`` when the dashboard gave one. A tab that was
     unloaded for idleness gets its page back first, without waiting for it, so the owner sees it load. When that fails the
     view shows the unloaded tab's own page, whose link does the same."""
     from . import idle_tabs, sign_in
-    width = picture_width(width)
+    width, page = picture_width(width), page_size(page)
     port_ = port(runtime, agent_id)
     listed = [tab for tab in tabs(port_) if tab["id"] == tab_id]
     if not listed:
@@ -370,4 +408,175 @@ def open_view(runtime, agent_id, tab_id, width=None):
             idle_tabs.wake(port_, tab_id, 0)
         except Exception:
             pass
-    return View(agent_id, port_, tab_id, marks=sign_in._state(runtime) / idle_tabs.WATCHED, width=width), port_
+    return View(agent_id, port_, tab_id, marks=sign_in._state(runtime) / idle_tabs.WATCHED, width=width, page=page), port_
+
+
+def page_size(value):
+    """The size the dashboard asks the page to have, ``[width, height]`` in CSS pixels, as a ``(width, height)`` within
+    ``PAGE_MIN`` and ``PAGE_MAX``; None when it asked for none. A stage smaller than the minimum gets the minimum: the
+    dashboard then draws the picture smaller, never cut off."""
+    if value is None:
+        return None
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or any(isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= 32768 for item in value)):
+        raise DomainError("validation_error", "Browser page size is invalid")
+    return tuple(min(max(item, low), high) for item, low, high in zip(value, PAGE_MIN, PAGE_MAX))
+
+
+# The windows whose size a view changed: window id -> {"bounds": its size before, "views": the views that hold it}.
+_windows = {}
+
+
+def _hold_window(window, view_id):
+    window_id, bounds = window
+    with _lock:
+        _windows.setdefault(window_id, {"bounds": bounds, "views": set()})["views"].add(view_id)
+
+
+def _release_window(window, view_id, port_, *, connect=None):
+    """The view ``view_id`` no longer needs its window's size; the last one to go gives the window its size back, so the
+    agents' pages and screenshots are as they were before the owner watched."""
+    window_id, _ = window
+    with _lock:
+        held = _windows.get(window_id)
+        if held is None:
+            return
+        held["views"].discard(view_id)
+        if held["views"]:
+            return
+        del _windows[window_id]
+    try:
+        _on_tab(port_, None, lambda call: call("Browser.setWindowBounds", {"windowId": window_id, "bounds": held["bounds"]}),
+                connect=connect or _browser_connect)
+    except Exception:
+        pass
+
+
+def _browser_connect(port_, _tab=None):
+    """A DevTools connection to the browser itself (not to one tab), for what concerns windows and tabs as a whole."""
+    from websockets.sync.client import connect
+    from .sign_in import _get_json
+    address = _get_json(port_, "/json/version").get("webSocketDebuggerUrl", "")
+    if not isinstance(address, str) or not address.startswith(f"ws://127.0.0.1:{port_}/devtools/browser/"):
+        raise OSError("The browser gave no DevTools address")
+    return connect(address, proxy=None, max_size=None, open_timeout=5, close_timeout=2)
+
+
+def _on_tab(port_, tab_id, work, *, connect=_connect):
+    """Run ``work(call)`` on a connection of its own to the tab (or the browser, with ``_browser_connect``), where
+    ``call(method, params)`` waits for the answer. A view's own connection is read by its stream, so it cannot wait for one."""
+    from .idle_tabs import _call
+    socket, numbers = connect(port_, tab_id), iter(range(1, 1000))
+    try:
+        return work(lambda method, params=None: _call(socket, next(numbers), method, params))
+    finally:
+        try:
+            socket.close()
+        except Exception:
+            pass
+
+
+def fit_window(port_, tab_id, width, height, *, connect=_connect):
+    """Size the window of tab ``tab_id`` so that its page is ``width`` x ``height`` CSS pixels, and return ``(window id,
+    the window's bounds before)``. A headless window still counts room for a toolbar it does not draw, so the window is
+    made larger than the page by what it has now beyond its page."""
+    def work(call):
+        found = call("Browser.getWindowForTarget")
+        window_id, bounds = found["windowId"], found["bounds"]
+        viewport = call("Page.getLayoutMetrics").get("cssLayoutViewport") or {}
+        extra_width = max(0, bounds.get("width", 0) - int(viewport.get("clientWidth") or bounds.get("width", 0)))
+        extra_height = max(0, bounds.get("height", 0) - int(viewport.get("clientHeight") or bounds.get("height", 0)))
+        if bounds.get("windowState", "normal") != "normal":
+            call("Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": "normal"}})
+        call("Browser.setWindowBounds", {"windowId": window_id,
+                                         "bounds": {"width": width + extra_width, "height": height + extra_height}})
+        for _ in range(FIT_WAIT_LOOKS):         # the page takes its new size a moment later; the next picture must have it
+            viewport = call("Page.getLayoutMetrics").get("cssLayoutViewport") or {}
+            if (viewport.get("clientWidth"), viewport.get("clientHeight")) == (width, height):
+                break
+            time.sleep(FIT_WAIT_EVERY)
+        before = {key: bounds[key] for key in ("left", "top", "width", "height") if key in bounds}
+        return window_id, before
+    return _on_tab(port_, tab_id, work, connect=connect)
+
+
+def _listed(port_, tab_id):
+    if not isinstance(tab_id, str) or not TAB_ID.fullmatch(tab_id):
+        raise DomainError("validation_error", "Browser tab is invalid")
+    if tab_id not in [tab["id"] for tab in tabs(port_)]:
+        raise DomainError("not_found", "This tab is closed")
+
+
+def navigate(runtime, agent_id, tab_id, action, *, connect=_connect):
+    """The owner's Back, Forward or Reload on one tab. Back and Forward at the end of the tab's history do nothing."""
+    if not isinstance(action, str) or action not in NAVIGATION:
+        raise DomainError("validation_error", "Browser navigation must be back, forward or reload")
+    port_ = port(runtime, agent_id)
+    _listed(port_, tab_id)
+
+    def work(call):
+        if action == "reload":
+            call("Page.reload")
+            return {"moved": True}
+        history = call("Page.getNavigationHistory")
+        entries, index = history.get("entries") or [], history.get("currentIndex", 0)
+        target = index - 1 if action == "back" else index + 1
+        if not 0 <= target < len(entries):
+            return {"moved": False}
+        call("Page.navigateToHistoryEntry", {"entryId": entries[target]["id"]})
+        return {"moved": True}
+    try:
+        return {"tab": tab_id, "action": action, **_on_tab(port_, tab_id, work, connect=connect)}
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise DomainError("browser_not_ready", "This tab did not answer. It may have been closed.") from error
+
+
+def close_tab(runtime, agent_id, tab_id, *, connect=_browser_connect):
+    """Close one tab of the browser for good, as closing it in Chrome does. The agent that used it is told ``tab_gone``
+    at its next command and opens another."""
+    port_ = port(runtime, agent_id)
+    _listed(port_, tab_id)
+    try:
+        result = _on_tab(port_, None, lambda call: call("Target.closeTarget", {"targetId": tab_id}), connect=connect)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise DomainError("browser_not_ready", "The browser did not close this tab.") from error
+    if result.get("success") is False:
+        raise DomainError("browser_not_ready", "The browser did not close this tab.")
+    return {"tab": tab_id, "closed": True}
+
+
+def owners(runtime):
+    """``{tab id: agent name}`` for the tabs an agent's browser session is bound to. Each command an agent runs uses a
+    session folder ``browser-turns/<agent>/<handle>/work/browser/<session>``, and ``agent-browser`` keeps the tab the
+    session is bound to in ``<session>.target`` (``idle_tabs``). A tab nobody's session holds (one the owner or a website
+    opened) is not listed."""
+    from . import idle_tabs, setup
+    try:
+        _, agents = setup.targets(runtime)
+    except Exception:
+        return {}
+    root, places, found = runtime.paths.runtime / "browser-turns", idle_tabs.session_directories(), {}
+    for agent in agents:
+        try:
+            sessions = {path.name for path in (root / agent["agent_id"]).glob("*/work/browser/qorqut-*")}
+        except OSError:
+            continue
+        for session in sessions:
+            for place in places:
+                path = place / f"{session}.target"
+                tab = idle_tabs._bound_tab(path)
+                if tab is None:
+                    continue
+                try:
+                    at = path.stat().st_mtime
+                except OSError:
+                    continue
+                if tab not in found or found[tab][0] < at:
+                    found[tab] = (at, agent["name"])
+    return {tab: name for tab, (_, name) in found.items()}
+
+
+def labelled(runtime, listed):
+    """The tabs as ``tabs`` lists them, each with the ``agent`` whose session uses it, when one does."""
+    names = owners(runtime)
+    return [{**tab, **({"agent": names[tab["id"]]} if tab["id"] in names else {})} for tab in listed]

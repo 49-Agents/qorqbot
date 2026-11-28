@@ -1149,9 +1149,12 @@ class HTTPAPI:
             raise DomainError("forbidden", "Only the installation owner can watch an agent's browser")
         if request.headers.get("sec-fetch-site") not in (None, "same-origin"):      # as the change feed: only this dashboard
             raise DomainError("csrf_required", "The live browser view must originate in this dashboard")
+        from qorqut.browser import takeover
+        paths = self.runtime.paths
         if not tail and request.method == "GET":
             def listing():
-                return {"agent_id": agent_id, "tabs": live.tabs(live.port(self.runtime, agent_id))}
+                listed = live.tabs(live.port(self.runtime, agent_id))
+                return {"agent_id": agent_id, "tabs": live.labelled(self.runtime, listed), "control": takeover.state(paths)}
             result = response(OperationResult.ok(await anyio.to_thread.run_sync(listing), request_id=request_id))
             result.headers["Cache-Control"] = "private, no-store"
             return result
@@ -1159,19 +1162,57 @@ class HTTPAPI:
             body = await read_json(request, limit=262144)
             checked_fields(body, {"view", "events", "order"}, {"view", "events"})
             await anyio.to_thread.run_sync(live.view(agent_id, body["view"]).send, body["events"], body.get("order"))
+            await anyio.to_thread.run_sync(takeover.renew, paths)     # the owner's input keeps a take-over from expiring
             return response(OperationResult.ok({}, request_id=request_id))
         if tail == ["received"] and request.method == "POST":
             body = await read_json(request, limit=4096)
-            checked_fields(body, {"view", "picture", "width"}, {"view", "picture"})
+            checked_fields(body, {"view", "picture", "width", "page"}, {"view", "picture"})
             view = live.view(agent_id, body["view"])
-            if body.get("width") is None:
+            if body.get("width") is None and body.get("page") is None:
                 view.confirm(body["picture"])       # only notes a number: no thread to wait for, many times a second
             else:
-                await anyio.to_thread.run_sync(view.confirm, body["picture"], body["width"])
+                await anyio.to_thread.run_sync(view.confirm, body["picture"], body.get("width"), body.get("page"))
             return response(OperationResult.ok({}, request_id=request_id))
+        if tail == ["navigate"] and request.method == "POST":
+            # The owner's Back, Forward and Reload of one tab.
+            body = await read_json(request, limit=4096)
+            checked_fields(body, {"tab", "action"}, {"tab", "action"})
+            data = await anyio.to_thread.run_sync(live.navigate, self.runtime, agent_id, body["tab"], body["action"])
+            return response(OperationResult.ok(data, request_id=request_id))
+        if tail == ["close-tab"] and request.method == "POST":
+            # Closes the tab in Chrome itself, not only the view of it.
+            body = await read_json(request, limit=4096)
+            checked_fields(body, {"tab"}, {"tab"})
+            data = await anyio.to_thread.run_sync(live.close_tab, self.runtime, agent_id, body["tab"])
+            return response(OperationResult.ok(data, request_id=request_id))
+        if tail == ["control"] and request.method == "POST":
+            # Take over the Shared browser (agents may only read its pages) or hand it back (``qorqut.browser.takeover``).
+            body = await read_json(request, limit=4096)
+            checked_fields(body, {"action", "tab"}, {"action"})
+            action, tab = body["action"], body.get("tab")
+            if not isinstance(action, str) or action not in {"take", "hand_back"}:
+                raise DomainError("validation_error", "Browser control action must be take or hand_back",
+                                  field_errors={"action": "take or hand_back"})
+            if tab is not None and (not isinstance(tab, str) or not live.TAB_ID.fullmatch(tab)):
+                raise DomainError("validation_error", "Browser tab is invalid", field_errors={"tab": "invalid"})
+
+            def control():
+                if action == "hand_back":
+                    takeover.hand_back(paths)
+                    return {"control": None}
+                live.port(self.runtime, agent_id)        # only for an agent that uses the browser
+                return {"control": takeover.take(paths, tab)}
+            return response(OperationResult.ok(await anyio.to_thread.run_sync(control), request_id=request_id))
         if tail != ["stream"] or request.method != "GET":
             raise DomainError("not_found", "Live browser endpoint is not registered")
         tab, width = request.query_params.get("tab"), request.query_params.get("width")
+        page = None
+        if request.query_params.get("page") is not None:
+            # The stage's size in CSS pixels, "<width>x<height>": the page is given that size (``live.page_size``).
+            size = request.query_params["page"].split("x")
+            if len(size) != 2 or not all(item.isascii() and item.isdecimal() and len(item) <= 5 for item in size):
+                raise DomainError("validation_error", "Browser page size is invalid")
+            page = [int(item) for item in size]
 
         def event(name, data):
             return f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
@@ -1179,13 +1220,13 @@ class HTTPAPI:
         async def events():
             # Its own limiter: this holds one thread for the stream's whole life (see the change feed above).
             limiter = anyio.CapacityLimiter(1)
-            listed, checked_at, sent_at = None, 0.0, time.monotonic()
+            listed, checked_at, sent_at, controlled = None, 0.0, time.monotonic(), None
             # Opened here, not before the response: a generator that never starts never runs its ``finally``, so a request
             # cancelled between the two leaked the view. Shielded, so the view that was opened is always the one closed below.
             view, refusal = None, None
             with anyio.CancelScope(shield=True):
                 try:
-                    view, port = await anyio.to_thread.run_sync(live.open_view, self.runtime, agent_id, tab, width)
+                    view, port = await anyio.to_thread.run_sync(live.open_view, self.runtime, agent_id, tab, width, page)
                 except DomainError as error:
                     refusal = error
             if refusal is not None:
@@ -1197,9 +1238,13 @@ class HTTPAPI:
                     if time.monotonic() - checked_at >= 2:
                         current = await anyio.to_thread.run_sync(live.tabs, port)
                         checked_at = time.monotonic()
+                        control = await anyio.to_thread.run_sync(takeover.state, paths)
                         if current != listed:
                             listed = current
-                            yield event("tabs", current)
+                            yield event("tabs", await anyio.to_thread.run_sync(live.labelled, self.runtime, current))
+                        if (control is None) != (controlled is None):
+                            yield event("control", control or {"owner_control": False})
+                        controlled = control
                         if tab not in [item["id"] for item in current]:
                             break
                     picture = await anyio.to_thread.run_sync(view.next, 0.5, limiter=limiter)
