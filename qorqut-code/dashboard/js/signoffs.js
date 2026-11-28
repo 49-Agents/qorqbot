@@ -1777,10 +1777,11 @@ function sgChatMount(ref, host, options = {}) {
     observer.observe(host);
   });
   const focusOpen = () => void Promise.resolve(window.sgAttentionNavigate?.(slug || null, ref.id)).catch(() => {});
-  // A click on a compact card, away from its choices and buttons, opens the whole Signoff in Focus.
+  // A click on a card, compact or full (an email, a message, a draft review), away from its choices, buttons and editable
+  // fields, opens the whole Signoff in Focus.
   const openInFocus = event => {
-    const card = event.target.closest('.sg-row.sg-compact');
-    if (!card || !host.contains(card) || event.target.closest('.sg-choices, .sg-detail-footer, textarea, input, select, a, label, button:not(.sg-rowhead)')) return;
+    const card = event.target.closest('.sg-row');
+    if (!card || !host.contains(card) || event.target.closest('.sg-choices, .sg-detail-footer, textarea, input, select, a, label, [contenteditable]:not([contenteditable="false"]), .sg-message-editor, button:not(.sg-rowhead)')) return;
     if (String(window.getSelection?.() || '').trim()) return;
     event.preventDefault(); focusOpen();
   };

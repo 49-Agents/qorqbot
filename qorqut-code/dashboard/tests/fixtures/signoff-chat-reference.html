@@ -68,7 +68,14 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
   out.effectsCollapsed = Object.keys(items).map(id => !!(q(id, '.sg-effects') && q(id, '.sg-effects').offsetParent));
   // Edit the full email directly; no disclosure is needed.
   out.noEditButton = !q('long', '[data-sg="edit-message"]');
+  // A full card (an email) opens its Signoff in Focus on a click outside its editable text, as a compact card does.
+  let opened = focusOpened.length; q('long', '.sg-rowtitle').click(); await wait(50);
+  out.fullCardOpensFocus = focusOpened.slice(opened).includes('long');
+  opened = focusOpened.length; q('long', '.sg-preview').click(); await wait(50);
+  out.fullCardBodyOpensFocus = focusOpened.slice(opened).includes('long');
+  opened = focusOpened.length;
   q('long', '[data-sg-edit-field="body"]').focus(); q('long', '[data-sg-edit-field="body"]').click(); await wait(100);
+  out.editorClickStaysInChat = focusOpened.length === opened;
   out.editStatus = q('long', '.sg-chat-status').textContent;
   const saveButton = q('long', '[data-sg="save-message"]'), cancelButton = q('long', '[data-sg="cancel-message"]');
   out.cancelLabel = cancelButton.textContent;
