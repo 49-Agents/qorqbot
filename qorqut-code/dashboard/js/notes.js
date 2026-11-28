@@ -58,15 +58,23 @@ const NT_ICO_PINOFF = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor
 
 // ---- helpers
 const ntWords = c => { const s = String(c || "").trim(); return s ? s.split(/\s+/).length : 0; };
-// first non-blank content line, task marker/bold-token stripped (jrPreview has no task lines to strip)
-function ntPreview(content) {
-  const lines = String(content || "").split("\n");
-  for (const raw of lines) {
-    if (!raw.trim()) continue;
-    const d = ntParseRaw(raw).display.trim();
-    if (d) return d;
-  }
-  return "";
+// the list's short date: relativeTime without its " ago" ("3h", "2d", "Nov 17")
+const ntShortTime = iso => { const t = relativeTime(iso); return t === "just now" ? "now" : t.replace(/ ago$/, ""); };
+// month bucket of an instant in the installation zone: "This month", "October", "December 2025"
+function ntMonthLabel(iso) {
+  const t = Date.parse(iso || ""); if (isNaN(t)) return "Earlier";
+  const parts = at => Object.fromEntries(new Intl.DateTimeFormat("en-US", {year: "numeric", month: "long", timeZone: SJ_ZONE})
+    .formatToParts(new Date(at)).map(p => [p.type, p.value]));
+  const d = parts(t), now = parts(Date.now());
+  if (d.year === now.year && d.month === now.month) return "This month";
+  return d.year === now.year ? d.month : `${d.month} ${d.year}`;
+}
+// the page's own date for the line under the title: its assigned day, else when it was made
+function ntPageDate(n) {
+  const raw = String(n.date || n.createdAt || ""); if (!raw) return "";
+  const literal = /^\d{4}-\d{2}-\d{2}$/.test(raw), t = Date.parse(literal ? `${raw}T00:00:00Z` : raw);
+  if (isNaN(t)) return "";
+  return new Date(t).toLocaleDateString(undefined, {month: "short", day: "numeric", year: "numeric", timeZone: literal ? "UTC" : SJ_ZONE});
 }
 
 
@@ -258,18 +266,24 @@ function ntFilterNotes() {
 }
 function ntRowHtml(n) {
   return `<div class="ntrow ${n.id === ntSel ? "on" : ""}" data-id="${esc(n.id)}">
-    ${n.id === ntSel ? `<span class="ntind"></span>` : ""}
-    <div class="ntr1"><span class="ntrttl">${n.pinned ? NT_ICO_PIN_TINY : ""}${esc(n.title && n.title.trim() ? n.title : "Untitled")}</span><span class="ntrtime">${esc(relativeTime(n.updatedAt))}</span></div>
-    <div class="ntr2">${esc(ntPreview(n.content) || "Empty note")}</div>
+    <span class="ntrttl">${esc(n.title && n.title.trim() ? n.title : "Untitled")}</span><span class="ntrtime">${esc(ntShortTime(n.updatedAt))}</span>
     ${ntReadOnly() ? "" : `<button class="ntrowdel" type="button" data-id="${esc(n.id)}" aria-label="Archive page" data-tip="Archive page">${aicon('archive','currentColor',16)}</button>`}
   </div>`;
 }
+// Pinned pages first, then the rest by the month they were last edited; the list's order is kept inside each group.
+function ntListGroups(notes) {
+  const groups = [{label: "Pinned", rows: notes.filter(n => n.pinned)}], months = new Map();
+  for (const n of notes) {
+    if (n.pinned) continue;
+    const label = ntMonthLabel(n.updatedAt);
+    if (!months.has(label)) { months.set(label, {label, rows: []}); groups.push(months.get(label)); }
+    months.get(label).rows.push(n);
+  }
+  return groups.filter(g => g.rows.length);
+}
 function ntListHtml() {
   const filtered = ntFilterNotes();
-  const pinned = filtered.filter(n => n.pinned), rest = filtered.filter(n => !n.pinned);
-  let html = "";
-  if (pinned.length) html += `<div class="nteyebrow ntsm">Focus</div>` + pinned.map(ntRowHtml).join("");
-  html += rest.map(ntRowHtml).join("");
+  let html = ntListGroups(filtered).map(g => `<div class="ntgroup">${esc(g.label)}</div>` + g.rows.map(ntRowHtml).join("")).join("");
   if (!filtered.length) html += `<div class="ntfaint ntfaint-pad">No pages found.</div>`;
   return html;
 }
@@ -293,11 +307,14 @@ function ntPatchSidebar() {
 // ---- detail: editor chrome (meta line, save pill) — patchable without touching the lines editor
 function ntMetaHtml(n) {
   const words = ntWords(ntEditState ? ntEditState.lines.join("\n") : n.content);
-  // no date here (same line as the journal's): just the word count
+  // one quiet line: date · words · Pinned
+  const facts = [["date", ntPageDate(n)], ["words", `${words} word${words === 1 ? "" : "s"}`], ["pinned", n.pinned ? "Pinned" : ""]]
+    .filter(([, text]) => text)
+    .map(([kind, text], i) => `${i ? '<span class="sep" aria-hidden="true">·</span>' : ""}<span class="ntmeta-${kind}">${esc(text)}</span>`).join("");
   const filingTag = ntScope() === '/root' ? 'div' : 'span';
   const author = ntProjectScope() ? ntAuthorName(n) : "";
   const category = ntProjectScope() && (author || ntReadOnly()) ? `<span class="ntmeta-category">${[author ? `by ${esc(author)}` : "", ntReadOnly() ? "Read only" : ""].filter(Boolean).join(" · ")}</span> ` : "";
-  return `${category}<span class="ntmeta-words">${words} word${words === 1 ? "" : "s"}</span> <${filingTag} id="ntfiling">${ntFilingHtml(n)}</${filingTag}>`;
+  return `${category}${facts} <${filingTag} id="ntfiling">${ntFilingHtml(n)}</${filingTag}>`;
 }
 function ntRingSvg(nn) {
   const total = 8, frac = Math.max(0, Math.min(1, nn / total)), r = 6, c = 2 * Math.PI * r, off = c * (1 - frac);
@@ -332,10 +349,10 @@ function ntPatchMeta() {
 function ntDetailHtml(n) {
   return `<div class="nted">
     <div class="ntside ${ntListOff ? "off" : ""}" id="ntside" aria-label="Journal pages" ${ntListOff ? "hidden inert" : ""}>
-      ${ntReadOnly() ? "" : `<div class="ntsidectrl">
-        <button id="ntnew2" class="btn" type="button">${ICO_PLUS}New page</button>
-      </div>`}
-      <div class="ntsearchwrap"><input id="ntsearch" class="ntsearch-in" placeholder="Search pages…" value="${esc(ntSearch)}" autocomplete="off" spellcheck="false"></div>
+      <div class="ntsidectrl">
+        <input id="ntsearch" class="ntsearch-in" placeholder="Search pages…" aria-label="Search pages" value="${esc(ntSearch)}" autocomplete="off" spellcheck="false">
+        ${ntReadOnly() ? "" : `<button id="ntnew2" class="nticon ntnewpage" type="button" aria-label="New page" title="New page">${ICO_PLUS}</button>`}
+      </div>
       <div class="ntdivider"></div>
       <div class="ntlist" id="ntlist">${ntListHtml()}</div>
       <div class="ntfoot" id="ntfoot">${ntNotes.length} ${ntNotes.length === 1 ? "page" : "pages"}</div>
@@ -620,8 +637,7 @@ function ntDeleteFlow(id) {
         const r = await ntDeleteReq(id,version,project); if (!r) return;
         let nextId = null;
         if (ntSel === id) {
-          const capped = ntFilterNotes();
-          const ordered = capped.filter(x => x.pinned).concat(capped.filter(x => !x.pinned));
+          const ordered = ntListGroups(ntFilterNotes()).flatMap(g => g.rows);
           const idx = ordered.findIndex(x => x.id === id);
           if (idx >= 0) nextId = (ordered[idx + 1] || ordered[idx - 1] || {}).id || null;
         }

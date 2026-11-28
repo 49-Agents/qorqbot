@@ -222,7 +222,9 @@ class CodexSession:
     input_truncated, tool_use_id}; ``request_cancelled`` {request_id, reason}; ``prompt_blocked`` {message_uuid, reason};
     ``turn_finished`` {status "completed"|"interrupted"|"error", message_uuids, blocked_message_uuids, ``usage`` (when Codex reported any:
     ``totalTokens, inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens`` cumulative for the thread, ``last`` {the same
-    five for the latest model request}, ``contextWindow``), ...}; ``error``
+    five for the latest model request}, ``contextWindow``), ...}; ``usage`` {the same record, sent while a turn runs each time
+    ``last.totalTokens`` has moved by ``USAGE_STEP_TOKENS`` since the last one}; ``compacted`` {requested} (a ``contextCompaction`` item
+    completed; ``requested`` when ``compact`` asked for it, False when Codex compacted by itself); ``error``
     {message, kind}; ``exited`` {code, unexpected}, always last. A ``permission_request`` is never emitted: approval requests are
     answered by the driver (allow when ``bypass``, otherwise decline) and MCP elicitations are declined.
 
@@ -238,6 +240,7 @@ class CodexSession:
     MAX_PENDING_REQUESTS = 16
     MAX_UNANSWERED_INTERRUPTS = 8
     RESULT_TEXT_LIMIT = 2000
+    USAGE_STEP_TOKENS = 10_000               # the same step as ``claude_driver.ClaudeSession.USAGE_STEP_TOKENS``
     ORPHAN_GRACE_SECONDS = 3.0
     START_TIMEOUT_SECONDS = 60.0
 
@@ -312,12 +315,14 @@ class CodexSession:
         self._interrupt_ids = collections.OrderedDict()
         self._interrupt_wanted = False
         self._interrupt_requested = False
+        self._compact_requested = False      # ``compact`` sent ``thread/compact/start``: the next compaction is not Codex's own
         self._pending_requests = {}          # request id (text) -> {"rpc_id", "questions": [...]}
         self._blocked = []
         self._dropped = []
         self._last_activity = None
         self._last_text = None
         self._usage = None
+        self._usage_told = 0                 # ``last.totalTokens`` when a ``usage`` event last said so
         self._rate_limits = None             # the newest ``account/rateLimits/updated`` snapshot
         self._last_failure = None            # the last ``error`` notification that was not going to be retried: (info name, message)
         self._problem_counts = collections.Counter()
@@ -456,6 +461,7 @@ class CodexSession:
             if self._state != "running" or not self._ready or self.busy:
                 return False
             self._request("thread/compact/start", {"threadId": self._thread_id}, self._on_command_reply("compact"))
+            self._compact_requested = True
             return True
 
     def update_settings(self, model=None, effort=None):
@@ -775,6 +781,8 @@ class CodexSession:
         def handler(message):
             error = message.get("error")
             if error is not None:
+                if name == "compact":
+                    self._compact_requested = False
                 self._emit("error", kind="%s_failed" % name, message="Codex did not accept the %s command: " % name
                            + _bounded(error.get("message") if isinstance(error, dict) else error, 200))
         return handler
@@ -917,6 +925,12 @@ class CodexSession:
             if method == "item/started":
                 self._activity("Writing a reply")
             return
+        if kind == "contextCompaction" and method == "item/completed":
+            # Codex compacted the conversation: by itself (its window could not be kept above its own compaction point), or
+            # because ``compact`` asked it to (the owner's ``/compact``), which runs only while no turn does.
+            requested, self._compact_requested = self._compact_requested, False
+            self._emit("compacted", requested=requested)
+            return
         if method != "item/started":
             return
         if kind == "mcpToolCall":
@@ -940,6 +954,12 @@ class CodexSession:
             if isinstance(window, int):
                 record["contextWindow"] = window
             self._usage = record
+            # Said while the turn runs too, as the Claude driver does, each time the context has moved by the step: a long
+            # turn is otherwise seen only when it ends.
+            tokens = record.get("last", {}).get("totalTokens")
+            if isinstance(tokens, int) and abs(tokens - self._usage_told) >= self.USAGE_STEP_TOKENS:
+                self._usage_told = tokens
+                self._emit("usage", **{key: (dict(value) if isinstance(value, dict) else value) for key, value in record.items()})
 
     def _on_error_notification(self, params):
         error = params.get("error") if isinstance(params.get("error"), dict) else {}

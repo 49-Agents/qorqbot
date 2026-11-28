@@ -66,6 +66,11 @@ function sgItemStatus(s, labels) {
 function sgIsDraftReview(s) { return s.category === 'input_request' && s.input?.kind === 'draft_review'; }
 // A report or document to read: one Acknowledge button and no answer. Its conversation is the thread of the Task it belongs to.
 function sgIsAcknowledge(s) { return s.category === 'input_request' && s.input?.kind === 'acknowledge'; }
+// Agent-written text (explanations, rationale, purpose, question notes) in the chat's markdown: bold, lists, headings,
+// links. Without the chat renderer it falls back to plain text with links.
+function sgRichText(text) {
+  return typeof chatViewMarkdown === 'function' ? `<div class="sg-rich">${chatViewMarkdown(text)}</div>` : `<p>${renderSafeLinks(text)}</p>`;
+}
 function sgReportHtml(text) {
   return typeof chatViewMarkdown === 'function' ? `<div class="sg-report">${chatViewMarkdown(text)}</div>` : sgInputExplanation(text);
 }
@@ -149,7 +154,7 @@ function sgPlatformPreview(s) {
   const line = (label, value) => value == null || value === "" || Array.isArray(value) && !value.length ? "" : `<div class="sg-platform-field"><strong>${esc(label)}</strong><span>${esc(Array.isArray(value) ? value.join(", ") : String(value))}</span></div>`;
   const message = (subject, body) => `${subject ? `<h3>${esc(subject)}</h3>` : ""}<pre class="sg-message">${esc(body)}</pre>`;
   const content = line("From", p.from_address) + line("To", p.to) + line("CC", p.cc) + line("BCC", p.bcc) + sgEmailTextHtml(p.subject, p.body);
-  return `<div class="sg-platform">${sub.why ? `<div class="sg-rationale"><h3>Purpose</h3><p>${renderSafeLinks(sub.why)}</p></div>` : ""}
+  return `<div class="sg-platform">${sub.why ? `<div class="sg-rationale"><h3>Purpose</h3>${sgRichText(sub.why)}</div>` : ""}
     ${content}${line("Attachments", p.media)}${line("Scheduled after", sub.not_before)}${line("Window ends", sub.window_end)}</div>`;
 }
 
@@ -186,7 +191,7 @@ function sgValue(v) {
 // Overseer binds its exact saved delta/plan into the explanation. Present that
 // frozen material without rewriting the Signoff or fetching a newer revision.
 function sgInputExplanation(explanation) {
-  const fallback = () => `<div class="sg-rationale"><p>${renderSafeLinks(explanation)}</p></div>`;
+  const fallback = () => `<div class="sg-rationale">${sgRichText(explanation)}</div>`;
   const marker = '\n\nBound material:\n';
   if (typeof explanation !== 'string' || !explanation.includes(marker)) return fallback();
   const split = explanation.lastIndexOf(marker);
@@ -231,7 +236,7 @@ function sgInputExplanation(explanation) {
   for (const [key, item] of Object.entries(material)) {
     if (key !== 'targets' && key !== 'delta') content += section(sgLabel(key), item);
   }
-  return `<div class="sg-rationale"><p>${renderSafeLinks(explanation.slice(0, split))}</p></div>
+  return `<div class="sg-rationale">${sgRichText(explanation.slice(0, split))}</div>
     <div class="sg-content sg-bound-material">${content}<details class="sg-bound-record"><summary>Saved record</summary>${sgTextBlock(JSON.stringify(material, null, 2), 'Exact saved approval record')}</details></div>`;
 }
 function sgChangeRows(changes) {
@@ -658,7 +663,7 @@ function sgCreateView(options) {
         // A single question that only repeats the card's title: Chat shows the title once (css/signoffs.css).
         if (s.input.questions.length === 1 && q.required && q.prompt.trim() === String(s.input.title || s.title || '').trim()) group.classList.add('sg-question-titled');
         const legend = document.createElement('legend'); legend.id = id; legend.textContent = q.required ? q.prompt : `${q.prompt} (optional)`;
-        const explanation = document.createElement('p'); explanation.className = 'sg-question-explanation'; explanation.innerHTML = q.explanation ? renderSafeLinks(q.explanation) : ''; explanation.hidden = !q.explanation;
+        const explanation = document.createElement('div'); explanation.className = 'sg-question-explanation'; explanation.innerHTML = q.explanation ? sgRichText(q.explanation) : ''; explanation.hidden = !q.explanation;
         const guidance = document.createElement('p'); guidance.className = 'sg-notice';
         // The choices and the answer box explain themselves; only a written-details requirement is said.
         guidance.textContent = q.notes_required && q.selection_mode !== 'none' ? 'Add a few words with your choice.' : '';
@@ -689,33 +694,88 @@ function sgCreateView(options) {
       fitFeedback(field);
     }
   }
-  // The tab itself is shown live: the one shared browser's live view, on this Signoff's tab, so the owner acts right here. Without the
-  // live view (or for a tab with no usable reference) Chat's own tab chip stands in. The page label and the agent's name come from outside
-  // and are set as text. A repaint with the same tab keeps the mounted view; it is closed when the tab changes, the Signoff stops being
-  // pending, its row is closed or removed.
+  // The card names the tab and offers Open browser; the shared browser's live view, on this Signoff's tab, opens in a large pop-up
+  // (openBrowserPopup below), so the card itself stays a plain Signoff. Without the live view (or for a tab with no usable reference)
+  // Chat's own tab chip stands in. The page label and the agent's name come from outside and are set as text.
+  const browserTabUsable = tab => tab?.available === true && typeof tab.agent_id === 'string' && typeof tab.tab_id === 'string';
+  const browserTabLabel = tab => String(tab?.label ?? '').trim() || 'Untitled page';
   function disposeBrowserTab(host) { host?._sgCard?.dispose(); if (host) host._sgCard = null; }
   function paintBrowserTab(detail, s) {
     let host = detail.querySelector('.sg-browser-tab');
     if (!sgIsBrowserAction(s) || s.state !== 'pending') { disposeBrowserTab(host); host?.remove(); return; }
-    const tab = s.tab, available = tab?.available === true && typeof tab.agent_id === 'string' && typeof tab.tab_id === 'string';
-    const live = available && typeof agliveMount === 'function';
+    const tab = s.tab, available = browserTabUsable(tab);
+    const live = available && typeof agliveMount === 'function' && typeof modal === 'function';
     const open = available && !live && typeof chatViewTabButton === 'function' && typeof chatViewTabTarget === 'function' && !!chatViewTabTarget(tab);
-    const signature = live ? JSON.stringify(['live', tab.agent_id, tab.tab_id]) : open ? JSON.stringify([tab.agent_id, tab.tab_id, tab.label ?? '', tab.agent_label ?? '']) : 'closed';
+    const signature = live ? JSON.stringify(['live', tab.agent_id, tab.tab_id, browserTabLabel(tab)]) : open ? JSON.stringify([tab.agent_id, tab.tab_id, tab.label ?? '', tab.agent_label ?? '']) : 'closed';
     if (!host) { host = document.createElement('div'); host.className = 'sg-browser-tab'; detail.querySelector('.sg-preview').after(host); }
     if (host._sgTab === signature) return;
     disposeBrowserTab(host);
     host._sgTab = signature;
     if (live) {
-      const stops = []; let disposed = false;
-      const dispose = () => { disposed = true; for (const stop of stops.splice(0)) stop(); };
-      host._sgCard = {dispose};
-      host.replaceChildren();
-      // A row that was replaced or removed leaves its host disconnected; the next check (every picture) then closes the stream.
-      const current = () => { if (!disposed && !(host.isConnected && host._sgTab === signature && !detail.hidden)) dispose(); return !disposed; };
-      void agliveMount(tab.agent_id, host, {current, onDispose: stop => { if (disposed) stop(); else stops.push(stop); }, tab: tab.tab_id});
+      const label = document.createElement('span'); label.className = 'sg-browser-label'; label.textContent = browserTabLabel(tab); label.title = label.textContent;
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'btn quiet sg-browser-open'; button.dataset.sg = 'open-browser'; button.textContent = 'Open browser';
+      host.replaceChildren(label, button);
     }
     else if (open) { const card = chatViewTabButton(tab); host.replaceChildren(card.el); host._sgCard = card; }
     else { const note = document.createElement('p'); note.className = 'sg-notice'; note.textContent = 'This tab is no longer open.'; host.replaceChildren(note); }
+  }
+  // Done and Could not do it, on the card and in the pop-up alike: whether they are offered and whether they can be pressed now.
+  function browserAnswerState(s) {
+    const error = sg.detailErrors.get(s.id), busy = sg.busy.get(busyKey(sg.slug, s));
+    const canReview = expected(s) && sg.verified.get(s.id) === s.status_revision && completePreview(s) && owner() && !sg.error && !error && !s.superseded_by_id;
+    return {shown: s.state === 'pending' && !!owner() && completePreview(s) && !s.superseded_by_id, disabled: !canReview || !!busy, error};
+  }
+  // The pop-up's answers take the card's own path: the Signoff is selected, as a click on its card's button does, and decide() sends
+  // the ordinary respond request with the shared note draft.
+  function answerBrowserAction(id, answer) {
+    if (sg.selected !== id) { sg.selected = id; sg.selections.set(sg.slug, id); }
+    decide('respond', answer);
+  }
+  // The live view in a pop-up over everything: the page label as its only title, the live view filling it, and the note with the two
+  // answers at its foot. Closing it (×, Escape, the backdrop) stops the stream and leaves the Signoff pending; an answer, or the Signoff
+  // stopping being pending anywhere (answered elsewhere, withdrawn, superseded, its tab gone), closes it. Escape typed into the page
+  // itself is the page's, as in every live view (twice quickly leaves the picture; then Escape closes).
+  let browserPopup = null;
+  function openBrowserPopup(id) {
+    const s = sg.items.get(id), tab = s?.tab;
+    if (!s || !sgIsBrowserAction(s) || s.state !== 'pending' || s.superseded_by_id || !browserTabUsable(tab) || typeof agliveMount !== 'function' || typeof modal !== 'function') return;
+    browserPopup?.close();
+    if (sg.selected !== id) { sg.selected = id; sg.selections.set(sg.slug, id); }
+    const popup = {id, agentId: tab.agent_id, tabId: tab.tab_id, closed: false, stops: []};
+    const dialog = modal({title: '', body: '<div class="sg-browser-live"></div>', width: 1280,
+      ownsEscape: event => !!event.target?.closest?.('.aglive-screen'),
+      onClose: () => { popup.closed = true; for (const stop of popup.stops.splice(0)) stop(); if (browserPopup === popup) browserPopup = null; }});
+    const el = dialog.el;
+    popup.el = el; popup.close = dialog.close;
+    el.classList.add('sg-browser-popup'); el.closest('.overlay')?.classList.add('sg-browser-overlay');
+    el.style.width = '';
+    el.setAttribute('aria-label', 'Browser action: ' + browserTabLabel(tab));
+    el.querySelector('.mt').textContent = browserTabLabel(tab);
+    const foot = document.createElement('div'); foot.className = 'mfoot sg-browser-foot';
+    foot.innerHTML = '<p class="sg-browser-error" role="alert" hidden></p><textarea class="sg-browser-note" rows="1" spellcheck="true" aria-label="Note (optional)" placeholder="Add a note (optional)"></textarea>' +
+      '<button type="button" class="quiet" data-browser-answer="not_done">Could not do it</button><button type="button" class="primary" data-browser-answer="done">Done</button>';
+    el.append(foot);
+    const note = foot.querySelector('textarea');
+    note.value = draft(s);
+    note.oninput = () => { const current = sg.items.get(id); if (current) saveDraft(draftKey(current), note.value); };
+    for (const button of foot.querySelectorAll('[data-browser-answer]')) button.onclick = () => { if (!button.disabled) answerBrowserAction(id, button.dataset.browserAnswer); };
+    browserPopup = popup;
+    const host = el.querySelector('.sg-browser-live');
+    void agliveMount(tab.agent_id, host, {current: () => !popup.closed && host.isConnected,
+      onDispose: stop => { if (popup.closed) stop(); else popup.stops.push(stop); }, tab: tab.tab_id});
+    paintBrowserPopup();
+  }
+  function paintBrowserPopup() {
+    const popup = browserPopup;
+    if (!popup) return;
+    if (!popup.el.isConnected) { popup.close(); return; }
+    const s = sg.items.get(popup.id);
+    if (!s || !sgIsBrowserAction(s) || s.state !== 'pending' || s.superseded_by_id || !browserTabUsable(s.tab) || s.tab.agent_id !== popup.agentId || s.tab.tab_id !== popup.tabId) { popup.close(); return; }
+    const answers = browserAnswerState(s), title = popup.el.querySelector('.mt');
+    if (title.textContent !== browserTabLabel(s.tab)) title.textContent = browserTabLabel(s.tab);
+    for (const button of popup.el.querySelectorAll('[data-browser-answer]')) { button.hidden = !answers.shown; button.disabled = answers.disabled; }
+    const note = popup.el.querySelector('.sg-browser-note'); note.hidden = !answers.shown; note.disabled = answers.disabled;
+    const error = popup.el.querySelector('.sg-browser-error'); error.textContent = answers.error?.message || (answers.error ? String(answers.error) : ''); error.hidden = !error.textContent;
   }
   function paintDraftReview(detail, s, canReview, busy) {
     let host = detail.querySelector('.sg-draft-review');
@@ -915,7 +975,7 @@ function sgCreateView(options) {
     if (s.category === "platform_action" && s.platform?.available !== false) return sgPlatformPreview(s);
     const preview = s.preview;
     if (s.platform?.available === false) return '<p class="sg-notice">This action’s integration is no longer installed. This is saved history; execution is disabled.</p>'
-      + (preview?.rationale ? `<div class="sg-rationale"><p>${renderSafeLinks(preview.rationale)}</p></div>` : '')
+      + (preview?.rationale ? `<div class="sg-rationale">${sgRichText(preview.rationale)}</div>` : '')
       + (Array.isArray(preview?.changes) ? sgChangesHtml(preview) : '');
     // A daily report shows the timeline of its day under the text, so the text need not retell what was done.
     if (s.input) return sgIsAcknowledge(s) ? sgReportHtml(s.input.explanation) + (s.request_key === 'daily-report' && typeof ownerTimelineReportMount === 'function'
@@ -925,7 +985,7 @@ function sgCreateView(options) {
     const effects = (preview.effects || []).map(effect => typeof effect === "string" ? effect : effect && effect.description).filter(effect => typeof effect === "string");
     const proposal = sgProposal(s, effects);
     const content = proposal ? proposal.html + (proposal.ok ? sgChangesHtml({ ...preview, changes: preview.changes.filter(c => !(c && c.resource && (proposal.hiddenResources || []).includes(c.resource.resource_type))) }) : "") : sgChangesHtml(preview);
-    return `${s.legacy_review_routing ? '<p class="sg-notice">Created under previous review routing.</p>' : ""}${preview.rationale ? `<div class="sg-rationale${proposal ? " sg-message-rationale" : ""}"><h3>${s.proposer_agent_id ? "Agent's explanation" : "Proposer's explanation"}</h3><p>${renderSafeLinks(preview.rationale)}</p></div>` : ""}${content}`;
+    return `${s.legacy_review_routing ? '<p class="sg-notice">Created under previous review routing.</p>' : ""}${preview.rationale ? `<div class="sg-rationale${proposal ? " sg-message-rationale" : ""}"><h3>${s.proposer_agent_id ? "Agent's explanation" : "Proposer's explanation"}</h3>${sgRichText(preview.rationale)}</div>` : ""}${content}`;
   }
   function completePreview(s) {
     if (s.input && Object.hasOwn(s.input, 'schema_version')) return !!s.preview && sgQuestionFormValid(s)
@@ -1064,9 +1124,9 @@ function sgCreateView(options) {
     const withFeedback = !s.input && !!draft(s).trim();
     const plainDecisionControls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id
       ? `<div class="sg-actions">${verified ? `<button type="button" class="sg-approve${withFeedback ? "" : " sg-primary-action"}" data-sg="approve"${disabled}>${SVG_CHECK}${esc(sgApproveLabel(s))}</button>` : ""}${verified && sgAmendAndApprove(s) ? `<button type="button" class="sg-approve" data-sg="amend-approve"${disabled}>${esc(sgAmendAndApprove(s).label)}</button>` : ""}<button type="button" class="sg-reject${withFeedback ? " sg-primary-action" : ""}" data-sg="reject"${disabled}>${SVG_X}Reject</button></div>` : "";
-    const reviewLocked = disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '');
     // Two answers, each sent with the note through the ordinary respond request.
-    if (sgIsBrowserAction(s)) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${reviewLocked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${reviewLocked}>Done</button></div>` : "";
+    if (sgIsBrowserAction(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
+      controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
     else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions"><button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
     else controls = plainDecisionControls;
     // While a decision saves, the pressed button simply shows disabled; only a lost response says anything.
@@ -1190,6 +1250,7 @@ function sgCreateView(options) {
     }
     const anchor = selectedRow && selectedRow.isConnected ? selectedRow.getBoundingClientRect().top : null;
     sg.mount.scrollTop = scroll + (anchorTop != null && anchor != null ? anchor - anchorTop : 0);
+    paintBrowserPopup();
     markSelectedRead();
   }
   async function loadDetail(id, force = false) {
@@ -1616,6 +1677,7 @@ function sgCreateView(options) {
       if (command && !command.disabled) {
         const commandRow = command.closest(".sg-row");
         const action = command.dataset.sg;
+        if (action === 'open-browser') { if (commandRow) openBrowserPopup(commandRow.dataset.id); return; }
         if (action === 'edit-message') {
           const s = sg.items.get(commandRow?.dataset.id);
           // A compact chat card shows its message once the owner edits it.
@@ -1745,8 +1807,10 @@ function sgCreateView(options) {
       const row = sg.mount && [...sg.mount.querySelectorAll(".sg-row")].find(row => row.dataset.id === sg.selected);
       const textarea = row && row.querySelector(".sg-feedbackwrap .sg-feedback");
       if (selected && draftKey(selected) === key && textarea && textarea.value !== value) { textarea.value = value; if (selected.input && (options.inline || sgIsDraftReview(selected) || sgIsAsk(selected) || sgIsBrowserAction(selected))) fitFeedback(textarea); }
+      const popupItem = browserPopup && sg.items.get(browserPopup.id), note = browserPopup?.el.querySelector('.sg-browser-note');
+      if (popupItem && note && draftKey(popupItem) === key && note.value !== value) note.value = value;
     },
-    suspend() { readObserver?.disconnect();readTarget=null;readVisible=false;sg.generation++; sg.mount = null; sg.loading = false; sg.detailLoading = null; },
+    suspend() { browserPopup?.close(); readObserver?.disconnect();readTarget=null;readVisible=false;sg.generation++; sg.mount = null; sg.loading = false; sg.detailLoading = null; },
     dispose() { clearInterval(ageTimer); this.suspend();window.removeEventListener('focus',markSelectedRead);document.removeEventListener('visibilitychange',markSelectedRead);window.removeEventListener('resize',resizeMessages); sgViews.delete(view); document.removeEventListener('click', outsideClick); document.removeEventListener('pointerdown', outsidePointer, true); },
     livePaint(slug, live) {
       if (slug !== workspace() || slug !== sg.slug || active() || !live || !Number.isInteger(live.signoffs_pending)) return;
@@ -1763,6 +1827,8 @@ function sgCreateView(options) {
   const outsideClick = event => {
     if (options.item || !active() || !sg.selected || !sg.mount) return;
     if (event.composedPath().some(node => node.dataset?.action === 'open' || node.dataset?.attentionId)) return;
+    // The browser pop-up belongs to its card: working in it keeps the card open.
+    if (browserPopup && event.composedPath().includes(browserPopup.el.closest('.overlay'))) return;
     const row = event.composedPath().find(node => node.classList?.contains('sg-row'));
     if (row && sg.mount.contains(row)) return;
     sg.selected=null; sg.selections.delete(sg.slug); sg.detailRequest++; render();
@@ -1819,10 +1885,11 @@ function sgChatMount(ref, host, options = {}) {
     observer.observe(host);
   });
   const focusOpen = () => void Promise.resolve(window.sgAttentionNavigate?.(slug || null, ref.id)).catch(() => {});
-  // A click on a compact card, away from its choices and buttons, opens the whole Signoff in Focus.
+  // A click on a card, compact or full (an email, a message, a draft review), away from its choices, buttons and editable
+  // fields, opens the whole Signoff in Focus.
   const openInFocus = event => {
-    const card = event.target.closest('.sg-row.sg-compact');
-    if (!card || !host.contains(card) || event.target.closest('.sg-choices, .sg-detail-footer, textarea, input, select, a, label, button:not(.sg-rowhead)')) return;
+    const card = event.target.closest('.sg-row');
+    if (!card || !host.contains(card) || event.target.closest('.sg-choices, .sg-detail-footer, textarea, input, select, a, label, [contenteditable]:not([contenteditable="false"]), .sg-message-editor, button:not(.sg-rowhead)')) return;
     if (String(window.getSelection?.() || '').trim()) return;
     event.preventDefault(); focusOpen();
   };

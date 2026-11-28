@@ -26,8 +26,13 @@ the owner's own turns never holds them.
 ``1`` leaves the client's own compaction in place behind it; unset or ``only``, the default, has every agent's
 session started with the client's automatic compaction switched off (``replaces_client``, which the managed
 runtime asks at each start). The conversation of any agent with a running session is compacted, and only when its client
-reports what the context holds (``usage`` in the host's status). It runs for a Claude Code session only: the request, the last
-messages and the switch for the client's own compaction were made and checked there.
+reports what the context holds (``usage`` in the host's status).
+
+It runs for both clients the managed runtime drives (``managed_runtime.clients.compacted_here``). Claude Code's own compaction
+is switched off by a variable. Codex has no such switch: its context window setting is raised above any model's maximum
+(``clients.CODEX_OWN_COMPACTION``), so its own compaction point is out of reach and only ``limit`` fires; on a model whose window
+cannot be raised Codex still compacts by itself, and that is only recorded (a warning line here, ``_client_compacted``). The last
+messages are read from the client's own file: a Claude Code transcript (``_events``) or a Codex rollout (``_codex_events``).
 """
 
 from __future__ import annotations
@@ -43,6 +48,7 @@ import uuid
 from qorqut_operations.contracts import DomainError
 
 from qorqut.composition.compactions import TABLE
+from qorqut.managed_runtime import clients as table
 
 from . import store
 
@@ -55,7 +61,6 @@ LIMIT_TOKENS = 300_000
 FULL_PERCENT = 70
 LEFT_TOKENS = 45_000
 REASON = "context"
-CLIENT = "claude"              # ``managed_runtime.clients.CLAUDE``: the one client whose conversations are compacted here
 CHECK_SECONDS = 5.0            # how often the host is read while nothing is going on
 MAX_ASKS = 2                   # the request, and once more in a turn of its own when the first turn ended without a filing
 ASK_SECONDS = 15 * 60.0        # a request that is neither filed nor finished after this long is given up on
@@ -73,6 +78,10 @@ _SECRET = re.compile(r"(?i)\b(password|passwd|pwd|passcode|cvv|cvc)\b(\s*(?:is|:
 _OPENING_TAG = re.compile(r"\s*<[A-Za-z]")
 # User records that are the client's own notes, not something said to the agent.
 _CLIENT_NOTES = ("[Request interrupted", "Caveat:", "This session is being continued", "[Your previous response")
+# The parts of a Codex rollout message that carry text, and the speakers whose messages are never the owner's or the agent's.
+_CODEX_TEXT = ("input_text", "output_text", "text")
+# User messages of a Codex rollout that are the client's own notes: the instruction file it writes in (seen in Codex 0.170.0).
+_CODEX_NOTES = ("# AGENTS.md instructions for ",)
 
 
 OFF, ON, ONLY = "off", "on", "only"
@@ -150,10 +159,63 @@ def _events(record: dict):
                 yield "call", f"{part.get('name')} {call if len(call) <= TAIL_CALL else call[:TAIL_CALL] + ' …[cut]'}"
 
 
-def transcript_tail(path) -> str:
+def _user_events(text):
+    """A user message's text as the tail sees it: the handoff request, the owner's words, or nothing (a tagged notice, the
+    client's own note)."""
+    text = text.strip()
+    if "<" + REQUEST_TAG in text[:200]:
+        yield "request", ""
+    elif text and not _OPENING_TAG.match(text) and not text.startswith(_CLIENT_NOTES):
+        yield "owner", text
+
+
+def _call_text(name, arguments) -> str:
+    return f"{name} {arguments if len(arguments) <= TAIL_CALL else arguments[:TAIL_CALL] + ' …[cut]'}"
+
+
+def _codex_output(output) -> str:
+    """A Codex tool call's output: a string as it is, a list of parts by their text (an image says so)."""
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        if any(isinstance(part, dict) and "image" in str(part.get("type")) for part in output):
+            return "[image]"
+        return "\n".join(str(part.get("text")) for part in output if isinstance(part, dict) and part.get("type") in _CODEX_TEXT
+                         and part.get("text") is not None)
+    return json.dumps(output, ensure_ascii=False)
+
+
+def _codex_events(record: dict):
+    """The events of one Codex rollout record, the same as ``_events`` gives for Claude Code. Only ``response_item`` records
+    count: an owner's or the agent's message (a user message that starts with a tag, such as ``<environment_context>`` or a
+    system input, and every developer message are not the owner's), a tool call and its output. The ``event_msg`` copies of the
+    same messages, the client's own records (``session_meta``, ``turn_context``, ``compacted``, ...) and reasoning give none."""
+    payload = record.get("payload")
+    if record.get("type") != "response_item" or not isinstance(payload, dict):
+        return
+    kind = payload.get("type")
+    if kind == "message":
+        content = payload.get("content")
+        parts = [part for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+        text = "\n".join(str(part.get("text")) for part in parts if part.get("type") in _CODEX_TEXT and part.get("text") is not None)
+        if payload.get("role") == "user":
+            if text.strip() != table.role_command(table.CODEX) and not text.lstrip().startswith(_CODEX_NOTES):
+                yield from _user_events(text)          # not the role command of the fresh conversation, nor the client's note
+        elif payload.get("role") == "assistant" and payload.get("channel") != "analysis" and text.strip():
+            yield "agent", text.strip()
+    elif kind in ("custom_tool_call", "function_call"):
+        arguments = payload.get("input" if kind == "custom_tool_call" else "arguments")
+        yield "call", _call_text(payload.get("name"), arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False))
+    elif kind in ("custom_tool_call_output", "function_call_output"):
+        yield "result", _codex_output(payload.get("output"))
+
+
+def transcript_tail(path, client=None) -> str:
     """The last messages of a conversation before its handoff was asked for, word for word: the owner's and the agent's text,
-    the tool calls and their results, the last ``TAIL_EVENTS`` of them, bounded. Read from the end of the client's own
-    transcript file; "" when there is none or it is not a Claude Code transcript. No model writes this."""
+    the tool calls and their results, the last ``TAIL_EVENTS`` of them, bounded. Read from the end of the client's own file: a
+    Claude Code transcript (``client`` None or ``claude``) or a Codex rollout (``codex``); "" when there is none or it is not
+    that client's. No model writes this."""
+    reader = _codex_events if client == table.CODEX else _events
     try:
         with open(path, "rb") as stream:
             size = stream.seek(0, os.SEEK_END)
@@ -172,7 +234,7 @@ def transcript_tail(path) -> str:
         if not isinstance(record, dict):
             continue
         try:
-            events = list(_events(record))
+            events = list(reader(record))
         except (TypeError, ValueError, AttributeError):
             continue                         # a record of a shape this does not know says nothing
         if any(kind == "request" for kind, _ in events):
@@ -194,6 +256,7 @@ class CompactionController:
         self._clock = clock
         self._spawn = spawn or self._thread
         self._flows: dict[str, dict] = {}
+        self._compacted: dict[str, tuple] = {}     # agent -> (conversation, count) of the client's own compactions reported
         self._checked = float("-inf")
 
     # ----- what it works with -----------------------------------------------------------------------------------------
@@ -305,6 +368,8 @@ class CompactionController:
             self._replaced(flow)
             return
         host, status = self._host(agent_id)
+        if status is not None:
+            self._client_compacted(agent_id, status)
         if flow is None:
             if status is not None:
                 self._watch(agent_id, host, status)
@@ -317,8 +382,8 @@ class CompactionController:
         """No flow: continue the one this conversation's row holds, or start one when the context has reached the limit."""
         if status.get("state") != "ready" or status.get("phase") in ("starting", "closing"):
             return
-        if status.get("client") not in (None, CLIENT):
-            return                           # run and checked on Claude Code only; another client keeps its own compaction
+        if not table.compacted_here(status.get("client") or table.CLAUDE):
+            return                           # a client this does not know keeps its own compaction
         with self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
         request = (waiting["request_json"] or {}) if waiting else {}
@@ -336,6 +401,20 @@ class CompactionController:
         flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": limit(usage.get("window"))}
         self._flows[agent_id] = flow
         self._send(flow, host)
+
+    def _client_compacted(self, agent_id, status) -> None:
+        """One warning line each time the host says the client compacted this conversation by itself (``client_compacted`` in
+        its status: Codex on a model whose window could not be raised past its own compaction point). Nothing is stored."""
+        found = status.get("client_compacted")
+        count = found.get("count") if isinstance(found, dict) else None
+        if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+            return
+        seen = (status["session_id"], count)
+        if self._compacted.get(agent_id) == seen:
+            return
+        self._compacted[agent_id] = seen
+        LOG.warning("The client of %s compacted its conversation %s by itself (%s time(s) in this session, last at %s)",
+                    agent_id, status["session_id"], count, str(found.get("at"))[:40])
 
     # ----- asked: wait for the filing ---------------------------------------------------------------------------------
 
@@ -420,8 +499,8 @@ class CompactionController:
         if waiting is None or waiting["id"] != flow["row"] or profile is None:
             self._flows.pop(flow["agent_id"], None)
             return
-        flow.update(stage="replacing", transcript=status.get("transcript_path"), profile=profile, opening=None, tries=1,
-                    outcome=None, started=self._clock())
+        flow.update(stage="replacing", transcript=status.get("transcript_path"), client=status.get("client") or table.CLAUDE,
+                    profile=profile, opening=None, tries=1, outcome=None, started=self._clock())
         self._spawn(self._replacing, flow)
 
     def _replacing(self, flow) -> None:
@@ -438,7 +517,7 @@ class CompactionController:
     def _opening(self, flow) -> str:
         """The opening, composed once the closed conversation can take nothing more: an owner's message that reached it while
         it was closing is in it."""
-        tail = transcript_tail(flow["transcript"])
+        tail = transcript_tail(flow["transcript"], flow.get("client"))
         with self.database.read() as uow:
             opening = self.handoff.opening(self._context(flow["agent_id"], uow), uow, tail=tail)
         if opening is None or opening["id"] != flow["row"]:

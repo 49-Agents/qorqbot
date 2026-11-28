@@ -23,10 +23,11 @@ logger = logging.getLogger(__name__)
 
 UUID_SELECTOR = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # 'unsafe-inline' styles are needed only so the sandboxed, script-less HTML preview frame (srcdoc, which inherits this
-# policy) can keep its own inline styles; scripts come from this origin's own files alone.
+# policy) can keep its own inline styles; scripts come from this origin's own files alone. frame-src 'self' lets a PDF
+# show in Chrome's own viewer, framed from this origin's /api/root/files/pdf; 'none' blocked every PDF.
 FILE_VIEWER_PATH = "/files/view"
 FILE_VIEWER_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                      "connect-src 'self'; frame-src 'none'; base-uri 'none'; form-action 'none'")
+                      "connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'")
 # Core's own URL namespaces: API, MCP, health, dashboard static files and extension assets. No extension route sits in one.
 CORE_NAMESPACES = ("/api", "/mcp", "/health", "/js", "/css", "/icons", "/extensions")
 
@@ -244,14 +245,15 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
                     await stack.enter_async_context(owner_mcp.manager.run())
                 if manage_lifecycle:
                     async def prepare_agent_browsers():
-                        from qorqut.browser.setup import ensure_all
+                        from qorqut.browser.setup import ensure_all, loop_wait
                         backoff = {}
                         while True:
+                            card = None
                             try:
-                                await anyio.to_thread.run_sync(ensure_all, runtime, backoff, abandon_on_cancel=True)
+                                card = await anyio.to_thread.run_sync(ensure_all, runtime, backoff, abandon_on_cancel=True)
                             except Exception:
                                 logger.exception("Automatic agent browser setup failed")
-                            await anyio.sleep(120)
+                            await anyio.sleep(loop_wait(card))
 
                     browser_tasks = await stack.enter_async_context(anyio.create_task_group())
                     browser_tasks.start_soon(prepare_agent_browsers)
