@@ -6,6 +6,7 @@ from pathlib import Path
 from types import MappingProxyType
 import threading
 
+from qorqut import spend_approval
 from qorqut.agents.operations import AgentOperations
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.catalog.operations import CatalogOperations
@@ -551,6 +552,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     signoffs.bind(application)
     application.file_executor = PreparedFileExecutor(database, file_applier, writer_admission=recovery_admission)
     install_contribution(registry, signoffs.contribution())
+    # The owner's spending rule: one operation that only exists to be named by a paid tool's ``prepare``. It is
+    # registered once here, before any extension is installed, so a paid tool may name it from its first call.
+    spend_approval.register(application.registry)
     agents = AgentOperations(resolver)
     agents.register(registry, application)
     from qorqut.agents.operational_delegation import OperationalDelegation, OperationalDelegationOperations

@@ -374,6 +374,11 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
 2. Tools are offered through Qorqbot's own tool server, so permissions, the owner's approval and the action record
    apply. An extension does not attach a tool server of its own to an agent.
 3. A tool that sends, posts, pays or changes something outside Qorqbot is held for the owner's approval by default.
+   A tool call whose paid lookups could together cost more than 1.00 US dollars is always held for the owner's
+   approval in a Signoff (the owner's rule, 28 November 2026), for every agent, and no override or role default can
+   allow it: the tool's `prepare` names `runtime.paid_lookups.approval_operation` with `policy_effect` when
+   `runtime.paid_lookups.needs_approval(most)` is true. Such a tool supports a Signoff and buys only after the
+   approval, from its `apply` or its own background service.
 4. A tool is listed for, and callable by, an agent only while the extension is in effect for it. This is checked at
    listing and at each call.
 5. An extension has no tool for installing, setting up or switching itself. Those are Qorqbot's
