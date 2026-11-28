@@ -4,8 +4,11 @@
 a lookup from an operation's ``external`` phase; the provider keeps the key, applies its own ceiling and records the
 call in ``treg_calls``. Lookup User is the test caller, built as a mutation with ``prepare``, ``external`` and ``apply``.
 """
+import json
+import logging
 import os
 from contextlib import contextmanager
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -13,11 +16,17 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
 
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 from qorqut_operations.storage.database import ACTIVE_ASSEMBLY
 
+from qorqut import extension_registry as registry
+from qorqut.agentic.installation import IDENTITY
 from qorqut.extension_lookups import FORBIDDEN, NOT_PROVIDED, NOT_READY, SEVERAL, UNREPORTED, PaidLookups
+from qorqut.extension_operations import register
 from qorqut.extension_private import PrivateFolder
+from qorqut.extension_setup import ExtensionSetups
+from qorqut.instance_paths import InstancePaths
+from qorqut_agentic import AgenticLayer
 
 # The two packages under test: the built-in treg and the example that buys through it.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg" / "code"))
@@ -27,7 +36,7 @@ from qorqut_lookupuser import extension as lookupuser  # noqa: E402
 from qorqut_treg import config as settings  # noqa: E402
 from qorqut_treg import operations  # noqa: E402
 from qorqut_treg.operations import BAD_KEY  # noqa: E402
-from qorqut_treg.client import Answer  # noqa: E402
+from qorqut_treg.client import Answer, TregClient  # noqa: E402
 from qorqut_treg.extension import Treg  # noqa: E402
 
 # The five fields of the door's state answer, always in this order.
@@ -639,6 +648,121 @@ class ChainTest(unittest.TestCase):
             self.user.external(self.context, plan)
         self.assertEqual(caught.exception.code, "operation_unavailable")
         self.assertEqual((self.client.calls, self.database.rows()), ([], []))
+
+
+# -- Ordubashy's key hand-in, and the door, on one installation -----------------------------------------------------
+
+TREG_FOLDER = Path(__file__).resolve().parents[2] / "extensions" / "treg"
+LOOKUPUSER_FOLDER = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "lookupuser"
+APP_VERSION = "1.7.0"
+
+
+class KeyHandInTest(unittest.TestCase):
+    """The two pieces on one installation: Ordubashy reads the built-in treg's guide and hands its key in with
+    ``extensions_setup``, and the paid-lookup door then answers that Lookup User can buy a lookup. treg's own client runs
+    with the one function that reaches the network replaced, so nothing leaves the test, and the key is looked for
+    everywhere the hand-in's own tests look."""
+
+    def setUp(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from private_thread_runtime import build_runtime
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        app = self.root / "source" / "qorqut-code" / "app"
+        app.mkdir(parents=True)
+        self.paths = InstancePaths(self.root / "instance", {"app": app})
+        shutil.copytree(TREG_FOLDER, app.parent / "extensions" / "treg")     # the built-in folder, as a download has it
+        shutil.copytree(LOOKUPUSER_FOLDER, self.paths.installed_extensions / "lookupuser")
+        self.runtime = build_runtime(self.root)
+        self.addCleanup(self.runtime.database.close)
+        self.layer = AgenticLayer.initialize(self.root / "agentic", self.root / "agentic-state", git_user=IDENTITY,
+                                             attribution_source="host_authenticated")
+        # treg's own client, with ``send`` replaced: the account check of a hand-in and the door's balance read answer
+        # here, and no request is made.
+        self.requests = []
+        answers = {"/auth/me": {"org_id": 7, "org": "team"}, "/orgs/7/balance": {"balance_micro": 4_200_000}}
+
+        def send(method, path, **options):
+            self.requests.append(NS(method=method, path=path, **options))
+            return Answer(200, {}, answers[path])
+        self.treg = Treg(client=TregClient(send))
+        self.user = lookupuser.create()
+        self.found = registry.ExtensionRegistry(
+            registry.discover(self.paths, selected=(), app_version=APP_VERSION, platform="linux"),
+            changes=self.runtime.database.assembly.change_publisher,
+            code={"treg": registry.Loaded(self.treg, (), TREG_FOLDER),
+                  "lookupuser": registry.Loaded(self.user, (), LOOKUPUSER_FOLDER)})
+        self.assertEqual([(item.id, item.findings) for item in self.found.found], [("treg", ()), ("lookupuser", ())])
+        self.found.sync(self.runtime.database, self.layer)
+        self.door = PaidLookups(self.found)
+        self.treg.install(NS(registry=self.runtime.application.registry, database=self.runtime.database,
+                             extension_private=lambda ext_id: PrivateFolder(self.paths.instance_root, ext_id),
+                             paid_lookups=self.door))
+        self.setups = ExtensionSetups(self.found, self.found.setup_handler)
+        self.ops = register(self.runtime.application.registry, self.found,
+                            runtime=NS(application=self.runtime.application, extension_setups=self.setups))
+        self.folder = PrivateFolder(self.paths.instance_root, "treg")
+        # Every log line the calls of this test write.
+        self.lines = []
+        test = self
+
+        class Lines(logging.Handler):
+            def emit(self, record):
+                test.lines.append(self.format(record))
+        root, handler = logging.getLogger(), Lines(logging.DEBUG)
+        level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.setLevel, level)
+        self.addCleanup(root.removeHandler, handler)
+        self.agent = NS(agent_id="agent-1")
+
+    def setup_call(self, args, key=None):
+        return self.runtime.application.invoke(self.runtime.coordinator, "extensions_setup",
+                                               {"scope": "global", "extension": "treg", **args},
+                                               InvocationOptions(idempotency_key=key or new_id()))
+
+    def ok(self, args, **options):
+        result = self.setup_call(args, **options)
+        self.assertEqual(result.status, "ok", plain(result.error))
+        return plain(result.data)
+
+    def holding(self, value):
+        """Every place outside treg's private folder that holds ``value``: a row of any table of the store, a file under
+        the temporary folder (the store's files included, so the plan and the receipt too), or a log line."""
+        found = []
+        with self.runtime.database.read() as uow:
+            tables = [row[0] for row in uow.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                for row in uow.connection.execute(f'SELECT * FROM "{table}"'):
+                    if any(value.encode() in item if isinstance(item, bytes) else value in str(item) for item in row):
+                        found.append("table " + table)
+        found += ["file " + str(path.relative_to(self.root)) for path in self.root.rglob("*")
+                  if path.is_file() and not path.is_symlink() and path != self.folder.path / "setup.json"
+                  and value.encode() in path.read_bytes()]
+        found += ["log " + line for line in self.lines if value in line]
+        return found
+
+    def test_the_hand_in_sets_treg_up_and_the_door_then_answers_ready(self):
+        guide = (TREG_FOLDER / "plugin" / "instructions" / "setup.md").read_text().strip()
+        status = self.ok({"action": "status"})
+        self.assertEqual((status["extension"]["status"], status["guide"]), ("not_set_up", guide))
+        self.assertEqual(status["fields"], [{"id": "key", "label": "treg key", "secret": True}])
+        self.assertEqual(self.found.get("treg").status, "not_set_up")
+        given = self.ok({"action": "give", "values": {"key": KEY}}, key=new_id())
+        self.assertEqual((given["extension"]["status"], given["extension"]["note"]), ("ready", None))
+        self.assertEqual(self.found.get("treg").status, "ready")
+        self.assertEqual(json.loads((self.folder.path / "setup.json").read_text()), {"key": KEY})
+        self.assertNotIn(KEY, json.dumps(given))
+        self.assertEqual(self.holding(KEY), [])
+        # The account check treg made for the hand-in is the only request it sent, and it carried the key.
+        self.assertEqual([request.path for request in self.requests], ["/auth/me"])
+        state = self.door.state(self.agent, extension="lookupuser")
+        self.assertEqual(state, {"provider": "treg", "ready": True, "reason": None, "balance_usd": 4.2,
+                                 "ceiling_usd": 0.1})
+        self.assertEqual([request.path for request in self.requests], ["/auth/me", "/auth/me", "/orgs/7/balance"])
 
 
 if __name__ == "__main__":
