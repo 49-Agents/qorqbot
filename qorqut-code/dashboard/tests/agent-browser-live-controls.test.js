@@ -67,10 +67,15 @@ const skip = {skip: !available && 'Playwright Chromium unavailable'};
 const JPEG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
 const A = 'A'.repeat(32), B = 'B'.repeat(32);
 
-async function mounted(browser, {control = null, size = {width: 900, height: 700}} = {}) {
+// The dashboard's agents menu button as the agent workspace styles it: fixed at the top left, over every page.
+const LOGO_RULE = fs.readFileSync(path.join(__dirname, '../css/agent-workspace.css'), 'utf8').split('\n')
+  .find(line => line.startsWith('.agent-workspace-app .global-agents .agent-nav-trigger {'));
+async function mounted(browser, {control = null, size = {width: 900, height: 700}, logo = false} = {}) {
   const page = await browser.newPage({viewport: size});
-  await page.setContent('<main id="host" style="display:flex;height:100vh"><div id="body" style="flex:1;display:flex;min-width:0"></div></main>');
+  await page.setContent((logo ? '<div class="agent-workspace-app"><div class="global-agents"><button class="agent-nav-trigger">Q</button></div></div>' : '') +
+    '<main id="host" style="display:flex;height:100vh"><div id="body" style="flex:1;display:flex;min-width:0"></div></main>');
   await page.addStyleTag({content: ':root{--line-2:#34424a;--wash:#19232c;--elevated:#1c2730;--fg:#fff;--fg-2:#ccc;--accent:#a2d7b3;--bg:#000;--hover:#222}body{margin:0}'});
+  await page.addStyleTag({content: LOGO_RULE});
   await page.addStyleTag({path: path.join(__dirname, '../css/agent-focus.css')});
   await page.evaluate(([tabs, control]) => {
     window.AGBROWSER_ICON_RECONNECT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/></svg>';
@@ -185,13 +190,18 @@ test('closing a tab asks first, closes it on the server and shows another tab; r
 test('full screen covers the window, sizes the page to it, and Escape puts the view back where it was', skip, async () => {
   const browser = await chromium.launch({headless: true});
   try {
-    const page = await mounted(browser, {size: {width: 1200, height: 800}});
+    const page = await mounted(browser, {size: {width: 1200, height: 800}, logo: true});
     await live(page, 900, 700);
     await page.evaluate(() => { document.querySelector('#body').style.maxWidth = '500px'; });
+    // The narrow pane's size is reported first, so the full-screen size below is a change, not the size the view started at.
+    await page.waitForFunction(() => window.sent.some(item => item.url.endsWith('/received') && item.body.page?.[0] < 600));
     await page.click('[data-live-full]');
     const full = await page.evaluate(() => { const section = document.querySelector('.aglive'); const r = section.getBoundingClientRect();
       return {inBody: section.parentElement === document.body, full: section.classList.contains('aglive-full'), size: [r.width, r.height]}; });
     assert.deepEqual(full, {inBody: true, full: true, size: [1200, 800]});
+    // The dashboard's agents menu button floats over every page; full screen covers it, and gives it back on leaving.
+    const onTop = () => page.evaluate(() => { const at = document.elementFromPoint(30, 30); return at.closest('.aglive') ? 'view' : at.closest('.agent-nav-trigger') ? 'logo' : at.tagName; });
+    assert.equal(await onTop(), 'view');
     // Once the stage has settled the server is told the page's new size.
     await page.waitForFunction(() => window.sent.some(item => item.url.endsWith('/received') && item.body.page?.[0] > 1000));
     await page.locator('[data-live-tabs]').focus();
@@ -199,9 +209,11 @@ test('full screen covers the window, sizes the page to it, and Escape puts the v
     assert.deepEqual(await page.evaluate(() => { const section = document.querySelector('.aglive');
       return [section.parentElement.id, section.classList.contains('aglive-full'), document.querySelector('[data-live-full]').getAttribute('aria-pressed')]; }),
     ['body', false, 'false']);
+    assert.equal(await onTop(), 'logo');
     // Teardown while in full screen leaves nothing over the dashboard.
     await page.click('[data-live-full]');
     await page.evaluate(() => window.disposers.forEach(fn => fn()));
     assert.equal(await page.evaluate(() => document.querySelectorAll('.aglive-full').length), 0);
+    assert.equal(await onTop(), 'logo');
   } finally { await browser.close(); }
 });

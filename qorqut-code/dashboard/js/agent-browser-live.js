@@ -240,10 +240,12 @@ async function agliveMount(agentId, body, options) {
     if (on) {
       const mark = document.createComment('live view');
       section.replaceWith(mark); document.body.append(section); section.classList.add('aglive-full');
+      document.body.classList.add('aglive-full-open');           // the agents menu button goes under the view (agent-focus.css)
       const onKey = event => { if (event.key === 'Escape' && event.target !== screen && !event.defaultPrevented) { event.preventDefault(); setFull(false); } };
       document.addEventListener('keydown', onKey);
       leaveFull = () => {
         leaveFull = null; document.removeEventListener('keydown', onKey); section.classList.remove('aglive-full');
+        document.body.classList.remove('aglive-full-open');
         if (mark.isConnected) mark.replaceWith(section); else section.remove();
         full.innerHTML = AGLIVE_ICON.full; full.setAttribute('aria-pressed', 'false'); full.setAttribute('aria-label', 'Full screen'); full.title = 'Full screen';
       };

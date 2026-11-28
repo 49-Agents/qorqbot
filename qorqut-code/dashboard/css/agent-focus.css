@@ -60,8 +60,11 @@
 .aglive-banner{padding:6px 10px;border:1px solid var(--accent);border-radius:8px;background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--fg)}
 .aglive-banner[hidden],.aglive-error[hidden]{display:none}
 .aglive-taken .aglive-screen{box-shadow:0 0 0 2px var(--accent)}
-/* Full screen: the view covers the dashboard's window (under its dialogs, beside the agents menu button). */
-.aglive.aglive-full{position:fixed;inset:0;z-index:290;height:auto;min-height:0;margin:0;padding:10px 12px 12px 68px;background:var(--bg);box-sizing:border-box}
+/* Full screen: the view covers the dashboard's window, the agents menu button included, and stays under its dialogs (.overlay,
+   300) and menus. That button floats at 1000, so while the view is full screen it goes under the view instead of over its
+   top-left corner (the body's aglive-full-open, set by setFull). */
+.aglive.aglive-full{position:fixed;inset:0;z-index:290;height:auto;min-height:0;margin:0;padding:10px 12px 12px;background:var(--bg);box-sizing:border-box}
+body.aglive-full-open .agent-workspace-app .global-agents .agent-nav-trigger{z-index:280}
 
 /* Row: status, scope, title, drag/details/snooze controls. Tasks rhythm comes from .trow
    (css/tasks.css) and the shared column classes; only Focus-specific sizing is here. */
