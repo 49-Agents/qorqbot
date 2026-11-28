@@ -13,9 +13,10 @@ const GLOBAL_CHAT_INFLIGHT = new Map();         // scope -> {text, promise} of a
 const GLOBAL_CHAT_RESENDS = new Map();          // undelivered input id -> {key, pin}: identity of an explicit resend
 const GLOBAL_CHAT_OPENING = new Map();          // agent id -> {text, at, position}: a message (or file) that is opening a closed session, shown at once as a pending bubble
 // agent id -> the owner's messages on their way that open nothing: the session is open (ready, working, or still binding), or the
-// message waits for the one that opens it. [{id, scope, text, probe, send, at, position, state, attempt}]. Each is in the conversation
+// message waits for the one that opens it. [{id, scope, text, send, at, position, state, attempt}]. Each is in the conversation
 // at once as a pending bubble and is replaced by the accepted bubble in the same repaint; one whose outcome is unknown stays, marked,
-// with Retry (the same request and key, so never a second message) and Edit (`outbox`).
+// with Retry (the same request and key, so never a second message) and Edit (`outbox`), until the server lists an input with that
+// request's key. Text never hides one: the owner may send the same words twice.
 const GLOBAL_CHAT_OUTBOX = new Map();
 const GLOBAL_CHAT_HIDDEN = new Set();           // settled inputs the owner dismissed or already resent
 // A session that was just opened writes the owner's line to the transcript about 0.1 s before the input record is stamped, so an echo up to this
@@ -437,19 +438,18 @@ function mountGlobalChat(pane, agent, options = {}) {
       inputType: 'chat', resendable: false, collapsedSource: null, text: held.text, actions: []}}];
   }
   // The owner's messages on their way to an open session (`outbox`), in the order they were sent, after everything the server holds.
-  // One is hidden as soon as the transcript holds its entry or the server already lists it, so nothing shows twice; one of an unknown
-  // outcome offers Retry (the same request) and Edit (the text back in the composer).
+  // One is hidden only by its identity, never by its text: once the server lists an input carrying this request's own key
+  // (`idempotency_key`), that receipt, and then the transcript entry, show the message instead, so nothing shows twice. The same words
+  // sent again, or an earlier message that starts with them, are other messages and never hide it. One of an unknown outcome offers
+  // Retry (the same request) and Edit (the text back in the composer).
   function outboxBubbles() {
     const opened = `${agentId}\nmanaged`;
     const records = outbox.list().filter(record => record.scope === composerScope || record.scope === opened);
     const shown = records.filter(record => {
-      const want = globalChatText(record.probe), since = record.at - GLOBAL_CHAT_ECHO_SLACK;
-      const after = stamp => !(Number.isFinite(Date.parse(stamp)) && Date.parse(stamp) < since);
-      const echoed = !!want && [...entries.values()].some(entry => entry.speaker === 'user' && entry.position > record.position
-        && globalChatText(entry.text).startsWith(want) && after(entry.timestamp));
-      const listed = !!want && inputs.some(item => ownerChat(item) && globalChatText(item.body) === want && after(item.created_at));
-      if (echoed || listed) outbox.end(record);
-      return !echoed && !listed;
+      const key = record.attempt?.key;
+      const listed = !!key && inputs.some(item => ownerChat(item) && item.idempotency_key === key);
+      if (listed) outbox.end(record);
+      return !listed;
     });
     return shown.map(record => {
       const failed = record.state === 'unsent';
@@ -707,7 +707,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     // `attempt`: the frozen request a Retry sends again (its key, pin and files); null for a message still waiting for the opening one.
     start(scope, text, attempt, files = attempt?.files || []) {
       const names = files.map(item => item.file.name).join(', ');
-      const record = {id: `outbox-${newRequestId()}`, scope, text: text.trim() ? text : names, probe: text.trim() ? text : '', send: text,
+      const record = {id: `outbox-${newRequestId()}`, scope, text: text.trim() ? text : names, send: text,
         at: Date.now(), position: attempt?.position ?? newestPosition(), state: 'submitting', attempt};
       GLOBAL_CHAT_OUTBOX.set(agentId, [...outbox.list(), record]);
       if (scope && GLOBAL_CHAT_DRAFTS.get(scope) === text) GLOBAL_CHAT_DRAFTS.delete(scope);

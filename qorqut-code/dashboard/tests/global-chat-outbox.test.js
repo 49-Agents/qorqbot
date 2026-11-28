@@ -81,24 +81,49 @@ test('a message to a ready or working session is in the conversation at once, be
   }
 });
 
-test('while the request is out, the transcript entry or the server’s own receipt of the message hides the pending bubble', async () => {
+test('while the request is out, only the server’s receipt carrying this request’s own key hides the pending bubble', async () => {
   const server = held();
   const c = chat({admit: () => server.promise});
   const sending = c.submit('hello');
   c.entries.set('a1', {id: 'a1', speaker: 'agent', text: 'hello', position: 9, timestamp: new Date().toISOString()});
-  assert.equal(c.shown().length, 1, 'the agent saying the same words is not the owner’s message');
-  c.entries.set('u0', {id: 'u0', speaker: 'user', text: 'hello', position: 2, timestamp: new Date().toISOString()});
-  assert.equal(c.shown().length, 1, 'an older owner entry is not this message');
   c.entries.set('u1', {id: 'u1', speaker: 'user', text: 'hello', position: 10, timestamp: new Date().toISOString()});
-  assert.deepEqual(c.shown(), []);
+  assert.equal(c.shown().length, 1, 'a transcript entry with the same words carries no key: it may be another message');
+  c.inputs.push({id: 'input-0', origin: 'owner', input_type: 'chat', body: 'hello', idempotency_key: 'request-0', state: 'waiting', created_at: new Date().toISOString()});
+  assert.equal(c.shown().length, 1, 'an input with the same words and another key is another message');
+  c.inputs.push({id: 'input-1', origin: 'owner', input_type: 'chat', body: 'hello', idempotency_key: 'request-1', state: 'waiting', created_at: new Date().toISOString()});
+  assert.deepEqual(c.shown(), [], 'the server lists this very request: its receipt is the one shown');
   server.release(); await sending;
+});
 
-  const other = held();
-  const d = chat({admit: () => other.promise});
-  const second = d.submit('hello');
-  d.inputs.push({id: 'input-1', origin: 'owner', input_type: 'chat', body: 'hello', state: 'waiting', created_at: new Date().toISOString()});
-  assert.deepEqual(d.shown(), [], 'the server already lists it: its receipt is the one shown');
-  other.release(); await second;
+test('a lost response for a request the server did accept ends the marked bubble once the server lists its key', async () => {
+  const c = chat({admit: async () => { throw lost(); }});
+  await c.submit('hello');
+  assert.deepEqual(c.shown(), [['hello', 'Couldn’t send', 'Retry', 'Edit']]);
+  c.inputs.push({id: 'input-1', origin: 'owner', input_type: 'chat', body: 'hello', idempotency_key: 'request-1', state: 'waiting', created_at: new Date().toISOString()});
+  assert.deepEqual(c.shown(), []);
+  assert.equal(c.outbox.list().length, 0);
+});
+
+test('the same words sent again within seconds stay on screen while sending and after a lost response', async () => {
+  const server = held();
+  const c = chat({admit: () => server.promise, draft: 'ok'});
+  // The first "ok" was accepted a moment ago: the server lists it and the transcript holds it.
+  c.inputs.push({id: 'input-0', origin: 'owner', input_type: 'chat', body: 'ok', idempotency_key: 'request-0', created_at: new Date().toISOString()});
+  c.entries.set('u0', {id: 'u0', speaker: 'user', position: 5, text: 'ok', timestamp: new Date().toISOString()});
+  const sending = c.submit('ok');
+  assert.deepEqual(c.shown(), [['ok', 'Sending…']]);
+  server.fail(lost()); await sending.catch(() => {}); await later();
+  assert.deepEqual(c.shown(), [['ok', 'Couldn’t send', 'Retry', 'Edit']], 'never lost: not in the composer, so it must be on screen');
+});
+
+test('a short message is not hidden by an earlier, longer one that starts with the same words', async () => {
+  const server = held();
+  const c = chat({admit: () => server.promise, draft: 'hi'});
+  c.entries.set('e1', {speaker: 'user', position: 5, text: 'hi there, can you check the report', timestamp: new Date().toISOString()});
+  const sending = c.submit('hi');
+  assert.deepEqual(c.shown(), [['hi', 'Sending…']]);
+  server.fail(lost()); await sending.catch(() => {}); await later();
+  assert.deepEqual(c.shown(), [['hi', 'Couldn’t send', 'Retry', 'Edit']]);
 });
 
 test('an unknown outcome keeps the message on screen, marked, with Retry and Edit; Retry sends the same request again', async () => {
