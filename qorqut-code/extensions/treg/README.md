@@ -32,6 +32,7 @@ agent. Until the owner has set up treg's key, none of the four reaches an agent.
 ## The key
 
 The owner types the key on the treg card in Settings, Connections, or gives it to Ordubashy, who hands it in with
+`extensions_setup`. Ordubashy gets the guide `plugin/instructions/setup.md` with the actions `status` and `start` of
 `extensions_setup`. Qorqbot checks the key with treg (`/auth/me`, then `/orgs` for a personal key) and keeps the set-up's
 values in `private/extensions/treg/setup.json` with the installation's private-file rules (folders 0700, files 0600).
 The extension reads the key only for a call that needs treg; nothing returns it to the dashboard or an agent. An

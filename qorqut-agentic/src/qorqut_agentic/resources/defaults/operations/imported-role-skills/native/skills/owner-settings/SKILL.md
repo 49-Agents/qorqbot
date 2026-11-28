@@ -22,7 +22,7 @@ Environment variables are read with `environment_list` and `environment_get`.
 owner's own Settings page. Its description lists every setting and the values
 it takes:
 
-- `extension_key`: the OpenRouter key for voice input. treg's key is set up on its card in Settings, Connections, or handed in with `extensions_setup`
+- `extension_key`: the OpenRouter key for voice input. treg's key is set up on its card in Settings, Connections, or handed in with `extensions_setup` (action `give`)
 - `agent_options`: an agent's client, model and effort
 - `agent_client`: downloading Claude Code or Codex, and starting their sign-in
 - `agent_run_mode`: managed sessions or terminals
@@ -48,8 +48,9 @@ OpenRouter's key goes in through Environment, never through `settings_set`:
 
 treg's key does not go through Environment. The owner types it on the treg card
 in Settings, Connections, or gives it to you and you hand it in with
-`extensions_setup`. An installation made before treg's card keeps its key in a
-private file; the first start moves it there, so do not ask for it again.
+`extensions_setup` (action `give`). An installation made before treg's card
+keeps its key in a private file; the first start moves it there, so do not ask
+for it again.
 
 Never ask for a key, password or code in Chat, and never repeat one.
 

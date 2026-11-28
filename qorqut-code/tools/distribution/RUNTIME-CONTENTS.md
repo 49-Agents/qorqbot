@@ -29,8 +29,9 @@ roles, document history and provider-neutral Email Management. Google Calendar
 remains under the host's `extensions/google-calendar` directory. Selecting its
 source does not configure an account or activate a provider. treg is a built-in
 extension folder under the host's `extensions/treg`; the registry finds it at
-every start, and it contacts nothing until the owner adds a key on its
-Connections card or hands one in through `extensions_setup`. The OpenRouter extension is under the host's
+every start, and it contacts nothing until the owner types the key on its
+Connections card, or Ordubashy hands it in with `extensions_setup` (action
+`give`). The OpenRouter extension is under the host's
 `extensions/openrouter` directory in the same way; the launcher selects it for
 every installation, and it contacts nothing until the owner connects their own
 OpenRouter account in the dashboard. The WhatsApp connector is under
