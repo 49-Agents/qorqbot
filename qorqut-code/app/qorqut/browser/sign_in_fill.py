@@ -218,7 +218,8 @@ def fill_tab(tab, store, field, username):
     if refused is not None:
         return 1, {"reason": {"address": MOVED, "focus": MOVED, "field": MOVED, "frame": IN_FRAME,
                               "blocked": DISABLED}.get(refused, MOVED)}
-    if outcome.get("ok") is not True or outcome.get("length") != len(value):
+    # The page counts UTF-16 units (an emoji is two), Python code points.
+    if outcome.get("ok") is not True or outcome.get("length") != len(value.encode("utf-16-le")) // 2:
         return 1, {"reason": NOT_TAKEN, "site": entry["site"]}
     return 0, {"filled": field, "site": entry["site"], "username": entry["username"], "next": FILL_NEXT[field]}
 

@@ -47,6 +47,32 @@ class RedactorTest(unittest.TestCase):
         self.assertEqual(redact(json.dumps("Grüße-geheim", ensure_ascii=False)), json.dumps(HIDDEN))
         self.assertEqual(redact({"a": [CANARY, {"b": (CANARY,)}], "n": 3}), {"a": [HIDDEN, {"b": [HIDDEN]}], "n": 3})
 
+    def test_a_password_json_escaped_twice_or_more_is_hidden(self):
+        # eval of JSON.stringify(form state): the page writes a JSON string, the tool writes it into JSON again, and a
+        # batch reply can add a third level.
+        password = 'Cnry-7Qx!v9"Zk\\w'
+        self.save(password)
+        redact = saved_sign_ins.redactor(self.root)
+        inner = json.dumps({"value": password})
+        twice = json.dumps(inner)
+        thrice = json.dumps(json.dumps({"stdout": twice}))
+        for reply in (twice, thrice):
+            self.assertNotIn("Cnry-7Qx", redact(reply))
+            self.assertIn(HIDDEN, redact(reply))
+
+    def test_a_password_html_escaped_or_url_encoded_is_hidden(self):
+        import html
+        from urllib.parse import quote, quote_plus
+        password = 'a<b>"c\'d&e f'
+        self.save(password)
+        redact = saved_sign_ins.redactor(self.root)
+        for form in (html.escape(password), html.escape(html.escape(password)), quote(password, safe=""),
+                     quote_plus(password, safe="")):
+            self.assertEqual(redact(f"title {form} end"), f"title {HIDDEN} end", form)
+
+    def test_a_password_without_special_characters_has_few_forms(self):
+        self.assertEqual(saved_sign_ins.written_forms("Plain-pass-42!"), {"Plain-pass-42!", "Plain-pass-42%21"})
+
     def test_a_password_that_contains_another_is_hidden_whole(self):
         self.save("abcd")
         self.save("abcd-and-more", site="other.com")

@@ -18,11 +18,13 @@ A saved sign-in is filled only into a page whose address is https and whose host
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import urllib.parse
 import stat
 import threading
 import uuid
@@ -270,19 +272,41 @@ HIDDEN = "[saved password hidden]"
 HIDE_FROM = 4
 
 
+# How many times a reply may have put a value inside a JSON string. Reading form state is often JSON.stringify in eval,
+# whose result the tool writes into JSON again, and a batch reply can add one more.
+_JSON_LEVELS = 4
+
+
+def written_forms(password):
+    """Every way an ordinary reply writes ``password``: as typed; inside a JSON string, escaped up to ``_JSON_LEVELS``
+    times (ASCII-only and not); as HTML writes it in text or an attribute, once or twice; and URL-encoded. A password
+    made of letters, digits and symbols JSON leaves alone has only a few distinct forms."""
+    forms = {password}
+    for ascii_only in (True, False):
+        text = password
+        for _level in range(_JSON_LEVELS):
+            text = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
+            forms.add(text)
+    for form in list(forms):
+        once = html.escape(form, quote=True)
+        forms.update({once, html.escape(once, quote=True), once.replace("&#x27;", "&#39;")})
+    forms.update({urllib.parse.quote(password, safe=""), urllib.parse.quote_plus(password, safe="")})
+    return forms
+
+
 def redactor(instance_root):
     """A function that replaces every saved password of this installation in a reply (a string, or any JSON value of
-    them) with ``HIDDEN``. The store is read once, here. Each password is matched as typed and as JSON writes it inside
-    a string (escaped quotes, backslashes and non-ASCII), because ``eval`` and the batch output show it that way.
+    them) with ``HIDDEN``. The store is read once, here. Each password is matched in every form ``written_forms`` lists:
+    as typed, JSON-escaped (once or several times, as ``eval`` of JSON.stringify and the batch output write it), as HTML
+    writes it, and URL-encoded.
 
     A store that cannot be read at all raises ``_refuse``: a reply is never let through unchecked. What is matched is
     the text itself; a page script that changes the value first (reverses it, encodes it) is not caught."""
     entries, _unreadable = Store(instance_root).entries()
     forms = set()
     for entry in entries:
-        password = entry["password"]
-        if len(password) >= HIDE_FROM:
-            forms.update({password, json.dumps(password)[1:-1], json.dumps(password, ensure_ascii=False)[1:-1]})
+        if len(entry["password"]) >= HIDE_FROM:
+            forms.update(written_forms(entry["password"]))
     if not forms:
         return lambda value: value
     # The longest first, so a password that contains another one is hidden whole.

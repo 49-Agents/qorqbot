@@ -88,7 +88,7 @@ class Page:
             return {"refused": "blocked"}
         self.typed.append(value)
         self.value = value[:self.max_length] if self.max_length is not None else value     # the selected text is replaced
-        return {"ok": True, "length": len(self.value)}
+        return {"ok": True, "length": len(self.value.encode("utf-16-le")) // 2}       # as JS counts: UTF-16 units
 
     def recv(self, timeout=None):
         return json.dumps(self._reply)
@@ -236,6 +236,14 @@ class FillTest(FillCase):
         self.page = Page("https://accounts.google.com/", max_length=5)
         code, reply = self.reply("sign-in-fill", "e7", "password")
         self.assertEqual((code, reply["reason"]), (1, sign_in_fill.NOT_TAKEN))
+
+    def test_a_password_with_an_emoji_is_filled_whole_and_reported_filled(self):
+        # The page counts an emoji as two units, Python as one character.
+        self.store.save(site="google.com", username="ada", password="Emoji\U0001F600Pass42")
+        self.page = Page("https://accounts.google.com/")
+        code, reply = self.reply("sign-in-fill", "e7", "password")
+        self.assertEqual((code, reply.get("filled")), (0, "password"))
+        self.assertEqual(self.page.inserted(), ["Emoji\U0001F600Pass42"])
 
     def test_a_socket_that_breaks_while_typing_says_so_and_carries_no_secret(self):
         self.store.save(site="google.com", username="ada", password=CANARY)

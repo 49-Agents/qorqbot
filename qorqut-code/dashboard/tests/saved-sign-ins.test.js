@@ -48,10 +48,12 @@ test('deleting asks once in the row, and an empty or partly unreadable store say
 test('the section says plainly what protects the passwords and what does not', () => {
   assert.match(savedSignIns.STORED, /on this computer/);
   assert.match(savedSignIns.STORED, /a file only your user account can read/);
-  assert.match(savedSignIns.STORED, /Agents never receive a password: Qorqbot types it into the page itself and hides it from anything an agent reads back/);
+  assert.match(savedSignIns.STORED, /Agents never receive a password: Qorqbot types it into the page itself and hides it in the text agents read back/);
   // Only Claude Code agents have a rule against opening the file; saying "agents are blocked" would promise it for Codex too.
-  assert.match(savedSignIns.STORED, /Claude Code agents are also blocked from opening that file/);
-  assert.match(savedSignIns.STORED, /agents with full computer access \(such as Codex in Full Access mode\) could still read it/);
+  assert.match(savedSignIns.STORED, /This is not a hard wall/);
+  assert.match(savedSignIns.STORED, /a screenshot of the field/);
+  assert.match(savedSignIns.STORED, /agents with full computer access such as Codex in Full Access mode, by opening the file/);
+  assert.match(savedSignIns.STORED, /Claude Code agents are blocked from opening it in the usual ways/);
   assert.doesNotMatch(savedSignIns.STORED, /Agents are blocked/);
   assert.doesNotMatch(savedSignIns.STORED, /never see/);
   assert.match(savedSignIns.GOOGLE_HINT, /Gmail or any Google account, save google\.com/);

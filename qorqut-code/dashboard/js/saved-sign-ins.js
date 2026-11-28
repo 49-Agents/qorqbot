@@ -7,7 +7,7 @@
 const savedSignIns = (() => {
   const ROUTE = '/root/sign-ins';
   const INTRO = 'Agents sign in to these websites for you, so they do not have to ask. An agent fills the saved username and password into the site’s own https sign-in page, or a page of one of its subdomains, and never receives the password.';
-  const STORED = 'Passwords are stored on this computer in a file only your user account can read, and never sent to Qorqbot’s servers. Agents never receive a password: Qorqbot types it into the page itself and hides it from anything an agent reads back. Claude Code agents are also blocked from opening that file; agents with full computer access (such as Codex in Full Access mode) could still read it.';
+  const STORED = 'Passwords are stored on this computer in a file only your user account can read, and never sent to Qorqbot’s servers. Agents never receive a password: Qorqbot types it into the page itself and hides it in the text agents read back, which keeps it out of their replies and transcripts. This is not a hard wall: an agent that set out to get it could still see it, for example in a screenshot of the field or, for agents with full computer access such as Codex in Full Access mode, by opening the file. Claude Code agents are blocked from opening it in the usual ways.';
   const GOOGLE_HINT = 'For Gmail or any Google account, save google.com.';
   // Sites whose sign-in page is on another host, so a sign-in saved for them would never be filled. Said, never rewritten.
   const SIGN_IN_ELSEWHERE = {
