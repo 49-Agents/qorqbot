@@ -272,6 +272,31 @@ class RequestBodyTest(unittest.TestCase):
                     self.assertEqual(operations._request_body(entry, params), expected)
 
 
+class RefusalTest(unittest.TestCase):
+    """Requirement A's one rule alone: which answers are a refusal, and of which kind."""
+
+    REFUSED = {"x-treg-error": "1"}
+
+    def test_a_queued_task_that_is_not_this_keys_is_an_ordinary_refusal_not_a_bad_key(self):
+        cases = (
+            ("403 with the word in detail",
+             Answer(403, self.REFUSED, {"detail": {"error": "async_resource_not_owned"}}), "other"),
+            ("403 with the word at the top", Answer(403, self.REFUSED, {"error": "async_resource_not_owned"}), "other"),
+            ("401 with the word", Answer(401, self.REFUSED, {"error": "async_resource_not_owned"}), "other"),
+            ("403 with invalid_key", Answer(403, self.REFUSED, {"error": "invalid_key"}), "bad_key"),
+            ("403 with no word", Answer(403, self.REFUSED, {"detail": {"message": "no"}}), "bad_key"),
+            ("403 without funds", Answer(403, self.REFUSED, {"error": "funds_required"}), "other"),
+            ("403 with a blocked tag", Answer(403, self.REFUSED, {"error": "tag_blocked"}), "other"),
+            ("402 over the ceiling", Answer(402, self.REFUSED, {"error": "route_max_cost"}), "over_ceiling"),
+            ("402 without funds", Answer(402, self.REFUSED, {"error": "funds_required"}), "no_funds"),
+            ("the same body without the header",
+             Answer(403, {}, {"detail": {"error": "async_resource_not_owned"}}), None),
+        )
+        for label, answer, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(operations.refusal(answer), expected)
+
+
 class LookupTest(Base):
     def setUp(self):
         super().setUp()
@@ -332,6 +357,22 @@ class LookupTest(Base):
         # The provider's own 401, relayed by treg, is an answer and not a key problem.
         self.client.answer = Answer(401, {}, {"message": "profile is private"})
         self.assertEqual(self.invoke(operations.LOOKUP, {"tool_id": DATA["id"]})["status"], 401)
+
+    def test_a_queued_task_the_saved_key_did_not_post_is_answered_with_its_own_note_and_the_body(self):
+        body = {"detail": {"error": "async_resource_not_owned",
+                           "message": "this async task or result is not available to the current team"}}
+        self.client.answer = Answer(403, {"x-treg-error": "1"}, body)
+        result = self.invoke(operations.LOOKUP, {"tool_id": DATA["id"]})
+        self.assertEqual(result["status"], 403)
+        self.assertEqual(result["note"],
+                         "treg refused: this task or result is not one the saved key may read. A queued task is read "
+                         "with the key that posted it; check the id.")
+        self.assertEqual(result["result"], body)
+
+    def test_a_refused_key_is_still_raised_as_bad_key(self):
+        self.client.answer = Answer(403, {"x-treg-error": "1"}, {"error": "invalid_key"})
+        error = self.refused("operation_unavailable", self.invoke, operations.LOOKUP, {"tool_id": DATA["id"]})
+        self.assertEqual(error.message, operations.BAD_KEY)
 
     def test_a_very_large_answer_is_cut_to_its_start(self):
         self.client.answer = Answer(200, {"x-treg-cost-micro": "1000"}, {"rows": ["y" * 1000] * 400})

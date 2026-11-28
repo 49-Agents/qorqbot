@@ -67,8 +67,9 @@ class PaidLookups:
         ``ready``. Otherwise answers what the provider answers: ``tool_id``, ``ok``, ``status``, ``cost_usd``,
         ``call_id``, ``served_by``, ``upstream_failed`` (the provider's own report that it refused the request, for
         example ``"tasks.0.status_code=40501"``, or ``None``), ``refused`` (``None``, ``"over_ceiling"``, ``"no_funds"``
-        or ``"other"``), ``body`` (the whole answer, or ``None`` when it was larger than the client read) and
-        ``truncated``."""
+        or ``"other"``), ``error`` (the provider's own short word for a refusal, for example
+        ``"async_resource_not_owned"``, or ``None``), ``body`` (the whole answer, or ``None`` when it was larger than the
+        client read) and ``truncated``."""
         provider_id = self._provider()
         caller = self._entry(extension)
         if (caller is None or caller.manifest is None or caller.status != "ready"

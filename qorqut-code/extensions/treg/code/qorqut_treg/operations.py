@@ -53,6 +53,9 @@ NOT_SET_UP = ("treg is not set up yet. The owner adds the key on the treg card i
               "hands it in with extensions_setup.")
 BAD_KEY = ("treg did not accept the saved key. The owner adds a new one on the treg card in Settings, Connections, or "
            "Ordubashy hands it in with extensions_setup.")
+NOT_OWNED_ERROR = "async_resource_not_owned"
+NOT_OWNED = ("treg refused: this task or result is not one the saved key may read. A queued task is read with the key "
+             "that posted it; check the id.")
 
 ARGUMENTS = {
     SEARCH: schema({"query": {"type": "string", "minLength": 1, "maxLength": 300,
@@ -149,11 +152,12 @@ def _request_body(entry, params):
 
 def refusal(answer):
     """``None`` for an answer, otherwise treg's own kind of refusal: ``"bad_key"``, ``"over_ceiling"``, ``"no_funds"``
-    or ``"other"``. The same reading serves ``treg_lookup`` and the paid-lookup door."""
+    or ``"other"``. The same reading serves ``treg_lookup`` and the paid-lookup door. A 401 or 403 that reads a task or
+    a result the key did not post (``NOT_OWNED_ERROR``) is that refusal, not a key problem."""
     if answer.headers.get("x-treg-error") is None:
         return None
     code = _error_code(answer.body)
-    if answer.status in (401, 403) and code not in ("funds_required", "tag_blocked"):
+    if answer.status in (401, 403) and code not in ("funds_required", "tag_blocked", NOT_OWNED_ERROR):
         return "bad_key"
     if answer.status == 402 and code == "route_max_cost":
         return "over_ceiling"
@@ -295,6 +299,8 @@ class TregOperations:
                               "without approval. Use a cheaper tool or a smaller request, or ask the owner.")
         elif refused == "no_funds":
             result["note"] = "The owner's treg balance is too low for this lookup. Ask the owner to add funds at treg.to."
+        elif refused == "other" and _error_code(answer.body) == NOT_OWNED_ERROR:
+            result["note"] = NOT_OWNED
         elif refused:
             result["note"] = "treg refused this call; its answer says why."
         body = None if answer.truncated else _bounded(answer.body, MAX_RESULT_BYTES)
@@ -365,6 +371,7 @@ class TregOperations:
                 "call_id": answer.headers.get("x-treg-call-id"), "served_by": answer.headers.get("x-treg-served-by"),
                 "upstream_failed": answer.headers.get("x-treg-upstream-failed"),
                 "refused": None if refused is None else refused,
+                "error": None if refused is None else _error_code(answer.body),
                 "body": None if answer.truncated else answer.body, "truncated": answer.truncated}
 
     def _record(self, extension, agent_id, tool_id, ceiling, answer=None):

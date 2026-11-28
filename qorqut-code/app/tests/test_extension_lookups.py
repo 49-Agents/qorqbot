@@ -50,7 +50,8 @@ ACTION = {"id": "x.tweet.create", "kind": "action", "method": "POST", "name": "P
 READ_GET = {"id": "scrape.x.profile", "kind": "data", "method": "GET", "name": "Profile", "cost": {"usd": 0.002}}
 TOOLS = {entry["id"]: entry for entry in (DATA, ACTION, READ_GET)}
 BOUGHT = {"tool_id": DATA["id"], "ok": True, "status": 200, "cost_usd": 0.0005, "call_id": "call-1",
-          "served_by": "serpstat", "upstream_failed": None, "refused": None, "body": {"rows": [1, 2]}, "truncated": False}
+          "served_by": "serpstat", "upstream_failed": None, "refused": None, "error": None, "body": {"rows": [1, 2]},
+          "truncated": False}
 
 
 class Entry:
@@ -350,7 +351,7 @@ class TregPaidTest(unittest.TestCase):
         result = self.buy(params={"keywords": ["seo"]})
         self.assertEqual(result, {**BOUGHT, "body": {"rows": [1, 2]}})
         self.assertEqual(set(result), {"tool_id", "ok", "status", "cost_usd", "call_id", "served_by", "upstream_failed",
-                                       "refused", "body", "truncated"})
+                                       "refused", "error", "body", "truncated"})
         call = self.client.calls[0]
         self.assertEqual((call.tool_id, call.method, call.params, call.key, call.ceiling),
                          (DATA["id"], "POST", {"keywords": ["seo"]}, KEY, 0.10))
@@ -455,6 +456,28 @@ class TregPaidTest(unittest.TestCase):
             self.buy()
         self.assertEqual((caught.exception.code, caught.exception.message), ("operation_unavailable", BAD_KEY))
         self.assertEqual(self.database.rows()[-1]["status"], 401)       # the call was sent, so it is recorded
+
+    def test_a_queued_task_another_key_posted_is_answered_with_tregs_word_for_it_and_recorded(self):
+        body = {"detail": {"error": "async_resource_not_owned",
+                           "message": "this async task or result is not available to the current team"}}
+        self.client.answer = Answer(403, {"x-treg-error": "1"}, body)
+        result = self.buy()
+        self.assertEqual((result["refused"], result["status"], result["error"], result["body"]),
+                         ("other", 403, "async_resource_not_owned", body))
+        [row] = self.database.rows()
+        self.assertEqual((row["extension"], row["tool_id"], row["status"], row["ok"]),
+                         ("lookupuser", DATA["id"], 403, 0))
+
+    def test_the_answer_names_the_providers_word_for_a_refusal_and_none_otherwise(self):
+        self.assertIsNone(self.buy()["error"])
+        cases = ((Answer(402, {"x-treg-error": "1"}, {"error": "route_max_cost"}), "over_ceiling", "route_max_cost"),
+                 (Answer(402, {"x-treg-error": "1"}, {"detail": {"error": "funds_required"}}), "no_funds",
+                  "funds_required"))
+        for answer, refused, error in cases:
+            with self.subTest(refused=refused):
+                self.client.answer = answer
+                result = self.buy()
+                self.assertEqual((result["refused"], result["error"]), (refused, error))
 
     def test_an_answer_larger_than_the_client_reads_has_no_body(self):
         self.client.answer = Answer(200, {"x-treg-cost-micro": "1000"}, "x" * 100, truncated=True)
