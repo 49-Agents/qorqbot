@@ -552,7 +552,7 @@ files hold, it reports a problem and never fails.
 | The plugin part copied into the agentic layer, kept in its history | Exists |
 | On and off per agent, with the session restart | Exists; switched by the owner or by Ordubashy |
 | The code part of an extension loaded from its folder | Exists for tools, services, the set-up handler and tables; treg uses the tools, the key set-up, its private folder and its table of bought lookups, and offers the paid-lookup door. A code part that uses any other part of the declaration is refused until that is built |
-| Packages an extension brings | Exist: judged against the running Qorqbot, unpacked at install, one version across extensions. Not tried yet with a real download on a running installation, nor on a Mac or Windows disk |
+| Packages an extension brings | Exist: judged against the running Qorqbot, unpacked at install, one version across extensions. A download over HTTP from the same computer is tested. Not tried yet with a download from another computer, nor on a Mac or Windows disk |
 | Tables of an extension's own | Exist: declared by the code, made at a start or before a staged folder is moved in, recorded in the database, read wherever the database is opened (start, upgrade, app update, recovery), kept over a removal. Not built: deleting them, which waits for the owner's decision; changing or dropping a table in an update, which the contract forbids |
 | Skill discovery line and the skill-read gate | Exist |
 | Approved Learning Applier proposals being applied | To build; nothing is applied today |
@@ -563,7 +563,7 @@ files hold, it reports a problem and never fails.
 | One private folder per extension | Exists for extensions under this contract; treg keeps its key set-up and its lookup ceiling there. Each of today's extensions picks its own files |
 | Hooks and nudges list | Exists for extensions. Qorqbot's own points, about thirty, are still written separately |
 | Record types | Exist. A record is a Task of the type's base with `record_type` set and its extra values as custom fields. The Type editor, the CRM row form, `tasks_create`, `tasks_update` and `crm_entries_add` take it, and `tasks_list` filters by it. No table |
-| The index of downloadable extensions | Qorqbot reads the file next to the app, and a tool writes it from the extension folders and their bundles. No release step runs that tool yet, so no release carries an index |
+| The index of downloadable extensions | Qorqbot reads the file next to the app. One command, `tools/distribution/extension_release.py`, builds the bundles of the given extension folders and writes the index of them. No release step runs it yet, so no release carries an index, and nothing puts the bundles where installations download them |
 | The checker | Exists in part ([section 12](#12-the-checker)); Qorqbot runs it at start, at a bundle build and on a downloaded bundle |
 
 ## 14. Where today's extensions differ
