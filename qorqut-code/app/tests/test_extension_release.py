@@ -1,13 +1,12 @@
 """The release command (``tools/distribution/extension_release.py``): one command that writes the bundles of the given
-extension folders and the index that lists them, and installations that install what it wrote, downloaded over HTTP.
+extension folders and the index that lists them.
 
-The command is loaded as the other tool tests load their tool; the wheels are made with ``make_wheel`` and every bundle
-is built by the real ``build_folder``. The download tests put the release behind ``http.server`` on this computer only
-(``127.0.0.1``, a port the system picks) and stage, apply and start as a running installation does."""
+The command is loaded as the other tool tests load their tool, the wheels are made with ``make_wheel`` and every bundle
+is built by the real ``build_folder``. The tests that download a release over HTTP are ``test_extension_release_download``
+and ``test_extension_release_start``, which use ``release`` and ``Server`` from here."""
 import http.server
 import importlib.util
 import json
-import logging
 import os
 from pathlib import Path
 import re
@@ -24,13 +23,9 @@ import yaml
 
 from qorqut import extension_index
 from qorqut.bootstrap import extension_bundle as reading
-from qorqut.bootstrap import extension_change as change
 
-from test_extension_change import ChangeCase
 from test_extension_deps import make_wheel
-from test_extension_tables_change import ChangeTablesCase
 from test_extension_tables_runtime import rename
-from test_extension_tables_wheels import COLUMN, TablesFromAWheelTest
 
 TESTS = Path(__file__).resolve().parent
 FIXTURES = TESTS / "fixtures" / "extension-contract"
@@ -295,6 +290,15 @@ class RefusalTest(CommandTest):
             archive.writestr("qorqbot_pure/extra.py", b"")
         self.refused("Wheel RECORD does not cover its exact files", wheels=wheels)
 
+    def test_a_wheels_folder_that_is_not_there_is_refused(self):
+        wheels = self.root / "absent-wheels"
+        self.refused(f"The wheels folder {wheels} does not exist.", wheels=wheels)
+
+    def test_a_wheels_path_that_is_not_a_folder_is_refused(self):
+        wheels = self.root / "wheels.txt"
+        wheels.write_text("Not a folder.\n")
+        self.refused(f"The wheels folder {wheels} is not a folder.", wheels=wheels)
+
     def test_an_output_that_exists_is_refused_and_left_as_it_was(self):
         self.output.mkdir()
         kept = self.output / "kept.txt"
@@ -319,6 +323,12 @@ class CommandLineTest(CommandTest):
     def arguments(self, output):
         return self.folder, "--app-version", "1.7.0", "--base-url", BASE, "--output", output
 
+    def assertRefusedByTheCommand(self, refused, said):
+        self.assertEqual(refused.returncode, 1)
+        self.assertEqual(refused.stdout, "")
+        self.assertEqual(refused.stderr, f"Extension release: {said}\n")
+        self.assertFalse(os.path.lexists(self.output))
+
     def test_the_command_line_prints_the_summary_and_refuses_with_one_sentence(self):
         printed = self.run_tool(*self.arguments(self.output))
         self.assertEqual(printed.returncode, 0, printed.stderr)
@@ -334,91 +344,16 @@ class CommandLineTest(CommandTest):
         self.assertEqual(refused.stderr,
                          f"Extension release: The output folder {self.output} already exists.\n")
 
+    def test_the_command_line_refuses_a_wheels_folder_that_is_not_there(self):
+        wheels = self.root / "absent-wheels"
+        self.assertRefusedByTheCommand(self.run_tool(*self.arguments(self.output), "--wheels", wheels),
+                                       f"The wheels folder {wheels} does not exist.")
 
-class DownloadCase(ChangeCase):
-    """The ``network`` example released by ``build_release`` into a folder served over HTTP by this computer."""
-
-    def setUp(self):
-        super().setUp()
-        self.served = self.root / "served"
-        self.served.mkdir()
-        self.server = Server(self.served, self)
-        self.base = f"http://127.0.0.1:{self.server.port}/release"
-        self.written = release.build_release([self.source], None, "1.7.0", self.base, self.served / "release")
-        self.bundle = self.served / "release" / "network-1.0.0-any.tar.gz"
-
-    def download(self):
-        """``stage`` over the line of the release's index: the bundle comes from the server."""
-        entry, chosen = extension_index.load(self.written["index"]).entry_for("network", "linux-x86_64")
-        return change.stage(self.paths, entry, chosen, requested_by="agent-ordubashy", restart=self.restart)
-
-    def assertNothingStaged(self, outcome):
-        self.assertFalse(outcome.staged)
-        self.assertEqual((self.restarts, change.pending(self.paths)), ([], None))
-        self.assertEqual(os.listdir(change.staging(self.paths)), [])
-        self.assertFalse(self.installed().exists())
-
-
-class DownloadTest(DownloadCase):
-    def test_the_bundle_of_the_release_is_downloaded_and_the_extension_starts_ready(self):
-        self.assertStaged(self.download())
-        self.assertEqual(self.server.lines, ["GET /release/network-1.0.0-any.tar.gz"])
-        change.apply_pending(self.paths)
-        self.assertTrue((self.installed() / "extension.yaml").is_file())
-        self.assertEqual([(item.id, item.status) for item in self.start().list()], [("network", "ready")])
-
-    def test_a_bundle_that_changed_after_the_index_was_written_is_refused(self):
-        body = bytearray(self.bundle.read_bytes())
-        body[len(body) // 2] ^= 0xFF
-        self.bundle.write_bytes(bytes(body))
-        outcome = self.download()
-        self.assertEqual(outcome, change.Outcome(False, "The downloaded bundle does not have the checksum the index "
-                                                        "gives."))
-        self.assertNothingStaged(outcome)
-
-    def test_a_bundle_the_server_does_not_have_is_refused(self):
-        self.bundle.unlink()
-        outcome = self.download()
-        self.assertIn("The bundle could not be downloaded or unpacked:", outcome.note)
-        self.assertNothingStaged(outcome)
-
-    def test_a_bundle_larger_than_the_index_says_is_refused(self):
-        size = self.bundle.stat().st_size
-        self.bundle.write_bytes(self.bundle.read_bytes() + b"more")
-        outcome = self.download()
-        self.assertEqual(outcome, change.Outcome(False, f"The bundle is larger than the {size} bytes the index gives."))
-        self.assertNothingStaged(outcome)
-
-
-class DownloadStartTest(ChangeTablesCase):
-    """The ``tablenote`` variant whose tables come from a module of its wheel, released and downloaded over HTTP."""
-
-    variant = TablesFromAWheelTest.variant
-
-    def setUp(self):
-        super().setUp()
-        self.served = self.paths.instance_root.parent / "served"
-        shutil.rmtree(self.served, ignore_errors=True)
-        self.served.mkdir()
-        self.server = Server(self.served, self)
-        self.base = f"http://127.0.0.1:{self.server.port}/release"
-
-    def test_a_bundle_downloaded_over_http_installs_the_table_of_its_wheel(self):
-        folder, _ = self.variant()
-        written = release.build_release([folder], self.release / "wheels", "1.7.0", self.base,
-                                        self.served / "release")
-        entry, chosen = extension_index.load(written["index"]).entry_for("tablenote", "linux-x86_64")
-        outcome = change.stage(self.paths, entry, chosen, restart=lambda reason: True)
-        self.assertTrue(outcome.staged, outcome.note)
-        with self.assertLogs("qorqut.bootstrap.extension_tables", logging.WARNING):
-            self.assertEqual(self.apply(), {"state": "done", "note": None})
-        self.finish()
-        made = self.store("SELECT sql FROM sqlite_master WHERE name = 'tablenote_items'")[0][0]
-        self.assertIn(COLUMN, made)
-        runtime = self.start()
-        self.assertEqual(self.entry(runtime, "tablenote")["status"], "ready")
-        self.assertEqual(self.count(runtime), 0)
-        self.assertEqual(self.server.lines, ["GET /release/tablenote-1.0.0-any.tar.gz"])
+    def test_the_command_line_refuses_a_wheels_path_that_is_not_a_folder(self):
+        wheels = self.root / "wheels.txt"
+        wheels.write_text("Not a folder.\n")
+        self.assertRefusedByTheCommand(self.run_tool(*self.arguments(self.output), "--wheels", wheels),
+                                       f"The wheels folder {wheels} is not a folder.")
 
 
 if __name__ == "__main__":
