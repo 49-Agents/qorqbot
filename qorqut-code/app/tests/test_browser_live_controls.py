@@ -315,9 +315,35 @@ class GateTest(batch_tests.BatchCase):
     def setUp(self):
         super().setUp()
         self.access.runtime.paths = SimpleNamespace(runtime=self.root.resolve(), instance_root=self.root.resolve())
+        # Which agents are on the Shared browser: the saved choice ``_shared_target`` also holds the target to.
+        self.shared = {ATLAS}
+        patcher = mock.patch.object(agent_browsers, "uses_shared", lambda _paths, agent_id: agent_id in self.shared)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def command(self, command):
         return self.access.tool(actor(ATLAS), "command", {"action": "command", "handle": self.handle, "command": command})
+
+    def test_an_agent_on_its_own_browser_is_not_held_by_a_take_over_of_the_shared_one(self):
+        takeover.take(self.access.runtime.paths, TAB)
+        self.shared = set()
+        self.assertEqual(self.command(["click", "e1"])["exit_code"], 0)
+        self.assertEqual(self.batch([["goto", "https://example.com"], ["click", "e1"]])["exit_code"], 0)
+        self.assertEqual([call["command"][0] for call in self.ran], ["click", "goto", "click"])
+        self.shared = {ATLAS}
+        self.ran.clear(), self.resolved.clear()
+        self.refused(lambda: self.command(["click", "e1"]))
+
+    def test_ordubashy_acting_in_a_workers_tabs_is_held_when_that_worker_is_on_the_shared_browser(self):
+        handle = self.access.tool(batch_tests.actor(batch_tests.ORDUBASHY), "acquire",
+                                  {"action": "acquire", "protocol": "handles", "browser_id": ATLAS})["handle"]
+        self.resolved.clear()
+        takeover.take(self.access.runtime.paths, TAB)
+        call = lambda: self.access.tool(batch_tests.actor(batch_tests.ORDUBASHY), "command",
+                                        {"action": "command", "handle": handle, "command": ["click", "e1"]})
+        self.refused(call)
+        self.shared = set()
+        self.assertEqual(call()["exit_code"], 0)
 
     def refused(self, call):
         with self.assertRaises(DomainError) as caught:

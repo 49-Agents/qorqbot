@@ -538,10 +538,16 @@ class BrowserAccess:
                 generation=generation, browser_key=browser_key, owner_id=assignment_id, redact=redact)
 
     def _owner_gate(self, browser_key, commands):
-        """While the owner has taken over the Shared browser (``takeover``), a command that acts on a page is refused before
-        anything runs; one that only reads goes on. Only the agents' configured browsers are the Shared browser."""
-        if browser_key.startswith("configured:"):
-            from . import takeover
+        """While the owner has taken over the Shared browser (``takeover``), a command that acts on a page of it is refused
+        before anything runs; one that only reads goes on. The take-over is of the Shared browser only: an agent whose
+        configured browser is its own (``agent_browsers.uses_shared`` is false) and a managed desktop are not held by it.
+        The agent's saved choice is what ``_shared_target`` later requires its target to agree with, so a command that
+        passes here as not-Shared cannot then run in the Shared browser."""
+        if not browser_key.startswith("configured:"):
+            return
+        from . import takeover
+        from .agent_browsers import uses_shared
+        if uses_shared(self.runtime.paths, browser_key.split(":", 1)[1]):
             takeover.refuse_unless_free(self.runtime.paths, commands)
 
     @contextmanager
