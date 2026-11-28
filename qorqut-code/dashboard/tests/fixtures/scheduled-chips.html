@@ -13,7 +13,8 @@ const sjDateTime=d=>String(d), aicon=()=>'', coreData=r=>r.data;
 let sequence=0;const newRequestId=()=>'request-'+(++sequence);
 const globalAgentProfile=()=>null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
 const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
-const at=hour=>({yy:2026,mm:11,dd:28,hh:hour,mi:0});
+// A fixed day in the past, so none of these is ever "today" for the browser running the test.
+const at=hour=>({yy:2026,mm:11,dd:20,hh:hour,mi:0});
 const stamp=(o)=>{const p=n=>String(n).padStart(2,'0');return `${o.yy}-${p(o.mm)}-${p(o.dd)}T${p(o.hh)}:${p(o.mi)}:00Z`;};
 const now=new Date('2026-11-27T12:00:00Z');
 const base=(id,state,title,schedule,attention={notify:1,urgent:0,blocking:0})=>({id,state,category:'platform_action',operation_name:'tasks_create',review_project_id:null,
@@ -27,8 +28,9 @@ const items={
   expired:base('expired','cancelled','Old note',{state:'expired',at:stamp(at(9)),needs_approval:false,approved_by_policy:false},{notify:1,urgent:1,blocking:0}),
   project:base('project','approved','Project send',{state:'waiting',at:stamp(at(16)),needs_approval:false,approved_by_policy:false}),
 };
-// One whose time is today in this zone, to check the short form.
-items.today=base('today','approved','Runs today',{state:'waiting',at:new Date(Date.now()+3600e3).toISOString(),needs_approval:false,approved_by_policy:false});
+// One whose time is today in this zone (noon, so it never crosses midnight), to check the short form.
+const noonToday=new Date();noonToday.setHours(12,0,0,0);
+items.today=base('today','approved','Runs today',{state:'waiting',at:noonToday.toISOString(),needs_approval:false,approved_by_policy:false});
 items.project.review_project_id='b1';
 const row=(id,project=null)=>({id:'signoff:'+id+':2:hash-'+id+':'+items[id].schedule.state,kind:'signoff',signoff_id:id,title:items[id].title,text:items[id].title,
   category:items[id].category,project_id:project,project:project?'demo':null,created_at:'2026-11-27T09:00:00Z',schedule:{...items[id].schedule},

@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import json
 import unittest
+from zoneinfo import ZoneInfo
 
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
@@ -447,9 +448,10 @@ class ScheduleFixture(unittest.TestCase):
         self.assertEqual(lines[0], 'SCHEDULED WORK WAITING (times in America/Puerto_Rico time):')
         # Own work only, soonest first, each with its local time and its waiting state.
         self.assertEqual(len(lines), 4)
-        self.assertIn(self.at(60).split('T')[0], lines[1])
+        # The date is the owner's, not UTC's: they differ for a few hours each evening.
+        self.assertIn(local_time.local_date(self.at(60), ZoneInfo('America/Puerto_Rico')), lines[1])
         self.assertIn('approved, runs at its time', lines[1])
-        self.assertIn(self.at(180).split('T')[0], lines[2])
+        self.assertIn(local_time.local_date(self.at(180), ZoneInfo('America/Puerto_Rico')), lines[2])
         self.assertIn('Tasks Update', lines[1])
         self.assertNotIn('proposed by', section)
         # The coordinator sees every agent's waiting work, marked as another agent's.
@@ -496,6 +498,12 @@ class ScheduleFixture(unittest.TestCase):
                          ('working', False, False))
 
     def test_the_owner_queue_keeps_waiting_ran_and_yellow_scheduled_work(self):
+        # "Today" is the owner's day: pin the zone and start the clock early in tomorrow's day, so the run times
+        # 20 to 45 minutes on never cross midnight whatever hour the test runs.
+        self.addCleanup(local_time.set_agent_timezone, None)
+        local_time.set_agent_timezone('UTC')
+        tomorrow = datetime.fromisoformat(self.now.replace('Z', '+00:00')).date() + timedelta(days=1)
+        self.now = f'{tomorrow.isoformat()}T08:00:00.000000Z'
         self.policy.modes['tasks_update'] = 'signoff'
         too_late = self.scheduled(45)
         self.policy.modes.pop('tasks_update')
