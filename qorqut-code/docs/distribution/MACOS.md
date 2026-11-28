@@ -50,12 +50,31 @@ separately installed connectors or changed managed instructions are not yet
 supported. The updater closes any open agent sessions first; they start again when you next message the agent. With Terminals (legacy) it refuses while agent terminals run. Stop Qorqbot before removal. Removing the folder removes
 its data; user-installed external programs remain installed.
 
-Google Calendar is bundled inactive. WhatsApp is built in with a helper for Apple
-silicon and stays dormant until the owner sets it up by asking Ordubashy or from
-Settings > Connections. Fastmail is a separate platform-neutral bundle; Telegram
-needs its Mac Pillow bundle.
-Use the matching source's connector setup guides and `extension-install` command.
-Users supply their accounts and provider setup.
+Connectors on the Mac (checked on Apple silicon with a folder install built from
+this source):
+
+- OpenRouter and treg are built in; each turns on when its key is saved in
+  Settings > Connections. Voice input records from the microphone; see the app
+  section below for the Mac app's permission.
+- WhatsApp is built in with a helper for Apple silicon and stays dormant until
+  the owner sets it up by asking Ordubashy or from Settings > Connections. Link
+  phone starts the helper (`instance/run/wa/read.sock`) and shows the code on the
+  card; the owner then scans it with the phone.
+- Google Calendar is bundled inactive; `./qorqbot calendar-connect` opens
+  Google's consent page in the default browser and waits on a loopback port, as
+  on Linux. The owner supplies the Google OAuth client.
+- Telegram is a separate bundle that must carry the Mac Pillow wheel (built on a
+  Mac with `pip download --only-binary=:all: Pillow==...`). Its local program
+  gateway identifies callers by `LOCAL_PEERCRED`, as Linux does by `SO_PEERCRED`.
+  The owner supplies the bot and chats.
+- Fastmail is a separate platform-neutral bundle. Its `--config` names the email
+  engine's address and admin token file (the config file itself must be private,
+  mode 0600). The engine runs on the Mac but refuses to start without a valid
+  Fastmail API token; its optional Outlook watchdog is Linux-only.
+
+Install Telegram and Fastmail with `./qorqbot extension-install` while Qorqbot is
+stopped, following the matching source's connector setup guides. Users supply
+their accounts and provider setup.
 
 ## Qualification limits
 
@@ -135,6 +154,13 @@ and agent-browser, so the app needs nothing installed on the Mac.
   Details and Show Log actions. The log is shown only then.
 - Links to the dashboard's own pages open new app windows; other links open in
   the default browser. **View > Open in Browser** shows the dashboard there.
+- Only the dashboard gets web permissions (notifications, clipboard), and of
+  media only the microphone, for voice input; never the camera or the screen. The
+  signed app carries the `com.apple.security.device.audio-input` entitlement and
+  a microphone purpose string: macOS asks once, and a refusal is changed in
+  **System Settings > Privacy & Security > Microphone**. Without the entitlement
+  a hardened-runtime app gets a silent microphone and no prompt (Qorqbot
+  1.6.0 and 1.6.1, the first signed releases).
 - The app log is `~/Qorqbot/launcher.log`; the server log stays in
   `instance/logs/application.log`.
 
