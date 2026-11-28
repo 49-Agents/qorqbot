@@ -137,8 +137,8 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
     // The failures never block the decision.
     card.querySelector('[data-sg="respond"]').click();await wait(200);
     out.acknowledged=posts.length===1 && posts[0].action==='respond';
-    // A chat card stays compact: references stay links.
-    out.chatCard=!!hosts.card.querySelector('.sg-report a.safe-link') && !hosts.card.querySelector('[data-sg-attachment]');
+    // A chat row carries no content: no text and no attachments; they are read in Focus.
+    out.chatCard=!!hosts.card.querySelector('.sg-chat-row') && !hosts.card.querySelector('.sg-report') && !hosts.card.querySelector('[data-sg-attachment]');
     views.list.dispose();
   } catch(error) {out.error=error.stack;}
   document.getElementById('out').textContent=JSON.stringify(out);

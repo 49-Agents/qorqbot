@@ -560,7 +560,8 @@ const attentionQueue=(()=>{
   document.addEventListener('reply-notifications-changed',()=>{if(signoffMounts.size)paintSignoffs();if(mounts.size || signoffMounts.size)void refresh();});
   if(typeof onTabBack==='function')onTabBack(()=>{if(mounts.size || signoffMounts.size)void refresh();void refreshSignoffs();if(signoffMounts.size)void refreshReminderRecovery();});
   if(typeof onChange==='function')onChange(['signoffs'],null,()=>{void refreshSignoffs(false,['signoffs']);if(mounts.size || signoffMounts.size)void refresh();});
-  return {discardCalendar,signoffViewed,reminderViewed,viewboxViewed,refresh,refreshSignoffs,paintSignoffs,
+  // signoffIcon: Chat's Signoff rows (signoffs.js sgChatMount) wear the same icon as the chips here.
+  return {discardCalendar,signoffViewed,signoffIcon,reminderViewed,viewboxViewed,refresh,refreshSignoffs,paintSignoffs,
     mountSignoffs(host,name,opener){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener});host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',reminderContextMenu);paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
       return ()=>{if(typeof calendarChanges!=='undefined')calendarChanges.delete(calendarListener);if(selected?.host===host)clearSelection(selected);signoffMounts.delete(host);host.removeEventListener('click',signoffClick);host.removeEventListener('contextmenu',reminderContextMenu);delete host._signoffHTML;if(!signoffMounts.size){for(const source of Object.values(sources))clearTimeout(source.timer);if(!mounts.size)clearTimeout(timer);}};},
     mount(host){mounts.add(host);host.addEventListener('click',clicks);host.addEventListener('contextmenu',dismiss);paint(host);void refresh(true);

@@ -69,8 +69,8 @@ const CONVERSATION_REVIEW = ['revision_conflict','stale_signoff','not_found','fo
 // Threads read like the main Chat: replies carry no avatar. Only a thread with replies from more than one
 // participant names each reply's sender, once per run, so the owner can tell them apart.
 const CONVERSATION_REF_LABELS={signoff:'Signoff',task:'Task',table:'Table',project:'Project',reference:'Reference',action:'Action',file:'File',agent:'Agent',tab:'Browser tab'};
-// A reply's Signoff reference is drawn inside the reply by the main Chat's own Signoff card. A Signoff already shown
-// under Needs your input keeps its button, so one form never has two editors.
+// A reply's Signoff reference is drawn inside the reply as the main Chat's own Signoff row. A Signoff already shown
+// under Needs your input keeps its button there, so it is listed once.
 function conversationInlineSignoff(note,ref,linked) {
   const owner=note.entry_kind==='system' || (note.is_owner ?? (note.author_kind==='human'));
   return !owner && ref.type==='signoff' && !ref.unavailable
@@ -194,7 +194,7 @@ function conversationTimeline(s,adapter,source) {
   }
   return entries.sort((a,b)=>(a.timestamp || '').localeCompare(b.timestamp || ''));
 }
-// A separate region above the scrolling log. Keep mounts stable across polls so drafts survive refreshes.
+// A separate region above the scrolling log. Keep mounts stable across polls so rows are not rebuilt.
 function conversationInputMount(host,options={}) {
   const cards=new Map(),heading=document.createElement('p');
   heading.className='conversation-input-heading';heading.textContent='Needs your input';host.append(heading);

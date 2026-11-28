@@ -48,14 +48,16 @@ to open the prepared detail before Approve becomes available. This reads existin
 preview data without fetching providers or changing decision bindings. Message
 text stays fully expanded. Technical chat/message IDs are omitted.
 
-Chat cards keep From/To visible, use the shared inline editors, and put the
-decision or editing status beside the actions. Their header shows the last saved
-signoff change as a relative age, using `updated_at` with decision/creation
-fallbacks; typing, cancelling and polling do not reset it. The submission stamp,
-attention explanation/attribution, message rationale and Details control are
-omitted in Chat. Deadlines, snoozes, decision notes and execution errors remain
-visible. Drawer and Focus layouts are unchanged.
-Check: `node --test tests/signoff-chat-reference.test.js tests/signoff-questions.test.js`.
+In Chat and record threads a Signoff is one row (`sgChatMount`): the icon its
+Focus chip wears, its title, its state ("Waiting" while pending, then the outcome
+wording such as Applied, Rejected, Answered or Done) with the last saved change as
+a relative age (`updated_at` with decision/creation fallbacks), and a chevron. The
+row is a button with no content, editor, note or decision; a click, Enter or Space
+opens the Signoff in Focus, where it is read, edited and answered. A row waiting
+on the owner has an accent edge; decided rows are quieter. A nearby row rereads
+its Signoff, so it follows decisions made elsewhere. Showing the row is never an
+owner read. Drawer and Focus layouts are unchanged.
+Check: `node --test tests/signoff-chat-reference.test.js`.
 
 The Focus toolbar keeps Browser/Desktop fixed on the left and shows pending
 Signoffs in a scrolling row on the right. Each opens the existing review window;
@@ -270,7 +272,7 @@ the persistent native Chat (`js/global-chat.js`) over
   mode draws the mid-work lines in the conversation, as it does inbox nudges. A
   conversation of which nothing is drawn reads older pages until something is.
 - `request_user_input(message, references)` appears as an agent message with typed
-  references: an inline Signoff card, a browser-desktop frame or a link.
+  references: a Signoff row that opens Focus, a browser-desktop frame or a link.
 - Messages show their original stored time in the browser's time zone; "Load older"
   follows the chronological history cursor. Telegram relays render as a compact
   disclosure. Attachment chips open an in-chat preview only on click.
