@@ -1,13 +1,17 @@
 """The ``sign-in-list`` and ``sign-in-fill`` browser commands, through ``BrowserAccess`` as an agent's ``browser_turn`` call.
 
 ``agent-browser`` (the ``focus`` step) is the scripted runner of the batch tests, and Chrome is a stand-in DevTools socket that
-keeps one page with one focused field. The saved sign-ins are the real store on a temporary instance folder. Every test that
-fills a password uses a canary and checks that it appears nowhere but in the one ``Input.insertText`` sent to the page."""
+keeps one page with one focused field; it answers the fill function by the rule that function states, and ``PageScriptTest``
+runs the shipped function itself in Node against a stand-in document. The saved sign-ins are the real store on a temporary
+instance folder. Every test that fills a password uses a canary and checks that it appears nowhere but in the arguments of
+the one fill call sent to the page."""
 
 import json
 import logging
 import os
 from pathlib import Path
+import shutil
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -15,7 +19,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut.browser import idle_tabs, sign_in_fill
-from qorqut.saved_sign_ins import Store
+from qorqut.saved_sign_ins import Store, matches
 
 from test_browser_command_batch import ATLAS, BatchCase, actor, step
 
@@ -24,37 +28,67 @@ TAB = "A1B2C3D4E5F60718293A4B5C6D7E8F90"
 
 
 class Page:
-    """A stand-in for one Chrome tab over DevTools: its address and its focused field."""
+    """A stand-in for one Chrome tab over DevTools: its address and its focused field. ``after_look`` changes the page
+    between the look at the field and the fill call, as a navigation or a script could; ``"gone"`` removes the document
+    and with it the isolated world."""
 
-    def __init__(self, url, tag="INPUT", kind="password", *, blocked=False, max_length=None, fail_on=None):
+    def __init__(self, url, tag="INPUT", kind="password", *, blocked=False, max_length=None, fail_on=None, after_look=None):
         self.url, self.tag, self.kind, self.blocked = url, tag, kind, blocked
-        self.value, self.max_length, self.fail_on = "old text", max_length, fail_on
-        self.sent, self.selected, self.closed = [], False, False
+        self.value, self.max_length, self.fail_on, self.after_look = "old text", max_length, fail_on, after_look
+        self.sent, self.closed, self.worlds, self.typed = [], False, [], []
 
     def send(self, text):
         message = json.loads(text)
         self.sent.append(message)
         if message["method"] == self.fail_on:
             raise RuntimeError("socket broke while sending " + text)          # what a careless library could say
-        self._reply = {"id": message["id"], "result": self.answer(message["method"], message["params"])}
+        try:
+            self._reply = {"id": message["id"], "result": self.answer(message["method"], message["params"])}
+        except LookupError as error:
+            self._reply = {"id": message["id"], "error": {"code": -32000, "message": str(error)}}
 
     def answer(self, method, params):
-        if method == "Input.insertText":
-            text = params["text"]
-            self.value = (self.value if not self.selected else "") + text
-            if self.max_length is not None:
-                self.value = self.value[:self.max_length]
-            return {}
-        expression = params["expression"]
-        if expression == sign_in_fill._FOCUSED:
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "MAIN", "url": self.url}}}
+        if method == "Page.createIsolatedWorld":
+            assert params == {"frameId": "MAIN", "worldName": sign_in_fill.WORLD}
+            self.worlds.append(len(self.worlds) + 40)
+            return {"executionContextId": self.worlds[-1]}
+        assert method == "Runtime.callFunctionOn", method
+        if params["executionContextId"] not in self.worlds:
+            raise LookupError("Cannot find context with specified id")
+        assert params["returnByValue"] is True
+        arguments = [item["value"] for item in params["arguments"]]
+        if params["functionDeclaration"] == sign_in_fill._FOCUSED:
+            assert arguments == []
             value = {"url": self.url, "tag": self.tag, "kind": self.kind, "blocked": self.blocked}
-        elif expression == sign_in_fill._SELECT:
-            self.selected, value = True, True
-        elif expression == sign_in_fill._LENGTH:
-            value = len(self.value)
+            self.change()
+        elif params["functionDeclaration"] == sign_in_fill._FILL:
+            value = self.fill(*arguments)
         else:
-            raise AssertionError("unexpected expression " + expression)
+            raise AssertionError("unexpected function " + params["functionDeclaration"])
         return {"result": {"type": "object", "value": value}}
+
+    def change(self):
+        if self.after_look == "gone":
+            self.worlds.clear()
+        elif isinstance(self.after_look, dict):
+            for key, value in self.after_look.items():
+                setattr(self, key, value)
+
+    def fill(self, site, field, value):
+        """What ``_FILL`` does, by its own stated rule (``PageScriptTest`` holds the real function to it)."""
+        if not matches(site, self.url):
+            return {"refused": "address"}
+        if self.tag == "IFRAME":
+            return {"refused": "frame"}
+        if self.tag != "INPUT" or self.kind not in sign_in_fill._KINDS[field]:
+            return {"refused": "field"}
+        if self.blocked:
+            return {"refused": "blocked"}
+        self.typed.append(value)
+        self.value = value[:self.max_length] if self.max_length is not None else value     # the selected text is replaced
+        return {"ok": True, "length": len(self.value)}
 
     def recv(self, timeout=None):
         return json.dumps(self._reply)
@@ -63,7 +97,12 @@ class Page:
         self.closed = True
 
     def inserted(self):
-        return [message["params"]["text"] for message in self.sent if message["method"] == "Input.insertText"]
+        return list(self.typed)
+
+    def secrets_sent(self):
+        """Every place a value was sent: the fill call's arguments only, and never any function's source."""
+        return [(message["method"], message["params"].get("arguments")) for message in self.sent
+                if message["method"] == "Runtime.callFunctionOn" and message["params"]["functionDeclaration"] == sign_in_fill._FILL]
 
 
 class Records(logging.Handler):
@@ -126,11 +165,16 @@ class FillTest(FillCase):
                                  "next": sign_in_fill.FILL_NEXT["password"]})
         self.assertEqual([call["command"] for call in self.ran], [["focus", "e7"]])      # the ref is focused by agent-browser
         self.assertEqual(self.connected, [(20400, TAB)])                                  # then the session's own tab
-        self.assertEqual(self.page.inserted(), [CANARY])                                  # the only place the password goes
+        self.assertEqual(self.page.inserted(), [CANARY])
         self.assertEqual(self.page.value, CANARY)                                        # what was in the field is replaced
         self.assertTrue(self.page.closed)
         self.assertEqual([message["method"] for message in self.page.sent],
-                         ["Runtime.evaluate", "Runtime.evaluate", "Input.insertText", "Runtime.evaluate"])
+                         ["Page.getFrameTree", "Page.createIsolatedWorld", "Runtime.callFunctionOn", "Runtime.callFunctionOn"])
+        # The password is an argument of the one fill call, the check and the typing together; no source carries it.
+        self.assertEqual(self.page.secrets_sent(), [("Runtime.callFunctionOn",
+                                                     [{"value": "google.com"}, {"value": "password"}, {"value": CANARY}])])
+        for message in self.page.sent:
+            self.assertNotIn(CANARY, json.dumps({key: value for key, value in message["params"].items() if key != "arguments"}))
 
     def test_the_username_goes_into_an_email_or_text_field(self):
         self.store.save(site="google.com", username="ada@example.com", password=CANARY)
@@ -195,9 +239,25 @@ class FillTest(FillCase):
 
     def test_a_socket_that_breaks_while_typing_says_so_and_carries_no_secret(self):
         self.store.save(site="google.com", username="ada", password=CANARY)
-        self.page = Page("https://accounts.google.com/", fail_on="Input.insertText")
+        self.page = Page("https://accounts.google.com/", fail_on="Runtime.callFunctionOn")
         self.assertEqual(self.reply("sign-in-fill", "e7", "password"), (1, {"reason": sign_in_fill.LOST}))
         self.assertTrue(self.page.closed)
+
+    def test_a_page_that_moves_to_another_site_after_the_look_gets_nothing(self):
+        self.store.save(site="google.com", username="ada", password=CANARY)
+        self.store.save(site="evil.com", username="ada", password="evil-password")
+        for after in ({"url": "https://evil.com/login"}, {"url": "http://accounts.google.com/"},
+                      {"url": "https://evilgoogle.com/"}, {"kind": "text"}, {"tag": "DIV"}):
+            with self.subTest(after):
+                self.page = Page("https://accounts.google.com/", after_look=after)
+                self.assertEqual(self.reply("sign-in-fill", "e7", "password"), (1, {"reason": sign_in_fill.MOVED}))
+                self.assert_nothing_typed()
+
+    def test_a_navigation_that_removes_the_document_after_the_look_types_nothing(self):
+        self.store.save(site="google.com", username="ada", password=CANARY)
+        self.page = Page("https://accounts.google.com/", after_look="gone")
+        self.assertEqual(self.reply("sign-in-fill", "e7", "password"), (1, {"reason": sign_in_fill.LOST}))
+        self.assert_nothing_typed()
 
     def test_a_ref_that_cannot_be_focused_stops_before_the_tab_is_reached(self):
         self.store.save(site="google.com", username="ada", password=CANARY)
@@ -215,6 +275,62 @@ class FillTest(FillCase):
         code, out, _ = run(self.root, ["sign-in-fill", "e1", "password"], target=("ws://remote.example:9222", "/x"))
         self.assertEqual((code, json.loads(out)), (1, {"reason": sign_in_fill.NOT_LOCAL}))
         self.assertEqual(self.ran, [])
+
+
+@unittest.skipUnless(shutil.which("node"), "Node runs the page function")
+class PageScriptTest(unittest.TestCase):
+    """The shipped ``_FILL`` function, run in Node against a stand-in document: the address rule and the field rule it
+    applies in the page, and what it answers."""
+
+    HARNESS = r"""
+const [declaration, cases] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const fill = eval('(' + declaration + ')');
+const out = cases.map(({url, tag, kind, disabled, readOnly, field, site, value, maxLength}) => {
+  const address = new URL(url);
+  const element = tag === null ? null : {tagName: tag, disabled: !!disabled, readOnly: !!readOnly, value: 'old',
+    getAttribute: name => (name === 'type' ? kind : null), selected: false, select() { this.selected = true; }};
+  const document = {body: {tagName: 'BODY'}, activeElement: element, execCommand(command, _ui, text) {
+    if (command !== 'insertText' || !element) return false;
+    element.value = ((element.selected ? '' : element.value) + text).slice(0, maxLength ?? Infinity);
+    return true;
+  }};
+  globalThis.location = {protocol: address.protocol, hostname: address.hostname, href: url};
+  globalThis.document = document;
+  return {answer: fill(site, field, value), value: element && element.value};
+});
+process.stdout.write(JSON.stringify(out));
+"""
+
+    def run_cases(self, cases):
+        defaults = {"tag": "INPUT", "kind": "password", "field": "password", "site": "google.com", "value": CANARY}
+        cases = [{**defaults, **case} for case in cases]
+        done = subprocess.run(["node", "-e", self.HARNESS], input=json.dumps([sign_in_fill._FILL, cases]),
+                              capture_output=True, text=True, timeout=20, check=True)
+        return json.loads(done.stdout)
+
+    def test_the_address_rule_in_the_page_is_the_saved_site_rule(self):
+        urls = ["https://google.com/", "https://accounts.google.com/x", "https://ACCOUNTS.Google.com./x", "http://google.com/",
+                "https://evilgoogle.com/", "https://google.com.evil.com/", "https://example.com/", "https://a.b.google.com:8443/"]
+        for url, result in zip(urls, self.run_cases([{"url": url} for url in urls])):
+            with self.subTest(url):
+                self.assertEqual(result["answer"].get("refused") != "address", matches("google.com", url))
+
+    def test_it_types_only_into_the_right_writable_field_and_answers_only_the_length(self):
+        cases = [({"kind": "password"}, {"ok": True, "length": len(CANARY)}, CANARY),
+                 ({"kind": "text"}, {"refused": "field"}, "old"),
+                 ({"kind": "password", "field": "username", "value": "ada"}, {"refused": "field"}, "old"),
+                 ({"kind": "email", "field": "username", "value": "ada"}, {"ok": True, "length": 3}, "ada"),
+                 ({"tag": "TEXTAREA"}, {"refused": "field"}, "old"),
+                 ({"tag": "IFRAME"}, {"refused": "frame"}, "old"),
+                 ({"tag": None}, {"refused": "focus"}, None),
+                 ({"disabled": True}, {"refused": "blocked"}, "old"),
+                 ({"readOnly": True}, {"refused": "blocked"}, "old"),
+                 ({"maxLength": 5}, {"ok": True, "length": 5}, CANARY[:5])]
+        results = self.run_cases([dict(case, url="https://accounts.google.com/") for case, _answer, _value in cases])
+        for (case, answer, value), result in zip(cases, results):
+            with self.subTest(case):
+                self.assertEqual((result["answer"], result["value"]), (answer, value))
+                self.assertNotIn(CANARY, json.dumps(result["answer"]))
 
 
 class ListTest(FillCase):

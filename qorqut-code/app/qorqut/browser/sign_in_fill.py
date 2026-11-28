@@ -6,12 +6,18 @@
 
 1. ``focus <ref>`` runs as an ordinary ``agent-browser`` command; it carries no secret.
 2. The service connects to that same tab over DevTools (the tab the session is bound to, read where ``captcha`` and
-   ``tab-reference`` read it) and checks, in one look, the page's address and the focused field: the address must be https
-   on the saved site or a subdomain of it, a password goes only into a password field, and a username only into a text,
-   email or telephone field.
-3. The field's text is selected and the value is typed with ``Input.insertText``, which reaches the page as typing does.
-   The secret travels only on that loopback DevTools socket: never on a command line, in a file, on standard output or
-   error, in a log line or in the reply. The reply says which field was filled for which site; a refusal says why.
+   ``tab-reference`` read it), makes an isolated world in the tab's page (its own JavaScript globals over the same
+   document, so nothing the page's scripts changed in its own globals applies), and looks at the page's address and the
+   focused field to choose the saved sign-in.
+3. One function runs in that world, in one JavaScript task: it checks the address again (https, and the host is the saved
+   site or a subdomain of it, the rule of ``saved_sign_ins.matches``) and the focused field (an enabled, writable input; a
+   password only into a password field, a username only into a text, email or telephone field), selects the field's text,
+   types the value with ``document.execCommand('insertText')``, which reaches the page as typing does, and answers only
+   the field's new length or a refusal code. Nothing can navigate between the check and the typing: a navigation that
+   came earlier removes the world, and the call then fails without typing anything. The value is one of the call's
+   arguments, never part of its source. It travels only on that loopback DevTools socket: never on a command line, in a
+   file, on standard output or error, in a log line or in the reply. The reply says which field was filled for which
+   site; a refusal says why.
 
 Like ``captcha`` these are commands the server runs itself, so authorization, the handle, the browser's use lock and the
 reply are those of ``click``. Each goes in a call of its own (``command``), never in ``commands``.
@@ -61,6 +67,8 @@ DISABLED = "The field is read-only or disabled, so nothing was filled."
 NOT_TAKEN = ("The field did not take the whole value (it may limit its length), so it may hold part of it. Clear it, and ask "
              "the owner to sign in instead.")
 LOST = "The tab stopped answering while the field was filled. Look at the page before trying again."
+MOVED = ("The page changed before the field was filled (another address or another focused field), so nothing was filled. "
+         "Observe the page again and run sign-in-fill again with a fresh ref.")
 UNREADABLE = "The saved sign-ins cannot be read. Ask the owner to check Settings > Saved sign-ins."
 
 LIST_NEXT = ("To sign in to one of these sites, observe its sign-in page and run sign-in-fill <ref> username, then "
@@ -71,15 +79,34 @@ FILL_NEXT = {
                 "read back: anything you read shows " + saved_sign_ins.HIDDEN + " in place of the password.",
 }
 
-# What the page is asked about its focused field. It reads nothing typed into the field except the value's length.
-_FOCUSED = """(() => {
+# The isolated world both functions run in, named so it can be told apart in DevTools.
+WORLD = "qorqbot-sign-in"
+# What the page is asked about its focused field, to choose the saved sign-in. It reads nothing typed into the field.
+_FOCUSED = """function () {
   const field = document.activeElement;
   const kind = field && field.tagName === 'INPUT' ? (field.getAttribute('type') || 'text').toLowerCase() : '';
   return {url: location.href, tag: field ? field.tagName : '', kind,
           blocked: !!(field && (field.disabled || field.readOnly))};
-})()"""
-_SELECT = "(() => { const field = document.activeElement; if (field && field.select) field.select(); return true; })()"
-_LENGTH = "(() => { const field = document.activeElement; return field && typeof field.value === 'string' ? field.value.length : -1; })()"
+}"""
+# The check and the typing in one task. ``site`` is the saved site, ``field`` username or password, ``value`` the secret;
+# all three are arguments of the call. It answers {ok, length} or {refused: address|focus|frame|field|blocked}, never the
+# value. The address rule is ``saved_sign_ins.matches``: https, and the host (lowercase, without a trailing dot) is the
+# site or ends with "." and the site.
+_FILL = """function (site, field, value) {
+  const host = location.hostname.toLowerCase().replace(/\\.+$/, '');
+  if (location.protocol !== 'https:' || !host || !(host === site || host.endsWith('.' + site))) return {refused: 'address'};
+  const element = document.activeElement;
+  if (!element || element === document.body) return {refused: 'focus'};
+  if (element.tagName === 'IFRAME') return {refused: 'frame'};
+  if (element.tagName !== 'INPUT') return {refused: 'field'};
+  const kind = (element.getAttribute('type') || 'text').toLowerCase();
+  const kinds = field === 'password' ? ['password'] : ['text', 'email', 'tel'];
+  if (!kinds.includes(kind)) return {refused: 'field'};
+  if (element.disabled || element.readOnly) return {refused: 'blocked'};
+  if (typeof element.select === 'function') element.select();
+  document.execCommand('insertText', false, value);
+  return {ok: true, length: typeof element.value === 'string' ? element.value.length : -1};
+}"""
 _KINDS = {"password": {"password"}, "username": {"text", "email", "tel"}}
 
 # The DevTools socket's own logger stays silent: at debug level a socket library logs every frame it sends.
@@ -132,10 +159,24 @@ class _Tab:
             raise ConnectionError(method)
         return reply.get("result") or {}
 
-    def evaluate(self, expression):
-        result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
+    def world(self):
+        """A new isolated world in the tab's main frame: its execution context id."""
+        frame = ((self.call("Page.getFrameTree").get("frameTree") or {}).get("frame") or {}).get("id")
+        if not isinstance(frame, str):
+            raise ConnectionError("Page.getFrameTree")
+        context = self.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": WORLD}).get("executionContextId")
+        if not isinstance(context, int):
+            raise ConnectionError("Page.createIsolatedWorld")
+        return context
+
+    def call_function(self, context, declaration, *arguments):
+        """Run ``declaration`` in the world ``context`` with ``arguments`` passed as values, never written into its source.
+        A world whose document has gone (the page navigated) fails here, before the function runs."""
+        result = self.call("Runtime.callFunctionOn", {"functionDeclaration": declaration, "executionContextId": context,
+                                                      "arguments": [{"value": item} for item in arguments],
+                                                      "returnByValue": True})
         if result.get("exceptionDetails"):
-            raise ConnectionError("Runtime.evaluate")
+            raise ConnectionError("Runtime.callFunctionOn")
         return (result.get("result") or {}).get("value")
 
 
@@ -147,7 +188,8 @@ def _connect(port, tab):
 
 def fill_tab(tab, store, field, username):
     """Fill ``field`` of the focused element of ``tab`` (a ``_Tab``) from ``store``; ``(exit code, reply fields)``."""
-    focused = tab.evaluate(_FOCUSED)
+    context = tab.world()
+    focused = tab.call_function(context, _FOCUSED)
     if not isinstance(focused, dict) or not isinstance(focused.get("url"), str):
         return 1, {"reason": NOT_FOCUSED}
     if saved_sign_ins._host_of(focused["url"]) is None:
@@ -169,9 +211,14 @@ def fill_tab(tab, store, field, username):
     if focused.get("blocked"):
         return 1, {"reason": DISABLED}
     value = entry[field]
-    tab.evaluate(_SELECT)
-    tab.call("Input.insertText", {"text": value})
-    if tab.evaluate(_LENGTH) != len(value):
+    outcome = tab.call_function(context, _FILL, entry["site"], field, value)
+    if not isinstance(outcome, dict):
+        return 1, {"reason": LOST}
+    refused = outcome.get("refused")
+    if refused is not None:
+        return 1, {"reason": {"address": MOVED, "focus": MOVED, "field": MOVED, "frame": IN_FRAME,
+                              "blocked": DISABLED}.get(refused, MOVED)}
+    if outcome.get("ok") is not True or outcome.get("length") != len(value):
         return 1, {"reason": NOT_TAKEN, "site": entry["site"]}
     return 0, {"filled": field, "site": entry["site"], "username": entry["username"], "next": FILL_NEXT[field]}
 
