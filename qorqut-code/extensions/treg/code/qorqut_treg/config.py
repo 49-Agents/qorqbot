@@ -3,7 +3,7 @@
 Qorqbot gives treg one private folder on the installation (``runtime.extension_private("treg")``). The key set-up
 keeps the owner's key there as ``setup.json``; the extension reads it only for a call that needs treg. This module owns
 the other file, ``settings.json``, which holds the most treg may charge for one lookup that runs without the owner's
-approval (default 0.10 US dollars, at most 1.00):
+approval (default 1.00 US dollars, which is also the most):
 
     {"lookup_ceiling_usd": 0.25}
 
@@ -20,7 +20,7 @@ from qorqut_operations.contracts import DomainError
 
 SETTINGS_FILE = "settings.json"
 KEYS = frozenset({"lookup_ceiling_usd"})
-DEFAULT_CEILING_USD = 0.10
+DEFAULT_CEILING_USD = 1.00
 MAX_CEILING_USD = 1.00
 INVALID = ("treg's lookup ceiling cannot be read: settings.json in treg's private folder is damaged or holds a value "
            "outside 0 to 1.00. Tell the owner.")

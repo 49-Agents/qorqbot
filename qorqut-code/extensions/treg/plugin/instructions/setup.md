@@ -11,5 +11,5 @@ prepaid balance the owner holds at treg.
    When the owner asks you to do it, open https://treg.to in your browser and create the account and a
    key there.
 4. A key that names no single team is refused. Create a key for one team at treg and hand that in.
-5. treg_balance shows what is left of the balance. One lookup can cost at most 0.10 US dollars unless
-   the owner changed that ceiling.
+5. treg_balance shows what is left of the balance. One lookup can cost at most 1.00 US dollars unless
+   the owner lowered that ceiling.

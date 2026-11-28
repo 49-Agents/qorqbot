@@ -199,7 +199,8 @@ class CatalogTest(Base):
 
     def test_a_tool_is_read_with_its_inputs_price_and_ceiling(self):
         tool = self.invoke(operations.TOOL_GET, {"tool_id": DATA["id"]})
-        self.assertEqual((tool["method"], tool["lookup_ceiling_usd"], tool["runs_with_treg_lookup"]), ("POST", 0.10, True))
+        self.assertEqual((tool["method"], tool["lookup_ceiling_usd"], tool["runs_with_treg_lookup"]),
+                         ("POST", 1.0, True))
         self.assertEqual(tool["input"], DATA["input"])
         self.assertEqual(len(tool["example_answer"]), operations.MAX_EXAMPLE_CHARACTERS)
         self.assertNotIn("hints", tool)
@@ -220,11 +221,11 @@ class CatalogTest(Base):
 
 class CeilingTest(Base):
     def test_a_missing_file_means_the_default(self):
-        self.assertEqual(self.ops.ceiling(), 0.10)
+        self.assertEqual(self.ops.ceiling(), 1.0)
 
     def test_the_file_sets_the_ceiling(self):
         for saved, expected in ((b'{"lookup_ceiling_usd": 0.25}', 0.25), (b'{"lookup_ceiling_usd": 1}', 1.0),
-                                (b"{}", 0.10)):
+                                (b"{}", 1.0)):
             self.folder.write("settings.json", saved)
             self.assertEqual(self.ops.ceiling(), expected)
 
@@ -246,6 +247,18 @@ class CeilingTest(Base):
         self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.05})
         self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.9})
         self.assertEqual([call.ceiling for call in self.client.calls], [0.05, 0.25])
+
+    def test_the_default_is_a_dollar_and_only_a_saved_file_or_one_call_can_lower_it(self):
+        self.save_key()
+        self.assertEqual(self.ops.ceiling(), 1.0)
+        self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.25})
+        self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"]})
+        self.assertEqual([call.ceiling for call in self.client.calls], [0.25, 1.0])
+        self.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')
+        self.assertEqual(self.ops.ceiling(), 0.25)
+        self.folder.write("settings.json", b'{"lookup_ceiling_usd": 1.01}')
+        refused = self.refused("invalid_configuration", self.ops.ceiling)
+        self.assertEqual(refused.message, settings.INVALID)
 
 
 class RequestBodyTest(unittest.TestCase):
@@ -306,14 +319,14 @@ class LookupTest(Base):
         result = self.invoke(operations.LOOKUP, {"tool_id": DATA["id"], "params": {"keywords": ["seo"]}})
         call = self.client.calls[0]
         self.assertEqual((call.tool_id, call.method, call.params, call.key, call.ceiling),
-                         (DATA["id"], "POST", {"keywords": ["seo"]}, KEY, 0.10))
+                         (DATA["id"], "POST", {"keywords": ["seo"]}, KEY, 1.0))
         self.assertEqual(result, {"tool_id": DATA["id"], "ok": True, "status": 200, "cost_usd": 0.0005, "call_id": "call-1",
                                   "served_by": "serpstat", "result": {"rows": [1, 2]}})
 
-    def test_an_agent_can_lower_the_ceiling_but_never_raise_it(self):
+    def test_an_agent_can_lower_the_ceiling_for_one_call(self):
         self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.01})
         self.invoke(operations.LOOKUP, {"tool_id": READ_GET["id"], "max_cost_usd": 0.9})
-        self.assertEqual([call.ceiling for call in self.client.calls], [0.01, 0.10])
+        self.assertEqual([call.ceiling for call in self.client.calls], [0.01, 0.9])
         self.assertEqual(self.client.calls[0].method, "GET")
 
     def test_a_lookup_sends_the_inputs_in_the_shape_the_tools_example_request_shows(self):
@@ -347,7 +360,7 @@ class LookupTest(Base):
         self.client.answer = Answer(402, refused, {"error": "route_max_cost", "estimated_cost_micro": 900000})
         result = self.invoke(operations.LOOKUP, {"tool_id": DATA["id"]})
         self.assertFalse(result["ok"])
-        self.assertIn("$0.10 ceiling", result["note"])
+        self.assertIn("$1.00 ceiling", result["note"])
         self.client.answer = Answer(402, refused, {"detail": {"error": "insufficient_balance"}})
         self.assertIn("balance is too low", self.invoke(operations.LOOKUP, {"tool_id": DATA["id"]})["note"])
         self.client.answer = Answer(401, refused, {"error": "invalid_token"})
@@ -414,7 +427,7 @@ class StateTest(Base):
         self.save_key()
         self.client.refuse_key = True
         self.assertEqual(self.state(), {"ready": False, "reason": operations.BAD_KEY, "balance_usd": None,
-                                        "ceiling_usd": 0.10})
+                                        "ceiling_usd": 1.0})
         self.assertEqual(self.client.calls, [])
 
     def test_a_balance_that_cannot_be_read_is_ready_with_the_error_and_the_ceiling(self):
@@ -424,12 +437,12 @@ class StateTest(Base):
             with self.subTest(message=message):
                 self.client.balance_failure = DomainError("operation_unavailable", message)
                 self.assertEqual(self.state(), {"ready": True, "reason": message, "balance_usd": None,
-                                                "ceiling_usd": 0.10})
+                                                "ceiling_usd": 1.0})
                 self.assertEqual(self.client.calls, [])
 
     def test_a_readable_balance_answers_it_and_the_ceiling(self):
         self.save_key()
-        self.assertEqual(self.state(), {"ready": True, "reason": None, "balance_usd": 4.2, "ceiling_usd": 0.10})
+        self.assertEqual(self.state(), {"ready": True, "reason": None, "balance_usd": 4.2, "ceiling_usd": 1.0})
         self.assertEqual((self.client.accounts, self.client.calls), ([KEY], []))
 
 

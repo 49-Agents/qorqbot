@@ -48,9 +48,9 @@ POST. A tool the catalog labels an action (posting, sending, buying, changing an
 sent to treg.
 
 Every lookup carries treg's `X-Treg-Route-Max-Cost` header, set by the service. treg refuses a call that would cost more
-instead of charging for it. The ceiling is `0.10` US dollars per lookup by default; an agent can lower it for one call
-and can never raise it. To change the default, the owner puts `settings.json` in treg's private folder
-(`private/extensions/treg/settings.json`, at most `1.00`):
+instead of charging for it. The ceiling is `1.00` US dollars per lookup by default, which is also the most it can be; an
+agent can lower it for one call and can never raise it. To lower it for every lookup, the owner puts `settings.json` in
+treg's private folder (`private/extensions/treg/settings.json`, above `0`, at most `1.00`):
 
     {"lookup_ceiling_usd": 0.25}
 

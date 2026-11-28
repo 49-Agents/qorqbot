@@ -679,10 +679,10 @@ The owner's word changes any of these.
    `ready`, so `treg_search` and `treg_tool_get` no longer work without a key. The builder accepted this rather than add a
    way round it.
 2. treg's lookup ceiling moved from its selection entry in the installation configuration to the optional file
-   `settings.json` in treg's private folder (`{"lookup_ceiling_usd": 0.25}`). The rules are the same: 0.10 US dollars by
-   default, at most 1.00, an agent can only lower it for one call. The file is read when a call needs it, never at start;
-   a missing file means the default and a file that cannot be read or holds a value outside the rules is refused with one
-   fixed sentence at the call.
+   `settings.json` in treg's private folder (`{"lookup_ceiling_usd": 0.25}`). The rules are the same but for the
+   default, now 1.00 US dollars (it was 0.10): at most 1.00, an agent can only lower it for one call. The file is read
+   when a call needs it, never at start; a missing file means the default and a file that cannot be read or holds a
+   value outside the rules is refused with one fixed sentence at the call.
 3. An installation made before treg came under the contract is carried over by its launcher. The key in `config/treg-key`
    becomes the set-up's saved value in treg's private folder when it can be read privately, an own ceiling in the old
    selection entry becomes `settings.json` there, and every selection entry that names the old factory leaves
