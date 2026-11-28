@@ -5,9 +5,8 @@ summarise it. The agent files a handoff, the conversation is closed, and a fresh
 one starts from the agent's instructions, the owner's own messages to it and that
 handoff.
 
-This covers every agent, Ordubashy and the workers alike, and only while the
-agent runs on Claude Code. A Codex session still uses the client's own
-compaction.
+This covers every agent, Ordubashy and the workers alike, on Claude Code and on
+Codex.
 
 Paths are relative to `qorqut-code/app/qorqut/` unless they say otherwise.
 
@@ -169,8 +168,41 @@ neither id.
 The variable for `only` comes from the client table
 (`managed_runtime/clients.py`, `launch_environment`). The managed runtime asks
 `CompactionController.replaces_client` at each start of a session, so a change
-of the value applies from the session's next start. A Codex session has no such
-switch and keeps its own compaction.
+of the value applies from the session's next start.
+
+Codex has no switch that turns its own compaction off. With `only` its session
+is started with `-c model_context_window=2000000` instead
+(`own_compaction_arguments`). Codex cuts the number back to the model's own
+maximum and compacts when the context reaches the lower of 90% of the window and
+the usable window it reports, so on OpenAI's models the reported window becomes
+828,400 and `limit()` stays 300,000. Checked on Codex 0.170.0 inside a Qorqbot
+installation with one of OpenAI's models (window 272,000): the flow ran twice
+(asked at 306,031 at the end of a turn and at 312,373 in the middle of one,
+filed, replaced, the cut job finished in the fresh conversation), the context
+went up to 322,660 and Codex never compacted by itself, where the same model
+unraised compacts at 244,800. The same flow ran three times with a model served
+by another provider through a model file.
+
+On a model whose window cannot be raised (its maximum equals its window) Codex
+still compacts by itself; the driver sees the `contextCompaction` item, the host
+counts it in `status.client_compacted`, and the service logs one warning line
+naming the agent and the conversation. A compaction asked for with `/compact` is
+not counted. A model file that names no maximum gets the whole number, so
+`limit()` is 300,000 for it whatever the model can really hold. With `1` the
+window is left as it is.
+
+The Codex driver reports the context size while a turn runs, each time it has
+moved by 10,000 tokens, as the Claude Code driver does, so a long turn is asked
+for its handoff when it crosses the limit and not when it ends. Every Codex
+session is also started with `-c project_doc_max_bytes=1048576`: Codex otherwise
+stops reading the instruction file at 32 KiB without saying so.
+
+In a Codex conversation the role command the host sends (`$role`) is a command
+entry in Chat, as `/role` is in a Claude Code conversation: shown, never one of
+the owner's messages, so it is not listed in a handoff.
+
+The last messages come from the client's own file: the Claude Code transcript or
+the Codex rollout (`response_item` messages, tool calls and their outputs).
 
 ## Checking a change to the handoff
 

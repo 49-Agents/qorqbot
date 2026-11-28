@@ -117,7 +117,9 @@ The host picks a driver from the launch spec. Both offer the same interface
 
 `managed_runtime/clients.py` is the one table of what differs between the two:
 driver, first message (`/role` for Claude Code, `$role` for Codex), settings
-file, and how effort levels are written.
+file, how effort levels are written, and how the client's own compaction is kept
+out of the way when Qorqbot compacts the conversation itself (a variable for
+Claude Code, a raised context window for Codex).
 
 Pinned client versions (`app/tools/native_clis/package.json`): Claude Code
 2.1.327 and Codex 0.170.0.

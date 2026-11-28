@@ -125,6 +125,8 @@ def handle(message):
         # a finished turn: no answer at all, as the real server does
     elif method in ("thread/compact/start", "thread/settings/update"):
         reply(message, {})
+        if method == "thread/compact/start":
+            compaction(state["thread"], "compact-turn")
 
 
 def take(timeout):
@@ -158,6 +160,12 @@ def ask(method, params):
 def item(kind, **fields):
     state["ids"] += 1
     return {"type": kind, "id": "item-%d" % state["ids"], **fields}
+
+
+def compaction(thread, turn):
+    value = item("contextCompaction")
+    note("item/started", {"threadId": thread, "turnId": turn, "item": value})
+    note("item/completed", {"threadId": thread, "turnId": turn, "item": value})
 
 
 def agent(text):
@@ -249,6 +257,14 @@ def serve(message):
             note("serverRequest/resolved", {"threadId": thread, "requestId": rid})
             agent("ANSWERS " + json.dumps(response.get("result")))
             return "done"
+    if "USAGE:" in text:
+        for value in text.split("USAGE:")[1].split()[0].split(","):
+            note("thread/tokenUsage/updated", {"threadId": thread, "turnId": turn, "tokenUsage": {
+                "total": {"totalTokens": int(value)}, "last": {"totalTokens": int(value)}, "modelContextWindow": 828400}})
+        pause(0.3)
+        log(kind="usage_sent")
+    if "COMPACTSELF" in text:
+        compaction(thread, turn)
     if "BIGRESULT" in text:
         sys.stdout.write(json.dumps({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed",
                          "items": [{"type": "agentMessage", "text": "r" * 400000}]}}}) + chr(10))
@@ -779,6 +795,55 @@ class SendTests(DriverCase):
             session.update_settings()
         with self.assertRaises(ValueError):
             session.update_settings(effort="turbo")
+        session.close()
+
+    def test_a_compaction_codex_did_by_itself_is_reported_and_one_compact_asked_for_is_told_apart(self):
+        session, recorder = self.make()
+        session.start()
+        recorder.wait("session_started")
+        self.send(session, "COMPACTSELF")
+        self.assertEqual(recorder.wait("compacted")["requested"], False)
+        recorder.wait("turn_finished")
+        self.assertTrue(session.compact())
+        self.assertEqual(recorder.wait("compacted", count=2)["requested"], True)
+        self.send(session, "COMPACTSELF again")
+        self.assertEqual(recorder.wait("compacted", count=3)["requested"], False)       # the request covered one compaction only
+        self.assertEqual([event["requested"] for event in recorder.of("compacted")], [False, True, False])
+        session.close()
+
+    def test_the_context_size_is_reported_while_the_turn_runs_each_time_it_moved_by_the_step(self):
+        session, recorder = self.make(env={"FAKE_NO_USAGE": "1"})
+        session.start()
+        recorder.wait("session_started")
+        self.send(session, "USAGE:9999,15000,24999,25000,40000")
+        recorder.wait("turn_finished")
+        types = recorder.types()
+        usage = recorder.of("usage")
+        # 9,999 and 24,999 moved less than 10,000 since the last one said; 15,000 (from 0), 25,000 and 40,000 did.
+        self.assertEqual([event["last"]["totalTokens"] for event in usage], [15000, 25000, 40000])
+        self.assertEqual((usage[0]["contextWindow"], usage[0]["totalTokens"]), (828400, 15000))
+        self.assertLess(types.index("usage"), types.index("turn_finished"))        # before the turn ends
+        self.assertEqual(recorder.wait("turn_finished")["usage"]["last"]["totalTokens"], 40000)
+        session.close()
+
+    def test_a_move_smaller_than_the_step_is_not_reported_during_the_turn(self):
+        session, recorder = self.make(env={"FAKE_NO_USAGE": "1"})
+        session.start()
+        recorder.wait("session_started")
+        self.send(session, "USAGE:5000,9999")
+        recorder.wait("turn_finished")
+        self.assertEqual(recorder.of("usage"), [])
+        session.close()
+
+    def test_the_raised_context_window_reaches_the_app_server_command_line(self):
+        session, recorder = self.make(args=["-c", "features.memories=false", "-c", "model_context_window=2000000",
+                                            "--model", "gpt-x", "--effort", "high", "--scoped-permissions"])
+        session.start()
+        recorder.wait("session_started")
+        argv = self.records("argv")[-1]["argv"]
+        self.assertEqual(argv[:4], ["-c", "features.memories=false", "-c", "model_context_window=2000000"])
+        self.assertEqual(argv[-3:], ["app-server", "--listen", "stdio://"])
+        self.assertNotIn("--model", argv)
         session.close()
 
     def test_slash_text_is_sent_as_plain_text(self):

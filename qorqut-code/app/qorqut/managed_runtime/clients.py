@@ -13,11 +13,16 @@ Per client:
 ``role``           the first message a fresh session gets (Claude ``/role``, Codex ``$role``)
 ``environment``    the name of the executable override environment variable (``agent_cli_install.EXECUTABLE_ENVIRONMENT``)
 ``efforts``        the effort levels the client's own command line accepts, and how the others are written (``minimal`` for Claude)
+``compacted_here`` whether Qorqbot compacts this client's conversations itself (``native_chat/compaction.py``, asked through
+                   ``compacted_here``): both clients
 ``own_compaction`` the variables that switch the client's own automatic compaction off (``launch_environment``); absent when
-                   the client has no such switch here
+                   the client has no such switch (Codex)
+``own_compaction_arguments`` the command-line arguments that keep the client's own automatic compaction out of the way when
+                   Qorqbot compacts the conversation itself (``own_compaction_arguments``): Codex's raised context window
 ``always``         the variables every session of the client is started with (``launch_environment``): Claude Code's own
                    memory is off, because what an agent has to keep is filed in Qorqbot's records
 ``always_arguments`` the same for a client that takes it on its command line (``always_arguments``): Codex's own memory
+                   is off, and it reads the whole instruction file
 """
 
 from __future__ import annotations
@@ -32,6 +37,24 @@ CLAUDE_MEMORY_OFF = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 CLAUDE_MEMORY_SETTING = {"autoMemoryEnabled": False}
 # Codex's own memory (``memories_1.sqlite`` under its folder), the same way, as command-line configuration.
 CODEX_MEMORY_OFF = ("-c", "features.memories=false")
+# Codex stops reading the instruction file (``AGENTS.md``) at 32 KiB by default and says nothing of the rest; Qorqbot writes that
+# file itself, so the whole of it is read. Checked in Codex 0.170.0 with ``codex debug prompt-input``: on the command line it
+# applies whether or not Codex trusts the agent's folder, and to agents prepared before this change. Every Codex session gets
+# it, whether or not Qorqbot compacts its conversation.
+CODEX_PROJECT_DOC_MAX_BYTES = 1_048_576
+CODEX_WHOLE_INSTRUCTIONS = ("-c", f"project_doc_max_bytes={CODEX_PROJECT_DOC_MAX_BYTES}")
+# Codex has no switch that turns its own automatic compaction off: it compacts when the context reaches the lower of 90% of the
+# window and the usable window it reports. When Qorqbot compacts a Codex conversation itself the window setting is raised far
+# above any model's maximum, so Codex's own compaction point is out of reach and only Qorqbot's rule (``limit``) fires. Codex
+# cuts the number back to the model's own maximum. Checked on Codex 0.170.0 inside a Qorqbot installation with one of OpenAI's
+# models (window 272,000, maximum 872,000): the reported window is 828,400, the whole flow ran twice (asked just above
+# 300,000, once in the middle of a turn, filed, replaced) and Codex never compacted by itself, where the same model unraised
+# compacts at 244,800. The same flow ran three times with a model served by another provider through a model file. Two
+# limits. A model whose maximum equals its window cannot be raised: it compacts by itself as before, and the driver reports
+# it. A model file that names no maximum gets the whole number (a reported window of 1,600,000), so ``limit`` is then
+# 300,000 whatever that model can really hold.
+CODEX_CONTEXT_WINDOW = 2_000_000
+CODEX_OWN_COMPACTION = ("-c", f"model_context_window={CODEX_CONTEXT_WINDOW}")
 CLIENTS = (CLAUDE, CODEX)
 NAMES = {CLAUDE: "Claude Code", CODEX: "Codex"}
 
@@ -43,7 +66,7 @@ TABLE = {
              "effort_flags": {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
              # Checked in Claude Code 2.1.328: with it set the client compacts neither at its limit nor while idle, whatever
              # its ``autoCompactEnabled`` setting says; the manual ``/compact`` stays.
-             "own_compaction": {"DISABLE_AUTO_COMPACT": "1"},
+             "compacted_here": True, "own_compaction": {"DISABLE_AUTO_COMPACT": "1"},
              # Checked in Claude Code 2.1.329: with it set the client gets no memory folder in its prompt and writes no notes
              # there, whatever the owner's own Claude settings say. It is set on the process Qorqbot starts and nowhere else,
              # so the owner's own Claude Code keeps its memory. ``autoMemoryEnabled`` in the prepared launch settings
@@ -57,7 +80,8 @@ TABLE = {
             "receipt": "codex", "role": "$role", "settings": ".codex/config.toml", "ready_seconds": 0,
             # Checked in Codex 0.167.0 (``codex features list``): the override wins over ``memories = true`` in the
             # ``config.toml`` of the client's own folder. The feature is off unless a configuration turns it on.
-            "always_arguments": list(CODEX_MEMORY_OFF),
+            "always_arguments": [*CODEX_MEMORY_OFF, *CODEX_WHOLE_INSTRUCTIONS],
+            "compacted_here": True, "own_compaction_arguments": list(CODEX_OWN_COMPACTION),
             "effort_flags": {name: name for name in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")}},
 }
 # Whether a driver exists for the client.
@@ -170,6 +194,17 @@ def launch_environment(client, *, own_compaction=False) -> dict:
     that) those that switch the client's automatic compaction off. Nothing for a client with neither (Codex)."""
     item = entry(client)
     return {**(item.get("always") or {}), **((item.get("own_compaction") or {}) if own_compaction else {})}
+
+
+def own_compaction_arguments(client, own_compaction=False) -> list:
+    """The command-line arguments added when Qorqbot compacts this session's conversation itself (``own_compaction``): Codex's
+    raised context window (``CODEX_OWN_COMPACTION``). Nothing otherwise, and nothing for Claude Code (its switch is a variable)."""
+    return list(entry(client).get("own_compaction_arguments") or ()) if own_compaction else []
+
+
+def compacted_here(client) -> bool:
+    """Whether Qorqbot compacts this client's conversations itself (``native_chat/compaction.py``). False for an unknown client."""
+    return known(client) and bool(TABLE[client].get("compacted_here"))
 
 
 def always_arguments(client) -> list:

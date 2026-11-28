@@ -543,6 +543,19 @@ class SendTest(ManagedTestCase):
         logged = [e for e in client.events()["events"] if e["type"] == "usage"]
         self.assertEqual(logged[0]["last"]["totalTokens"], 120000)
 
+    def test_status_counts_the_compactions_the_client_did_by_itself_and_not_one_it_was_asked_for(self):
+        client = InProcessHost(self).ready()
+        self.assertIsNone(client.status()["client_compacted"])
+        driver = FakeSession.last
+        driver._emit("compacted", requested=True)                           # the owner's /compact: only in the event log
+        wait_for(lambda: [e for e in client.events()["events"] if e["type"] == "compacted"], message="the requested compaction")
+        self.assertIsNone(client.status()["client_compacted"])
+        driver._emit("compacted", requested=False)
+        driver._emit("compacted", requested=False)
+        found = wait_for(lambda: (lambda value: value if value and value["count"] == 2 else None)(client.status()["client_compacted"]),
+                         message="the client's own compactions")
+        self.assertTrue(found["at"])
+
     def test_a_hook_blocked_prompt_is_an_event_and_the_turn_still_completes(self):
         client = InProcessHost(self).ready()
         value = new_uuid()
