@@ -31,9 +31,12 @@ def _names():
     return module
 
 
-def build_index(folders, bundles, app_version, base_url):
-    """The index as a JSON value; ``ValueError`` when a folder or bundle does not fit."""
-    from qorqut import extension_index
+def downloadable_folders(folders):
+    """``{id: (folder, manifest, folder digest)}`` of the given folders whose manifest says ``delivery: downloadable``.
+
+    ``ValueError`` with one sentence when a folder breaks the manifest rules, two folders have one id, or two of the ids
+    are one the other followed by ``_`` and more.
+    """
     from qorqut.bootstrap import extension_bundle as reading
     from qorqut.extension_contract import ContractError, load_manifest
 
@@ -48,10 +51,20 @@ def build_index(folders, bundles, app_version, base_url):
             continue
         if manifest.id in downloadable:
             raise ValueError(f'Two folders have the id {manifest.id}.')
-        downloadable[manifest.id] = (manifest, reading.folder_digest(_bundle_builder().folder_files(folder), manifest.id))
+        downloadable[manifest.id] = (folder, manifest,
+                                     reading.folder_digest(_bundle_builder().folder_files(folder), manifest.id))
     names = _names()
     for short, long in names.id_clashes(downloadable):
         raise ValueError(f'The folders cannot be indexed together: {names.id_sentence(short, long)}')
+    return downloadable
+
+
+def build_index(folders, bundles, app_version, base_url):
+    """The index as a JSON value; ``ValueError`` when a folder or bundle does not fit."""
+    from qorqut import extension_index
+    from qorqut.bootstrap import extension_bundle as reading
+
+    downloadable = downloadable_folders(folders)
     built = {}
     for path in bundles:
         path = Path(path)
@@ -62,7 +75,7 @@ def build_index(folders, bundles, app_version, base_url):
             header = json.loads(tar.extractfile(reading.HEADER).read())
         if header['id'] not in downloadable:
             raise ValueError(f'The bundle {path.name} is of {header["id"]}, which is not a given downloadable folder.')
-        manifest, digest = downloadable[header['id']]
+        _, manifest, digest = downloadable[header['id']]
         if header['version'] != manifest.version:
             raise ValueError(f'The bundle {path.name} has the version {header["version"]}, but the folder has {manifest.version}.')
         if reading.folder_digest(header['files'], header['id']) != digest:
@@ -74,7 +87,7 @@ def build_index(folders, bundles, app_version, base_url):
                                      'sha256': reading.checksum(path), 'size': path.stat().st_size}
     extensions = []
     for extension_id in sorted(downloadable):
-        manifest, digest = downloadable[extension_id]
+        _, manifest, digest = downloadable[extension_id]
         if extension_id not in built:
             raise ValueError(f'The downloadable extension {extension_id} has no bundle.')
         extensions.append({
