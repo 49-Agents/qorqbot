@@ -72,8 +72,10 @@ const LOGO_RULE = fs.readFileSync(path.join(__dirname, '../css/agent-workspace.c
   .find(line => line.startsWith('.agent-workspace-app .global-agents .agent-nav-trigger {'));
 async function mounted(browser, {control = null, size = {width: 900, height: 700}, logo = false} = {}) {
   const page = await browser.newPage({viewport: size});
-  await page.setContent((logo ? '<div class="agent-workspace-app"><div class="global-agents"><button class="agent-nav-trigger">Q</button></div></div>' : '') +
+  // As in the dashboard, the agent workspace's class is on the body itself.
+  await page.setContent((logo ? '<div class="global-agents"><button class="agent-nav-trigger">Q</button></div>' : '') +
     '<main id="host" style="display:flex;height:100vh"><div id="body" style="flex:1;display:flex;min-width:0"></div></main>');
+  if (logo) await page.evaluate(() => document.body.classList.add('agent-workspace-app'));
   await page.addStyleTag({content: ':root{--line-2:#34424a;--wash:#19232c;--elevated:#1c2730;--fg:#fff;--fg-2:#ccc;--accent:#a2d7b3;--bg:#000;--hover:#222}body{margin:0}'});
   await page.addStyleTag({content: LOGO_RULE});
   await page.addStyleTag({path: path.join(__dirname, '../css/agent-focus.css')});
