@@ -13,6 +13,7 @@ setup:
   kind: key
   fields:
     - {id: key, label: treg key, secret: true}
+  guide: instructions/setup.md
 agents:
   allowed: [ordubashy, global-worker]
   on_after_setup: [ordubashy, global-worker]
