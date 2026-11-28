@@ -290,33 +290,69 @@ def _html_attribute(text):
 
 
 # Each way a reply can write text inside what it shows. A reply applies them on top of each other: Chrome HTML-escapes a
-# page title and the tab reply then puts it in JSON; eval of JSON.stringify is put in JSON again by the tool.
+# page title and the tab reply then puts it in JSON; eval of JSON.stringify is put in JSON again by the tool. Used only
+# for a password with too few letters and digits for ``_skeleton``.
 _WRITERS = (
     _json_ascii, _json, _html_text, _html_attribute,
     lambda text: html.escape(text, quote=True),                              # Python's html.escape
     lambda text: html.escape(text, quote=True).replace("&#x27;", "&#39;"),
     lambda text: urllib.parse.quote(text, safe="-_.!~*'()"),                 # encodeURIComponent
-    lambda text: urllib.parse.quote_plus(text, safe="*-._"),                  # a browser's form encoding
+    lambda text: urllib.parse.quote_plus(text, safe="*-._"),
     lambda text: urllib.parse.quote(text, safe=""),
 )
-# How many writers a reply may have stacked, and a bound on the forms of one password.
 _DEPTH = 4
-_MOST_FORMS = 2000
-# Letters and digits: no writer changes them, so a reply that holds a password in any form holds its longest run of them.
-_PLAIN_RUN = re.compile(r"[A-Za-z0-9]+")
+# Letters and digits (ASCII): no encoding a browser or a reply uses changes them, it only writes the other characters
+# differently. So a reply that holds a password in any such form holds its runs of letters and digits, in order.
+_PLAIN = "A-Za-z0-9"
+_PLAIN_RUN = re.compile(f"[{_PLAIN}]+")
+# One piece of how any other character can be written: a percent escape (URL-encoded once or again), an HTML entity
+# (escaped once or again), a JSON or JavaScript escape behind any number of backslashes, or any one character that is
+# not a letter or digit (as typed, a backslash or quote a JSON level added, the slash Chrome writes for a backslash in an
+# address). No encoding writes a character that is not white space as white space, so for those stretches of a
+# password white space is not a piece (``_PIECE`` against ``_SPACED_PIECE``). A character is one to ``_PIECES`` pieces.
+_ESCAPES = (r"%(?:25)*[0-9A-Fa-f]{2}"
+            r"|&(?:amp;)*(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});"
+            r"|\\+(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|U[0-9A-Fa-f]{8})")
+_PIECE = rf"(?:{_ESCAPES}|[^{_PLAIN}\s])"
+_SPACED_PIECE = rf"(?:{_ESCAPES}|[^{_PLAIN}])"
+_PIECES = 16
+# A password with fewer letters and digits than this is matched by its listed forms instead: its skeleton would match
+# too much ordinary punctuation.
+_SKELETON_FROM = 4
 
 
 @functools.lru_cache(maxsize=256)
 def written_forms(password):
-    """Every way a reply writes ``password``: as typed, and through any stack of up to ``_DEPTH`` of ``_WRITERS``. A
-    password made of letters, digits and symbols no writer escapes has only a few distinct forms."""
+    """The ways a reply writes ``password``: as typed, and through any stack of up to ``_DEPTH`` of ``_WRITERS``. At most
+    about 1200 forms, for a password of every kind of symbol."""
     forms, layer = {password}, {password}
     for _depth in range(_DEPTH):
         layer = {writer(text) for text in layer for writer in _WRITERS} - forms
         forms |= layer
-        if not layer or len(forms) > _MOST_FORMS:
+        if not layer:
             break
     return frozenset(forms)
+
+
+def _skeleton(password):
+    """A pattern for ``password`` written in any encoding that keeps letters and digits: its runs of letters and digits
+    as they are, in order, and each stretch of other characters as one to ``_PIECES`` pieces per character. None when the
+    password has too few letters and digits to tell it from other text."""
+    parts = re.findall(f"[{_PLAIN}]+|[^{_PLAIN}]+", password)
+    if sum(len(part) for part in parts if _PLAIN_RUN.fullmatch(part)) < _SKELETON_FROM:
+        return None
+    def stretch(part):
+        piece = _SPACED_PIECE if any(character.isspace() for character in part) else _PIECE
+        return f"{piece}{{1,{_PIECES * len(part)}}}"
+    return "".join(re.escape(part) if _PLAIN_RUN.fullmatch(part) else stretch(part) for part in parts)
+
+
+@functools.lru_cache(maxsize=256)
+def _matcher(password):
+    skeleton = _skeleton(password)
+    if skeleton is None:
+        return re.compile("|".join(re.escape(form) for form in sorted(written_forms(password), key=len, reverse=True)))
+    return re.compile(skeleton)
 
 
 def _anchor(password):
@@ -329,31 +365,29 @@ def _anchor(password):
 
 def redactor(instance_root):
     """A function that replaces every saved password of this installation in a reply (a string, or any JSON value of
-    them) with ``HIDDEN``. The store is read once, here. Each password is matched in every form ``written_forms`` lists:
-    as typed, and as JSON, HTML and URL encoding write it, stacked up to four deep (a page title Chrome HTML-escaped and
-    a tab reply then put in JSON; eval of JSON.stringify put in JSON again). A password is looked for in its forms only in
-    text that holds its longest run of letters and digits, which every form keeps, so a long reply stays fast.
+    them) with ``HIDDEN``. The store is read once, here.
 
-    A store that cannot be read at all raises ``_refuse``: a reply is never let through unchecked. What is matched is
-    the text itself; a page script that changes the value in another way (reverses it, base64) is not caught."""
+    A password is matched however a reply wrote it, as long as the writing kept its letters and digits: JSON, HTML and
+    URL encoding, stacked any number of times, change only the other characters (``_skeleton``). Text that differs from
+    the password only in its other characters is hidden too; that errs on the side of hiding. A password with fewer
+    than four letters and digits is matched by its listed forms (``written_forms``). A password is looked for only in
+    text that holds its longest run of letters and digits, so a long reply stays fast.
+
+    A store that cannot be read at all raises ``_refuse``: a reply is never let through unchecked. A page script that
+    changes the letters or digits (reverses the value, base64) is not caught."""
     entries, _unreadable = Store(instance_root).entries()
-    passwords = [(entry["password"], _anchor(entry["password"])) for entry in entries
-                 if len(entry["password"]) >= HIDE_FROM]
+    # The longest first, so a password that contains another one is hidden whole.
+    passwords = sorted(((entry["password"], _anchor(entry["password"])) for entry in entries
+                        if len(entry["password"]) >= HIDE_FROM), key=lambda item: len(item[0]), reverse=True)
     if not passwords:
         return lambda value: value
-    patterns = {}
-
-    def pattern(present):
-        if present not in patterns:
-            forms = set().union(*(written_forms(password) for password in present))
-            # The longest first, so a password that contains another one is hidden whole.
-            patterns[present] = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
-        return patterns[present]
 
     def redact(value):
         if isinstance(value, str):
-            present = tuple(password for password, anchor in passwords if not anchor or anchor in value)
-            return pattern(present).sub(HIDDEN, value) if present else value
+            for password, anchor in passwords:
+                if not anchor or anchor in value:
+                    value = _matcher(password).sub(HIDDEN, value)
+            return value
         if isinstance(value, dict):
             return {key: redact(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):

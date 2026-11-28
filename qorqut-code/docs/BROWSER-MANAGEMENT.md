@@ -307,9 +307,11 @@ with browser control then signs in to that site itself, without asking, and with
   not from software running as the owner. The Claude Code Bash rule matches the command's text, so a shell command that
   reaches the folder without naming it (`cd private; cat sign-ins/*`, a glob, a variable, a script) passes it, and Codex in
   Full Access (its default) has no filesystem rules at all: an agent with full computer access could still read the file.
-  The reply redaction matches the password's text in the forms replies write it: as typed, and through any stack of up
-  to four JSON, HTML and URL encodings (a page title Chrome HTML-escaped inside a JSON reply, JSON.stringify inside
-  JSON). Page script that changes the value in another way (reversed, base64) is not caught, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
+  The reply redaction matches the password however a reply wrote it as long as its letters and digits are kept: JSON,
+  HTML and URL encoding, stacked any number of times, change only the other characters, so the password's runs of
+  letters and digits are matched in order with each other character allowed to be any short run of escapes. Text that
+  differs from a saved password only in its symbols is hidden too. Page script that changes the letters or digits
+  (reversed, base64) is not caught, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
   of these.
 * **Matching in Settings.** Each row says "Fills on <site> and its subdomains". The add form says to save `google.com`
   for Gmail or Google, and when the site typed is one whose sign-in page is elsewhere (`gmail.com`, `googlemail.com`,

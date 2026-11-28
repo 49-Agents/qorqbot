@@ -97,6 +97,41 @@ class RedactorTest(unittest.TestCase):
                 for piece in ("7Qx!v9", "geheim", "cd&", "word*42", "word%7E"):
                     self.assertNotIn(piece, hidden)
 
+    def test_any_encoding_that_keeps_letters_and_digits_is_hidden(self):
+        # A fourth verifier's live leaks at 4b18f22f: a ~ the browser's form encoding writes as %7E, Chrome escaping < in
+        # an attribute after a quote, the password in the page address (Chrome encodes only some characters there and
+        # writes a backslash in the path as /), and a no-break space written as &nbsp;.
+        tilde, attribute, canary, no_break = "Pass~word*42", "Lt5\"<q'w8Rx", 'Cnry-7Qx!v9"Zk\\w', "Nb6\u00a0q9Wz-k"
+        spaced = "my pass 99x"
+        for index, password in enumerate((tilde, attribute, canary, no_break, spaced)):
+            self.save(password, site=f"site{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        cases = {
+            "URLSearchParams": '"p=Pass%7Eword*42"',
+            "FormData": "username=&password=Pass%7Eword*42",
+            "Chrome attribute": "value=\"Lt5&quot;&lt;q'w8Rx\"",
+            "address query": "https://example.com/?p=Cnry-7Qx!v9%22Zk\\w",
+            "address path": "https://example.com/Cnry-7Qx!v9%22Zk/w",
+            "no-break space": "<b>Nb6&nbsp;q9Wz-k</b>",
+            "URL-encoded twice": "Cnry-7Qx%2521v9%2522Zk%255Cw",
+            "space as plus": "q=my+pass+99x",
+            "space as %20": "my%20pass%2099x",
+        }
+        for name, reply in cases.items():
+            with self.subTest(name):
+                self.assertIn(HIDDEN, redact(reply))
+                self.assertNotIn("w8Rx", redact(reply))
+                self.assertNotIn("7Qx!v9", redact(reply))
+                self.assertNotIn("q9Wz", redact(reply))
+                self.assertNotIn("word*42", redact(reply))
+                self.assertNotIn("pass+99x", redact(reply))
+
+    def test_ordinary_text_with_the_same_words_but_spaces_is_left_alone(self):
+        self.save("Pass~word*42")
+        self.save('ab"<cd&ef', site="other.com")
+        text = "Password reset for Pass word 42. Fill in ab cd ef. Your password must be 8 characters."
+        self.assertEqual(saved_sign_ins.redactor(self.root)(text), text)
+
     def test_a_password_without_special_characters_has_few_forms(self):
         forms = saved_sign_ins.written_forms("Plain-pass-42!")
         self.assertIn("Plain-pass-42!", forms)
