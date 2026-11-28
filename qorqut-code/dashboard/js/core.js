@@ -454,8 +454,9 @@ const SVG_CHECK = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" s
 
 let _modal = null;
 // beforeClose (optional, async) can refuse a user-initiated close (X, Escape, backdrop); isDirty (optional) marks a dialog whose
-// unsaved work a replacing dialog must not discard, so the new one stacks above it instead.
-function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClose, stack = false, beforeClose, isDirty } = {}) {
+// unsaved work a replacing dialog must not discard, so the new one stacks above it instead. ownsEscape (optional) says an Escape
+// key event belongs to what it was typed into (a live browser view), so it does not close the dialog.
+function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClose, stack = false, beforeClose, isDirty, ownsEscape } = {}) {
   // A replacing dialog stacks (rather than disposing anything) whenever any dialog in the open chain holds unsaved work, so a clean
   // child can never authorize discarding a dirty ancestor.
   const chainDirty = () => { for (let m = _modal; m; m = m.parent) if (m.el?.isConnected && m.isDirty?.()) return true; return false; };
@@ -492,7 +493,7 @@ function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClo
     asking = true;
     try { if (await beforeClose()) close(); } finally { asking = false; }
   };
-  const onKey = e => { if (e.key === "Escape" && !_menu && _modal?.el === el) { e.stopPropagation(); requestClose(); } };
+  const onKey = e => { if (e.key === "Escape" && !_menu && _modal?.el === el && !ownsEscape?.(e)) { e.stopPropagation(); requestClose(); } };
   const foot = el.querySelector(".mfoot");
   actions.forEach(a => {
     const b = document.createElement("button");
