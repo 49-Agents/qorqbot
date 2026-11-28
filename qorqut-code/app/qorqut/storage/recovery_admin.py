@@ -18,13 +18,13 @@ from pathlib import Path
 import socket
 import stat
 import re
-import struct
 import threading
 from typing import Any, Callable
 from uuid import UUID
 
 from qorqut_operations.contracts import DomainError
 from qorqut.storage.full_recovery import FullRecoveryStore, ResticBinary
+from qorqut import unix_peer
 from qorqut.posix_files import require_descriptor_socket_paths
 from qorqut_operations.storage import safe_io
 
@@ -278,12 +278,8 @@ class RecoveryAdministration:
                 self._serve_connection(connection)
 
     def _peer_owner(self, connection: socket.socket) -> bool:
-        try:
-            raw = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            _pid, uid, _gid = struct.unpack("3i", raw)
-        except (AttributeError, OSError, struct.error):
-            return False
-        return uid == self.config.owner_uid
+        uid = unix_peer.peer_uid(connection)
+        return uid is not None and uid == self.config.owner_uid
 
     def _receive(self, connection: socket.socket) -> dict[str, Any]:
         connection.settimeout(2.0)

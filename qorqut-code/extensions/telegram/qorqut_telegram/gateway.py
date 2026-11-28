@@ -1,10 +1,11 @@
 """Local program gateway: a Unix-domain socket for registered local programs to post Urgent Notifications.
 
 The socket lives in an owner-only directory (socket mode 0600). One request per connection: a single JSON line of at most
-64 KiB. A caller is identified by its Linux peer UID and a per-producer bearer secret whose SHA-256 is the only thing the
-configuration stores; the producer identity and the target chat are never taken from the request. The gateway offers
-``notify`` and the status of that producer's own notifications, builds no owner context and is not a general proxy. There
-is no TCP listener. A disabled or removed credential is refused immediately and cancels that producer's queued sends.
+64 KiB. A caller is identified by its peer UID (Linux SO_PEERCRED, macOS LOCAL_PEERCRED) and a per-producer bearer
+secret whose SHA-256 is the only thing the configuration stores; the producer identity and the target chat are never
+taken from the request. The gateway offers ``notify`` and the status of that producer's own notifications, builds no
+owner context and is not a general proxy. There is no TCP listener. A disabled or removed credential is refused
+immediately and cancels that producer's queued sends.
 """
 
 from __future__ import annotations
@@ -17,10 +18,10 @@ import os
 from pathlib import Path
 import socket
 import stat
-import struct
 import threading
 import time
 
+from qorqut import unix_peer
 from qorqut.private_files import require_private_directory
 from qorqut_operations.contracts import DomainError
 from . import notify as urgent
@@ -133,8 +134,8 @@ class Gateway:
 
     @staticmethod
     def peer_uid(connection):
-        pid, uid, gid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-        return uid
+        """The caller's user id (Linux SO_PEERCRED, macOS LOCAL_PEERCRED), or None when the platform cannot say."""
+        return unix_peer.peer_uid(connection)
 
     def _read(self, connection):
         deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
@@ -170,9 +171,8 @@ class Gateway:
         if type(secret) is not str or not 16 <= len(secret) <= 512:
             return None
         digest = hashlib.sha256(secret.encode()).hexdigest()
-        try:
-            uid = self.peer_uid(connection)
-        except OSError:
+        uid = self.peer_uid(connection)
+        if uid is None:
             return None
         found = None
         for producer in self.bridge.config.gateway.producers:
