@@ -86,8 +86,9 @@ Downloadable extensions under the extension contract are released with
 `tools/distribution/extension_release.py`. Given the extension folders, a folder of
 their dependency wheels, the app version and the address the files will be served
 from, it writes one folder that holds a bundle for each extension and platform and
-the `extensions-index.json` that lists them. Nothing uploads those files or puts the
-index into an app release yet.
+the `extensions-index.json` that lists them. A wheel that none of those extensions
+pins is left out of every bundle. Nothing uploads those files or puts the index into
+an app release yet.
 
 Future changes must keep core-without-optional-extensions acceptance, runtime
 content checks and relevant extension tests passing. Schema changes need an

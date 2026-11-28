@@ -15,10 +15,11 @@ extensions-index.json              the index of them, as ``extension_index.py`` 
 <wheels>/<platform>/<file>.whl   a wheel built for one bundle platform, such as linux-x86_64 or mac-arm64
 ```
 
-A wheel belongs to the extension whose ``code/constraints.txt`` pins its distribution at its version. An extension with
-a wheel in a platform folder gets one bundle for each such platform, holding that platform's wheels and the wheels for
-every platform, and no bundle for any platform; every other extension gets one bundle for any platform. The same
-folders, wheels, app version and address give the same bytes for every file written.
+A wheel belongs to the extension whose ``code/constraints.txt`` pins its distribution at its version; a wheel that no
+given extension pins is left out of every bundle. An extension with a wheel in a platform folder gets one bundle for each
+such platform, holding that platform's wheels and the wheels for every platform, and no bundle for any platform; every
+other extension gets one bundle for any platform. The same folders, wheels, app version and address give the same bytes
+for every file written.
 
 Needs the app on the import path, as the two tools beside it do.
 """
@@ -144,13 +145,20 @@ def build_release(folders, wheels, app_version, base_url, output):
     """Write the bundles of ``folders`` and the index that lists them into ``output``; the summary of what was written.
 
     ``output`` must not exist, and its parent must; ``wheels`` is a wheels folder or None. ``ValueError`` with one
-    sentence when the output, a folder or a wheel does not fit, and then the folder this made is removed again.
+    sentence when the output, the wheels folder, a folder or a wheel does not fit, and then the folder this made is
+    removed again.
     """
     output = Path(output)
     if os.path.lexists(output):
         raise ValueError(f'The output folder {output} already exists.')
     if not output.parent.is_dir():
         raise ValueError(f'The folder that is to hold {output} does not exist.')
+    if wheels is not None:
+        wheels = Path(wheels)
+        if not os.path.lexists(wheels):
+            raise ValueError(f'The wheels folder {wheels} does not exist.')
+        if not wheels.is_dir():
+            raise ValueError(f'The wheels folder {wheels} is not a folder.')
     output.mkdir()
     try:
         return _release(folders, wheels, app_version, base_url, output)
