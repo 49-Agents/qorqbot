@@ -771,6 +771,9 @@ class ManagedRuntime:
         extra = agent_cli_launch.for_executable(item["provider"], found)
         args = list(extra["args"])
         args += table.always_arguments(client)
+        # Asked once: the same answer raises Codex's window here and switches Claude Code's own compaction off below.
+        own_compaction = self._own_compaction(agent_id)
+        args += table.own_compaction_arguments(client, own_compaction)
         args += table.settings_arguments(client, workspace)
         chosen = launch_options.read(self.paths, agent_id)
         # A stored model of the other client's family (left by an earlier client change, or written by the cutover tool) would make
@@ -782,7 +785,7 @@ class ManagedRuntime:
         # (``#!/usr/bin/env node``, an npm install) finds its interpreter where the owner's terminal does, not only where this
         # service does. The programs a self-contained installation ships come first, then the folders the session names.
         env["PATH"] = agent_cli_launch.session_path(env) or env.get("PATH") or os.defpath
-        env.update(table.launch_environment(client, own_compaction=self._own_compaction(agent_id)))
+        env.update(table.launch_environment(client, own_compaction=own_compaction))
         spec = {"agent_id": agent_id, "folder": workspace, "executable": found, "args": args, "env": {**env, **extra["env"]},
                 "resume_session_id": resume, "send_role": table.role_command(client) if resume is None else False,
                 "idle_seconds": self._idle, "client": client, "driver": table.driver(client),
