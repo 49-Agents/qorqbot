@@ -28,6 +28,7 @@ import importlib.metadata
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tomllib
@@ -49,6 +50,13 @@ RUNS_IN = {"linux": "linux", "mac": "mac", "windows": "linux"}
 MARKERS = {"linux": {"sys_platform": "linux", "platform_system": "Linux", "os_name": "posix"},
            "mac": {"sys_platform": "darwin", "platform_system": "Darwin", "os_name": "posix"}}
 MACHINES = {("linux", "arm64"): "aarch64"}
+# The platform tags ``built_for`` reads: a Linux tag names a processor after one of these names, a Mac tag is
+# ``macosx_<version>_<version>_<kind>``.
+LINUX_NAMES = ("linux", "manylinux1", "manylinux2010", "manylinux2014")
+LINUX_NUMBERED = re.compile(r"(?:manylinux|musllinux)_[0-9]+_[0-9]+")
+MACOSX = re.compile(r"macosx_[0-9]+_[0-9]+_([a-z0-9_]+)")
+MAC_KINDS = {"arm64": ("arm64", "universal2"),
+             "x86_64": ("x86_64", "universal2", "intel", "fat64", "fat32", "universal")}
 
 
 class DepsError(ValueError):
@@ -92,6 +100,35 @@ def environments(platform, platforms=()) -> list[dict]:
         return [dict(MARKERS[word]) for word in dict.fromkeys(words)]
     word, _, machine = platform.partition("-")
     return [{**MARKERS[word], "platform_machine": MACHINES.get((word, machine), machine)}]
+
+
+def built_for(wheel_filename, platform) -> bool:
+    """Whether the wheel, by the platform part of its file name alone, is built for the computers a bundle for
+    ``platform`` installs on. A part ``any`` fits every platform; for ``any`` no other part fits. A Linux part is one
+    of ``linux``, ``manylinux1``, ``manylinux2010``, ``manylinux2014``, ``manylinux_<digits>_<digits>`` or
+    ``musllinux_<digits>_<digits>``, then ``_`` and the computer's processor; a Mac part is
+    ``macosx_<digits>_<digits>_<kind>``. Anything else does not fit, for any platform.
+
+    The version numbers inside a tag (which glibc, which macOS), the Python tag and the ABI tag are not judged here:
+    they are judged at the install on the computer itself, as now. ``musllinux`` counts as Linux here, for the same
+    reason."""
+    parts = str(wheel_filename)[:-4].split("-")[-1].split(".")
+    word, _, machine = str(platform).partition("-")
+    if word == "any":
+        return "any" in parts
+    processor = MACHINES.get(("linux", machine), machine) if word == "linux" else machine
+    for part in parts:
+        if part == "any":
+            return True
+        if word == "linux" and part.endswith("_" + processor):
+            named = part[:-len(processor) - 1]
+            if named in LINUX_NAMES or LINUX_NUMBERED.fullmatch(named):
+                return True
+        if word == "mac":
+            found = MACOSX.fullmatch(part)
+            if found and found.group(1) in MAC_KINDS.get(machine, (machine,)):
+                return True
+    return False
 
 
 def _of_wheel(path, rules):

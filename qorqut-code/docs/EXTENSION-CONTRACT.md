@@ -430,6 +430,9 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
     - They must fit the Qorqbot they are installed into: its Python and computer, none of them a package Qorqbot itself
       has, and every requirement of the code (`code/pyproject.toml`) and of the wheels met, extras included. A version
       that is there counts, pre-release or not.
+    - The bundle builder refuses a wheel built for another platform than the bundle's: the platform tag in its file
+      name must name the bundle's system and processor, or be `any`. Which Python, which C library and which system
+      version a wheel needs is judged at the install.
     - At an install or update they are judged and unpacked into `deps/site/`, and judged again at the start that applies
       the change. A wheel that does not fit fails the change. A folder with wheels that were never unpacked is refused.
       After an app update, packages that no longer fit make the extension `unsupported`.

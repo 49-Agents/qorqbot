@@ -229,6 +229,41 @@ class WheelTest(Case):
         self.assertEqual(self.header(result["path"])["platform"], "linux-x86_64")
         self.assertEqual(reading.check_bundle(result["path"]), [])
 
+    def test_a_wheel_built_for_another_platform_is_refused_before_anything_is_written(self):
+        demo = make_wheel(self.wheels)
+        mac = make_wheel(self.wheels, name="plat", version="2.0", tag="cp312-cp312-macosx_11_0_arm64")
+        with self.assertRaises(ValueError) as refused:
+            self.build(name="refused.tar.gz", platform="linux-x86_64", wheels=[mac, demo])
+        self.assertEqual(str(refused.exception), "The wheel plat-2.0-cp312-cp312-macosx_11_0_arm64.whl is built for "
+                                                 "another platform than linux-x86_64.")
+        self.assertFalse((self.root / "refused.tar.gz").exists())
+
+    def test_a_wheel_built_for_the_platform_of_the_bundle_is_taken(self):
+        mac = make_wheel(self.wheels, name="plat", version="2.0", tag="cp312-cp312-macosx_11_0_arm64")
+        result = self.build(platform="mac-arm64", wheels=[mac, make_wheel(self.wheels)])
+        self.assertEqual(self.header(result["path"])["platform"], "mac-arm64")
+        self.assertEqual(reading.check_bundle(result["path"]), [])
+
+    def test_the_first_wheel_that_is_not_built_for_the_platform_is_the_one_named(self):
+        constraints = self.folder / "code" / "constraints.txt"
+        constraints.write_text(constraints.read_text() + "second==3.0\n")
+        demo = make_wheel(self.wheels)
+        linux = make_wheel(self.wheels, name="plat", version="2.0", tag="cp312-cp312-manylinux_2_17_x86_64")
+        mac = make_wheel(self.wheels, name="second", version="3.0", tag="cp312-cp312-macosx_11_0_arm64")
+        with self.assertRaises(ValueError) as refused:
+            self.build(name="refused.tar.gz", platform="linux-x86_64", wheels=[linux, mac, demo])
+        self.assertEqual(str(refused.exception), "The wheel second-3.0-cp312-cp312-macosx_11_0_arm64.whl is built for "
+                                                 "another platform than linux-x86_64.")
+        self.assertFalse((self.root / "refused.tar.gz").exists())
+
+    def test_a_platform_wheel_for_any_bundle_is_refused_by_the_platform_sentence(self):
+        specific = make_wheel(self.wheels, name="plat", version="2.0", tag="cp312-cp312-manylinux_2_17_x86_64")
+        with self.assertRaises(ValueError) as refused:
+            self.build(name="refused.tar.gz", wheels=[specific, make_wheel(self.wheels)])
+        self.assertEqual(str(refused.exception),
+                         "A wheel is built for one platform, so the bundle needs that platform, not any.")
+        self.assertFalse((self.root / "refused.tar.gz").exists())
+
     def test_a_broken_wheel_is_refused(self):
         wheel = make_wheel(self.wheels)
         with zipfile.ZipFile(wheel, "a") as archive:

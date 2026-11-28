@@ -15,6 +15,8 @@ extensions-index.json              the index of them, as ``extension_index.py`` 
 <wheels>/<platform>/<file>.whl   a wheel built for one bundle platform, such as linux-x86_64 or mac-arm64
 ```
 
+A wheel in a platform folder must be built for that platform or for any.
+
 A wheel belongs to the extension whose ``code/constraints.txt`` pins its distribution at its version; a wheel that no
 given extension pins is left out of every bundle. An extension with a wheel in a platform folder gets one bundle for each
 such platform, holding that platform's wheels and the wheels for every platform, and no bundle for any platform; every

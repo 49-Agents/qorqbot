@@ -241,6 +241,17 @@ class WheelTest(CommandTest):
         self.assertEqual([bundle["file"] for bundle in summary["extensions"][1]["bundles"]],
                          ["tablenote-1.0.0-linux-x86_64.tar.gz", "tablenote-1.0.0-mac-arm64.tar.gz"])
 
+    def test_a_wheel_in_a_platform_folder_must_be_built_for_that_platform(self):
+        folder = self.needs(self.copy(TABLENOTE, "tablenote"), "qorqbot-plat==2.0")
+        (self.wheels / "linux-x86_64").mkdir()
+        wheel = make_wheel(self.wheels / "linux-x86_64", name="qorqbot-plat", version="2.0",
+                           tag="cp312-cp312-macosx_11_0_arm64")
+        output = self.root / "refused"
+        with self.assertRaisesRegex(ValueError, re.escape(f"The wheel {wheel.name} is built for another platform "
+                                                          "than linux-x86_64.")):
+            self.build([folder], self.wheels, output=output)
+        self.assertFalse(os.path.lexists(output))
+
 
 class RefusalTest(CommandTest):
     def refused(self, said, folders=None, wheels=None, output=None):
