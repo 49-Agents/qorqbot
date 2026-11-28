@@ -11,8 +11,8 @@ Layout, ``<runtime>/managed-agents/<agent_id>/`` (0700). the host owns the files
     host.log      the host's own diagnostics (never a token, an env value or message text)
     launch.json   transient (0600): written by the launcher, read and unlinked by the host at once
 
-This module imports nothing from the rest of the application except the process helpers, so the host, the client and the
-launcher can all use it, and it can run in the detached host process.
+This module imports nothing from the rest of the application except the process and socket-peer helpers, so the host, the
+client and the launcher can all use it, and it can run in the detached host process.
 """
 
 from __future__ import annotations
@@ -22,7 +22,6 @@ import hashlib
 import json
 import os
 import signal
-import socket
 import stat
 import sys
 import tempfile
@@ -359,19 +358,9 @@ def socket_path_for(state):
 def peer_credentials(connection):
     """``(pid, uid)`` of the other end of a connected Unix socket; either is ``None`` when the platform cannot say.
 
-    Linux: SO_PEERCRED. macOS: LOCAL_PEERPID and LOCAL_PEERCRED (not run on a Mac here)."""
-    pid = uid = None
-    try:
-        if sys.platform == "darwin":
-            pid = int.from_bytes(connection.getsockopt(0, 0x002, 4)[:4], sys.byteorder, signed=True)
-            credential = connection.getsockopt(0, 0x001, 76)           # struct xucred: version, uid, ngroups, groups
-            uid = int.from_bytes(credential[4:8], sys.byteorder)
-        else:
-            import struct
-            pid, uid, _gid = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-    except (OSError, AttributeError, ValueError):
-        pass
-    return pid, uid
+    Linux: SO_PEERCRED. macOS: LOCAL_PEERPID and LOCAL_PEERCRED. See ``qorqut.unix_peer``."""
+    from qorqut.unix_peer import peer_credentials as credentials
+    return credentials(connection)
 
 
 def clean_stale(state) -> bool:
