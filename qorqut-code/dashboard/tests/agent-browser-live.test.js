@@ -43,7 +43,7 @@ test('the live view shows the page and sends the pointer where the owner clicked
     const page = await mounted(browser);
     const screen = page.locator('[data-live-screen]');
     await screen.waitFor();
-    assert.match(await page.evaluate(() => window.sources[0].url), new RegExp(`^/api/root/agents/agent-1/browser-live/stream\\?tab=${'A'.repeat(32)}&width=\\d+$`));
+    assert.match(await page.evaluate(() => window.sources[0].url), new RegExp(`^/api/root/agents/agent-1/browser-live/stream\\?tab=${'A'.repeat(32)}&width=\\d+&page=\\d+x\\d+$`));
     assert.deepEqual(await page.locator('[data-live-tabs] option').allTextContents(), ['Inbox', 'shop.example']);
     // Nothing is sent before the stream has named its view and a picture has given the page's size.
     await screen.click({position: {x: 10, y: 10}});
@@ -240,8 +240,11 @@ test('the picture is asked for at the width it is drawn, and each one that arriv
     page.on('pageerror', error => failures.push(String(error)));
     await page.locator('[data-live-screen]').waitFor();
     const drawn = await page.evaluate(() => Math.round(document.querySelector('.aglive-stage').clientWidth * devicePixelRatio));
+    const stage = await page.evaluate(() => { const s = document.querySelector('.aglive-stage'); return [s.clientWidth, s.clientHeight]; });
     assert.ok(drawn >= 200, `the stage is ${drawn} wide`);
-    assert.equal(await page.evaluate(() => window.sources[0].url), `/api/root/agents/agent-1/browser-live/stream?tab=${'A'.repeat(32)}&width=${drawn}`);
+    // The page itself is asked to take the stage's size in CSS pixels.
+    assert.equal(await page.evaluate(() => window.sources[0].url),
+      `/api/root/agents/agent-1/browser-live/stream?tab=${'A'.repeat(32)}&width=${drawn}&page=${stage[0]}x${stage[1]}`);
     await page.evaluate(jpeg => {
       window.sources[0].emit('open', {view: 'view-1'});
       window.sources[0].emit('frame', {data: jpeg, width: 1280, height: 800, n: 1});
@@ -256,7 +259,8 @@ test('the picture is asked for at the width it is drawn, and each one that arriv
     await page.evaluate(() => { document.querySelector('#body').style.width = '500px'; });
     await page.waitForFunction(() => window.sent.some(item => item.body.width));
     const narrow = await page.evaluate(() => Math.round(document.querySelector('.aglive-stage').clientWidth * devicePixelRatio));
-    assert.deepEqual((await reports(page)).at(-1), {view: 'view-1', picture: 2, width: narrow});
+    const narrowStage = await page.evaluate(() => { const s = document.querySelector('.aglive-stage'); return [s.clientWidth, s.clientHeight]; });
+    assert.deepEqual((await reports(page)).at(-1), {view: 'view-1', picture: 2, width: narrow, page: narrowStage});
     assert.ok(narrow < drawn);
     // A report the server refuses (the view just closed) is nobody's error.
     await page.evaluate(jpeg => { window.post = async () => { throw new Error('closed'); }; window.sources[0].emit('frame', {data: jpeg, width: 1280, height: 800, n: 3}); }, JPEG);

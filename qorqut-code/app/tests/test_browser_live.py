@@ -455,7 +455,7 @@ class BrowserTest(unittest.TestCase):
                     live.open_view(runtime, AGENT, tab)
                 self.assertEqual(refused.exception.code, "not_found")
         state.assert_called_once_with(runtime)                        # the one browser every agent uses
-        view.assert_called_once_with(AGENT, 20400, TAB, marks=Path("/state", idle_tabs.WATCHED), width=900)
+        view.assert_called_once_with(AGENT, 20400, TAB, marks=Path("/state", idle_tabs.WATCHED), width=900, page=None)
         return woken
 
     def test_a_view_opens_only_on_a_tab_the_browser_lists(self):
@@ -504,11 +504,14 @@ class RouteTest(unittest.TestCase):
         from qorqut.transport.http import HTTPAPI
         installation = SimpleNamespace(get=lambda _key: {"owner_principal_id": "owner"})
         read = lambda: nullcontext(SimpleNamespace(repository=lambda _name: installation))
-        self.api = SimpleNamespace(runtime=SimpleNamespace(database=SimpleNamespace(read=read)))
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        self.paths = SimpleNamespace(runtime=Path(state.name).resolve())
+        self.api = SimpleNamespace(runtime=SimpleNamespace(database=SimpleNamespace(read=read), paths=self.paths))
         self.route = HTTPAPI.browser_live
         self.owner = SimpleNamespace(principal_kind="human", principal_id="owner")
         self.pictures, self.closed, self.tabs = [], [], [{"id": TAB, "title": "Inbox", "url": "https://mail.example/"}]
-        self.widths = []
+        self.widths, self.pages = [], []
         test = self
 
         class View:
@@ -524,11 +527,12 @@ class RouteTest(unittest.TestCase):
                 test.closed.append(True)
 
         self.view = View()
-        def open_view(_runtime, _agent, _tab, width):
+        def open_view(_runtime, _agent, _tab, width, page=None):
             self.widths.append(width)
+            self.pages.append(page)
             return self.view, 20400
         for name, value in (("open_view", open_view), ("tabs", lambda _port: list(self.tabs)),
-                            ("port", lambda _runtime, _agent: 20400)):
+                            ("port", lambda _runtime, _agent: 20400), ("owners", lambda _runtime: {})):
             patcher = mock.patch.object(live, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -556,7 +560,7 @@ class RouteTest(unittest.TestCase):
                 self.assertEqual(refused.exception.code, "forbidden")
 
     def test_the_tabs_are_listed(self):
-        self.assertEqual(self.call(Request(), [])["data"], {"agent_id": AGENT, "tabs": self.tabs})
+        self.assertEqual(self.call(Request(), [])["data"], {"agent_id": AGENT, "tabs": self.tabs, "control": None})
 
     def test_the_stream_names_its_view_lists_the_tabs_sends_pictures_and_closes_the_view_when_the_dashboard_leaves(self):
         self.pictures = [{"data": "jpeg-1", "width": 1280, "height": 800}, None, {"data": "jpeg-2", "width": 1280, "height": 800}]
@@ -662,10 +666,12 @@ class RouteTest(unittest.TestCase):
 
     def test_the_dashboards_word_that_a_picture_arrived_goes_to_the_named_view_of_this_agent(self):
         confirmed = []
-        with mock.patch.object(live, "view", side_effect=lambda agent, view_id: SimpleNamespace(confirm=lambda number, width=None: confirmed.append((agent, view_id, number, width)))):
+        with mock.patch.object(live, "view", side_effect=lambda agent, view_id: SimpleNamespace(confirm=lambda number, width=None, page=None: confirmed.append((agent, view_id, number, width, page)))):
             self.assertEqual(self.call(Request("POST", body={"view": "view-1", "picture": 4}), ["received"])["status"], "ok")
             self.assertEqual(self.call(Request("POST", body={"view": "view-1", "picture": 5, "width": 900}), ["received"])["status"], "ok")
-        self.assertEqual(confirmed, [(AGENT, "view-1", 4, None), (AGENT, "view-1", 5, 900)])
+            self.assertEqual(self.call(Request("POST", body={"view": "view-1", "picture": 6, "page": [1000, 700]}), ["received"])["status"], "ok")
+        self.assertEqual(confirmed, [(AGENT, "view-1", 4, None, None), (AGENT, "view-1", 5, 900, None),
+                                     (AGENT, "view-1", 6, None, [1000, 700])])
 
     def test_unknown_fields_and_paths_are_refused(self):
         with self.assertRaises(DomainError) as refused:

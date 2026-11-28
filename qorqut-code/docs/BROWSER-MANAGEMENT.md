@@ -137,17 +137,38 @@ The dashboard's Browser tab of a global agent shows that agent's managed browser
 
 | Route under `/api/root/agents/<agent UUID>/browser-live` | Does |
 | --- | --- |
-| `GET` | Lists the browser's open pages (`id`, `title`, `url`). |
-| `GET /stream?tab=<id>&width=<pixels>` | Server-sent events: `open` (the view's id), `tabs`, `frame` (a JPEG, its number `n` and the page's size in CSS pixels, at most 20 a second), `closed`, or `refused` (`code`, `message`) when the view could not be opened. `width` (optional) is how wide the dashboard draws the picture, in its screen's pixels: the JPEG is no wider. |
-| `POST /input` | `{"view": ..., "events": [...], "order": n}`: pointer, wheel, key and inserted-text events for that view's tab. `order` (optional) is the batch's place among the view's batches, from 1. |
-| `POST /received` | `{"view": ..., "picture": n, "width": pixels}`: the dashboard has received picture `n`; `width` (optional) is a new width to draw at. |
+| `GET` | Lists the browser's open pages (`id`, `title`, `url`, and `agent`: the name of the agent whose browser session uses the tab, when one does) and `control`: the owner's take-over, or `null`. |
+| `GET /stream?tab=<id>&width=<pixels>&page=<w>x<h>` | Server-sent events: `open` (the view's id), `tabs`, `frame` (a JPEG, its number `n` and the page's size in CSS pixels, at most 20 a second), `control` (the take-over began or ended), `closed`, or `refused` (`code`, `message`) when the view could not be opened. `width` (optional) is how wide the dashboard draws the picture, in its screen's pixels: the JPEG is no wider. `page` (optional) is the stage's size in CSS pixels: the page itself is given that size (see below). |
+| `POST /input` | `{"view": ..., "events": [...], "order": n}`: pointer, wheel, key and inserted-text events for that view's tab. `order` (optional) is the batch's place among the view's batches, from 1. Renews a take-over. |
+| `POST /received` | `{"view": ..., "picture": n, "width": pixels, "page": [w, h]}`: the dashboard has received picture `n`; `width` (optional) is a new width to draw at, `page` (optional) the stage's new size. |
+| `POST /navigate` | `{"tab": <id>, "action": "back" \| "forward" \| "reload"}`: the owner's Back, Forward or Reload of that tab. Answers `moved: false` at the end of the tab's history. |
+| `POST /close-tab` | `{"tab": <id>}`: closes the tab in Chrome itself (DevTools `Target.closeTarget`), not only the view of it. A tab that is not open is `not_found`. |
+| `POST /control` | `{"action": "take" \| "hand_back", "tab": <id>}` (`tab` optional): take the Shared browser over, or hand it back ([below](#the-owner-takes-over)). Answers `{"control": {...}}` or `{"control": null}`; both are idempotent. |
+
+A body that is not a JSON object is `invalid_request` (400); unknown or missing fields, an unknown `action` and a malformed tab
+id are `validation_error` (422). Every route is the installation owner's, from this dashboard only, as the first four.
 
 * It uses Chrome's DevTools port directly, never `agent-browser`: it opens no tab, holds no lock and does not pause the
   agent. The agent and the owner can act on the same page at the same time.
 * Chrome draws only the front tab, so opening a view brings its tab to the front. Other tabs keep working but run as
   background tabs.
-* The list shows every tab of the Shared browser, under every agent's Browser tab. The view does not know which tab
-  belongs to which agent.
+* The list shows every tab of the Shared browser, under every agent's Browser tab. A tab an agent's browser session is
+  bound to is named with that agent (`live.owners`: each session's folder is under `browser-turns/<agent>/` and
+  `agent-browser` records the session's tab in `<session>.target`, the file the idle-tab sweeper reads). A tab no session
+  holds (one the owner or a website opened) has no agent.
+* **The page fits the view.** When a view opens, and whenever its stage changes size (a pane dragged, the window resized, full
+  screen), the dashboard sends the stage's size and the server sizes the real window of that tab to it (DevTools
+  `Browser.getWindowForTarget` and `Browser.setWindowBounds`, which headless Chrome supports; the toolbar room a headless window
+  counts is added). The size is kept within 800x600 and 3840x2400 CSS pixels; the dashboard waits 0.3 s for a resize to settle.
+  A stage smaller than 800x600 gets the 800x600 page and the dashboard draws the picture smaller, fitted whole (as
+  `object-fit: contain`, never enlarged), so no part of the page is ever cut off; the pointer still maps to the page. The window
+  is shared by the tabs in it, so the agents' pages have that size too while the owner watches; when the last view of a window
+  closes, the window gets its earlier size back. A page whose viewport an agent overrode with `resize` keeps that size.
+* **Controls in the view's bar:** Back, Forward and Reload of the page (`/navigate`; the round-arrows button at the end only
+  reconnects the live view and does not reload the page), the tab picker, Take over / Hand back, Full screen, and Close tab,
+  which asks first and then closes the tab in Chrome (`/close-tab`); the view then shows another open tab, or that the browser
+  has none. Full screen covers the dashboard's whole window (a fixed layer, the same in the Mac app and a web browser, not the
+  browser's Fullscreen API); the same button or Escape (outside the picture) ends it.
 * A stream ends when its tab closes or the connection drops; the dashboard does not reconnect by itself.
 * The port is handed out only while the browser's supervisor reports `ready` (the exact supervised Chrome owns it); otherwise the
   route answers `browser_not_ready`. All four routes refuse a request that is not from this dashboard (`Sec-Fetch-Site` other
@@ -176,6 +197,24 @@ The dashboard's Browser tab of a global agent shows that agent's managed browser
 * Watching is use: a tab with an open view is not [unloaded as idle](#idle-tabs-and-cookie-banners), and opening a view
   on an unloaded tab loads its page again without waiting for it, so the owner sees it load.
 * The live view is how the owner signs in to a website, on every computer ([website sign-in](#website-sign-in)).
+
+### The owner takes over
+
+Take over (in the view's bar, `POST /control`) stops the agents from acting in the Shared browser while the owner does
+something by hand, such as signing in or paying (`qorqut/browser/takeover.py`).
+
+* While it holds, an agent's browser command that acts on a page (navigation, clicks, typing, scrolling, tab changes, `eval`,
+  `wait`, `captcha`...) is refused before anything runs, with the error code `owner_in_control` (HTTP 422) and a message that
+  tells the agent not to retry and to wait for the owner or ask in chat. Commands that only read still run: `tab-list`, `read`,
+  `observe`, `snapshot`, `get`, `screenshot`, `console`, `find` with no action or with `text`, and `tab-reference`. A batch
+  (`commands`) with one acting command is refused whole, before its first command runs. The check is in `BrowserAccess`
+  (single, batch and delegated-turn commands) for the agents' configured browsers, which are the Shared browser.
+* The state is `owner-control.json` in the Shared browser's state directory (`{"owner_control": true, "since", "tab",
+  "last_input"}`, mode 0600), so a restart of the service keeps it.
+* It ends when the owner presses Hand back, or by itself 30 minutes after the owner's last input in a live view (each
+  `/input` renews it, written at most every 30 s). Taking over again keeps its start; handing back twice is the same as once.
+* The view shows a banner while it holds, in every open view; a view learns of a change made elsewhere within 2 s
+  (the stream's `control` event).
 
 ## Website sign-in
 

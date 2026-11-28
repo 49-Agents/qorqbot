@@ -453,7 +453,8 @@
 .sg-browser-tab button.gchat-tab-reference { max-width:100%; padding:7px 10px; font-size:12px; }
 .sg-browser-tab .sg-notice { margin:0; }
 .sg-browser-tab .agfocus-desktop-view { min-height:0; padding:0; }
-.sg-browser-tab .aglive-screen { max-width:100%; }
+/* In a Signoff the stage has a height of its own (the card scrolls around it); the whole page is fitted into it. */
+.sg-browser-tab .aglive-stage { flex:none; height:min(62vh, 900px); min-height:320px; }
 
 /* Attachments: the files, tables and records a Signoff's text links to, shown under the text. Each has its own capped scroll. */
 .sg-attachments:not([hidden]) { display:flex; flex-direction:column; gap:12px; margin:0 0 16px; }
