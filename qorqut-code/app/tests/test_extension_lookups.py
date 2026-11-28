@@ -12,20 +12,23 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
 
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
-from qorqut_operations.storage.database import ACTIVE_ASSEMBLY
+from qorqut_operations.storage.database import ACTIVE_ASSEMBLY, Database as Store
 
 from qorqut import extension_registry as registry
 from qorqut.agentic.installation import IDENTITY
+from qorqut.composition.assembly import host_assembly
 from qorqut.extension_lookups import FORBIDDEN, NOT_PROVIDED, NOT_READY, SEVERAL, UNREPORTED, PaidLookups
 from qorqut.extension_operations import register
 from qorqut.extension_private import PrivateFolder
 from qorqut.extension_setup import ExtensionSetups
 from qorqut.instance_paths import InstancePaths
+from qorqut.service.changes import ChangeFeed
 from qorqut_agentic import AgenticLayer
 
 # The two packages under test: the built-in treg and the example that buys through it.
@@ -543,6 +546,102 @@ class TregPaidTest(unittest.TestCase):
     def test_state_with_a_readable_balance_answers_it_and_the_ceiling(self):
         self.assert_state(self.state(), True, None, 4.2, 0.10)
         self.assertEqual((self.client.accounts, self.client.balances), ([KEY], [KEY]))
+
+
+class ServiceClient(Client):
+    """treg's client as a background service meets it: every buying thread waits inside ``call`` until ``parties`` of
+    them are there, so the test proves they are in the client at the same moment without sleeping, and each answer
+    carries a call id and a body made from that call's own inputs."""
+
+    def __init__(self, parties=10):
+        super().__init__()
+        self.barrier = threading.Barrier(parties)
+        self.broken = False
+
+    def call(self, tool_id, method, params, *, key, ceiling_usd):
+        self.calls.append(NS(tool_id=tool_id, method=method, params=params, key=key, ceiling=ceiling_usd))
+        try:
+            self.barrier.wait(timeout=20)
+        except threading.BrokenBarrierError:
+            self.broken = True
+            raise
+        return Answer(200, {"x-treg-cost-micro": "500", "x-treg-call-id": f"call-{params['n']}",
+                            "x-treg-served-by": "serpstat"}, dict(params))
+
+
+class DoorFromAServiceTest(unittest.TestCase):
+    """The door bought from a background service, on a real store: ten threads buy at once, each purchase is answered
+    and recorded on its own, and the context a service passes names the agent whose tool call started the work and
+    nothing else the door or its provider reads."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve() / "instance"
+        (self.root / "config").mkdir(parents=True, mode=0o700)
+        os.chmod(self.root, 0o700)
+        self.store = Store(self.root / "store.sqlite3", assembly=host_assembly(ChangeFeed(), tables=()))
+        self.store.initialize_target()
+        self.addCleanup(self.store.close)
+        with self.store.transaction() as uow:
+            uow.connection.execute(operations.CALLS_STATEMENTS[0])
+        self.client = ServiceClient()
+        self.registry = Registry([Entry("treg"), Entry("lookupuser", requires=["treg"])])
+        self.door = PaidLookups(self.registry)
+        runtime = NS(paths=NS(instance_root=self.root), registry=self.registry, resolver=None, database=self.store,
+                     paid_lookups=self.door, extension_private=lambda ext_id: PrivateFolder(self.root, ext_id))
+        self.treg = Treg(client=self.client)
+        self.treg.install(runtime)
+        self.treg.folder.write("setup.json", b'{"key": "' + KEY.encode() + b'"}')
+
+    def rows(self):
+        with self.store.read() as uow:
+            return [dict(row) for row in uow.connection.execute(
+                f"SELECT * FROM {operations.CALLS_TABLE} ORDER BY at, id")]
+
+    def buy(self, context, params):
+        return self.door.buy(context, extension="lookupuser", tool_id=DATA["id"], params=params)
+
+    def test_ten_threads_buy_at_once_and_each_is_answered_and_recorded(self):
+        answers, raised = {}, []
+
+        def buy_one(n):
+            try:
+                answers[n] = self.buy(NS(agent_id="agent-7"), {"n": n})
+            except Exception as problem:      # noqa: BLE001 - the test reports any failure a buying thread met
+                raised.append((n, repr(problem)))
+
+        threads = [threading.Thread(target=buy_one, args=(n,)) for n in range(10)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+        self.assertEqual(raised, [])
+        self.assertFalse(self.client.broken)
+        self.assertEqual(len(answers), 10)
+        self.assertEqual({n: (answer["ok"], answer["call_id"], answer["body"]) for n, answer in answers.items()},
+                         {n: (True, f"call-{n}", {"n": n}) for n in range(10)})
+        rows = self.rows()
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(sorted(row["call_id"] for row in rows), sorted(f"call-{n}" for n in range(10)))
+        self.assertEqual({(row["extension"], row["agent_id"], row["ok"], row["cost_usd"]) for row in rows},
+                         {("lookupuser", "agent-7", 1, 0.0005)})
+
+    def test_a_service_context_names_the_agent_and_nothing_else(self):
+        self.client.barrier = threading.Barrier(1)
+        named = self.buy(NS(agent_id="agent-9"), {"n": 1})
+        self.assertEqual([row["agent_id"] for row in self.rows()], ["agent-9"])
+        unnamed = self.buy(NS(agent_id=None), {"n": 2})
+        self.assertEqual([row["agent_id"] for row in self.rows()], ["agent-9", None])
+        self.assertEqual((named["ok"], unnamed["ok"], named["refused"], unnamed["refused"]), (True, True, None, None))
+        self.assertEqual(set(named), set(unnamed))
+
+    def test_state_takes_the_same_context(self):
+        answer = self.door.state(NS(agent_id="agent-9"), extension="lookupuser")
+        self.assertEqual(tuple(answer), STATE_FIELDS)
+        self.assertEqual(answer, {"provider": "treg", "ready": True, "reason": None, "balance_usd": 4.2,
+                                  "ceiling_usd": 0.1})
+        self.assertEqual(self.rows(), [])
 
 
 class LookupUserTest(unittest.TestCase):

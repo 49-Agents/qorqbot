@@ -348,7 +348,9 @@ class TregOperations:
 
     def paid(self, context, *, extension, tool_id, params, max_cost_usd=None):
         """Buy one lookup for another extension's code, as the paid-lookup door asks. The same dispatch as
-        ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer.
+        ``treg_lookup``, then a record of the call in ``treg_calls`` and the door's own answer. Of ``context`` it reads
+        only ``agent_id``, the agent a call is recorded for, which a background service sets to the agent whose call
+        started its work.
 
         The door's caller is code, not an agent, so its inputs are checked here, before the key or the catalogue is
         read: ``tool_id`` is a non-empty string, ``params`` the tool's inputs as an object or a list (or absent), and

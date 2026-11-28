@@ -1,8 +1,10 @@
 """One door through which a contract extension's code buys an outside lookup, without ever holding the provider's key.
 
-treg provides the door from its ``install``; another extension's code buys from an operation's ``external`` phase, that
-is outside any database transaction. The provider is looked up when a lookup is bought, never when either extension is
-installed, so the order in which extensions are installed does not matter.
+treg provides the door from its ``install``. Another extension's code buys from an operation's ``external`` phase or
+from its own background service, in both cases outside any database transaction. A background service buys on behalf of
+the agent whose tool call started the work, and names that agent in the context it passes. The provider is looked up
+when a lookup is bought, never when either extension is installed, so the order in which extensions are installed does
+not matter.
 
 A caller must be a loaded contract extension that is ``ready`` and names the provider in ``requires.extensions``. The
 door does not look at the provider's per-agent switches: the caller's own switch decides which agents reach its tools,
@@ -62,6 +64,11 @@ class PaidLookups:
         """Buy one lookup for the extension ``extension``, as the agent in ``context`` and under the provider's ceiling:
         ``params`` is the tool's inputs as an object or a list.
 
+        ``context`` is the calling operation's context, or, when a background service buys, any object whose
+        ``agent_id`` is the id of the agent whose call started the work (``None`` when no agent did); the door and its
+        provider read nothing else from it. Several threads may buy at once: each purchase is answered and recorded on
+        its own.
+
         Refuses with ``forbidden`` when ``extension`` is not a loaded contract extension that is ``ready`` and names the
         provider in ``requires.extensions``; with ``operation_unavailable`` when no provider is installed or it is not
         ``ready``. Otherwise answers what the provider answers: ``tool_id``, ``ok``, ``status``, ``cost_usd``,
@@ -85,7 +92,8 @@ class PaidLookups:
     def state(self, context, *, extension) -> dict:
         """Answer whether a lookup can be bought now for the extension ``extension``: ``provider`` (its id, or
         ``None``), ``ready``, ``reason`` (one sentence, or ``None``), ``balance_usd`` and ``ceiling_usd`` (the most one
-        lookup may cost, or ``None``), always in this order. It buys nothing and writes nothing.
+        lookup may cost, or ``None``), always in this order. It buys nothing and writes nothing. ``context`` is as for
+        ``buy``.
 
         With no provider, or more than one, it answers that instead of raising. With one provider, ``extension`` must be
         a loaded contract extension that is ``ready`` and names the provider in ``requires.extensions``, as ``buy``

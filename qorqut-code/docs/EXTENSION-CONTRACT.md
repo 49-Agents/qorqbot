@@ -703,6 +703,10 @@ The owner's word changes any of these.
 6. Every lookup bought through the door is recorded in treg's own table, `treg_calls`: the caller, the agent, the tool,
    the ceiling, the cost and the outcome, without the inputs or the answer. A record that cannot be written is logged by
    kind only, and the answer is still returned.
+7. An extension buys from a tool's `external` phase or from its own background service (section 10, rule 9), never
+   inside a database transaction. A service buys on behalf of the agent whose tool call started the work: the context it
+   passes carries that agent's id in `agent_id`, and that is the agent `treg_calls` records. Several purchases may run
+   at once; each is limited by the ceiling and recorded on its own.
 
 **Not decided**
 
