@@ -364,6 +364,15 @@ class GateTest(batch_tests.BatchCase):
         self.refused(lambda: self.batch([["snapshot", "-i"], ["read"], ["click", "e1"]]))
         self.assertEqual(self.batch([["snapshot", "-i"], ["get", "url"]])["exit_code"], 0)
 
+    def test_a_take_over_during_a_batch_holds_the_commands_after_it_and_reports_what_ran(self):
+        paths = self.access.runtime.paths
+        self.script = [batch_tests.step(writes=lambda _folder: takeover.take(paths, TAB)), batch_tests.step()]
+        reply = self.batch([["wait", "4000"], ["goto", "https://example.com"], ["click", "e1"]])
+        self.assertEqual([call["command"][0] for call in self.ran], ["wait"])
+        self.assertEqual(reply["stopped"]["reason"], takeover.CODE)
+        self.assertEqual((reply["stopped"]["index"], reply["stopped"]["not_run"]), (1, 2))
+        self.assertIn("Do not retry", reply["stopped"]["message"])
+
     def test_after_handing_back_or_expiry_the_agents_act_again(self):
         paths = self.access.runtime.paths
         takeover.take(paths, TAB)

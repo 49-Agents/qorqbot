@@ -70,8 +70,51 @@ class RedactorTest(unittest.TestCase):
                      quote_plus(password, safe="")):
             self.assertEqual(redact(f"title {form} end"), f"title {HIDDEN} end", form)
 
+    def test_the_forms_browsers_and_replies_write_stacked_are_hidden(self):
+        # Each case leaked in a verifier's run or probe: Chrome HTML-escapes a page title and the tab reply puts it in
+        # JSON; outerHTML writes an attribute; encodeURIComponent and form encoding leave different symbols alone; a
+        # browser writes text with quotes left as they are; a JavaScript JSON level under a Python one.
+        import html
+        from urllib.parse import quote, quote_plus
+        canary, accents, symbols, tilde = 'Cnry-7Qx!v9"Zk\\w', 'Gr\u00fc\u00dfe"geheim', 'ab"<cd&ef', 'Pass~word*42'
+        for index, password in enumerate((canary, accents, symbols, tilde)):
+            self.save(password, site=f"site{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        cases = {
+            "tab title": json.dumps({"title": "pw " + html.escape(canary).replace("&", "&amp;")}),
+            "outerHTML attribute": json.dumps('<input value="' + canary.replace("&", "&amp;").replace('"', "&quot;") + '">'),
+            "encodeURIComponent": quote(canary, safe="-_.!~*'()"),
+            "form encoding": quote_plus(tilde, safe="*-._"),
+            "browser text": symbols.replace("&", "&amp;").replace("<", "&lt;"),
+            "JSON under JSON": json.dumps(json.dumps(accents, ensure_ascii=False)),
+            "HTML then JSON": json.dumps(html.escape(accents))[1:-1],
+            "JSON four times": json.dumps(json.dumps(json.dumps(json.dumps(canary)))),
+        }
+        for name, reply in cases.items():
+            with self.subTest(name):
+                hidden = redact(reply)
+                self.assertIn(HIDDEN, hidden)
+                for piece in ("7Qx!v9", "geheim", "cd&", "word*42", "word%7E"):
+                    self.assertNotIn(piece, hidden)
+
     def test_a_password_without_special_characters_has_few_forms(self):
-        self.assertEqual(saved_sign_ins.written_forms("Plain-pass-42!"), {"Plain-pass-42!", "Plain-pass-42%21"})
+        forms = saved_sign_ins.written_forms("Plain-pass-42!")
+        self.assertIn("Plain-pass-42!", forms)
+        self.assertLessEqual(len(forms), 6)
+
+    def test_text_without_a_passwords_letters_and_digits_is_left_alone_and_fast(self):
+        import random
+        import string
+        import time
+        rng = random.Random(7)
+        for index in range(300):
+            self.save("".join(rng.choice(string.ascii_letters + string.digits + '"\\<>&!~*') for _ in range(16)),
+                      site=f"s{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        text = "".join(rng.choice(string.ascii_lowercase + ' "<>&') for _ in range(200_000))
+        started = time.monotonic()
+        self.assertEqual(redact(text), text)
+        self.assertLess(time.monotonic() - started, 2.0)
 
     def test_a_password_that_contains_another_is_hidden_whole(self):
         self.save("abcd")

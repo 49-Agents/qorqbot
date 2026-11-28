@@ -228,6 +228,15 @@ class BrowserAccess:
                                        "message": "Stopped before command %d: the request's time is nearly used up. "
                                                   "Send the commands that were not run in a new call." % index}
                             break
+                        if index:
+                            # The owner may have taken over while earlier commands ran: each later one is held too,
+                            # and what already ran is still reported.
+                            try:
+                                self._owner_gate(browser_key, [command])
+                            except DomainError as exc:
+                                stopped = {"index": index, "reason": exc.code, "not_run": len(commands) - index,
+                                           "message": exc.message}
+                                break
                         try:
                             code, stdout, errors = browser.run(workspace, command, target=runtime_target,
                                                                instance=target["instance"], capture=True,

@@ -218,8 +218,9 @@ something by hand, such as signing in or paying (`qorqut/browser/takeover.py`).
   "last_input"}`, mode 0600), so a restart of the service keeps it.
 * It ends when the owner presses Hand back, or by itself 30 minutes after the owner's last input in a live view (each
   `/input` renews it, written at most every 30 s). Taking over again keeps its start; handing back twice is the same as once.
-* It holds commands that start after it: an agent command already running when the owner takes over (at most 45 s)
-  finishes. Taking over does not wait for it.
+* It holds commands that start after it, each command of a batch included (a batch stops at the first one held, with
+  `stopped.reason` `owner_in_control`, and reports what already ran). A command already running when the owner takes
+  over (at most 45 s) finishes; taking over does not wait for it.
 * The view shows a banner while it holds, in every open view; a view learns of a change made elsewhere within 2 s
   (the stream's `control` event).
 
@@ -306,9 +307,9 @@ with browser control then signs in to that site itself, without asking, and with
   not from software running as the owner. The Claude Code Bash rule matches the command's text, so a shell command that
   reaches the folder without naming it (`cd private; cat sign-ins/*`, a glob, a variable, a script) passes it, and Codex in
   Full Access (its default) has no filesystem rules at all: an agent with full computer access could still read the file.
-  The reply redaction matches the password's text in the forms ordinary replies write it (as typed, JSON-escaped up to
-  four times, HTML-escaped, URL-encoded), so page script that changes the value in another way (reversed, base64) is
-  not caught, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
+  The reply redaction matches the password's text in the forms replies write it: as typed, and through any stack of up
+  to four JSON, HTML and URL encodings (a page title Chrome HTML-escaped inside a JSON reply, JSON.stringify inside
+  JSON). Page script that changes the value in another way (reversed, base64) is not caught, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
   of these.
 * **Matching in Settings.** Each row says "Fills on <site> and its subdomains". The add form says to save `google.com`
   for Gmail or Google, and when the site typed is one whose sign-in page is elsewhere (`gmail.com`, `googlemail.com`,

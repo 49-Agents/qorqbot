@@ -18,6 +18,7 @@ A saved sign-in is filled only into a page whose address is https and whose host
 
 from __future__ import annotations
 
+import functools
 import html
 import json
 import logging
@@ -272,49 +273,87 @@ HIDDEN = "[saved password hidden]"
 HIDE_FROM = 4
 
 
-# How many times a reply may have put a value inside a JSON string. Reading form state is often JSON.stringify in eval,
-# whose result the tool writes into JSON again, and a batch reply can add one more.
-_JSON_LEVELS = 4
+def _json_ascii(text):
+    return json.dumps(text)[1:-1]
 
 
+def _json(text):
+    return json.dumps(text, ensure_ascii=False)[1:-1]          # as JavaScript's JSON.stringify writes it
+
+
+def _html_text(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")      # how a browser writes text
+
+
+def _html_attribute(text):
+    return text.replace("&", "&amp;").replace('"', "&quot;")    # how a browser writes an attribute value
+
+
+# Each way a reply can write text inside what it shows. A reply applies them on top of each other: Chrome HTML-escapes a
+# page title and the tab reply then puts it in JSON; eval of JSON.stringify is put in JSON again by the tool.
+_WRITERS = (
+    _json_ascii, _json, _html_text, _html_attribute,
+    lambda text: html.escape(text, quote=True),                              # Python's html.escape
+    lambda text: html.escape(text, quote=True).replace("&#x27;", "&#39;"),
+    lambda text: urllib.parse.quote(text, safe="-_.!~*'()"),                 # encodeURIComponent
+    lambda text: urllib.parse.quote_plus(text, safe="*-._"),                  # a browser's form encoding
+    lambda text: urllib.parse.quote(text, safe=""),
+)
+# How many writers a reply may have stacked, and a bound on the forms of one password.
+_DEPTH = 4
+_MOST_FORMS = 2000
+# Letters and digits: no writer changes them, so a reply that holds a password in any form holds its longest run of them.
+_PLAIN_RUN = re.compile(r"[A-Za-z0-9]+")
+
+
+@functools.lru_cache(maxsize=256)
 def written_forms(password):
-    """Every way an ordinary reply writes ``password``: as typed; inside a JSON string, escaped up to ``_JSON_LEVELS``
-    times (ASCII-only and not); as HTML writes it in text or an attribute, once or twice; and URL-encoded. A password
-    made of letters, digits and symbols JSON leaves alone has only a few distinct forms."""
-    forms = {password}
-    for ascii_only in (True, False):
-        text = password
-        for _level in range(_JSON_LEVELS):
-            text = json.dumps(text, ensure_ascii=ascii_only)[1:-1]
-            forms.add(text)
-    for form in list(forms):
-        once = html.escape(form, quote=True)
-        forms.update({once, html.escape(once, quote=True), once.replace("&#x27;", "&#39;")})
-    forms.update({urllib.parse.quote(password, safe=""), urllib.parse.quote_plus(password, safe="")})
-    return forms
+    """Every way a reply writes ``password``: as typed, and through any stack of up to ``_DEPTH`` of ``_WRITERS``. A
+    password made of letters, digits and symbols no writer escapes has only a few distinct forms."""
+    forms, layer = {password}, {password}
+    for _depth in range(_DEPTH):
+        layer = {writer(text) for text in layer for writer in _WRITERS} - forms
+        forms |= layer
+        if not layer or len(forms) > _MOST_FORMS:
+            break
+    return frozenset(forms)
+
+
+def _anchor(password):
+    """The longest run of letters and digits in ``password``, present in every written form; empty when too short to
+    tell a reply that may hold the password from one that cannot."""
+    runs = _PLAIN_RUN.findall(password)
+    longest = max(runs, key=len) if runs else ""
+    return longest if len(longest) >= 3 else ""
 
 
 def redactor(instance_root):
     """A function that replaces every saved password of this installation in a reply (a string, or any JSON value of
     them) with ``HIDDEN``. The store is read once, here. Each password is matched in every form ``written_forms`` lists:
-    as typed, JSON-escaped (once or several times, as ``eval`` of JSON.stringify and the batch output write it), as HTML
-    writes it, and URL-encoded.
+    as typed, and as JSON, HTML and URL encoding write it, stacked up to four deep (a page title Chrome HTML-escaped and
+    a tab reply then put in JSON; eval of JSON.stringify put in JSON again). A password is looked for in its forms only in
+    text that holds its longest run of letters and digits, which every form keeps, so a long reply stays fast.
 
     A store that cannot be read at all raises ``_refuse``: a reply is never let through unchecked. What is matched is
-    the text itself; a page script that changes the value first (reverses it, encodes it) is not caught."""
+    the text itself; a page script that changes the value in another way (reverses it, base64) is not caught."""
     entries, _unreadable = Store(instance_root).entries()
-    forms = set()
-    for entry in entries:
-        if len(entry["password"]) >= HIDE_FROM:
-            forms.update(written_forms(entry["password"]))
-    if not forms:
+    passwords = [(entry["password"], _anchor(entry["password"])) for entry in entries
+                 if len(entry["password"]) >= HIDE_FROM]
+    if not passwords:
         return lambda value: value
-    # The longest first, so a password that contains another one is hidden whole.
-    pattern = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
+    patterns = {}
+
+    def pattern(present):
+        if present not in patterns:
+            forms = set().union(*(written_forms(password) for password in present))
+            # The longest first, so a password that contains another one is hidden whole.
+            patterns[present] = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
+        return patterns[present]
 
     def redact(value):
         if isinstance(value, str):
-            return pattern.sub(HIDDEN, value)
+            present = tuple(password for password, anchor in passwords if not anchor or anchor in value)
+            return pattern(present).sub(HIDDEN, value) if present else value
         if isinstance(value, dict):
             return {key: redact(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
