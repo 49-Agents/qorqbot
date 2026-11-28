@@ -357,11 +357,11 @@ class TregPaidTest(unittest.TestCase):
                                        "refused", "error", "body", "truncated"})
         call = self.client.calls[0]
         self.assertEqual((call.tool_id, call.method, call.params, call.key, call.ceiling),
-                         (DATA["id"], "POST", {"keywords": ["seo"]}, KEY, 0.10))
+                         (DATA["id"], "POST", {"keywords": ["seo"]}, KEY, 1.0))
         [row] = self.database.rows()
         self.assertEqual({key: row[key] for key in ("extension", "agent_id", "tool_id", "ceiling_usd", "cost_usd",
                                                     "status", "ok", "call_id")},
-                         {"extension": "lookupuser", "agent_id": "agent-1", "tool_id": DATA["id"], "ceiling_usd": 0.10,
+                         {"extension": "lookupuser", "agent_id": "agent-1", "tool_id": DATA["id"], "ceiling_usd": 1.0,
                           "cost_usd": 0.0005, "status": 200, "ok": 1, "call_id": "call-1"})
         self.assertNotIn("seo", str(row))
         self.assertNotIn("rows", str(row))
@@ -495,7 +495,7 @@ class TregPaidTest(unittest.TestCase):
         [row] = self.database.rows()
         self.assertEqual((row["extension"], row["agent_id"], row["tool_id"], row["ceiling_usd"], row["status"],
                           row["ok"], row["cost_usd"], row["call_id"]),
-                         ("lookupuser", "agent-1", DATA["id"], 0.10, None, None, None, None))
+                         ("lookupuser", "agent-1", DATA["id"], 1.0, None, None, None, None))
 
     def test_a_refusal_before_anything_is_sent_is_not_recorded(self):
         self.extension.folder.remove("setup.json")
@@ -531,7 +531,7 @@ class TregPaidTest(unittest.TestCase):
 
     def test_state_with_a_key_treg_refuses_is_bad_key_with_the_ceiling(self):
         self.client.refuse_key = True
-        self.assert_state(self.state(), False, BAD_KEY, None, 0.10)
+        self.assert_state(self.state(), False, BAD_KEY, None, 1.0)
         self.assertEqual(self.client.balances, [])
 
     def test_state_with_a_balance_that_cannot_be_read_is_ready_with_the_error_and_the_ceiling(self):
@@ -539,12 +539,12 @@ class TregPaidTest(unittest.TestCase):
                         "treg did not report the balance. Try again in a moment."):
             with self.subTest(message=message):
                 self.client.balance_failure = DomainError("operation_unavailable", message)
-                self.assert_state(self.state(), True, message, None, 0.10)
+                self.assert_state(self.state(), True, message, None, 1.0)
                 self.assertEqual(self.client.balances, [KEY])
                 self.client.balances.clear()
 
     def test_state_with_a_readable_balance_answers_it_and_the_ceiling(self):
-        self.assert_state(self.state(), True, None, 4.2, 0.10)
+        self.assert_state(self.state(), True, None, 4.2, 1.0)
         self.assertEqual((self.client.accounts, self.client.balances), ([KEY], [KEY]))
 
 
@@ -640,7 +640,7 @@ class DoorFromAServiceTest(unittest.TestCase):
         answer = self.door.state(NS(agent_id="agent-9"), extension="lookupuser")
         self.assertEqual(tuple(answer), STATE_FIELDS)
         self.assertEqual(answer, {"provider": "treg", "ready": True, "reason": None, "balance_usd": 4.2,
-                                  "ceiling_usd": 0.1})
+                                  "ceiling_usd": 1.0})
         self.assertEqual(self.rows(), [])
 
 
@@ -758,10 +758,11 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(self.user.apply(self.context, plan, None),
                          {"tool_id": DATA["id"], "ok": True, "cost_usd": 0.0005})
         call = self.client.calls[0]
-        self.assertEqual((call.tool_id, call.params, call.key, call.ceiling), (DATA["id"], {"keywords": ["seo"]}, KEY, 0.10))
+        self.assertEqual((call.tool_id, call.params, call.key, call.ceiling),
+                         (DATA["id"], {"keywords": ["seo"]}, KEY, 1.0))
         [row] = self.database.rows()
         self.assertEqual((row["extension"], row["agent_id"], row["tool_id"], row["ceiling_usd"], row["status"]),
-                         ("lookupuser", self.context.agent_id, DATA["id"], 0.10, 200))
+                         ("lookupuser", self.context.agent_id, DATA["id"], 1.0, 200))
 
     def test_a_refused_provider_stops_the_caller_before_it_sends_anything(self):
         self.registry.entries["treg"].status = "not_set_up"
@@ -883,7 +884,7 @@ class KeyHandInTest(unittest.TestCase):
         self.assertEqual([request.path for request in self.requests], ["/auth/me"])
         state = self.door.state(self.agent, extension="lookupuser")
         self.assertEqual(state, {"provider": "treg", "ready": True, "reason": None, "balance_usd": 4.2,
-                                 "ceiling_usd": 0.1})
+                                 "ceiling_usd": 1.0})
         self.assertEqual([request.path for request in self.requests], ["/auth/me", "/auth/me", "/orgs/7/balance"])
 
 
