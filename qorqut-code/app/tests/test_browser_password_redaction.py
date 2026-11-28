@@ -144,6 +144,17 @@ class RedactorTest(unittest.TestCase):
                 self.assertEqual(json.loads(json.loads(redact(json.dumps(json.dumps({"v": password}))))), {"v": HIDDEN})
         self.assertEqual(json.loads(redact(json.dumps("Typos (SuperSecretPassword!)\nTypos"))), f"Typos ({HIDDEN})\nTypos")
 
+    def test_a_space_at_either_end_written_as_a_plus_by_form_encoding_is_hidden(self):
+        # A sixth verifier's run: URLSearchParams, FormData and a GET form write a space as +.
+        from urllib.parse import urlencode
+        for index, password in enumerate((" Spc7Qzw", "Spc8Qzw !", "Spc9Qzw ")):
+            self.save(password, site=f"site{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        for password in (" Spc7Qzw", "Spc8Qzw !", "Spc9Qzw "):
+            with self.subTest(password):
+                reply = redact(urlencode({"p": password, "next": "ok"}))
+                self.assertEqual(reply, f"p={HIDDEN}&next=ok")
+
     def test_a_long_run_of_backslashes_is_searched_in_linear_time(self):
         # A password that starts with a symbol once rescanned a run of backslashes from every position.
         import time

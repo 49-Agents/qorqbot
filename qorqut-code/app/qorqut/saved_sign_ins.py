@@ -350,8 +350,9 @@ def _skeleton(password):
         # Before the first letter or after the last one a stretch could run on into the reply's own punctuation (the
         # quote and brace that close a JSON value, the backslash of a following \n). There each character is written
         # only as an escape or as itself behind backslashes a JSON level added; Chrome writes a backslash in an address
-        # as a slash.
-        characters = set(part) | ({"/"} if "\\" in part else set())
+        # as a slash, and form encoding a space as a plus.
+        # A browser's form encoding writes a space as a plus.
+        characters = set(part) | ({"/"} if "\\" in part else set()) | ({"+"} if " " in part else set())
         own = "".join(sorted(re.escape(character) for character in characters))
         # One piece for each ASCII character, so the quote that opens or closes the reply's own string is never taken
         # for the password's; a character beyond ASCII may be written as up to four (its UTF-8 bytes, URL-encoded).

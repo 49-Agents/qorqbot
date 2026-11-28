@@ -312,8 +312,10 @@ with browser control then signs in to that site itself, without asking, and with
   letters and digits are matched in order with each other character allowed to be any short run of escapes. Text that
   differs from a saved password only in its symbols is hidden too. Not caught: page script that changes the letters or
   digits (reversed, base64, upper case) or wraps one encoding inside a different one (an HTML entity then URL-encoded),
-  and a password with fewer than four ASCII letters and digits (mostly non-Latin letters, say) read back in an
-  encoding its listed forms do not have, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
+  a password with fewer than four ASCII letters and digits (mostly non-Latin letters, say) read back in an encoding
+  its listed forms do not have, and rare escapes of the symbols before its first or after its last letter or digit
+  (CSS or octal escapes, entities without a semicolon). A password ending in a backslash read back inside two levels
+  of JSON leaves that reply unparseable, though hidden, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
   of these.
 * **Matching in Settings.** Each row says "Fills on <site> and its subdomains". The add form says to save `google.com`
   for Gmail or Google, and when the site typed is one whose sign-in page is elsewhere (`gmail.com`, `googlemail.com`,
