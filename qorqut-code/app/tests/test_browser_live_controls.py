@@ -69,15 +69,27 @@ class PageSizeTest(unittest.TestCase):
 class FitWindowTest(unittest.TestCase):
     def test_the_window_is_sized_so_its_page_has_the_size_asked_for(self):
         # A headless window counts 87 pixels for a toolbar it does not draw: the window is made that much taller.
-        chrome = Chrome({"Browser.getWindowForTarget": window(), "Page.getLayoutMetrics": metrics()})
+        # The page takes its new size a moment after the window: fit_window returns once it has it, so the next picture does.
+        sizes = iter([metrics(), metrics(), metrics(756, 469), metrics(1000, 700)])
+        chrome = Chrome({"Browser.getWindowForTarget": window(), "Page.getLayoutMetrics": lambda _params: next(sizes)})
         result = live.fit_window(20400, TAB, 1000, 700, connect=lambda _port, tab: chrome if tab == TAB else None)
         self.assertEqual(result, (7, {"left": 22, "top": 22, "width": 756, "height": 556}))
-        self.assertEqual(chrome.calls()[-1], ("Browser.setWindowBounds", {"windowId": 7, "bounds": {"width": 1000, "height": 787}}))
+        methods = [method for method, _params in chrome.calls()]
+        self.assertEqual(methods, ["Browser.getWindowForTarget", "Page.getLayoutMetrics", "Browser.setWindowBounds",
+                                   "Page.getLayoutMetrics", "Page.getLayoutMetrics", "Page.getLayoutMetrics"])
+        self.assertEqual(chrome.calls()[2], ("Browser.setWindowBounds", {"windowId": 7, "bounds": {"width": 1000, "height": 787}}))
         self.assertTrue(chrome.closed)
+
+    def test_a_page_that_never_takes_the_size_does_not_hold_the_view_for_long(self):
+        chrome = Chrome({"Browser.getWindowForTarget": window(), "Page.getLayoutMetrics": metrics()})
+        with mock.patch.object(live, "FIT_WAIT_EVERY", 0):
+            self.assertEqual(live.fit_window(20400, TAB, 1000, 700, connect=lambda *_: chrome)[0], 7)
+        self.assertEqual(sum(method == "Page.getLayoutMetrics" for method, _ in chrome.calls()), 1 + live.FIT_WAIT_LOOKS)
 
     def test_a_maximized_or_minimized_window_is_made_normal_first(self):
         chrome = Chrome({"Browser.getWindowForTarget": window(state="minimized"), "Page.getLayoutMetrics": metrics()})
-        live.fit_window(20400, TAB, 1000, 700, connect=lambda *_: chrome)
+        with mock.patch.object(live, "FIT_WAIT_EVERY", 0):
+            live.fit_window(20400, TAB, 1000, 700, connect=lambda *_: chrome)
         self.assertEqual([params for method, params in chrome.calls() if method == "Browser.setWindowBounds"],
                          [{"windowId": 7, "bounds": {"windowState": "normal"}}, {"windowId": 7, "bounds": {"width": 1000, "height": 787}}])
 
@@ -112,6 +124,22 @@ class ViewSizeTest(unittest.TestCase):
         view.confirm(0, None, [1200, 800])           # the same size again changes nothing
         view.confirm(0, None, [500, 300])            # below the minimum: the page keeps a usable size
         self.assertEqual(self.fits, [(TAB, 1200, 800), (TAB, 800, 600)])
+
+    def test_the_pictures_start_at_the_new_size_and_start_again_after_a_resize(self):
+        # A page that stands still sends no picture of itself at its new size, and the dashboard maps the pointer by the
+        # size of the last picture: the first screencast starts after the first resize, and a later resize restarts it.
+        socket = Socket()
+        order = []
+        view = live.View(AGENT, 20400, TAB, page=[1200, 800], connect=lambda *_: socket,
+                         fit=lambda *args: order.append("fit") or self.fit(*args))
+        self.addCleanup(view.close)
+        screencast = lambda: [item["method"] for item in socket.sent if "Screencast" in item["method"]]
+        self.assertEqual(order, ["fit"])
+        self.assertEqual(screencast(), ["Page.startScreencast"])
+        view.confirm(0, None, [1000, 700])
+        self.assertEqual(screencast(), ["Page.startScreencast", "Page.stopScreencast", "Page.startScreencast"])
+        view.confirm(0, 900, [1100, 700])            # a new width as well: restarted once, not twice
+        self.assertEqual(len(screencast()), 5)
 
     def test_a_view_without_a_size_leaves_the_page_alone(self):
         self.open()

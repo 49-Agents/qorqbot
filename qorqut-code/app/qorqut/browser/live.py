@@ -51,6 +51,7 @@ MAX_EVENTS, MAX_TEXT, MAX_KEY = 64, 10000, 64
 # page lays out for a phone or hides its buttons; the dashboard then draws the picture smaller instead.
 PAGE_MIN, PAGE_MAX = (800, 600), (3840, 2400)
 NAVIGATION = {"back", "forward", "reload"}
+FIT_WAIT_LOOKS, FIT_WAIT_EVERY = 20, 0.025     # up to half a second for a resized page to take its size
 MAX_VIEWS_PER_AGENT, MAX_VIEWS = 4, 16    # Each view holds a DevTools connection, a server thread and a screencast.
 MOUSE = {"move": "mouseMoved", "down": "mousePressed", "up": "mouseReleased"}
 BUTTONS = {"none", "left", "middle", "right"}
@@ -216,11 +217,11 @@ class View:
         try:
             self._call("Page.bringToFront")
             self._call("Emulation.setFocusEmulationEnabled", {"enabled": True})     # stays drawn and focused when sent back
+            self.resize(page, restart=False)      # before the first picture, so that one already has the new size
             self._call("Page.startScreencast", self._screencast())
         except Closed as error:
             self.close()
             raise DomainError("browser_not_ready", "This tab could not be opened. It may have been closed.") from error
-        self.resize(page)
         with _lock:
             _views[self.id] = self
 
@@ -263,10 +264,11 @@ class View:
         """Whether the dashboard still has to confirm earlier pictures before another is sent to it."""
         return self._paced and self._number - self._confirmed >= IN_FLIGHT and now - self._sent_at < CONFIRM_WAIT
 
-    def resize(self, page):
+    def resize(self, page, restart=True):
         """Give the watched page this size (``page_size``), by sizing the window its tab is in. The window gets its own size
         back when the last view of it closes. A size that cannot be set leaves the page as it was: the dashboard still fits
-        the picture to the stage."""
+        the picture to the stage. A page that stands still sends no picture of itself at its new size, and the dashboard
+        maps the pointer by the size of the last picture, so the pictures start again (``restart``)."""
         page = page_size(page)
         if page is None or page == self._page:
             return
@@ -278,6 +280,9 @@ class View:
         if window is not None and self._window is None:
             self._window = window
             _hold_window(window, self.id)
+        if restart:
+            self._call("Page.stopScreencast")
+            self._call("Page.startScreencast", self._screencast())
 
     def confirm(self, number, width=None, page=None):
         """The dashboard has received picture ``number`` and every one before it, and draws the picture ``width`` wide (given
@@ -288,7 +293,10 @@ class View:
         width = picture_width(width)
         page = page_size(page)
         if page is not None:
-            self.resize(page)
+            try:
+                self.resize(page, restart=width is None or width == self._width)    # a new width restarts them below
+            except Closed as error:
+                raise DomainError("browser_not_ready", "This tab is closed") from error
         self._paced = True
         self._confirmed = max(self._confirmed, min(number, self._number))
         if width is not None and width != self._width:
@@ -482,6 +490,11 @@ def fit_window(port_, tab_id, width, height, *, connect=_connect):
             call("Browser.setWindowBounds", {"windowId": window_id, "bounds": {"windowState": "normal"}})
         call("Browser.setWindowBounds", {"windowId": window_id,
                                          "bounds": {"width": width + extra_width, "height": height + extra_height}})
+        for _ in range(FIT_WAIT_LOOKS):         # the page takes its new size a moment later; the next picture must have it
+            viewport = call("Page.getLayoutMetrics").get("cssLayoutViewport") or {}
+            if (viewport.get("clientWidth"), viewport.get("clientHeight")) == (width, height):
+                break
+            time.sleep(FIT_WAIT_EVERY)
         before = {key: bounds[key] for key in ("left", "top", "width", "height") if key in bounds}
         return window_id, before
     return _on_tab(port_, tab_id, work, connect=connect)

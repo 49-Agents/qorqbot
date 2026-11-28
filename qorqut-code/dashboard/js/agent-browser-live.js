@@ -192,6 +192,7 @@ async function agliveMount(agentId, body, options) {
   paintTabs(tabs);
   picker.onchange = () => remount(picker.value);
   body.querySelector('[data-live-reconnect]').onclick = () => remount(watched.id);
+  let closing = false;
   const fail = message => { failure.textContent = message || ''; failure.hidden = !message; };
   const paintControl = next => {
     control = next && next.owner_control === true ? next : null;
@@ -219,8 +220,10 @@ async function agliveMount(agentId, body, options) {
     fail('');
     if (!await agliveConfirm('Close this tab?', `“${agliveTabLabel(watched)}” closes in the browser itself. An agent working in it has to open it again.`, 'Close tab')) return;
     if (!alive()) return;
+    // The stream reports the closed tab too, possibly before this answer: while closing, that is this view's own doing.
+    closing = true;
     try { await post(aglivePath(agentId, '/close-tab'), {tab: watched.id}); }
-    catch (error) { if (alive()) fail(error.message || 'The tab could not be closed.'); return; }
+    catch (error) { closing = false; if (alive()) fail(error.message || 'The tab could not be closed.'); return; }
     if (alive()) { dispose(); agliveMount(agentId, body, {...options, tab: null, closed: watched.id}); }       // another open tab, or the empty state
   };
 
@@ -294,9 +297,9 @@ async function agliveMount(agentId, body, options) {
   // The server could not open the view (too many open, the browser stopped); it says why in plain words.
   source.addEventListener('refused', event => { if (alive()) { const message = data(event)?.message; dispose(); status(message || 'The live view could not be opened.', 'alert'); } });
   source.addEventListener('tabs', event => { const list = data(event); if (Array.isArray(list) && alive()) paintTabs(list); });
-  source.addEventListener('closed', () => { if (alive()) { dispose(); status('This tab was closed. Reconnect to see the browser’s other pages.'); } });
+  source.addEventListener('closed', () => { if (alive() && !closing) { dispose(); status('This tab was closed. Reconnect to see the browser’s other pages.'); } });
   // EventSource would retry by itself and open a second view; one failure ends this view and offers Reconnect.
-  source.onerror = () => { if (alive()) { dispose(); status('The live view stopped. Reconnect to continue.', 'alert'); } };
+  source.onerror = () => { if (alive() && !closing) { dispose(); status('The live view stopped. Reconnect to continue.', 'alert'); } };
 
   const mouse = (event, action, extra = {}) => push({type: 'mouse', action, ...aglivePoint(event, screen.getBoundingClientRect(), size),
     buttons: event.buttons & 31, modifiers: agliveModifiers(event), ...extra});
