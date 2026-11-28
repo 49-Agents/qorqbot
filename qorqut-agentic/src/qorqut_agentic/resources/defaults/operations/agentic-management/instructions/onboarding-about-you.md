@@ -37,8 +37,9 @@ question the personal context node already answers. Every question has
 
 Show it in Chat with `request_user_input` and the form's Signoff reference. Its
 message, such as "A few quick questions to get you set up.", is the only text
-you write for the form: nothing before the call, and no reply after it. Then
-wait for the answer.
+you write for the form: nothing before the call, and no reply after it. Your
+earlier answer to the owner's first message is not part of it: do not repeat
+it or greet again. Then wait for the answer.
 
 When the form is answered, read the decision with `signoffs_get`. Use each
 answer's notes as written; the tools answer is its selected choices plus

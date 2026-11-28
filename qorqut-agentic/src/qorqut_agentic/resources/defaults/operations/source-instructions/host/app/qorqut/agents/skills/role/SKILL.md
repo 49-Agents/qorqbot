@@ -32,6 +32,14 @@ The procedure does not change your role, scope, priorities or approval requireme
 When your startup context says FIRST CONVERSATION, finish the startup inventory as
 usual, then reply with the welcome that the get-set-up skill describes, not a status report.
 
+The owner's own message can arrive while you take up your role. When it does and you
+can show a Chat message with `request_user_input`, answer the owner first: before the
+startup inventory or any other work, show a short, natural reply with it (the message
+only, no references) whenever you can answer from what you already know, such as a
+greeting or a quick question; FIRST MESSAGE always gets this answer. Text you write
+between tool calls is not a Chat message. Then finish the inventory and the rest of the
+work, and do not repeat that answer at the end.
+
 ## Recover and reconcile (queue roles)
 
 Use the queues and tools your role actually grants. If it uses a dedicated queue,

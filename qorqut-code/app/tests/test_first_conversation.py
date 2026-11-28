@@ -93,6 +93,14 @@ class FirstConversationTests(unittest.TestCase):
         self.app.connection.execute("INSERT INTO native_inputs VALUES ('agent-other', 'owner', 'chat', 'm1')")
         self.assertEqual(self.line(), FIRST_CONVERSATION)
 
+    def test_the_first_message_is_answered_before_set_up_starts(self):
+        # Text between tool calls is not a Chat message: the answer is shown with request_user_input, ahead of the set-up work.
+        answer, set_up = FIRST_MESSAGE.index("request_user_input"), FIRST_MESSAGE.index("start the get-set-up workflow")
+        self.assertLess(answer, set_up)
+        self.assertIn("before any other work", FIRST_MESSAGE)
+        # The session hook drops a longer line (claude_session.handle_hook), so both lines stay within it.
+        self.assertLessEqual(max(len(FIRST_MESSAGE), len(FIRST_CONVERSATION)), 1000)
+
     def test_no_configured_ordubashy_tells_no_one(self):
         with mock.patch.object(service_module, "configured_ordubashy", return_value=None):
             self.assertEqual(self.line(), "")
