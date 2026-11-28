@@ -264,6 +264,41 @@ class Store:
         return (best[0] if len(best) == 1 else None), candidates
 
 
+# What an agent's browser reply shows in place of a saved password. A password shorter than ``HIDE_FROM`` is not hidden:
+# so short a string matches ordinary page text everywhere, and hiding it would garble replies without protecting much.
+HIDDEN = "[saved password hidden]"
+HIDE_FROM = 4
+
+
+def redactor(instance_root):
+    """A function that replaces every saved password of this installation in a reply (a string, or any JSON value of
+    them) with ``HIDDEN``. The store is read once, here. Each password is matched as typed and as JSON writes it inside
+    a string (escaped quotes, backslashes and non-ASCII), because ``eval`` and the batch output show it that way.
+
+    A store that cannot be read at all raises ``_refuse``: a reply is never let through unchecked. What is matched is
+    the text itself; a page script that changes the value first (reverses it, encodes it) is not caught."""
+    entries, _unreadable = Store(instance_root).entries()
+    forms = set()
+    for entry in entries:
+        password = entry["password"]
+        if len(password) >= HIDE_FROM:
+            forms.update({password, json.dumps(password)[1:-1], json.dumps(password, ensure_ascii=False)[1:-1]})
+    if not forms:
+        return lambda value: value
+    # The longest first, so a password that contains another one is hidden whole.
+    pattern = re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)))
+
+    def redact(value):
+        if isinstance(value, str):
+            return pattern.sub(HIDDEN, value)
+        if isinstance(value, dict):
+            return {key: redact(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [redact(item) for item in value]
+        return value
+    return redact
+
+
 def public(entry):
     """An entry as the owner's list and the agents may see it: never the password."""
     return {name: entry[name] for name in ("id", "site", "username", "created_at", "updated_at")}

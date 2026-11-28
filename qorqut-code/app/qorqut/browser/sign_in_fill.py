@@ -16,8 +16,10 @@
 Like ``captcha`` these are commands the server runs itself, so authorization, the handle, the browser's use lock and the
 reply are those of ``click``. Each goes in a call of its own (``command``), never in ``commands``.
 
-What this does not stop: an agent that deliberately reads a filled field back with ``eval`` sees what is in it. The
-instructions tell agents never to read a password field; the service does not police page JavaScript.
+Reading a filled field back is not possible: ``BrowserAccess.worker`` replaces every saved password in whatever an agent's
+browser call returns (``get value``, ``eval``, ``read``, standard error, a batch, an artifact's text) with
+``saved_sign_ins.HIDDEN``. What that matching does not catch is a page script that changes the value before returning it
+(reverses or encodes it); the instructions tell agents that a password field cannot be read back.
 """
 
 from __future__ import annotations
@@ -65,8 +67,8 @@ LIST_NEXT = ("To sign in to one of these sites, observe its sign-in page and run
              "sign-in-fill <ref> password (each alone, as command), then click its sign-in button. You never see the password.")
 FILL_NEXT = {
     "username": "Continue the sign-in: fill the password with sign-in-fill <ref> password when the page asks for it.",
-    "password": "Click the page's sign-in button, then check that the account is signed in. Never read the password field "
-                "back.",
+    "password": "Click the page's sign-in button, then check that the account is signed in. The password field cannot be "
+                "read back: anything you read shows " + saved_sign_ins.HIDDEN + " in place of the password.",
 }
 
 # What the page is asked about its focused field. It reads nothing typed into the field except the value's length.
