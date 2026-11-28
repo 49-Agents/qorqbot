@@ -36,7 +36,7 @@ function composer({session, catalog, draft, refuse = null, terminals = false}) {
   const names = ['composerScope', 'selectedFiles', 'canSend', 'session', 'slashCommands', 'commandCatalog', 'label', 'showBanner',
     'GLOBAL_CHAT_SENDS', 'GLOBAL_CHAT_INFLIGHT', 'GLOBAL_CHAT_DRAFTS', 'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_MAX', 'GLOBAL_CHAT_REFUSALS',
     'liveBinding', 'newRequestId', 'newestPosition', 'api', 'base', 'coreData', 'admit', 'globalChatAccept',
-    'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening', 'options', 'toast', 'agentTerminalView'];
+    'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening', 'options', 'toast', 'agentTerminalView', 'outbox'];
   const values = [SCOPE, () => files.get(SCOPE) || [], () => true, session, slashCommands, () => catalog, 'Ada',
     text => calls.banners.push(text), sends, inflight, drafts, files, 17000, GLOBAL_CHAT_REFUSALS,
     () => ({binding_id: 'binding-0001'}), () => 'request-1', () => 3,
@@ -49,8 +49,10 @@ function composer({session, catalog, draft, refuse = null, terminals = false}) {
     },
     (...args) => calls.accepted.push(args),
     () => true, view, () => {}, () => {}, () => {}, problem => GLOBAL_CHAT_REFUSAL_TEXT[problem.code] || "Couldn't send. Try again",
-    {holds: () => false, busy: scope => inflight.has(scope), after: () => null, start: () => false, restore() {}, end() {}, pin: async () => null},
-    {openTerminal: () => { calls.terminal += 1; }}, text => calls.toasts.push(text), terminals ? agentTerminalView : undefined];
+    // The composer empties when the message is shown in the conversation, and a refusal puts the text back (`outbox`, `opening.restore`).
+    {holds: () => false, busy: scope => inflight.has(scope), after: () => null, start: () => false, restore(scope, text) { view.setDraft(text); }, end() {}, pin: async () => null},
+    {openTerminal: () => { calls.terminal += 1; }}, text => calls.toasts.push(text), terminals ? agentTerminalView : undefined,
+    {list: () => [], start(scope, text) { if (view.getDraft() === text) view.setDraft(''); return {}; }, end() {}, unsent() {}}];
   const submit = new Function(...names, `${submitSource}; return submit;`)(...values);
   return {submit, calls, sends, inflight, drafts, files, view, file};
 }
