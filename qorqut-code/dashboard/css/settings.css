@@ -95,6 +95,6 @@ ul.st-help { padding-left: 18px; }
 .ssi-hint, .ssi-error { color: var(--danger) !important; }
 .ssi-error:empty, .ssi-advice:empty { display: none; }
 .ssi-advice { color: var(--fg) !important; }
-.ssi-advice button { margin-left: 6px; }
+.ssi-advice button { display: block; margin-top: 6px; }
 .ssi-buttons { display: flex; gap: 8px; align-items: center; }
 .ssi-row .st-control button.danger { color: var(--danger); border-color: var(--danger); }
