@@ -45,8 +45,9 @@
 .nted { display: flex; flex-direction: row; width: 100%; height: 100%; min-height: 0; }
 .ntside { flex: none; width: 300px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; transition: width .2s ease; }
 .ntside.off { width: 0; }
-.ntsidectrl { flex: none; display: flex; align-items: center; gap: 8px; padding: 16px; }
-.ntsidectrl .btn { flex: 1; }
+/* top row: search fills the width, the square "+" (New page) sits beside it */
+.ntsidectrl { flex: none; display: flex; align-items: center; gap: 8px; padding: 16px 12px 0; }
+.ntsidectrl .ntsearch-in { flex: 1; min-width: 0; }
 .nticon, .jricon {
   flex: none; width: 32px; height: 32px; padding: 0; border: 1px solid var(--line); border-radius: 14px;
   background: rgba(255,255,255,.015); color: var(--fg-2); display: inline-flex; align-items: center; justify-content: center;
@@ -55,9 +56,8 @@
 .nticon:hover, .jricon:hover { background: var(--hover); color: var(--fg); border-color: var(--line-2); transform: none; }
 .nticon svg, .jricon svg { width: 15px; height: 15px; }
 .nticon.danger:hover, .jricon.danger:hover { color: #FF6B5E; }
-.ntsearchwrap { flex: none; padding: 0 16px; }
 .ntsearch-in {
-  width: 100%; height: 36px; padding: 0 12px; box-sizing: border-box; border: 0; border-radius: var(--r-lg);
+  width: 100%; height: 32px; padding: 0 12px; box-sizing: border-box; border: 0; border-radius: var(--r-lg);
   background: rgba(255,255,255,.04); color: var(--fg); font: 13px var(--sans); outline: none;
   transition: box-shadow .15s ease;
 }
@@ -65,27 +65,26 @@
    would otherwise layer on top of this, since it's a plain `input` and matches that selector too */
 .ntsearch-in:focus { border-color: transparent; box-shadow: inset 0 0 0 1px var(--line-2); }
 .ntsearch-in::placeholder { color: var(--fg-3); }
-.ntdivider { flex: none; height: 1px; margin: 16px 24px; background: var(--line); }
-.ntlist { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 16px; display: flex; flex-direction: column; gap: 1px; }
-.nteyebrow.ntsm { padding: 4px 12px 6px; margin-bottom: 0; }
-.ntrow { position: relative; display: flex; flex-direction: column; gap: 4px; border-radius: 16px; padding: 10px 12px; cursor: pointer; transition: background .15s ease; }
+.ntdivider { flex: none; height: 1px; margin: 12px 20px 4px; background: var(--line); }
+.ntlist { flex: 1; min-height: 0; overflow-y: auto; padding: 0 12px 16px; display: flex; flex-direction: column; gap: 1px; }
+/* small muted group headings: Pinned, This month, October, December 2025 */
+.ntgroup { flex: none; padding: 14px 10px 4px; font: 500 11px/1.3 var(--sans); color: var(--fg-3); }
+/* one line per page: title on the left, short date on the right */
+.ntrow { position: relative; flex: none; display: flex; align-items: center; gap: 8px; height: 32px; box-sizing: border-box; border-radius: 8px; padding: 0 10px; cursor: pointer; transition: background .15s ease; }
 .ntrow:hover { background: rgba(255,255,255,.03); }
-.ntrow.on { background: rgba(255,255,255,.06); }
-.ntind { position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 2.5px; height: 20px; border-radius: var(--r-full); background: var(--accent); }
-.ntr1 { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.ntrttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; font: 500 13px/1.3 var(--sans); color: var(--fg); }
-.ntrttl svg { flex: none; width: 11px; height: 11px; color: var(--fg-2); }
-.ntrtime { flex: none; font: 11px var(--mono); color: var(--fg-3); font-variant-numeric: tabular-nums; transition: opacity .15s ease; }
+.ntrow.on { background: rgba(255,255,255,.07); }
+.ntrttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 13px/1.3 var(--sans); color: var(--fg-2); }
+.ntrow.on .ntrttl { color: var(--fg); font-weight: 500; }
+.ntrtime { flex: none; font: 11px var(--sans); color: var(--fg-3); font-variant-numeric: tabular-nums; transition: opacity .15s ease; }
 .ntrow:hover .ntrtime { opacity: 0; }
-.ntr2 { font-size: 12px; color: var(--fg-2); opacity: .75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ntrowdel {
-  position: absolute; right: 8px; top: 8px; width: 24px; height: 24px; border-radius: 12px; border: 0;
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; border-radius: 12px; border: 0;
   background: var(--hover); color: var(--fg-2); display: none; align-items: center; justify-content: center;
   cursor: pointer; transition: color .15s ease, background .15s ease;
 }
 .ntrowdel svg { width: 13.5px; height: 13.5px; }
 .ntrow:hover .ntrowdel { display: inline-flex; }
-.ntrowdel:hover { color: #FF6B5E; background: var(--hover); transform: none; }
+.ntrowdel:hover { color: #FF6B5E; background: var(--hover); transform: translateY(-50%); }
 .ntfoot { flex: none; padding: 16px 24px; font-size: 11px; color: var(--fg-2); opacity: .6; }
 
 /* -- editor: one rule set for Notes AND Journal (writing.css only points here), so a new page and a new
@@ -111,9 +110,9 @@
 .ntsavewrap { display: inline-flex; align-items: center; }
 .ntsavepill.busy { cursor: default; }
 .ntring { flex: none; }
-/* the line under the title: same family, weight and tracking as the title input, just smaller */
-.ntmeta { margin-top: 16px; padding: 0 0 7px 4px; font: 600 12.5px/1.5 var(--sans); letter-spacing: -.02em; color: var(--fg-2); }
-.ntmeta .sep { margin: 0 6px; color: var(--fg-3); opacity: .55; }
+/* one quiet line under the title: date · words · Pinned (then filing status) */
+.ntmeta { margin-top: 16px; padding: 0 0 7px 4px; font: 400 12.5px/1.5 var(--sans); color: var(--fg-3); }
+.ntmeta .sep { color: var(--fg-3); opacity: .7; }
 .nthr, .jrhr { height: 1px; background: var(--line); margin: 0 0 48px; }
 
 
@@ -143,8 +142,10 @@
 #nterror[hidden] { display: none; }
 #nterror span { flex: 1 1 180px; }
 
-.nteditorhint { margin: -32px 0 24px; color: var(--fg-3); font-size: 11px; }
-#ntmeta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.nteditorhint { margin: -32px 0 24px; color: var(--fg-3); font-size: 11px; visibility: hidden; }
+/* the key hint only shows while the writing surface has focus (space is kept, so the text never jumps) */
+.ntedinner:has(#ntlinewrap:focus-within) .nteditorhint { visibility: visible; }
+#ntmeta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; }
 #ntfiling { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-weight: 400; }
 #ntfiling:empty { display: none; }
 #ntfiling::before { content: "·"; color: var(--fg-3); }
@@ -171,6 +172,7 @@
   .nt .ntside{position:absolute;top:65px;bottom:0;left:0;width:100%;z-index:2;background:var(--surface)}
   .nt .ntside.off{width:0}
   .nt .ntedinner{padding:24px 16px 80px}
+  :is(.agent-pane-embedded, .agent-journal-host) .nt .ntedinner{padding:20px 16px 64px}
   .nt .nttitlein{flex-basis:100%;min-width:0}
 }
 .ntvisibility { opacity: .38; filter: grayscale(1); border: 1px solid transparent; }
@@ -188,15 +190,18 @@
 .ntside[hidden] { display:none; }
 .ntnavtoggle { margin-top:4px; }
 :is(.agent-pane-embedded, .agent-journal-host) .ntside { width:220px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntedinner { margin:0; padding:16px 16px 64px; } /* Left-aligned in the pane, not centred. */
-:is(.agent-pane-embedded, .agent-journal-host) :is(.nt-loading, .nt-load-error) { margin:0; }
+:is(.agent-pane-embedded, .agent-journal-host) .ntedinner { max-width:680px; margin:0 auto; padding:32px 32px 96px; } /* a centred reading column */
+/* page text: 16px with roomy lines, scoped to the Journal so Focus notes keep their own size */
+.tbody.nt .ntdoc { font-size:16px; line-height:1.7; }
+.tbody.nt .ntline { min-height:calc(16px * 1.7); }
+.tbody.nt .ntballwrap { top:calc(16px * 1.7 / 2); }
 :is(.agent-pane-embedded, .agent-journal-host) .nt .ntedhead { gap:8px; align-items:center; }
 :is(.agent-pane-embedded, .agent-journal-host) .nt .nttitlein { flex:1 1 0; min-width:0; font-size:20px; line-height:1.3; padding:1.5px; }
 :is(.agent-pane-embedded, .agent-journal-host) .ntnavtoggle { margin:0; }
 :is(.agent-pane-embedded, .agent-journal-host) .ntedctrls { width:100%; justify-content:flex-end; gap:6px; padding-top:0; }
 :is(.agent-pane-embedded, .agent-journal-host) .ntedctrls .btn { min-height:28px; padding:4px 10px; font-size:11px; }
 :is(.agent-pane-embedded, .agent-journal-host) .nticon { width:28px; height:28px; border-radius:9px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntmeta { margin-top:8px; padding:0 0 6px; font-size:11px; }
+:is(.agent-pane-embedded, .agent-journal-host) .ntmeta { margin-top:8px; padding:0 0 6px; font-size:12px; }
 :is(.agent-pane-embedded, .agent-journal-host) .nthr { margin-bottom:12px; }
 :is(.agent-pane-embedded, .agent-journal-host) .nteditorhint { margin:0 0 16px; font-size:10px; }
 @media(max-width:760px) {
