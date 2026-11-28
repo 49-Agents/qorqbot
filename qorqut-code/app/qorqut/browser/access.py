@@ -189,10 +189,12 @@ class BrowserAccess:
             raise DomainError("validation_error", "commands must be a list of 1 to %d commands, each a non-empty list of strings"
                               % _BATCH_LIMIT)
         # Every command is checked before the first one runs: a refused tenth must not leave nine half-done steps.
-        from . import captcha, tab_reference
+        from . import captcha, sign_in_fill, tab_reference
         for index, command in enumerate(commands):
             if captcha.is_command(command):
                 raise DomainError("validation_error", f"commands[{index}]: captcha goes in a call of its own, as command.")
+            if command and command[0] in sign_in_fill.COMMANDS:
+                raise DomainError("validation_error", f"commands[{index}]: {command[0]} goes in a call of its own, as command.")
             if tab_reference.is_command(command):
                 raise DomainError("validation_error", f"commands[{index}]: tab-reference goes in a call of its own, as command.")
             try:
@@ -276,12 +278,14 @@ class BrowserAccess:
         return result
 
     def _runner(self, actor, command):
-        """What runs a checked command: ``agent-browser`` for a page command, the server itself for ``captcha`` and
-        ``tab-reference``."""
+        """What runs a checked command: ``agent-browser`` for a page command, the server itself for ``captcha``,
+        ``tab-reference``, ``sign-in-list`` and ``sign-in-fill``."""
         from qorqut.bootstrap import browser
-        from . import captcha, tab_reference
+        from . import captcha, sign_in_fill, tab_reference
         if captcha.is_command(command):
             return captcha.runner(self.runtime, actor.principal.id)
+        if sign_in_fill.is_command(command):
+            return sign_in_fill.runner(self.runtime)
         if tab_reference.is_command(command):
             return tab_reference.runner()
         try:

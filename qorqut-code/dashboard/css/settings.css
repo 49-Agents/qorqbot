@@ -84,3 +84,15 @@ ul.st-help { padding-left: 18px; }
   .settingspane :is(.st-row, .ac-row, .ao-row) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .st-control, .st-chapters { justify-content: flex-start; }
 }
+
+/* Saved sign-ins (js/saved-sign-ins.js): the list reuses .st-row; the add and edit form stacks its fields. */
+.ssi-form { display: grid; gap: 12px; margin: 12px 0 0; padding: 14px 0; border-top: 1px solid var(--line); max-width: 460px; }
+.ssi-field { display: grid; gap: 4px; }
+.ssi-field .inp { width: 100%; box-sizing: border-box; }
+.ssi-secret { display: flex; gap: 6px; align-items: center; }
+.ssi-secret .inp { flex: 1; min-width: 0; }
+.ssi-hint:empty { display: none; }
+.ssi-hint, .ssi-error { color: var(--danger) !important; }
+.ssi-error:empty { display: none; }
+.ssi-buttons { display: flex; gap: 8px; align-items: center; }
+.ssi-row .st-control button.danger { color: var(--danger); border-color: var(--danger); }

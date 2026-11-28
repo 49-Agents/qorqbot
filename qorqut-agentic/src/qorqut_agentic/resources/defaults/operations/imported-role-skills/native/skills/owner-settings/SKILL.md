@@ -49,6 +49,13 @@ An extension's key goes in through Environment, never through
 
 Never ask for a key, password or code in Chat, and never repeat one.
 
+Saved sign-ins (a site, username and password the owner keeps for the agents)
+are added, changed and removed only by the owner in Settings > Saved sign-ins;
+no tool reads or writes them. When the owner wants agents to sign in to a site
+without being asked each time, point them there. Agents use them through the
+browser commands `sign-in-list` and `sign-in-fill`, which never show the
+password.
+
 ## Things that need the owner
 
 - Signing in to Claude Code, Codex or OpenRouter happens on that service's own

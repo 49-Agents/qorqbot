@@ -206,6 +206,50 @@ the sites recorded for the browser.
   a restart of that browser, as when an agent signs in itself on a server; the agent signs in again then. Not tested.
 * A repeated `open` for the same site opens another tab and lists the site once. Only Ordubashy may call the tool, as before.
 
+### Saved sign-ins
+
+The owner can save a website sign-in (site, username or email, password) in **Settings > Saved sign-ins**, and any agent
+with browser control then signs in to that site itself, without asking, and without the password ever reaching the agent.
+
+* **Store.** `qorqut/saved_sign_ins.py`: `<instance>/private/sign-ins/`, a 0700 folder, one 0600 JSON file per entry
+  `{version: 1, id, site, username, password, created_at, updated_at}`, under the owner-private file rules of
+  `private_files` (no symlinks, owner-only modes, a size bound on every read; an entry that fails any check is skipped and
+  counted as `unreadable`). `site` is a lowercase host without scheme, port, path or a leading `www.`; a pasted address is
+  reduced to its host. Username up to 320 characters, password up to 1024, each on one line. Nothing logs a value.
+* **Owner routes.** `GET /api/root/sign-ins` -> `{sign_ins: [{id, site, username, created_at, updated_at}], unreadable}`
+  (never a password); `POST /api/root/sign-ins` `{id?, site, username, password?}` adds an entry (password required) or
+  changes one (`id`; an empty or missing password keeps the saved one) and answers `{sign_in}` without the password;
+  `DELETE /api/root/sign-ins/<id>` -> `{deleted}`. Owner's dashboard only, like the neighbouring Settings routes: any
+  `Authorization` header and anyone but the installation owner are refused (403 `forbidden`); bad fields are 422
+  `validation_error` with `field_errors`; a body that is not an object is 400 `invalid_request`. One site and username is
+  saved once. Every reply is `Cache-Control: private, no-store`.
+* **`sign-in-list`** (a `browser_turn` command, alone, no arguments) answers `{"sign_ins": [{"site", "username"}], "next"}`:
+  the saved sites and usernames, never a password.
+* **`sign-in-fill <ref> username|password [username]`** (alone, as `command`; refused inside `commands`) puts the saved
+  value into the field `ref` of the caller's tab. The service runs `focus <ref>` with `agent-browser`, then connects to the
+  session's own tab over DevTools on the loopback port (the tab the session is bound to, as for `captcha`), and, holding the
+  session's command lock, looks at the page's address and focused field in one evaluation. It fills only when the address is
+  https and its host is the saved site or a subdomain of it (`google.com` covers `accounts.google.com`, never
+  `evilgoogle.com` or `google.com.evil.com`), a password only into an `input type=password`, and a username only into a
+  text, email or telephone input of the page itself (not a frame). The field's text is selected and the value typed with
+  `Input.insertText`, then the field's value length (never the value) is read back. The secret is on no command line, in
+  no file but the store, on no standard output or error, in no log line and in no reply. The reply is
+  `{"filled", "site", "username", "next"}`, or exit 1 with `{"reason"}`: not https, no saved sign-in for this site (a
+  mismatching site gives the same answer), several saved for the site (the usernames are named; send the username as the
+  last word), wrong kind of field, a field in a frame, a read-only field, or a field that kept only part of the value.
+* **What it does not stop.** Agents run as the same computer user, so file modes keep the passwords from other users, not
+  from a shell the agent runs; and an agent that deliberately reads a filled field back with `eval` sees it. The agents'
+  instructions forbid both; the service does not police page JavaScript.
+
+### Passkeys and security keys
+
+An agent cannot use a passkey or security key: it lives on the owner's device. When a site asks for one (Google: "Use your
+passkey to confirm it's really you"), the browser skill tells the agent not to wait on that screen but to choose "Try another
+way" (or the site's equivalent) and to prefer, in order: the password (`sign-in-fill` when saved), a code sent to the owner's
+phone or email (asked for in Chat), and a "Yes, it's me" prompt the owner approves on their phone. Only when the site offers
+nothing else does the agent ask the owner to take over the tab in the live view (`tab-reference` and a browser-action
+Signoff).
+
 ## Qorqbot's own Chrome
 
 One pinned [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) build

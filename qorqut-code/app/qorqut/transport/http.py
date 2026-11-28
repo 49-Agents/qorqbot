@@ -491,6 +491,31 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            if parts[:2] == ["root", "sign-ins"] and ((len(parts) == 2 and request.method in {"GET", "POST"})
+                                                      or (len(parts) == 3 and request.method == "DELETE")):
+                # Saved website sign-ins (``qorqut/saved_sign_ins.py``). The owner's dashboard only: no agent credential, and
+                # no reply ever carries a password.
+                if request.headers.get("authorization") is not None:
+                    raise DomainError("forbidden", "Saved sign-ins are for the owner's dashboard")
+                context, _ = self.context(actor)
+                with self.runtime.database.read() as uow:
+                    owner = uow.repository("installation").get("service")
+                if context.principal_kind != "human" or not owner or owner["owner_principal_id"] != context.principal_id:
+                    raise DomainError("forbidden", "Only the installation owner can manage saved sign-ins")
+                from qorqut import saved_sign_ins
+                instance_root = self.runtime.paths.instance_root
+                if request.method == "GET":
+                    call = partial(saved_sign_ins.owner_view, instance_root)
+                elif request.method == "DELETE":
+                    call = partial(saved_sign_ins.owner_delete, instance_root, parts[2])
+                else:
+                    body = await read_json(request, limit=8192)
+                    checked_fields(body, {"id", "site", "username", "password"}, {"site", "username"})
+                    call = partial(saved_sign_ins.owner_save, instance_root, body)
+                data = await anyio.to_thread.run_sync(call)
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
             if parts == ["root", "agents", "runtime"] and request.method in {"GET", "POST"}:
                 # How agents run (managed sessions or terminals): the owner's own setting, never an agent's. Dispatched before the
                 # per-agent routes below, which would read ``runtime`` as an agent.
