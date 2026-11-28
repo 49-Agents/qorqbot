@@ -27,6 +27,7 @@ from qorqut_operations.policy.rules import PolicyRules, resolve_operation_policy
 from qorqut_operations.projects.archive import archive_approval_rule
 from qorqut_operations.tables import GLOBAL_TABLE_OPERATIONS, global_tables
 
+from qorqut import spend_approval
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 
 READS_AS_TASK = frozenset({"tasks_notes_list", "tasks_thread_get", "tasks_associated_records"})
@@ -150,7 +151,7 @@ EXPERIENCE_RULE_CHECK = "experience_rule_check"
 # Ordubashy's asks to install, update or remove a downloaded extension (``qorqut.domains.extension_tools``).
 EXTENSION_DOWNLOADS = frozenset({"extensions_install", "extensions_remove"})
 # Operations the host itself stages as an agent's proposal: offered to no agent as a tool and refused over MCP.
-HOST_STAGED_OPERATIONS = frozenset({EXPERIENCE_RULE_CHECK})
+HOST_STAGED_OPERATIONS = frozenset({EXPERIENCE_RULE_CHECK, spend_approval.OPERATION})
 
 
 def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve):
@@ -307,10 +308,11 @@ def _ordubashy_parity(name, defaults, overrides, registry, *, role_id, scope, re
 
 
 HOST_POLICY_RULES = PolicyRules(
+    # ``spend_approval.policy_rule`` is first: nothing may decide this name before it.
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
-    before_override=(_extension_policy, _user_input, _ordubashy_reads, _experience, _prerequisites, global_tables,
-                    archive_approval_rule,
-                    _owner_approvals, _learning_applier, _context_questions, _personal_record),
+    before_override=(spend_approval.policy_rule, _extension_policy, _user_input, _ordubashy_reads,
+                     _experience, _prerequisites, global_tables, archive_approval_rule,
+                     _owner_approvals, _learning_applier, _context_questions, _personal_record),
     after_override=(_standing_defaults,),
     after_default=(_fallback_defaults, _ordubashy_parity),
 )

@@ -12,12 +12,20 @@ and the provider's ceiling still limits every lookup it buys.
 
 ``state`` answers whether a lookup can be bought now, what is left to spend and the most one lookup may cost. It buys
 nothing and writes nothing.
+
+A tool call whose lookups could together cost more than ``approval_above_usd`` (1.00 US dollars) waits for the owner's
+approval: the tool's ``prepare`` works out the most the call could spend and, when ``needs_approval`` answers true,
+names ``approval_operation`` with ``PlanBuilder.policy_effect``, saying the most in its description. Qorqbot then
+holds the whole call as a Signoff, for every agent, and buys nothing before the owner approves. Such a tool supports a
+Signoff, and buys from its ``apply`` or from its own background service, never from ``external``, which runs only for
+a call that needs no Signoff.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
+from qorqut import spend_approval
 from qorqut_operations.contracts import DomainError
 
 FORBIDDEN = ("Only an installed extension that is ready and requires the extension providing paid lookups may buy a "
@@ -39,12 +47,27 @@ class PaidLookups:
 
     ``registry`` is the extension registry the runtime recorded: the caller's and the provider's status and requirements
     are read from it when a lookup is bought. ``_providers`` holds each provider's buying callable by extension id, and
-    ``_states`` the callable that reports whether one can be bought."""
+    ``_states`` the callable that reports whether one can be bought. ``approval_operation``, ``approval_above_usd`` and
+    ``needs_approval`` tell a tool when its call must be held for the owner instead of running."""
 
     def __init__(self, registry):
         self.registry = registry
         self._providers = {}
         self._states = {}
+
+    @property
+    def approval_operation(self):
+        """The host operation a tool names with ``PlanBuilder.policy_effect`` when its call is held for the owner."""
+        return spend_approval.OPERATION
+
+    @property
+    def approval_above_usd(self):
+        """The most a call's lookups could together cost and still run without the owner's approval."""
+        return spend_approval.ABOVE_USD
+
+    def needs_approval(self, most_usd) -> bool:
+        """Whether a call whose lookups could together cost ``most_usd`` waits for the owner's approval in a Signoff."""
+        return spend_approval.needs_approval(most_usd)
 
     def provide(self, extension_id, buy, *, state=None):
         """Register the callable that buys one lookup for ``extension_id``, and the callable that reports whether one
