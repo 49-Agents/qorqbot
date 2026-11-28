@@ -122,6 +122,13 @@ def read_only(command):
     return translated[(4 if translated[1] == "nth" else 3)] == "text"
 
 
+def refuse_while_held(paths, message):
+    """Refuse an agent's action on the Shared browser that is not a page command (``website_sign_in`` opening a tab or
+    signing out) while the owner holds it; ``message`` says what was not done."""
+    if state(paths) is not None:
+        raise DomainError(CODE, message)
+
+
 def refuse_unless_free(paths, commands):
     """Refuse ``commands`` (each a list of strings) before any runs when the owner holds the browser and one of them acts."""
     if all(read_only(command) for command in commands) or state(paths) is None:

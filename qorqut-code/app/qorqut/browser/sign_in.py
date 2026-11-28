@@ -184,9 +184,18 @@ def open_in_live_view(runtime, principal_id, site, url):
                     "in. If they cannot use the live view, ask for the password or code instead."}
 
 
+HELD_OPEN = ("The owner has taken over the browser and is using it by hand, so the sign-in page was not opened. Do not retry "
+             "it: wait until the owner hands the browser back, or ask the owner in chat. website_sign_in status still works.")
+HELD_SIGN_OUT = ("The owner has taken over the browser and is using it by hand, so nothing was signed out. Do not retry it: "
+                 "wait until the owner hands the browser back, or ask the owner in chat.")
+
+
 def agent_call(runtime, principal_id, arguments):
-    """Ordubashy's ``website_sign_in`` tool. The page opens without a Signoff, so it is limited to the one configured Ordubashy."""
+    """Ordubashy's ``website_sign_in`` tool. The page opens without a Signoff, so it is limited to the one configured Ordubashy.
+    While the owner has taken the Shared browser over (``takeover``), ``open`` and ``sign_out`` are refused before anything
+    reaches the browser; ``status`` only reads and still answers."""
     from qorqut.management.identity import configured_ordubashy
+    from . import takeover
     with runtime.database.read() as uow:
         if configured_ordubashy(uow) != principal_id:
             raise DomainError("forbidden", "Only Ordubashy can open website sign-in.")
@@ -194,11 +203,22 @@ def agent_call(runtime, principal_id, arguments):
     if action == "status":
         return accounts(runtime)
     if action == "sign_out":
-        return sign_out(runtime, arguments.get("site"))
+        return agent_sign_out(runtime, arguments.get("site"))
     site, url = parse(arguments.get("site"))
     if urlsplit(url).scheme != "https" and site not in LOOPBACK:
         raise DomainError("validation_error", "Use the site's https address, so the owner's password is never sent unencrypted.")
+    takeover.refuse_while_held(runtime.paths, HELD_OPEN)
     return open_in_live_view(runtime, principal_id, site, url)
+
+
+def agent_sign_out(runtime, value):
+    """An agent's sign-out (``website_sign_in`` or ``settings_set``): refused while the owner holds the browser, since it
+    deletes the site's cookies and storage in the very browser the owner is using. The owner's own Settings route calls
+    ``sign_out`` directly."""
+    from . import takeover
+    site, _ = parse(value)
+    takeover.refuse_while_held(runtime.paths, HELD_SIGN_OUT)
+    return sign_out(runtime, site)
 
 
 def sign_out(runtime, value):
