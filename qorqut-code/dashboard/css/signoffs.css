@@ -392,8 +392,10 @@
 .sg-chat .sg .sg-feedbackwrap { display:none; }
 .sg-chat .sg-chat-status:empty { display:none; }
 /* A pending chat card is compact: its title, then its choices with Send on the same row. The rest is one click away in Focus. */
-.sg-chat .sg .sg-row.sg-compact { cursor:pointer; }
-.sg-chat .sg .sg-row.sg-compact:hover { border-color:var(--line-3, var(--fg-3)); }
+/* Every chat card opens its Signoff in Focus on a click (sgChatMount openInFocus). */
+.sg-chat .sg .sg-row { cursor:pointer; }
+.sg-chat .sg .sg-row:hover { border-color:var(--line-3, var(--fg-3)); }
+.sg-chat .sg .sg-row :is(textarea, input, select, [contenteditable]:not([contenteditable="false"])) { cursor:auto; }
 .sg-chat .sg .sg-row.sg-compact :is(.sg-detailnotice,.sg-attention-meta,.sg-email-context,.sg-preview,.sg-effects,.sg-savedresponse) { display:none; }
 .sg-chat .sg .sg-row.sg-compact .sg-detail { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
 .sg-chat .sg .sg-row.sg-compact .sg-detail-body { flex:1 1 auto; min-width:0; padding:0; }

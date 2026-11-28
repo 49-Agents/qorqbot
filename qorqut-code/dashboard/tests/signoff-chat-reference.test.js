@@ -28,6 +28,9 @@ test('chat Signoffs: full editors, saved-change age, compact actions and preserv
   assert.equal(out.headerStatus, false);
   assert.equal(out.footerStatus, '');
   assert.equal(out.noEditButton, true);
+  assert.equal(out.fullCardOpensFocus, true);
+  assert.equal(out.fullCardBodyOpensFocus, true);
+  assert.equal(out.editorClickStaysInChat, true);
   assert.equal(out.editStatus, 'Editing draft');
   assert.equal(out.cancelLabel, 'Cancel');
   assert.deepEqual(out.editButtonSizes[0], out.editButtonSizes[1]);
