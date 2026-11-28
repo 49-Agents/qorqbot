@@ -155,6 +155,25 @@ class RedactorTest(unittest.TestCase):
                 reply = redact(urlencode({"p": password, "next": "ok"}))
                 self.assertEqual(reply, f"p={HIDDEN}&next=ok")
 
+    def test_a_password_read_back_with_its_outer_white_space_trimmed_is_hidden(self):
+        # A seventh verifier's run: a block's innerText, the snapshot and Chrome's address parser drop white space at
+        # either end, and the letters then showed.
+        passwords = (" Spc7Qzw", "Spc9Qzw ", "  Spc6Qzw  ", "! Spc5Qzw")
+        for index, password in enumerate(passwords):
+            self.save(password, site=f"site{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        for password in passwords[:3]:
+            with self.subTest(password):
+                core = password.strip()
+                # A space just before may be taken for the password's own: hidden with it, nothing else is.
+                self.assertIn(redact(f"- paragraph: {core}\n- button"),
+                              (f"- paragraph: {HIDDEN}\n- button", f"- paragraph:{HIDDEN}\n- button"))
+                self.assertEqual(json.loads(redact(json.dumps({"p": core, "next": "ok"}))), {"p": HIDDEN, "next": "ok"})
+                self.assertEqual(redact(f"https://example.com/{core}"), f"https://example.com/{HIDDEN}")
+        # A symbol before the space is not trimmed by anything, so it stays required: no hiding of bare letters there.
+        self.assertEqual(redact("Spc5Qzw"), "Spc5Qzw")
+        self.assertEqual(redact("! Spc5Qzw"), HIDDEN)
+
     def test_a_long_run_of_backslashes_is_searched_in_linear_time(self):
         # A password that starts with a symbol once rescanned a run of backslashes from every position.
         import time

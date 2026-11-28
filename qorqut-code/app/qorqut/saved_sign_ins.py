@@ -346,23 +346,28 @@ def _skeleton(password):
         piece = _SPACED_PIECE if any(character.isspace() for character in part) else _PIECE
         return f"{piece}{{1,{_PIECES * len(part)}}}"
 
-    def edge(part):
-        # Before the first letter or after the last one a stretch could run on into the reply's own punctuation (the
-        # quote and brace that close a JSON value, the backslash of a following \n). There each character is written
-        # only as an escape or as itself behind backslashes a JSON level added; Chrome writes a backslash in an address
-        # as a slash, and form encoding a space as a plus.
-        # A browser's form encoding writes a space as a plus.
+    def run(part, fewest):
         characters = set(part) | ({"/"} if "\\" in part else set()) | ({"+"} if " " in part else set())
         own = "".join(sorted(re.escape(character) for character in characters))
         # One piece for each ASCII character, so the quote that opens or closes the reply's own string is never taken
         # for the password's; a character beyond ASCII may be written as up to four (its UTF-8 bytes, URL-encoded).
         most = sum(1 if ord(character) < 128 else 4 for character in part)
-        return f"(?:{_ESCAPES}|\\\\{{0,16}}[{own}]){{{len(part)},{most}}}"
+        return f"(?:{_ESCAPES}|\\\\{{0,16}}[{own}]){{{fewest},{most}}}" if part else ""
+
+    def edge(part, leading):
+        # Before the first letter or after the last one a stretch could run on into the reply's own punctuation (the
+        # quote and brace that close a JSON value, the backslash of a following \n). There each character is written
+        # only as an escape or as itself behind backslashes a JSON level added; Chrome writes a backslash in an address
+        # as a slash, and form encoding a space as a plus. White space at the very end may be gone altogether: a block's
+        # innerText and Chrome's address parser trim it.
+        core = part.lstrip() if leading else part.rstrip()
+        space = part[:len(part) - len(core)] if leading else part[len(core):]
+        return run(space, 0) + run(core, len(core)) if leading else run(core, len(core)) + run(space, 0)
     pieces = [re.escape(part) if _PLAIN_RUN.fullmatch(part) else stretch(part) for part in parts]
     if not _PLAIN_RUN.fullmatch(parts[0]):
-        pieces[0] = edge(parts[0])
+        pieces[0] = edge(parts[0], leading=True)
     if not _PLAIN_RUN.fullmatch(parts[-1]):
-        pieces[-1] = edge(parts[-1])
+        pieces[-1] = edge(parts[-1], leading=False)
     return "".join(pieces)
 
 
