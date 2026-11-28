@@ -132,6 +132,30 @@ class RedactorTest(unittest.TestCase):
         text = "Password reset for Pass word 42. Fill in ab cd ef. Your password must be 8 characters."
         self.assertEqual(saved_sign_ins.redactor(self.root)(text), text)
 
+    def test_a_reply_stays_valid_json_around_a_password_that_starts_or_ends_with_a_symbol(self):
+        # A fifth verifier's run: the stretch before or after the letters ran on into the quote and brace that close the
+        # JSON value, and the backslash of a following newline.
+        for index, password in enumerate(("SuperSecretPassword!", "@dmin123", '"quoted"pass1"')):
+            self.save(password, site=f"site{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        for password in ("SuperSecretPassword!", "@dmin123", '"quoted"pass1"'):
+            with self.subTest(password):
+                self.assertEqual(json.loads(redact(json.dumps({"v": password, "next": "ok"}))), {"v": HIDDEN, "next": "ok"})
+                self.assertEqual(json.loads(json.loads(redact(json.dumps(json.dumps({"v": password}))))), {"v": HIDDEN})
+        self.assertEqual(json.loads(redact(json.dumps("Typos (SuperSecretPassword!)\nTypos"))), f"Typos ({HIDDEN})\nTypos")
+
+    def test_a_long_run_of_backslashes_is_searched_in_linear_time(self):
+        # A password that starts with a symbol once rescanned a run of backslashes from every position.
+        import time
+        self.save("@dmin123")
+        redact = saved_sign_ins.redactor(self.root)
+        started = time.monotonic()
+        hidden = redact("admin123" + "\\" * 200_000 + "@dmin123")
+        self.assertLess(time.monotonic() - started, 2.0)
+        # Up to 16 backslashes just before the @ may be read as JSON escaping it, and are hidden with it.
+        self.assertTrue(hidden.endswith(HIDDEN))
+        self.assertGreaterEqual(hidden.count("\\"), 200_000 - 16)
+
     def test_a_password_without_special_characters_has_few_forms(self):
         forms = saved_sign_ins.written_forms("Plain-pass-42!")
         self.assertIn("Plain-pass-42!", forms)

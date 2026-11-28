@@ -306,13 +306,14 @@ _DEPTH = 4
 _PLAIN = "A-Za-z0-9"
 _PLAIN_RUN = re.compile(f"[{_PLAIN}]+")
 # One piece of how any other character can be written: a percent escape (URL-encoded once or again), an HTML entity
-# (escaped once or again), a JSON or JavaScript escape behind any number of backslashes, or any one character that is
+# (escaped once or again), a JSON or JavaScript escape behind up to 16 backslashes (four JSON levels need 15), or any
+# one character that is
 # not a letter or digit (as typed, a backslash or quote a JSON level added, the slash Chrome writes for a backslash in an
 # address). No encoding writes a character that is not white space as white space, so for those stretches of a
 # password white space is not a piece (``_PIECE`` against ``_SPACED_PIECE``). A character is one to ``_PIECES`` pieces.
 _ESCAPES = (r"%(?:25)*[0-9A-Fa-f]{2}"
             r"|&(?:amp;)*(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});"
-            r"|\\+(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|U[0-9A-Fa-f]{8})")
+            r"|\\{1,16}(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|U[0-9A-Fa-f]{8})")
 _PIECE = rf"(?:{_ESCAPES}|[^{_PLAIN}\s])"
 _SPACED_PIECE = rf"(?:{_ESCAPES}|[^{_PLAIN}])"
 _PIECES = 16
@@ -344,7 +345,24 @@ def _skeleton(password):
     def stretch(part):
         piece = _SPACED_PIECE if any(character.isspace() for character in part) else _PIECE
         return f"{piece}{{1,{_PIECES * len(part)}}}"
-    return "".join(re.escape(part) if _PLAIN_RUN.fullmatch(part) else stretch(part) for part in parts)
+
+    def edge(part):
+        # Before the first letter or after the last one a stretch could run on into the reply's own punctuation (the
+        # quote and brace that close a JSON value, the backslash of a following \n). There each character is written
+        # only as an escape or as itself behind backslashes a JSON level added; Chrome writes a backslash in an address
+        # as a slash.
+        characters = set(part) | ({"/"} if "\\" in part else set())
+        own = "".join(sorted(re.escape(character) for character in characters))
+        # One piece for each ASCII character, so the quote that opens or closes the reply's own string is never taken
+        # for the password's; a character beyond ASCII may be written as up to four (its UTF-8 bytes, URL-encoded).
+        most = sum(1 if ord(character) < 128 else 4 for character in part)
+        return f"(?:{_ESCAPES}|\\\\{{0,16}}[{own}]){{{len(part)},{most}}}"
+    pieces = [re.escape(part) if _PLAIN_RUN.fullmatch(part) else stretch(part) for part in parts]
+    if not _PLAIN_RUN.fullmatch(parts[0]):
+        pieces[0] = edge(parts[0])
+    if not _PLAIN_RUN.fullmatch(parts[-1]):
+        pieces[-1] = edge(parts[-1])
+    return "".join(pieces)
 
 
 @functools.lru_cache(maxsize=256)
