@@ -21,6 +21,9 @@ import sys
 
 from .errors import UnsupportedSystem
 
+if sys.platform != "win32":
+    from .private_files_unix import _descriptor
+
 __all__ = ["records_match", "matches", "parent_volume", "fd_parent_volume", "tree_matches"]
 
 
@@ -44,15 +47,16 @@ def parent_volume(path):
     return os.stat(os.path.dirname(os.path.abspath(path)), follow_symlinks=False).st_dev
 
 
-def fd_parent_volume(dirfd):
-    """Live device number of the parent of the directory open as ``dirfd``.
+def fd_parent_volume(folder):
+    """Live device number of the parent of the directory open as ``folder``.
 
-    A folder handle is a number only on Unix. The Windows version of this operation needs another shape, so it is
-    refused there instead of returning a value that means nothing.
+    ``folder`` is the open folder of this system layer, as every other folder operation takes it. The Windows version
+    of this operation needs a path rather than an open folder, so it is refused there instead of returning a value that
+    means nothing.
     """
     if sys.platform == "win32":
         raise UnsupportedSystem("A parent folder cannot be identified through a folder handle on this system")
-    return os.stat("..", dir_fd=dirfd, follow_symlinks=False).st_dev
+    return os.stat("..", dir_fd=_descriptor(folder), follow_symlinks=False).st_dev
 
 
 def tree_matches(saved, live, root_volume):

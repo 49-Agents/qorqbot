@@ -15,6 +15,7 @@ from unittest import mock
 from qorqut import file_identity
 from qorqut.agentic import layout_files
 from qorqut.native_archive import CaptureBinding, CaptureError, TranscriptArchive
+from qorqut_system import private_files
 
 SHIFT = 7
 
@@ -69,11 +70,11 @@ class Helpers(unittest.TestCase):
             child = Path(tmp, "child")
             child.mkdir()
             self.assertEqual(file_identity.parent_volume(child), os.stat(tmp).st_dev)
-            fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY)
+            folder = private_files.open_folder(child)
             try:
-                self.assertEqual(file_identity.fd_parent_volume(fd), os.stat(tmp).st_dev)
+                self.assertEqual(file_identity.fd_parent_volume(folder), os.stat(tmp).st_dev)
             finally:
-                os.close(fd)
+                folder.close()
 
     def test_tree_matches_checks_each_directory_against_its_parent(self):
         saved = {"a": {**self.saved}, "a/b": {**self.saved, "inode": 11}}
@@ -107,6 +108,13 @@ class AgenticDirectories(unittest.TestCase):
             self.assertTrue(file_identity.tree_matches(self.saved_dirs, live_dirs, os.fstat(self.rootfd).st_dev))
             self.assertTrue(layout_files._root_matches(self.rootfd, self.root, self.saved_root))
             layout_files._open_dir(self.rootfd, "packages/a/b", self.saved_dirs).close()
+
+    def test_managed_root_identity_accepts_an_open_layer_folder(self):
+        folder = private_files.open_folder(self.root)
+        try:
+            self.assertTrue(layout_files._root_matches(folder, self.root, self.saved_root))
+        finally:
+            folder.close()
 
     def test_a_replaced_directory_is_still_rejected_after_a_restart(self):
         # Keep the old directory alive so the replacement cannot reuse its inode.
