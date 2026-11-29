@@ -231,6 +231,19 @@ def _same(left, right):
     return os.path.normcase(_plain(str(left))) == os.path.normcase(_plain(str(right)))
 
 
+def _same_folder(left, right):
+    """Whether two spellings name the same folder, by the identity the system gives each file.
+
+    One folder can be spelled two ways that no amount of comparing text brings together: the name a caller writes may
+    be the short 8.3 form while the handle that was opened reports the long one, which is what a deep path under a
+    user's profile runs into. The volume and file number of the two folders answer the question exactly."""
+    try:
+        first, second = os.stat(_native(left)), os.stat(_native(right))
+    except OSError:
+        return False
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
 def _handle_path(handle):
     """The final path of an open handle, in the ordinary form."""
     kernel32, _ = _api()
@@ -977,7 +990,7 @@ def read_private_file(path, *, max_bytes=65536, directory_check=True):
         if _handle_index(handle)[2] & (REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY):
             raise _refuse("A private file must be a regular file")
         final = Path(_handle_path(handle))
-        if not _same(final.parent, path.parent) or final.name != path.name:
+        if final.name != path.name or not _same_folder(final.parent, path.parent):
             raise _refuse("The file that was opened is not the file that was asked for")
         security = _security_of(handle=handle)
         if not _security_private(security) or (security or {}).get("owner") != _user_sid():
