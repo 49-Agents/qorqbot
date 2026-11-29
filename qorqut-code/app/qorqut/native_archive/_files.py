@@ -118,7 +118,7 @@ def pread_full(fd: int, size: int, offset: int) -> bytes:
     chunks = []
     remaining = size
     while remaining > 0:
-        data = os.pread(fd, remaining, offset)
+        data = private_files.read_at(fd, remaining, offset)
         if not data:
             break
         chunks.append(data)
@@ -130,7 +130,7 @@ def pread_full(fd: int, size: int, offset: int) -> bytes:
 def pwrite_full(fd: int, data: bytes | memoryview, offset: int) -> None:
     view = memoryview(data)
     while view:
-        written = os.pwrite(fd, view, offset)
+        written = private_files.write_at(fd, view, offset)
         view = view[written:]
         offset += written
 
