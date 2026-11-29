@@ -640,6 +640,12 @@ def process_group(pid):
     raise UnsupportedSystem("This first Windows version cannot read the process group of a process")
 
 
+def session_id(pid):
+    """A Windows session is a login session, not the terminal one a process was started in, so this first version says
+    so instead of guessing."""
+    raise UnsupportedSystem("This first Windows version cannot read the terminal session of a process")
+
+
 def register_after_fork(callback):
     """Windows has no fork, so a child never inherits this process's state and there is nothing to register."""
     return None

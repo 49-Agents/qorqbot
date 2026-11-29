@@ -313,6 +313,12 @@ def process_group(pid):
     return int(fields(pid)[2])
 
 
+def session_id(pid):
+    """The terminal session ``pid`` belongs to: a child whose parent ended keeps it, and a daemon that made its own
+    session has another."""
+    return os.getsid(int(pid))
+
+
 def pids():
     return _psutil().pids() if darwin() else [int(p.name) for p in Path('/proc').iterdir() if p.name.isdecimal()]
 

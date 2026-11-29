@@ -170,6 +170,16 @@ class BackgroundProcesses(Started):
         self.assertEqual(processes.process_group(process.pid), process.pid)
         self.assertEqual(processes.process_group(os.getpid()), os.getpgrp())
 
+    def test_the_terminal_session_of_a_process_is_read_where_the_system_has_them(self):
+        try:
+            found = processes.session_id(os.getpid())
+        except UnsupportedSystem:
+            self.skipTest("this system keeps no terminal sessions")
+        self.assertEqual(found, os.getsid(os.getpid()))
+        process = self.start()
+        self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
+        self.assertEqual(processes.session_id(process.pid), process.pid)
+
     @unittest.skipIf(WINDOWS, "Windows has no gentle signal for one process")
     def test_one_process_is_asked_to_stop(self):
         process = self.start()

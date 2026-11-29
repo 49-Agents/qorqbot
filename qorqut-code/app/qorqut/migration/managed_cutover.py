@@ -60,6 +60,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut_system import platform as _platform
 from qorqut_system import private_files as _private_files
 from qorqut_system import processes as _processes
+from qorqut_system.errors import UnsupportedSystem
 
 DEFAULT_SOCKET = 'qorqut'
 LEGACY_SOCKET = 'bazarlyk'
@@ -130,7 +131,7 @@ class Machine:
 
     def session(self, pid):
         """The terminal session id of the process (a child whose parent ended keeps it; a daemon that made its own session has another)."""
-        return os.getsid(int(pid))
+        return _processes.session_id(int(pid))
 
     def owner(self, pid):
         return _processes.uids(pid)[0]
@@ -165,7 +166,7 @@ class Machine:
 def _try(function, *args, default=None):
     try:
         return function(*args)
-    except (OSError, ProcessLookupError, PermissionError, ValueError, KeyError, IndexError):
+    except (OSError, ProcessLookupError, PermissionError, ValueError, KeyError, IndexError, UnsupportedSystem):
         return default
 
 
