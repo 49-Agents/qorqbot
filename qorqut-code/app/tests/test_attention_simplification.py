@@ -2,15 +2,18 @@
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import sqlite3
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from qorqut.agents.attention import Attention
 from qorqut.agents.attention_delivery import AttentionRuntime, HookClaims, clock_advice
 from qorqut.composition.attention import SCHEMA
+from qorqut.instance_paths import InstancePaths
 from qorqut_operations.contracts import DomainError
 
 NOW = '2026-11-09T12:00:00.000000Z'
@@ -289,6 +292,25 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(self.row(claim['id'])['state'], 'submitted')
         self.assertEqual(self.attention.state(uow, 'first')['reminder_sequence'], first['sequence'] + 1)
         self.assertEqual(self.row(again['id'])['state'], 'claimed')
+
+    def test_a_claim_whose_receipt_is_missing_settles_nothing(self):
+        # The begin writes a receipt file and the settle reads it back. A receipt that is gone (or a claim that never
+        # had one) settles nothing and leaves the transaction alone; it is not an error.
+        self.agent('first')
+        self.conn.execute('CREATE TABLE agent_profiles(agent_id TEXT PRIMARY KEY, status TEXT)')
+        self.conn.execute("INSERT INTO agent_profiles VALUES('first', 'active')")
+        claim = {'id': str(uuid4()), 'claim_token': str(uuid4()), 'claim_consumer_id': 'session-first'}
+        self.conn.execute(
+            "INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,state,"
+            "claim_token,claim_consumer_id,claim_binding_generation,claim_expires_at,created_at,updated_at) "
+            "VALUES(?,?,'focus',1,1,?,?,'claimed',?,?,1,?,?,?)",
+            (claim['id'], 'first', EARLIER, EARLIER, claim['claim_token'], 'session-first', EARLIER, EARLIER, EARLIER))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        paths = InstancePaths(Path(directory.name) / 'instance', {})
+        paths.agent_workspace('first').mkdir(parents=True)
+        self.runtime.paths = paths
+        self.assertFalse(self.delivery.hook_settle('first', 'reg-first', claim))
 
     def test_clock_poll_does_not_write_unchanged_values_but_records_real_events(self):
         self.agent('first')
