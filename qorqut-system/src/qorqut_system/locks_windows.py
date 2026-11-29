@@ -127,13 +127,14 @@ class LockFile:
         """Let go of any lock still held, then close the file; closing twice does nothing."""
         if self.descriptor is None:
             return
+        descriptor, self.descriptor = self.descriptor, None
         if self._held:
             try:
-                _let_go(_stream_handle(self.descriptor))
+                _let_go(_stream_handle(descriptor))
             except OSError:
                 pass
             self._held = False
-        os.close(self.descriptor)
+        os.close(descriptor)
 
 
 def _open_shared(path, *, write, create, mode=0o600):
