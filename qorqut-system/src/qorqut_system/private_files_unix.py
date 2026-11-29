@@ -279,11 +279,11 @@ def owner_of(info):
 
 
 def set_private(target, *, mode=FILE_MODE):
-    """Remove group and other access from an open file descriptor or from a path."""
-    if isinstance(target, int):
-        os.fchmod(target, mode)
-    else:
+    """Remove group and other access from an open folder or file, or from a path."""
+    if isinstance(target, (str, bytes, os.PathLike)):
         os.chmod(target, mode)
+    else:
+        os.fchmod(_descriptor(target), mode)
 
 
 @contextmanager

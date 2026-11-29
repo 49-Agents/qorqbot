@@ -1029,7 +1029,7 @@ def set_private(target, *, mode=FILE_MODE):
     if isinstance(target, int):
         path = Path(_handle_path(_handle_for(target)))
     else:
-        path = Path(target)
+        path = _folder_path(target)
     owner = (_security_of(path=path) or {}).get("owner") or _user_sid()
     _apply_dacl(path, owner, inherit=os.path.isdir(_native(path)))
 

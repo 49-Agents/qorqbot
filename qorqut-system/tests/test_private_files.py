@@ -107,6 +107,12 @@ class FolderOperations(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.parent / "preferences").stat().st_mode),
                              private_files.DIRECTORY_MODE)
 
+    def test_an_open_folder_can_be_made_private(self):
+        os.chmod(self.parent / "preferences", 0o755)
+        private_files.set_private(self.folder, mode=0o700)   # the feature files pass the opened folder
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE((self.parent / "preferences").stat().st_mode), 0o700)
+
     def test_a_duplicated_folder_outlives_the_one_it_came_from(self):
         """A walk takes its own handle of a folder it was given, and closing it must leave the caller's alone."""
         first = private_files.open_folder(self.parent / "walked", create=True)
