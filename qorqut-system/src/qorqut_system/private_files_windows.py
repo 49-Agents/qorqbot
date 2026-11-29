@@ -317,7 +317,13 @@ def _takes_a_folder(function):
     """A folder position takes what the Unix half takes: an opened ``Folder``, or a path, opened here and closed after.
 
     The Unix half accepts both for every operation inside a folder, so a caller written once works on either system.
-    Nothing changes for a caller that already holds the folder."""
+    Nothing changes for a caller that already holds the folder.
+
+    One difference remains and it is deliberate: a path that is itself a link or a junction is refused here, while the
+    Unix half would walk through it. An operation that reads or writes a name inside a folder never follows a link on
+    either system; the base of the path is held to the same rule on Windows. The three operations that give a path a
+    meaning of its own -- ``stat_folder``, ``scan_folder`` and ``walk_entries`` -- are not wrapped and keep their own
+    path branches."""
     def wrapper(folder, *args, **kwargs):
         if not isinstance(folder, (str, bytes, os.PathLike)):
             return function(folder, *args, **kwargs)
@@ -331,7 +337,6 @@ def _takes_a_folder(function):
     return wrapper
 
 
-@_takes_a_folder
 def scan_folder(folder):
     """The folder's entries as the system's own directory entries.
 
@@ -589,7 +594,6 @@ def open_folder(folder, name=None, *, create=False, mode=DIRECTORY_MODE, follow_
     return Folder(path, final, index)
 
 
-@_takes_a_folder
 def stat_folder(folder):
     """The identity of the open folder itself, with its access rules; a descriptor is read as it is held."""
     if isinstance(folder, int):
@@ -612,13 +616,21 @@ def list_entries(folder):
     return os.listdir(_native(_verified(folder)._final))
 
 
-@_takes_a_folder
 def walk_entries(folder):
-    """The names in the folder one at a time, so a caller that stops at its own bound does not list the rest."""
-    scanned = os.scandir(_native(_verified(folder)._final))
-    with scanned:
-        for entry in scanned:
-            yield entry.name
+    """The names in the folder one at a time, so a caller that stops at its own bound does not list the rest.
+
+    A path is opened here and closed when the caller stops reading, which a wrapper around a generator cannot do."""
+    if not isinstance(folder, (str, bytes, os.PathLike)):
+        scanned = os.scandir(_native(_verified(folder)._final))
+        with scanned:
+            for entry in scanned:
+                yield entry.name
+        return
+    opened = open_folder(folder)
+    try:
+        yield from walk_entries(opened)
+    finally:
+        opened.close()
 
 
 @_takes_a_folder
