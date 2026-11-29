@@ -232,6 +232,11 @@ class AccessRules(WindowsTestCase):
         helpers.allow_everyone_read_inside(shared)
         (shared / "token").write_bytes(b"secret")
         self.assertFalse(private_files.is_private_and_mine(private_files.stat_entry(self.folder, "shared")))
+        inherited = helpers.access_rules(shared / "token")
+        self.assertIn(helpers.EVERYONE_SID, {sid for sid, _mask, _type, _flags in inherited["entries"]})
+        inside = private_files.open_child_folder(self.folder, "shared")
+        self.addCleanup(inside.close)
+        self.assertFalse(private_files.is_private_and_mine(private_files.stat_entry(inside, "token")))
         with self.assertRaises(PrivateFileError):
             private_files.read_private_file(shared / "token")
         private_files.set_private(shared / "token")

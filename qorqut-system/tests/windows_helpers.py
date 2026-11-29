@@ -202,10 +202,12 @@ def user_sid():
 def access_rules(path):
     """A file's own access rules: its owner, whether its access list is protected, and each entry.
 
-    Each entry is ``(sid, mask, ace type)``; a mask is the access the entry allows or denies.
+    Each entry is ``(sid, mask, ace type, ace flags)``; a mask is the access the entry allows or denies. The five
+    answers the call returns each need their own pointer: one pointer handed to all five positions makes every answer
+    the same, and the access list then reads as the security descriptor itself.
     """
     api = _advapi32()
-    owner = group = dacl = sacl = descriptor = ctypes.c_void_p()
+    owner, group, dacl, sacl, descriptor = (ctypes.c_void_p() for _ in range(5))
     status = api.GetNamedSecurityInfoW(str(path), SE_FILE_OBJECT,
                                        DACL_SECURITY_INFORMATION | 0x00000001,  # DACL and owner
                                        ctypes.byref(owner), ctypes.byref(group), ctypes.byref(dacl),
@@ -256,8 +258,11 @@ def allow_everyone_read(path):
 
 
 def allow_everyone_read_inside(path):
-    """Let every account read what is created inside a folder, the way a shared parent folder hands rules down."""
-    set_access(path, "D:(A;OICI;GR;;;" + EVERYONE_SID + ")")
+    """Let every account read what is created inside a folder, the way a shared parent folder hands rules down.
+
+    The owner keeps full control, as the user of a folder made 0755 does on Unix, so the test can still write the
+    files it is about to share."""
+    set_access(path, "D:P(A;OICI;FA;;;" + user_sid() + ")(A;OICI;GR;;;" + EVERYONE_SID + ")")
 
 
 def owner_is(path, sid_text):
