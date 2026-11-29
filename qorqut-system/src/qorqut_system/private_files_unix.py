@@ -49,6 +49,11 @@ def _descriptor(folder):
     return folder.descriptor if isinstance(folder, Folder) else folder
 
 
+def duplicate_folder(folder):
+    """A second handle on the same folder, so whoever walks it can close its own without closing the caller's."""
+    return Folder(os.dup(_descriptor(folder)))
+
+
 def _relative(folder, name):
     """``name`` and its folder descriptor, or the full path when the folder is one; for ``os.*`` calls."""
     if isinstance(folder, (str, os.PathLike)):

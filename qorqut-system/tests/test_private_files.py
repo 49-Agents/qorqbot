@@ -102,6 +102,19 @@ class FolderOperations(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.parent / "preferences").stat().st_mode),
                              private_files.DIRECTORY_MODE)
 
+    def test_a_duplicated_folder_outlives_the_one_it_came_from(self):
+        """A walk takes its own handle of a folder it was given, and closing it must leave the caller's alone."""
+        first = private_files.open_folder(self.parent / "walked", create=True)
+        private_files.create_entry(first, "token", b"secret")
+        second = private_files.duplicate_folder(first)
+        first.close()
+        try:
+            self.assertEqual(private_files.list_entries(second), ["token"])
+            with os.fdopen(private_files.open_read(second, "token"), "rb") as stream:
+                self.assertEqual(stream.read(), b"secret")
+        finally:
+            second.close()
+
     def test_a_created_file_reads_back_through_the_folder(self):
         private_files.create_entry(self.folder, "token", b"secret")
         descriptor = private_files.open_read(self.folder, "token")

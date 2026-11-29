@@ -33,11 +33,11 @@ def _parts(path):
 
 @contextmanager
 def directory(path, *, create=False):
-    descriptor = private_files.open_folder("/").descriptor
+    descriptor = private_files.open_folder("/")
     try:
         for component in _parts(path):
             try:
-                child = private_files.open_child_folder(descriptor, component).descriptor
+                child = private_files.open_child_folder(descriptor, component)
             except FileNotFoundError:
                 if not create:
                     raise
@@ -45,8 +45,8 @@ def directory(path, *, create=False):
                     private_files.make_folder(descriptor, component)
                 except FileExistsError:
                     pass
-                child = private_files.open_child_folder(descriptor, component).descriptor
-            os.close(descriptor)
+                child = private_files.open_child_folder(descriptor, component)
+            descriptor.close()
             descriptor = child
         yield descriptor
     except OSError as exc:
@@ -54,7 +54,7 @@ def directory(path, *, create=False):
             raise DomainError("forbidden", "File path crosses a symbolic link or non-directory") from None
         raise
     finally:
-        os.close(descriptor)
+        descriptor.close()
 
 
 @contextmanager
@@ -164,11 +164,11 @@ def remove_empty_tree(path):
     """Remove only empty managed directories; never follow links or delete files."""
     def clear(descriptor):
         for name in private_files.list_entries(descriptor):
-            child = private_files.open_child_folder(descriptor, name).descriptor
+            child = private_files.open_child_folder(descriptor, name)
             try:
                 clear(child)
             finally:
-                os.close(child)
+                child.close()
             private_files.remove_folder(descriptor, name)
 
     with directory(path) as descriptor:

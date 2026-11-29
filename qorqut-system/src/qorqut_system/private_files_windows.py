@@ -313,6 +313,15 @@ class Folder:
         return f"Folder({str(self.path)!r})"
 
 
+def duplicate_folder(folder):
+    """The same folder a second time.
+
+    Windows keeps nothing open between two operations, so the second handle is the same path, final path and file
+    number: a walk that closes its own leaves the caller's exactly as it was."""
+    folder = _verified(folder)
+    return Folder(folder.path, folder._final, folder._index)
+
+
 def _folder_path(folder, name=None):
     if isinstance(folder, int):
         raise _refuse("A folder passed as a descriptor has no Windows version")

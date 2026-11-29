@@ -151,7 +151,7 @@ class History:
                 except FileExistsError:
                     pass
             try:
-                runtime = private_files.open_child_folder(root, runtime_path.name).descriptor
+                runtime = private_files.open_child_folder(root, runtime_path.name)
             except FileNotFoundError as error:
                 raise DomainError("history_uninitialized", "History has not been initialized") from error
             except OSError as error:
@@ -159,9 +159,9 @@ class History:
             try:
                 yield _Locations(root, runtime, operations, runtime_path, name)
             finally:
-                os.close(runtime)
+                runtime.close()
         finally:
-            os.close(root)
+            root.close()
 
     @contextmanager
     def _lock(self, runtime):
