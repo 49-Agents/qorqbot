@@ -15,7 +15,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
-from qorqut_system import processes
+from qorqut_system import locks, processes
 
 from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROTECTED, SLEEPER, new_uuid, settle,  # noqa: F401
                                read_line, stop_and_wait, wait_for)
@@ -67,6 +67,15 @@ client = HostClient(sys.argv[1])
 client.send("SLOW work", sys.argv[2], confirm_seconds=0)
 print("sent", flush=True)
 import time
+time.sleep(600)
+"""
+
+LOCKING_PROGRAM = """
+import sys, time
+from qorqut_system import locks
+handle = locks.open_lock(sys.argv[1], sys.argv[2])
+handle.acquire()
+print("held", flush=True)
 time.sleep(600)
 """
 
@@ -649,7 +658,6 @@ class HostEnvironmentFileTest(ManagedTestCase):
 
 class LockProbeTest(ManagedTestCase):
     def test_probes_do_not_make_a_starting_host_see_the_lock_busy(self):
-        import fcntl
         path = self.state / "probe.lock"
         path.touch()
         stop = threading.Event()
@@ -663,13 +671,12 @@ class LockProbeTest(ManagedTestCase):
         try:
             failures = 0
             for _ in range(1500):                       # what a starting host does, while the service polls at full speed
-                descriptor = os.open(path, os.O_RDWR)
+                handle = locks.open_lock(self.state, "probe.lock")
                 try:
-                    if not layout.acquire_lock(descriptor, attempts=20, delay=0.001):
+                    if not layout.acquire_lock(handle.descriptor, attempts=20, delay=0.001):
                         failures += 1
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
                 finally:
-                    os.close(descriptor)
+                    handle.close()                      # closing the lock file lets go of the lock, as the host does
         finally:
             stop.set()
             for poller in pollers:
@@ -692,25 +699,24 @@ class LockProbeTest(ManagedTestCase):
         self.assertFalse(any(results), "a free lock was reported held")
 
     def test_a_held_lock_is_seen_and_a_real_second_acquire_gives_up(self):
-        import fcntl
         path = self.state / "probe.lock"
-        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, descriptor)
-        self.assertTrue(layout.acquire_lock(descriptor))
+        holder = locks.open_lock(self.state, "probe.lock")
+        self.addCleanup(holder.close)
+        holder.acquire()                                # the layer's exclusive lock, as a running host holds it
         self.assertTrue(layout.lock_held(path))
-        other = os.open(path, os.O_RDWR)
-        self.addCleanup(os.close, other)
+        other = locks.open_lock(self.state, "probe.lock")
+        self.addCleanup(other.close)
         started = time.monotonic()
-        self.assertFalse(layout.acquire_lock(other, attempts=3, delay=0.01))
+        self.assertFalse(layout.acquire_lock(other.descriptor, attempts=3, delay=0.01))
         self.assertLess(time.monotonic() - started, 1.0)
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        holder.release()
         self.assertFalse(layout.lock_held(path))
 
     def test_lock_held_in_another_process(self):
         path = self.state / "probe.lock"
-        holder = subprocess.Popen([sys.executable, "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600)\n"
-                                   "fcntl.flock(fd,fcntl.LOCK_EX)\nprint('held',flush=True)\ntime.sleep(60)", str(path)],
-                                  stdout=subprocess.PIPE)
+        environment = dict(os.environ, PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path if p))
+        holder = subprocess.Popen([sys.executable, "-c", LOCKING_PROGRAM, str(self.state), "probe.lock"],
+                                  stdout=subprocess.PIPE, env=environment)
         self.addCleanup(lambda: (stop_and_wait(holder), holder.stdout.close()))
         self.assertEqual(read_line(holder.stdout).strip(), b"held")
         self.assertTrue(layout.lock_held(path))
@@ -720,11 +726,10 @@ class LockProbeTest(ManagedTestCase):
 
 class NegativeCacheTest(ManagedTestCase):
     def test_a_host_that_holds_the_lock_but_never_answers_costs_one_timeout_not_one_per_call(self):
-        import fcntl
         runtime = launcher.HostClient
-        descriptor = os.open(self.state / layout.LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, descriptor)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        holder = locks.open_lock(self.state, layout.LOCK_FILE)
+        self.addCleanup(holder.close)
+        holder.acquire()                                # a host holds the lock for the whole test
         identity = layout.process_identity(os.getpid())
         layout.write_json_private(self.state / layout.HOST_FILE, {
             "schema_version": 1, "agent_id": self.agent, "instance": "i-1", "host_pid": os.getpid(), "host_identity": identity,
@@ -801,13 +806,12 @@ class StaleClaudeTest(SubprocessHostTest):
         layout.write_json_private(self.state / layout.HOST_FILE, {
             "schema_version": 1, "agent_id": self.agent, "instance": "i", "host_pid": 1, "host_identity": "x", "protocol": 1,
             "state": "ready", "claude_pid": bystander.pid, "claude_identity": identity, "socket_path": None, "socket_fallback": False})
-        import fcntl
-        descriptor = os.open(self.state / layout.LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, descriptor)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        holder = locks.open_lock(self.state, layout.LOCK_FILE)
+        self.addCleanup(holder.close)
+        holder.acquire()                                              # a host is running
         self.assertFalse(layout.clean_stale(self.state))
         self.assertIsNone(bystander.poll())
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        holder.release()
         self.assertTrue(layout.clean_stale(self.state))               # lock free and the identity matches: now it is stopped
         bystander.wait(5)
         self.assertIsNotNone(bystander.poll())
