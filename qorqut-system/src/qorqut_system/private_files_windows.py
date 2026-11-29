@@ -751,7 +751,9 @@ def read_at(descriptor, size, offset):
 
     A read that reaches the end of the file is short, and one that starts at or past it is empty."""
     low, high = _offset_in_parts(offset)
-    if size <= 0:
+    if size < 0:
+        raise OSError(errno.EINVAL, "Invalid argument")
+    if size == 0:
         return b""
     kernel32, _ = _api()
     handle = _second_handle(descriptor, _GENERIC_READ)

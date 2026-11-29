@@ -329,6 +329,20 @@ class PositionalReadsAndWrites(unittest.TestCase):
             os.close(descriptor)
         self.assertEqual(self.path.read_bytes(), b"0123456789\x00\x00ab")
 
+    def test_a_negative_size_or_offset_is_refused_as_the_system_refuses_it(self):
+        descriptor = self.opened("log", os.O_RDWR)
+        try:
+            with self.assertRaises(OSError):
+                private_files.read_at(descriptor, -1, 0)
+            with self.assertRaises(OSError):
+                private_files.read_at(descriptor, 1, -1)
+            with self.assertRaises(OSError):
+                private_files.write_at(descriptor, b"x", -1)
+            with self.assertRaises(OSError):
+                private_files.write_at(descriptor, b"", -1)
+        finally:
+            os.close(descriptor)
+        self.assertEqual(self.path.read_bytes(), b"0123456789")
 
 
 class FoldersInsideTheFolder(unittest.TestCase):
