@@ -141,6 +141,13 @@ class OperationAndShape(unittest.TestCase):
 
 
 class Redaction(unittest.TestCase):
+    def test_slack_keys(self):
+        keys = ("xapp-1-A0-made-up-for-tests", "xoxp-made-up-for-tests")
+        found = tc.calls([use("1", "Bash", {"command": "echo " + " ".join(keys)}), result("1", "refused " + keys[0], True)])
+        for key in keys:
+            self.assertNotIn(key, found[0]["arg"])
+            self.assertNotIn(key, found[0]["error"])
+
     def test_arg_and_error(self):
         cmd = "curl -H 'Authorization: Bearer abcdefghijklmnop1234' -d password=hunter2 sk-abcdefghijkl1234 ghp_aaaaaaaaaaaaaaaa"
         found = tc.calls([use("1", "Bash", {"command": cmd}), result("1", 'bad token: "s3 cret" api_key=zzz', True)])

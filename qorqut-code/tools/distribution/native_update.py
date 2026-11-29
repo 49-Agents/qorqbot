@@ -185,9 +185,9 @@ def main(argv=None):
                 raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before updating')
             config = launcher.read_json(instance / 'config/extensions.json')
             bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
-                       launcher.WHATSAPP_FACTORY}
+                       launcher.WHATSAPP_FACTORY, launcher.SLACK_FACTORY}
             if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
-                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports core, the bundled calendar provider, the bundled treg toolkit, the bundled OpenRouter extension and the bundled WhatsApp connector')
+                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports core, the bundled calendar provider, the bundled treg toolkit, the bundled OpenRouter extension, the bundled WhatsApp connector and the bundled Slack connector')
             stage.mkdir(mode=0o700)
             try:
                 unpack(archive_stream, stage)

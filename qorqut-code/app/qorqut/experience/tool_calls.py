@@ -17,7 +17,7 @@ ERROR_LIMIT = 300
 SIGNATURE_LIMIT = 120
 
 _SECRET_PATTERNS = (
-    (re.compile(r"(?i)\b(?:sk-|fmu\d-|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\b(?:sk-|fmu\d-|ghp_|gho_|xox[baprs]-|xapp-)[A-Za-z0-9_-]{12,}"), "[REDACTED]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.I), "[REDACTED]"),
     (
         re.compile(

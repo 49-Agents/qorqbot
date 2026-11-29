@@ -2,13 +2,13 @@
 """Prepare owned local source copies, first-party wheels and Python environments from an exported source tree.
 
     prepare-local.py --source-root EXPORTED_DIRECTORY --output NEW_DIRECTORY [--with-content] [--with-paper] [--with-fastmail]
-                     [--with-google-calendar] [--with-treg] [--with-openrouter] [--with-whatsapp WHEEL]
+                     [--with-google-calendar] [--with-treg] [--with-openrouter] [--with-slack] [--with-whatsapp WHEEL]
 
 ``--source-root`` is the output of ``export-unified.py`` (it must carry ``SOURCE-MANIFEST.json``) with this layout:
 
     qorqut-code/ (app/, with qorqut-operations/, qorqut-context/, dashboard/ filled by their own components;
                   extensions/google-calendar/ is part of this component and is built only with --with-google-calendar;
-                  extensions/treg/ likewise, only with --with-treg; extensions/openrouter/ only with --with-openrouter;
+                  extensions/treg/ likewise, only with --with-treg; extensions/openrouter/ only with --with-openrouter; extensions/slack/ only with --with-slack;
                   extensions/whatsapp/ only with --with-whatsapp)
     qorqut-agentic/src/qorqut_agentic/resources/defaults/   dependencies/{document-history,email-management}/
     extensions/{qorqut-paper,qorqut-content,content-library,qorqut-fastmail}/ and services/{paper-service,email-engine}/
@@ -45,6 +45,11 @@ installation configuration (``qorqut_treg.extension:create``) and the owner adds
 Without the flag no OpenRouter wheel is built, installed or recorded. The wheel is not selected or given a key here: the extension is
 named in the installation configuration (``qorqut_openrouter.extension:create``) and the owner connects their own OpenRouter account
 in the dashboard; nothing here contacts OpenRouter.
+
+``--with-slack`` adds the ``qorqut-slack`` wheel, built from ``qorqut-code/extensions/slack``, to the host environment. Without the
+flag no Slack wheel is built, installed or recorded. The wheel is not selected or connected here: the extension is named in the
+installation configuration (``qorqut_slack.extension:create``) and Ordubashy connects the owner's workspace when asked; nothing here
+contacts Slack.
 
 ``--with-whatsapp WHEEL`` adds the ``qorqut-whatsapp`` wheel that ``qorqut-code/extensions/whatsapp/tools/build.py`` built (it
 compiles the Go helper this tool never builds) to the host environment. The wheel is accepted only when every file it shares with
@@ -98,6 +103,7 @@ FASTMAIL_BRIDGE = ("qorqut-fastmail", "extensions/qorqut-fastmail")
 GOOGLE_CALENDAR = ("qorqut-google-calendar", "qorqut-code/extensions/google-calendar")
 TREG = ("qorqut-treg", "qorqut-code/extensions/treg")
 OPENROUTER = ("qorqut-openrouter", "qorqut-code/extensions/openrouter")
+SLACK = ("qorqut-slack", "qorqut-code/extensions/slack")
 WHATSAPP = ("qorqut-whatsapp", "qorqut-code/extensions/whatsapp")
 # Wheel members of qorqut-whatsapp that its helper build adds; every other package file must equal the export's.
 WHATSAPP_BUILT = ("qorqut_whatsapp/bin/whatsapp-personal", "qorqut_whatsapp/build.json", "qorqut_whatsapp/third_party/")
@@ -116,6 +122,7 @@ REQUIRED_CONTENT = ["extensions/content-library/pyproject.toml", "extensions/qor
 REQUIRED_GOOGLE_CALENDAR = ["qorqut-code/extensions/google-calendar/pyproject.toml"]
 REQUIRED_TREG = ["qorqut-code/extensions/treg/pyproject.toml"]
 REQUIRED_OPENROUTER = ["qorqut-code/extensions/openrouter/pyproject.toml"]
+REQUIRED_SLACK = ["qorqut-code/extensions/slack/pyproject.toml"]
 REQUIRED_WHATSAPP = ["qorqut-code/extensions/whatsapp/pyproject.toml"]
 
 NOT_INCLUDED = ["owner identity and installation configuration", "operating-system services", "native coding CLIs", "browser runtime (npm)",
@@ -151,9 +158,10 @@ def inside(path, parent):
 
 class Preparer:
     def __init__(self, source, output, content, paper, fastmail=False, google_calendar=False, wheel_cache=None, treg=False,
-                 openrouter=False, whatsapp=None):
+                 openrouter=False, whatsapp=None, slack=False):
         self.source, self.output, self.content, self.paper, self.fastmail = source, output, content, paper, fastmail
         self.google_calendar, self.treg, self.openrouter = google_calendar, treg, openrouter
+        self.slack = slack
         self.whatsapp = whatsapp                       # the built qorqut-whatsapp wheel, or None
         self.wheel_cache = wheel_cache
         self.wheel_inputs, self.reused = {}, set()
@@ -184,6 +192,7 @@ class Preparer:
         required = (REQUIRED + (REQUIRED_PAPER if self.paper else []) + (REQUIRED_CONTENT if self.content else [])
                     + (REQUIRED_FASTMAIL if self.fastmail else []) + (REQUIRED_GOOGLE_CALENDAR if self.google_calendar else [])
                     + (REQUIRED_TREG if self.treg else []) + (REQUIRED_OPENROUTER if self.openrouter else [])
+                    + (REQUIRED_SLACK if self.slack else [])
                     + (REQUIRED_WHATSAPP if self.whatsapp else []))
         missing = [name for name in required if not (self.source / name).exists()]
         if missing:
@@ -214,6 +223,8 @@ class Preparer:
             sources.append(TREG)
         if self.openrouter:
             sources.append(OPENROUTER)
+        if self.slack:
+            sources.append(SLACK)
         if self.whatsapp:
             sources.append(WHATSAPP)
         return sources
@@ -407,6 +418,7 @@ class Preparer:
         host = ([key for key, _ in ENGINES] + [key for key, _ in CONTENT if self.content] + (["qorqut-paper"] if self.paper else [])
                 + (["qorqut-fastmail"] if self.fastmail else []) + (["qorqut-google-calendar"] if self.google_calendar else [])
                 + (["qorqut-treg"] if self.treg else []) + (["qorqut-openrouter"] if self.openrouter else [])
+                + (["qorqut-slack"] if self.slack else [])
                 + ([WHATSAPP[0]] if self.whatsapp else []))
         self.check_first_party("venv", [*host, "host"], {"host": HOST_EXTRAS})
         if self.fastmail:
@@ -468,7 +480,7 @@ class Preparer:
                            "component": component["name"], "commit": component["commit"], "tree": component["tree"],
                            "build_inputs_sha256": self.wheel_inputs[key], "reused": key in self.reused})
         selection = {"content": self.content, "paper": self.paper, "fastmail": self.fastmail, "google_calendar": self.google_calendar,
-                     "treg": self.treg, "openrouter": self.openrouter, "whatsapp": bool(self.whatsapp)}
+                     "treg": self.treg, "openrouter": self.openrouter, "slack": self.slack, "whatsapp": bool(self.whatsapp)}
         receipt = {"format": 1, "state": "prepared-not-configured", "prepared_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                    "python": sys.version.split()[0], "selection": selection,
                    "source_components": self.components, "source_manifest_sha256": self.manifest_digest, "wheels": wheels, "environments": environments, "not_included": NOT_INCLUDED}
@@ -489,6 +501,8 @@ def main(argv=None):
                         help="also install the treg toolkit wheel (nothing is selected, no key is read and treg is not contacted)")
     parser.add_argument("--with-openrouter", action="store_true",
                         help="also install the OpenRouter extension wheel (nothing is selected, no key is read and OpenRouter is not contacted)")
+    parser.add_argument("--with-slack", action="store_true",
+                        help="also install the Slack extension wheel (nothing is selected or connected and Slack is not contacted)")
     parser.add_argument("--with-whatsapp", type=Path, metavar="WHEEL",
                         help="also install this qorqut-whatsapp wheel built by extensions/whatsapp/tools/build.py from the same commit "
                              "(nothing is selected or started and WhatsApp is not contacted)")
@@ -518,7 +532,7 @@ def main(argv=None):
             raise PrepareError("--wheel-cache must be separate from the source export and prepared output")
         preparer = Preparer(source, output, arguments.with_content, arguments.with_paper, arguments.with_fastmail,
                             arguments.with_google_calendar, wheel_cache, treg=arguments.with_treg,
-                            openrouter=arguments.with_openrouter,
+                            openrouter=arguments.with_openrouter, slack=arguments.with_slack,
                             whatsapp=arguments.with_whatsapp.resolve() if arguments.with_whatsapp else None)
         preparer.check_source()
         try:

@@ -42,7 +42,7 @@ UNAVAILABLE = frozenset({*ITEM_UNAVAILABLE, "policy_denied", "validation_error",
 SUMMARY = 500
 BODY = 20000
 # Signoff operations whose notes quote an exact recipient or message text keep that text in the Signoff itself.
-SENSITIVE_SIGNOFF_OPERATIONS = frozenset({"whatsapp_send"})
+SENSITIVE_SIGNOFF_OPERATIONS = frozenset({"whatsapp_send", "slack_send"})
 # A stored document-version time is the document store's own ISO form (``+00:00``); the stream position uses ``Z``.
 VERSION_INSTANT = "replace(created_at,'+00:00','Z')"
 

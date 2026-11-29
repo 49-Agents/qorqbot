@@ -32,9 +32,9 @@ assert session['is_installation_owner']
 selected=set(filter(None,args.selected.split(',')))
 configuration=json.loads((root/'instance/config/extensions.json').read_text())
 configured={entry['factory'].split('.')[0].removeprefix('qorqut_') for entry in configuration['extensions']}
-# The launcher selects the bundled treg toolkit, OpenRouter extension and WhatsApp connector on every installation; the
+# The launcher selects the bundled treg toolkit, OpenRouter extension, WhatsApp connector and Slack connector on every installation; the
 # optional connectors come on top of them.
-assert configured==selected|{'treg','openrouter','whatsapp'},configured
+assert configured==selected|{'treg','openrouter','whatsapp','slack'},configured
 manifest=request('/api/root/extensions')['data']['extensions']
 for entry in manifest:
     for kind in ('scripts','styles'):

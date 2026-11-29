@@ -36,7 +36,9 @@ every installation, and it contacts nothing until the owner connects their own
 OpenRouter account in the dashboard. The WhatsApp connector is under
 `extensions/whatsapp` without its Go source and build tools; its wheel carries the
 compiled helper, the launcher selects it for every installation, and it contacts
-nothing until the owner sets it up. Fastmail, Telegram, email engine, Paper, content
+nothing until the owner sets it up. The Slack connector is under
+`extensions/slack` in the same way, with no helper program; the launcher selects it for
+every installation, and it contacts nothing until Ordubashy connects the owner's workspace. Fastmail, Telegram, email engine, Paper, content
 and Cloudflare components are excluded. Host-owned `extensions/fastmail` and
 `extensions/telegram` directories are also excluded, so an ordinary-directory
 source repository can contain optional installation packages.

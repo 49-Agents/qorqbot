@@ -95,13 +95,13 @@ def register_agent_browser_management(runtime):
         "type": "object", "additionalProperties": False,
         "properties": {
             "action": {"enum": ["open", "status", "sign_out"]},
-            "site": {"type": "string", "maxLength": 300, "description": "A website such as slack.com, or its https sign-in address. Required for open and sign_out."},
+            "site": {"type": "string", "maxLength": 300, "description": "A website such as notion.so, or its https sign-in address. Required for open and sign_out."},
         },
         "required": ["action"],
     }, version=1, effect_kind="records", supports_signoff=False, scope_kinds=frozenset({"global"}),
         exposure=frozenset({"mcp"}), global_capability="read_global_context", resolve_namespace=resolve_namespace,
         description="Connect the owner's account on a website through the agent browser (Ordubashy only). Use this when the owner "
-                    "asks to connect a site such as Slack, or when work needs their account there. Start here, not with browser_turn or "
+                    "asks to connect a site such as Notion, or when work needs their account there. Start here, not with browser_turn or "
                     "another browser tool. First say in Chat exactly which "
                     "website you are opening, then call open: the site's sign-in page opens in the Shared browser and nothing is paused. "
                     "Tell the owner to open the Browser tab the reply names in the dashboard and sign in there themselves, then wait "

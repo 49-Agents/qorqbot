@@ -50,6 +50,9 @@ Tell the owner plainly, once, and only for tools they asked about:
 - **WhatsApp**: run `whatsapp_setup` with `start`, then ask the owner to scan
   the code in Settings > Connections > WhatsApp with their phone. The code is
   never shown in Chat. Sending always needs their approval in a Signoff.
+- **Slack**: when the owner's chat tool is Slack, or they ask for Slack, read
+  `agentic-management/set-up-slack` and follow it instead of a plain browser
+  sign-in. You do every step in the agent browser; the owner copies nothing.
 - **Telegram and Fastmail** are optional parts of the installation itself and
   cannot be added from a conversation. Record the request as open.
 

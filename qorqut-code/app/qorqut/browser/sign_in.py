@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 SITES_FILE = "sign-ins.json"
 HOST = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 LOOPBACK = {"localhost", "127.0.0.1"}
-ENTER_SITE = "Enter a website address, such as slack.com."
+ENTER_SITE = "Enter a website address, such as notion.so."
 
 
 def parse(value):

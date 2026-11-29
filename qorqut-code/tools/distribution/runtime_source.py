@@ -99,6 +99,7 @@ REQUIRED_RUNTIME_ASSETS = {
     "google-calendar": ("qorqut-code/extensions/google-calendar/pyproject.toml",),
     "treg": ("qorqut-code/extensions/treg/pyproject.toml",),
     "openrouter": ("qorqut-code/extensions/openrouter/pyproject.toml",),
+    "slack": ("qorqut-code/extensions/slack/pyproject.toml", "qorqut-code/extensions/slack/LICENSE"),
     "whatsapp": ("qorqut-code/extensions/whatsapp/pyproject.toml", "qorqut-code/extensions/whatsapp/LICENSE",
                  "qorqut-code/extensions/whatsapp/LICENSES/GPL-3.0.txt", "qorqut-code/extensions/whatsapp/SOURCE-AVAILABILITY.md"),
 }

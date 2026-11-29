@@ -22,7 +22,8 @@ class ChangeSelection(unittest.TestCase):
     def test_bundled_extensions_run_the_backend_and_build_the_installer(self):
         for path in ("qorqut-code/extensions/google-calendar/qorqut_google_calendar/calendar.py",
                      "qorqut-code/extensions/treg/qorqut_treg/operations.py",
-                     "qorqut-code/extensions/openrouter/qorqut_openrouter/extension.py"):
+                     "qorqut-code/extensions/openrouter/qorqut_openrouter/extension.py",
+                     "qorqut-code/extensions/slack/qorqut_slack/extension.py"):
             with self.subTest(path=path):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
 
@@ -50,6 +51,11 @@ class ChangeSelection(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
                 self.assertEqual(changes.connector_selection([path]), "none")
+
+    def test_built_in_slack_changes_qualify_the_download_not_optional_bundles(self):
+        path = "qorqut-code/extensions/slack/qorqut_slack/extension.py"
+        self.assertEqual(self.enabled(path), {"backend", "distribution"})
+        self.assertEqual(changes.connector_selection([path]), "none")
 
     def test_unknown_paths_and_ci_changes_fail_closed(self):
         for path in ("new-build-input", ".github/workflows/checks.yml"):
