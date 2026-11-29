@@ -833,7 +833,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       paintSession();
     },
     onOlder: () => loadOlder(),
-    // A Signoff reference is the existing single-item Signoff view: the owner session, exact proposal and decisions stay its own.
+    // A Signoff reference is one row that opens the Signoff in Focus, where it is read and decided.
     mountSignoff: (ref, host) => sgChatMount(ref, host, {active: () => !disposed}),
     onViewportChange: () => { scheduleRead(); queueTrim(); },
     onEmptyAction: action => { if (action === 'terminal') options.openTerminal?.(); },

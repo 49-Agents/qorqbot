@@ -173,8 +173,8 @@ agent replies retain those cards. Same-origin file and table viewer references r
 Group containers and rows use `.gchat-ref-group`, `.gchat-ref-rows`, `.gchat-ref-row` and `.gchat-reference-row`; action
 counts add `.gchat-action-group`. A native message's Task rows use `.gchat-attachment`; message-attached record-thread
 rows use `.gchat-ref-group-inline`. Entries stay the same keyed nodes inside their group. The controller mounts the shared
-Signoff card through `sgChatMount(ref, host, options)` (js/signoffs.js), which native Chat and `conversationMount` both call;
-a thread omits the card's nested channel composer when its channel is the enclosing thread (`omitConversationFor`).
+Signoff row through `sgChatMount(ref, host, options)` (js/signoffs.js), which native Chat and `conversationMount` both call:
+one button with the Signoff's icon, title, state and age that opens the Signoff in Focus, with no content or decision of its own.
 
 `notice` is supplied only from controller metadata, never inferred from text.
 Native Chat combines contiguous verified inbox nudges and trusted outgoing agent messages into

@@ -1,9 +1,12 @@
-// Signoff attachments: the files, tables and Task records a Signoff's own text links to, shown inside the Signoff under its text
-// (the way a report to read shows its text) instead of only as links to a new tab. References come from the rendered safe links
-// of the explanation and rationale alone (never an email body or a change preview), in order, once each, at most eight. Web
-// links stay links; pictures already shown inline are skipped. Each section reads on its own through the same owner routes the
-// standalone viewers use, and a failure stays inside its section. Every file, table and record value is untrusted text: it is
-// set with textContent, except a Markdown file's server HTML, which is rebuilt through the allowlist below (the file viewer's).
+// Signoff attachments: the files, tables and Task records a Signoff's own text links to, shown under its text as a row of
+// pills (icon, name, kind). References come from the rendered safe links of the explanation and rationale alone (never an
+// email body or a change preview), in order, once each, at most eight. Web links stay links; pictures already shown inline are
+// skipped. Nothing is read until a pill (or its link in the text) is clicked: the attachment then covers the right pane it
+// sits in (the Focus board, else the page) with its title, kind, an Open button and a minimize button, and reads its body
+// through the same owner routes the standalone viewers use; a failure stays inside the cover. Minimize or Escape goes back to
+// the Signoff and to the pill; reopening the pill keeps the body already read. One cover is open at a time. Every file, table
+// and record value is untrusted text: it is set with textContent, except a Markdown file's server HTML, which is rebuilt
+// through the allowlist below (the file viewer's).
 const SG_ATTACH_MAX = 8, SG_ATTACH_ROWS = 50;
 const SG_ATTACH_KIND = {file: 'File', table: 'Table', task: 'Record'};
 
@@ -97,7 +100,7 @@ function sgAttachTable(head, rows) {
   return wrap;
 }
 
-// ---- content per kind; each returns the nodes for the section body and sets its subtitle
+// ---- content per kind; each returns the nodes for the cover's body and sets its subtitle
 async function sgAttachFileBody(ref, section) {
   const meta = await sgAttachFile('metadata', ref.route.search);
   section.setSubtitle(typeof meta.name === 'string' && meta.name !== ref.label ? meta.name : '');
@@ -183,77 +186,93 @@ async function sgAttachOpen(ref, section) {
   fallback();
 }
 
-// One section per reference, each loading on its own. Returns its disposer.
-function sgAttachSection(ref) {
-  const section = sgAttachNode('section', 'sg-attachment');
+// The pill's icon and kind word: the chat's file glyphs and kinds for a file (by its path's extension), the chat's table and
+// Task glyphs for a table and a record. Icons are fixed markup; nothing from the reference reaches innerHTML.
+function sgAttachFace(ref) {
+  const svg = body => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  const icons = typeof CHAT_VIEW_ICONS === 'object' && CHAT_VIEW_ICONS ? CHAT_VIEW_ICONS : {};
+  if (ref.kind === 'table') return {icon: icons.table || '', kind: 'Table'};
+  if (ref.kind === 'task') return {icon: icons.task || '', kind: 'Record'};
+  const path = new URLSearchParams(ref.route.search).get('path') || '', name = path.split('/').pop() || ref.label;
+  const kind = typeof chatViewFileKind === 'function' ? chatViewFileKind(name) : ['file', 'File'];
+  const glyphs = typeof CHAT_VIEW_FILE_ICONS === 'object' && CHAT_VIEW_FILE_ICONS ? CHAT_VIEW_FILE_ICONS : null;
+  return {icon: glyphs ? svg(glyphs[kind[0]] || glyphs.file) : '', kind: kind[1]};
+}
+
+function sgAttachPill(ref) {
+  const face = sgAttachFace(ref), pill = sgAttachNode('button', 'sg-attachment-pill');
+  pill.type = 'button'; pill.dataset.sgAttachment = ref.href; pill.dataset.kind = ref.kind;
+  pill.setAttribute('aria-label', `Open ${face.kind}: ${ref.label}`); pill.setAttribute('aria-haspopup', 'dialog');
+  const icon = sgAttachNode('span', 'sg-attachment-pill-icon'); icon.setAttribute('aria-hidden', 'true'); icon.innerHTML = face.icon;
+  pill.append(icon, sgAttachNode('span', 'sg-attachment-pill-name', ref.label), sgAttachNode('span', 'sg-attachment-pill-kind', face.kind));
+  pill.title = ref.label;
+  pill.onclick = event => { event.stopPropagation(); sgAttachShow(ref, pill, face.kind); };
+  return pill;
+}
+
+// The cover for one reference, built on its first open: a header with its names, Open and minimize, and its body, which
+// is read now. A read that failed is read again on the next open; one that worked is kept.
+const SG_ATTACH_SHRINK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>';
+function sgAttachCover(ref, kind) {
+  const section = sgAttachNode('section', 'sg-attachment sg-attachment-full');
   section.dataset.sgAttachment = ref.href; section.dataset.kind = ref.kind; section.tabIndex = -1;
-  section.setAttribute('aria-label', `${SG_ATTACH_KIND[ref.kind]}: ${ref.label}`);
+  section.setAttribute('role', 'dialog'); section.setAttribute('aria-label', `${kind}: ${ref.label}`);
   const head = sgAttachNode('header', 'sg-attachment-head'), names = sgAttachNode('div', 'sg-attachment-names');
   const subtitle = sgAttachNode('small', 'sg-attachment-sub');
-  names.append(sgAttachNode('strong', 'sg-attachment-title', ref.label), sgAttachNode('span', 'sg-attachment-kind', SG_ATTACH_KIND[ref.kind]), subtitle);
+  names.append(sgAttachNode('strong', 'sg-attachment-title', ref.label), sgAttachNode('span', 'sg-attachment-kind', kind), subtitle);
   const open = sgAttachNode('button', 'sg-command sg-attachment-open', 'Open'); open.type = 'button';
-  open.setAttribute('aria-label', `Open ${ref.label}`);
-  const full = sgAttachNode('button', 'quiet sg-attachment-full-toggle'); full.type = 'button';
-  head.append(names, full, open);
+  open.setAttribute('aria-label', `Open ${ref.label} in its own viewer`);
+  const min = sgAttachNode('button', 'sg-attachment-min'); min.type = 'button'; min.innerHTML = SG_ATTACH_SHRINK;
+  min.setAttribute('aria-label', 'Minimize'); min.title = 'Minimize';
+  head.append(names, open, min);
   const body = sgAttachNode('div', 'sg-attachment-body');
   body.append(sgAttachNode('p', 'sg-notice', 'Loading…'));
   section.append(head, body);
   const control = {setSubtitle: text => { subtitle.textContent = text ? `· ${text}` : ''; }, setTall: () => body.classList.add('sg-attachment-body-pdf'),
-    open: () => sgAttachOpen(ref, control), record: null};
+    open: () => sgAttachOpen(ref, control), record: null, section, min, failed: false};
   open.onclick = event => { event.stopPropagation(); void control.open(); };
-  sgAttachFullView(section, full, ref.label);
   const reader = ref.kind === 'file' ? sgAttachFileBody : ref.kind === 'table' ? sgAttachTableBody : sgAttachTaskBody;
   const what = ref.kind === 'file' ? 'file' : ref.kind === 'table' ? 'table' : 'record';
-  Promise.resolve().then(() => reader(ref, control)).then(nodes => { if (section.isConnected || section.parentNode) body.replaceChildren(...nodes); },
-    error => { if (section.isConnected || section.parentNode) body.replaceChildren(sgAttachNode('p', 'sg-notice sg-attachment-error', sgAttachFailure(error, what))); });
-  return section;
+  Promise.resolve().then(() => reader(ref, control)).then(nodes => body.replaceChildren(...nodes),
+    error => { control.failed = true; body.replaceChildren(sgAttachNode('p', 'sg-notice sg-attachment-error', sgAttachFailure(error, what))); });
+  return control;
 }
 
-// "View in full": the attachment covers the whole right pane it sits in (the Focus board, else the page), showing only its
-// body and one minimize button in the top right corner. Escape or the button brings it back. The cover follows the pane's
-// size while open.
-const SG_ATTACH_EXPAND = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
-const SG_ATTACH_SHRINK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>';
-function sgAttachFullView(section, button, label) {
-  let observer = null;
-  const pane = () => section.closest('.agfocus') || section.closest('.tbody') || document.documentElement;
+// The open cover, if any: {close(refocus)}. It covers the pane its pill sits in and follows that pane's size while open.
+let sgAttachOpenCover = null;
+function sgAttachShow(ref, pill, kind) {
+  sgAttachOpenCover?.close(false);
+  if (!pill._sgCover || pill._sgCover.failed) pill._sgCover = sgAttachCover(ref, kind);
+  const {section, min} = pill._sgCover, host = pill.closest('.sg-attachments') || pill.parentNode;
+  const pane = () => pill.closest('.agfocus') || pill.closest('.tbody') || document.documentElement;
   const place = () => {
     const box = pane().getBoundingClientRect();
     Object.assign(section.style, {top: `${Math.max(0, box.top)}px`, left: `${Math.max(0, box.left)}px`,
       width: `${Math.min(box.width, innerWidth)}px`, height: `${Math.min(box.height, innerHeight - Math.max(0, box.top))}px`});
   };
-  const paint = on => {
-    button.innerHTML = on ? SG_ATTACH_SHRINK : SG_ATTACH_EXPAND;
-    const text = on ? 'Minimize' : `View ${label} in full`;
-    button.setAttribute('aria-label', text); button.title = on ? 'Minimize' : 'View in full';
-    button.setAttribute('aria-expanded', on ? 'true' : 'false');
-  };
-  const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); set(false); } };
-  function set(on) {
-    if (on === section.classList.contains('sg-attachment-full')) return;
-    section.classList.toggle('sg-attachment-full', on);
-    paint(on);
-    if (on) {
-      place();
-      observer = new ResizeObserver(place); observer.observe(pane());
-      addEventListener('resize', place); section.addEventListener('keydown', onKey);
-      section.focus({preventScroll: true});
-    } else {
-      observer?.disconnect(); observer = null;
-      removeEventListener('resize', place); section.removeEventListener('keydown', onKey);
-      for (const key of ['top', 'left', 'width', 'height']) section.style[key] = '';
-      button.focus({preventScroll: true});
-    }
-  }
-  paint(false);
-  button.onclick = event => { event.stopPropagation(); set(!section.classList.contains('sg-attachment-full')); };
-  // A Signoff that closes or rerenders takes its attachment out of the page; the pane watcher goes with it.
-  new MutationObserver((_, watcher) => { if (!section.isConnected && observer) { set(false); watcher.disconnect(); } })
-    .observe(document.body, {childList: true, subtree: true});
+  const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cover.close(true); } };
+  const resize = new ResizeObserver(place);
+  // A Signoff that closes or rerenders takes its pill out of the page; the cover goes with it.
+  const gone = new MutationObserver(() => { if (!pill.isConnected) cover.close(false); });
+  const cover = {close(refocus) {
+    if (sgAttachOpenCover !== cover) return;
+    sgAttachOpenCover = null;
+    resize.disconnect(); gone.disconnect();
+    removeEventListener('resize', place); section.removeEventListener('keydown', onKey);
+    section.remove();
+    if (refocus && pill.isConnected) pill.focus({preventScroll: true});
+  }};
+  sgAttachOpenCover = cover;
+  min.onclick = event => { event.stopPropagation(); cover.close(true); };
+  host.append(section);
+  place();
+  resize.observe(pane()); addEventListener('resize', place); section.addEventListener('keydown', onKey);
+  gone.observe(document.body, {childList: true, subtree: true});
+  section.focus({preventScroll: true});
 }
 
 // Mounts (or keeps) the attachments for a Signoff detail: `host` is its attachments area, `source` the rendered preview.
-// The same references keep their loaded sections; changed references replace them.
+// The same references keep their pills (and any body already read); changed references replace them.
 function sgAttachmentsMount(host, source) {
   if (!host) return;
   const refs = sgAttachmentRefs(source), key = refs.map(ref => ref.href).join('\n');
@@ -262,23 +281,22 @@ function sgAttachmentsMount(host, source) {
   host.replaceChildren();
   host.hidden = !refs.length;
   if (!refs.length) return;
-  host.append(sgAttachNode('h3', 'sg-attachments-heading', 'Attachments'), ...refs.map(sgAttachSection));
+  const row = sgAttachNode('div', 'sg-attachment-pills');
+  row.append(...refs.map(sgAttachPill));
+  host.append(sgAttachNode('h3', 'sg-attachments-heading', 'Attachments'), row);
 }
 function sgAttachmentsClear(host) { if (host) { host._sgAttachKey = ''; host.replaceChildren(); host.hidden = true; } }
 
-// A plain click on a reference in a Signoff's text goes to its attachment, not a new tab. Modified and middle clicks keep the
-// browser's default. It runs before safe-links' document capture, which stops the event from reaching anything below it.
+// A plain click on a reference in a Signoff's text opens its attachment, as its pill does, not a new tab. Modified and middle
+// clicks keep the browser's default. It runs before safe-links' document capture, which stops the event from reaching anything
+// below it.
 window.addEventListener('click', event => {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const link = event.target instanceof Element ? event.target.closest('.sg-detail a.safe-link') : null;
   if (!link || link.closest('.sg-attachments')) return;
   const href = link.getAttribute('href'), detail = link.closest('.sg-detail');
-  const target = href && [...detail.querySelectorAll('.sg-attachments [data-sg-attachment]')].find(node => node.dataset.sgAttachment === href);
-  if (!target) return;
+  const pill = href && [...detail.querySelectorAll('.sg-attachments button.sg-attachment-pill')].find(node => node.dataset.sgAttachment === href);
+  if (!pill) return;
   event.preventDefault();
-  const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-  target.scrollIntoView({behavior: reduce ? 'auto' : 'smooth', block: 'start'});
-  target.focus({preventScroll: true});
-  target.classList.remove('sg-attachment-flash'); void target.offsetWidth; target.classList.add('sg-attachment-flash');
-  clearTimeout(target._sgFlash); target._sgFlash = setTimeout(() => target.classList.remove('sg-attachment-flash'), 1600);
+  pill.click();
 }, true);

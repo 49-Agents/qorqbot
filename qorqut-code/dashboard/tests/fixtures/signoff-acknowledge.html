@@ -84,9 +84,9 @@ const row=id=>[...hosts.list.querySelectorAll('.sg-row')].find(node=>node.datase
     out.acknowledged=!!done && JSON.stringify(rows('toread'))==='["report"]' && !done.querySelector('[data-sg="respond"]')
       && /^Acknowledged /.test(done.querySelector('.sg-savedresponse').textContent) && !done.querySelector('.sg-comment') && comments.length===0;
     out.onePost=posts.length===1;
-    // An inline card sits in a conversation already: the button, no nested comment box.
-    out.inlineCard=q('card','[data-sg="respond"]')?.textContent==='Acknowledge' && q('card','.sg-chat-status')?.textContent===''
-      && !q('card','.sg-comment') && comments.length===0 && !!q('card','.sg-report .gc-heading');
+    // In a chat it is one row that opens Focus: no button of its own, no report text and no nested comment box.
+    out.inlineCard=q('card','.sg-chat-row-word')?.textContent==='Waiting' && !q('card','[data-sg]') && !q('card','.sg-report')
+      && !q('card','.sg-comment') && comments.length===0;
     views.list.dispose();out.disposed=comments.length===0;
   } catch(error) {out.error=error.stack;}
   document.getElementById('out').textContent=JSON.stringify(out);
