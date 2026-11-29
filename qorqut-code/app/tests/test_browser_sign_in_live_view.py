@@ -42,7 +42,8 @@ class LiveViewSignInTest(unittest.TestCase):
         self.paths = SimpleNamespace(runtime=self.root)
         self.managed = []
         manage = lambda *_args, **kwargs: self.managed.append(_args[1]["action"])
-        self.runtime = SimpleNamespace(browser_manager=SimpleNamespace(paths=self.paths, manage=manage), database=SimpleNamespace(read=Read))
+        self.runtime = SimpleNamespace(browser_manager=SimpleNamespace(paths=self.paths, manage=manage), database=SimpleNamespace(read=Read),
+                                       paths=self.paths)
         for name, port in PORTS.items():        # the Shared browser has its ownership record; the others must never be read
             directory = agent_browsers.agent_state(self.paths, name)
             directory.mkdir(parents=True)

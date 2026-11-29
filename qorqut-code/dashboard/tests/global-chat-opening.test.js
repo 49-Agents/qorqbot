@@ -2,6 +2,7 @@
 // node --test dashboard/tests/global-chat-opening.test.js
 // The owner's message to a sleeping or off agent: it is in the conversation at once, comes back to the composer when the open fails,
 // is never shown twice, and a file sent to a sleeping agent goes the same way (js/global-chat.js `opening`, `openingBubble`, `submit`).
+// A message to an open session is shown at once as well, from the outbox (tests/global-chat-outbox.test.js).
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -32,23 +33,26 @@ function chat({session = asleep, files = [], admit, binding = 'binding-9999', dr
   const entries = new Map();
   const view = {draft, getDraft: () => view.draft, setDraft: v => { view.draft = v; }, scrollToBottom() {}};
   const state = {composerScope: SCOPE, session};
+  const outboxStore = new Map();
   const make = new Function('GLOBAL_CHAT_OPENING', 'GLOBAL_CHAT_INFLIGHT', 'agentId', 'agentRuntime', 'session', 'composerScope', 'GLOBAL_CHAT_DRAFTS', 'view', 'live', 'coreData', 'api', 'stateUrl', 'reads',
-    'globalChatText', 'entries', 'GLOBAL_CHAT_INPUT_STATE',
-    `${stateSource.replace('const GLOBAL_CHAT_INPUT_STATE', 'const UNUSED')}; ${openingSource}; ${bubbleSource}; return {opening, openingBubble};`);
+    'globalChatText', 'entries', 'GLOBAL_CHAT_INPUT_STATE', 'GLOBAL_CHAT_OUTBOX', 'newRequestId', 'newestPosition',
+    `${stateSource.replace('const GLOBAL_CHAT_INPUT_STATE', 'const UNUSED')}; ${openingSource}; ${bubbleSource}; return {opening, outbox, openingBubble};`);
   const api = async (url, request) => {
     if (request?.method === 'POST') { calls.uploads.push({url, headers: request.headers}); return {data: {reference: '[file saved]'}}; }
     return {data: {session: {binding: binding ? {binding_id: binding} : null}}};
   };
   const states = new Function(`${stateSource}; return GLOBAL_CHAT_INPUT_STATE;`)();
-  const parts = make(opened, inflight, 'agent-1', agentRuntime, session, SCOPE, drafts, view, () => true, r => r.data, api, () => '/state', {signal: null}, globalChatText, entries, states);
+  let ids = 0;
+  const parts = make(opened, inflight, 'agent-1', agentRuntime, session, SCOPE, drafts, view, () => true, r => r.data, api, () => '/state', {signal: null}, globalChatText, entries, states,
+    outboxStore, () => `id-${++ids}`, () => 3);
   const names = ['composerScope', 'selectedFiles', 'canSend', 'session', 'slashCommands', 'commandCatalog', 'label', 'showBanner', 'GLOBAL_CHAT_SENDS', 'GLOBAL_CHAT_INFLIGHT',
     'GLOBAL_CHAT_DRAFTS', 'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_MAX', 'GLOBAL_CHAT_REFUSALS', 'liveBinding', 'newRequestId', 'newestPosition', 'api', 'base', 'coreData', 'admit',
-    'globalChatAccept', 'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening', 'agentRuntime'];
+    'globalChatAccept', 'live', 'view', 'takeInput', 'load', 'paintSession', 'refusalText', 'opening', 'agentRuntime', 'outbox'];
   const submit = new Function(...names, `${submitSource}; return submit;`)(SCOPE, () => fileStore.get(SCOPE) || [], () => true, session, slashCommands, () => [], 'Ada',
     t => calls.banners.push(t), sends, inflight, drafts, fileStore, 17000, new Set(['session_closed', 'open_timeout', 'driver_unavailable']), () => null, () => 'request-1', () => 3, api, '/chat', r => r.data,
     async (text, key, pin) => { calls.admitted.push([text, key, pin]); return admit(text, key, pin); },
-    (...a) => calls.accepted.push(a), () => true, view, () => {}, () => {}, () => {}, p => p.code, parts.opening, agentRuntime);
-  return {...parts, submit, calls, view, drafts, entries, sends, opened, state};
+    (...a) => calls.accepted.push(a), () => true, view, () => {}, () => {}, () => {}, p => p.code, parts.opening, agentRuntime, parts.outbox);
+  return {...parts, submit, calls, view, drafts, entries, sends, opened, state, outboxStore};
 }
 const later = () => new Promise(resolve => setImmediate(resolve));
 const ok = async () => ({input: {id: 'input-1', state: 'waiting', created_at: '2026-11-19T10:00:00Z'}});
@@ -160,7 +164,7 @@ test('the bubble is hidden the moment the transcript already holds the message, 
   release(); await sending;
 });
 
-test('a message to an open session shows no opening bubble and keeps its draft until it is accepted', async () => {
+test('a message to an open session opens nothing: it is shown at once from the outbox, the composer is emptied, and it leaves when accepted', async () => {
   const live = {...asleep, binding: {binding_id: 'binding-1', provider: 'claude', conversation_id: 'c'}, state: 'live', managed: {open: true, off: false, phase: 'idle'}};
   let release;
   const c = chat({session: live, admit: () => new Promise(resolve => { release = () => resolve(ok()); })});
@@ -168,7 +172,11 @@ test('a message to an open session shows no opening bubble and keeps its draft u
   await later();
   assert.equal(c.opened.size, 0);
   assert.deepEqual(c.openingBubble(), []);
+  assert.deepEqual(c.outbox.list().map(record => [record.text, record.state]), [['hello', 'submitting']]);
+  assert.equal(c.view.getDraft(), '');
   release(); await sending;
+  assert.deepEqual(c.outbox.list(), []);
+  assert.equal(c.calls.accepted.length, 1);
 });
 
 test('a file for a sleeping agent is uploaded without a binding, the session that came up is read, and the message is pinned to it', async () => {

@@ -166,7 +166,7 @@ class CommandTargetTest(unittest.TestCase):
         from types import SimpleNamespace
         from qorqut.browser.access import BrowserAccess
         access = BrowserAccess.__new__(BrowserAccess)
-        access.runtime = SimpleNamespace()
+        access.runtime = SimpleNamespace(paths=SimpleNamespace(runtime=Path("/no-runtime")))     # no take-over recorded there
         held, order = [], []
 
         @contextmanager

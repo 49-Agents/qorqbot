@@ -46,6 +46,25 @@
 .aglive-screen:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .aglive-tabs{height:30px;max-width:260px;padding:0 8px;font-size:12px;border:1px solid var(--line-2);background:var(--elevated);color:var(--fg);text-overflow:ellipsis}
 .aglive-tabs[hidden]{display:none}
+/* The stage takes the room the pane leaves and the picture is fitted into it whole (agliveFit), so no part of the page is ever
+   out of reach; the server sizes the page itself to the stage. */
+.aglive{width:100%;min-width:0}      /* never as wide as its picture: the picture is fitted to it */
+.aglive .aglive-stage{flex:1 1 0;min-height:240px;min-width:0;align-items:flex-start;overflow:hidden}
+.aglive .aglive-screen{max-width:none}
+.aglive-nav{display:inline-flex;align-items:center;gap:2px}
+.agbrowser-reconnect.aglive-control svg{width:16px;height:16px;flex:none}
+.aglive-take{height:30px;min-height:30px;margin:0 4px 0 0;padding:0 10px;font-size:12px;border:1px solid var(--line-2);border-radius:8px;background:transparent;color:var(--fg-2);cursor:pointer;white-space:nowrap}
+.aglive-take:hover{background:var(--hover);color:var(--fg)}
+.aglive-take[aria-pressed="true"]{border-color:var(--accent);color:var(--fg);background:color-mix(in srgb,var(--accent) 22%,transparent)}
+.aglive-banner,.aglive-error{flex:none;margin:0;font-size:12px;line-height:1.45}
+.aglive-banner{padding:6px 10px;border:1px solid var(--accent);border-radius:8px;background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--fg)}
+.aglive-banner[hidden],.aglive-error[hidden]{display:none}
+.aglive-taken .aglive-screen{box-shadow:0 0 0 2px var(--accent)}
+/* Full screen: the view covers the dashboard's window, the agents menu button included, and stays under its dialogs (.overlay,
+   300) and menus. That button floats at 1000, so while the view is full screen it goes under the view instead of over its
+   top-left corner (the body's aglive-full-open, set by setFull). */
+.aglive.aglive-full{position:fixed;inset:0;z-index:290;height:auto;min-height:0;margin:0;padding:10px 12px 12px;background:var(--bg);box-sizing:border-box}
+body.aglive-full-open .global-agents .agent-nav-trigger{z-index:280}
 
 /* Row: status, scope, title, drag/details/snooze controls. Tasks rhythm comes from .trow
    (css/tasks.css) and the shared column classes; only Focus-specific sizing is here. */
@@ -310,7 +329,6 @@
 .agfocus-signoff-open .agfocus-surface-title{display:none}
 .agfocus.agfocus-surface-open .agfocus-signoff-open .agfocus-close{padding:0 4px;border:0;background:transparent;color:var(--fg-2)}
 .agfocus.agfocus-surface-open .agfocus-signoff-open .agfocus-close:hover{background:transparent;color:var(--fg)}
-.agfocus-signoff-open:has(.sg-single) .agfocus-surface-body{overflow:hidden}
 
 .agfocus:not([data-attention-board]) .agfocus-dock:has(.rw-signoff-panel) .rw-body{border:0;border-radius:0;background:transparent}
 .agfocus .agfocus-dock:has(.rw-signoff-panel) .rw-head.rw-close-first .rw-close{padding:0 4px;background:transparent;color:var(--fg-2)}

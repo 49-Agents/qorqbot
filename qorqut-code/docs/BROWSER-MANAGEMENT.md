@@ -71,6 +71,11 @@ The first `ensure` creates the Shared browser, a **headless managed browser**:
   to tell the owner, `ensure` returns `google_chrome_needed`, Settings and a dashboard notice ask the owner to install
   Google Chrome, and the automatic setup loop looks for it every 10 seconds instead of every two minutes (a file
   lookup, no Chrome started, no growing wait) and creates the browser on the first pass that finds it. The choice is saved in the browser's ownership record;
+* Chrome's own leaked-password check turned off in the profile's preferences (`profile.password_manager_leak_detection`),
+  set by the supervisor before each start. When a password used to sign in is on Google's list of leaked passwords,
+  Chrome opens a "Change your password" dialog over the tab; a headless browser never draws it, nobody can close it, and
+  the tab then takes no input at all, the owner's clicks and keys in the live view and the agent's own. Qorqbot's
+  [saved sign-ins](#website-sign-in) do not use Chrome's password manager;
 * the user agent of a visible Chrome. Left alone, a headless Chrome writes `HeadlessChrome` where a visible one writes
   `Chrome`, and websites refuse it for that word: sign-up pages that turned this browser away on 2026-11-22 opened in the
   same browser without it. The supervisor asks the Chrome it is about to start for its version
@@ -137,17 +142,38 @@ The dashboard's Browser tab of a global agent shows that agent's managed browser
 
 | Route under `/api/root/agents/<agent UUID>/browser-live` | Does |
 | --- | --- |
-| `GET` | Lists the browser's open pages (`id`, `title`, `url`). |
-| `GET /stream?tab=<id>&width=<pixels>` | Server-sent events: `open` (the view's id), `tabs`, `frame` (a JPEG, its number `n` and the page's size in CSS pixels, at most 20 a second), `closed`, or `refused` (`code`, `message`) when the view could not be opened. `width` (optional) is how wide the dashboard draws the picture, in its screen's pixels: the JPEG is no wider. |
-| `POST /input` | `{"view": ..., "events": [...], "order": n}`: pointer, wheel, key and inserted-text events for that view's tab. `order` (optional) is the batch's place among the view's batches, from 1. |
-| `POST /received` | `{"view": ..., "picture": n, "width": pixels}`: the dashboard has received picture `n`; `width` (optional) is a new width to draw at. |
+| `GET` | Lists the browser's open pages (`id`, `title`, `url`, and `agent`: the name of the agent whose browser session uses the tab, when one does) and `control`: the owner's take-over, or `null`. |
+| `GET /stream?tab=<id>&width=<pixels>&page=<w>x<h>` | Server-sent events: `open` (the view's id), `tabs`, `frame` (a JPEG, its number `n` and the page's size in CSS pixels, at most 20 a second), `control` (the take-over began or ended), `closed`, or `refused` (`code`, `message`) when the view could not be opened. `width` (optional) is how wide the dashboard draws the picture, in its screen's pixels: the JPEG is no wider. `page` (optional) is the stage's size in CSS pixels: the page itself is given that size (see below). |
+| `POST /input` | `{"view": ..., "events": [...], "order": n}`: pointer, wheel, key and inserted-text events for that view's tab. `order` (optional) is the batch's place among the view's batches, from 1. Renews a take-over. |
+| `POST /received` | `{"view": ..., "picture": n, "width": pixels, "page": [w, h]}`: the dashboard has received picture `n`; `width` (optional) is a new width to draw at, `page` (optional) the stage's new size. |
+| `POST /navigate` | `{"tab": <id>, "action": "back" \| "forward" \| "reload"}`: the owner's Back, Forward or Reload of that tab. Answers `moved: false` at the end of the tab's history. |
+| `POST /close-tab` | `{"tab": <id>}`: closes the tab in Chrome itself (DevTools `Target.closeTarget`), not only the view of it. A tab that is not open is `not_found`. |
+| `POST /control` | `{"action": "take" \| "hand_back", "tab": <id>}` (`tab` optional): take the Shared browser over, or hand it back ([below](#the-owner-takes-over)). Answers `{"control": {...}}` or `{"control": null}`; both are idempotent. |
+
+A body that is not a JSON object is `invalid_request` (400); unknown or missing fields, an unknown `action` and a malformed tab
+id are `validation_error` (422). Every route is the installation owner's, from this dashboard only, as the first four.
 
 * It uses Chrome's DevTools port directly, never `agent-browser`: it opens no tab, holds no lock and does not pause the
   agent. The agent and the owner can act on the same page at the same time.
 * Chrome draws only the front tab, so opening a view brings its tab to the front. Other tabs keep working but run as
   background tabs.
-* The list shows every tab of the Shared browser, under every agent's Browser tab. The view does not know which tab
-  belongs to which agent.
+* The list shows every tab of the Shared browser, under every agent's Browser tab. A tab an agent's browser session is
+  bound to is named with that agent (`live.owners`: each session's folder is under `browser-turns/<agent>/` and
+  `agent-browser` records the session's tab in `<session>.target`, the file the idle-tab sweeper reads). A tab no session
+  holds (one the owner or a website opened) has no agent.
+* **The page fits the view.** When a view opens, and whenever its stage changes size (a pane dragged, the window resized, full
+  screen), the dashboard sends the stage's size and the server sizes the real window of that tab to it (DevTools
+  `Browser.getWindowForTarget` and `Browser.setWindowBounds`, which headless Chrome supports; the toolbar room a headless window
+  counts is added). The size is kept within 800x600 and 3840x2400 CSS pixels; the dashboard waits 0.3 s for a resize to settle.
+  A stage smaller than 800x600 gets the 800x600 page and the dashboard draws the picture smaller, fitted whole (as
+  `object-fit: contain`, never enlarged), so no part of the page is ever cut off; the pointer still maps to the page. The window
+  is shared by the tabs in it, so the agents' pages have that size too while the owner watches; when the last view of a window
+  closes, the window gets its earlier size back. A page whose viewport an agent overrode with `resize` keeps that size.
+* **Controls in the view's bar:** Back, Forward and Reload of the page (`/navigate`; the round-arrows button at the end only
+  reconnects the live view and does not reload the page), the tab picker, Take over / Hand back, Full screen, and Close tab,
+  which asks first and then closes the tab in Chrome (`/close-tab`); the view then shows another open tab, or that the browser
+  has none. Full screen covers the dashboard's whole window (a fixed layer, the same in the Mac app and a web browser, not the
+  browser's Fullscreen API); the same button or Escape (outside the picture) ends it.
 * A stream ends when its tab closes or the connection drops; the dashboard does not reconnect by itself.
 * The port is handed out only while the browser's supervisor reports `ready` (the exact supervised Chrome owns it); otherwise the
   route answers `browser_not_ready`. All four routes refuse a request that is not from this dashboard (`Sec-Fetch-Site` other
@@ -177,6 +203,32 @@ The dashboard's Browser tab of a global agent shows that agent's managed browser
   on an unloaded tab loads its page again without waiting for it, so the owner sees it load.
 * The live view is how the owner signs in to a website, on every computer ([website sign-in](#website-sign-in)).
 
+### The owner takes over
+
+Take over (in the view's bar, `POST /control`) stops the agents from acting in the Shared browser while the owner does
+something by hand, such as signing in or paying (`qorqut/browser/takeover.py`).
+
+* While it holds, an agent's browser command that acts on a page (navigation, clicks, typing, scrolling, tab changes, `eval`,
+  `wait`, `captcha`...) is refused before anything runs, with the error code `owner_in_control` (HTTP 422) and a message that
+  tells the agent not to retry and to wait for the owner or ask in chat. Commands that only read still run: `tab-list`, `read`,
+  `observe`, `snapshot`, `get`, `screenshot`, `console`, `find` with no action or with `text`, and `tab-reference`. A batch
+  (`commands`) with one acting command is refused whole, before its first command runs. The check is in `BrowserAccess`
+  (single, batch and delegated-turn commands), and it applies only when the target agent's saved browser is the Shared
+  browser (`agent_browsers.uses_shared`, the choice the target file is also held to); an agent on a browser of its own
+  and a managed desktop are not held.
+* Ordubashy's `website_sign_in` `open` (a new tab) and `sign_out` (deleting the site's cookies and storage), and the same
+  sign-out through `settings_set` `website_sign_out`, are refused the same way before anything reaches the browser;
+  `website_sign_in` `status` still answers. The owner's own sign-out in Settings is not held.
+* The state is `owner-control.json` in the Shared browser's state directory (`{"owner_control": true, "since", "tab",
+  "last_input"}`, mode 0600), so a restart of the service keeps it.
+* It ends when the owner presses Hand back, or by itself 30 minutes after the owner's last input in a live view (each
+  `/input` renews it, written at most every 30 s). Taking over again keeps its start; handing back twice is the same as once.
+* It holds commands that start after it, each command of a batch included (a batch stops at the first one held, with
+  `stopped.reason` `owner_in_control`, and reports what already ran). A command already running when the owner takes
+  over (at most 45 s) finishes; taking over does not wait for it.
+* The view shows a banner while it holds, in every open view; a view learns of a change made elsewhere within 2 s
+  (the stream's `control` event).
+
 ## Website sign-in
 
 `website_sign_in` (Ordubashy only, MCP) connects the owner's account on a website in the Shared browser, so every agent
@@ -205,6 +257,84 @@ the sites recorded for the browser.
   when the owner is done and cannot. A login that only has cookies that end with the browser session may therefore not survive
   a restart of that browser, as when an agent signs in itself on a server; the agent signs in again then. Not tested.
 * A repeated `open` for the same site opens another tab and lists the site once. Only Ordubashy may call the tool, as before.
+
+### Saved sign-ins
+
+The owner can save a website sign-in (site, username or email, password) in **Settings > Saved sign-ins**, and any agent
+with browser control then signs in to that site itself, without asking, and without the password ever reaching the agent.
+
+* **Store.** `qorqut/saved_sign_ins.py`: `<instance>/private/sign-ins/`, a 0700 folder, one 0600 JSON file per entry
+  `{version: 1, id, site, username, password, created_at, updated_at}`, under the owner-private file rules of
+  `private_files` (no symlinks, owner-only modes, a size bound on every read; an entry that fails any check is skipped and
+  counted as `unreadable`). `site` is a lowercase host without scheme, port, path or a leading `www.`; a pasted address is
+  reduced to its host. Username up to 320 characters, password up to 1024, each on one line. Nothing logs a value.
+* **Owner routes.** `GET /api/root/sign-ins` -> `{sign_ins: [{id, site, username, created_at, updated_at}], unreadable}`
+  (never a password); `POST /api/root/sign-ins` `{id?, site, username, password?}` adds an entry (password required) or
+  changes one (`id`; an empty or missing password keeps the saved one) and answers `{sign_in}` without the password;
+  `DELETE /api/root/sign-ins/<id>` -> `{deleted}`. Owner's dashboard only, like the neighbouring Settings routes: any
+  `Authorization` header and anyone but the installation owner are refused (403 `forbidden`); bad fields are 422
+  `validation_error` with `field_errors`; a body that is not an object is 400 `invalid_request`. One site and username is
+  saved once. Every reply is `Cache-Control: private, no-store`.
+* **`sign-in-list`** (a `browser_turn` command, alone, no arguments) answers `{"sign_ins": [{"site", "username"}], "next"}`:
+  the saved sites and usernames, never a password.
+* **`sign-in-fill <ref> username|password [username]`** (alone, as `command`; refused inside `commands`) puts the saved
+  value into the field `ref` of the caller's tab. The service runs `focus <ref>` with `agent-browser`, then connects to the
+  session's own tab over DevTools on the loopback port (the tab the session is bound to, as for `captcha`), and, holding the
+  session's command lock, makes an isolated world in the page (`Page.createIsolatedWorld`: the page's document with
+  JavaScript globals of its own, so the page's scripts cannot change what the check uses) and looks at the page's address
+  and focused field to choose the saved sign-in. Then one function, in one JavaScript task (`Runtime.callFunctionOn`, the
+  value passed as an argument, never written into the source), checks again and types: it fills only when the address is
+  https and its host is the saved site or a subdomain of it (`google.com` covers `accounts.google.com`, never
+  `evilgoogle.com` or `google.com.evil.com`; the rule of `saved_sign_ins.matches`), a password only into an enabled,
+  writable `input type=password`, and a username only into a text, email or telephone input of the page itself (not a
+  frame). It selects the field's text, types with `document.execCommand('insertText')` and answers only the field's new
+  length (never the value). No navigation can fall between the check and the typing: one that came earlier removes the
+  world, and the call fails without typing. The secret is on no command line, in no file but the store, on no standard
+  output or error, in no log line and in no reply. The reply is
+  `{"filled", "site", "username", "next"}`, or exit 1 with `{"reason"}`: not https, no saved sign-in for this site (a
+  mismatching site gives the same answer), several saved for the site (the usernames are named; send the username as the
+  last word), wrong kind of field, a field in a frame, a read-only field, a page that changed after the look, or a field
+  that kept only part of the value.
+* **No reply shows a saved password.** `BrowserAccess.worker`, which every agent browser call passes through (native and
+  delegated, MCP and HTTP), reads the store once per call (`saved_sign_ins.redactor`) and replaces every saved password of
+  4 characters or more, as typed and as JSON escapes it, with `[saved password hidden]` in the reply: `stdout` and
+  `stderr` of a command and of each batch result (before they are cut to size), a delegated turn's outcome (before it is
+  stored), an artifact's text (before it is paged) and an error's message. Image data passes unchanged. A store that
+  cannot be read refuses the reply. So `get value`, `eval` or `read` on a filled password field shows the marker, and
+  the agents' instructions say a password field cannot be read back.
+* **Claude Code agents are blocked from opening the store.** `bootstrap/preparation.py` (`sign_in_store_guard`) adds
+  `Read(//<store>/**)`, `Edit(//<store>/**)` and `Bash(*private/sign-ins*)` to the `permissions.deny` of both Claude Code
+  settings files every agent gets (`.claude/settings.local.json` and `.qorqut/claude-launch-settings.json`, the
+  `bypassPermissions` launch file), and the store to Codex's `filesystem` deny list beside `.runtime`. Claude Code
+  enforces deny rules in `bypassPermissions` mode as well. Codex binds its deny list only in its scoped permission mode:
+  in Full Access (the default) Codex has no filesystem rules at all, so nothing but the instructions keeps it away.
+* **What it does not stop.** Agents run as the same computer user, so file modes keep the passwords from other users,
+  not from software running as the owner. The Claude Code Bash rule matches the command's text, so a shell command that
+  reaches the folder without naming it (`cd private; cat sign-ins/*`, a glob, a variable, a script) passes it, and Codex in
+  Full Access (its default) has no filesystem rules at all: an agent with full computer access could still read the file.
+  The reply redaction matches the password however a reply wrote it as long as its letters and digits are kept: JSON,
+  HTML and URL encoding, stacked any number of times, change only the other characters, so the password's runs of
+  letters and digits are matched in order with each other character allowed to be any short run of escapes. Text that
+  differs from a saved password only in its symbols is hidden too. Not caught: page script that changes the letters or
+  digits (reversed, base64, upper case) or wraps one encoding inside a different one (an HTML entity then URL-encoded),
+  a password with fewer than four ASCII letters and digits (mostly non-Latin letters, say) read back in an encoding
+  its listed forms do not have, and rare escapes of the symbols before its first or after its last letter or digit
+  (CSS or octal escapes, entities without a semicolon). A password ending in a backslash read back inside two levels
+  of JSON leaves that reply unparseable, though hidden, and neither is a screenshot of a field that shows its text. The agents' instructions forbid all
+  of these.
+* **Matching in Settings.** Each row says "Fills on <site> and its subdomains". The add form says to save `google.com`
+  for Gmail or Google, and when the site typed is one whose sign-in page is elsewhere (`gmail.com`, `googlemail.com`,
+  `mail.google.com`, `youtube.com`) it says that Google's sign-in page is `accounts.google.com` and offers a button that
+  puts `google.com` in the field; what the owner typed is never changed without that click.
+
+### Passkeys and security keys
+
+An agent cannot use a passkey or security key: it lives on the owner's device. When a site asks for one (Google: "Use your
+passkey to confirm it's really you"), the browser skill tells the agent not to wait on that screen but to choose "Try another
+way" (or the site's equivalent) and to prefer, in order: the password (`sign-in-fill` when saved), a code sent to the owner's
+phone or email (asked for in Chat), and a "Yes, it's me" prompt the owner approves on their phone. Only when the site offers
+nothing else does the agent ask the owner to take over the tab in the live view (`tab-reference` and a browser-action
+Signoff).
 
 ## Qorqbot's own Chrome
 

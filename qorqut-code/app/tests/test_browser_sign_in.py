@@ -99,7 +99,10 @@ class AgentToolTest(unittest.TestCase):
                 return SimpleNamespace()
             def __exit__(self, *_):
                 return False
-        self.runtime = SimpleNamespace(database=SimpleNamespace(read=Read))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.paths = SimpleNamespace(runtime=Path(folder.name).resolve())
+        self.runtime = SimpleNamespace(database=SimpleNamespace(read=Read), paths=self.paths)
         patcher = mock.patch("qorqut.management.identity.configured_ordubashy", return_value="ordubashy")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -122,7 +125,7 @@ class AgentToolTest(unittest.TestCase):
 
     def test_a_screen_does_not_stop_or_pause_the_browser(self):
         manage = mock.Mock()
-        runtime = SimpleNamespace(database=self.runtime.database, browser_manager=SimpleNamespace(manage=manage))
+        runtime = SimpleNamespace(database=self.runtime.database, paths=self.paths, browser_manager=SimpleNamespace(manage=manage))
         with mock.patch.object(sys, "platform", "darwin"), mock.patch.dict(os.environ, {"DISPLAY": ":0"}), \
                 mock.patch("qorqut.browser.live.shared_port", return_value=20400), \
                 mock.patch.object(sign_in, "_open_tab", return_value="tab") as open_tab, \
@@ -153,8 +156,44 @@ class AgentToolTest(unittest.TestCase):
             self.assertEqual(sign_in.agent_call(self.runtime, "ordubashy", {"action": "status"}), {"sites": []})
         accounts.assert_called_once_with(self.runtime)
         with mock.patch.object(sign_in, "sign_out") as out:
-            sign_in.agent_call(self.runtime, "ordubashy", {"action": "sign_out", "site": "slack.com"})
+            sign_in.agent_call(self.runtime, "ordubashy", {"action": "sign_out", "site": "https://www.slack.com/x"})
         out.assert_called_once_with(self.runtime, "slack.com")
+
+    def test_while_the_owner_has_taken_over_open_and_sign_out_are_refused_before_the_browser_is_reached(self):
+        from qorqut.browser import takeover
+        takeover.take(self.paths, "TAB")
+        with mock.patch("qorqut.browser.live.shared_port") as port, mock.patch.object(sign_in, "_open_tab") as open_tab, \
+                mock.patch.object(sign_in, "_record_site") as record, mock.patch.object(sign_in, "_cookies") as cookies, \
+                mock.patch.object(sign_in, "_cdp") as cdp, mock.patch.object(sign_in, "_write_sites") as write_sites:
+            for arguments, said in (({"action": "open", "site": "slack.com"}, "not opened"),
+                                    ({"action": "sign_out", "site": "slack.com"}, "nothing was signed out")):
+                with self.subTest(arguments["action"]), self.assertRaises(DomainError) as caught:
+                    sign_in.agent_call(self.runtime, "ordubashy", arguments)
+                self.assertEqual(caught.exception.code, takeover.CODE)
+                self.assertIn(said, caught.exception.message)
+                self.assertIn("Do not retry", caught.exception.message)
+            with self.assertRaises(DomainError) as caught:
+                sign_in.agent_sign_out(self.runtime, "slack.com")          # settings_set website_sign_out
+            self.assertEqual(caught.exception.code, takeover.CODE)
+            for touched in (port, open_tab, record, cookies, cdp, write_sites):
+                touched.assert_not_called()
+            with mock.patch.object(sign_in, "accounts", return_value={"sites": []}):
+                self.assertEqual(sign_in.agent_call(self.runtime, "ordubashy", {"action": "status"}), {"sites": []})
+        takeover.hand_back(self.paths)
+        with mock.patch.object(sign_in, "open_in_live_view", return_value={"where": "live_view"}) as live_view, \
+                mock.patch.object(sign_in, "sign_out", return_value={"sites": []}) as out:
+            sign_in.agent_call(self.runtime, "ordubashy", {"action": "open", "site": "slack.com"})
+            sign_in.agent_call(self.runtime, "ordubashy", {"action": "sign_out", "site": "slack.com"})
+        live_view.assert_called_once()
+        out.assert_called_once_with(self.runtime, "slack.com")
+
+    def test_an_expired_take_over_holds_nothing(self):
+        from qorqut.browser import takeover
+        import time
+        takeover.take(self.paths, "TAB", now=time.time() - takeover.EXPIRY - 1)
+        with mock.patch.object(sign_in, "open_in_live_view", return_value={"where": "live_view"}) as live_view:
+            sign_in.agent_call(self.runtime, "ordubashy", {"action": "open", "site": "slack.com"})
+        live_view.assert_called_once()
 
 
 class GuardTest(unittest.TestCase):

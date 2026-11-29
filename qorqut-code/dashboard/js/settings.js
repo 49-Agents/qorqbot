@@ -8,6 +8,7 @@ const envCurrent = p => envView === p && p.pane.isConnected && envScope() === p.
 // have every section; a project has only its environment overrides.
 const SETTINGS_SECTIONS = [
   {id: 'connections', title: 'Connections', icon: 'M9 2v5M15 2v5M6 7h12v4a6 6 0 0 1-12 0ZM12 17v5'},
+  {id: 'sign-ins', title: 'Saved sign-ins', icon: 'M15 7a4 4 0 1 1-3.9 4.9L3 20v-3h3v-3h3l1.1-1.1A4 4 0 0 1 15 7ZM16 10h.01'},
   {id: 'agents', title: 'Model/Provider', icon: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6'},
   {id: 'appearance', title: 'Appearance', icon: 'M12 3a9 9 0 1 0 0 18ZM12 3a9 9 0 0 1 0 18'},
   {id: 'notifications', title: 'Notifications', icon: 'M8 15v-3c0-2 1-2 1-5a3 3 0 1 1 6 0c0 3 1 3 1 5v3M5 15h14l2 4H3ZM5 22h14'},
@@ -47,6 +48,7 @@ async function renderSettings(c) {
   const look = appearance.get(), alerts = desktopNotify.prefs();
   const body = {
     connections: `<div class="st-block" data-search="connections browser websites extensions openrouter voice input microphone treg whatsapp" data-connectors-slot></div>`,
+    'sign-ins': settingsGroup('Saved sign-ins', '<div data-saved-sign-ins></div>', 'saved sign-ins passwords logins accounts websites username email'),
     agents: `${global ? settingsGroup('Agent sessions', '<div class="st-rows" data-agent-mode></div>') : ''}
       ${settingsGroup('Clients', `<div class="st-rows" data-agent-clients></div>${global ? '<div class="st-rows" data-agent-extras></div>' : ''}`)}
       <div class="record-section" data-search="agents model provider account switch client effort claude codex"><div class="record-section-head"><h4>Client, model and effort</h4></div>
@@ -80,7 +82,7 @@ async function renderSettings(c) {
     about: settingsGroup('About', '<div class="st-rows" data-about><p class="st-help">Loading…</p></div>') +
       settingsGroup('Privacy', `<p class="st-label">Private by design. Your work stays on this computer.</p>
         <p class="st-help">Qorqbot’s servers know only your sign-in email, whether you use it for personal or work, and a daily check that it is running. Never your conversations, files, records or what your agents do.</p>
-        <ul class="st-help"><li>You sign in on each service’s own page, or give Ordubashy the password when it asks so it can sign in for you. Qorqbot has no password store and its servers never see your passwords; website sessions stay in your agents’ private browsers on this computer.</li>
+        <ul class="st-help"><li>You sign in on each service’s own page, save a sign-in under Saved sign-ins for the agents to use, or give Ordubashy the password when it asks so it can sign in for you. Saved passwords stay on this computer in a file only your user account can read. Agents never receive a password: Qorqbot types it into the page itself and hides it in the text agents read back, which keeps it out of their replies and transcripts. This is not a hard wall: an agent that set out to get it could still see it, for example in a screenshot of the field or, for agents with full computer access such as Codex in Full Access mode, by opening the file. Claude Code agents are blocked from opening it in the usual ways. Qorqbot’s servers never see your passwords; website sessions stay in your agents’ private browsers on this computer.</li>
           <li>Every connection is optional, and you can turn it off at any time.</li>
           <li>What you ask your agents goes to Claude or Codex under your own account, the same as when you use them directly.</li></ul>`,
         'privacy data collect tracking passwords private local'),
@@ -207,6 +209,7 @@ async function renderSettings(c) {
   if (global) {
     connectorsPanel.mount(pane.querySelector('[data-connectors-slot]'), {compact: true, rows: true});
     paintAgentMode(pane); paintAgentClients(pane); void paintAgentOptions(pane); void paintAbout(pane);
+    savedSignIns.mount(pane.querySelector('[data-saved-sign-ins]'), {toast, onChange: () => pane.dispatchEvent(new Event('settings-painted'))});
   }
   pane.querySelector("#envsave").onclick = () => saveEnv(p);
   pane.querySelector("#envadd").onclick = () => {

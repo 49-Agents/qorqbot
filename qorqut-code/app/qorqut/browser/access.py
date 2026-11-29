@@ -23,6 +23,13 @@ from .turns import BrowserTurnQueue
 OWN = "own"
 # Written or touched by every command for its own bookkeeping; never a result of the command.
 _BOOKKEEPING_FILES = frozenset({"command.lock", "agent-browser.json"})
+# Binary image data in a reply: not text, so never matched against a saved password (a short one could occur in it by
+# chance and corrupt the image).
+_BINARY_FIELDS = ("content_base64", "_mcp_images")
+
+
+def _same(value):
+    return value
 
 # Several commands in one call. An MCP request lives 60 s on the agent's side: the stdio bridge gives each request one
 # RETRY_WINDOW and each HTTP request one HTTP_REQUEST_TIMEOUT, both 60 s (qorqut/bootstrap/mcp_reconnect.py; the CLIs' own
@@ -127,14 +134,14 @@ class BrowserAccess:
             raise DomainError(error.code, "The Shared browser is not usable for that worker now. Run agent_browser_manage with "
                               "action ensure or repair, then try again.") from None
 
-    def _native(self, actor, action, body, browser_key, handle):
+    def _native(self, actor, action, body, browser_key, handle, redact=_same):
         """Configured browsers are lease-free: no turn, lease, fence or durable intent gates a call."""
         if not isinstance(handle, str) or not re.fullmatch(r"b[a-f0-9]{12}", handle):
             raise DomainError("forbidden", "Browser handle is unavailable for this caller")
         if action == "command":
-            return self._native_command(actor, body, browser_key, handle)
+            return self._native_command(actor, body, browser_key, handle, redact)
         if action == "artifact":
-            return self._read_artifact(actor.principal.id, handle, body)
+            return self._read_artifact(actor.principal.id, handle, body, redact)
         if action == "acquire":
             owner = self._browser_owner(actor, browser_key)
             with self._selected_worker(actor, owner):
@@ -142,18 +149,19 @@ class BrowserAccess:
             return {"status": "owning", "handle": handle}
         return {"status": "released" if action == "release" else "owning"}
 
-    def _native_command(self, actor, body, browser_key, handle):
+    def _native_command(self, actor, body, browser_key, handle, redact=_same):
         from qorqut.bootstrap import browser
         command, commands = body.get("command"), body.get("commands")
         if commands is not None:
             if command is not None:
                 raise DomainError("validation_error", "Give command or commands, not both")
-            return self._native_batch(actor, body, browser_key, handle, commands)
+            return self._native_batch(actor, body, browser_key, handle, commands, redact)
         if command is None:
             raise DomainError("validation_error", "Give command (one command) or commands (1 to %d commands in one call)" % _BATCH_LIMIT)
         if not isinstance(command, list) or not command or any(not isinstance(item, str) for item in command):
             raise DomainError("validation_error", "command must be a non-empty list of strings")
         run = self._runner(actor, command)
+        self._owner_gate(browser_key, [command])
         workspace = self._artifact_root(actor.principal.id, handle)
         owner = self._browser_owner(actor, browser_key)
         before = self._artifact_state(workspace)
@@ -170,6 +178,7 @@ class BrowserAccess:
             raise DomainError("browser_timeout", _TIMEOUT_MESSAGE) from None
         except browser.BrowserError as exc:
             raise DomainError("browser_failed", str(exc)) from None
+        stdout, errors = redact(stdout), redact(errors)
         result = {"exit_code": code, "stdout": stdout[-65_536:], "stderr": errors[-16_384:],
                   "artifacts": self._artifact_handles(workspace, actor.principal.id, handle, before)}
         action_id = body.get("action_id") or body.get("idempotency_key")
@@ -177,7 +186,7 @@ class BrowserAccess:
             result["action"] = {"action_id": action_id, "state": "succeeded" if code == 0 else "failed"}
         return {key: value for key, value in result.items() if value or key in {"exit_code", "stdout"}}
 
-    def _native_batch(self, actor, body, browser_key, handle, commands):
+    def _native_batch(self, actor, body, browser_key, handle, commands, redact=_same):
         """Several commands in one call, in order, under one use lock and one target read, so a switch between the own and
         a Shared browser cannot fall between them. The run stops at the first command that exits non-zero, times out or
         fails, or when the next one could end past the request's time. A timeout is reported, not raised: the agent has to
@@ -189,16 +198,19 @@ class BrowserAccess:
             raise DomainError("validation_error", "commands must be a list of 1 to %d commands, each a non-empty list of strings"
                               % _BATCH_LIMIT)
         # Every command is checked before the first one runs: a refused tenth must not leave nine half-done steps.
-        from . import captcha, tab_reference
+        from . import captcha, sign_in_fill, tab_reference
         for index, command in enumerate(commands):
             if captcha.is_command(command):
                 raise DomainError("validation_error", f"commands[{index}]: captcha goes in a call of its own, as command.")
+            if command and command[0] in sign_in_fill.COMMANDS:
+                raise DomainError("validation_error", f"commands[{index}]: {command[0]} goes in a call of its own, as command.")
             if tab_reference.is_command(command):
                 raise DomainError("validation_error", f"commands[{index}]: tab-reference goes in a call of its own, as command.")
             try:
                 browser.validate_arguments(command)
             except browser.BrowserError as exc:
                 raise DomainError("validation_error", f"commands[{index}]: {exc}") from exc
+        self._owner_gate(browser_key, commands)
         workspace = self._artifact_root(actor.principal.id, handle)
         owner = self._browser_owner(actor, browser_key)
         before = self._artifact_state(workspace)
@@ -216,6 +228,15 @@ class BrowserAccess:
                                        "message": "Stopped before command %d: the request's time is nearly used up. "
                                                   "Send the commands that were not run in a new call." % index}
                             break
+                        if index:
+                            # The owner may have taken over while earlier commands ran: each later one is held too,
+                            # and what already ran is still reported.
+                            try:
+                                self._owner_gate(browser_key, [command])
+                            except DomainError as exc:
+                                stopped = {"index": index, "reason": exc.code, "not_run": len(commands) - index,
+                                           "message": exc.message}
+                                break
                         try:
                             code, stdout, errors = browser.run(workspace, command, target=runtime_target,
                                                                instance=target["instance"], capture=True,
@@ -240,6 +261,7 @@ class BrowserAccess:
                                        "message": f"Command {index} failed unexpectedly ({type(exc).__name__}); it may or "
                                                   "may not have reached the page. Look at the page before repeating it."}
                             break
+                        stdout, errors = redact(stdout), redact(errors)
                         # The start of the output is kept: read, observe and snapshot put the address, title and first
                         # refs there, and a reply cut at its head cannot be used.
                         limit = min(_STDOUT_PER_COMMAND, _STDOUT_PER_BATCH - kept)
@@ -276,12 +298,14 @@ class BrowserAccess:
         return result
 
     def _runner(self, actor, command):
-        """What runs a checked command: ``agent-browser`` for a page command, the server itself for ``captcha`` and
-        ``tab-reference``."""
+        """What runs a checked command: ``agent-browser`` for a page command, the server itself for ``captcha``,
+        ``tab-reference``, ``sign-in-list`` and ``sign-in-fill``."""
         from qorqut.bootstrap import browser
-        from . import captcha, tab_reference
+        from . import captcha, sign_in_fill, tab_reference
         if captcha.is_command(command):
             return captcha.runner(self.runtime, actor.principal.id)
+        if sign_in_fill.is_command(command):
+            return sign_in_fill.runner(self.runtime)
         if tab_reference.is_command(command):
             return tab_reference.runner()
         try:
@@ -392,7 +416,26 @@ class BrowserAccess:
         return target is not None and browser_id == target
 
     def worker(self, actor, action, body, *, handle=None):
-        """Assignment-bound browser operations over the authenticated MCP connection."""
+        """Every agent browser call, native or delegated, MCP or HTTP, ends here, so this is where a saved password is
+        taken out of what goes back (``saved_sign_ins.redactor``): the reply, a batch's results, a delegated turn's
+        outcome, an artifact's text and an error's message. The store is read once per call. Images pass unchanged."""
+        from qorqut import saved_sign_ins
+        redact = saved_sign_ins.redactor(self.runtime.paths.instance_root)
+        try:
+            value = self._worker(actor, action, body, handle=handle, redact=redact)
+        except DomainError as error:
+            message = redact(error.message)
+            if message == error.message:
+                raise
+            raise DomainError(error.code, message, retryable=error.retryable) from None
+        if not isinstance(value, dict):
+            return redact(value)
+        images = {key: value[key] for key in _BINARY_FIELDS if key in value}
+        return {**redact({key: item for key, item in value.items() if key not in images}), **images}
+
+    def _worker(self, actor, action, body, *, handle=None, redact=_same):
+        """Assignment-bound browser operations over the authenticated MCP connection. ``redact`` is applied to command
+        output and artifact text before either is cut to size, so a password across a cut is hidden too."""
         assignment_id = actor.delegation_assignment_id
         generation = actor.delegation_generation
         native = assignment_id is None
@@ -423,7 +466,7 @@ class BrowserAccess:
                 except (ValueError, TypeError, AttributeError):
                     raise DomainError("validation_error", "consumer_id must be a UUID") from None
                 handle = self.native_handle(actor.principal.id, consumer, selected)
-            receipt = self._native(actor, action, body, browser_key, handle)
+            receipt = self._native(actor, action, body, browser_key, handle, redact)
             return receipt if browser_id is None or action != "acquire" else {**receipt, "browser_id": browser_id}
         else:
             with self.runtime.database.read() as uow:
@@ -495,13 +538,26 @@ class BrowserAccess:
                         lease_id=lease_id, action_id=body.get("action_id"), outcome=outcome)}
                 self.turns._owned(uow, turn_id, parent_principal_id=actor.principal.id,
                     requester_id=requester, generation=generation, lease_id=lease_id)
-                return self._read_artifact(assignment_id, turn_id, body)
+                return self._read_artifact(assignment_id, turn_id, body, redact)
         if action == "command":
             token = body.get("turn_token")
             if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token):
                 raise DomainError("forbidden", "Browser turn token is invalid")
             return self._turn_command(actor, body, turn_id=turn_id, lease_id=lease_id, requester=requester,
-                generation=generation, browser_key=browser_key, owner_id=assignment_id)
+                generation=generation, browser_key=browser_key, owner_id=assignment_id, redact=redact)
+
+    def _owner_gate(self, browser_key, commands):
+        """While the owner has taken over the Shared browser (``takeover``), a command that acts on a page of it is refused
+        before anything runs; one that only reads goes on. The take-over is of the Shared browser only: an agent whose
+        configured browser is its own (``agent_browsers.uses_shared`` is false) and a managed desktop are not held by it.
+        The agent's saved choice is what ``_shared_target`` later requires its target to agree with, so a command that
+        passes here as not-Shared cannot then run in the Shared browser."""
+        if not browser_key.startswith("configured:"):
+            return
+        from . import takeover
+        from .agent_browsers import uses_shared
+        if uses_shared(self.runtime.paths, browser_key.split(":", 1)[1]):
+            takeover.refuse_unless_free(self.runtime.paths, commands)
 
     @contextmanager
     def _managed_use(self, browser_key):
@@ -519,7 +575,8 @@ class BrowserAccess:
         with self._managed_use(browser_key):
             return self._leased_command(actor, body, browser_key=browser_key, **kwargs)
 
-    def _leased_command(self, actor, body, *, turn_id, lease_id, requester, generation, browser_key, owner_id):
+    def _leased_command(self, actor, body, *, turn_id, lease_id, requester, generation, browser_key, owner_id,
+                        redact=_same):
         """One leased command with a durable intent; never retried after an uncertain outcome."""
         command = body.get("command")
         action_id = body.get("action_id") or body.get("idempotency_key")
@@ -530,6 +587,7 @@ class BrowserAccess:
         if not isinstance(command, list) or not command or any(not isinstance(item, str) for item in command):
             raise DomainError("validation_error", "command must be a non-empty list of strings")
         run = self._runner(actor, command)
+        self._owner_gate(browser_key, [command])
         with self.runtime.database.transaction(operation="browser.turn.intent") as uow:
             intent, fresh = self.turns.begin_action(uow, turn_id, parent_principal_id=actor.principal.id,
                 requester_id=requester, generation=generation, lease_id=lease_id,
@@ -545,6 +603,8 @@ class BrowserAccess:
             code, stdout, errors = run(workspace, command, target=(target["cdp_endpoint"],
                 browser.runtime_executable(target["runtime_dir"])), instance=target["instance"], capture=True,
                         pinned=bool(target.get("shared")))
+            # Hidden before the outcome is stored, so the durable record never holds a saved password either.
+            stdout, errors = redact(stdout), redact(errors)
             outcome_state = "succeeded" if code == 0 else "failed"
             outcome = {"exit_code": code, "stdout": stdout[-65_536:], "stderr": errors[-16_384:]}
             with self.runtime.database.transaction(operation="browser.turn.settle") as uow:
@@ -567,12 +627,12 @@ class BrowserAccess:
                 try:
                     settled = self.turns.settle_action(uow, turn_id, parent_principal_id=actor.principal.id,
                         requester_id=requester, generation=generation, lease_id=lease_id, action_id=action_id,
-                        state="uncertain", outcome={"error": str(exc)[:1000]}, error=str(exc)[:1000])
+                        state="uncertain", outcome={"error": redact(str(exc))[:1000]}, error=redact(str(exc))[:1000])
                 except DomainError:
                     settled = {"action_id": action_id, "state": "pending", "reconcile_required": True}
             return {"action": settled, "outcome": "uncertain"}
 
-    def _read_artifact(self, owner_id, turn_id, body):
+    def _read_artifact(self, owner_id, turn_id, body, redact=_same):
         handle = body.get("artifact_handle")
         artifact, relative = self._artifact_path(owner_id, turn_id, handle)
         offset = body.get("offset", 0)
@@ -592,7 +652,9 @@ class BrowserAccess:
                     "_mcp_images": [{"data": encoded, "mime_type": mime_type}]}
         if size > 32 * 1024 * 1024:
             raise DomainError("artifact_too_large", "Text artifact exceeds the safe delivery limit")
-        content = artifact.read_bytes().decode("utf-8", errors="replace")
+        # Hidden in the whole text before a page of it is taken, so a password across a page boundary is hidden too;
+        # offsets count in the hidden text.
+        content = redact(artifact.read_bytes().decode("utf-8", errors="replace"))
         page = content[offset:offset + limit]
         next_offset = offset + len(page) if offset + len(page) < len(content) else None
         return {"artifact_handle": handle, "artifact_path": relative, "mime_type": "text/plain",

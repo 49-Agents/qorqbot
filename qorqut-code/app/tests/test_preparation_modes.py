@@ -21,6 +21,9 @@ from unittest import mock
 from qorqut.bootstrap import preparation
 from qorqut.managed_runtime import mode
 
+# The deny rules every agent's Claude settings carry for the saved sign-ins under an instance root.
+SIGN_IN_GUARD = lambda root: [f"Read(/{root}/private/sign-ins/**)", f"Edit(/{root}/private/sign-ins/**)",
+                              "Bash(*private/sign-ins*)"]
 SHELL_FILES = (".qorqut/agent-shell.bash", ".qorqut/zsh/.zshenv", ".qorqut/zsh/.zshrc")
 
 
@@ -33,7 +36,8 @@ class Fixture(unittest.TestCase):
         self.workspace = self.root / "operations" / "agents" / "worker one"
         for folder in (self.runtime, self.workspace):
             folder.mkdir(parents=True)
-        self.paths = SimpleNamespace(runtime=self.runtime, context=self.root / "context", operations=self.root / "operations")
+        self.paths = SimpleNamespace(runtime=self.runtime, context=self.root / "context", operations=self.root / "operations",
+                                     instance_root=self.root)
         self.connection = sqlite3.connect(":memory:")
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("CREATE TABLE projects (id TEXT, slug TEXT, archived_at TEXT)")
@@ -155,13 +159,32 @@ class TerminalProjection(Fixture):
     def test_every_agent_is_denied_what_no_agent_works_with_and_ordubashy_three_tools_more(self):
         name = ".qorqut/claude-launch-settings.json"
         everyone = ["AskUserQuestion", "Workflow", "Agent(claude)", "Agent(Explore)", "Agent(Plan)", "Agent(statusline-setup)"]
+        store = SIGN_IN_GUARD(self.root)
         self.assertEqual(json.loads(self.build(False).files[name])["permissions"],
-                         {"defaultMode": "bypassPermissions", "deny": everyone})
+                         {"defaultMode": "bypassPermissions", "deny": [*everyone, *store]})
         self.data["role"] = {"id": "ordubashy"}
         with mock.patch("qorqut.management.identity.configured_ordubashy", lambda uow: "agent-1"):
             for terminal in (False, True):
                 self.assertEqual(json.loads(self.build(terminal).files[name])["permissions"], {
-                    "defaultMode": "bypassPermissions", "deny": [*everyone, "ListAgents", "ReportFindings", "ScheduleWakeup"]})
+                    "defaultMode": "bypassPermissions",
+                    "deny": [*everyone, "ListAgents", "ReportFindings", "ScheduleWakeup", *store]})
+
+    def test_the_saved_sign_ins_are_denied_to_claude_in_both_settings_files_and_to_codex(self):
+        store = self.root / "private" / "sign-ins"
+        projection = self.build(False)
+        for name in (".qorqut/claude-launch-settings.json", ".claude/settings.local.json"):
+            with self.subTest(name):
+                deny = json.loads(projection.files[name])["permissions"]["deny"]
+                self.assertIn(f"Read(/{store}/**)", deny)
+                self.assertIn(f"Edit(/{store}/**)", deny)
+                self.assertIn("Bash(*private/sign-ins*)", deny)
+        # Codex binds a deny rule only in its scoped mode; Full Access (the default) has no filesystem rules at all.
+        with mock.patch.object(mode, "current", return_value=mode.MANAGED):
+            scoped = preparation.build_projection(self.resolver, self.config, registration_id="reg-1",
+                                                  endpoint="http://127.0.0.1:1096", interpreter=sys.executable,
+                                                  codex_permission_mode="scoped")
+        self.assertIn(f'"{store}" = "deny"', scoped.files[".codex/config.toml"].decode())
+        self.assertIn(f'"{self.runtime}" = "deny"', scoped.files[".codex/config.toml"].decode())
 
     def test_the_launch_settings_switch_claude_codes_own_memory_off(self):
         settings = json.loads(self.build(False).files[".qorqut/claude-launch-settings.json"])

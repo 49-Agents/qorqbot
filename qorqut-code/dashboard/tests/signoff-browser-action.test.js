@@ -245,3 +245,27 @@ browserTest('Could not do it answers not_done with the note; a closed or missing
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+browserTest('a dialog the pop-up opens (the live view asking before it closes a tab) shows above it and takes the clicks', async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable, args: ['--allow-file-access-from-files']});
+  try {
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}}), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await openFixture(page);
+    await page.evaluate(() => openItem('browser'));
+    await page.waitForSelector('.sg-row[data-id="browser"] .sg-actions [data-answer]:not([disabled])');
+    await page.click('.sg-row[data-id="browser"] button.sg-browser-open');
+    await page.waitForSelector('.sg-browser-popup .aglive');
+    // As taskConfirm opens it: stacked on the open dialog.
+    await page.evaluate(() => { window.asked = modal({title: 'Close this tab?', stack: true, width: 440, body: '<p>Close it?</p>',
+      actions: [{label: 'Close tab', onClick: () => { window.answered = true; }}]}); });
+    const state = await page.evaluate(() => {
+      const [popup, ask] = [...document.querySelectorAll('.overlay')];
+      const box = ask.querySelector('.modal').getBoundingClientRect();
+      const at = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      return {popup: getComputedStyle(popup).zIndex, ask: getComputedStyle(ask).zIndex, onTop: !!at?.closest('.modal')?.textContent.includes('Close it?')};
+    });
+    assert.deepEqual(state, {popup: '10100', ask: '10110', onTop: true});
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

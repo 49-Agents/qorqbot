@@ -31,8 +31,12 @@ MANAGED_INPUT_SQL = """s.category='input_request' AND s.state='pending'
 FIRST_CONVERSATION = ("FIRST CONVERSATION: the owner has just installed Qorqbot and has never written to you. Unless you "
                       "have already welcomed them in this conversation, make your next reply the welcome that the get-set-up "
                       "skill describes, not a status report.")
-FIRST_MESSAGE = ("FIRST MESSAGE: the owner has now sent you their first message. Unless a get-set-up run already exists, "
-                 "start the get-set-up workflow now as the get-set-up skill describes, without asking whether they want it.")
+# The owner should hear back at once: the set-up takes about ten tool calls before its form is shown, and text written between tool
+# calls is not a Chat message, so the first answer is shown with ``request_user_input`` before any of that work.
+FIRST_MESSAGE = ("FIRST MESSAGE: the owner has now sent you their first message. Answer them first: before any other work, show a "
+                 "short, natural reply to what they wrote with request_user_input (the message only, no references). Then, unless "
+                 "a get-set-up run already exists, start the get-set-up workflow as the get-set-up skill describes, without asking "
+                 "whether they want it.")
 
 
 class ManagementService:

@@ -120,7 +120,7 @@ button.gchat-file-card:hover { background:color-mix(in srgb, var(--file-color) 9
 .gchat-state { font-size: 11px; color: var(--fg-2); }
 .gchat-time { padding:0 12px; font-size:10px; line-height:1.4; color:var(--fg-2); font-variant-numeric:tabular-nums; }
 .gchat-agent .gchat-time { padding-left:0; }
-.gchat-state[data-state="failed"], .gchat-state[data-state="uncertain"], .gchat-state[data-state="undelivered"] { color: var(--danger); }
+.gchat-state[data-state="failed"], .gchat-state[data-state="uncertain"], .gchat-state[data-state="undelivered"], .gchat-state[data-state="unsent"] { color: var(--danger); }
 .gchat-pending .gchat-state { max-width: 100%; }
 .gchat-pending[data-state="waiting"] .gchat-body, .gchat-pending[data-state="submitting"] .gchat-body { opacity: .7; }
 .gchat-pending-list { padding-left: 32px; display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }

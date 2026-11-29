@@ -158,6 +158,9 @@ class SettingsToolsTests(unittest.TestCase):
         with patch("qorqut.browser.sign_in.sign_out", return_value={"sites": []}) as sign_out:
             self.change("website_sign_out", {"site": "example.com"})
         sign_out.assert_called_once_with(self.runtime, "example.com")
+        with patch("qorqut.browser.sign_in.agent_sign_out", return_value={"sites": []}) as agent_sign_out:
+            self.change("website_sign_out", {"site": "example.com"})       # the coordinator's sign-out, held by a take-over
+        agent_sign_out.assert_called_once_with(self.runtime, "example.com")
         with patch("qorqut.browser.setup.ensure_all", return_value={"state": "healthy", "ready": True, "agents": [1]}) as retry:
             self.assertEqual(self.change("agent_browser", {"action": "retry"})["result"]["state"], "healthy")
         retry.assert_called_once_with(self.runtime)

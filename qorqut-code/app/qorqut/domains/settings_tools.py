@@ -319,7 +319,7 @@ class SettingsTools:
 
     def _set_website_sign_out(self, owner, value):
         from qorqut.browser import sign_in
-        return sign_in.sign_out(self.runtime, value["site"])
+        return sign_in.agent_sign_out(self.runtime, value["site"])     # the coordinator's call, held by a take-over
 
     def _set_agent_browser(self, owner, value):
         from qorqut.browser import setup

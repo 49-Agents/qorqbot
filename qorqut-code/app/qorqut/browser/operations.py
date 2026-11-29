@@ -39,8 +39,10 @@ def register_browser_operation(runtime):
                         "description": "One command, each word its own item. Commands: read, observe, snapshot, get, click, dblclick, "
                                        "fill, type, press, hover, focus, check, uncheck, select, upload, drag, find, scroll, wait, "
                                        "goto, go-back, go-forward, reload, tab-list, tab-new, tab-select, tab-close, frame, eval, "
-                                       "screenshot, pdf, console, resize, dialog-accept, dialog-dismiss, captcha, tab-reference. The browser skill "
-                                       "gives their arguments."},
+                                       "screenshot, pdf, console, resize, dialog-accept, dialog-dismiss, captcha, tab-reference, sign-in-list, sign-in-fill. "
+                                       "sign-in-list names the sites and usernames the owner saved in Settings; sign-in-fill <ref> "
+                                       "username|password [username] types a saved one into a field of a matching https page "
+                                       "without showing you the password. The browser skill gives their arguments."},
             "commands": {"type": ["array", "null"], "minItems": 1, "maxItems": 10,
                          "items": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "maxLength": 2000}},
                          # A plain string, not a tool-instructions key: the wording ships with the code that enforces it.
@@ -101,8 +103,10 @@ def register_agent_browser_management(runtime):
     }, version=1, effect_kind="records", supports_signoff=False, scope_kinds=frozenset({"global"}),
         exposure=frozenset({"mcp"}), global_capability="read_global_context", resolve_namespace=resolve_namespace,
         description="Connect the owner's account on a website through the agent browser (Ordubashy only). Use this when the owner "
-                    "asks to connect a site such as Slack, or when work needs their account there. Start here, not with browser_turn or "
-                    "another browser tool. First say in Chat exactly which "
+                    "asks to connect a site such as Slack, or when work needs their account there. First run the browser_turn command "
+                    "sign-in-list: when the owner saved a sign-in for the site in Settings, open its sign-in page in your own tab and "
+                    "sign in with sign-in-fill (username, then password); you never see the password and do not ask the owner. "
+                    "Otherwise start here, not with another browser tool. First say in Chat exactly which "
                     "website you are opening, then call open: the site's sign-in page opens in the Shared browser and nothing is paused. "
                     "Tell the owner to open the Browser tab the reply names in the dashboard and sign in there themselves, then wait "
                     "until they say it is done, then open the site and check. Only if the owner cannot use the live view, ask for the "

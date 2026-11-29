@@ -12,10 +12,18 @@ const GLOBAL_CHAT_SENDS = new Map();            // scope -> {text, key, pin}: th
 const GLOBAL_CHAT_INFLIGHT = new Map();         // scope -> {text, promise} of a send still waiting for its response
 const GLOBAL_CHAT_RESENDS = new Map();          // undelivered input id -> {key, pin}: identity of an explicit resend
 const GLOBAL_CHAT_OPENING = new Map();          // agent id -> {text, at, position}: a message (or file) that is opening a closed session, shown at once as a pending bubble
+// agent id -> the owner's messages on their way that open nothing: the session is open (ready, working, or still binding), or the
+// message waits for the one that opens it. [{id, scope, text, send, at, position, state, attempt}]. Each is in the conversation
+// at once as a pending bubble and is replaced by the accepted bubble in the same repaint; one whose outcome is unknown stays, marked,
+// with Retry (the same request and key, so never a second message) and Edit (`outbox`), until the server lists an input with that
+// request's key. Text never hides one: the owner may send the same words twice.
+const GLOBAL_CHAT_OUTBOX = new Map();
 const GLOBAL_CHAT_HIDDEN = new Set();           // settled inputs the owner dismissed or already resent
 // A session that was just opened writes the owner's line to the transcript about 0.1 s before the input record is stamped, so an echo up to this
 // much older than the receipt still belongs to it (the same slack the opening bubble uses).
 const GLOBAL_CHAT_ECHO_SLACK = 2000;
+// How long a message just typed into a ready session shows the working dots before the session reports its turn (`paint`).
+const GLOBAL_CHAT_EXPECT_MS = 10000;
 // scope -> {records, consumed}: owner messages accepted by the backend whose transcript entry has not been seen yet. Browser-only and
 // presentation-only: a record keeps the sent text visible until its exact native user entry arrives, and never touches receipts.
 const GLOBAL_CHAT_ACCEPTED = new Map();
@@ -116,6 +124,7 @@ const GLOBAL_CHAT_INPUT_LABEL = {inbox_nudge: 'Inbox nudge', bootstrap_recovery:
 const GLOBAL_CHAT_INPUT_STATE = {
   waiting: 'Waiting',
   submitting: 'Sending…',
+  unsent: 'Couldn’t send',
   uncertain: 'Delivery unconfirmed',
   submitted: 'Sent',
   failed: 'Not delivered',
@@ -201,7 +210,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   let stream = null, retryTimer = null, retryDelay = 1000, readTimer = null, streamDown = false, parked = false, parkTimer = null;
   let disposed = false, loading = false, again = false, generation = 0, finished = false, reading = 0;
   let bannerText = '', reconnecting = false, olderBusy = false, view = null;
-  let contextStatus = null, timelineBlock = null;
+  let contextStatus = null, timelineBlock = null, expectTimer = null;
   let pairedHost = null, pairedConversation = null, pairedGeneration = 0;
   // A thread can take over this Chat area under a small header whose "Chat" button returns here.
   let takeover = null;   // {node, dead}
@@ -262,6 +271,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   const visibilityObserver = new MutationObserver(scheduleRead);
   visibilityObserver.observe(document.body, {attributes:true, childList:true, subtree:true, attributeFilter:['inert','hidden','aria-hidden']});
   cleanups.push(() => visibilityObserver.disconnect());
+  cleanups.push(() => clearTimeout(expectTimer));
 
   // ---- normalization: the transcript entries and the application inputs not yet confirmed by the transcript
   // The list is the transcript; entries are keyed by their stable id and ordered by archive position.
@@ -369,7 +379,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     // A verified notice entry already is its input's receipt: never show the same input a second time.
     const noticeIds = new Set([...entries.values()].map(entry => entry.system?.input_id).filter(Boolean));
     shownInputs = inputs.filter(item => inputVisible(item, noticeIds)).sort((a, b) => a.sequence - b.sequence);
-    const local = [...acceptedBubbles(new Set(shownInputs.map(item => item.id))), ...openingBubble()];
+    const local = [...acceptedBubbles(new Set(shownInputs.map(item => item.id))), ...openingBubble(), ...outboxBubbles()];
     hasLocal = local.length > 0;
     const server = presentReceipts();
     return local.length ? [...server.map((model, i) => ({sequence: shownInputs[i].sequence, model})), ...local].sort((a, b) => a.sequence - b.sequence).map(row => row.model) : server;
@@ -426,6 +436,27 @@ function mountGlobalChat(pane, agent, options = {}) {
     if (echoed) return [];
     return [{sequence: Number.MAX_SAFE_INTEGER, model: {key: `opening-${agentId}`, speaker: 'user', state: 'submitting', stateLabel: GLOBAL_CHAT_INPUT_STATE.submitting,
       inputType: 'chat', resendable: false, collapsedSource: null, text: held.text, actions: []}}];
+  }
+  // The owner's messages on their way to an open session (`outbox`), in the order they were sent, after everything the server holds.
+  // One is hidden only by its identity, never by its text: once the server lists an input carrying this request's own key
+  // (`idempotency_key`), that receipt, and then the transcript entry, show the message instead, so nothing shows twice. The same words
+  // sent again, or an earlier message that starts with them, are other messages and never hide it. One of an unknown outcome offers
+  // Retry (the same request) and Edit (the text back in the composer).
+  function outboxBubbles() {
+    const opened = `${agentId}\nmanaged`;
+    const records = outbox.list().filter(record => record.scope === composerScope || record.scope === opened);
+    const shown = records.filter(record => {
+      const key = record.attempt?.key;
+      const listed = !!key && inputs.some(item => ownerChat(item) && item.idempotency_key === key);
+      if (listed) outbox.end(record);
+      return !listed;
+    });
+    return shown.map(record => {
+      const failed = record.state === 'unsent';
+      return {sequence: Number.MAX_SAFE_INTEGER, model: {key: record.id, speaker: 'user', state: record.state, stateLabel: GLOBAL_CHAT_INPUT_STATE[record.state],
+        inputType: 'chat', resendable: false, collapsedSource: null, text: record.text,
+        actions: failed ? [{key: 'retry', label: 'Retry', disabled: !canSend(), title: `${label} isn’t available right now.`}, {key: 'edit', label: 'Edit'}] : []}};
+    });
   }
   function presentReceipts() {
     return shownInputs.map(item => {
@@ -524,15 +555,26 @@ function mountGlobalChat(pane, agent, options = {}) {
   // One repaint: the native status line, then every presentation field the view displays. `patch` adds fields such as the entries.
   function paint(patch = {}, scroll = 'preserve') {
     if (disposed) return;
+    // The bubbles first: what they hold decides whether the conversation is empty, so a message that starts the session says
+    // "Starting <agent>…" on the session line from the moment it is sent (`hasLocal`, `emptyState`).
+    const pending = presentInputs();
     const summary = sessionSummary(), working = summary.key === 'working' && !streamDown && !finished;
     const terminal = typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session);
+    // A message to a ready session is on its way, waits to be typed, or was typed a moment ago: the dots show at once, before the
+    // session reports the turn. A typed one counts only briefly (`GLOBAL_CHAT_EXPECT_MS`), so a turn that never starts leaves no dots.
+    const accepted = heldAccepted()?.records || [], now = Date.now();
+    const typedLately = accepted.filter(record => record.state === 'submitted' && now - record.createdAt < GLOBAL_CHAT_EXPECT_MS);
+    const expecting = summary.key === 'live' && !terminal && !finished && viewingLive() && (outbox.list().some(record => record.state === 'submitting')
+      || accepted.some(record => record.state === 'waiting' || record.state === 'submitting') || typedLately.length > 0);
+    clearTimeout(expectTimer);
+    if (expecting && typedLately.length) expectTimer = setTimeout(paintSession, Math.max(...typedLately.map(record => record.createdAt + GLOBAL_CHAT_EXPECT_MS - now)) + 50);
     sessionLine.dataset.state = streamDown && summary.key === 'working' ? 'live' : summary.key;
     sessionLine.classList.toggle('gchat-session-working', working);
     // An empty conversation already shows the same direction in the middle of the pane.
     const hint = emptyState();
     sessionText.textContent = finished ? 'This chat is no longer available.' : terminal ? agentTerminalView.sessionLineText(summary, hint) : sessionLineText(summary, hint);
     // The activity line (Stop, what the agent is doing) already shows the dots while it is there.
-    workingTag.hidden = !working || !!agentRuntime.activity(session).text;
+    workingTag.hidden = !(working || expecting) || !!agentRuntime.activity(session).text;
     contextStatus?.show();
     // The question card and the activity line take room from the message list. Whether the owner was at the end of it is read before
     // they appear, so the list stays at its end (the last message is never under the card) and a list scrolled up stays where it is.
@@ -546,7 +588,6 @@ function mountGlobalChat(pane, agent, options = {}) {
     const starting = !terminal && agentRuntime.closed(session) && (GLOBAL_CHAT_OPENING.has(agentId) || GLOBAL_CHAT_INFLIGHT.has(composerScope));
     const unavailable = () => terminal ? agentTerminalView.unavailableText(session, label, {finished, paired: !!pairedHost})
       : agentRuntime.unavailableText(session, label, {finished, paired: !!pairedHost, opening: starting});
-    const pending = presentInputs();
     view.render({
       ...patch, pending,
       composer: {inputDisabled: !enabled, sendDisabled: !enabled || sending, filesDisabled: !enabled || sending,
@@ -644,11 +685,12 @@ function mountGlobalChat(pane, agent, options = {}) {
       if (view.getDraft() === text) view.setDraft('');
       return record;
     },
-    // Nothing the owner typed is lost: the text returns to the composer (ahead of anything typed meanwhile).
-    restore(scope, text) {
+    // Nothing the owner typed is lost: the text returns to the composer (ahead of anything typed meanwhile, or after it with `after`:
+    // a message that waited for another one comes back behind it).
+    restore(scope, text, after = false) {
       const target = live() && composerScope ? composerScope : scope;
       const now = live() && composerScope === target ? view.getDraft() : GLOBAL_CHAT_DRAFTS.get(target) || '';
-      const draft = !now.trim() ? text : now.includes(text) ? now : `${text}\n${now}`;
+      const draft = !now.trim() ? text : now.includes(text) ? now : after ? `${now}\n${text}` : `${text}\n${now}`;
       GLOBAL_CHAT_DRAFTS.set(target, draft);
       if (live() && composerScope === target) view.setDraft(draft);
     },
@@ -656,6 +698,30 @@ function mountGlobalChat(pane, agent, options = {}) {
     // A file opened the session: the message that follows names the binding that came up, as a message to an open session does.
     async pin() {
       try { return coreData(await api(stateUrl(), {signal: reads.signal})).session?.binding?.binding_id || null; } catch (_) { return null; }
+    },
+  };
+  // A message that opens nothing is shown the same way at once (`outboxBubbles`): the composer is emptied, and the bubble is replaced
+  // by the accepted one, or comes back to the composer on a refusal, or stays marked with Retry when the outcome is unknown.
+  const outbox = {
+    list: () => GLOBAL_CHAT_OUTBOX.get(agentId) || [],
+    // `attempt`: the frozen request a Retry sends again (its key, pin and files); null for a message still waiting for the opening one.
+    start(scope, text, attempt, files = attempt?.files || []) {
+      const names = files.map(item => item.file.name).join(', ');
+      const record = {id: `outbox-${newRequestId()}`, scope, text: text.trim() ? text : names, send: text,
+        at: Date.now(), position: attempt?.position ?? newestPosition(), state: 'submitting', attempt};
+      GLOBAL_CHAT_OUTBOX.set(agentId, [...outbox.list(), record]);
+      if (scope && GLOBAL_CHAT_DRAFTS.get(scope) === text) GLOBAL_CHAT_DRAFTS.delete(scope);
+      if (live() && composerScope === scope && view.getDraft() === text) view.setDraft('');
+      return record;
+    },
+    end(record) {
+      const rest = outbox.list().filter(item => item !== record);
+      if (rest.length) GLOBAL_CHAT_OUTBOX.set(agentId, rest); else GLOBAL_CHAT_OUTBOX.delete(agentId);
+    },
+    // The request may or may not have arrived: the message stays in the conversation, marked, until the owner retries or edits it.
+    unsent(record) {
+      record.state = 'unsent';
+      if (!outbox.list().includes(record)) GLOBAL_CHAT_OUTBOX.set(agentId, [...outbox.list(), record]);
     },
   };
   let freshChoice = null;
@@ -688,35 +754,45 @@ function mountGlobalChat(pane, agent, options = {}) {
     paintInputs();
     if (followed) view.scrollToBottom();
   }
+  // Returns whether the message went on its way (false: nothing was sent and nothing changed, e.g. the composer cannot send now).
   async function submit(text) {
     const mine = composerScope;
     const files = [...selectedFiles()], fileKey = files.map(file => file.key).join(',');
-    if (!mine || !text.trim() && !files.length || !canSend() || opening.busy(mine) || opening.holds()) return;
+    if (!mine || !text.trim() && !files.length || !canSend() || opening.busy(mine) || opening.holds()) return false;
     // The session runs but the message that opened it is not confirmed yet: this one is sent after it, never before it, and only when it
-    // went through (a failed open puts its text back in the composer ahead of this one, and the owner sends them again).
+    // went through (a failed open puts its text back in the composer, and this one after it, and the owner sends them again). It is
+    // in the conversation at once all the same.
     const earlier = opening.after();
     if (earlier) {
+      const shown = outbox.start(mine, text, null, files);
       const waiting = {text, promise: Promise.resolve(earlier.promise).then(() => earlier.sent === true)};
       GLOBAL_CHAT_INFLIGHT.set(mine, waiting);
       paintSession();
       const sent = await waiting.promise;
       if (GLOBAL_CHAT_INFLIGHT.get(mine) === waiting) GLOBAL_CHAT_INFLIGHT.delete(mine);
-      if (!live()) return;
-      paintSession();
-      if (sent) await submit(text);
-      return;
+      outbox.end(shown);
+      if (!sent || !live() || !(await submit(text))) opening.restore(mine, text, true);
+      if (live()) paintSession();
+      return true;
     }
     // A known slash command is judged for the session it is sent to, before anything is uploaded or sent. A shared Codex server
     // cannot run it: the draft and attachments stay as they are and the owner is told where it runs (the backend refuses it too).
     const slash = slashCommands.command(commandCatalog() || [], text);
     const refusal = slashCommands.refusal(session, slash, label);
-    if (refusal) { showBanner(refusal); return; }
+    if (refusal) { showBanner(refusal); return false; }
     // A retry of the same text reuses its key and its original binding pin, so a lost response can never become a second
     // message or move to another session. Only a deliberate new send takes the binding observed now.
     let attempt = GLOBAL_CHAT_SENDS.get(mine);
     if (!attempt || attempt.text !== text || attempt.fileKey !== fileKey) attempt = {text, fileKey, files, key: newRequestId(), pin: liveBinding()?.binding_id ?? null, position: newestPosition()};
     GLOBAL_CHAT_SENDS.set(mine, attempt);
+    await deliver(mine, text, attempt, slash);
+    return true;
+  }
+  // Sends one frozen request (`attempt`) and shows it at once: as the opening bubble when it opens the session, else in the outbox.
+  // `submit` and a Retry both come here; `slash` is the known command the text is, or null.
+  async function deliver(mine, text, attempt, slash) {
     const opened = opening.start(text, attempt);
+    const shown = opened ? null : outbox.start(mine, text, attempt);
     // Recorded before the request starts, so a request that ends at once (nothing awaited) also clears it.
     const flight = {text, opening: !!opened};
     GLOBAL_CHAT_INFLIGHT.set(mine, flight);
@@ -749,7 +825,9 @@ function mountGlobalChat(pane, agent, options = {}) {
         }
         const result = await admit(payload, attempt.key, attempt.pin);
         if (opened) opened.sent = true;
+        // The accepted bubble takes the pending one's place in the same repaint.
         globalChatAccept(mine, payload, result.input, attempt.position, !!slash);
+        if (shown) outbox.end(shown);
         if (typeof agentTerminalView !== 'undefined') agentTerminalView.finishInTerminal(slash, text, session, label, options.openTerminal, toast);
         // A first message opens the conversation, so the composer may have moved to its scope meanwhile: the bubble follows it.
         if (composerScope && composerScope !== mine) globalChatAccept(composerScope, payload, result.input, attempt.position, !!slash);
@@ -762,7 +840,13 @@ function mountGlobalChat(pane, agent, options = {}) {
         takeInput(result.input);
         if (live()) { view.scrollToBottom(); void load(); }
       } catch (problem) {
-        if (opened) opening.restore(mine, text);
+        // A refusal stores nothing, so the text goes back to the composer, and so does a file or length problem found here. Any other
+        // failure leaves the outcome unknown: the message stays in the conversation, marked, and Retry sends the same request.
+        const definite = GLOBAL_CHAT_REFUSALS.has(problem.code) || !!problem.attachment;
+        if (definite) {
+          if (shown) outbox.end(shown);
+          opening.restore(mine, text);
+        } else outbox.unsent(shown || outbox.start(mine, text, attempt));
         // A refusal stores nothing, so its request is dropped; except one that is only "not yet" (``keepAttempt``, set by ``admit``: the
         // session is still starting, or the host is busy): that request keeps its key, so the retry is the same message, never a
         // second one and never a second open.
@@ -780,8 +864,25 @@ function mountGlobalChat(pane, agent, options = {}) {
     flight.promise = run;
     if (opened) opened.promise = run;
     paintSession();
-    if (opened && live()) view.scrollToBottom();
+    if (live()) view.scrollToBottom();
     await run;
+  }
+  // Retry: the same request (key, pin and files) again, so a message that did arrive is never sent twice. Edit: the text goes back to
+  // the composer (ahead of anything typed meanwhile) and the marked message leaves the conversation.
+  async function retryUnsent(id) {
+    const record = outbox.list().find(item => item.id === id);
+    if (!record || record.state !== 'unsent' || !record.attempt || record.scope !== composerScope || !canSend() || opening.busy(record.scope) || opening.holds()) return;
+    outbox.end(record);
+    GLOBAL_CHAT_SENDS.set(record.scope, record.attempt);
+    showBanner('');
+    await deliver(record.scope, record.send, record.attempt, slashCommands.command(commandCatalog() || [], record.send));
+  }
+  function editUnsent(id) {
+    const record = outbox.list().find(item => item.id === id);
+    if (!record || record.state !== 'unsent') return;
+    outbox.end(record);
+    opening.restore(record.scope, record.send);
+    showBanner(''); paintSession();
   }
   // A definitely undelivered input is resent only when the owner asks; the new send has its own key, stable across a retry.
   async function resendInput(id) {
@@ -840,6 +941,8 @@ function mountGlobalChat(pane, agent, options = {}) {
     onPendingAction: (action, id) => {
       if (action === 'resend') void resendInput(id);
       else if (action === 'dismiss') { GLOBAL_CHAT_HIDDEN.add(id); paintInputs(); }
+      else if (action === 'retry') void retryUnsent(id);
+      else if (action === 'edit') editUnsent(id);
     },
   });
   // A new mount shows the agent's unsent draft at once; the conversation it is bound to follows with the first state (`bindComposer`).
