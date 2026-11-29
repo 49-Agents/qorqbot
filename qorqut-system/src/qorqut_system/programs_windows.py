@@ -65,15 +65,16 @@ def write_launcher(path, parts, *, mode=None, forward_arguments=False, header=""
                    keep_unchanged=False) -> None:
     """Write a launcher beside its name through a private file, then give it the name.
 
-    Windows has no permission bits to set, so ``mode`` is accepted and unused: the file is created by the layer's private
-    file operation, which admits this user only, and the folder must already be private. ``keep_unchanged`` leaves a
-    launcher that already holds this text as it is."""
+    Windows has no permission bits to set, so ``mode`` is accepted and unused: the file is written through the layer's
+    exclusive create, which gives it an access list that admits this user only. The folder is not required to be
+    private, only to be one this user may write in, which is the condition the Unix half meets when it creates the same
+    file. ``keep_unchanged`` leaves a launcher that already holds this text as it is."""
     path = Path(path)
     text = launcher_text(parts, forward_arguments=forward_arguments, header=header, quoted=quoted)
     if keep_unchanged and _is_current(path, text):
         return
     temporary = path.with_name(path.name + "." + str(os.getpid()) + ".tmp")
-    private_files.write_private_file(path.parent, temporary.name, text.encode("utf-8"))
+    private_files.create_entry(path.parent, temporary.name, text.encode("utf-8"))
     try:
         os.replace(temporary, path)
     except BaseException:
