@@ -123,7 +123,9 @@ class CalendarOperations:
         if not path.exists():
             return {}
         try:
-            if not private_files.is_private(path.stat()):
+            # A link at the name is followed, as reading the file follows it; the file it reaches is what is checked.
+            resolved = Path(os.path.realpath(path))
+            if not private_files.is_private(private_files.stat_entry(resolved.parent, resolved.name)):
                 raise ValueError("permissions")
             value = json.loads(path.read_text())
             if not isinstance(value, dict) or not isinstance(value.get("connections", {}), dict):
