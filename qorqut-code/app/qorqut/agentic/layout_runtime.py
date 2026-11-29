@@ -339,7 +339,8 @@ def _offline_reader(store):
     path = Path(store.state_dir)
     if not path.is_absolute() or '..' in path.parts:
         raise _conflict('Unsafe offline runtime path')
-    directory = private_files.open_folder('/', follow_link=True)                 # the filesystem root is never a link
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').)
+    directory = private_files.open_folder(path.anchor, follow_link=True)
     db = None
     conn = None
     parents = []
@@ -376,7 +377,8 @@ def _offline_reader(store):
         finally:
             if identity(os.fstat(db)) != before['state.sqlite3'] or any(state(name) != value for name, value in before.items()):
                 raise _conflict('Offline runtime database or sidecar changed during inspection')
-            check = private_files.open_folder('/', follow_link=True)                 # the filesystem root is never a link
+            # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
+            check = private_files.open_folder(path.anchor, follow_link=True)
             try:
                 for component, device, inode in parents:
                     child = private_files.open_child_folder(check, component)

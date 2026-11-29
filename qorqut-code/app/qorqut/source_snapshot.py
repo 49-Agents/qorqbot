@@ -46,7 +46,8 @@ def _directory(path):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise SnapshotError("Export paths must be explicit and absolute")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is "/").
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for part in path.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)

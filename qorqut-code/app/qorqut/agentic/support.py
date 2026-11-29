@@ -245,7 +245,8 @@ class Source:
     @contextmanager
     def _directory(self, parts=()):
         """Open the root and descendants component by component, never following links."""
-        folder = _private_files.open_folder("/")
+        # The root's own anchor, so a root on another drive keeps its drive (on Unix the anchor is "/").
+        folder = _private_files.open_folder(self.root.anchor)
         try:
             for component in (*self.root.parts[1:], *parts):
                 child = _private_files.open_folder(folder, component)

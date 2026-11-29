@@ -113,7 +113,8 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
     total, seen = 0, 0
     if not root.is_absolute() or '..' in root.parts:
         return files, [{'code': 'unsafe_root', 'path': str(root)}]
-    descriptor = private_files.open_folder('/', follow_link=True)       # the filesystem root is never a link
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
+    descriptor = private_files.open_folder(root.anchor, follow_link=True)
     try:
         try:
             if area not in ('packages', 'roles', 'operations', 'overseer', 'plugins', 'user-preferences'):
@@ -200,7 +201,8 @@ def inspect_runtime(state_dir, root, instance_id):
     if not state_dir.is_absolute() or '..' in state_dir.parts:
         result['conflicts'].append({'code': 'unsafe_state_path', 'path': str(state_dir)})
         return result
-    directory = private_files.open_folder('/', follow_link=True)       # the filesystem root is never a link
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
+    directory = private_files.open_folder(path.anchor, follow_link=True)
     db = None
     try:
         for component in state_dir.parts[1:]:

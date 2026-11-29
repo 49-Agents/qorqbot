@@ -24,6 +24,14 @@ TEMPORARY_PREFIX = ".qorqut-"
 TEMPORARY_PREFIXES = (TEMPORARY_PREFIX, ".bazarlyk-")
 
 
+def _anchor(path):
+    """The absolute path's own anchor: the drive on Windows, "/" on Unix."""
+    path = Path(path).absolute()
+    if ".." in path.parts or "\0" in str(path):
+        raise DomainError("forbidden", "File path contains an invalid directory component")
+    return path.anchor
+
+
 def _parts(path):
     path = Path(path).absolute()
     if ".." in path.parts or "\0" in str(path):
@@ -33,7 +41,7 @@ def _parts(path):
 
 @contextmanager
 def directory(path, *, create=False):
-    descriptor = private_files.open_folder("/")
+    descriptor = private_files.open_folder(_anchor(path))
     try:
         for component in _parts(path):
             try:

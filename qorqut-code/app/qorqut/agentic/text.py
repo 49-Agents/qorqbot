@@ -111,7 +111,8 @@ def _read_local(source_id, path):
     root = _root(source_id)
     if source_id == "host":
         path = path.removeprefix("app/")
-    descriptor = private_files.open_folder("/", follow_link=True)
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is "/").
+    descriptor = private_files.open_folder(root.anchor, follow_link=True)
     try:
         parts = (*root.parts[1:], *path.split("/"))
         for part in parts[:-1]:

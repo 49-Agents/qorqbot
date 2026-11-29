@@ -147,7 +147,8 @@ def _chain(path, *, create):
     """An open directory descriptor for an absolute path, walked without following a link; created components are
     made durable."""
     path = Path(path)
-    descriptor = private_files.open_folder("/")
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is "/").
+    descriptor = private_files.open_folder(path.anchor)
     try:
         for component in path.parts[1:]:
             try:
