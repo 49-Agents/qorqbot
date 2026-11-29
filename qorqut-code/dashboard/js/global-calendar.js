@@ -342,7 +342,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     const last = calendarAddDays(first,count), dates = Array.from({length:count},(_,i) => calendarAddDays(first,i));
     const views = [[1,'Day'],[7,'Week']];
     host.innerHTML = `<section class="pane calendar-page${embedded ? ' calendar-embedded' : ''}" aria-label="Calendar" style="--calendar-columns:${count}">
-      <header class="calendar-toolbar"><div class="calendar-title"><h1 class="calendar-range"></h1><time class="calendar-clock" aria-label="Current time"></time></div>
+      <header class="calendar-toolbar"><div class="calendar-title"><button type="button" class="calendar-icon calendar-rail-toggle" data-calendar-rail-toggle aria-label="Hide the month and calendars" title="Hide the month and calendars" aria-expanded="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button><h1 class="calendar-range"></h1><time class="calendar-clock" aria-label="Current time"></time></div>
         <div class="calendar-controls">
           <div class="calendar-nav"><button type="button" class="calendar-icon" data-calendar-prev aria-label="Previous days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="calendar-icon" data-calendar-next aria-label="Next days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div>
           <div class="calendar-view" role="group" aria-label="Calendar view">${views.map(([days,label]) => `<button type="button" data-calendar-view="${days}" aria-pressed="${days === calendarViewDays}">${label}</button>`).join('')}</div>
@@ -362,6 +362,16 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     };
     sizePage();
     calendarRailSplit(page);
+    // The month and calendars column hides with its button, or on choosing Week, and the days take its room.
+    const railToggle = $('[data-calendar-rail-toggle]',page);
+    const paintRail = () => {
+      const hidden = calendarRailHidden.get();
+      page.classList.toggle('calendar-rail-hidden',hidden);
+      const label = hidden ? 'Show the month and calendars' : 'Hide the month and calendars';
+      railToggle.setAttribute('aria-expanded',String(!hidden)); railToggle.setAttribute('aria-label',label); railToggle.title = label;
+    };
+    railToggle.onclick = () => { calendarRailHidden.set(!calendarRailHidden.get()); paintRail(); };
+    paintRail();
     const current = () => active && page.isConnected && generation === calendarGeneration && isCurrent();
     const reviewButton = $('[data-calendar-unconfirmed]',page);
     let recoveryGeneration = 0;
@@ -394,7 +404,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
       // A day chosen here opens that day on its own.
       month.querySelectorAll('button').forEach(button => button.onclick = () => { calendarViewDays = 1; chooseDate(button.dataset.calendarDate); });
     };
-    page.querySelectorAll('[data-calendar-view]').forEach(button => button.onclick = () => { calendarViewDays = Number(button.dataset.calendarView); reload(); });
+    page.querySelectorAll('[data-calendar-view]').forEach(button => button.onclick = () => { calendarViewDays = Number(button.dataset.calendarView); if (calendarViewDays === 7) calendarRailHidden.set(true); reload(); });
     $('[data-calendar-prev]',page).onclick = () => chooseDate(calendarAddDays(first,-count));
     $('[data-calendar-next]',page).onclick = () => chooseDate(last);
     for (const [selector,offset] of [['[data-month-prev]',-1],['[data-month-next]',1]]) $(selector,page).onclick = () => {
@@ -495,6 +505,13 @@ function calendarEventButton(event, calendars, refresh, allDay = false) {
   button.onclick = () => calendarOpen(event,calendars,refresh,event,button); return button;
 }
 
+// Whether the month and calendars column is hidden, kept in this browser.
+const calendarRailHidden = (() => {
+  const key = 'qorqbot.calendarRailHidden';
+  let hidden = false;
+  try { hidden = localStorage.getItem(key) === '1'; } catch (_) { /* shown */ }
+  return {get: () => hidden, set: value => { hidden = !!value; try { localStorage.setItem(key, hidden ? '1' : '0'); } catch (_) { /* memory only */ } }};
+})();
 // The border between the sidebar and the days: drag (or arrow keys) to resize, double-click to reset; kept in this browser.
 const CALENDAR_RAIL = {key: 'qorqbot.calendarRail', base: 208, min: 180, max: 480};
 function calendarRailSplit(page) {
