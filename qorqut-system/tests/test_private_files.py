@@ -160,6 +160,39 @@ class FolderOperations(unittest.TestCase):
             self.assertEqual(stream.read(), b"secret")
             self.assertFalse(os.get_inheritable(stream.fileno()))
 
+    def test_a_file_opened_with_the_nonblocking_flag_keeps_its_bytes(self):
+        """A reader that asks for no waiting is given the file's own bytes.
+
+        On Windows the C runtime a descriptor belongs to would otherwise translate every line break and treat byte 26 as
+        the end of the file."""
+        data = b"one\r\ntwo\x1a\n"
+        private_files.create_entry(self.folder, "token", data)
+        descriptor = private_files.open_entry(self.folder, "token",
+                                              os.O_RDONLY | private_files.nonblocking_file_flag())
+        try:
+            self.assertEqual(os.read(descriptor, len(data)), data)
+        finally:
+            os.close(descriptor)
+
+    def test_a_file_opened_with_the_close_on_exec_flag_is_private_to_this_process(self):
+        """Whatever a system calls the flag, the descriptor the layer hands out is not inherited and keeps its bytes."""
+        data = b"one\r\ntwo\x1a\n"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | private_files.close_on_exec_flag()
+        descriptor = private_files.open_entry(self.folder, "token", flags)
+        try:
+            self.assertFalse(os.get_inheritable(descriptor))
+            self.assertEqual(os.write(descriptor, data), len(data))
+        finally:
+            os.close(descriptor)
+        self.assertEqual((self.parent / "preferences" / "token").read_bytes(), data)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no file open that waits for the other end")
+    def test_the_nonblocking_flag_opens_a_pipe_that_has_no_writer(self):
+        os.mkfifo(self.parent / "preferences" / "pipe")
+        descriptor = private_files.open_entry(self.folder, "pipe",
+                                              os.O_RDONLY | private_files.nonblocking_file_flag())
+        os.close(descriptor)
+
     def test_a_link_is_not_read_through(self):
         private_files.create_entry(self.folder, "target", b"secret")
         target = self.parent / "preferences" / "target"

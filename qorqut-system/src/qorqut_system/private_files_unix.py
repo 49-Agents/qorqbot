@@ -122,6 +122,16 @@ def open_read(folder, name, *, nonblock=False):
     return os.open(path, flags, dir_fd=directory)
 
 
+def nonblocking_file_flag():
+    """Open a file without waiting for a peer, as for the callers that inspect it after opening."""
+    return os.O_NONBLOCK
+
+
+def close_on_exec_flag():
+    """Keep an opened file out of a later program."""
+    return os.O_CLOEXEC
+
+
 def read_only_flags():
     """The flags for opening one regular file to read it: never waiting for the other end, and not inherited.
 

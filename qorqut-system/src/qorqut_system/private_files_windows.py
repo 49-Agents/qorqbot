@@ -261,9 +261,16 @@ def _handle_for(fd):
 
 
 def _descriptor(handle, flags):
-    """A descriptor for an open handle, for the callers that write through a file object."""
+    """A descriptor for an open handle, for the callers that read and write through a file object.
+
+    The C runtime a descriptor belongs to translates every line break it is given and hands the descriptor to a program
+    this process starts, unless it is told otherwise: the bytes a caller reads and writes must be the file's own, as
+    they are on Unix, and the descriptor must not be inherited. Both are set here, once, for every descriptor the
+    layer hands out."""
     import msvcrt
-    return msvcrt.open_osfhandle(handle, flags)
+    descriptor = msvcrt.open_osfhandle(handle, flags | getattr(os, "O_BINARY", 0))
+    os.set_inheritable(descriptor, False)
+    return descriptor
 
 
 def _free(pointer):
@@ -672,6 +679,16 @@ def open_read(folder, name, *, nonblock=False):
     ``nonblock`` has no Windows form here: a caller that asks for it is given the ordinary open."""
     handle, _final = _open_entry(folder, name, access=_GENERIC_READ | _READ_CONTROL, disposition=_OPEN_EXISTING)
     return _descriptor(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+
+
+def nonblocking_file_flag():
+    """Nothing to add: opening a file here never waits for a peer."""
+    return 0
+
+
+def close_on_exec_flag():
+    """Nothing to add: a descriptor the layer hands out is never inherited by a program this process starts."""
+    return 0
 
 
 def read_only_flags():

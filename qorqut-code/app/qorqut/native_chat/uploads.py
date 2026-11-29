@@ -18,7 +18,7 @@ from qorqut.file_viewer.paths import escape_label, viewer_url
 
 MAX_BYTES = 25 * 1024 * 1024
 KEY = re.compile(r"[A-Za-z0-9._:-]{8,120}")
-READ = os.O_RDONLY | os.O_NONBLOCK
+READ = os.O_RDONLY | private_files.nonblocking_file_flag()
 
 
 def validate(key, name, data):

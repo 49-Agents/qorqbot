@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from qorqut_system import locks, private_files
 
-FILE_READ = os.O_RDONLY | os.O_NONBLOCK
+FILE_READ = os.O_RDONLY | private_files.nonblocking_file_flag()
 TEMP_PREFIX = ".tmp-"
 
 
