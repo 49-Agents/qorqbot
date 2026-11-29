@@ -396,7 +396,7 @@ function notePump() {
     const n = _notes.queue.shift(); _notes.live++;
     const el = document.createElement("div");
     const actions = Array.isArray(n.actions) ? n.actions.filter(a => a && a.label && typeof a.run === "function") : [];
-    el.className = "toast in has-x reply-toast" + (n.fold ? " fold" : "") + (n.reminder || n.replyAgentId ? "" : " plain-toast") + (actions.length ? " has-actions" : "");
+    el.className = "toast in has-x reply-toast" + (n.fold ? " fold" : "") + (n.reminder ? " reminder-toast" : n.replyAgentId ? "" : " plain-toast") + (actions.length ? " has-actions" : "");
     if (n.color) el.style.setProperty("--c", n.color);
     if (n.reminder) { el.setAttribute("aria-label", `Reminder: ${n.text}`); }
     el.innerHTML = n.reminder ? reminderToastHTML(n) : n.replyAgentId ? replyToastHTML(n) : plainToastHTML(n);
