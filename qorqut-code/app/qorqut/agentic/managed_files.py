@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import os
 import secrets
-import stat
 
 from qorqut import file_identity
 from qorqut_system import private_files

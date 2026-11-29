@@ -6,7 +6,6 @@ replaced component is refused. This is path validation, not a guard against a sa
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import stat
 

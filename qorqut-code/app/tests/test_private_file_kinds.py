@@ -33,7 +33,9 @@ class GitThatWritesBlobs:
 class WalkTest(unittest.TestCase):
 
     def setUp(self):
-        self.area = Path(tempfile.mkdtemp(prefix="qorqut-kinds-"))
+        # Resolved: a temporary folder under /var is a link to /private/var on Mac, and the walk
+        # refuses a linked component, as it should.
+        self.area = Path(tempfile.mkdtemp(prefix="qorqut-kinds-")).resolve()
         self.addCleanup(shutil.rmtree, self.area, True)
 
     def test_a_history_capture_reads_and_stores_one_regular_file(self):

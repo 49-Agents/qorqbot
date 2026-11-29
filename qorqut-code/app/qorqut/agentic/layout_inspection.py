@@ -4,7 +4,6 @@ from __future__ import annotations
 from qorqut.posix_files import immutable_database_uri
 from qorqut_system import private_files
 
-import json
 import sqlite3
 
 
@@ -202,7 +201,7 @@ def inspect_runtime(state_dir, root, instance_id):
         result['conflicts'].append({'code': 'unsafe_state_path', 'path': str(state_dir)})
         return result
     # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
-    directory = private_files.open_folder(path.anchor, follow_link=True)
+    directory = private_files.open_folder(state_dir.anchor, follow_link=True)
     db = None
     try:
         for component in state_dir.parts[1:]:

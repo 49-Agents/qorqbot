@@ -7,10 +7,8 @@ asks for it, a wait that lasts as long as the caller needs, and a lock that ends
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import time
 import unittest

@@ -9,7 +9,6 @@ from __future__ import annotations
 import base64
 import heapq
 import json
-import os
 import stat
 
 from qorqut_system import private_files

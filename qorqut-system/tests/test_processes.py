@@ -415,7 +415,7 @@ class OpenFileTable(Started):
     def test_the_files_this_process_holds_open_are_listed(self):
         root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, root)
-        with (root / "held").open("w") as stream:
+        with (root / "held").open("w"):
             opened = processes.open_files(os.getpid())
         if sys.platform == "darwin":
             self.assertEqual(opened, [])        # macOS shows no descriptor table, so none is found there

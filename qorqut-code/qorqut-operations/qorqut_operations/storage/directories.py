@@ -26,7 +26,6 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
-import os
 from pathlib import Path, PurePosixPath
 import stat
 

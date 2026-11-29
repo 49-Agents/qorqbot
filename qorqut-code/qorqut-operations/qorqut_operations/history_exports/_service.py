@@ -24,7 +24,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import logging
-import os
 from pathlib import Path
 import stat
 from uuid import uuid4

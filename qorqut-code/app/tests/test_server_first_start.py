@@ -21,7 +21,6 @@ The whole run is bounded and its temporary folder is removed afterwards.
 from __future__ import annotations
 
 import json
-import os
 import queue
 import shutil
 import socket
@@ -197,7 +196,7 @@ class ServerFirstStartTest(unittest.TestCase):
                 runtime.managed_launch.prepare(profile.agent_id, versions={
                     "claude-code": ".".join(map(str, MINIMUM_CLAUDE_VERSION))})
                 prepared["ok"] = True
-            except BaseException as error:               # reported, never swallowed
+            except BaseException:                           # reported, never swallowed
                 prepared["error"] = traceback.format_exc()
 
         worker = threading.Thread(target=prepare, daemon=True)
