@@ -2,7 +2,7 @@
 // The local server talks to the account service and keeps the token (qorqut/account.py); this page never sees it.
 // Where sign-in is required there is no way past this screen: when the service cannot be reached the owner can only
 // try again. Opened from Settings on an installation that does not require it, the card can be cancelled.
-// Also paints the one-line "new version" notice from the same /root/account read, checked again every six hours.
+// Also shows the "new version" pop-up from the same /root/account read, checked again every six hours.
 // `accountGate.updateMessage` and `accountGate.licenseMessage` are pure (tested with node --test).
 const accountGate = (() => {
   const LICENSE_URL = 'https://qorqbot.com/license/';
@@ -44,22 +44,21 @@ const accountGate = (() => {
     return {status: 'unknown', text: work
       ? `Commercial license free until ${free || 'January 1, 2027'}. Paid status not known yet.` : 'Paid status not known yet.'};
   }
+  // The new-version notice is an ordinary pop-up (core.js notify), like every other notification: it stays until
+  // Later, Download or its close button. Later and Download keep it away for this browser session; the close button only
+  // until the page is next loaded. The six-hourly recheck never shows the same version twice on one page.
+  const UPDATE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>';
+  let shownUpdate = null;
   function paintUpdate(view) {
-    document.querySelector('.update-notice')?.remove();
     const notice = updateMessage(view);
     let dismissed = null;
     try { dismissed = sessionStorage.getItem(UPDATE_DISMISSED); } catch (_) { /* Shown again next time. */ }
-    if (!notice || dismissed === notice.version) return;
-    const bar = document.createElement('div');
-    bar.className = 'setup-notice update-notice'; bar.setAttribute('role', 'status');
-    bar.innerHTML = `<span>${esc(notice.text)}</span>
-      <a href="${esc(notice.url)}" target="_blank" rel="noopener noreferrer">${esc(notice.action)}</a>
-      <button type="button" class="setup-notice-close" aria-label="Dismiss">×</button>`;
-    bar.querySelector('.setup-notice-close').onclick = () => {
-      try { sessionStorage.setItem(UPDATE_DISMISSED, notice.version); } catch (_) { /* Still closes for this page. */ }
-      bar.remove();
-    };
-    document.body.prepend(bar);
+    if (!notice || dismissed === notice.version || shownUpdate === notice.version) return;
+    shownUpdate = notice.version;
+    const later = () => { try { sessionStorage.setItem(UPDATE_DISMISSED, notice.version); } catch (_) { /* Still closes for this page. */ } };
+    notify({text: notice.text, sub: 'New version', icon: UPDATE_ICON, actions: [
+      {label: 'Later', run: later},
+      {label: notice.action, run: () => { later(); window.open(notice.url, '_blank', 'noopener,noreferrer'); }}]});
   }
 
   async function read() { return coreData(await api('/root/account')); }
