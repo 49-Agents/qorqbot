@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -73,6 +74,7 @@ class DirectoryTests(unittest.TestCase):
             with self.assertRaises(DomainError):
                 self.read(cursor=first['next_cursor'], **options)
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no named FIFO, so the special file this listing needs cannot be created")
     def test_links_and_special_files_are_listed_without_being_followed(self):
         outside = Path(self.temp.name) / 'outside'
         outside.mkdir()

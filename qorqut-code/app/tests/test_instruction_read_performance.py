@@ -105,6 +105,7 @@ class InstructionReadTests(unittest.TestCase):
                 'agentic_revision_conflict', 'Managed skills changed after configuration resolution')))
         self.assertEqual(caught.exception.message, 'Managed skills changed after configuration resolution')
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no named FIFO, so the walk cannot be given a special file")
     def test_inventory_matches_independent_walk_and_rejects_file_swap_to_symlink(self):
         tree = SafeTree(self.tree)
         nested = self.tree / 'roles/demo/deep/nested'
