@@ -737,7 +737,10 @@ class Conversation:
 
         def writer():
             try:
-                self._process.stdin.write(data)
+                written = memoryview(data)
+                while written:
+                    count = self._process.stdin.write(written)
+                    written = written[count:]
                 self._process.stdin.flush()
             except (OSError, ValueError) as error:
                 failure.append(error)
@@ -771,7 +774,10 @@ class Conversation:
         """Write the caller's abort message to a program that is still running, and say nothing if it cannot be."""
         if self._process.poll() is None:
             try:
-                self._process.stdin.write(data)
+                written = memoryview(data)
+                while written:
+                    count = self._process.stdin.write(written)
+                    written = written[count:]
                 self._process.stdin.flush()
             except (OSError, ValueError):
                 pass
