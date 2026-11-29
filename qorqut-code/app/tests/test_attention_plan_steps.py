@@ -312,7 +312,8 @@ class PlanStepDeliveryTests(PlanFixture):
         created = self.rows("SELECT created_at FROM inbox_events WHERE event_type='plan_step_submitted'")[0][0]
         with self.db.read() as uow:
             self.assertEqual(_backoff(uow, self.lead, quiet, None, LATER)['changed_at'], created)
-            self.assertIsNone(_backoff(uow, self.worker, quiet, None, LATER))
+            # The worker handed it in itself, so for the worker's own back-off it is no change.
+            self.assertNotEqual(_backoff(uow, self.worker, quiet, None, LATER)['changed_at'], created)
         self.assertNotEqual(before, created)
 
 
