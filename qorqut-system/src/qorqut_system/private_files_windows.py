@@ -340,6 +340,23 @@ def _takes_a_folder(function):
     return wrapper
 
 
+@contextmanager
+def _opened_folder(value):
+    """A second folder position a caller may give as a path: opened here, following a link at its base as Unix does.
+
+    The Unix half takes a path in every folder position, so a caller that gives the other folder of a rename or a link
+    by its path works on either system. A caller that already holds the folder is passed on as it is, so nothing
+    changes for it, and what was opened here is closed after."""
+    if not isinstance(value, (str, bytes, os.PathLike)):
+        yield value
+        return
+    opened = open_folder(value, follow_link=True)
+    try:
+        yield opened
+    finally:
+        opened.close()
+
+
 def scan_folder(folder):
     """The folder's entries as the system's own directory entries.
 
@@ -1093,14 +1110,16 @@ def rename_entry(folder, source, target):
 
 @_takes_a_folder
 def rename_entry_exclusive(folder, source, target, *, target_folder=None):
-    """Give ``source`` in ``folder`` the new name ``target`` in ``target_folder``; an existing target is refused."""
+    """Give ``source`` in ``folder`` the new name ``target`` in ``target_folder``; an existing target is refused.
+
+    ``target_folder`` takes a path as well, as it does on Unix."""
     source = _checked_name(source)
     target = _checked_name(target)
     _verified(folder)
-    target_folder = folder if target_folder is None else target_folder
-    if target_folder is not folder:
-        _verified(target_folder)
-    _retry_rename(_folder_path(folder, source), _folder_path(target_folder, target), replace=False)
+    with _opened_folder(folder if target_folder is None else target_folder) as destination:
+        if destination is not folder:
+            _verified(destination)
+        _retry_rename(_folder_path(folder, source), _folder_path(destination, target), replace=False)
 
 
 @_takes_a_folder
@@ -1108,15 +1127,15 @@ def link_entry(folder, source, target, *, target_folder=None, follow_symlinks=Fa
     """Make ``source`` in ``folder`` appear under the name ``target`` in ``target_folder``.
 
     A hard link names the file itself, so there is no link to follow; ``follow_symlinks`` is accepted so the shapes match
-    and changes nothing here. An existing target is refused.
+    and changes nothing here. An existing target is refused. ``target_folder`` takes a path as well, as it does on Unix.
     """
     source = _checked_name(source)
     target = _checked_name(target)
     _verified(folder)
-    target_folder = folder if target_folder is None else target_folder
-    if target_folder is not folder:
-        _verified(target_folder)
-    os.link(_native(_folder_path(folder, source)), _native(_folder_path(target_folder, target)))
+    with _opened_folder(folder if target_folder is None else target_folder) as destination:
+        if destination is not folder:
+            _verified(destination)
+        os.link(_native(_folder_path(folder, source)), _native(_folder_path(destination, target)))
 
 
 # ------------------------------------------------------------------------------------------------------- the tools
