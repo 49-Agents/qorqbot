@@ -130,7 +130,11 @@ and agent-browser, so the app needs nothing installed on the Mac.
   server, open the app and server logs, and reveal the install folder.
   **Help > How Qorqbot Works** explains all of this, including removal.
 - A newer app offers to update the installed folder through its own
-  `./qorqbot update` with the bundled archive and checksum.
+  `./qorqbot update` with the bundled archive and checksum. When the bundled
+  version stores records in a different format (or is built for another Mac
+  type), it offers only **Keep Using** the installed version or **Set Up Fresh**:
+  setting up fresh moves the current folder aside unchanged, and records, agents
+  and settings do not carry over.
 - A failure is shown in the window with its details and Try Again, Copy
   Details and Show Log actions. The log is shown only then.
 - Links to the dashboard's own pages open new app windows; other links open in
