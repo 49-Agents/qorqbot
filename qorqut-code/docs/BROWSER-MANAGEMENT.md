@@ -71,6 +71,11 @@ The first `ensure` creates the Shared browser, a **headless managed browser**:
   to tell the owner, `ensure` returns `google_chrome_needed`, Settings and a dashboard notice ask the owner to install
   Google Chrome, and the automatic setup loop looks for it every 10 seconds instead of every two minutes (a file
   lookup, no Chrome started, no growing wait) and creates the browser on the first pass that finds it. The choice is saved in the browser's ownership record;
+* Chrome's own leaked-password check turned off in the profile's preferences (`profile.password_manager_leak_detection`),
+  set by the supervisor before each start. When a password used to sign in is on Google's list of leaked passwords,
+  Chrome opens a "Change your password" dialog over the tab; a headless browser never draws it, nobody can close it, and
+  the tab then takes no input at all, the owner's clicks and keys in the live view and the agent's own. Qorqbot's
+  [saved sign-ins](#website-sign-in) do not use Chrome's password manager;
 * the user agent of a visible Chrome. Left alone, a headless Chrome writes `HeadlessChrome` where a visible one writes
   `Chrome`, and websites refuse it for that word: sign-up pages that turned this browser away on 2026-11-22 opened in the
   same browser without it. The supervisor asks the Chrome it is about to start for its version
