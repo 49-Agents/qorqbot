@@ -18,7 +18,7 @@ from qorqut.managed_runtime.client import HostClient, HostUnavailable
 from qorqut_system import processes
 
 from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROTECTED, SLEEPER, new_uuid, settle,  # noqa: F401
-                               wait_for)
+                               read_line, stop_and_wait, wait_for)
 
 
 class SocketPathTest(ManagedTestCase):
@@ -103,9 +103,7 @@ class SubprocessHostTest(ManagedTestCase):
             pass
         launcher.wait_until_gone(self.state, 15)
         for process in self.spawned:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
+            stop_and_wait(process)
 
     def start(self, **changes):
         changes.setdefault("driver", "test_managed_host:FakeSession")
@@ -133,9 +131,8 @@ class SubprocessHostTest(ManagedTestCase):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path if p))
         process = subprocess.Popen([sys.executable, "-c", CLIENT_PROGRAM, str(self.state), slow], stdout=subprocess.PIPE, env=environment)
         self.spawned.append(process)
-        self.assertEqual(process.stdout.readline().strip(), b"sent")
-        process.kill()
-        process.wait()
+        self.assertEqual(read_line(process.stdout).strip(), b"sent")
+        stop_and_wait(process)
         process.stdout.close()
 
         self.assertTrue(layout.process_alive(verified.host_pid, verified.host_identity))
@@ -374,7 +371,7 @@ class StateHelpersTest(ManagedTestCase):
         self.assertTrue(layout.descends_from(os.getpid(), os.getppid()))
         self.assertFalse(layout.descends_from(os.getpid(), os.getpid() + 100000))
         child = subprocess.Popen([sys.executable, "-c", SLEEPER])
-        self.addCleanup(lambda: (child.kill(), child.wait()))
+        self.addCleanup(stop_and_wait, child)
         self.assertTrue(layout.descends_from(child.pid, os.getpid()))
         self.assertFalse(layout.descends_from(os.getpid(), child.pid))
 
@@ -415,7 +412,7 @@ class ReadinessTest(ManagedTestCase):
                 super().start()
                 inner.crash()
         launcher.prepare_launch(self.state, self.spec())
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=Dies).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=Dies)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "claude_exited")
         self.assertNotIn("ready", [e["state"] for e in layout.read_events_file(self.state) if e["type"] == "host_state"])
 
@@ -425,7 +422,7 @@ class ReadinessTest(ManagedTestCase):
                 super().start()
                 threading.Timer(1.0, inner.crash).start()       # after the settle time: the host is ready by then
         launcher.prepare_launch(self.state, self.spec(resume_session_id=new_uuid(), ready_seconds=0.2))
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=DiesLater).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=DiesLater)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "resume_failed")
 
 
@@ -624,7 +621,7 @@ class HostEnvironmentFileTest(ManagedTestCase):
     def test_a_bad_host_env_is_an_invalid_launch(self):
         launcher.prepare_launch(self.state, self.spec())
         launcher._add_host_environment(self.state, {"A": 1})
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
     @unittest.skipUnless(sys.platform == "linux", "UserUnitLauncher starts systemd units, which exist only on Linux")
     def test_only_variables_that_cannot_hold_credentials_travel_in_the_systemd_command_line(self):
@@ -676,7 +673,7 @@ class LockProbeTest(ManagedTestCase):
         finally:
             stop.set()
             for poller in pollers:
-                poller.join()
+                poller.join(10)
         self.assertEqual(failures, 0)
 
     def test_concurrent_probes_never_see_each_other_as_the_holder(self):
@@ -690,7 +687,7 @@ class LockProbeTest(ManagedTestCase):
         for poller in pollers:
             poller.start()
         for poller in pollers:
-            poller.join()
+            poller.join(10)
         self.assertEqual(len(results), 12000)
         self.assertFalse(any(results), "a free lock was reported held")
 
@@ -714,11 +711,10 @@ class LockProbeTest(ManagedTestCase):
         holder = subprocess.Popen([sys.executable, "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600)\n"
                                    "fcntl.flock(fd,fcntl.LOCK_EX)\nprint('held',flush=True)\ntime.sleep(60)", str(path)],
                                   stdout=subprocess.PIPE)
-        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
-        self.assertEqual(holder.stdout.readline().strip(), b"held")
+        self.addCleanup(lambda: (stop_and_wait(holder), holder.stdout.close()))
+        self.assertEqual(read_line(holder.stdout).strip(), b"held")
         self.assertTrue(layout.lock_held(path))
-        holder.kill()
-        holder.wait()
+        stop_and_wait(holder)
         self.assertFalse(layout.lock_held(path))
 
 
@@ -793,7 +789,7 @@ class StaleClaudeTest(SubprocessHostTest):
 
     def test_a_reused_pid_or_a_live_host_is_never_signalled(self):
         bystander = subprocess.Popen([sys.executable, "-c", SLEEPER], start_new_session=True)
-        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        self.addCleanup(stop_and_wait, bystander)
         identity = layout.process_identity(bystander.pid)
         layout.write_json_private(self.state / layout.HOST_FILE, {
             "schema_version": 1, "agent_id": self.agent, "instance": "i", "host_pid": 1, "host_identity": "x", "protocol": 1,

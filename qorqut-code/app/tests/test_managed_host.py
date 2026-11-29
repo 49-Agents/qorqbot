@@ -199,7 +199,10 @@ class FakeSession:
                 processes.kill_process_group(child.pid)   # the layer: a Unix process group, this one process on Windows
             except OSError:
                 pass
-            child.wait()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                stop_and_wait(child)
 
     def _exit(self, code, unexpected):
         with self._lock:
@@ -286,6 +289,35 @@ def wait_for(condition, timeout=8.0, interval=0.02, message="condition"):
     raise AssertionError("timed out waiting for " + message)
 
 
+def stop_and_wait(process, timeout=10.0):
+    """Stop a process this test started and wait for it, with a bound: a test must never wait forever for one."""
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def read_line(stream, timeout=20.0):
+    """Read one line a child writes, with a bound: a child that never answers fails the test instead of hanging it."""
+    result = {}
+
+    def reading():
+        try:
+            result["line"] = stream.readline()
+        except (OSError, ValueError):
+            result["line"] = b""
+    thread = threading.Thread(target=reading, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise AssertionError("no line from the child within %s seconds" % timeout)
+    return result["line"]
+
+
 class ManagedTestCase(unittest.TestCase):
     def setUp(self):
         self.environment = isolated_cli_environment.isolate(self)
@@ -318,6 +350,24 @@ class ManagedTestCase(unittest.TestCase):
             return []
         records = [json.loads(line) for line in self.log.read_text().splitlines() if line]
         return [r for r in records if kind is None or r["kind"] == kind]
+
+    def run_host(self, host, timeout=20.0):
+        """Run a host to its end in a thread of this process and fail rather than wait forever for it."""
+        stop = threading.Event()
+        outcome = {}
+
+        def running():
+            outcome["code"] = host.run(stop)
+
+        thread = threading.Thread(target=running, daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout)
+            self.assertIsNotNone(outcome.get("code"), "the host did not stop within %s seconds" % timeout)
+        finally:
+            stop.set()                                  # a host still there is asked to stop, and given a moment for it
+            thread.join(5)
+        return outcome["code"]
 
 
 class InProcessHost:
@@ -382,7 +432,7 @@ class HostStateTest(ManagedTestCase):
         first = InProcessHost(self)
         client = first.ready()
         started = layout.read_host(self.state)["instance"]
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_BUSY)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_BUSY)
         self.assertEqual(client.hello()["instance"], started)
         self.assertEqual(client.status()["phase"], "idle")
 
@@ -743,6 +793,7 @@ class RefusalTest(ManagedTestCase):
         raw = socket.socket(socket.AF_UNIX)
         self.addCleanup(raw.close)
         raw.connect(str(self.state / layout.SOCKET_FILE))
+        raw.settimeout(10)                                            # an answer that never comes fails, not hangs
         raw.sendall(protocol.encode({"id": "a", "op": "status"}))
         reply = protocol.decode(protocol.LineReader(raw).readline())
         self.assertEqual((reply["status"], reply["error"]), ("error", "unauthorized"))
@@ -784,6 +835,7 @@ class RefusalTest(ManagedTestCase):
         raw = socket.socket(socket.AF_UNIX)
         self.addCleanup(raw.close)
         raw.connect(str(self.state / layout.SOCKET_FILE))
+        raw.settimeout(10)                                            # an answer that never comes fails, not hangs
         reader = protocol.LineReader(raw)
         for message, code in (({"id": "1", "op": "send", "token": token, "text": "x", "message_uuid": "bad"}, "bad_request"),
                               ({"id": "2", "op": "explode", "token": token}, "unknown_op")):
@@ -917,7 +969,7 @@ class LifecycleTest(ManagedTestCase):
                 super().start()
                 inner.crash()
         launcher.prepare_launch(self.state, self.spec(resume_session_id=new_uuid(), env={"FAKE_INIT": "never"}))
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=Dies).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=Dies)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "resume_failed")
 
     def test_a_driver_that_cannot_start_is_reported_as_unavailable(self):
@@ -928,7 +980,7 @@ class LifecycleTest(ManagedTestCase):
 
     def test_an_unimportable_driver_named_in_launch_json_is_unavailable(self):
         launcher.prepare_launch(self.state, self.spec(driver="no_such_module_here:Nothing"))
-        self.assertEqual(host_module.ManagedHost(self.state).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "driver_unavailable")
 
     def test_arguments_the_driver_owns_are_a_configuration_error(self):
@@ -937,19 +989,19 @@ class LifecycleTest(ManagedTestCase):
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "invalid_launch")
 
     def test_missing_or_invalid_launch_files_are_a_configuration_error_and_leave_no_secret_behind(self):
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
         layout.write_private(self.state / layout.LAUNCH_FILE, b'{"schema_version": 1, "token": "short"}')
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
         self.assertFalse((self.state / layout.LAUNCH_FILE).exists())
         self.assertEqual(layout.read_host(self.state)["state"], "failed")
         wrong_agent = launcher.prepare_launch(self.state, self.spec())
         wrong_agent["agent_id"] = new_uuid()
         layout.write_json_private(self.state / layout.LAUNCH_FILE, wrong_agent)
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
     def test_a_state_directory_that_is_not_private_is_refused(self):
         os.chmod(self.state, 0o755)
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
 
 class RoleTest(ManagedTestCase):
