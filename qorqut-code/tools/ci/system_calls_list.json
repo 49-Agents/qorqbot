@@ -44,7 +44,7 @@
     "qorqut-code/app/qorqut/source_snapshot.py": {
       "link": 2,
       "permission_bits": 1,
-      "safe_file_access": 13
+      "safe_file_access": 8
     },
     "qorqut-code/app/scripts/check_browser_tabs.py": {
       "proc_read": 4
