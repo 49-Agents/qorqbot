@@ -112,6 +112,13 @@ def open_read(folder, name, *, nonblock=False):
     return os.open(path, flags, dir_fd=directory)
 
 
+def read_only_flags():
+    """The flags for opening one regular file to read it: never waiting for the other end, and not inherited.
+
+    The line the file viewer opened its file with, moved here so the same read can be opened on every system."""
+    return os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+
+
 def create_file(folder, name, *, mode=FILE_MODE):
     """Create a new file in the folder exclusively and return its open descriptor, for a caller that writes it in
     pieces; an existing file is never replaced."""

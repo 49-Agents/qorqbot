@@ -416,6 +416,13 @@ def owned(root, *, exclude=()):
     return found
 
 
+def register_after_fork(callback):
+    """Ask that ``callback`` run in a child after this process forks, with the child's own state, as today's line.
+
+    The store's file locks are what a child must not inherit, so the registration is made where the runtime keeps it."""
+    os.register_at_fork(after_in_child=callback)
+
+
 def start_in_background(argv, **options):
     """Start a program in a session of its own, so a later stop reaches everything it starts.
 

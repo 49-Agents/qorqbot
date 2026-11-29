@@ -59,6 +59,22 @@ class Started(unittest.TestCase):
         self.fail(message)
 
 
+class ForkRegistration(unittest.TestCase):
+    """A child after a fork must not inherit the store's file locks; where there is no fork, there is nothing to do."""
+
+    @unittest.skipIf(WINDOWS, "Windows has no fork")
+    def test_the_registration_reaches_the_runtime(self):
+        def callback():
+            return None
+        with mock.patch.object(processes_unix.os, "register_at_fork") as register:
+            processes.register_after_fork(callback)
+        register.assert_called_once_with(after_in_child=callback)
+
+    @unittest.skipUnless(WINDOWS, "only Windows has no fork")
+    def test_where_there_is_no_fork_there_is_nothing_to_register(self):
+        self.assertIsNone(processes.register_after_fork(lambda: None))
+
+
 class BackgroundProcesses(Started):
     def test_a_started_process_is_alive_and_is_stopped(self):
         process = self.start()

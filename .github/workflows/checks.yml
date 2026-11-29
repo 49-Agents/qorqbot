@@ -186,6 +186,9 @@ jobs:
             './qorqut-code/app[service]'
       - name: Run the system layer's tests
         run: python -I -B -m unittest discover -s qorqut-system/tests
+      - name: Import every module of the server on this system
+        # A server that starts here must load every module the four packages hold; the test names the exceptions.
+        run: python -I -B -m unittest discover -s qorqut-code/app/tests -p test_layer_imports.py
 
   dashboard:
     needs: changes

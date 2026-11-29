@@ -597,6 +597,13 @@ def open_read(folder, name, *, nonblock=False):
     return _descriptor(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
 
+def read_only_flags():
+    """The flags for opening one regular file to read it.
+
+    Windows has no waiting open of a file and no inherited handle from this call, so only the read access is asked."""
+    return os.O_RDONLY | getattr(os, "O_BINARY", 0)
+
+
 def create_file(folder, name, *, mode=FILE_MODE):
     """Create a new file in the folder exclusively and return its open descriptor."""
     handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)

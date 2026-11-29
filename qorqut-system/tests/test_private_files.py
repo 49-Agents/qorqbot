@@ -140,6 +140,13 @@ class FolderOperations(unittest.TestCase):
         private_files.remove_entry(self.folder, "token")
         self.assertEqual(private_files.list_entries(self.folder), [])
 
+    def test_the_flags_of_a_file_opened_for_reading_come_from_the_layer(self):
+        private_files.create_entry(self.folder, "token", b"secret")
+        descriptor = os.open(str(self.parent / "preferences" / "token"), private_files.read_only_flags())
+        with os.fdopen(descriptor, "rb") as stream:
+            self.assertEqual(stream.read(), b"secret")
+            self.assertFalse(os.get_inheritable(stream.fileno()))
+
     def test_a_link_is_not_read_through(self):
         private_files.create_entry(self.folder, "target", b"secret")
         target = self.parent / "preferences" / "target"

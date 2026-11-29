@@ -24,7 +24,7 @@ from qorqut_system import private_files
 
 CHUNK = 64 * 1024
 _FOLDER = object()       # what ``_open`` takes for "open a folder, refusing a link"
-_FILE = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+_FILE = private_files.read_only_flags()
 
 
 def missing():
