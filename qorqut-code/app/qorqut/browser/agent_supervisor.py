@@ -121,6 +121,39 @@ def profile_flags(managed: dict) -> list[str]:
             f"--user-data-dir={managed['profile']}", "--disable-sync", "--disable-extensions"]
 
 
+def quiet_leak_check(profile: Path) -> None:
+    """Turn off Chrome's check of the passwords used to sign in against Google's list of leaked passwords, in the profile's
+    preferences, before Chrome reads them.
+
+    When a password used on a page is on that list, Chrome opens a "Change your password" dialog over the tab. A headless
+    browser draws no dialog, so nobody can close it, and while it is open Chrome gives that tab no input at all: the owner's
+    clicks and keys in the live view and the agent's own clicks are dropped without an error for as long as the tab lives,
+    whatever page it goes to. Signing in is what the owner takes the browser over for, so that tab is the one that matters.
+    Qorqbot keeps its own saved sign-ins; Chrome's password checks have no part in them.
+
+    The preferences are written only when the setting is not already off, and the rest of the file is kept as Chrome wrote
+    it. An unreadable file is left to Chrome, which starts from its defaults. Chrome is not running on this profile here:
+    the supervisor holds the agent's lock and Chrome rewrites the file only while it runs."""
+    path = profile / "Default" / "Preferences"
+    if path_has_symlink(path):
+        raise OSError("preferences_path_unsafe")
+    try:
+        preferences = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        preferences = {}
+    except (UnicodeDecodeError, ValueError):
+        return
+    if not isinstance(preferences, dict):
+        return
+    settings = preferences.get("profile")
+    if not isinstance(settings, dict):
+        settings = preferences["profile"] = {}
+    if settings.get("password_manager_leak_detection") is False:
+        return
+    settings["password_manager_leak_detection"] = False
+    write_json_private(path, preferences)
+
+
 def socket_fits(temporary: Path) -> bool:
     """Chrome keeps its singleton socket in a fresh folder under TMPDIR and aborts when that path exceeds a Unix socket address
     (108 bytes on Linux, 104 on macOS)."""
@@ -280,6 +313,11 @@ def serve(state: Path, stop: threading.Event, recorded: Path | None = None) -> i
             raise RuntimeError("profile_not_owned")
         if not port_free(managed["port"]):
             raise RuntimeError("port_in_use")
+        try:
+            quiet_leak_check(profile)
+        except OSError as error:
+            print(f"Browser supervisor: Chrome's leaked-password check could not be turned off ({type(error).__name__}), so a "
+                  "tab where a leaked password is used stops taking clicks and keys.", file=sys.stderr)
         environment = chrome_environment(state)
         user_agent = normal_user_agent(managed["chrome"], environment)
         if user_agent is None:
