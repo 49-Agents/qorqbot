@@ -796,8 +796,21 @@ function calendarCardBody(event, calendar, attendee, now = Date.now()) {
       <div class="sg-attention-meta"><p class="sg-notice">${esc(calendarCardNotice(event, calendar, now))}</p></div>
       ${body ? `<div class="sg-preview"><div class="sg-report">${body}</div></div>` : ''}
       <p class="sg-notice calendar-status-note" role="status"></p><p class="ferr calendar-detail-error" role="alert"></p>
-      <div class="sg-actions">${actions.join('')}</div>
-    </div></div></article></div></section></div></div>`;
+    </div><div class="sg-detail-footer"><div class="sg-feedbackwrap"><textarea class="sg-feedback calendar-comment" rows="1" spellcheck="true" aria-label="Comment (optional)" placeholder="Add a comment…"></textarea></div>
+      <div class="sg-actionarea"><div class="sg-actions">${actions.join('')}</div></div></div></div></article></div></section></div></div>`;
+}
+
+// The card's comment is filed into Context as notes on this meeting, the way an Uploads "Meeting" is: the guests other
+// than the owner go as participants (at most 20, the route's limit) and the event's day as when it happened.
+function calendarCommentPayload(event, calendar, text) {
+  const own = new Set((calendar?.organizers || []).map(address => address.toLowerCase())), seen = new Set(), participants = [];
+  for (const a of event.attendees || []) {
+    const name = calendarDisplayAddress(a.email).trim(), key = name.toLowerCase();
+    if (!name || own.has(key) || seen.has(key) || participants.length >= 20) continue;
+    seen.add(key); participants.push({name});
+  }
+  return {text:text.trim(), notes:`Meeting notes: ${event.title || 'Event'}`, origin:'meeting',
+    occurred_on:event.start.length === 10 ? event.start : calendarDateString(new Date(event.start)), ...(participants.length ? {participants} : {})};
 }
 
 // `opts.card` (from the Focus strip) shows the Signoff card; `opts.onDone` runs after a status is saved or "Got it" is pressed.
@@ -822,11 +835,25 @@ async function calendarOpen(event, calendars, refresh, clicked = event, origin =
             catch (error) { $('.calendar-detail-error',el).textContent = error.message; el.querySelectorAll('.mfoot button').forEach(button => button.disabled = false); }
           }}); }) : [];
         if (opts.card) {
+          // Files a typed comment before the card closes; false (with the reason shown) keeps the card open to try again.
+          let commentRequest = null;
+          const fileComment = async el => {
+            const field = $('.calendar-comment',el), text = field?.value.trim() || '';
+            if (!text) return true;
+            const payload = calendarCommentPayload(event,calendar,text), signature = JSON.stringify(payload);
+            if (commentRequest?.signature !== signature) commentRequest = {signature, key:newRequestId()};
+            try {
+              const result = await post('/root/context/upload', {...payload, idempotency_key:commentRequest.key});
+              if (!result || result.error) throw new Error(result?.error || '');
+            } catch (error) { $('.calendar-detail-error',el).textContent = `Comment not saved. ${error.message || 'Try again.'}`; return false; }
+            commentRequest = null; field.value = ''; toast('Comment added to the Context queue.');
+            return true;
+          };
           const respond = (response, el) => {
             const key = newRequestId(), attempt = calendarAttempt('calendar_event_respond',{...calendarTarget(event),attendee:attendee.email,response},key,clicked,calendar);
             return (async () => {
               el.querySelectorAll('.sg-actions button').forEach(button => button.disabled = true);
-              try { if (await calendarSubmitAttempt(attempt,refresh,surface)) { await surface.close(); return; } }
+              try { if (await calendarSubmitAttempt(attempt,refresh,surface)) { if (await fileComment(el)) await surface.close(); else el.querySelectorAll('.sg-actions button').forEach(button => button.disabled = false); return; } }
               catch (error) { $('.calendar-detail-error',el).textContent = error.message; }
               el.querySelectorAll('.sg-actions button').forEach(button => button.disabled = false);
             })();
@@ -834,7 +861,11 @@ async function calendarOpen(event, calendars, refresh, clicked = event, origin =
           await surface.show({title:event.title || 'Event', body:calendarCardBody(event,calendar,attendee), actions:[], onBack:() => surface.close(), onOpen:el => {
             const area = el.closest('.agfocus-surface');
             area?.classList.add('agfocus-review-open');
-            const finish = async () => { try { await opts.onDone?.(); } catch (error) { toast(error.message); } await surface.close(); };
+            const comment = $('.calendar-comment',el);
+            // Grows with the text, like the other Signoffs' comment fields.
+            const fit = () => { comment.style.height = ''; if (comment.offsetParent && comment.scrollHeight > comment.clientHeight) comment.style.height = comment.scrollHeight + comment.offsetHeight - comment.clientHeight + 'px'; };
+            comment.addEventListener('input', fit);
+            const finish = async () => { if (!await fileComment(el)) return; try { await opts.onDone?.(); } catch (error) { toast(error.message); } await surface.close(); };
             const unsubscribe = calendarStatusEditor(el,statusTarget,surface,clicked,calendar,finish);
             const on = (attr, handler) => el.querySelectorAll(`[${attr}]`).forEach(button => { button.onclick = handler; });
             on('data-card-ack', finish);
