@@ -23,6 +23,7 @@ USER = "S-1-5-21-1"
 EVERYONE = "S-1-1-0"
 SYSTEM = windows.SYSTEM_SID
 ADMINISTRATORS = windows.ADMINISTRATORS_SID
+CREATOR_OWNER = windows.CREATOR_OWNER_SID
 
 FULL = 0x1F01FF
 READ = 0x1
@@ -159,6 +160,11 @@ class NoteTests(unittest.TestCase):
             with self.subTest(rights=rights):
                 note = self.note([(USER, FULL, True), (EVERYONE, rights, True)])
                 self.assertFalse(windows.is_owner_only_writable(note))
+
+    def test_a_rule_for_the_creator_owner_is_this_users_own_rule(self):
+        # A profile folder that hands its rules down writes this rule; it names the file's owner, which is this user.
+        note = self.note([(USER, FULL, True), (CREATOR_OWNER, FULL, True)])
+        self.assertTrue(windows.is_owner_only_writable(note))
 
     def test_the_system_account_and_the_administrators_may_write_and_it_stays_private(self):
         note = self.note([(USER, FULL, True), (SYSTEM, FULL, True), (ADMINISTRATORS, FULL, True)])

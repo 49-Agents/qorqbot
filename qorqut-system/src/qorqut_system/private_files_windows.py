@@ -52,6 +52,7 @@ REPLACE_FIRST_WAIT = 0.05
 
 SYSTEM_SID = "S-1-5-18"
 ADMINISTRATORS_SID = "S-1-5-32-544"
+CREATOR_OWNER_SID = "S-1-3-0"                 # names the file's own owner, whoever that is
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
@@ -991,11 +992,14 @@ def is_owner_only_writable(info):
 
     Read access for other accounts is allowed, as on Unix. The rights that count are write, modify, delete, change the
     rules and full control, which are what an access entry may grant; a deny entry never grants anything. A list that
-    could not be read in full, and a null list that lets everyone in, are not proof that nobody else may write."""
+    could not be read in full, and a null list that lets everyone in, are not proof that nobody else may write.
+
+    A rule for the creator owner names the file's own owner, which this check has just proved is this user, so it is
+    this user's rule; a profile folder that hands its rules down writes one."""
     security = _security_of_stat(info)
     if not security or not security["complete"] or security["null"] or security["owner"] != _user_sid():
         return False
-    allowed = {_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID}
+    allowed = {_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID, CREATOR_OWNER_SID}
     return all(sid in allowed or not mask & _WRITE_ACCESS
                for sid, mask, grants in security["entries"] if grants)
 
