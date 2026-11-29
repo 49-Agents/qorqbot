@@ -65,7 +65,7 @@ def verify(paths, intent, journal):
                 raise _conflict('Managed preserved authored file changed: ' + path)
         return current
     finally:
-        os.close(fd)
+        fd.close()
 
 
 def create_parents(paths, intent, journal, save):
@@ -78,19 +78,19 @@ def create_parents(paths, intent, journal, save):
             parentfd = layout_files._open_dir(fd, parent, dirs)
             try:
                 private_files.make_folder(parentfd, name, mode=0o755)
-                child = private_files.open_child_folder(parentfd, name).descriptor
+                child = private_files.open_child_folder(parentfd, name)
                 try:
                     private_files.set_private(child, mode=0o755)
                     private_files.sync_folder(child)
                     journal['created_dirs'][path] = layout_files._identity(private_files.stat_folder(child))
                     private_files.sync_folder(parentfd)
                 finally:
-                    os.close(child)
+                    child.close()
             finally:
-                os.close(parentfd)
+                parentfd.close()
             save()
     finally:
-        os.close(fd)
+        fd.close()
 
 
 def publish(paths, intent, journal, save, hook):
@@ -152,9 +152,9 @@ def publish(paths, intent, journal, save, hook):
                         private_files.remove_entry(parentfd, temporary, missing_ok=True)
                 private_files.sync_folder(parentfd)
             finally:
-                os.close(parentfd)
+                parentfd.close()
             hook('file', path=path)
     finally:
-        os.close(fd)
+        fd.close()
     if verify(paths, intent, journal) != final:
         raise _conflict('Managed authored publication is incomplete')

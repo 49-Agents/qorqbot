@@ -73,7 +73,7 @@ class InstanceOwnership:
                 except OSError as error:
                     raise self._unavailable("the lock file is a symlink or cannot be opened") from error
                 try:
-                    info = os.fstat(handle.descriptor)
+                    info = private_files.stat_folder(handle.descriptor)
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not private_files.is_mine(info):
                         raise self._unavailable("the lock file is not a plain file owned by this user")
                     if private_files.mode_of(info) & 0o022:

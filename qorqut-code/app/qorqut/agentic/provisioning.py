@@ -84,10 +84,10 @@ def _create_root(paths, name):
     parent = path.parent
     if not parent.is_absolute() or any(p.is_symlink() for p in (parent, *parent.parents)):
         raise DomainError("overseer_storage_unavailable", "Unsafe private provisioning parent")
-    parentfd = private_files.open_folder(parent).descriptor
+    parentfd = private_files.open_folder(parent)
     try:
         private_files.make_folder(parentfd, path.name, mode=MODE)
-        child = private_files.open_child_folder(parentfd, path.name).descriptor
+        child = private_files.open_child_folder(parentfd, path.name)
         try:
             private_files.set_private(child, mode=MODE)
             private_files.sync_folder(child)
@@ -96,9 +96,9 @@ def _create_root(paths, name):
             return {'device': info.st_dev, 'inode': info.st_ino,
                     'mode': private_files.mode_of(info, mask=0o7777), 'uid': private_files.owner_of(info)}
         finally:
-            os.close(child)
+            child.close()
     finally:
-        os.close(parentfd)
+        parentfd.close()
 
 
 def apply(paths) -> dict:
