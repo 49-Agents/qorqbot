@@ -184,11 +184,18 @@ jobs:
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
             './qorqut-code/app[service]'
+      # Each test step reports whether the one before it was green, so one run lists everything that is red here.
       - name: Run the system layer's tests
+        if: success() || failure()
         run: python -I -B -m unittest discover -s qorqut-system/tests
       - name: Import every module of the server on this system
         # A server that starts here must load every module the four packages hold; the test names the exceptions.
+        if: success() || failure()
         run: python -I -B -m unittest discover -s qorqut-code/app/tests -p test_layer_imports.py
+      - name: Run the server's own unit tests
+        # The list this produces is what the Windows step of the work is fixed against, one file at a time.
+        if: success() || failure()
+        run: python -I -B -m unittest discover -s qorqut-code/app/tests
 
   dashboard:
     needs: changes
