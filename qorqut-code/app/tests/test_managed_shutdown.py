@@ -19,6 +19,7 @@ from pathlib import Path
 
 from qorqut.managed_runtime import launcher, shutdown, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
+from qorqut_system import locks
 from test_managed_host import wait_for
 
 
@@ -139,10 +140,9 @@ class LockHeldByStrangerTest(ShutdownTestCase):
     def test_a_lock_nobody_can_show_to_be_a_host_is_reported_and_left_alone(self):
         state = self.states / "stranger"
         layout.private_directory(state)
-        import fcntl
-        descriptor = os.open(state / layout.LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
-        self.addCleanup(os.close, descriptor)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        lock = locks.open_lock(state, layout.LOCK_FILE)
+        self.addCleanup(lock.close)
+        lock.acquire()
         report = shutdown.shutdown(self.instance, 0.3, close_timeout=0.3)
         self.assertFalse(report["ok"])
         self.assertEqual(report["remaining"], ["stranger"])

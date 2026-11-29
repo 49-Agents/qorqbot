@@ -1,9 +1,7 @@
 """Every agent uses the one Shared browser: one action connects every agent, who may manage it, repair, and no fallback."""
 
 from contextlib import nullcontext
-import fcntl
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -18,6 +16,7 @@ from qorqut.bootstrap.client import write_json_private
 from qorqut.browser import agent_browsers, setup, sign_in
 from qorqut.browser.access import BrowserAccess
 from qorqut.browser.agent_browsers import AgentBrowserManager, MEMBERSHIP_FILE, SHARED_ID, command_use, shared_target, uses_shared
+from qorqut_system import locks
 
 ATLAS = "11111111-1111-4111-8111-111111111111"
 SCOUT = "22222222-2222-4222-8222-222222222222"
@@ -469,9 +468,9 @@ class RepairTest(SharedProfileTest):
 
     def test_repair_drops_no_record_while_a_process_holds_the_browsers_lock(self):
         self.damage()
-        lock = os.open(self.state(SHARED_ID) / "supervisor.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, lock)
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = locks.open_lock(self.state(SHARED_ID), "supervisor.lock")
+        self.addCleanup(lock.close)
+        lock.acquire(wait=False)
         self.assertEqual(self.refused("repair").code, "browser_state_unverified")
         self.assertEqual((self.state(SHARED_ID) / "meta.json").read_text(), "not json at all")
         self.assertTrue(self.own_target.exists())

@@ -28,6 +28,7 @@ from qorqut.bootstrap.bridge_binding import BridgeBinding
 from qorqut.bootstrap.native_binding import MANAGED_PROBE, NativeBindingAdapter, managed_host
 from qorqut.bootstrap.terminal_chat import process_fields
 from qorqut.native_chat.probe import SessionProbe
+from qorqut_system import processes
 
 AGENT = "agent-1"
 HOST_ARGV = [b"/usr/bin/python3", b"-B", b"-m", b"qorqut.managed_runtime.host", b"--state", b"/runtime/managed-agents/a"]
@@ -301,9 +302,8 @@ class CodexRealCase(unittest.TestCase):
 
     @staticmethod
     def reap(process_):
-        import signal
         try:
-            os.killpg(process_.pid, signal.SIGKILL)
+            processes.kill_process_group(process_.pid)
         except ProcessLookupError:
             pass
         process_.wait()

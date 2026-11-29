@@ -14,10 +14,11 @@ import unittest
 from unittest import mock
 
 from qorqut import process_info
-from qorqut_system import processes_unix
+from qorqut_system import processes, processes_unix
 
 ROOT = Path('/fake/qorqbot').resolve()
-UID = os.geteuid()
+UID = processes.effective_user_id()      # the layer's own scan compares with the effective user
+OTHER_UID = 'another-user'               # a value that is not this user's: an account is compared, never computed
 
 
 class FakeTable:
@@ -120,7 +121,7 @@ class DarwinOwnedTests(unittest.TestCase):
 
     def test_other_users_are_ignored(self):
         table = FakeTable({
-            80: {'exe': str(ROOT / 'runtime/venv/bin/python'), 'cwd': str(ROOT), 'env': MARKER, 'parent': 1, 'uid': UID + 1},
+            80: {'exe': str(ROOT / 'runtime/venv/bin/python'), 'cwd': str(ROOT), 'env': MARKER, 'parent': 1, 'uid': OTHER_UID},
         })
         self.assertEqual(table.owned(), [])
 

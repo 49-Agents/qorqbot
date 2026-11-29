@@ -25,6 +25,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut_operations.projects.creation import creation as project_creation
 from qorqut_operations.storage.directories import DirectoryEffects
 from qorqut_operations.storage.directory_layout import checked_values, directory_values
+from qorqut_system import private_files
 
 from test_preparation_modes import Fixture as PreparationFixture
 
@@ -164,11 +165,11 @@ class CreatedProject(unittest.TestCase):
     def test_the_created_code_folder_exists_and_is_empty(self):
         root = Path(tempfile.mkdtemp(prefix="created project ")).resolve()
         self.addCleanup(shutil.rmtree, root, True)
-        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        descriptor = private_files.open_folder(root)
         try:
             DirectoryEffects._build(descriptor, checked_values(directory_values(project_creation.LAYOUT)))
         finally:
-            os.close(descriptor)
+            descriptor.close()
         self.assertEqual(sorted(path.name for path in root.iterdir()), ["code"])
         self.assertTrue((root / "code").is_dir())
         self.assertEqual(list((root / "code").iterdir()), [])

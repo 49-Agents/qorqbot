@@ -3,7 +3,6 @@
 Chrome and the solver are stand-ins. What ``captcha.js`` does inside a page is checked on a real Chrome by
 ``scripts/check_browser_captcha.py``; here its answers are scripted."""
 
-import fcntl
 import json
 from pathlib import Path
 import tempfile
@@ -17,6 +16,7 @@ from qorqut.bootstrap import browser
 from qorqut.browser import captcha, captcha_solver, live, tab_reference
 from qorqut.browser.access import BrowserAccess
 from qorqut.browser.captcha import Frame
+from qorqut_system import locks
 
 KEY, TOKEN = "test-solver-key", "test-solver-answer"
 AGENT, WORKER, TAB = "4f6c1a2e-8d35-4b97-a1c0-2e9d7f3b5a64", "8fdca155-2f3b-4735-800f-41624c6d26cc", "A1B2C3D4E5F60718293A4B5C6D7E8F90"
@@ -554,8 +554,7 @@ class CommandTest(unittest.TestCase):
     def test_it_holds_the_sessions_command_lock_so_no_other_command_of_the_agent_runs_into_it(self):
         directory = self.workspace / "work/browser" / browser.session_name(self.workspace, self.target[0], "configured:agent-1")
         directory.mkdir(parents=True)
-        with (directory / "command.lock").open("a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
+        with (directory / "command.lock").open("a") as held, locks.held(held):
             with self.assertRaises(browser.BrowserError) as raised:
                 self.run_command({"captcha": "solved"})
         self.assertIn("Another browser command is running", str(raised.exception))

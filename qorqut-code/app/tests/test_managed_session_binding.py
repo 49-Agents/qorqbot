@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -36,6 +35,7 @@ from qorqut.native_chat.probe import (Observation, ProbeResult, REASON_LIVE, REA
 from qorqut.native_chat.service import NativeBackend
 from qorqut.native_chat.sessions import SessionRegistry
 from qorqut.native_chat.contracts import OwnerInputOutcome
+from qorqut_system import processes as system_processes
 
 AGENT, OWNER = "agent-1", "owner-1"
 CONVERSATION = "11111111-1111-4111-8111-111111111111"
@@ -933,7 +933,7 @@ class RealProcessCase(unittest.TestCase):
     @staticmethod
     def reap(process):
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            system_processes.kill_process_group(process.pid)
         except ProcessLookupError:
             pass
         process.wait()

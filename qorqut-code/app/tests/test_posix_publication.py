@@ -12,6 +12,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut import posix_files
+from qorqut_system import private_files
 from qorqut_system import publication_unix
 
 
@@ -22,8 +23,8 @@ class PublicationTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.target = self.root / "target"
         self.target.mkdir(mode=0o700)
-        self.fd = os.open(self.target, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, self.fd)
+        self.fd = private_files.open_folder(self.target)
+        self.addCleanup(self.fd.close)
         self.staging = self.root / "staging"
         posix_files.prepare_publication(self.staging)
 
@@ -100,12 +101,12 @@ class DarwinStagingTest(unittest.TestCase):
 
     def test_unprepared_staging_fails_closed(self):
         publication_unix._staging.pop("fd", None)
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        fd = private_files.open_folder(self.root)
         try:
             with self.assertRaises(DomainError):
                 posix_files.anonymous_file(fd)
         finally:
-            os.close(fd)
+            fd.close()
 
 
 @contextlib.contextmanager
@@ -287,8 +288,8 @@ class LinuxUnchangedTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "O_TMPFILE"), "needs O_TMPFILE")
     def test_publication_does_not_use_or_require_staging(self):
         publication_unix._staging.pop("fd", None)
-        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, fd)
+        fd = private_files.open_folder(self.root)
+        self.addCleanup(fd.close)
         with foreign_device(self.root):
             pending = posix_files.anonymous_file(fd)
         try:

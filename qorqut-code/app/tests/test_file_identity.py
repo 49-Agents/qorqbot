@@ -93,19 +93,20 @@ class AgenticDirectories(unittest.TestCase):
         self.root = Path(self.tmp.name, "agentic")
         (self.root / "packages/a/b").mkdir(parents=True)
         (self.root / "roles").mkdir()
-        self.rootfd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        self.saved_root = layout_files._identity(os.fstat(self.rootfd))
+        self.rootfd = private_files.open_folder(self.root)
+        self.saved_root = layout_files._identity(private_files.stat_folder(self.rootfd))
         self.saved_dirs = layout_files._directories(self.rootfd)
 
     def tearDown(self):
-        os.close(self.rootfd)
+        self.rootfd.close()
         self.tmp.cleanup()
 
     def test_restart_keeps_the_saved_root_and_directories_valid(self):
         with restarted():
             live_dirs = layout_files._directories(self.rootfd)
             self.assertNotEqual(live_dirs, self.saved_dirs)  # the old exact comparison failed here
-            self.assertTrue(file_identity.tree_matches(self.saved_dirs, live_dirs, os.fstat(self.rootfd).st_dev))
+            self.assertTrue(file_identity.tree_matches(self.saved_dirs, live_dirs,
+                                                       private_files.stat_folder(self.rootfd).st_dev))
             self.assertTrue(layout_files._root_matches(self.rootfd, self.root, self.saved_root))
             layout_files._open_dir(self.rootfd, "packages/a/b", self.saved_dirs).close()
 
@@ -122,7 +123,8 @@ class AgenticDirectories(unittest.TestCase):
         (self.root / "packages/a/b").mkdir()
         with restarted():
             live_dirs = layout_files._directories(self.rootfd)
-            self.assertFalse(file_identity.tree_matches(self.saved_dirs, live_dirs, os.fstat(self.rootfd).st_dev))
+            self.assertFalse(file_identity.tree_matches(self.saved_dirs, live_dirs,
+                                                        private_files.stat_folder(self.rootfd).st_dev))
             with self.assertRaisesRegex(Exception, "Authored directory identity changed"):
                 layout_files._open_dir(self.rootfd, "packages/a/b", self.saved_dirs)
 

@@ -7,6 +7,7 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 from qorqut.storage import recovery_admin
+from qorqut_system import private_files
 
 
 class PrivateSocketParent(unittest.TestCase):
@@ -16,8 +17,8 @@ class PrivateSocketParent(unittest.TestCase):
         os.chmod(self.root, 0o700)
 
     def folder(self):
-        descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, descriptor)
+        descriptor = private_files.open_folder(self.root)
+        self.addCleanup(descriptor.close)
         return descriptor
 
     def test_a_private_folder_is_accepted(self):

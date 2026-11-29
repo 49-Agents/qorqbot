@@ -1,6 +1,5 @@
 """Synthetic hook I/O and deadlines."""
 from concurrent.futures import ThreadPoolExecutor
-import fcntl
 import io
 import json
 from pathlib import Path
@@ -13,6 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from qorqut.bootstrap import activity_hook as hook
+from qorqut_system import locks
 
 
 class HookTests(unittest.TestCase):
@@ -125,8 +125,8 @@ class HookTests(unittest.TestCase):
     def test_checkpoint_network_does_not_lock_or_overwrite_new_activity(self):
         event, value, path = self.checkpoint()
         def post(registration, body):
-            with path.with_suffix('.lock').open() as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with path.with_suffix('.lock').open() as lock, locks.held(lock, wait=False):
+                pass                    # the network wait does not hold the activity lock: it is free here and fails at once if not
             self.assertTrue(hook.checkpoint_receipt(path.with_suffix('.checkpoint.json'))['claim_id'])
             hook.record(self.event, self.path, 'codex')
             return {'state': 'checked', 'correction': 'Older completion suggestion'}

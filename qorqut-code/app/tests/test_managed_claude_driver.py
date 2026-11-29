@@ -26,6 +26,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import ClaudeSession, ClaudeSessionError
 from qorqut.managed_runtime import claude_driver
+from qorqut_system import processes
 
 FAKE_CLI = r'''#!__PYTHON__
 import json, os, queue, signal, subprocess, sys, threading, time, uuid
@@ -1373,15 +1374,15 @@ class FailureTests(DriverCase):
 
     def test_the_group_is_swept_while_the_leader_is_still_unreaped(self):
         calls = []
-        real = claude_driver.os.killpg
+        real = processes.kill_process_group
 
-        def spy(pid, sig):
-            calls.append((pid, sig, pid_state(pid)))
-            return real(pid, sig)
+        def spy(pid):
+            calls.append((pid, signal.SIGKILL, pid_state(pid)))
+            return real(pid)
         session, recorder = self.make()
         session.start()
         self.send(session, "QUIETKID go")
-        with mock.patch.object(claude_driver.os, "killpg", spy):
+        with mock.patch.object(processes, "kill_process_group", spy):
             recorder.wait("exited", timeout=15)
         sweeps = [call for call in calls if call[1] == signal.SIGKILL]
         self.assertTrue(sweeps)
@@ -1401,7 +1402,7 @@ class FailureTests(DriverCase):
         if sys.platform != "linux":
             self.skipTest("PR_SET_PDEATHSIG is Linux only")
         pid = self.orphaned_cli(die_with_parent=False)
-        self.addCleanup(lambda: os.killpg(pid, 9) if pid_alive(pid) else None)
+        self.addCleanup(lambda: processes.kill_process_group(pid) if pid_alive(pid) else None)
         time.sleep(1.0)
         self.assertTrue(pid_alive(pid))          # proves the test above would notice a missing death signal
 

@@ -20,6 +20,7 @@ from qorqut.instance_paths import InstancePaths
 from qorqut.managed_runtime import mode as runtime_mode, options as launch_options
 from qorqut.migration import managed_cutover as cutover
 from qorqut_operations.contracts import DomainError
+from qorqut_system import processes
 
 CONV_A = '11111111-1111-4111-8111-111111111111'
 CONV_B = '22222222-2222-4222-8222-222222222222'
@@ -30,6 +31,7 @@ AGENTS = (  # id, name, profile runtime, db conversation, db runtime
     ('agent-b', 'dev', 'codex', CONV_B, 'codex'),
     ('agent-c', 'qa', 'codex', CONV_C, 'claude-code'),   # profile says codex, Claude Code really runs
 )
+OTHER_USER = 'another-user'  # a value that is not this user's: the tool compares owners, it never computes one
 
 
 class FakeMachine(cutover.Machine):
@@ -44,7 +46,7 @@ class FakeMachine(cutover.Machine):
     def add(self, pid, ppid, argv, *, comm=None, cwd='/', environ=None, files=(), exe=None, sid=None, uid=None):
         self.procs[pid] = {'ppid': ppid, 'argv': list(argv), 'comm': comm or Path(argv[0]).name, 'cwd': cwd, 'start': str(1000 + pid),
                            'environ': environ or {}, 'files': list(files), 'exe': exe or comm or Path(argv[0]).name,
-                           'sid': pid if sid is None else sid, 'uid': os.getuid() if uid is None else uid}
+                           'sid': pid if sid is None else sid, 'uid': processes.user_id() if uid is None else uid}
         return pid
 
     def session(self, pid):
@@ -705,7 +707,7 @@ class LeftoverProcesses(Installation):
         self.assertIn('still running', cutover.render_apply(result))
 
     def test_a_daemon_of_another_user_or_a_codex_that_is_no_daemon_is_not_reported(self):
-        self.machine.add(700, 1, self.DAEMON, comm='codex', uid=os.getuid() + 1)
+        self.machine.add(700, 1, self.DAEMON, comm='codex', uid=OTHER_USER)
         self.machine.add(701, 1, ['/usr/bin/codex', 'app-server', '--listen', 'stdio://'], comm='codex')
         self.assertEqual(self.survey()['shared_processes'], [])
         self.assertNotIn('Codex background server', cutover.render_inspect(self.survey()))
@@ -793,7 +795,7 @@ class ForeignServers(Installation):
     def test_the_folder_comes_from_the_environment_or_the_folder_installation(self):
         self.assertEqual(cutover.tmux_folder(self.root, {'TMUX_TMPDIR': '/x/y'}), '/x/y')
         self.assertIsNone(cutover.tmux_folder(self.root, {}))
-        (self.root.parent / '.run' / f'tmux-{os.getuid()}').mkdir(parents=True)
+        (self.root.parent / '.run' / f'tmux-{processes.user_id()}').mkdir(parents=True)
         self.assertEqual(cutover.tmux_folder(self.root, {}), str(self.root.parent / '.run'))
         self.assertEqual(cutover.tmux_folder(self.root, {}, '/explicit'), '/explicit')
 
