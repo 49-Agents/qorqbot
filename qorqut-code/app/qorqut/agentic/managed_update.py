@@ -40,7 +40,7 @@ def _publish_intent(path, raw):
         if read_private_file(path, max_bytes=MAX_INTENT_BYTES) != raw:
             raise _conflict('Managed intent differs from retained evidence')
         return
-    parent = private_files.open_folder(directory).descriptor
+    parent = private_files.open_folder(directory)
     try:
         pending = posix_files.anonymous_file(parent)
         try:
@@ -57,7 +57,7 @@ def _publish_intent(path, raw):
         finally:
             posix_files.discard(pending)
     finally:
-        os.close(parent)
+        parent.close()
 
 
 def _require_staging_devices(paths, plan, phase, *, intent_pending):
@@ -213,11 +213,11 @@ def _check_git(paths, intent, journal, *, allow_index_lock=False):
     rootfd = layout_files._open_root(paths.agentic_root)
     try:
         gitdir, head_identity = layout_files._head_identity(rootfd)
-        if (not file_identity.matches(journal['gitdir'], gitdir, os.fstat(rootfd).st_dev)
+        if (not file_identity.matches(journal['gitdir'], gitdir, private_files.stat_folder(rootfd).st_dev)
                 or head_identity != journal['head_identity']):
             raise _conflict('Managed Git directory or symbolic HEAD changed')
     finally:
-        os.close(rootfd)
+        rootfd.close()
     runner = layout_git._runner(paths.agentic_root, history_directory(paths))
     layout_git._reject_filters(runner)
     from .layout_preflight import check as preflight
@@ -245,12 +245,12 @@ def _check_git(paths, intent, journal, *, allow_index_lock=False):
         raise _conflict('Managed Git HEAD changed')
     if os.path.lexists(paths.agentic_root / '.git/index.lock') and not allow_index_lock:
         raise _conflict('Unexpected Git index lock')
-    fd = private_files.open_folder(paths.agentic_root / '.git').descriptor
+    fd = private_files.open_folder(paths.agentic_root / '.git')
     try:
         held, _, index = layout_git._read_index_at(fd, 'index')
         os.close(held)
     finally:
-        os.close(fd)
+        fd.close()
     original = base64.b64decode(intent['index']['content_base64'], validate=True)
     final = original if git is None else base64.b64decode(git['final_index']['content_base64'], validate=True)
     if index not in (original, final):
@@ -415,11 +415,11 @@ def _check_source_if_present(intent):
 def _new_journal(paths, intent, prior_binding, provisioned):
     rootfd = layout_files._open_root(paths.agentic_root)
     try:
-        root = layout_files._identity(os.fstat(rootfd))
+        root = layout_files._identity(private_files.stat_folder(rootfd))
         gitdir, head = layout_files._head_identity(rootfd)
         dirs = layout_files._directories(rootfd)
     finally:
-        os.close(rootfd)
+        rootfd.close()
     return {'schema_version': 1, 'phase': 'prepared', 'plan_digest': intent['plan']['plan_digest'],
             'intent_sha256': intent['receipt_sha256'], 'attribution': intent['attribution'],
             'prior_binding_sha256': intent['prior_binding_sha256'], 'prior_binding': prior_binding,
@@ -558,7 +558,7 @@ def apply(paths, plan, *, attribution, acknowledge_grants=False):
             _check_runtime(paths, intent, after=False, commit=None)
             original = base64.b64decode(intent['index']['content_base64'], validate=True)
             final = managed_git.verify(paths, intent, journal['git'], history_directory(paths))
-            gitfd = private_files.open_folder(paths.agentic_root / '.git').descriptor
+            gitfd = private_files.open_folder(paths.agentic_root / '.git')
             try:
                 def check(lockfd, *, expected):
                     if managed_journal.read(journal_path) != journal:
@@ -571,7 +571,7 @@ def apply(paths, plan, *, attribution, acknowledge_grants=False):
                 layout_git._index_effect(gitfd, journal_path, journal, original, final, check)
                 saved[0] = deepcopy(journal)
             finally:
-                os.close(gitfd)
+                gitfd.close()
         commit = journal['git']['commit'] if journal['git'] else intent['head']
         if journal['phase'] == 'git_published':
             _common(paths, intent, journal, prior_raw)
