@@ -67,13 +67,14 @@ class BackgroundProcesses(Started):
         processes.stop_process_group(process)
         self.assertIsNotNone(process.poll())
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_process_that_already_ended_is_not_an_error(self):
         process = self.start([PYTHON, "-c", "pass"])
         process.wait()
         processes.stop_process_group(process)
         self.assertIsNotNone(process.poll())
 
-    @unittest.skipIf(WINDOWS, "Windows has no process group to signal")
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_the_group_is_signalled_even_when_the_leader_has_ended(self):
         process = self.start([PYTHON, "-c", "pass"])
         process.wait()                                       # a leader that has exited, as a caller's loop may find it
@@ -82,6 +83,7 @@ class BackgroundProcesses(Started):
         self.assertEqual(group.call_args_list[0].args, (process.pid, signal.SIGTERM))
         self.assertIsNotNone(process.poll())
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_the_group_is_not_signalled_when_the_caller_does_not_ask(self):
         process = self.start([PYTHON, "-c", "pass"])
         process.wait()
@@ -127,15 +129,18 @@ class BackgroundProcesses(Started):
         with self.assertRaises(ValueError):                 # the old line converted the value into the path
             processes.open_links("abc")
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_the_effective_user_is_the_one_the_process_acts_as(self):
         self.assertEqual(processes.effective_user_id(), os.geteuid() if not WINDOWS else None)
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_live_process_is_not_a_zombie(self):
         process = self.start()
         self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
         self.assertFalse(processes.is_zombie(process.pid))
 
     @unittest.skipIf(WINDOWS, "Windows has no sessions")
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_started_process_leads_its_own_session(self):
         process = self.start()
         self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
@@ -261,6 +266,7 @@ class Observations(Started):
 class Signalling(unittest.TestCase):
     """Asking a process to stop, and forcing it: only a group this layer made is signalled as a group."""
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_group_is_signalled_only_when_asked_and_only_when_the_process_leads_it(self):
         process = mock.Mock(pid=123)
         with mock.patch.object(processes_unix.os, "getpgid", return_value=123), \
@@ -277,12 +283,14 @@ class Signalling(unittest.TestCase):
             killpg.assert_not_called()
             process.kill.assert_called_once_with()
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_process_that_has_gone_is_not_an_error(self):
         process = mock.Mock(pid=123)
         with mock.patch.object(processes_unix.os, "getpgid", side_effect=ProcessLookupError):
             processes.terminate_process(process)
         process.terminate.assert_not_called()
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_whole_group_is_signalled_by_the_id_it_leads(self):
         import signal
         with mock.patch.object(processes_unix.os, "killpg") as killpg:
@@ -297,6 +305,7 @@ class Signalling(unittest.TestCase):
                 processes.kill_process_group(123)
 
     @unittest.skipIf(WINDOWS, "Windows has no signal of its own to give one process")
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_one_process_is_signalled_by_its_id_and_not_its_group(self):
         import signal
         with mock.patch.object(processes_unix.os, "kill") as kill, \
