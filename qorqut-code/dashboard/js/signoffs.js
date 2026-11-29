@@ -532,8 +532,16 @@ function sgCreateView(options) {
   const refitAll = () => sg.mount?.querySelectorAll('.sg-message-editor, .sg-feedback, .sg-question-notes').forEach(field => { if (fittedWidths.has(field) && field.offsetParent) (field.classList.contains('sg-message-editor') ? fitMessage : fitFeedback)(field); });
   document.fonts?.addEventListener?.('loadingdone', refitAll);
   const watchWidth = field => { if (widthObserver && !fittedWidths.has(field)) { fittedWidths.set(field, field.getBoundingClientRect().width ? null : 0); widthObserver.observe(field); } };
-  const fitFeedback = field => { watchWidth(field); field.style.height = ''; if (field.offsetParent && field.scrollHeight > field.clientHeight) field.style.height = field.scrollHeight + field.offsetHeight - field.clientHeight + 'px'; };
-  const fitMessage = field => { watchWidth(field); field.style.height='auto'; field.style.height=field.scrollHeight+'px'; };
+  // Measuring a field collapses it for a moment, which shortens every scroll area around it; the browser then pulls their
+  // scroll position up and does not put it back, so typing a letter anywhere in a Signoff jumped its body towards the top.
+  const keepScroll = (field, fit) => {
+    const kept = [];
+    for (let node = field.parentElement; node; node = node.parentElement) if (node.scrollTop) kept.push([node, node.scrollTop]);
+    fit();
+    for (const [node, top] of kept) if (node.scrollTop !== top) node.scrollTop = top;
+  };
+  const fitFeedback = field => { watchWidth(field); keepScroll(field, () => { field.style.height = ''; if (field.offsetParent && field.scrollHeight > field.clientHeight) field.style.height = field.scrollHeight + field.offsetHeight - field.clientHeight + 'px'; }); };
+  const fitMessage = field => { watchWidth(field); keepScroll(field, () => { field.style.height='auto'; field.style.height=field.scrollHeight+'px'; }); };
   function questionDraft(s) {
     const key = questionKey(s);
     if (!key) return {answers:sgQuestionAnswers(s, []), errors:{}, conflict:''};
