@@ -28,6 +28,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import errno
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -70,6 +71,7 @@ _ERROR_PATH_NOT_FOUND = 3
 _ERROR_ACCESS_DENIED = 5
 _ERROR_SHARING_VIOLATION = 32
 _ERROR_LOCK_VIOLATION = 33
+_ERROR_HANDLE_EOF = 38                          # a read that starts at or past the end of the file
 _ERROR_ALREADY_EXISTS = 183
 _ERROR_FILE_EXISTS = 80
 _ERROR_DELETE_PENDING = 303
@@ -125,6 +127,13 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
                 ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD)]
 
 
+class _OVERLAPPED(ctypes.Structure):
+    """The offset a single read or write starts at, in place of the moved file position the handle shares."""
+
+    _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]
+
+
 def _api():
     """The two libraries and the shapes of the calls this module makes, set up once."""
     global _kernel32, _advapi32
@@ -152,6 +161,8 @@ def _api():
     kernel32.WriteFile.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
                                    ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
     kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.ReOpenFile.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+    kernel32.ReOpenFile.restype = wintypes.HANDLE
     kernel32.FlushFileBuffers.argtypes = (wintypes.HANDLE,)
     kernel32.FlushFileBuffers.restype = wintypes.BOOL
     kernel32.SetEndOfFile.argtypes = (wintypes.HANDLE,)
@@ -713,6 +724,74 @@ def read_only_flags():
 
     Windows has no waiting open of a file and no inherited handle from this call, so only the read access is asked."""
     return os.O_RDONLY | getattr(os, "O_BINARY", 0)
+
+
+def _offset_in_parts(offset):
+    """A 64-bit file offset as the two halves the system takes, refused when it points before the start."""
+    if offset < 0:
+        raise OSError(errno.EINVAL, "Invalid argument")
+    return offset & 0xFFFFFFFF, (offset >> 32) & 0xFFFFFFFF
+
+
+def _second_handle(descriptor, access):
+    """A handle of its own on the file a descriptor holds, sharing it for reading, writing and deleting.
+
+    The caller's handle is never sought, read or written: a program this process started can hold a copy of it, and
+    its file position is shared with that copy, so moving it here would move where the caller's next read or write
+    starts. This second handle has a position of its own and is closed after one operation."""
+    kernel32, _ = _api()
+    handle = kernel32.ReOpenFile(_handle_for(descriptor), access, _FILE_SHARE_ALL, 0)
+    if handle in (None, _INVALID_HANDLE):
+        raise _error("a private file")
+    return handle
+
+
+def read_at(descriptor, size, offset):
+    """Up to ``size`` bytes of an opened file at ``offset``, leaving where the caller's next read starts as it was.
+
+    A read that reaches the end of the file is short, and one that starts at or past it is empty."""
+    low, high = _offset_in_parts(offset)
+    if size <= 0:
+        return b""
+    kernel32, _ = _api()
+    handle = _second_handle(descriptor, _GENERIC_READ)
+    try:
+        buffer = ctypes.create_string_buffer(size)
+        overlapped = _OVERLAPPED(Offset=low, OffsetHigh=high)
+        read = wintypes.DWORD(0)
+        if not kernel32.ReadFile(handle, buffer, size, ctypes.byref(read), ctypes.byref(overlapped)):
+            if ctypes.get_last_error() == _ERROR_HANDLE_EOF:
+                return b""
+            raise _error("a private file")
+        return buffer.raw[:read.value]
+    finally:
+        _close(handle)
+
+
+def write_at(descriptor, data, offset):
+    """Write ``data`` to an opened file at ``offset``, leaving where the caller's next write starts as it was."""
+    view = memoryview(data)
+    _offset_in_parts(offset)
+    if not view:
+        return 0
+    payload = bytes(view)
+    kernel32, _ = _api()
+    handle = _second_handle(descriptor, _GENERIC_WRITE)
+    try:
+        written = 0
+        while written < len(payload):
+            low, high = _offset_in_parts(offset + written)
+            overlapped = _OVERLAPPED(Offset=low, OffsetHigh=high)
+            moved = wintypes.DWORD(0)
+            if not kernel32.WriteFile(handle, payload[written:], len(payload) - written,
+                                      ctypes.byref(moved), ctypes.byref(overlapped)):
+                raise _error("a private file")
+            if not moved.value:
+                raise OSError("The file accepted no data")
+            written += moved.value
+        return written
+    finally:
+        _close(handle)
 
 
 @_takes_a_folder

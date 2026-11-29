@@ -139,6 +139,18 @@ def read_only_flags():
     return os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 
+def read_at(descriptor, size, offset):
+    """Up to ``size`` bytes of an opened file at ``offset``, leaving where the caller's next read starts as it was.
+
+    A read that reaches the end of the file is short, and one that starts at or past it is empty."""
+    return os.pread(descriptor, size, offset)
+
+
+def write_at(descriptor, data, offset):
+    """Write ``data`` to an opened file at ``offset``, leaving where the caller's next write starts as it was."""
+    return os.pwrite(descriptor, data, offset)
+
+
 def create_file(folder, name, *, mode=FILE_MODE):
     """Create a new file in the folder exclusively and return its open descriptor, for a caller that writes it in
     pieces; an existing file is never replaced."""

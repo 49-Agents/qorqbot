@@ -269,6 +269,68 @@ class FolderOperations(unittest.TestCase):
         self.assertTrue(private_files.user_key())
 
 
+class PositionalReadsAndWrites(unittest.TestCase):
+    """Reading and writing at a named offset without moving where the caller's next read or write starts."""
+
+    def setUp(self):
+        self.parent = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.parent)
+        self.folder = private_files.open_folder(self.parent / "archives", create=True)
+        self.addCleanup(self.folder.close)
+        self.path = self.parent / "archives" / "log"
+
+    def opened(self, name, flags=os.O_RDONLY):
+        private_files.create_entry(self.folder, name, b"0123456789")
+        return private_files.open_entry(self.folder, name, flags)
+
+    def test_a_read_at_an_offset_returns_the_bytes_there(self):
+        descriptor = self.opened("log")
+        try:
+            self.assertEqual(private_files.read_at(descriptor, 3, 4), b"456")
+            self.assertEqual(private_files.read_at(descriptor, 0, 4), b"")
+        finally:
+            os.close(descriptor)
+
+    def test_a_read_that_reaches_the_end_is_short_and_one_past_it_is_empty(self):
+        descriptor = self.opened("log")
+        try:
+            self.assertEqual(private_files.read_at(descriptor, 4, 8), b"89")
+            self.assertEqual(private_files.read_at(descriptor, 4, 10), b"")
+            self.assertEqual(private_files.read_at(descriptor, 4, 0), b"0123")
+        finally:
+            os.close(descriptor)
+
+    def test_a_read_leaves_the_position_the_caller_was_reading_at(self):
+        descriptor = self.opened("log")
+        try:
+            os.lseek(descriptor, 2, os.SEEK_SET)
+            self.assertEqual(private_files.read_at(descriptor, 3, 6), b"678")
+            self.assertEqual(os.lseek(descriptor, 0, os.SEEK_CUR), 2)
+            self.assertEqual(os.read(descriptor, 2), b"23")
+        finally:
+            os.close(descriptor)
+
+    def test_a_write_at_an_offset_writes_there_and_leaves_the_callers_position(self):
+        descriptor = self.opened("log", os.O_RDWR)
+        try:
+            os.lseek(descriptor, 5, os.SEEK_SET)
+            self.assertEqual(private_files.write_at(descriptor, b"abc", 2), 3)
+            self.assertEqual(os.lseek(descriptor, 0, os.SEEK_CUR), 5)
+            self.assertEqual(os.read(descriptor, 2), b"56")
+        finally:
+            os.close(descriptor)
+        self.assertEqual(self.path.read_bytes(), b"01abc56789")
+
+    def test_a_write_past_the_end_extends_the_file(self):
+        descriptor = self.opened("log", os.O_RDWR)
+        try:
+            self.assertEqual(private_files.write_at(descriptor, memoryview(b"ab"), 12), 2)
+        finally:
+            os.close(descriptor)
+        self.assertEqual(self.path.read_bytes(), b"0123456789\x00\x00ab")
+
+
+
 class FoldersInsideTheFolder(unittest.TestCase):
     """Folders made, opened and removed inside the opened folder."""
 
