@@ -590,7 +590,7 @@ def converge(runtime_directory, *, download=fetch, check=start_check, automatic=
     root = chrome_root(runtime_directory)
     try:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        info = root.lstat()
+        info = _private_files.stat_folder(root)
         if not stat.S_ISDIR(info.st_mode) or not _private_files.is_mine(info):
             raise OSError("the Chrome folder is not a folder of the application user")
         with _install_lock(root):

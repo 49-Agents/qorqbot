@@ -83,7 +83,7 @@ def _file(descriptor, name, *, private=False):
             raise DomainError("forbidden", "Managed target is a symbolic link") from None
         raise
     with os.fdopen(file, "rb") as stream:
-        info = os.fstat(stream.fileno())
+        info = private_files.stat_folder(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise DomainError("forbidden", "Managed target is not an ordinary file")
         if private and not private_files.is_private(info):

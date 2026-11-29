@@ -34,7 +34,7 @@ def _unsafe_parent(path: Path, base: Path):
         if current.exists():
             if not current.is_dir():
                 return "unsafe_parent_not_directory"
-            status = current.stat()
+            status = private_files.stat_folder(current)
             if not private_files.is_mine(status):
                 return "unsafe_parent_owner"
             if not private_files.is_private(status):
@@ -54,7 +54,7 @@ def inspect(path: Path, base: Path):
         return "unsafe_symlink"
     if not path.is_dir():
         return "unsafe_not_directory"
-    status = path.stat()
+    status = private_files.stat_folder(path)
     if not private_files.is_mine(status):
         return "unsafe_owner"
     if not private_files.is_private(status):

@@ -107,7 +107,7 @@ class Authentication:
                     pass
                 descriptor = private_files.open_read(path.parent, path.name)
                 with os.fdopen(descriptor, "rb") as stream:
-                    if not private_files.is_private(os.fstat(stream.fileno())):
+                    if not private_files.is_private(private_files.stat_folder(stream.fileno())):
                         raise DomainError("authority_invalid", "Session signing material must have mode 0600")
                     self._key = stream.read(4096)
             finally:
