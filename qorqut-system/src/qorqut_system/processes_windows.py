@@ -752,7 +752,7 @@ class Conversation:
                 self._wait()
             self._check()
         if failure:
-            raise PipeExchange('ended', 'the program stopped reading its input')
+            raise failure[0]
 
     def expect(self, line):
         """Read one line of the program's output and require it to be ``line``."""
@@ -790,29 +790,33 @@ class Conversation:
                     raise self._timed_out()
                 self._condition.wait(min(remaining, 0.05))
             self._check()
-        try:
-            code = self._process.wait(timeout=max(0.01, self._deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise self._timed_out() from None
-        if code != 0 or self._output or self._errors:
+        if self._process.wait(timeout=max(0.01, self._deadline - time.monotonic())) != 0 or self._output or self._errors:
             raise PipeExchange('dirty', 'the program did not finish cleanly')
 
     def close(self):
+        """Release the pipes and the program, in the order the Unix half uses.
+
+        A program still running gets its input closed and one second to end by itself before it is killed, and the
+        reader threads are joined before the pipes they read are closed."""
         if self._closed:
             return
         self._closed = True
+        if self._process.poll() is None:
+            try:
+                self._process.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                self._process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+        for reader in self._readers:
+            reader.join(timeout=5)
         for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
             try:
                 stream.close()
             except (OSError, ValueError):
-                pass
-        for reader in self._readers:
-            reader.join(timeout=1)
-        if self._process.poll() is None:
-            try:
-                self._process.kill()
-                self._process.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
                 pass
 
     def __enter__(self):

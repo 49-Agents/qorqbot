@@ -598,3 +598,48 @@ class BoundedConversation(unittest.TestCase):
             with self.assertRaises(PipeExchange) as caught:
                 talk.finish()
         self.assertEqual(caught.exception.reason, "dirty")
+
+    def test_a_send_larger_than_the_pipe_is_drained_while_it_waits(self):
+        script = ("import sys, time\n"
+                  "sys.stdout.write('ready\\n')\n"
+                  "sys.stdout.flush()\n"
+                  "time.sleep(0.2)\n"
+                  "seen = 0\n"
+                  "for line in sys.stdin:\n"
+                  "    seen += len(line)\n"
+                  "    if seen >= 262144:\n"
+                  "        break\n"
+                  "sys.stdout.write('got %d\\n' % seen)\n"
+                  "sys.stdout.flush()\n")
+        with processes.converse([PYTHON, "-c", script], timeout=20) as talk:
+            talk.expect(b"ready")
+            line = b"x" * 1023 + b"\n"
+            talk.send(line * 256)
+            talk.expect(b"got 262144")
+            talk.finish()
+
+    def test_a_program_that_is_given_up_on_gets_time_to_end_by_itself(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        marker = root / "marker"
+        script = ("import sys, time\n"
+                  "rest = sys.stdin.read()\n"
+                  "time.sleep(0.3)\n"
+                  "open(sys.argv[1], 'w').write('ended')\n")
+        talk = processes.converse([PYTHON, "-c", script, str(marker)], timeout=20)
+        try:
+            talk.abort(b"abort\n")
+        finally:
+            talk.close()
+        self.assertTrue(marker.exists(), "the program was killed before it could end by itself")
+
+    def test_a_line_that_arrives_after_the_deadline_is_refused(self):
+        late = [PYTHON, "-c", "import sys, time\ntime.sleep(0.4)\nsys.stdout.write('late\\n')\n"
+                              "sys.stdout.flush()\n"]
+        with processes.converse(late, timeout=0.2) as talk:
+            started = time.monotonic()
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"late")
+            elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(elapsed, 0.35, "the wait did not refuse at the deadline")

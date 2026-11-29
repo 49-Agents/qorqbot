@@ -472,11 +472,20 @@ class Conversation:
         return PipeExchange('timeout', 'the program conversation ran out of time')
 
     def _drain(self):
-        """Read whatever one program stream holds, and refuse a stream that grows past its bound."""
-        events = self._selector.select(max(0.0, self._deadline - time.monotonic()))
+        """Read whatever one program stream holds, and refuse a stream that grows past its bound.
+
+        Called while waiting for the program's input to become writable too, so the input pipe, registered without a
+        buffer of its own, is only waited on and never read; and every wait refuses at the deadline, as the pump it
+        came from does."""
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise self._timed_out()
+        events = self._selector.select(remaining)
         if not events:
             raise self._timed_out()
         for key, _ in events:
+            if key.data is None:
+                continue
             chunk = os.read(key.fd, 65536)
             if not chunk:
                 self._selector.unregister(key.fileobj)
@@ -529,20 +538,29 @@ class Conversation:
             raise PipeExchange('dirty', 'the program did not finish cleanly')
 
     def close(self):
+        """Release the pipes and the program, the way the pump this came from does.
+
+        A program still running gets its input closed and one second to end by itself before it is killed: on the
+        abort path the program must be able to read the caller's word or the end of its input, remove its own lock
+        files and end, which a kill does not let it do."""
         if self._closed:
             return
         self._closed = True
         self._selector.close()
+        if self._process.poll() is None:
+            try:
+                self._process.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
         for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
             try:
                 stream.close()
             except (OSError, ValueError):
-                pass
-        if self._process.poll() is None:
-            try:
-                self._process.kill()
-                self._process.wait(timeout=5)
-            except (OSError, subprocess.TimeoutExpired):
                 pass
 
     def __enter__(self):
