@@ -10,14 +10,25 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import socket
 import tempfile
-import time
 import unittest
 
 from qorqut_system import channel
 from qorqut_system.errors import UnsupportedSystem
 
 import windows_helpers as helpers
+
+CONNECTS_ITSELF = """
+import sys
+from qorqut_system import channel
+connection = channel.new_socket()
+channel.connect_socket(connection, sys.argv[1], timeout=20)
+connection.settimeout(20)
+connection.sendall(b"hello from the client\\n")
+print(connection.recv(64).decode().strip(), flush=True)
+connection.close()
+"""
 
 CLIENT = """
 import sys
@@ -90,10 +101,34 @@ class Pipes(unittest.TestCase):
     def test_the_forms_that_need_a_name_inside_a_folder_are_refused(self):
         for call in (lambda: channel.listen_in_directory(None, "control"),
                      lambda: channel.connect_in_directory(None, "control"),
-                     lambda: channel.remove_in_directory(None, "control", None),
-                     lambda: channel.new_socket()):
+                     lambda: channel.remove_in_directory(None, "control", None)):
             with self.subTest(call=call), self.assertRaises(UnsupportedSystem):
                 call()
+
+    def test_a_connection_the_caller_connects_itself_is_the_form_the_client_uses(self):
+        listener = channel.listen(self.path, timeout=20)
+        self.addCleanup(listener.close)
+        connection = channel.new_socket()
+        self.addCleanup(connection.close)
+        client = helpers.child(CONNECTS_ITSELF, self.path)
+        self.addCleanup(helpers.close_child, client)
+        accepted, _address = listener.accept()
+        self.addCleanup(accepted.close)
+        connection_seen = accepted.recv(64)
+        self.assertEqual(connection_seen, b"hello from the client\n")
+        accepted.sendall(b"hello from the server\n")
+        self.assertEqual(client.stdout.readline().strip(), "hello from the server")
+
+    def test_an_accept_that_times_out_can_be_asked_again(self):
+        listener = channel.listen(self.path, timeout=0.2)
+        self.addCleanup(listener.close)
+        with self.assertRaises(socket.timeout):
+            listener.accept()
+        client = helpers.child(CONNECTS_ITSELF, self.path)
+        self.addCleanup(helpers.close_child, client)
+        accepted, _address = listener.accept()
+        self.addCleanup(accepted.close)
+        self.assertEqual(accepted.recv(64), b"hello from the client\n")
 
 
 if __name__ == "__main__":
