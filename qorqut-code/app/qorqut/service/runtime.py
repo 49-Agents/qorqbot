@@ -19,6 +19,7 @@ from qorqut.composition.delegation import (HOST_DELEGATED_CREATION_GROUPS, HOST_
 from qorqut.composition.files import FileTargetResolver, lock_paths
 from qorqut.composition.policy import HOST_POLICY_RULES
 from qorqut.composition.transactions import require_change_feed
+from qorqut.extension_exports import ExportFolder
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import NO_EXTENSIONS, ExtensionSet, arrange, installed_selection
 from qorqut.instance_paths import InstancePaths
@@ -137,6 +138,12 @@ class Runtime:
         if self.paths is None:
             raise DomainError("invalid_configuration", "This runtime has no instance folder")
         return PrivateFolder(self.paths.instance_root, extension_id)
+
+    def extension_exports(self, extension_id):
+        """The save step of one extension for a file meant for the owner; nothing is created until its first save."""
+        if self.paths is None:
+            raise DomainError("invalid_configuration", "This runtime has no instance folder")
+        return ExportFolder(self.paths, extension_id)
 
     @contextmanager
     def recovery_quiescence(self, **kwargs):
