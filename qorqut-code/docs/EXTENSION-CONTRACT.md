@@ -450,6 +450,13 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
     - A fault while judging never stops a start: it becomes a sentence on that extension, and an unexpected one is
       logged.
 
+**Files for the owner**
+
+15. Rule 10 keeps an extension's own data private; a file meant for the owner, such as an export, is saved with
+    `runtime.extension_exports(<id>).save(agent_id, name, data)`. It goes into the calling agent's own folder under
+    `exports/<id>/`, never replaces a file, and the answer's `url` and `markdown` are a file-viewer link the agent can
+    give the owner in chat.
+
 ## 11. What Qorqbot provides for every extension
 
 An extension author writes none of the following.
@@ -463,6 +470,7 @@ An extension author writes none of the following.
 | `extensions_switch` | On or off for an agent |
 | The Connections card | One card per extension in Settings > Connections: name, summary, status, the set-up step, on and off |
 | Private storage | One private folder per extension and helpers to read and write it |
+| Files for the owner | One save step (`runtime.extension_exports`) that puts an extension's file in the calling agent's folder under `exports/<id>/` and answers a file-viewer link. The owner previews and downloads it in the viewer |
 | Paid lookups | One door (`runtime.paid_lookups`) through which an extension's code buys an outside lookup through another extension, such as treg, without ever holding its key. Its `params` is the tool's inputs as an object or a list, and the answer names `upstream_failed` when the provider refused the request. The answer also names `refused` and, in `error`, the provider's own short word for a refusal. The provider applies its ceiling and records every call. Its `state` answers whether a lookup can be bought now, the remaining balance and the most one lookup may cost, and buys nothing |
 | The index of downloadable extensions | One file next to the app, written for each app release: for each extension its id, version, name, summary, app versions, platforms, set-up kind and required extensions, and for each bundle its platform, address, checksum and size |
 | Hooks and nudges | Reads every switched-on extension's `hooks.yaml` and delivers the texts at the five points |
@@ -569,6 +577,7 @@ files hold, it reports a problem and never fails.
 | Ordubashy's hand-in of a key, and the set-up guide | Exist: `give` of `extensions_setup` for set-up kind `key`, and `setup.guide`, checked by the checker and at start, given with status and start |
 | The Connections card drawn from the manifest | Exists for the set-up kinds `none` and `key`; `sign-in` and `pairing` are to build. Two of today's extensions, OpenRouter and WhatsApp, are still written into the screen by hand; treg's card is drawn from its manifest |
 | One private folder per extension | Exists for extensions under this contract; treg keeps its key set-up and its lookup ceiling there. Each of today's extensions picks its own files |
+| Files for the owner | Exists: the save step. No extension uses it yet |
 | Hooks and nudges list | Exists for extensions. Qorqbot's own points, about thirty, are still written separately |
 | Record types | Exist. A record is a Task of the type's base with `record_type` set and its extra values as custom fields. The Type editor, the CRM row form, `tasks_create`, `tasks_update` and `crm_entries_add` take it, and `tasks_list` filters by it. No table |
 | The index of downloadable extensions | Qorqbot reads the file next to the app. One command, `tools/distribution/extension_release.py`, builds the bundles of the given extension folders and writes the index of them. No release step runs it yet, so no release carries an index, and nothing puts the bundles where installations download them |
