@@ -61,6 +61,7 @@ function sgItemStatus(s, labels) {
   if (s.input?.kind === 'draft_review' && s.state === 'answered') return 'Draft returned';
   if (sgIsAcknowledge(s) && s.state === 'answered') return 'Acknowledged';
   if (sgIsBrowserAction(s) && s.state === 'answered') return s.decision?.selected_choices?.[0] === 'done' ? 'Done' : s.decision?.selected_choices?.[0] === 'not_done' ? 'Could not do it' : labels[s.state];
+  if (sgIsApproveReject(s) && s.state === 'answered') { const id = s.decision?.selected_choices?.[0]; if (id === 'approve') return 'Approved'; if (id === 'reject') return 'Rejected'; }
   return s.category === "platform_action" ? sgPlatformStatus(s) : sgEmailStatus(s) ?? labels[s.state];
 }
 function sgIsDraftReview(s) { return s.category === 'input_request' && s.input?.kind === 'draft_review'; }
@@ -79,6 +80,12 @@ function sgIsQuestionnaire(s) { return s.category === 'input_request' && s.input
 function sgIsAsk(s) { return s.category === 'input_request' && ['question', 'request'].includes(s.input?.kind); }
 // Something the owner does in a browser tab: the tab's card, one optional note and two answers (Done, Could not do it), no radios.
 function sgIsBrowserAction(s) { return s.category === 'input_request' && s.input?.kind === 'browser_action'; }
+// An ask whose only answers are Approve and Reject, one of them: shown as a decision, Reject and Approve buttons under an optional
+// note, with no choice list and no Send.
+function sgIsApproveReject(s) {
+  const ids = sgIsAsk(s) && !sgIsQuestionnaire(s) && s.input.selection_mode === 'single' && Array.isArray(s.input.choices) ? s.input.choices.map(c => c?.id).sort() : [];
+  return ids.length === 2 && ids[0] === 'approve' && ids[1] === 'reject';
+}
 function sgQuestionFormValid(s) {
   const f = s.input, qs = f?.questions;
   return sgIsQuestionnaire(s) && f.kind === 'question' && f.response_policy === 'owner_only'
@@ -606,7 +613,8 @@ function sgCreateView(options) {
     else if (open) { const card = chatViewTabButton(tab); host.replaceChildren(card.el); host._sgCard = card; }
     else { const note = document.createElement('p'); note.className = 'sg-notice'; note.textContent = 'This tab is no longer open.'; host.replaceChildren(note); }
   }
-  // Done and Could not do it, on the card: whether they are offered and whether they can be pressed now.
+  // The answer buttons (Done and Could not do it on a browser action's card; Approve and Reject): whether they are offered and
+  // whether they can be pressed now.
   function browserAnswerState(s) {
     const error = sg.detailErrors.get(s.id), busy = sg.busy.get(busyKey(sg.slug, s));
     const canReview = expected(s) && sg.verified.get(s.id) === s.status_revision && completePreview(s) && owner() && !sg.error && !error && !s.superseded_by_id;
@@ -891,7 +899,7 @@ function sgCreateView(options) {
     const chosen = sg.choices.get(draftKey(s)) || [];
     const submitted = s.decision?.selected_choices || [];
     const choiceMode = s.input?.selection_mode;
-    html(detail.querySelector(".sg-choices"), s.input && Array.isArray(s.input.choices) && choiceMode !== "none" && !sgIsBrowserAction(s) ?
+    html(detail.querySelector(".sg-choices"), s.input && Array.isArray(s.input.choices) && choiceMode !== "none" && !sgIsBrowserAction(s) && !sgIsApproveReject(s) ?
       `${options.focusLayout && !sgIsAsk(s) ? `<h3 class="sg-choices-title" id="sg-choices-title-${prefix}${esc(s.id)}">Choices</h3>` : ""}<div role="${choiceMode === "single" ? "radiogroup" : "group"}" ${options.focusLayout && !sgIsAsk(s) ? `aria-labelledby="sg-choices-title-${prefix}${esc(s.id)}"` : 'aria-label="Answer choices"'}>${s.input.choices.map((choice,index) => {
         const checked = (s.state === "pending" ? chosen : submitted).includes(choice.id);
         return `<button type="button" class="sg-choice" role="${choiceMode === "single" ? "radio" : "checkbox"}" aria-checked="${checked}" data-choice="${esc(choice.id)}" ${!canReview || busy || s.state !== "pending" ? "disabled" : ""}>
@@ -911,7 +919,7 @@ function sgCreateView(options) {
         // Inline action cards drop the visible label: the one-line field is named by aria-label and placeholder. Questions keep "Answer".
         const unlabeled = !s.input || sgIsDraftReview(s) || sgIsAsk(s) || sgIsBrowserAction(s) || sgIsAcknowledge(s) || sgIsQuestionnaire(s);
         const offered = Array.isArray(s.input?.choices) && s.input.choices.length && s.input.selection_mode !== "none";
-        const placeholder = sgIsBrowserAction(s) ? "Add a note (optional)" : sgIsAsk(s) && !sgIsQuestionnaire(s) ? (offered ? "Something else…" : "Your answer") : sgIsDraftReview(s) ? "Add feedback…" : sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? "Add a comment…" : rejectionNeedsMessage(s) ? "Add a reason to reject…" : "Add a note…";
+        const placeholder = sgIsBrowserAction(s) || sgIsApproveReject(s) ? "Add a note (optional)" : sgIsAsk(s) && !sgIsQuestionnaire(s) ? (offered ? "Something else…" : "Your answer") : sgIsDraftReview(s) ? "Add feedback…" : sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? "Add a comment…" : rejectionNeedsMessage(s) ? "Add a reason to reject…" : "Add a note…";
         feedback.innerHTML = `${unlabeled ? "" : `<label class="sg-label" for="${fieldId}">${sgIsDraftReview(s) ? "Feedback" : s.input ? "Answer" : "Message to send with decision"} ${requirement}</label>`}<textarea id="${fieldId}" class="sg-feedback${!s.input ? " sg-decision-feedback" : ""}" rows="${!s.input || options.inline || sgIsDraftReview(s) || sgIsAsk(s) || sgIsBrowserAction(s) || sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? 1 : 3}"${!s.input ? ' wrap="off"' : ""} spellcheck="true"${unlabeled ? ` aria-label="${sgIsDraftReview(s) ? "Feedback" : sgIsAcknowledge(s) || sgIsQuestionnaire(s) ? "Comment" : sgIsBrowserAction(s) ? "Note" : sgIsAsk(s) ? "Answer" : "Message to send with decision"} ${requirement}" placeholder="${placeholder}"` : ""}></textarea>`;
         feedback.querySelector("textarea").value = draft(s);
       }
@@ -927,6 +935,8 @@ function sgCreateView(options) {
     // Two answers, each sent with the note through the ordinary respond request.
     if (sgIsBrowserAction(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
       controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
+    else if (sgIsApproveReject(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
+      controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
     else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions"><button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
     else controls = plainDecisionControls;
     // While a decision saves, the pressed button simply shows disabled; only a lost response says anything.
@@ -1311,8 +1321,9 @@ function sgCreateView(options) {
           if (problem) { html(sg.mount.querySelector('.sg-detail:not([hidden]) .sg-detailnotice'), errorHtml(problem)); return; }
         }
         body.notes = draft(s);
-        body.selected_choices = sgIsBrowserAction(s) ? [answer] : sg.choices.get(draftKey(s)) || [];
-        if (sgIsBrowserAction(s) && !(s.input.choices || []).some(c => c.id === answer)) return;
+        const byButton = sgIsBrowserAction(s) || sgIsApproveReject(s);
+        body.selected_choices = byButton ? [answer] : sg.choices.get(draftKey(s)) || [];
+        if (byButton && !(s.input.choices || []).some(c => c.id === answer)) return;
         if ((s.input.selection_required && !body.selected_choices.length && !body.notes.trim()) || (s.input.notes_required && !body.notes.trim())) {
           const notice = sg.mount.querySelector('.sg-detail:not([hidden]) .sg-detailnotice');
           html(notice, errorHtml('Complete the required answer before submitting.')); return;

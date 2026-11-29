@@ -1,0 +1,82 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="../../app.css">
+<link rel="stylesheet" href="../../css/signoffs.css">
+<style>body{margin:0;padding:16px;background:var(--bg)}.ref{width:560px;max-width:100%;margin-bottom:24px}</style>
+<main id="refs"></main><pre id="out" hidden></pre>
+<script src="../../js/safe-links.js"></script>
+<script>
+window.IntersectionObserver = undefined;
+const state = {agents:[],project:'demo',projects:[{id:'b1',slug:'demo',name:'Demo'}],session:null,scope:'global'};
+const esc = s => String(s ?? '').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
+let sequence=0;
+const newRequestId = () => 'request-'+(++sequence);
+const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
+const taskProjectLabel=()=> 'Global', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const base = (id,input,title) => ({id,state:'pending',category:'input_request',operation_name:'signoffs_input_create',review_project_id:null,status_revision:1,proposal_revision:1,
+  payload_hash:'hash-'+id,actionable:true,title,created_at:'2026-11-12T12:00:00Z',input,input_kind:input.kind,attention:{notify:1,urgent:0,blocking:0},preview:{changes:[]}});
+const choice = (id,label) => ({id,label,explanation:label+' it.'});
+const proposal = id => base(id,{title:'Delta proposal 1: Fix',kind:'request',selection_mode:'single',selection_required:true,notes_required:false,response_policy:'owner_only',
+  choices:[choice('approve','Approve'),choice('reject','Reject')],explanation:'The Learning Applier proposes this change.'},'Delta proposal 1: Fix');
+const other = id => base(id,{title:'Pick a venue',kind:'request',selection_mode:'single',selection_required:true,notes_required:false,response_policy:'owner_only',
+  choices:[choice('approve','Approve'),choice('reject','Reject'),choice('later','Later')],explanation:'Three answers.'},'Pick a venue');
+const items={p1:proposal('p1'),p2:proposal('p2'),other:other('other')};
+const api = async url => {
+  if(url === '/session') return {data:{principal_kind:'human',is_owner:true,principal_id:'owner'}};
+  if(url.startsWith('/root/signoffs?')) return {data:{items:Object.values(items).filter(s=>s.state==='pending').map(s=>structuredClone(s)),
+    review_project_id:null,counts:{pending:3},to_read:0,next_cursor:null}};
+  return {data:{signoff:structuredClone(items[url.split('/').pop()])}};
+};
+const posts=[];
+const post = async (url,body) => {
+  const id=url.split('/').at(-2); posts.push({id,action:url.split('/').at(-1),body:structuredClone(body)});
+  const s=items[id]; s.state='answered'; s.actionable=false; s.status_revision++; s.decision_state='answered';
+  s.decision={kind:'respond',by:'owner',at:'2026-11-12T12:15:00Z',message_id:null,selected_choices:body.selected_choices,notes:body.notes};
+  return {data:{signoff:structuredClone(s)}};
+};
+// The private conversation is its own component; this records how the card mounts it.
+const comments=[];
+function conversationMount(host,source,adapter) {
+  if(host._conversation) return host._conversation;
+  const record={source,adapter,expanded:false,disposed:false};comments.push(record);
+  host.innerHTML='<textarea class="comment-box" aria-label="'+esc(adapter.ariaLabel)+'" placeholder="'+esc(adapter.placeholder)+'"></textarea>';
+  return host._conversation={expand(){record.expanded=true;},refresh(){},dispose(){record.disposed=true;}};
+}
+</script>
+<script src="../../js/chat-view.js"></script>
+<script src="../../js/relative-time.js"></script>
+<script src="../../js/signoffs.js"></script>
+<script>
+const refs=document.getElementById('refs'), host=document.createElement('div');host.className='ref';refs.append(host);
+const view=sgCreateView({active:()=>true,body:()=>host,global:true,workspace:()=> 'scope:global',prefix:'list-'});
+view.paint();
+const wait = ms => new Promise(r=>setTimeout(r,ms));
+const row=id=>[...host.querySelectorAll('.sg-row')].find(node=>node.dataset.id===id);
+const open=async id=>{row(id).querySelector('.sg-rowhead').click();await wait(200);return row(id);};
+const buttons=card=>[...card.querySelectorAll('.sg-detail .sg-actionarea button')].map(b=>[b.textContent.trim(),b.dataset.sg,b.dataset.answer||null,b.disabled]);
+(async()=>{
+  const out={};
+  try {
+    await wait(300);
+    if(location.hash==='#shot') {await open('p1');return;}
+    let card=await open('p1');
+    out.p1Buttons=buttons(card);
+    out.p1Choices=card.querySelectorAll('.sg-choice').length;
+    out.p1Placeholder=card.querySelector('.sg-feedback')?.placeholder;
+    out.p1PrimaryApprove=!!card.querySelector('.sg-actionarea .sg-approve.sg-primary-action');
+    const field=card.querySelector('.sg-feedback');field.value='Ship it';field.dispatchEvent(new Event('input',{bubbles:true}));await wait(100);
+    row('p1').querySelector('[data-answer="approve"]').click();await wait(300);
+    card=await open('p2');
+    row('p2').querySelector('[data-answer="reject"]').click();await wait(300);
+    out.posts=posts.map(p=>({id:p.id,action:p.action,choices:p.body.selected_choices,notes:p.body.notes}));
+    out.statuses=['p1','p2','other'].map(id=>sgItemStatus(items[id],{answered:'Answered',pending:'Waiting'}));
+    card=await open('other');
+    out.otherButtons=buttons(card);
+    out.otherChoices=card.querySelectorAll('.sg-choice').length;
+    out.otherPlaceholder=card.querySelector('.sg-feedback')?.placeholder;
+    view.dispose();
+  } catch(error) {out.error=error.stack;}
+  document.getElementById('out').textContent=JSON.stringify(out);
+})();
+</script>
