@@ -319,15 +319,14 @@ def _takes_a_folder(function):
     The Unix half accepts both for every operation inside a folder, so a caller written once works on either system.
     Nothing changes for a caller that already holds the folder.
 
-    One difference remains and it is deliberate: a path that is itself a link or a junction is refused here, while the
-    Unix half would walk through it. An operation that reads or writes a name inside a folder never follows a link on
-    either system; the base of the path is held to the same rule on Windows. The three operations that give a path a
+    A base path follows links exactly as it does on Unix, because that is what the Unix half does with a path; the name
+    the operation reads or writes inside it is never followed on either system. The three operations that give a path a
     meaning of its own -- ``stat_folder``, ``scan_folder`` and ``walk_entries`` -- are not wrapped and keep their own
     path branches."""
     def wrapper(folder, *args, **kwargs):
         if not isinstance(folder, (str, bytes, os.PathLike)):
             return function(folder, *args, **kwargs)
-        opened = open_folder(folder)
+        opened = open_folder(folder, follow_link=True)     # a base path follows links, as it does on Unix
         try:
             return function(opened, *args, **kwargs)
         finally:
