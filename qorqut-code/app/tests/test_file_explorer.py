@@ -237,6 +237,59 @@ class ProjectBadgesTests(unittest.TestCase):
             self.pdf_route('projects/example/notes/fake.pdf')
         self.assertEqual(raised.exception.code, 'validation_error')
 
+    def video_route(self, path, range_header=None):
+        api = HTTPAPI.__new__(HTTPAPI)
+        api.runtime = self.runtime
+        api.context = lambda *_:(self.context, None)
+        headers = [(b'range', range_header.encode())] if range_header else []
+        request = Request({'type':'http', 'method':'GET', 'path':'/api/root/files/video',
+            'query_string':('path=' + path).encode(), 'headers':headers, 'qorqut.request_id':'example'})
+        return asyncio.run(api.files_route(request, None, ['video']))
+
+    def video_body(self, response):
+        async def body():
+            return b''.join([chunk async for chunk in response.body_iterator])
+        return asyncio.run(body())
+
+    def test_a_video_is_recognized_by_signature_and_served_with_byte_ranges(self):
+        from qorqut.file_viewer import previews
+        mp4 = b'\x00\x00\x00\x20ftypisom' + bytes(range(256)) * 2
+        self.assertEqual(previews.sniff('x.bin', mp4), 'video')
+        self.assertEqual(previews.sniff('x.bin', b'\x1a\x45\xdf\xa3\x01\x00'), 'video')
+        self.assertEqual(previews.build_preview('x.mp4', mp4, truncated=False, size=len(mp4)), {'kind': 'video', 'size': len(mp4)})
+        (self.root / 'projects/example/notes/clip.mp4').write_bytes(mp4)
+        meta = self.metadata('projects/example/notes/clip.mp4')
+        self.assertEqual((meta['preview_kind'], meta['binary']), ('video', True))
+        self.assertTrue(meta['urls']['video'].startswith('/api/root/files/video?'))
+        path = 'projects/example/notes/clip.mp4'
+        full = self.video_route(path)
+        self.assertEqual((full.status_code, full.media_type), (200, 'video/mp4'))
+        self.assertEqual(full.headers['accept-ranges'], 'bytes')
+        self.assertEqual(full.headers['content-disposition'], 'inline')
+        self.assertEqual(full.headers['content-security-policy'], "default-src 'none'; sandbox")
+        self.assertEqual(self.video_body(full), mp4)
+        part = self.video_route(path, 'bytes=0-99')
+        self.assertEqual(part.status_code, 206)
+        self.assertEqual(part.headers['content-range'], f'bytes 0-99/{len(mp4)}')
+        self.assertEqual(part.headers['content-length'], '100')
+        self.assertEqual(self.video_body(part), mp4[:100])
+        tail = self.video_route(path, 'bytes=-10')
+        self.assertEqual(tail.headers['content-range'], f'bytes {len(mp4) - 10}-{len(mp4) - 1}/{len(mp4)}')
+        self.assertEqual(self.video_body(tail), mp4[-10:])
+        open_ended = self.video_route(path, 'bytes=500-')
+        self.assertEqual(self.video_body(open_ended), mp4[500:])
+        bad = self.video_route(path, f'bytes={len(mp4)}-')
+        self.assertEqual((bad.status_code, bad.headers['content-range']), (416, f'bytes */{len(mp4)}'))
+        for ignored in ('bytes=0-1,5-6', 'items=0-1', 'bytes=abc'):
+            self.assertEqual(self.video_route(path, ignored).status_code, 200)
+
+    def test_the_video_route_refuses_a_file_that_only_has_a_video_name(self):
+        (self.root / 'projects/example/notes/fake.mp4').write_bytes(b'<html><script>alert(1)</script></html>')
+        self.assertNotEqual(self.metadata('projects/example/notes/fake.mp4')['preview_kind'], 'video')
+        with self.assertRaises(DomainError) as raised:
+            self.video_route('projects/example/notes/fake.mp4')
+        self.assertEqual(raised.exception.code, 'validation_error')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -195,6 +195,22 @@ async def revalidated_async(request, changes, kinds, scope, produce, extra=None)
     return result
 
 
+def _byte_range(header, size):
+    """``(start, end)`` for one satisfiable ``bytes=`` range, ``"unsatisfiable"``, or None to ignore the header."""
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", (header or "").strip())
+    if match is None or match.group(1) == match.group(2) == "":
+        return None
+    first, last = match.groups()
+    if first == "":
+        length = int(last)
+        return "unsatisfiable" if length == 0 or size == 0 else (max(size - length, 0), size - 1)
+    start = int(first)
+    end = size - 1 if last == "" else min(int(last), size - 1)
+    if start >= size:
+        return "unsatisfiable"
+    return None if end < start else (start, end)
+
+
 class HTTPAPI:
     terminals = None  # The TerminalService; composition passes it, and tests that build the object by hand run without one.
 
@@ -992,7 +1008,7 @@ class HTTPAPI:
         """
         if request.headers.get("authorization") is not None:
             raise DomainError("forbidden", "The file viewer is for the owner's dashboard and takes no bearer credential")
-        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf"}:
+        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf", "video"}:
             raise DomainError("not_found", "File endpoint is not registered")
         from qorqut.file_viewer import service as file_service
         from qorqut.file_viewer.paths import reject_bad_escapes
@@ -1018,7 +1034,7 @@ class HTTPAPI:
             return getattr(viewer, action)(viewer.selector(items))
 
         data = await anyio.to_thread.run_sync(read)
-        if action not in {"download", "image", "pdf"}:
+        if action not in {"download", "image", "pdf", "video"}:
             result = response(OperationResult.ok(data, request_id=request.scope["qorqut.request_id"]))
             result.headers["Cache-Control"] = "private, no-store"
             return result
@@ -1026,7 +1042,25 @@ class HTTPAPI:
         headers = {"Cache-Control": "private, no-store", "Content-Length": str(size),
                    "Content-Disposition": file_service.content_disposition(name)}
         media_type = "application/octet-stream"
-        if action == "image":
+        if action == "video":
+            media_type = name  # Validated video MIME from the already opened descriptor.
+            headers["Content-Disposition"] = "inline"
+            headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            headers["Accept-Ranges"] = "bytes"
+            if not isinstance(body, bytes):
+                span = _byte_range(request.headers.get("range"), size)
+                if span == "unsatisfiable":
+                    body.close()
+                    headers["Content-Range"] = f"bytes */{size}"
+                    headers["Content-Length"] = "0"
+                    return Response(status_code=416, headers=headers)
+                if span is not None:
+                    start, end = span
+                    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                    headers["Content-Length"] = str(end - start + 1)
+                    return StreamingResponse(body.chunks_range(start, end - start + 1), status_code=206, media_type=media_type,
+                                             headers=headers, background=BackgroundTask(body.close))
+        elif action == "image":
             media_type = name  # Validated raster MIME from the already opened descriptor.
             headers["Content-Disposition"] = "inline"
             headers["Content-Security-Policy"] = "default-src 'none'; sandbox"

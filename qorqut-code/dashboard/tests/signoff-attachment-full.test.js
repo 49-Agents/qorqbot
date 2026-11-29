@@ -75,3 +75,33 @@ test('pills have no outline, read nothing until clicked, and open a PDF over the
     assert.equal(await page.evaluate(() => document.activeElement.classList.contains('sg-attachment-pill')), true);
   } finally { await browser.close(); }
 });
+
+test('a video attachment opens as a player from the video route', {skip: (!chromium || !fs.existsSync(executable)) && 'Local Playwright Chromium is unavailable'}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const page = await browser.newPage({viewport: {width: 1400, height: 900}});
+    await page.route('http://qorqbot.test/**', route => route.fulfill({contentType: 'text/html', body: '<!doctype html><body></body>'}));
+    await page.route('http://qorqbot.test/api/root/files/video**', () => {}); // The bytes stay pending: no load error replaces the player.
+    await page.goto('http://qorqbot.test/');
+    await page.setContent('<div class="agpad" style="height:900px"><section class="agfocus" style="height:100%"><div class="sg sg-focus"><div class="sg-detail"><div class="sg-attachments" id="host"></div></div></div></section></div>');
+    for (const file of ['app.css', 'css/signoffs.css']) await page.addStyleTag({path: path.join(root, file)});
+    await page.evaluate(() => {
+      window.esc = v => String(v ?? ''); window.coreData = x => x; window.toast = () => {}; window.reads = [];
+      const meta = {preview_kind: 'video', binary: true, name: 'walkthrough.mp4', urls: {video: '/api/root/files/video?path=notes%2Fwalkthrough.mp4'}};
+      window.fetch = async url => { reads.push(String(url)); return new Response(JSON.stringify({status: 'ok', data: meta}), {headers: {'Content-Type': 'application/json'}}); };
+    });
+    for (const file of ['js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
+    await page.evaluate(() => {
+      const source = document.createElement('div');
+      source.innerHTML = '<div class="sg-rationale"><a class="safe-link" href="/files/view?path=notes/walkthrough.mp4">Walkthrough</a></div>';
+      sgAttachmentsMount(document.querySelector('#host'), source);
+    });
+    await page.waitForSelector('button.sg-attachment-pill');
+    await page.click('button.sg-attachment-pill');
+    await page.waitForSelector('.sg-attachment-full video.sg-attachment-video', {state: 'attached', timeout: 10000});
+    const video = await page.$eval('.sg-attachment-full video', v => ({src: v.getAttribute('src'), controls: v.controls}));
+    assert.deepEqual(video, {src: '/api/root/files/video?path=notes%2Fwalkthrough.mp4', controls: true});
+    assert.equal(await page.$$eval('.sg-attachment-full .sg-notice', n => n.length), 0, 'no "cannot be shown" notice');
+    assert.equal(await page.evaluate(() => reads.filter(u => u.includes('/content')).length), 0, 'the video is never read as text');
+  } finally { await browser.close(); }
+});

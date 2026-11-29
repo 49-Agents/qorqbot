@@ -119,6 +119,13 @@ async function sgAttachFileBody(ref, section) {
     section.setTall?.();
     return [frame];
   }
+  // A video plays from the route that serves only files whose own bytes say video, with seeking by byte ranges.
+  if (meta.preview_kind === 'video' && typeof meta.urls?.video === 'string' && meta.urls.video.startsWith('/api/root/files/video?')) {
+    const video = sgAttachNode('video', 'sg-attachment-video');
+    video.controls = true; video.preload = 'metadata'; video.playsInline = true; video.src = meta.urls.video;
+    video.onerror = () => video.replaceWith(sgAttachNode('p', 'sg-notice', 'This video could not be played.'));
+    return [video];
+  }
   if (meta.binary) return [sgAttachNode('p', 'sg-notice', 'This file cannot be shown here.')];
   const payload = await sgAttachFile('content', ref.route.search), out = [];
   if (payload.truncated) out.push(sgAttachNode('p', 'sg-notice', 'Only the first part of this file is shown.'));
