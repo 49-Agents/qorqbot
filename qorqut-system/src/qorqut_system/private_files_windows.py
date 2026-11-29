@@ -299,7 +299,11 @@ def _close(handle):
 # ------------------------------------------------------------------------------------------------ names and paths
 
 def _checked_name(name):
-    """A name inside a folder, refused when Windows would read it as something other than that name."""
+    """A name inside a folder, refused when Windows would read it as something other than that name.
+
+    A name is one component. A separator is refused, because what lies below a folder is reached by opening that
+    folder and naming the entry in it, which is how the Unix call sites do it as well; the Unix half lets the system
+    resolve such a name, and this one does not."""
     if not isinstance(name, str) or name in ("", ".", ".."):
         raise _refuse("Invalid private file name")
     if os.sep in name or (os.altsep and os.altsep in name):
@@ -725,7 +729,10 @@ def create_file(folder, name, *, mode=FILE_MODE):
 
 @_takes_a_folder
 def create_entry(folder, name, data, *, mode=FILE_MODE, sync=True):
-    """Create a new file in the folder exclusively; an existing file is never replaced."""
+    """Create a new file in the folder exclusively; an existing file is never replaced.
+
+    ``name`` is one component of a name inside the folder: a name holding a separator is refused here, where the Unix
+    half lets the system resolve it."""
     handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
     try:
         _adopt_security(final)

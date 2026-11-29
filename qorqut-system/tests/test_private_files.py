@@ -10,11 +10,16 @@ import unittest
 from qorqut_system import private_files
 from qorqut_system.errors import PrivateFileError
 
+import windows_helpers as helpers
+
 
 class PrivateFiles(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
+        if os.name == "nt":
+            # A temporary folder is made 0700 on Unix and inherits what its parent hands down on Windows.
+            private_files.make_private_directory(self.root)
 
     def test_a_created_file_reads_back(self):
         path = private_files.write_private_file(self.root, "token", b"secret")
@@ -307,8 +312,9 @@ class FoldersInsideTheFolder(unittest.TestCase):
             private_files.remove_folder(self.folder, "events")
 
     def test_a_tree_is_removed_with_what_it_holds(self):
-        private_files.make_folder(self.folder, "scratch")
-        private_files.create_entry(self.folder, "scratch/file", b"data")
+        scratch = private_files.open_child_folder(self.folder, "scratch", create=True)
+        self.addCleanup(scratch.close)
+        private_files.create_entry(scratch, "file", b"data")
         private_files.remove_tree(self.folder, "scratch")
         self.assertEqual(private_files.list_entries(self.folder), [])
         private_files.remove_tree(self.folder, "scratch", ignore_errors=True)
@@ -405,7 +411,8 @@ class EntriesAreLinkedRenamedAndOpened(unittest.TestCase):
         private_files.create_entry(self.folder, "token", b"secret")
         private_files.create_entry(self.folder, "other", b"secret")
         token = private_files.stat_entry(self.folder, "token")
-        self.assertEqual(private_files.owner_of(token), token.st_uid)
+        expected = helpers.user_sid() if os.name == "nt" else token.st_uid
+        self.assertEqual(private_files.owner_of(token), expected)
         self.assertEqual(private_files.owner_of(token), private_files.owner_of(private_files.stat_entry(self.folder, "other")))
 
     def link(self, link, target):
@@ -440,6 +447,8 @@ class FolderTree(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
         (self.root / "docs").mkdir(mode=private_files.DIRECTORY_MODE)
+        if os.name == "nt":
+            private_files.make_private_directory(self.root / "docs")
         (self.root / "docs" / "one.md").write_text("hello")
         (self.root / "docs" / "sub").mkdir()
         (self.root / "docs" / "sub" / "two.md").write_text("world")
@@ -450,8 +459,16 @@ class FolderTree(unittest.TestCase):
         docs = private_files.open_folder(folder, "docs")
         self.addCleanup(docs.close)
         self.assertEqual(sorted(private_files.list_entries(docs)), ["one.md", "sub"])
-        self.assertEqual(private_files.mode_of(private_files.stat_folder(docs)) & 0o777,
-                         private_files.DIRECTORY_MODE)
+        if os.name == "nt":
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(docs)))
+            rules = helpers.access_rules(self.root / "docs")
+            self.assertEqual(rules["owner"], helpers.user_sid())
+            self.assertTrue(rules["protected"])
+            self.assertLessEqual({sid for sid, _mask, _type, _flags in rules["entries"]},
+                                 {helpers.user_sid(), helpers.SYSTEM_SID, helpers.ADMINISTRATORS_SID})
+        else:
+            self.assertEqual(private_files.mode_of(private_files.stat_folder(docs)) & 0o777,
+                             private_files.DIRECTORY_MODE)
 
     def test_a_link_is_neither_entered_nor_statted_as_its_target(self):
         (self.root / "docs" / "link").symlink_to(self.root / "docs" / "one.md")
@@ -460,9 +477,10 @@ class FolderTree(unittest.TestCase):
         docs = private_files.open_folder(folder, "docs")
         self.addCleanup(docs.close)
         self.assertTrue(stat.S_ISLNK(private_files.stat_entry(docs, "link").st_mode))
-        with self.assertRaises(OSError):
+        # Unix lets the system refuse the link, Windows the layer, so both answers are the same refusal to a caller.
+        with self.assertRaises((OSError, PrivateFileError)):
             private_files.open_read(docs, "link")
-        with self.assertRaises(OSError):
+        with self.assertRaises((OSError, PrivateFileError)):
             private_files.open_folder(docs, "link")
 
     def test_a_file_is_created_for_streaming_and_never_replaced(self):
