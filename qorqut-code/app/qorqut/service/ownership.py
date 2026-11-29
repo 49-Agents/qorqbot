@@ -10,8 +10,8 @@ stays the per-operation and recovery-window lock under ``locks/``.
 ``acquire`` is the only place the file is created. The handle then stays open for the actual backend lifetime,
 including an incomplete failed-start unwind or an incomplete stop; only a stop that proved every writer drained calls
 ``release``. The file is never unlinked (a live lock file removed and recreated would let a second owner in), and a
-runtime directory or lock file that is a symlink, was replaced, is a hard-linked or foreign-owned file, or is
-group/other writable is refused rather than trusted. Constructing the owner touches nothing.
+runtime directory or lock file that is a symlink, was replaced, is a hard-linked or foreign-owned file, or may be
+written by another user is refused rather than trusted. Constructing the owner touches nothing.
 """
 
 from __future__ import annotations
@@ -76,7 +76,7 @@ class InstanceOwnership:
                     info = private_files.stat_folder(handle.descriptor)
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not private_files.is_mine(info):
                         raise self._unavailable("the lock file is not a plain file owned by this user")
-                    if private_files.mode_of(info) & 0o022:
+                    if not private_files.is_owner_only_writable(info):
                         raise self._unavailable("the lock file is writable by other users")
                     try:
                         handle.acquire(exclusive=True, wait=False)
