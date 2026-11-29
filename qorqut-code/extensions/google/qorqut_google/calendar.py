@@ -2,23 +2,115 @@
 
 The host keeps the common provider interface and helpers (``qorqut.calendar.providers``: ``Provider``, event validation, time
 parsing and error mapping); this module adds only Google's native API behavior. A connection is the owner's primary Google
-calendar, authorized by the OAuth client credentials and refresh token stored in that connection's private configuration.
-Nothing is read or contacted at import: the token exchange happens when a connection is opened (``__enter__``)."""
+calendar, authorized in one of two ways:
+
+* by the ONE Google key of this extension (``Tokens`` over the saved ``connection.json``): that connection is called ``google``,
+  needs no ``calendar.json`` entry and exists only while Google is connected (``Calendar.connections``); or
+* by the OAuth client credentials and refresh token stored in a connection entry of the private calendar configuration, exactly
+  as before (``./qorqbot calendar-connect``, ``calendar_connect.py``). An entry that holds its own refresh token never uses the
+  shared key.
+
+Nothing is read or contacted at import: the token exchange happens when a connection is opened (``__enter__``).
+
+Everything marked ``# ASSUMED:`` is what Google's public documentation says and was not run against Google.
+"""
 
 from datetime import datetime
+import threading
+import time
 from urllib.parse import quote
 
 from qorqut_operations.contracts import DomainError
 
 from qorqut.calendar.providers import Provider, instant, invalid, validate_event, window
 
+from . import store
+
 GOOGLE = "https://www.googleapis.com/calendar/v3"
+# ASSUMED: Google's token endpoint answers a refresh with ``{"access_token", "expires_in"}`` (seconds) and refuses a revoked or
+# expired key with HTTP 400 ``{"error": "invalid_grant"}``.
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+# The one scope of the shared key that Calendar needs (the full calendar scope; the key also holds the Gmail scope).
+# ASSUMED: it covers every call below (primary calendar read, event read, create, change, delete), as the two narrower scopes the
+# old helper asked for (``calendar.events``, ``calendar.calendars.readonly``) did.
+CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar"
+# The name the shared key's calendar connection goes by in ``calendar_calendars_list`` and every ``connection_id``.
+CONNECTION_ID = "google"
+REFRESH_MARGIN = 60  # seconds before expiry at which a cached access token is no longer used
+RECONNECT = "Google needs to be connected again. Ask Ordubashy to run google_setup."
+
+
+class Tokens:
+    """The access token of the one Google key, cached until a minute before it expires; one refresh at a time.
+
+    The key itself is read from ``store`` (the extension's private folder) on every call: a disconnect, or a different account
+    connected afterwards, is seen at once, and a cached token is used only for the refresh key it was made with."""
+
+    def __init__(self, folder, *, clock=time.monotonic):
+        self.folder, self.clock = folder, clock
+        self.lock = threading.RLock()  # re-entrant: a refused token inside a refresh may call ``forget``
+        self.cached = None  # (refresh key, access token, expires at)
+
+    def key(self):
+        """The saved Google key, or None while Google is not connected (or the saved file cannot be used)."""
+        try:
+            return store.load(self.folder)
+        except DomainError:
+            return None
+
+    def forget(self):
+        with self.lock:
+            self.cached = None
+
+    def access_token(self, post):
+        """A current access token. ``post(data)`` sends one form to Google's token endpoint and returns its response."""
+        with self.lock:
+            key = self.key()
+            if key is None:
+                raise DomainError("invalid_configuration", "Google Calendar needs OAuth client credentials and a refresh token")
+            cached = self.cached
+            if cached and cached[0] == key["refresh_token"] and self.clock() < cached[2] - REFRESH_MARGIN:
+                return cached[1]
+            self.cached = None
+            response = post({"client_id": key["client_id"], "client_secret": key["client_secret"],
+                             "refresh_token": key["refresh_token"], "grant_type": "refresh_token"})
+            if response.status_code != 200:
+                try:
+                    word = response.json().get("error")
+                except (ValueError, AttributeError):
+                    word = None
+                if response.status_code == 401 or word in {"invalid_grant", "invalid_client"}:
+                    raise DomainError("calendar_auth_required", RECONNECT)
+                raise DomainError("calendar_provider_error", f"Calendar provider returned HTTP {response.status_code}")
+            try:
+                body = response.json()
+                token, lifetime = body["access_token"], body.get("expires_in", 0)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise DomainError("calendar_provider_error", "Calendar provider returned no access token") from None
+            if not isinstance(token, str) or not token:
+                raise DomainError("calendar_provider_error", "Calendar provider returned no access token")
+            if isinstance(lifetime, (int, float)) and not isinstance(lifetime, bool) and lifetime > 0:
+                self.cached = (key["refresh_token"], token, self.clock() + lifetime)
+            return token
 
 
 class GoogleCalendar(Provider):
+    def __init__(self, identity, config, *, transport=None, tokens=None):
+        super().__init__(identity, config, transport=transport)
+        self.tokens = tokens
+
     def __enter__(self):
+        if self.tokens is not None and "refresh_token" not in self.config:
+            # The shared Google key: no client or key in this connection's own configuration.
+            try:
+                token = self.tokens.access_token(lambda data: self.request("POST", TOKEN_URL, data=data, allowed=(400, 401)))
+            except BaseException:
+                self.client.close()
+                raise
+            self.client.headers["Authorization"] = "Bearer " + token
+            return self
         try:
-            token = self.request("POST", "https://oauth2.googleapis.com/token", data={
+            token = self.request("POST", TOKEN_URL, data={
                 "client_id": self.config["client_id"], "client_secret": self.config["client_secret"],
                 "refresh_token": self.config["refresh_token"], "grant_type": "refresh_token"}).json()["access_token"]
         except KeyError:
@@ -29,6 +121,14 @@ class GoogleCalendar(Provider):
             raise
         self.client.headers["Authorization"] = "Bearer " + token
         return self
+
+    def request(self, method, url, **kwargs):
+        try:
+            return super().request(method, url, **kwargs)
+        except DomainError as problem:
+            if problem.code == "calendar_auth_required" and self.tokens is not None:
+                self.tokens.forget()  # Google no longer accepts the cached token: the next call asks for a new one
+            raise
 
     def calendars(self):
         # This connection represents the owner's primary Google calendar.
@@ -132,3 +232,30 @@ class GoogleCalendar(Provider):
             row = self.request("PATCH", url, headers=headers, json=body,
                                params={"sendUpdates": "all", "conferenceDataVersion": 1}).json()
         return {"event": self.normalize(row, calendar_id)}
+
+
+class Calendar:
+    """What the ``google`` extension hands the host's calendar seam: the adapter factory and the connection it holds.
+
+    It is the ``adapter`` of ``CalendarProvider("google", ...)`` (called as ``adapter(connection_id, config, transport=None)``)
+    and its ``connections`` is the provider's ``connections`` function. The extension builds it with its constructor and calls
+    ``bind(folder)`` from ``install``, when the private folder exists; until then there is no connection and a call to a
+    connection that names no refresh key of its own cannot open."""
+
+    def __init__(self, folder=None, *, clock=time.monotonic):
+        self.clock = clock
+        self.tokens = Tokens(folder, clock=clock) if folder is not None else None
+
+    def bind(self, folder):
+        self.tokens = Tokens(folder, clock=self.clock)
+
+    def __call__(self, identity, config, *, transport=None):
+        return GoogleCalendar(identity, config, transport=transport, tokens=self.tokens)
+
+    def connections(self):
+        """``{connection_id: config}`` of the connection this extension holds: ``google`` while Google is connected with the
+        Calendar scope, nothing otherwise. The config is the address only; no key, secret or token."""
+        key = self.tokens.key() if self.tokens is not None else None
+        if key is None or CALENDAR_SCOPE not in key["scopes"]:
+            return {}
+        return {CONNECTION_ID: {"provider": "google", "email": key["email"]}}

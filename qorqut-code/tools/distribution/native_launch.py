@@ -819,9 +819,10 @@ TREG_FACTORY = 'qorqut_treg.extension:create'
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
 WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
 GOOGLE_FACTORY = 'qorqut_google.extension:create'
+# Retired: Google Calendar is part of the ``google`` extension. ``select_google`` rewrites a selection that still names it.
 GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'
 # The extensions this app's own bundle carries, which an update keeps and the release's name rules check against.
-BUNDLED_FACTORIES = frozenset({GOOGLE_CALENDAR_FACTORY, TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY})
+BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY})
 
 
 def select_bundled(root, name, factory):
@@ -855,8 +856,28 @@ def select_openrouter(root):
 def select_google(root):
     """The Google connection ships in the runtime and belongs to every installation, new or updated, once. It has no helper
     program and no guidance package of its own, so selecting it needs nothing else. It stays dormant: nothing contacts Google
-    and nothing is saved until the owner asks Ordubashy to connect Google."""
-    return select_bundled(root, 'google', GOOGLE_FACTORY)
+    and nothing is saved until the owner asks Ordubashy to connect Google. An entry for the retired Google Calendar
+    extension is replaced in place by this one, so a selection never names both."""
+    receipt = root / 'runtime/PREPARATION-RECEIPT.json'
+    if not receipt.exists() or not (read_json(receipt).get('selection') or {}).get('google'):
+        return False
+    config = root / 'instance/config/extensions.json'
+    selected = read_json(config)
+    entries, seen = [], False
+    for item in selected['extensions']:
+        if item.get('factory') in (GOOGLE_CALENDAR_FACTORY, GOOGLE_FACTORY):
+            if not seen:
+                entries.append({'factory': GOOGLE_FACTORY, 'config': {}})
+                seen = True
+            continue
+        entries.append(item)
+    if not seen:
+        entries.append({'factory': GOOGLE_FACTORY, 'config': {}})
+    if entries == selected['extensions']:
+        return False
+    selected['extensions'] = entries
+    save_json(config, selected)
+    return True
 
 
 def shipped_whatsapp(runtime):
@@ -1092,11 +1113,11 @@ def main(argv=None):
             print(browser_problem, flush=True)
         if args.command == 'calendar-connect':
             env = environment(root, root / 'instance/home')
-            run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut_google_calendar.connect',
+            run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut_google.calendar_connect',
                  *remaining, '--config', root / 'instance/config/calendar.json'], env=env, cwd=root)
             config = root / 'instance/config/extensions.json'
             selected = read_json(config)
-            factory = GOOGLE_CALENDAR_FACTORY
+            factory = GOOGLE_FACTORY
             if not any(item.get('factory') == factory for item in selected['extensions']):
                 selected['extensions'].append({'factory': factory, 'config': {}})
                 save_json(config, selected)

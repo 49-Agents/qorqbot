@@ -688,7 +688,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     attach_agentic_inbox(runtime, agentic_layer, inbox)
     inbox.delivery = lambda agent_id: delivery_view(runtime.inbox_nudges, agent_id)
     from qorqut.calendar.operations import CalendarOperations
-    runtime.calendar = CalendarOperations(runtime, providers=selection.calendar_providers).register()
+    runtime.calendar = CalendarOperations(
+        runtime, providers=selection.calendar_providers, connections=selection.calendar_connections).register()
 
     from .local import LocalFiles
     from qorqut.inbox.focus import FocusService

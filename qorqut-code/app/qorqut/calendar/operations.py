@@ -9,13 +9,17 @@ from pathlib import Path
 import threading
 
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.contracts import DomainError, PreviewResource, plain
+from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
 from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut.agents.worker_access import is_worker
+
+from . import invite
 
 CAPABILITY = "manage_calendar"
 READS = ("calendar_calendars_list", "calendar_events_list", "calendar_event_get")
 WRITES = ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")
+# The direct tools the invite Signoff stands in for, by the change they make (``calendar_event_respond`` never counts).
+DELIVERS = {tool: action for action, tool in invite.TOOLS.items()}
 TEXT = {"type": "string", "maxLength": 4000}
 ID = {"type": "string", "minLength": 1, "maxLength": 2000}
 ADDRESS = {"type": "string", "format": "email", "maxLength": 254}
@@ -37,6 +41,16 @@ FIELDS = {
 TARGET = {"connection_id": ID, "calendar_id": ID}
 EVENT = {**TARGET, "event_id": ID}
 VERSION = {**EVENT, "revision": ID}
+# The held tool carries one of three shapes; what each one needs and what it does not take is checked in ``shape``.
+INVITE = schema({**TARGET, "action": {"enum": list(invite.ACTIONS)}, **FIELDS, "organizer": ADDRESS,
+                 "event_id": ID, "revision": ID, "changes": {**schema(FIELDS), "minProperties": 1}},
+                (*TARGET, "action"))
+# Per action: the fields it needs, and the fields that belong to another action of the same tool.
+SHAPES = {
+    "create": (("title", "start", "end"), ("event_id", "revision", "changes")),
+    "edit": (("event_id", "revision", "changes"), (*FIELDS, "organizer")),
+    "cancel": (("event_id", "revision"), (*FIELDS, "organizer", "changes")),
+}
 SCHEMAS = {
     READS[0]: schema(),
     READS[1]: schema({**TARGET, "start": TIME, "end": TIME,
@@ -48,15 +62,19 @@ SCHEMAS = {
     WRITES[2]: schema(VERSION, VERSION),
     WRITES[3]: schema({**VERSION, "response": {"enum": ["accepted", "declined", "tentative"]},
                       "attendee": ADDRESS}, (*VERSION, "response", "attendee")),
+    invite.INVITE: INVITE,
 }
 
 
 class CalendarOperations:
-    def __init__(self, runtime, *, config=None, transport=None, providers=None):
+    def __init__(self, runtime, *, config=None, transport=None, providers=None, connections=None):
         """``providers`` maps a connection ``provider`` name to its adapter class: the selected extensions' calendar
-        providers (``google``, ``fastmail``). A name no selected extension supplies is ``provider_unavailable``."""
+        providers (``google``, ``fastmail``). A name no selected extension supplies is ``provider_unavailable``.
+        ``connections`` maps a provider name to a function returning the connections that extension holds itself (the
+        Google key), as ``{connection_id: config}``; an entry of the same name in ``calendar.json`` wins."""
         self.runtime, self.config_override, self.transport = runtime, config, transport
         self.providers = dict(providers or {})
+        self.connections = dict(connections or {})
         self.outcomes = {}
         self.lock = threading.Lock()
 
@@ -94,9 +112,9 @@ class CalendarOperations:
             READS[0]: "List connected calendars and organizer addresses. Credentials are never returned.",
             READS[1]: "Read current events in a date range from one calendar, including recurring occurrences and invitation response status.",
             READS[2]: "Read one current event, including its revision. Use a series_id to read a recurring master before editing the series.",
-            WRITES[0]: "Create an event immediately. Attendees receive invitations. Supports recurrence, popup reminders, and Google Meet on Google events.",
-            WRITES[1]: "Edit supplied fields immediately; other fields are preserved. Attendees receive provider updates. Use a master ID to edit the whole series.",
-            WRITES[2]: "Delete an event immediately. Providers notify guests when cancelling an organized meeting. A master ID deletes the series.",
+            WRITES[0]: "Create an event immediately. Attendees receive invitations. Supports recurrence, popup reminders, and Google Meet on Google events. A Google event with guests is held for the owner: call calendar_event_invite.",
+            WRITES[1]: "Edit supplied fields immediately; other fields are preserved. Attendees receive provider updates. Use a master ID to edit the whole series. A Google event with guests is held for the owner: call calendar_event_invite.",
+            WRITES[2]: "Delete an event immediately. Providers notify guests when cancelling an organized meeting. A master ID deletes the series. A Google event with guests is held for the owner: call calendar_event_invite.",
             WRITES[3]: "Accept, decline or tentatively respond to an invitation as a configured attendee; the provider sends the RSVP.",
         }
         for name in (*READS, *WRITES):
@@ -113,11 +131,31 @@ class CalendarOperations:
                     validate_targets=lambda c, p, u: self.access(c, u),
                     replay_validator=lambda c, a, r, u: self.access(c, u), **common)
             self.runtime.registry.register(descriptor)
+        # The one held tool (owner ruling 7): a change that tells other people about an event is proposed to the owner
+        # and makes its provider call only after his approval. It declares its own standing mode, so an agent is offered
+        # it and needs no role file to name it; the four direct tools refuse the same change with one fixed message.
+        self.runtime.registry.register(OperationDescriptor(
+            invite.INVITE, SCHEMAS[invite.INVITE], effect_kind="compound", supports_signoff=True,
+            scope_kinds={"global"}, exposure={"mcp"}, global_capability=CAPABILITY, default_mode="signoff",
+            resolve_namespace=lambda c, a: "global",
+            description=("Create, change or cancel an event that invites other people. The owner approves the exact "
+                         "event, time and people first; nothing is sent to anyone before that. A change that invites "
+                         "nobody else belongs to the direct calendar tools."),
+            prepare=self.prepare_invite, apply=self.apply_invite,
+            validate_targets=lambda c, p, u: self.access(c, u),
+            replay_validator=lambda c, a, r, u: self.access(c, u)))
         return self
 
     def config(self):
         if self.config_override is not None:
             return self.config_override
+        found = self.file_connections()
+        for held in self.connections.values():
+            for name, value in held().items():
+                found.setdefault(name, value)
+        return found
+
+    def file_connections(self):
         path = Path(os.environ.get("QORQUT_CALENDAR_CONFIG", self.runtime.workspace / "config/calendar.json"))
         if not path.exists():
             return {}
@@ -161,6 +199,7 @@ class CalendarOperations:
 
     def prepare(self, ctx, args, options, uow, operation):
         self.access(ctx, uow)
+        self.held_change(ctx, operation, args)
         # Reuse the native request key for the provider's create identity.
         key = hashlib.sha256(f"{ctx.principal_id}:{options.idempotency_key}".encode()).hexdigest()
         builder = PlanBuilder(ctx, operation, args, "Calendar change")
@@ -175,3 +214,73 @@ class CalendarOperations:
     def apply(self, ctx, plan, uow):
         self.access(ctx, uow)
         return self.outcomes.pop(plan.payload_hash)
+
+    # -- the invite Signoff (owner ruling 7) ------------------------------------------------------------------------
+    def held_change(self, ctx, operation, args):
+        """Refuse an agent's change that tells other people about an event: that change belongs to the held tool.
+
+        The owner's own dashboard actions are never held, a provider without the rule runs as it does today, and
+        ``calendar_event_respond`` never counts. The event's current attendees are read from the provider, because who is
+        on the event decides it, not only who this call names."""
+        action = DELIVERS.get(operation)
+        if action is None or ctx.principal_kind != "agent":
+            return
+        config = self.config().get(args["connection_id"])
+        if not invite.held(config):
+            return
+        current = None
+        if action != "create":
+            with self.provider(args["connection_id"]) as provider:
+                current = provider.get(args["calendar_id"], args["event_id"])
+        if invite.invites(action, args, current, invite.addresses(config)):
+            raise DomainError("invite_signoff_required", invite.HELD)
+
+    def invite_shape(self, action, args):
+        """One held tool, three shapes: say plainly what this action needs and what belongs to another one."""
+        needed, absent = SHAPES[action]
+        missing = [name for name in needed if name not in args]
+        if missing:
+            raise DomainError("validation_error", f"A calendar_event_invite {action} needs {', '.join(missing)}")
+        extra = [name for name in absent if name in args]
+        if extra:
+            raise DomainError("validation_error",
+                              f"A calendar_event_invite {action} takes no {', '.join(extra)}")
+
+    def prepare_invite(self, ctx, args, options, uow):
+        """Stage the exact change the owner decides on, with the card he decides it from."""
+        self.access(ctx, uow)
+        action = args["action"]
+        config = self.config().get(args["connection_id"])
+        if not isinstance(config, dict):
+            raise DomainError("not_found", "Calendar connection is not configured")
+        if not invite.held(config):
+            raise DomainError("no_invitation", invite.NOT_HELD.format(tool=invite.TOOLS[action]))
+        self.invite_shape(action, args)
+        own, current = invite.addresses(config), None
+        if action != "create":
+            with self.provider(args["connection_id"]) as provider:
+                current = provider.get(args["calendar_id"], args["event_id"])
+        if not invite.invites(action, args, current, own):
+            raise DomainError("no_invitation", invite.ALONE.format(tool=invite.TOOLS[action]))
+        key = hashlib.sha256(f"{ctx.principal_id}:{options.idempotency_key}".encode()).hexdigest()
+        builder = PlanBuilder(ctx, invite.INVITE, args, invite.TITLES[action])
+        builder.resources.append(PreviewResource("calendar_request", key, "Provider request identity"))
+        event = PreviewResource("calendar_invite", key, "Event invitation")
+        builder.resources.append(event)
+        builder.previews.append(StructuredPreview(
+            event, tuple(FieldChange(*field) for field in invite.card(action, args, current, own))))
+        return builder.build()
+
+    def apply_invite(self, ctx, plan, uow):
+        """The owner approved it: make the same provider call the direct tools make, once, with the frozen request key.
+
+        This runs inside the applying transaction, so the provider call holds the write lock for its own timeout (30 s).
+        The engine forbids a provider phase on a Signoff-capable operation (registry.py:139-140), so a held calendar
+        change cannot use ``external``; a durable job for it is the wider change lane F2 needs (see its report)."""
+        self.access(ctx, uow)
+        args = plain(plan.arguments)
+        key = next(resource["resource_id"] for resource in plan.preview["resources"]
+                   if resource["resource_type"] == "calendar_request")
+        operation, mutation = invite.mutation(args["action"], args)
+        with self.lock, self.provider(args["connection_id"]) as provider:
+            return provider.mutate(operation, {**mutation, "request_key": key})

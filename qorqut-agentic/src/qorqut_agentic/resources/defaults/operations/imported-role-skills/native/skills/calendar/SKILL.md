@@ -1,6 +1,6 @@
 ---
 name: qorqut-role-calendar
-description: Use the owner's native Qorqut Calendar - list calendars, read, create, change or delete events, respond to invitations - and get an owner Signoff before any change that notifies guests.
+description: Use the owner's native Qorqut Calendar - list calendars, read, create, change or delete events, respond to invitations - and send a Google change that notifies guests through calendar_event_invite, which waits for the owner's Signoff.
 read_for: The owner's calendar, reading or changing events (`calendar_*`)
 ---
 
@@ -8,15 +8,16 @@ read_for: The owner's calendar, reading or changing events (`calendar_*`)
 
 Use the native `calendar_*` tools in Global: `calendar_calendars_list`, `calendar_events_list`,
 `calendar_event_get`, `calendar_event_create`, `calendar_event_update`, `calendar_event_delete`
-and `calendar_event_respond`. Changes go straight to the provider. This skill grants no tool.
+and `calendar_event_respond`, and `calendar_event_invite` for a Google change that invites people. Changes go straight to the
+provider, except that one. This skill grants no tool.
 
 ## Everyday use
 
 - Personal events (errands, appointments, time blocks; no invitation) go on the calendar and account
   the owner selected; use another only if the owner asks. Ask which one only when none is selected,
   then reuse the answer. Use only connections `calendar_calendars_list` returns. If none is
-  connected, say so; connecting a provider follows that connector's own instructions, and you invent
-  no connection.
+  connected, say so; for Google, Ordubashy sets the connection up with `google_setup`; other providers
+  follow that connector's own instructions, and you invent no connection.
 - Promise only what the connection and the tools report: do not assume secondary or shared
   calendars, video links or other provider features.
 - Read the current event and its revision before an edit; a `series_id` covers the whole series.
@@ -27,15 +28,18 @@ and `calendar_event_respond`. Changes go straight to the provider. This skill gr
 - The provider delivers invitations, updates and RSVPs. Do not send a second invitation by email;
   which sender or inbox email uses is Email Management's concern.
 
-## Signoff before guest-notifying changes
+## Changes that notify other people
 
-Get the owner's Signoff first for: creating an event with guests, adding or removing guests,
-changing or cancelling an event that has guests, and `calendar_event_respond` (accept, decline,
-tentative). Reading an invitation accepts nothing.
+For a Google calendar, a change that invites or notifies other people (creating an event with guests, adding or removing
+guests, changing or cancelling an event that has guests) goes through `calendar_event_invite`. It waits for the owner's
+Signoff and makes the call only after approval; the direct tools refuse such a change and name it.
+`calendar_event_respond` needs no approval, and reading an invitation accepts nothing.
+
+For any other provider nothing holds the change, so get the owner's Signoff first:
 
 1. Create an owner-input request with `signoffs_input_create` (see owner-input) with
    `form.response_policy: owner_only`, `form.selection_mode: single` and choices `approve` and
-   `decline`. The explanation names the connection and calendar, event title, exact time and timezone, the guests, what they will receive (invitation, update, cancellation or RSVP) and the
+   `decline`. The explanation names the connection and calendar, event title, exact time and timezone, the guests, what they will receive (invitation, update or cancellation) and the
    event revision.
 2. Read the saved response with `signoffs_get`. Act only when it selected `approve` and its notes ask
    for no change. The request executes nothing; you make the call afterward, exactly as approved.

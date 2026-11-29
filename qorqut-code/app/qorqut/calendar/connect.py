@@ -1,6 +1,6 @@
 """Provider-neutral saving of one calendar connection into the private ``calendar.json``.
 
-Each provider package supplies its own one-time setup that calls ``save_connection``: ``python -m qorqut_google_calendar.connect``
+Each provider package supplies its own one-time setup that calls ``save_connection``: ``python -m qorqut_google.calendar_connect``
 for Google and ``python -m qorqut_fastmail.calendar_connect`` for Fastmail. Core has no provider setup of its own."""
 
 import json

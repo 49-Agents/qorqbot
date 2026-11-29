@@ -30,17 +30,17 @@ class GoogleSelectionTests(unittest.TestCase):
     def selected(self):
         return json.loads(self.config.read_text())['extensions']
 
-    def test_the_factory_is_the_package_factory_and_is_bundled_beside_the_calendar_provider(self):
+    def test_the_factory_is_the_package_factory_and_is_bundled_and_the_retired_calendar_one_is_not(self):
         self.assertEqual(GOOGLE_FACTORY, 'qorqut_google.extension:create')
         self.assertIn(GOOGLE_FACTORY, BUNDLED_FACTORIES)
-        self.assertIn(CALENDAR['factory'], BUNDLED_FACTORIES)
+        self.assertNotIn(CALENDAR['factory'], BUNDLED_FACTORIES)
 
     def test_a_new_or_updated_installation_gets_google_once_and_keeps_its_other_extensions(self):
         self.install({'treg': True, 'google': True}, [CALENDAR, TREG])
         self.assertTrue(select_google(self.root))
-        self.assertEqual(self.selected(), [CALENDAR, TREG, {'factory': GOOGLE_FACTORY, 'config': {}}])
+        self.assertEqual(self.selected(), [{'factory': GOOGLE_FACTORY, 'config': {}}, TREG])
         self.assertFalse(select_google(self.root))
-        self.assertEqual(len(self.selected()), 3)
+        self.assertEqual(len(self.selected()), 2)
 
     def test_an_existing_google_entry_is_left_alone(self):
         own = {'factory': GOOGLE_FACTORY, 'config': {}}

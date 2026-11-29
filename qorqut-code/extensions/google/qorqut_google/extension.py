@@ -1,4 +1,4 @@
-"""The ``google`` extension: the owner's own Google key, set up by Ordubashy, used by Gmail through the built-in email engine.
+"""The ``google`` extension: the owner's own Google key, set up by Ordubashy, used by Gmail through the built-in email engine and by Google Calendar.
 
 Selected in every installation and dormant until the owner asks Ordubashy to connect Google: no tool but the two set-up tools
 exists for anyone, nothing contacts Google, and nothing is saved. ``setup.py`` is the lifecycle, ``store.py`` the one private
@@ -10,12 +10,13 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
-from qorqut.extensions import Assets, Extension
+from qorqut.extensions import Assets, CalendarProvider, Extension
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.contracts import DomainError
 
 from . import setup, text
+from .calendar import Calendar
 
 MCP = frozenset({"mcp"})
 
@@ -39,6 +40,7 @@ class Google(Extension):
         self.runtime = self.setup = None
         self._engine, self._transport = engine, transport      # tests replace both; the host's own are used otherwise
         self.gmail = _gmail(self)
+        self.calendar = Calendar()
 
     # -- what the Gmail tools may ask of this extension (the D <-> E interface) ----------------------------------------------
     def connection(self) -> dict | None:
@@ -94,6 +96,9 @@ class Google(Extension):
     def error_statuses(self):
         return dict(self._gmail_hook("error_statuses", {}))
 
+    def calendar_providers(self):
+        return (CalendarProvider("google", self.calendar, connections=self.calendar.connections),)
+
     def mail_accounts(self):
         """The Gmail account for the built-in engine, asked after every engine start; ``()`` while not connected."""
         return self.setup.accounts() if self.setup is not None else ()
@@ -106,6 +111,7 @@ class Google(Extension):
     def install(self, runtime):
         self.runtime = runtime
         folder = runtime.extension_private(self.id)
+        self.calendar.bind(folder)
         self.setup = setup.Setup(folder, setup.RuntimeHost(runtime, self.gmail), engine=self.engine, transport=self._transport)
         setup.StartTool(runtime.application, self.setup).register(runtime.registry)
         setup.SetupTool(runtime.application, self.setup).register(runtime.registry)

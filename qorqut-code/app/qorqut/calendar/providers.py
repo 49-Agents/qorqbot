@@ -1,7 +1,7 @@
 """The common calendar-provider interface and event helpers.
 
 Every calendar connection type is an adapter class supplied by a selected extension through the host seam (``Extension.calendar_providers``):
-Google Calendar by ``qorqut_google_calendar``, Fastmail CalDAV by ``qorqut_fastmail``. An adapter subclasses ``Provider`` and uses the
+Google Calendar by ``qorqut_google``, Fastmail CalDAV by ``qorqut_fastmail``. An adapter subclasses ``Provider`` and uses the
 validation and parsing helpers here; the host owns permissions, Signoff/idempotency handling and the operation schemas."""
 
 from datetime import date, datetime, timedelta, timezone

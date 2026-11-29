@@ -48,7 +48,6 @@ Historical issue-bridge records describe that retired integration.
 | `qorqut-fastmail` | Optional Fastmail provider: `fastmail_*` account operations, Fastmail CalDAV for the generic calendar operations, a narrow sender-route interface for Paper, and the offline export of legacy mail records. |
 | Host `extensions/telegram` | Separately installed Telegram connector. |
 | Host `extensions/whatsapp` | Separately installed WhatsApp connector and native helper. |
-| Host `extensions/google-calendar` | Bundled Google Calendar provider, inactive until an account is connected. |
 | Host `extensions/treg` | Bundled treg toolkit, inactive until the owner adds a treg key. |
 | Host `extensions/openrouter` | Bundled OpenRouter extension (voice input in Chat), inactive until the owner connects their own OpenRouter account. |
 

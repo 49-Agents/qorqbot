@@ -1,4 +1,4 @@
-"""One-time local Google Calendar connection setup: python -m qorqut_google_calendar.connect --help.
+"""One-time local Google Calendar connection setup: python -m qorqut_google.calendar_connect --help.
 
 The installed-application OAuth flow with PKCE and a loopback callback; it requests calendar event editing and calendar metadata
 reading, not Gmail access. The connection is saved in the private calendar configuration by the host's provider-neutral
