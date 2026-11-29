@@ -435,12 +435,8 @@ class WindowsLimits(unittest.TestCase):
     def test_operations_without_a_first_windows_version_are_refused(self):
         cases = ((processes.fields, (os.getpid(),)),
                  (processes.cmdline, (os.getpid(),)),
-                 (processes.cwd, (os.getpid(),)),
-                 (processes.environ, (os.getpid(),)),
-                 (processes.uids, (os.getpid(),)),
                  (processes.namespace_id, ()),
-                 (processes.owns_listener, (os.getpid(), 80, None)),
-                 (processes.owned, (Path(tempfile.gettempdir()),)))
+                 (processes.owns_listener, (os.getpid(), 80, None)),)
         for operation, arguments in cases:
             with self.subTest(operation=operation.__name__):
                 with self.assertRaises(UnsupportedSystem) as raised:

@@ -1,12 +1,15 @@
-"""Process observations and control on Windows: a first version, not shipped and not hardened.
+"""Process observations and control on Windows.
 
-A process is started detached, inside a job object that the layer keeps for it, so stopping the job stops every
-process it started. Identity is the process's creation time joined with the boot time, as on the other systems.
+A process is started detached and without a console window, inside a job object the layer keeps for it, so stopping the
+job stops everything the process started; a process asked to outlive its caller is started without that job, which is
+how a session host lives on after the server that started it. Identity is the creation time joined with the boot time,
+as on the other systems, so a reused process id is never mistaken for the process that held it.
 
-This first version reads a process's name, program, parent and the process list. Windows keeps a command line, a
-current folder, an environment and an owner for every process, but reading them for another process needs more of the
-system than this version uses; those operations raise ``UnsupportedSystem`` with a clear message instead of returning
-a guess. Nothing here runs in a delivered installation.
+A process keeps its command line, its current folder, its environment and its owner in a structure of its own, which
+this reads through the system's own process interface. Only the 64-bit layout is read (the releases of this step are
+x86-64); anything else refuses instead of guessing. What Windows does not have stays refused with a message: the stat
+fields of ``/proc``, a process group a signal reaches, a namespace, another process's open files and listening sockets,
+and a gentle signal. Those refusals are listed with the callers that would need them.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import platform
 import signal
 import socket
 import subprocess
@@ -28,6 +32,8 @@ import uuid
 from .errors import UnsupportedSystem
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_QUERY_INFORMATION = 0x0400
+PROCESS_VM_READ = 0x0010
 PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -41,6 +47,7 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+_advapi32 = None
 
 
 class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
@@ -106,6 +113,11 @@ kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
 kernel32.GetProcessTimes.restype = wintypes.BOOL
+kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+STILL_ACTIVE = 259
+kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+kernel32.LocalFree.restype = ctypes.c_void_p
 kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
                                      ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
                                      ctypes.POINTER(wintypes.FILETIME))
@@ -201,6 +213,133 @@ def _assign_job(pid):
     return job
 
 
+class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
+    _fields_ = [("Reserved1", ctypes.c_void_p), ("PebBaseAddress", ctypes.c_void_p),
+                ("Reserved2", ctypes.c_void_p * 2), ("UniqueProcessId", ctypes.c_size_t),
+                ("Reserved3", ctypes.c_void_p)]
+
+
+# Where the 64-bit layout keeps what this module reads. The process structure of a 32-bit process on a 64-bit system is
+# reached through the same numbers; a 32-bit system is refused before anything is read.
+_PEB_PARAMETERS = 0x20          # PEB -> RTL_USER_PROCESS_PARAMETERS
+_CURRENT_DIRECTORY = 0x38       # RTL_USER_PROCESS_PARAMETERS -> CURDIR.DosPath
+_COMMAND_LINE = 0x70            # RTL_USER_PROCESS_PARAMETERS -> CommandLine
+_ENVIRONMENT = 0x80             # RTL_USER_PROCESS_PARAMETERS -> Environment
+_UNICODE_STRING_BYTES = 16
+_MAXIMUM_TEXT = 0x10000         # a command line or an environment block larger than this is refused, not guessed
+
+ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+ntdll.NtQueryInformationProcess.argtypes = (wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+                                            ctypes.POINTER(wintypes.ULONG))
+kernel32.ReadProcessMemory.restype = wintypes.BOOL
+kernel32.ReadProcessMemory.argtypes = (wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                                       ctypes.POINTER(ctypes.c_size_t))
+kernel32.GetProcessTimes.restype = wintypes.BOOL
+kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+STILL_ACTIVE = 259
+kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+kernel32.LocalFree.restype = ctypes.c_void_p
+
+
+def _supported_layout():
+    """Whether this machine keeps a process in the layout this module reads."""
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        raise UnsupportedSystem("Reading another process needs the 64-bit layout of this system")
+    if platform.machine().lower() not in ("amd64", "x86_64"):
+        raise UnsupportedSystem("Reading another process is supported on x86-64 only")
+
+
+def _open_for_reading(pid):
+    """A handle to read another process's own structures from."""
+    _supported_layout()
+    handle = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, int(pid))
+    if handle:
+        return handle
+    number = ctypes.get_last_error()
+    if number == ERROR_INVALID_PARAMETER:
+        raise ProcessLookupError(int(pid))
+    if number == ERROR_ACCESS_DENIED:
+        raise PermissionError("Cannot read process " + str(int(pid)))
+    raise OSError(number, ctypes.FormatError(number))
+
+
+def _read_remote(handle, address, size):
+    """Read another process's memory at an address, or raise ``OSError`` when the page cannot be read."""
+    buffer = ctypes.create_string_buffer(max(1, int(size)))
+    read = ctypes.c_size_t(0)
+    if not kernel32.ReadProcessMemory(handle, ctypes.c_void_p(address), buffer, len(buffer), ctypes.byref(read)):
+        raise OSError(ctypes.get_last_error(), ctypes.FormatError(ctypes.get_last_error()).strip()
+                      or "Cannot read the memory of the process")
+    return buffer.raw[:read.value]
+
+
+def _pointer(handle, address):
+    return int.from_bytes(_read_remote(handle, address, ctypes.sizeof(ctypes.c_void_p)), "little")
+
+
+def _parameters(handle):
+    """The address of the block holding a process's command line, folder and environment."""
+    basic = _PROCESS_BASIC_INFORMATION()
+    returned = wintypes.ULONG(0)
+    status = ntdll.NtQueryInformationProcess(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic),
+                                             ctypes.byref(returned))
+    if status:
+        raise OSError(status, "Cannot read the process structure")
+    return _pointer(handle, basic.PebBaseAddress + _PEB_PARAMETERS)
+
+
+def _unicode_string(handle, base, offset):
+    """One counted text of a process's own block, decoded as UTF-16."""
+    block = _read_remote(handle, base + offset, _UNICODE_STRING_BYTES)
+    length = int.from_bytes(block[0:2], "little")
+    maximum = int.from_bytes(block[2:4], "little") or length
+    pointer = int.from_bytes(block[8:16], "little")
+    if not pointer or not length:
+        return ""
+    if length > _MAXIMUM_TEXT or maximum > _MAXIMUM_TEXT:
+        raise OSError("A text of the process is larger than this layer reads")
+    return _read_remote(handle, pointer, length).decode("utf-16-le", "replace")
+
+
+def _environment_entries(handle, base, *, strict):
+    """The environment block of a process, one entry at a time, up to its own end of two empty entries."""
+    pointer = _pointer(handle, base + _ENVIRONMENT)
+    if not pointer:
+        return []
+    data = b""
+    while len(data) < _MAXIMUM_TEXT:
+        try:
+            data += _read_remote(handle, pointer + len(data), 4096)
+        except OSError:
+            break
+        end = data.find(b"\x00\x00\x00\x00")
+        if end >= 0 and end % 2 == 0:
+            data = data[:end]
+            break
+    if not data:
+        return []
+    text = data.decode("utf-16-le", "strict" if strict else "replace")
+    return [entry for entry in text.split("\x00") if entry]
+
+
+def _command_line_words(text):
+    """One command line split into its arguments the way the system splits them."""
+    if not text:
+        return []
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    count = ctypes.c_int(0)
+    argv = shell32.CommandLineToArgvW(text, ctypes.byref(count))
+    if not argv:
+        raise OSError(ctypes.get_last_error(), "Cannot read the command line of the process")
+    try:
+        return [argv[index] for index in range(count.value)]
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(argv)
+
+
 def darwin():
     return False
 
@@ -210,40 +349,113 @@ def fields(pid, terminal=False):
 
 
 def cmdline(pid):
-    raise UnsupportedSystem("This first Windows version does not read another process's command line")
-
-
-def cwd(pid):
-    raise UnsupportedSystem("This first Windows version does not read another process's current folder")
-
-
-def cmdline_contains(pid, needle):
-    """The first Windows version does not read another process's command line."""
-    raise UnsupportedSystem("Windows has no command line of another process in this first version")
+    """The command line of another process, as the arguments the system split it into."""
+    return cmdline_parts(pid)
 
 
 def cmdline_parts(pid):
-    """The first Windows version does not read another process's command line."""
-    raise UnsupportedSystem("Windows has no command line of another process in this first version")
+    """The command line of another process, one argument at a time."""
+    handle = _open_for_reading(pid)
+    try:
+        return _command_line_words(_unicode_string(handle, _parameters(handle), _COMMAND_LINE))
+    finally:
+        kernel32.CloseHandle(handle)
 
 
-def environ_strict(pid):
-    """The first Windows version does not read another process's environment."""
-    raise UnsupportedSystem("Windows has no environment of another process in this first version")
+def cmdline_contains(pid, needle):
+    """Whether that text appears in the command line of the process; ``bytes`` are compared as they are."""
+    words = cmdline_parts(pid)
+    if isinstance(needle, bytes):
+        return needle in " ".join(words).encode("utf-8", "surrogatepass")
+    return str(needle) in " ".join(words)
+
+
+def cwd(pid):
+    """The current folder of another process."""
+    handle = _open_for_reading(pid)
+    try:
+        text = _unicode_string(handle, _parameters(handle), _CURRENT_DIRECTORY)
+    finally:
+        kernel32.CloseHandle(handle)
+    if text.startswith("\\??\\"):
+        text = text[4:]
+    return Path(text)
 
 
 def environ(pid):
-    raise UnsupportedSystem("This first Windows version does not read another process's environment")
+    """The environment of another process, undecodable text replaced."""
+    return _environment_of(pid, strict=False)
+
+
+def environ_strict(pid):
+    """The environment of another process, decoded strictly as the release worker read it."""
+    return _environment_of(pid, strict=True)
+
+
+def _environment_of(pid, *, strict):
+    handle = _open_for_reading(pid)
+    try:
+        entries = _environment_entries(handle, _parameters(handle), strict=strict)
+    finally:
+        kernel32.CloseHandle(handle)
+    return dict(entry.split("=", 1) for entry in entries if "=" in entry)
 
 
 def user_id():
-    """Windows has no ``os.getuid``; the first version reports no user id."""
-    return None
+    """The account this process runs as, as the security identifier that names it on this system."""
+    return _account_of(kernel32.GetCurrentProcess())
 
 
 def effective_user_id():
-    """Windows has no ``os.geteuid``; the first version reports no user id."""
-    return None
+    """The account this process acts as; this system does not keep a second one for an ordinary process."""
+    return _account_of(kernel32.GetCurrentProcess())
+
+
+def _account_of(process):
+    """The security identifier of a process's own token."""
+    advapi32 = _tokens()
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(process, 0x0008, ctypes.byref(token)):
+        raise OSError(ctypes.get_last_error(), "Cannot read the account of the process")
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise OSError(ctypes.get_last_error(), "Cannot read the account of the process")
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(token, 1, buffer, needed.value, ctypes.byref(needed)):
+            raise OSError(ctypes.get_last_error(), "Cannot read the account of the process")
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        text = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise OSError(ctypes.get_last_error(), "Cannot name the account of the process")
+        try:
+            return text.value
+        finally:
+            _free_memory(text)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _tokens():
+    """The account calls with their shapes set once, so a handle is never passed to them as a C integer."""
+    global _advapi32
+    if _advapi32 is None:
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                                 ctypes.POINTER(wintypes.DWORD))
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR))
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        _advapi32 = advapi32
+    return _advapi32
+
+
+def _free_memory(pointer):
+    """Release a block the system allocated; LocalFree belongs to kernel32, not to advapi32."""
+    kernel32.LocalFree(ctypes.c_void_p(pointer) if isinstance(pointer, int) else pointer)
 
 
 def fields_as_given(pid):
@@ -259,8 +471,12 @@ def open_links(pid):
 
 
 def uids(pid):
-    raise UnsupportedSystem("Windows names a process owner by security identifier, not by user identifiers; "
-                            "this first version does not read it")
+    """The account that owns a process, as ``(security identifier,)``; this system has no user numbers."""
+    handle = _open_process(pid)
+    try:
+        return (_account_of(handle),)
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def namespace_id(pid=None):
@@ -276,12 +492,45 @@ def owns_listener(pid, port, address=None):
 
 
 def owned(root, *, exclude=()):
-    raise UnsupportedSystem("This first Windows version does not scan for the processes of a folder")
+    """The processes of one folder: a program that lies under it, or one told the folder in its environment.
+
+    A process of another account cannot be read here, so it is skipped: nothing of this installation belongs to another
+    account on Windows."""
+    root = Path(root)
+    excluded = {os.getpid(), *map(int, exclude)}
+    ours = user_id()
+    found = []
+    for pid in pids():
+        if pid <= 0 or pid in excluded:
+            continue
+        try:
+            if ours not in uids(pid) or is_zombie(pid):
+                continue
+            before = identity(pid)
+            selected = exe(pid).is_relative_to(root) or environ(pid).get("QORQUT_FOLDER_ROOT") == str(root)
+            if identity(pid) != before:
+                raise OSError("Process identity changed during ownership inspection")
+        except (ProcessLookupError, FileNotFoundError):
+            continue
+        except (PermissionError, OSError):
+            continue
+        if selected:
+            found.append({"pid": pid, "identity": before})
+    return found
 
 
 def start_token(pid):
+    """The start time of that exact process, so a reused id can be told from it.
+
+    A process that has ended is gone for a caller even while this system still holds its process object for an open
+    handle, so the exit code is asked first."""
     handle = _open_process(pid)
     try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            raise _last_error("Cannot read the process state")
+        if code.value != STILL_ACTIVE:
+            raise ProcessLookupError(int(pid))
         created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
         if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
                                         ctypes.byref(kernel), ctypes.byref(user)):
@@ -385,9 +634,12 @@ def start_in_background(argv, **options):
 
     The job ends every process it holds when it is closed, so the handle travels with the process object.
     """
+    outlive = bool(options.pop("outlive_caller", False))
     options.pop('start_new_session', None)  # the job object carries the detachment on Windows
     options['creationflags'] = options.get('creationflags', 0) | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
     process = subprocess.Popen(argv, **options)
+    if outlive:
+        return process                      # no job object: closing it would end the process with its caller
     try:
         process._qorqut_job = _assign_job(process.pid)
     except BaseException:

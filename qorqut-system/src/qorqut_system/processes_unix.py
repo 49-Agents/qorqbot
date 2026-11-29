@@ -417,7 +417,11 @@ def owned(root, *, exclude=()):
 
 
 def start_in_background(argv, **options):
-    """Start a program in a session of its own, so a later stop reaches everything it starts."""
+    """Start a program in a session of its own, so a later stop reaches everything it starts.
+
+    ``outlive_caller`` asks that the process live on after this one. A session of its own already makes it outlive a
+    caller that goes away, so the option changes nothing here."""
+    options.pop('outlive_caller', None)
     options['start_new_session'] = True
     return subprocess.Popen(argv, **options)
 
