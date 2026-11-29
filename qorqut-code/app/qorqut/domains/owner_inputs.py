@@ -84,7 +84,7 @@ SEARCH_DESCRIPTION = (
     "WITHOUT query it lists: the owner's exact messages, oldest first, across every agent's chat (channel chat), the private "
     "owner threads (thread) and the owner's own notes in Task or Table discussions, on Signoffs and on Focus cards (note). "
     "Choose the period with hours (default 24), days, since/until or last_n (the newest N messages). Each item has id, at, "
-    "channel, by (owner), via (chat only: chat, telegram, broadcast, direct_message, or typed for text entered in the agent's "
+    "channel, by (owner), via (chat only: chat, direct_message, or typed for text entered in the agent's "
     "terminal), the agent or source it was written to, text (cut at text_limit, 2000 by default; read the rest with "
     "conversation_history_get), chars, truncated, redacted (a possibly private input: no text) and followed_by: the reply "
     "that came after it and up to five record changes the addressed agent wrote before the owner's next message there. "
