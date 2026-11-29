@@ -1105,13 +1105,17 @@ def user_key():
 
 
 def read_link(folder, name=None):
-    """What a link points at, exactly as the system writes it; a missing link raises ``OSError``.
+    """What a link points at, as the caller wrote it; a missing link raises ``OSError``.
 
     ``name`` reads a link inside an opened folder, so a walk of a tree reads one without building a path. The link
-    itself is read through the system's own call, never opened as the folder or file it points at, as on Unix."""
+    itself is read through the system's own call, never opened as the folder or file it points at, as on Unix.
+
+    Windows keeps an absolute target as a path of its own and hands it back in the extended form (``\\\\?\\C:\\...``),
+    while a relative target comes back as it was given. The answer is the plain form, which is the text the caller
+    wrote and the text the Unix half answers; a caller that compares the target with a path it holds needs it."""
     if isinstance(folder, Folder) and name is not None:
         _verified(folder)
-    return os.readlink(_native(_folder_path(folder, name)))
+    return _plain(os.readlink(_native(_folder_path(folder, name))))
 
 
 def make_link(target, link, *, target_is_directory=False):
