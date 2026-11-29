@@ -6,6 +6,7 @@ This module uses only the standard library so trusted preparation can copy it
 beside an isolated native-client hook without importing the application.
 """
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -72,12 +73,50 @@ def from_catalog(read):
     return Instructions({"format": 1, "package": PACKAGE, "messages": messages})
 
 
+def _is_link(info):
+    """Whether a stat result describes a link rather than the file it points at.
+
+    Windows has directory junctions beside symbolic links, and its stat calls both reparse points; where the field or
+    the flag does not exist the result reads no more than ``S_ISLNK``."""
+    return bool(stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _links_elsewhere(path):
+    """Whether a path is a link; a path that is not there is not one."""
+    try:
+        return _is_link(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _open_without_a_final_link(path):
+    """Open a regular file whose final name is never a link, with what each system's standard library offers.
+
+    The systems that have the flag refuse the link inside the open itself. Every system also reads the name before the
+    open and then requires the opened file to be the very file it read, so a link at the name, and a file swapped in
+    between the two reads, are refused too. A refusal is the error the flag itself raises, so callers see no new
+    error type."""
+    before = os.lstat(path)
+    if _is_link(before):
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
 def from_prepared(registration_path):
     """Read the prepared, bounded local copy even while the service is unavailable."""
     path = Path(registration_path).parent / Path(SNAPSHOT).name
-    if any(parent.is_symlink() for parent in path.parents):
+    if any(_links_elsewhere(parent) for parent in path.parents):
         raise ValueError("Runtime instruction directory cannot be a symlink")
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    descriptor = _open_without_a_final_link(path)
     with os.fdopen(descriptor, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
