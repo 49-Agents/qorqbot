@@ -11,9 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import stat
-import subprocess
 import struct
 import tempfile
 import time
@@ -24,7 +22,8 @@ from qorqut_agentic.store import Store
 from qorqut_operations.contracts import DomainError
 from qorqut import file_identity
 from qorqut.private_files import read_private_file, require_private_directory
-from qorqut_system import private_files
+from qorqut_system import private_files, processes
+from qorqut_system.errors import PipeExchange
 from . import layout_files as files
 from .layout_inspection import validate_catalog
 from .layout_intent import _conflict, incomplete_intents
@@ -443,114 +442,43 @@ def _check_operation_locks(root, destination, *, transaction=False, owned_index=
         raise _conflict('Expected native Git transaction locks are missing')
 
 
+_TRANSACTION_ERRORS = {'timeout': 'Git reference transaction timed out',
+                       'bound': 'Git reference transaction output exceeds bound',
+                       'ended': 'Git reference transaction ended before acknowledgement',
+                       'acknowledgement': 'Unexpected Git reference transaction acknowledgement',
+                       'dirty': 'Git reference transaction did not finish cleanly'}
+
+
 def _transaction(git, parent, candidate, guard, *, timeout=30):
-    """Bounded native update-ref transaction. Never remove Git's lock files."""
+    """Bounded native update-ref transaction. Never remove Git's lock files.
+
+    The conversation with the program belongs to the system layer: this says what is sent and which answer is
+    expected, the layer bounds the exchange and refuses it in one of the ways listed above."""
     env = git.env({'GIT_NO_REPLACE_OBJECTS': '1'})
     command = [git.executable, '-C', git.root, *_GIT_OPTIONS, '-c', 'core.splitIndex=false',
                '-c', 'index.sparse=false', 'update-ref', '--stdin']
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env=env, bufsize=0)
     deadline = time.monotonic() + timeout
-    selector = selectors.DefaultSelector()
-    output = bytearray()
-    errors = bytearray()
+    talk = processes.converse(command, env=env, timeout=timeout)
     commit_sent = False
     try:
-        for stream in (process.stdout, process.stderr, process.stdin):
-            os.set_blocking(stream.fileno(), False)
-        selector.register(process.stdout, selectors.EVENT_READ, output)
-        selector.register(process.stderr, selectors.EVENT_READ, errors)
-
-        def pump():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _conflict('Git reference transaction timed out')
-            events = selector.select(remaining)
-            if not events:
-                raise _conflict('Git reference transaction timed out')
-            for key, _ in events:
-                chunk = os.read(key.fd, 65536)
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                else:
-                    key.data.extend(chunk)
-                    if len(key.data) > 65536:
-                        raise _conflict('Git reference transaction output exceeds bound')
-
-        def send(data):
-            view = memoryview(data)
-            while view:
-                if time.monotonic() >= deadline:
-                    raise _conflict('Git reference transaction timed out')
-                try:
-                    count = os.write(process.stdin.fileno(), view)
-                    view = view[count:]
-                except BlockingIOError:
-                    # Drain both output pipes while waiting for stdin to become writable.
-                    selector.register(process.stdin, selectors.EVENT_WRITE, None)
-                    try:
-                        remaining = max(0, deadline - time.monotonic())
-                        events = selector.select(remaining)
-                        if not events:
-                            raise _conflict('Git reference transaction timed out')
-                        for key, _ in events:
-                            if key.fileobj is not process.stdin:
-                                chunk = os.read(key.fd, 65536)
-                                if not chunk:
-                                    selector.unregister(key.fileobj)
-                                else:
-                                    key.data.extend(chunk)
-                                    if len(key.data) > 65536:
-                                        raise _conflict('Git reference transaction output exceeds bound')
-                    finally:
-                        selector.unregister(process.stdin)
-
-        def ack(expected):
-            while b'\n' not in output:
-                if process.poll() is not None and not selector.get_map():
-                    raise _conflict('Git reference transaction ended before acknowledgement')
-                pump()
-            line, _, rest = output.partition(b'\n')
-            output[:] = rest
-            if line != expected:
-                raise _conflict('Unexpected Git reference transaction acknowledgement')
-
-        send(b'start\nupdate HEAD ' + candidate.encode() + b' ' + parent.encode() + b'\nprepare\n')
-        ack(b'start: ok')
-        ack(b'prepare: ok')
+        talk.send(b'start\nupdate HEAD ' + candidate.encode() + b' ' + parent.encode() + b'\nprepare\n')
+        talk.expect(b'start: ok')
+        talk.expect(b'prepare: ok')
         guard()
         if time.monotonic() >= deadline:
             raise _conflict('Git reference transaction timed out before commit')
-        send(b'commit\n')
+        talk.send(b'commit\n')
         commit_sent = True
-        ack(b'commit: ok')
-        process.stdin.close()
-        while selector.get_map():
-            pump()
-        if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0 or output or errors:
-            raise _conflict('Git reference transaction did not finish cleanly')
-    except BaseException:
-        if not commit_sent and process.poll() is None:
-            try:
-                os.write(process.stdin.fileno(), b'abort\n')
-            except (BrokenPipeError, OSError):
-                pass
+        talk.expect(b'commit: ok')
+        talk.finish()
+    except BaseException as error:
+        if not commit_sent:
+            talk.abort(b'abort\n')
+        if isinstance(error, PipeExchange):
+            raise _conflict(_TRANSACTION_ERRORS[error.reason]) from None
         raise
     finally:
-        selector.close()
-        if process.poll() is None:
-            try:
-                process.stdin.close()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if not stream.closed:
-                stream.close()
+        talk.close()
 
 
 def publish_ref(paths, plan, *, attribution):

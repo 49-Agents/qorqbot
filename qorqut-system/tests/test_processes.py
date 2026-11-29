@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from qorqut_system import processes, processes_unix
-from qorqut_system.errors import UnsupportedSystem
+from qorqut_system.errors import PipeExchange, UnsupportedSystem
 
 WINDOWS = os.name == "nt"
 PYTHON = sys.executable
@@ -534,3 +534,67 @@ class IdentifiedStopping(Started):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoundedConversation(unittest.TestCase):
+    """A program is talked to over its pipes, bounded in time and in the bytes it may answer."""
+
+    ECHO = [PYTHON, "-c", "import sys\nfor line in sys.stdin:\n    sys.stdout.write('got ' + line)\n"
+                          "    sys.stdout.flush()\n"]
+
+    def test_the_caller_sends_and_reads_each_answer_in_turn(self):
+        with processes.converse(self.ECHO, timeout=20) as talk:
+            talk.send(b"hello\n")
+            talk.expect(b"got hello")
+            talk.send(b"again\n")
+            talk.expect(b"got again")
+            talk.finish()
+
+    def test_an_answer_that_is_not_the_one_expected_is_refused(self):
+        with processes.converse(self.ECHO, timeout=20) as talk:
+            talk.send(b"hello\n")
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"other")
+        self.assertEqual(caught.exception.reason, "acknowledgement")
+
+    def test_a_program_that_never_answers_runs_out_of_time(self):
+        quiet = [PYTHON, "-c", "import time; time.sleep(30)"]
+        with processes.converse(quiet, timeout=0.5) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "timeout")
+
+    def test_a_program_that_answers_past_the_bound_is_refused(self):
+        noisy = [PYTHON, "-c", "import sys\nfor _ in range(1000):\n    sys.stdout.write('x' * 1000)\n"
+                               "    sys.stdout.flush()\n"]
+        with processes.converse(noisy, timeout=20, output_bound=4096) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "bound")
+
+    def test_a_program_that_ends_before_its_answer_is_refused(self):
+        empty = [PYTHON, "-c", "import sys; sys.exit(0)"]
+        with processes.converse(empty, timeout=20) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "ended")
+
+    def test_a_program_that_ends_dirty_is_refused(self):
+        failing = [PYTHON, "-c", "import sys; sys.stdout.write('junk\\n'); sys.stdout.flush(); sys.exit(3)"]
+        with processes.converse(failing, timeout=20) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.finish()
+        self.assertEqual(caught.exception.reason, "dirty")
+
+    def test_the_callers_abort_word_reaches_a_program_that_is_still_running(self):
+        abortable = [PYTHON, "-c", "import sys\nfor line in sys.stdin:\n"
+                                   "    if line.strip() == 'stop':\n"
+                                   "        sys.stdout.write('stopped\\n')\n"
+                                   "        sys.stdout.flush()\n"
+                                   "        sys.exit(9)\n"]
+        with processes.converse(abortable, timeout=20) as talk:
+            talk.abort(b"stop\n")
+            talk.expect(b"stopped")
+            with self.assertRaises(PipeExchange) as caught:
+                talk.finish()
+        self.assertEqual(caught.exception.reason, "dirty")

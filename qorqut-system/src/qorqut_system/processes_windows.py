@@ -26,10 +26,11 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
-from .errors import UnsupportedSystem
+from .errors import PipeExchange, UnsupportedSystem
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_QUERY_INFORMATION = 0x0400
@@ -669,6 +670,161 @@ def start_in_background(argv, **options):
         process.wait()
         raise
     return process
+
+
+class Conversation:
+    """A bounded byte conversation with a program this layer started, over its three pipes.
+
+    Windows cannot select on pipes, so two reader threads take the program's output as it comes while ``send`` writes
+    its input and waits for the write to finish, all within the same deadline; ``expect`` reads one line of that
+    output, ``finish`` closes the input, waits for the program to end and requires a clean end, and ``abort`` writes
+    the caller's own abort message when the caller gives up. A failure raises ``PipeExchange`` with its ``reason``, so
+    the caller answers in its own words. ``close`` releases the pipes and the program, and is safe to call twice."""
+
+    def __init__(self, command, *, env=None, timeout=30, output_bound=65536):
+        self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, env=env, bufsize=0)
+        self._deadline = time.monotonic() + timeout
+        self._bound = output_bound
+        self._output, self._errors = bytearray(), bytearray()
+        self._condition = threading.Condition()
+        self._passed_bound = False
+        self._readers = [threading.Thread(target=self._read, args=(self._process.stdout, self._output), daemon=True),
+                         threading.Thread(target=self._read, args=(self._process.stderr, self._errors), daemon=True)]
+        self._closed = False
+        for reader in self._readers:
+            reader.start()
+
+    def _timed_out(self):
+        return PipeExchange('timeout', 'the program conversation ran out of time')
+
+    def _read(self, stream, buffer):
+        """Take the program's output as it comes, until it ends its pipe or the buffer passes its bound."""
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                with self._condition:
+                    buffer.extend(chunk)
+                    if len(buffer) > self._bound:
+                        self._passed_bound = True
+                    self._condition.notify_all()
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._condition:
+                self._condition.notify_all()
+
+    def _check(self):
+        """Refuse a stream that passed its bound; called with the condition held."""
+        if self._passed_bound:
+            raise PipeExchange('bound', 'the program output passed its bound')
+
+    def _wait(self):
+        """Wait for the next change, or refuse when the deadline passed; called with the condition held."""
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise self._timed_out()
+        self._condition.wait(remaining)
+
+    def _running_readers(self):
+        return any(reader.is_alive() for reader in self._readers)
+
+    def send(self, data):
+        """Write ``data`` to the program's input, and refuse when that cannot be done within the deadline."""
+        done, failure = [], []
+
+        def writer():
+            try:
+                self._process.stdin.write(data)
+                self._process.stdin.flush()
+            except (OSError, ValueError) as error:
+                failure.append(error)
+            finally:
+                with self._condition:
+                    done.append(True)
+                    self._condition.notify_all()
+
+        threading.Thread(target=writer, daemon=True).start()
+        with self._condition:
+            while not done:
+                self._wait()
+            self._check()
+        if failure:
+            raise PipeExchange('ended', 'the program stopped reading its input')
+
+    def expect(self, line):
+        """Read one line of the program's output and require it to be ``line``."""
+        with self._condition:
+            while b'\n' not in self._output:
+                self._check()
+                if self._process.poll() is not None and not self._running_readers():
+                    raise PipeExchange('ended', 'the program ended before its acknowledgement')
+                self._wait()
+            found, _, rest = self._output.partition(b'\n')
+            self._output[:] = rest
+        if found != line:
+            raise PipeExchange('acknowledgement', 'the program answered something else')
+
+    def abort(self, data):
+        """Write the caller's abort message to a program that is still running, and say nothing if it cannot be."""
+        if self._process.poll() is None:
+            try:
+                self._process.stdin.write(data)
+                self._process.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def finish(self):
+        """Close the program's input, read what is left and require it to have ended cleanly."""
+        try:
+            self._process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        with self._condition:
+            while self._running_readers():
+                self._check()
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise self._timed_out()
+                self._condition.wait(min(remaining, 0.05))
+            self._check()
+        try:
+            code = self._process.wait(timeout=max(0.01, self._deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise self._timed_out() from None
+        if code != 0 or self._output or self._errors:
+            raise PipeExchange('dirty', 'the program did not finish cleanly')
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        for reader in self._readers:
+            reader.join(timeout=1)
+        if self._process.poll() is None:
+            try:
+                self._process.kill()
+                self._process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exception):
+        self.close()
+
+
+def converse(command, *, env=None, timeout=30, output_bound=65536):
+    """Start a program and talk to it over its pipes, bounded by ``timeout`` and by ``output_bound`` per stream."""
+    return Conversation(command, env=env, timeout=timeout, output_bound=output_bound)
 
 
 class OpenFile(namedtuple('OpenFile', 'name path device inode')):

@@ -12,12 +12,15 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import selectors
 import signal
 import socket
 import subprocess
 import sys
 import time
 import uuid
+
+from .errors import PipeExchange
 
 
 def darwin():
@@ -437,6 +440,121 @@ def start_in_background(argv, **options):
     options.pop('outlive_caller', None)
     options['start_new_session'] = True
     return subprocess.Popen(argv, **options)
+
+
+class Conversation:
+    """A bounded byte conversation with a program this layer started, over its three pipes.
+
+    ``send`` writes to its input, draining its output meanwhile so neither side can block the other; ``expect`` reads
+    one line of that output; ``finish`` closes the input, reads what is left and requires a clean end; and ``abort``
+    writes the caller's own abort message when the caller gives up. Everything is bounded by the deadline and by
+    ``output_bound`` bytes per stream: a failure raises ``PipeExchange`` with its ``reason``, so the caller answers in
+    its own words. ``close`` releases the pipes and the program, and is safe to call twice."""
+
+    def __init__(self, command, *, env=None, timeout=30, output_bound=65536):
+        self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, env=env, bufsize=0)
+        self._deadline = time.monotonic() + timeout
+        self._bound = output_bound
+        self._output, self._errors = bytearray(), bytearray()
+        self._selector = selectors.DefaultSelector()
+        self._closed = False
+        try:
+            for stream in (self._process.stdout, self._process.stderr, self._process.stdin):
+                os.set_blocking(stream.fileno(), False)
+            self._selector.register(self._process.stdout, selectors.EVENT_READ, self._output)
+            self._selector.register(self._process.stderr, selectors.EVENT_READ, self._errors)
+        except BaseException:
+            self.close()
+            raise
+
+    def _timed_out(self):
+        return PipeExchange('timeout', 'the program conversation ran out of time')
+
+    def _drain(self):
+        """Read whatever one program stream holds, and refuse a stream that grows past its bound."""
+        events = self._selector.select(max(0.0, self._deadline - time.monotonic()))
+        if not events:
+            raise self._timed_out()
+        for key, _ in events:
+            chunk = os.read(key.fd, 65536)
+            if not chunk:
+                self._selector.unregister(key.fileobj)
+            else:
+                key.data.extend(chunk)
+                if len(key.data) > self._bound:
+                    raise PipeExchange('bound', 'the program output passed its bound')
+
+    def send(self, data):
+        """Write ``data`` to the program's input, draining its output while its input is full."""
+        view = memoryview(data)
+        while view:
+            if time.monotonic() >= self._deadline:
+                raise self._timed_out()
+            try:
+                count = os.write(self._process.stdin.fileno(), view)
+                view = view[count:]
+            except BlockingIOError:
+                self._selector.register(self._process.stdin, selectors.EVENT_WRITE, None)
+                try:
+                    self._drain()
+                finally:
+                    self._selector.unregister(self._process.stdin)
+
+    def expect(self, line):
+        """Read one line of the program's output and require it to be ``line``."""
+        while b'\n' not in self._output:
+            if self._process.poll() is not None and not self._selector.get_map():
+                raise PipeExchange('ended', 'the program ended before its acknowledgement')
+            self._drain()
+        found, _, rest = self._output.partition(b'\n')
+        self._output[:] = rest
+        if found != line:
+            raise PipeExchange('acknowledgement', 'the program answered something else')
+
+    def abort(self, data):
+        """Write the caller's abort message to a program that is still running, and say nothing if it cannot be."""
+        if self._process.poll() is None:
+            try:
+                os.write(self._process.stdin.fileno(), data)
+            except (BrokenPipeError, OSError):
+                pass
+
+    def finish(self):
+        """Close the program's input, read what is left and require it to have ended cleanly."""
+        self._process.stdin.close()
+        while self._selector.get_map():
+            self._drain()
+        if self._process.wait(timeout=max(0.01, self._deadline - time.monotonic())) != 0 or self._output or self._errors:
+            raise PipeExchange('dirty', 'the program did not finish cleanly')
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._selector.close()
+        for stream in (self._process.stdin, self._process.stdout, self._process.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        if self._process.poll() is None:
+            try:
+                self._process.kill()
+                self._process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exception):
+        self.close()
+
+
+def converse(command, *, env=None, timeout=30, output_bound=65536):
+    """Start a program and talk to it over its pipes, bounded by ``timeout`` and by ``output_bound`` per stream."""
+    return Conversation(command, env=env, timeout=timeout, output_bound=output_bound)
 
 
 class OpenFile(namedtuple('OpenFile', 'name path device inode')):
