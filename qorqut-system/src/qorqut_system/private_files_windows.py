@@ -299,12 +299,16 @@ class Folder:
     Windows has no calls relative to an open folder, so this holds the folder's path, the final path of the handle it was
     opened with, and that handle's file number. Every later operation opens the folder again and refuses it when either
     no longer matches, which is what stops a folder that was swapped for a junction in the meantime.
+
+    A folder that was opened through a link keeps that meaning when it is opened again, as the Unix half keeps the
+    descriptor it opened: the root a caller was given may be a link, and the names below it are still never followed.
     """
 
-    def __init__(self, path, final, index):
+    def __init__(self, path, final, index, follow_link=False):
         self.path = Path(path)
         self._final = final
         self._index = index
+        self._follow_link = follow_link
 
     def close(self):
         """Nothing is held open between two operations."""
@@ -354,7 +358,7 @@ def duplicate_folder(folder):
     Windows keeps nothing open between two operations, so the second handle is the same path, final path and file
     number: a walk that closes its own leaves the caller's exactly as it was."""
     folder = _verified(folder)
-    return Folder(folder.path, folder._final, folder._index)
+    return Folder(folder.path, folder._final, folder._index, folder._follow_link)
 
 
 def _folder_path(folder, name=None):
@@ -391,7 +395,7 @@ def _verified(folder):
     """Open the folder again and refuse it when it is no longer the folder that was opened."""
     if not isinstance(folder, Folder):
         raise _refuse("An operation inside a folder needs the folder that was opened")
-    handle, final, index = _open_folder(folder)
+    handle, final, index = _open_folder(folder, follow_link=folder._follow_link)
     _close(handle)
     if not _same(final, folder._final) or index != folder._index:
         raise _refuse("The folder was replaced while it was open")
@@ -590,7 +594,7 @@ def open_folder(folder, name=None, *, create=False, mode=DIRECTORY_MODE, follow_
         make_private_directory(path, parents=True)
     handle, final, index = _open_folder(path, follow_link=follow_link)
     _close(handle)
-    return Folder(path, final, index)
+    return Folder(path, final, index, follow_link)
 
 
 def stat_folder(folder):
@@ -598,7 +602,7 @@ def stat_folder(folder):
     if isinstance(folder, int):
         return _note(os.fstat(folder), handle=_handle_for(folder))
     if isinstance(folder, Folder):
-        handle, final, index = _open_folder(folder)
+        handle, final, index = _open_folder(folder, follow_link=folder._follow_link)
         try:
             if not _same(final, folder._final) or index != folder._index:
                 raise _refuse("The folder was replaced while it was open")
