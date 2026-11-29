@@ -196,6 +196,11 @@ jobs:
         # The list this produces is what the Windows step of the work is fixed against, one file at a time.
         if: success() || failure()
         run: python -I -B -m unittest discover -s qorqut-code/app/tests
+      - name: Start the server from a copy of the checkout
+        # First start on a real socket: the dashboard, the owner's agent list, a refused origin, and one
+        # prepared agent's tools bridge answering initialize and tools/list over its own pipes.
+        if: success() || failure()
+        run: python -I -B -m unittest discover -s qorqut-code/app/tests -p test_server_first_start.py
 
   dashboard:
     needs: changes
