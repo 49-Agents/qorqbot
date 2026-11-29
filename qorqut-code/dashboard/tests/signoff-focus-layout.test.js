@@ -119,3 +119,21 @@ browserTest('attention selection survives refresh and advances only after a conf
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
 });
+
+browserTest('an editable message refits when the pane narrows without a window resize, so its last lines stay visible',async()=>{
+  const browser=await chromium.launch({headless:true,executablePath:executable,args:['--allow-file-access-from-files']});
+  try {
+    const page=await browser.newPage({viewport:{width:800,height:700}}), errors=[];
+    page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(fixture);
+    await page.evaluate(()=>openItem('short'));await page.waitForSelector('.sg-detail-footer [data-sg="approve"]:not([disabled])');
+    const field='[data-sg-edit-field="body"]';
+    await page.focus(field);await page.fill(field,Array.from({length:12},(_,i)=>`Line ${i} of a long message that wraps onto more lines once the pane gets narrower than it was.`).join(' '));
+    const fit=()=>page.$eval(field,f=>{const set=f.offsetHeight,h=f.style.height;f.style.height='auto';const needed=f.scrollHeight;f.style.height=h;return {set,needed,width:f.clientWidth};});
+    const wide=await fit();assert.equal(wide.set,wide.needed);
+    await page.evaluate(()=>document.querySelector('.agfocus').style.width='340px');
+    await page.waitForFunction(f=>{const e=document.querySelector(f);return e.offsetHeight>0;},field);await page.waitForTimeout(100);
+    const narrow=await fit();assert(narrow.width<wide.width);assert(narrow.needed>wide.needed);assert.equal(narrow.set,narrow.needed);
+    assert.deepEqual(errors,[]);
+  } finally {await browser.close();}
+});
