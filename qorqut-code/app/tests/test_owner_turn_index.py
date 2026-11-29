@@ -124,6 +124,18 @@ class OwnerTurnIndexTests(unittest.TestCase):
         self.assertEqual([(turn["provider"], turn["identity_kind"], turn["raw_offset"], turn["occurred_at"]) for turn in turns],
                          [("codex", "raw_range", 10, "2026-11-12T09:30:00.000000Z")])
 
+    def test_the_codex_role_command_is_never_an_owner_turn(self):
+        self.bind("codex", generation=2)
+        user = lambda key, text: {"type": "event_msg", "timestamp": "2026-11-28T16:42:00Z", "payload": {
+            "type": "item_completed", "item": {"type": "UserMessage", "id": key, "content": [{"type": "text", "text": text}]}}}
+        turns = self.index([
+            {"type": "session_meta", "payload": {"id": "session"}},
+            user("role", "$role"),
+            {"type": "event_msg", "timestamp": "2026-11-28T16:42:00Z", "payload": {"type": "user_message", "message": "$role"}},
+            user("owner", ASK),
+        ])
+        self.assertEqual([(turn["identity_kind"], turn["identity_key"]) for turn in turns], [("native_id", "owner")])
+
     def test_bounded_batches_and_a_repeated_insert_index_each_turn_once(self):
         from unittest.mock import patch
         with patch("qorqut.native_chat.captures.BATCH_RECORDS", 1):

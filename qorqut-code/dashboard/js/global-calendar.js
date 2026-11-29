@@ -1,5 +1,5 @@
 // One time grid over provider calendars; events stay in the provider.
-// How Google Calendar gets connected (also linked from the walkthrough's Calendar step).
+// The developer notes on connecting Google Calendar; linked from the empty Calendar only in Testing mode.
 const CALENDAR_GUIDE_URL = 'https://github.com/49-Agents/qorqbot/blob/main/qorqut-code/extensions/google-calendar/docs/CALENDAR.md';
 const calendarZone = () => SJ_ZONE;
 // Navigation and all-day events use literal dates; only timed events are converted to the app zone.
@@ -31,7 +31,7 @@ function calendarInputInstant(value) {
 const calendarTarget = event => ({connection_id:event.connection_id, calendar_id:event.calendar_id, event_id:event.id, revision:event.revision});
 const calendarCall = async (operation, args = {}, key) => {
   try { return coreData(await post(`/root/operations/${operation}`, {...args, ...(key ? {idempotency_key:key} : {})})); }
-  catch (error) { if (accessLost(error)) calendarDirectory = null; throw error; }
+  catch (error) { if (accessLost(error)) { calendarDirectory = null; calendarConnection.forget(); } throw error; }
 };
 // Calendar names/IDs change much less often than events. Share one short-lived
 // directory across views instead of rediscovering every provider on each poll.
@@ -43,12 +43,40 @@ function calendarDirectoryLoad(force = false) {
   if (!force && calendarDirectory && Date.now() - calendarDirectory.at < CALENDAR_DIRECTORY_FRESH_MS) return Promise.resolve(calendarDirectory.data);
   const flight = calendarDirectoryFlight = calendarCall('calendar_calendars_list').then(data => {
     calendarDirectory = data.errors.length ? null : {data, at:Date.now()};
+    calendarConnection.learn(data);
     return data;
   }, error => { calendarDirectory = null; throw error; });
   const clear = () => { if (calendarDirectoryFlight === flight) calendarDirectoryFlight = null; };
   flight.then(clear, clear);
   return flight;
 }
+// Whether a calendar is connected, as the last calendar list said (its `configured`): 'unknown' until a list answers (and again
+// after access is lost), then 'connected' or 'none'. Until a one-click connection exists, every Calendar entry point shows only
+// while 'connected', so a new user never meets the Calendar as a dead end. A failed list keeps the last answer. The answer comes
+// from the reads that already happen (the attention strip's calendar read, opening the Calendar), plus at most one own read per
+// page through `check`, which shares their in-flight read and five-minute directory cache.
+const calendarConnection = (() => {
+  let state = 'unknown', first = null;
+  const listeners = new Set();
+  const set = next => {
+    if (next === state) return;
+    state = next;
+    for (const listener of [...listeners]) { try { listener(state); } catch (error) { console.error(error); } }
+  };
+  return {
+    get state() { return state; },
+    connected: () => state === 'connected',
+    learn: data => set(data?.configured === true ? 'connected' : 'none'),
+    forget: () => set('unknown'),
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    // Resolves to the state once the one start-up read has answered or failed; it is never repeated in this page.
+    check() {
+      if (state !== 'unknown') return Promise.resolve(state);
+      first ||= calendarDirectoryLoad().catch(() => {});
+      return first.then(() => state);
+    },
+  };
+})();
 const calendarTime = (date, timeZone = calendarZone()) => date.toLocaleTimeString([], {hour:'numeric', minute:'2-digit',timeZone});
 const calendarDateLabel = (date, now = new Date()) => {
   const key = calendarDateString(date);
@@ -316,22 +344,24 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     host.innerHTML = `<section class="pane calendar-page${embedded ? ' calendar-embedded' : ''}" aria-label="Calendar" style="--calendar-columns:${count}">
       <header class="calendar-toolbar"><div class="calendar-title"><h1 class="calendar-range"></h1><time class="calendar-clock" aria-label="Current time"></time></div>
         <div class="calendar-controls">
-          <div class="calendar-nav"><button type="button" class="calendar-icon" data-calendar-prev aria-label="Previous days">‹</button><button type="button" class="calendar-icon" data-calendar-next aria-label="Next days">›</button></div>
+          <div class="calendar-nav"><button type="button" class="calendar-icon" data-calendar-prev aria-label="Previous days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="calendar-icon" data-calendar-next aria-label="Next days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div>
           <div class="calendar-view" role="group" aria-label="Calendar view">${views.map(([days,label]) => `<button type="button" data-calendar-view="${days}" aria-pressed="${days === calendarViewDays}">${label}</button>`).join('')}</div>
           <button type="button" class="ghost" data-calendar-unconfirmed hidden>Unconfirmed changes</button>
         </div></header>
       <div class="calendar-layout"><aside class="calendar-sidebar" aria-label="Calendar navigation">
-        <div class="calendar-month-heading"><h2></h2><div><button type="button" class="calendar-icon" data-month-prev aria-label="Previous month">‹</button><button type="button" class="calendar-icon" data-month-next aria-label="Next month">›</button></div></div>
+        <div class="calendar-month-heading"><h2></h2><div><button type="button" class="calendar-icon" data-month-prev aria-label="Previous month"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="calendar-icon" data-month-next aria-label="Next month"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div></div>
         <div class="calendar-month" aria-label="Choose a date"></div><div class="calendar-sources"><h2>Calendars</h2><div></div></div>
-      </aside><main class="calendar-main">
+      </aside><div class="calendar-rail-split" role="separator" aria-orientation="vertical" aria-label="Resize the calendar sidebar" tabindex="0" title="Drag to resize; double-click to reset"></div><main class="calendar-main">
         <div class="calendar-status" role="status">Loading calendars…</div><div class="calendar-dayheads"></div><div class="calendar-all-day" hidden></div><div class="calendar-week" aria-label="Hourly calendar grid"></div><div class="calendar-more"></div>
       </main></div></section>`;
     const page = $('.calendar-page',host);
     const sizePage = () => {
-      page.classList.toggle('calendar-narrow',host.clientWidth <= 880);
+      // The mini month stays down to the width where the grid goes to one day; a drag never widens it past the grid's 380px.
+      page.classList.toggle('calendar-narrow',host.clientWidth <= 600);
       page.classList.toggle('calendar-compact',host.clientWidth <= 600);
     };
     sizePage();
+    calendarRailSplit(page);
     const current = () => active && page.isConnected && generation === calendarGeneration && isCurrent();
     const reviewButton = $('[data-calendar-unconfirmed]',page);
     let recoveryGeneration = 0;
@@ -373,6 +403,9 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     paintDates();
     let clockDay = calendarDateString(new Date()), clockTimer, observer, gridHours = null;
     const placeNow = () => { if (gridHours) calendarPlaceNow(page,gridHours.startHour,gridHours.endHour); };
+    // The whole day fits the grid's height: 24 hours share it, never below a readable floor (then the grid scrolls).
+    const fitHour = () => { const grid = $('.calendar-week',page); return grid ? Math.max(CALENDAR_MIN_HOUR,Math.floor((grid.clientHeight-CALENDAR_GRID_PAD)/24)) : 64; };
+    let paintedHour = 0;
     const syncScrollbar = () => { const grid = $('.calendar-week',page); page.style.setProperty('--calendar-scrollbar',(grid.offsetWidth-grid.clientWidth)+'px'); };
     const cleanup = () => { clearInterval(clockTimer); observer?.disconnect(); };
     const disposeReview = dispose;
@@ -385,8 +418,9 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
       const day = calendarDateString(now); if (day !== clockDay) { clockDay = day; paintDates(); }
     };
     tick(); clockTimer = setInterval(tick,1000);
-    observer = new ResizeObserver(() => { if (!current()) cleanup(); else { sizePage(); syncScrollbar(); if (countForWidth() !== count) reload(); } });
+    observer = new ResizeObserver(() => { if (!current()) cleanup(); else { sizePage(); if (countForWidth() !== count) reload(); else { if (fitHour() !== paintedHour) repaint?.(); syncScrollbar(); } } });
     observer.observe(host);
+    observer.observe($('.calendar-week',page)); // The all-day row appearing changes the grid's height too.
 
     const status = $('.calendar-status',page), allEvents = [], failures = new Map();
     let calendars = [], loading = true, fixedMessage = '', unconnected = false;
@@ -394,14 +428,16 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     const paint = () => {
       if (!current()) return;
       status.textContent = fixedMessage || [...failures.values(),calendarStatusNotice()].filter(Boolean).join(' · ') || (loading ? 'Loading events…' : '');
-      // No calendar yet: say how one gets connected, since nothing in the app can do it.
-      if (unconnected && fixedMessage) status.insertAdjacentHTML('beforeend', ` <a href="${CALENDAR_GUIDE_URL}" target="_blank" rel="noopener noreferrer">Calendar guide</a>`);
-      gridHours = calendarPaintGrid(page,dates,allEvents,eventButton);
+      // No calendar yet: the developer guide is offered only in Testing mode; nobody else is sent to it.
+      if (unconnected && fixedMessage && typeof testingModeEnabled === 'function' && testingModeEnabled()) status.insertAdjacentHTML('beforeend', ` <a href="${CALENDAR_GUIDE_URL}" target="_blank" rel="noopener noreferrer">Calendar guide</a>`);
+      paintedHour = fitHour();
+      gridHours = calendarPaintGrid(page,dates,allEvents,eventButton,paintedHour);
       placeNow(); syncScrollbar();
     };
     repaint = paint;
     paint();
-    // First render of a range: about 7 AM at the top, or the current time in view late in the day. Same range: keep the scroll.
+    // The day normally fits without scrolling. On a very short window (hour at its floor): about 7 AM at the top,
+    // or the current time in view late in the day, on a range's first render; the same range keeps its scroll.
     const grid = $('.calendar-week',page), key = first+'/'+count;
     if (key === scrollKey) grid.scrollTop = scrollTop;
     else {
@@ -417,7 +453,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
       calendars = result.calendars;
       result.errors.forEach(e => failures.set(e.connection_id,`${e.connection_id}: ${e.message}`));
       $('.calendar-sources > div',page).innerHTML = calendars.map((calendar,index) => `<div class="calendar-source" data-calendar-tone="${calendarTone(index)}"><span class="calendar-dot" aria-hidden="true"></span><span class="calendar-source-name">${esc(calendar.name)}</span><span class="calendar-source-provider">${esc(calendar.provider_name || calendar.provider || '')}</span></div>`).join('');
-      if (!result.configured) { fixedMessage = 'No calendar connected yet. Connecting Google Calendar is a one-time technical setup for now.'; unconnected = true; paint(); return; }
+      if (!result.configured) { fixedMessage = 'No calendar connected yet.'; unconnected = true; paint(); return; }
       await Promise.all(calendars.map(async calendar => {
         let cursor, more;
         const failureKey = `${calendar.connection_id}:${calendar.id}`;
@@ -459,23 +495,57 @@ function calendarEventButton(event, calendars, refresh, allDay = false) {
   button.onclick = () => calendarOpen(event,calendars,refresh,event,button); return button;
 }
 
+// The border between the sidebar and the days: drag (or arrow keys) to resize, double-click to reset; kept in this browser.
+const CALENDAR_RAIL = {key: 'qorqbot.calendarRail', base: 208, min: 180, max: 480};
+function calendarRailSplit(page) {
+  const layout = $('.calendar-layout',page), handle = $('.calendar-rail-split',page);
+  if (!layout || !handle) return;
+  const clamp = w => Math.round(Math.max(CALENDAR_RAIL.min,Math.min(CALENDAR_RAIL.max,(layout.clientWidth || Infinity) - 380,w)));
+  const apply = w => { layout.style.setProperty('--calendar-rail',w+'px'); handle.setAttribute('aria-valuenow',String(w)); return w; };
+  const keep = w => { try { localStorage.setItem(CALENDAR_RAIL.key,String(w)); } catch (_) { /* memory only */ } };
+  let saved = CALENDAR_RAIL.base;
+  try { const n = Number(localStorage.getItem(CALENDAR_RAIL.key)); if (n) saved = clamp(n); } catch (_) { /* default */ }
+  let width = apply(saved);
+  handle.setAttribute('aria-valuemin',String(CALENDAR_RAIL.min)); handle.setAttribute('aria-valuemax',String(CALENDAR_RAIL.max));
+  handle.onpointerdown = event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX, startW = width;
+    handle.setPointerCapture(event.pointerId); page.classList.add('calendar-rail-resizing');
+    handle.onpointermove = move => { width = apply(clamp(startW + move.clientX - startX)); };
+    handle.onpointerup = handle.onpointercancel = () => {
+      handle.onpointermove = handle.onpointerup = handle.onpointercancel = null;
+      page.classList.remove('calendar-rail-resizing'); keep(width);
+    };
+  };
+  handle.ondblclick = () => { width = apply(CALENDAR_RAIL.base); keep(width); };
+  handle.onkeydown = event => {
+    const step = event.shiftKey ? 40 : 10, d = {ArrowLeft: -step, ArrowRight: step}[event.key];
+    if (!d) return;
+    event.preventDefault(); width = apply(clamp(width + d)); keep(width);
+  };
+}
+
+const CALENDAR_MIN_HOUR = 16, CALENDAR_GRID_PAD = 20, CALENDAR_MIN_EVENT = 15; // px: smallest hour row; grid padding plus the day's bottom border
 function calendarPaintGrid(page, dates, allEvents, eventButton, hourHeight = 64) {
   page.style.setProperty('--calendar-hour',hourHeight+'px');
+  page.classList.toggle('calendar-tight-hours',hourHeight < 40); // No half-hour lines on small rows.
   const spans = dates.map(day => calendarEventLanes(allEvents.map(event => calendarDaySpan(event,day)).filter(Boolean)));
   const startHour = 0, endHour = 24; // The whole day, always.
   page.style.setProperty('--calendar-hours',endHour-startHour);
   const grid = $('.calendar-week',page);
   // Axis labels are wall-clock hours, including the skipped/repeated hour on DST transition days.
-  grid.innerHTML = `<div class="calendar-axis">${Array.from({length:endHour-startHour},(_,i) => `<span class="calendar-tick" style="top:${i*hourHeight}px">${esc(calendarTime(new Date(Date.UTC(2000,0,1,startHour+i)),'UTC').replace(/:00(?=\s?[AP]M$)/i,''))}</span>`).join('')}</div>`;
+  grid.innerHTML = `<div class="calendar-axis">${Array.from({length:endHour-startHour},(_,i) => (hourHeight < 22 && i % 2) ? '' : `<span class="calendar-tick" style="top:${i*hourHeight}px">${esc(calendarTime(new Date(Date.UTC(2000,0,1,startHour+i)),'UTC').replace(/:00(?=\s?[AP]M$)/i,''))}</span>`).join('')}</div>`;
   const allDayRow = $('.calendar-all-day',page); allDayRow.innerHTML = '<span class="calendar-all-day-label">All day</span>'; let hasAllDay = false;
   dates.forEach((date,index) => {
     const key = calendarDateString(date), column = document.createElement('section'); column.className = 'calendar-day'; column.dataset.calendarDay = key;
     column.setAttribute('aria-label',calendarDateFormat(date,{weekday:'long',day:'numeric',month:'long'}));
     for (const span of spans[index]) {
       const button = eventButton(span.event), height = (span.end-span.start)/60*hourHeight;
-      button.style.top = `${(span.start/60-startHour)*hourHeight}px`; button.style.height = `${height}px`;
+      button.style.top = `${(span.start/60-startHour)*hourHeight}px`; button.style.height = `${Math.max(height,CALENDAR_MIN_EVENT)}px`; // A short event stays readable.
       button.style.left = `calc(${span.lane/span.columns*100}% + 3px)`; button.style.width = `calc(${100/span.columns}% - 6px)`;
       if (height < 40) button.classList.add('calendar-short-event');
+      if (height < 20) button.classList.add('calendar-tiny-event'); // A single squeezed line.
       if (height >= 80) button.classList.add('calendar-tall-event'); // Room for a two-line title.
       // Title first; the time when a second line fits; the place when a third does.
       if (height >= 40) { const time = document.createElement('span'); time.className = 'calendar-event-time'; time.textContent = calendarTimeRange(new Date(span.event.start),new Date(span.event.end)); button.append(time); }

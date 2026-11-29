@@ -1,6 +1,8 @@
 // Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, treg, WhatsApp).
 // `connectorsModel` is pure (unit tested with `node --test dashboard/tests/*.test.js`); `connectorsPanel` renders the
-// panel shown in Settings. Extension status comes from /root/connectors (qorqut.connectors).
+// panel shown in Settings. Extension status comes from /root/connectors (qorqut.connectors); WhatsApp is linked through its
+// own owner route, /root/extensions/whatsapp/setup, and shows its code from /root/extensions/whatsapp/qr. An extension that
+// follows the contract (`kind` `contract`) is drawn and set up by js/extension-cards.js.
 const connectorsModel = (() => {
   const icon = path => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
   const ICONS = {
@@ -29,13 +31,24 @@ const connectorsModel = (() => {
   const STATUS = {
     connected: {label: 'Connected', tone: 'ok'}, unknown: {label: 'Unknown', tone: 'idle'},
     not_installed: {label: 'Not installed', tone: 'idle'}, not_set_up: {label: 'Not set up', tone: 'idle'},
-    not_paired: {label: 'Not linked', tone: 'warn'}, coming_soon: {label: 'Coming soon on Mac', tone: 'idle'},
+    linking: {label: 'Linking', tone: 'warn'}, finishing: {label: 'Finishing', tone: 'warn'},
+    failed: {label: 'Needs attention', tone: 'warn'}, unsupported: {label: 'Not available', tone: 'idle'},
   };
+  // What the WhatsApp card shows beside its code while linking.
+  const LINK_STEPS = ['On your phone, open WhatsApp.', 'Go to Settings, then Linked devices, then Link a device.', 'Point your phone at this code.'];
+  // The WhatsApp card reads its own route again every few seconds while the code is shown or the setup is finishing.
+  const polls = item => item.id === 'whatsapp' && ['linking', 'finishing'].includes(item.status);
   const status = item => STATUS[item.status] || STATUS.unknown;
   // What the card's main button does: 'connect' (sign in with the service; `key` then names a second button that opens the
   // card's key field), 'key' (open the card's key field) or 'none'.
   function action(item) {
-    if (item.status === 'coming_soon') return {kind: 'none'};
+    if (item.id === 'whatsapp') {
+      if (item.status === 'not_set_up') return {kind: 'wa-link', label: 'Link phone'};
+      if (item.status === 'failed') return {kind: 'wa-link', label: 'Try again'};
+      if (item.status === 'linking') return {kind: 'wa-cancel', label: 'Cancel', quiet: true};
+      if (item.status === 'connected' && item.send_ready === false) return {kind: 'wa-link', label: 'Finish setup', quiet: true};
+      return {kind: 'none'};
+    }
     if (item.id === 'openrouter') {
       if (item.status === 'connected') return {kind: 'key', label: 'Change key', quiet: true};
       return item.status === 'not_set_up' ? {kind: 'connect', label: 'Connect', key: 'Paste a key'} : {kind: 'none'};
@@ -50,20 +63,24 @@ const connectorsModel = (() => {
   function note(item) {
     const text = noteText(item);
     if (!text) return null;
-    return {text, tone: ['not_installed', 'coming_soon'].includes(item.status) ? 'info' : 'warn'};
+    return {text, tone: ['not_installed', 'unsupported', 'finishing'].includes(item.status) ? 'info' : 'warn'};
   }
   function noteText(item) {
     if (item.id === 'openrouter' && item.status === 'not_installed') return 'Comes with the OpenRouter extension, which isn’t part of this Qorqbot yet.';
     if (item.id === 'openrouter' && item.status === 'not_set_up') return 'Connect your OpenRouter account to turn on voice input.';
     if (item.id === 'treg' && item.status === 'not_installed') return 'Comes with the treg extension, which isn’t part of this Qorqbot yet.';
     if (item.id === 'treg' && item.status === 'not_set_up') return 'Add your treg key to turn it on.';
-    if (item.id === 'whatsapp' && item.status === 'coming_soon') return 'The WhatsApp extension is available for Windows (WSL) and Linux. A Mac version is in progress.';
-    if (item.id === 'whatsapp' && item.status === 'not_installed') return 'Comes with the WhatsApp extension, which isn’t installed in this Qorqbot yet.';
-    if (item.id === 'whatsapp' && item.status === 'not_set_up') return 'The WhatsApp extension is installed. Link your phone to finish.';
-    if (item.id === 'whatsapp' && item.status === 'not_paired') return 'Link your phone: in WhatsApp open Settings, Linked devices, Link a device.';
+    if (item.id === 'whatsapp') {
+      if (item.status === 'not_installed') return 'Comes with the WhatsApp extension, which isn’t part of this Qorqbot.';
+      if (item.status === 'unsupported') return 'WhatsApp can’t be linked on this computer yet.';
+      if (item.status === 'not_set_up') return 'Link your phone to turn it on, or ask Ordubashy in Chat to set it up.';
+      if (item.status === 'finishing') return item.note || 'Your phone is linked. Qorqbot is finishing the setup by itself.';
+      if (item.status === 'failed') return item.note || 'Linking didn’t finish. Try again.';
+      if (item.status === 'connected' && item.send_ready === false) return item.note || 'Reading works. Sending through your approval isn’t set up yet.';
+    }
     return null;
   }
-  return {COPY, ICONS, STATUS, status, action, note};
+  return {COPY, ICONS, STATUS, LINK_STEPS, status, action, note, polls};
 })();
 if (typeof module !== 'undefined') module.exports = connectorsModel;
 
@@ -88,13 +105,23 @@ const connectorsPanel = (() => {
         <button type="button" class="quiet" data-cx-key-cancel>Cancel</button></div>
       <p class="cx-note" data-cx-key-error hidden></p></form>`;
   }
+  // While WhatsApp is linking: the code (read again as it changes) and the three steps on the phone. `version` makes each
+  // read of the code a new address, so a rotated code is fetched instead of a stale one.
+  function linkBlock(item, version) {
+    if (item.id !== 'whatsapp' || item.status !== 'linking') return '';
+    const code = item.qr
+      ? `<img class="cx-wa-code" data-cx-wa-code src="/api/root/extensions/whatsapp/qr?v=${version}" alt="WhatsApp link code" width="192" height="192">`
+      : '<p class="cx-wa-wait" data-cx-wa-code>Preparing the code…</p>';
+    return `<div class="cx-wa-link" data-cx-wa-link>${code}
+      <ol>${connectorsModel.LINK_STEPS.map(step => `<li>${esc(step)}</li>`).join('')}</ol></div>`;
+  }
   // The card's main button, and beside a 'connect' button the quiet one that opens the key field.
   function buttons(item, action) {
     if (action.kind === 'none') return '';
     const one = (kind, label, quiet) => `<button type="button" class="${quiet ? 'quiet' : ''}" data-cx-action="${esc(kind)}" data-cx-id="${esc(item.id)}">${esc(label)}</button>`;
     return one(action.kind, action.label, action.quiet) + (action.key ? one('key', action.key, true) : '');
   }
-  function card(item) {
+  function card(item, version = 0) {
     const copy = connectorsModel.COPY[item.id] || {name: item.id, does: ''};
     const status = connectorsModel.status(item), action = connectorsModel.action(item), note = connectorsModel.note(item);
     const button = buttons(item, action);
@@ -105,6 +132,7 @@ const connectorsPanel = (() => {
         ${button}</div>
       <p class="cx-does">${esc(copy.does)}</p>
       ${note ? `<p class="cx-note" data-tone="${note.tone}">${esc(note.text)}</p>` : ''}
+      ${linkBlock(item, version)}
       ${keyForm(item, action)}
       <details class="cx-more"><summary>Why it helps and what it can see</summary>
         <p><b>Why:</b> ${esc(copy.why || '')}</p><p><b>Privacy:</b> ${esc(copy.privacy || '')}</p>
@@ -112,7 +140,7 @@ const connectorsPanel = (() => {
     </article>`;
   }
   // Settings shows each extension as one compact row; the cards above share the same model.
-  function row(item) {
+  function row(item, version = 0) {
     const copy = connectorsModel.COPY[item.id] || {name: item.id, does: ''};
     const status = connectorsModel.status(item), action = connectorsModel.action(item), note = connectorsModel.note(item);
     const button = buttons(item, action);
@@ -124,6 +152,7 @@ const connectorsPanel = (() => {
         <div class="cx-row-title"><h3>${esc(copy.name)}</h3><span class="cx-status" data-tone="${status.tone}">${esc(status.label)}</span></div>
         <p class="cx-row-does">${esc(copy.does)}</p>
         ${note ? `<p class="cx-note" data-tone="${note.tone}">${esc(note.text)}</p>` : ''}
+        ${linkBlock(item, version)}
         ${keyForm(item, action)}
         <details class="cx-more"><summary>What it can see</summary>
           <p><b>Why:</b> ${esc(copy.why || '')}</p><p><b>Privacy:</b> ${esc(copy.privacy || '')}</p>
@@ -158,7 +187,13 @@ const connectorsPanel = (() => {
       </section>`;
     container.appendChild(root);
     let view = null, browserView = null, browserTimer = 0, browserChecks = 0;
-    let accountsView = null, accountsTimer = 0;
+    let accountsView = null, accountsTimer = 0, waTimer = 0, waVersion = 0, restartTimer = 0, loadTimer = 0;
+    // Each read of a list is numbered: only the answer to the newest one is painted, so an older answer that comes later
+    // (a read started by focus beside the timer's) never paints over a newer one.
+    let listRead = 0, accountsRead = 0;
+    // A request that got no answer from Qorqbot at all, as opposed to one it answered with a refusal.
+    const unreached = failure => !failure?.code || failure.code === 'network_unavailable' || failure.code === 'invalid_response'
+      || failure.httpStatus >= 500;
     const SIGN_IN_STATUS = {true: ['Session saved', 'ok'], false: ['No session', 'warn'], null: ['Status unavailable while the browser is off', '']};
     function paintAccounts() {
       const section = root.querySelector('[data-cx-accounts]'), rows = accountsView?.sites;
@@ -179,13 +214,18 @@ const connectorsPanel = (() => {
     }
     const accountsError = text => { const el = root.querySelector('[data-cx-accounts-error]'); el.textContent = text || ''; el.hidden = !text; };
     async function loadAccounts(change) {
+      const mine = ++accountsRead;
       try {
         const next = coreData(change ? await post('/root/browser-accounts', change) : await api('/root/browser-accounts'));
-        if (!live()) return true;
+        if (!live() || mine !== accountsRead) return true;   // a newer read was asked for meanwhile: its answer counts
         accountsView = next; accountsError(''); paintAccounts();
         return true;
       } catch (failure) {
-        if (live()) accountsError(failure.message || 'Website sign-ins could not be loaded.');
+        if (live() && mine === accountsRead) {
+          accountsError(failure.message || 'Website sign-ins could not be loaded.');
+          // While Qorqbot gives no answer the list keeps being read, so the sentence goes once it answers again.
+          if (!change && unreached(failure)) { clearTimeout(accountsTimer); accountsTimer = setTimeout(loadAccounts, 5000); }
+        }
         return false;
       }
     }
@@ -199,8 +239,9 @@ const connectorsPanel = (() => {
       const retry = root.querySelector('[data-cx-browser-retry]');
       if (!browserView) return;
       const ready = browserView.ready;
-      // Qorqbot downloads its own Chrome. Until it is there (and no Chrome is installed) the card says what the download
-      // is doing; "Chrome needed" is left for a computer where Qorqbot's own Chrome cannot be used.
+      // The agents' browser runs on the installed Google Chrome; without it the card says "Chrome needed" (the server's text
+      // says Qorqbot carries on by itself once it is installed). "Downloading" is only for a browser that already runs on
+      // Qorqbot's own build while that build is fetched again.
       const ownChrome = browserView.managed_chrome || {};
       const downloading = chromeDownloading();
       status.textContent = ready ? 'Ready' : !browserView.tool_installed ? 'Tool missing' :
@@ -209,7 +250,7 @@ const connectorsPanel = (() => {
       const agents = browserView.agents || [];
       detail.textContent = ready ? `Ready for ${agents.map(agent => agent.name).join(', ')}.` :
         !browserView.tool_installed ? 'The tool agents use to control their browser isn’t installed. Quit and reopen Qorqbot to install it again.' :
-        !browserView.chrome_installed ? ownChrome.explanation || 'Agents need Google Chrome to browse, and it isn’t installed on this computer. Install it from google.com/chrome, then press Retry setup.' :
+        !browserView.chrome_installed ? ownChrome.explanation || 'Qorqbot needs Google Chrome so your agents can work on the web, and it isn’t installed on this computer. Install it from google.com/chrome. Qorqbot carries on by itself once it is installed.' :
         browserView.explanation || 'Preparing the agent browser…';
       retry.hidden = ready || !browserView.tool_installed;
       retry.disabled = downloading || (!browserView.chrome_installed && !ownChrome.state);
@@ -226,8 +267,11 @@ const connectorsPanel = (() => {
       } finally {
         if (live()) button.disabled = false;
         clearTimeout(browserTimer);
-        // A download takes minutes on a slow connection, so the card keeps checking for as long as it runs.
-        if (live() && !browserView?.ready && (chromeDownloading() || browserChecks++ < 12))
+        // The card keeps checking while Chrome is awaited (the owner installing Google Chrome, or a download that takes
+        // minutes on a slow connection), and for a minute after it is there, while the browser sets itself up.
+        const awaited = !!browserView && !browserView.chrome_installed;
+        if (awaited) browserChecks = 0;
+        if (live() && !browserView?.ready && (awaited || browserChecks++ < 12))
           browserTimer = setTimeout(() => loadBrowser(), 5000);
       }
     }
@@ -236,21 +280,126 @@ const connectorsPanel = (() => {
       // A repaint must not close a key field the owner is typing in.
       const open = root.querySelector('[data-cx-key]:not([hidden])');
       const typed = open && {id: open.dataset.cxKey, value: open.elements.key.value, focused: document.activeElement === open.elements.key};
-      root.querySelector('[data-cx-list]').innerHTML = view.connectors.map(options.rows ? row : card).join('');
+      // The same for the fields form of a contract extension.
+      const openFields = root.querySelector('[data-ext-form]:not([hidden])');
+      const fields = openFields && {id: openFields.dataset.extForm, focused: document.activeElement?.name,
+        values: [...openFields.querySelectorAll('input')].map(input => [input.name, input.value])};
+      root.querySelector('[data-cx-list]').innerHTML = view.connectors.map(item => item.kind === 'contract'
+        ? (typeof extensionCards === 'undefined' ? '' : extensionCards.render(item, {rows: options.rows, esc}))
+        : (options.rows ? row : card)(item, waVersion)).join('');
       const again = typed && root.querySelector(`[data-cx-key="${typed.id}"]`);
       if (again) { again.hidden = false; again.elements.key.value = typed.value; if (typed.focused) again.elements.key.focus(); }
+      const fieldsAgain = fields && root.querySelector(`[data-ext-form="${CSS.escape(fields.id)}"]`);
+      if (fieldsAgain) {
+        fieldsAgain.hidden = false;
+        for (const [name, value] of fields.values) { const input = fieldsAgain.elements[name]; if (input) input.value = value; }
+        if (fields.focused && fieldsAgain.elements[fields.focused]) fieldsAgain.elements[fields.focused].focus();
+      }
       options.onChange?.(view);
       root.dispatchEvent(new CustomEvent('connectors-painted', {bubbles: true}));
+      watchWhatsApp();
+      watchRestart();
+    }
+    // While an extension's change waits for Qorqbot's restart, read the list again every few seconds; a read that
+    // fails while Qorqbot restarts is tried again, and the card shows the result once Qorqbot is back.
+    // The same after a card's request got no answer (Qorqbot may be restarting): until the list loads again.
+    function watchRestart() {
+      clearTimeout(restartTimer);
+      if (!view?.connectors.some(item => item.kind === 'contract' && (item.restarting || item.unreached)) || !live()) return;
+      restartTimer = setTimeout(async () => {
+        if (!live()) return;
+        const mine = ++listRead;
+        try {
+          const next = coreData(await api('/root/connectors'));
+          if (live() && mine === listRead) { view = next; error(''); paint(); }
+        } catch { if (mine === listRead) watchRestart(); }
+      }, 3000);
+    }
+    // A request of a contract card that failed: its sentence on that card. With no answer at all (Qorqbot stopping or
+    // restarting) the card says so and the list is read again until Qorqbot answers.
+    function cardFailure(id, failure, fallback) {
+      if (!live() || !view) return;
+      const none = unreached(failure);
+      const text = none ? extensionCards.UNREACHED : failure.message || fallback;
+      view.connectors = view.connectors.map(item => item.kind === 'contract' && item.id === id
+        ? {...item, result: text, failed: true, unreached: none} : item);
+      paint();
+    }
+    // WhatsApp's own setup state replaces the card's entry: {state, note, qr, send_ready} from its route.
+    function setWhatsApp(setup) {
+      const item = view?.connectors.find(entry => entry.id === 'whatsapp');
+      if (!item) return;
+      const same = item.status === 'linking' && setup.state === 'linking' && !!item.qr === !!setup.qr;
+      Object.assign(item, {status: setup.state, note: setup.note, qr: setup.qr, send_ready: setup.send_ready});
+      waVersion += 1;
+      // A new code while linking swaps the image only, so the card does not flicker every few seconds.
+      const image = same && root.querySelector('img[data-cx-wa-code]');
+      if (image) { image.src = `/api/root/extensions/whatsapp/qr?v=${waVersion}`; watchWhatsApp(); }
+      else paint();
+    }
+    // Reads the setup route every few seconds, only while the card shows the code or is finishing and the page is visible.
+    function watchWhatsApp() {
+      clearTimeout(waTimer);
+      const item = view?.connectors.find(entry => entry.id === 'whatsapp');
+      if (!item || !connectorsModel.polls(item) || !live() || document.visibilityState !== 'visible') return;
+      waTimer = setTimeout(async () => {
+        if (!live() || document.visibilityState !== 'visible') return;
+        try { setWhatsApp(coreData(await api('/root/extensions/whatsapp/setup'))); }
+        catch (failure) { if (live()) { error(failure.message || 'WhatsApp could not be checked.'); watchWhatsApp(); } }
+      }, item.qr === undefined ? 0 : 3000);   // the connectors list carries no code; read it at once
+    }
+    async function whatsapp(button, change) {
+      button.disabled = true;
+      try { setWhatsApp(coreData(await post('/root/extensions/whatsapp/setup', {action: change}))); error(''); }
+      catch (failure) { if (live()) { error(failure.message || 'WhatsApp could not be linked.'); button.disabled = false; } }
     }
     async function load() {
       if (!live()) return;
+      const mine = ++listRead;
       try {
-        view = coreData(await api('/root/connectors'));
-        if (!live()) return;
-        error(''); paint();
-      } catch (failure) { if (live()) error(failure.message || 'Extensions could not be loaded.'); }
+        const next = coreData(await api('/root/connectors'));
+        if (!live() || mine !== listRead) return;
+        view = next; error(''); paint();
+      } catch (failure) {
+        if (!live() || mine !== listRead) return;
+        error(failure.message || 'Extensions could not be loaded.');
+        // No answer at all (Qorqbot stopping or restarting): read again until it answers, which clears the line.
+        if (unreached(failure)) { clearTimeout(loadTimer); loadTimer = setTimeout(load, 3000); }
+      }
+    }
+    // A contract extension's action: one POST to its connection route, answered with its entry as it is then.
+    async function connection(id, body) {
+      const next = coreData(await post(extensionCards.path(id), body));
+      if (!live() || !view) return;
+      view.connectors = view.connectors.map(item => item.kind === 'contract' && item.id === id ? next : item);
+      error(''); paint();
     }
     root.addEventListener('click', async event => {
+      const fieldsForm = event.target.closest('[data-ext-form]');
+      if (fieldsForm && event.target.closest('[data-ext-form-cancel]')) { fieldsForm.reset(); fieldsForm.hidden = true; return; }
+      const choices = event.target.closest('[data-ext-remove]');
+      if (choices && event.target.closest('[data-ext-remove-cancel]')) { choices.hidden = true; return; }
+      const extAction = event.target.closest('[data-ext-action]');
+      if (extAction) {
+        const id = extAction.dataset.cxId;
+        if (extAction.dataset.extAction === 'key') {
+          const form = root.querySelector(`[data-ext-form="${CSS.escape(id)}"]`);
+          form.hidden = !form.hidden;
+          if (!form.hidden) form.querySelector('input')?.focus();
+          return;
+        }
+        if (extAction.dataset.extAction === 'remove-choose') {
+          const panel = root.querySelector(`[data-ext-remove="${CSS.escape(id)}"]`);
+          panel.hidden = !panel.hidden;
+          return;
+        }
+        // The two removal choices are one question: pressing either disables both until the answer is back.
+        const pressed = extAction.closest('[data-ext-remove]') ? [...extAction.closest('[data-ext-remove]').querySelectorAll('[data-ext-action]')] : [extAction];
+        pressed.forEach(button => { button.disabled = true; });
+        try { await connection(id, extensionCards.request[extAction.dataset.extAction](extAction.dataset.extVersion)); }
+        catch (failure) { cardFailure(id, failure, 'The extension could not be changed.'); }
+        return;
+      }
       const siteAction = event.target.closest('[data-cx-site-action]');
       if (siteAction) {
         siteAction.disabled = true;
@@ -265,6 +414,8 @@ const connectorsPanel = (() => {
       if (!button) return;
       const item = view?.connectors.find(entry => entry.id === button.dataset.cxId);
       if (!item) return;
+      if (button.dataset.cxAction === 'wa-link') { await whatsapp(button, 'link'); return; }
+      if (button.dataset.cxAction === 'wa-cancel') { await whatsapp(button, 'cancel'); return; }
       if (button.dataset.cxAction === 'key') {
         const form = root.querySelector(`[data-cx-key="${item.id}"]`);
         form.hidden = !form.hidden;
@@ -292,19 +443,42 @@ const connectorsPanel = (() => {
         buttons.forEach(button => { button.disabled = false; });
       }
     }
+    root.addEventListener('change', async event => {
+      const toggle = event.target.closest('[data-ext-switch]');
+      if (!toggle) return;
+      toggle.disabled = true;
+      try { await connection(toggle.dataset.cxId, extensionCards.request.switch(toggle.dataset.agentId, toggle.checked)); }
+      catch (failure) { cardFailure(toggle.dataset.cxId, failure, 'The extension could not be switched.'); }
+    });
     root.addEventListener('submit', async event => {
+      const fieldsForm = event.target.closest('[data-ext-form]');
+      if (fieldsForm) {
+        event.preventDefault();
+        const problem = fieldsForm.querySelector('[data-ext-error]'), buttons = fieldsForm.querySelectorAll('button');
+        const values = Object.fromEntries([...fieldsForm.querySelectorAll('input')].map(input => [input.name, input.value.trim()]));
+        problem.hidden = true;
+        buttons.forEach(button => { button.disabled = true; });
+        try { fieldsForm.reset(); fieldsForm.hidden = true; await connection(fieldsForm.dataset.extForm, extensionCards.request.accept(values)); }
+        catch (failure) {
+          if (!live()) return;
+          fieldsForm.hidden = false;
+          problem.textContent = failure.message || 'The values could not be saved.'; problem.hidden = false;
+          buttons.forEach(button => { button.disabled = false; });
+        }
+        return;
+      }
       const form = event.target.closest('[data-cx-key]');
       if (!form) return;
       event.preventDefault();
       await saveKey(form, form.elements.key.value.trim());
     });
-    // An extension can be set up outside this page (WhatsApp is linked from a terminal), so returning here reads again.
+    // An extension can be set up outside this page (Ordubashy links WhatsApp from Chat), so returning here reads again.
     const focus = () => { if (live() && document.visibilityState === 'visible') load(); };
     window.addEventListener('focus', focus);
     document.addEventListener('visibilitychange', focus);
     const watch = new MutationObserver(() => {
       if (live()) return;
-      clearTimeout(browserTimer); clearTimeout(accountsTimer); watch.disconnect();
+      clearTimeout(browserTimer); clearTimeout(accountsTimer); clearTimeout(waTimer); clearTimeout(restartTimer); clearTimeout(loadTimer); watch.disconnect();
       window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', focus);
     });
     watch.observe(container.ownerDocument.body, {childList: true, subtree: true});

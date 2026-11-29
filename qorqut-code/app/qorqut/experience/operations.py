@@ -735,8 +735,8 @@ class Experience:
     def form(self, uow, proposal, links, note=None):
         """The approval request the owner decides."""
         head = (f'The Learning Applier proposes this change to the agentic layer (delta proposal {proposal["number"]}). Approve '
-                'or reject it here. To ask for a change, answer in words instead of choosing, or write in this request\'s '
-                'thread: the proposal stays waiting, and the Learning Applier revises it in its next review.')
+                'or reject it here. To ask for a change, write in this request\'s thread instead: the proposal stays waiting, and '
+                'the Learning Applier revises it in its next review.')
         # Plain headings: a Signoff's explanation is shown as written, not as Markdown.
         parts = [head, *([f'What changed in this revision\n{note}'] if note else []), f'Problem\n{proposal["problem"]}',
                  f'Proposed change\n{proposal["change"]}', 'Addresses\n']

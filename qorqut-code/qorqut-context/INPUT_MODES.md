@@ -215,13 +215,24 @@ and no action nodes. Indexes remain rebuildable, never authoritative.
 - Mode-specific tools are absent from the wrong registry and rejected at core
   publication too. All reads retain existing bounded/pinned behavior. No new
   execution, filesystem, network, messaging, delegation, or source-write tools.
-- Prompt composition uses the common propagator instructions
-  plus exactly one of general_input.md and operational_action.md. Record the
-  combined digest. Bootstrap remains entity discovery, not a trust classifier.
+- Prompt composition uses the common propagator instructions, then
+  installation_agents.md, then exactly one of general_input.md,
+  operational_action.md and action_digest.md. Record the combined digest.
+  installation_agents.md tells every run that the installation's own agents are
+  not entities of the Context (no node for one, no "agent did X" relationship or
+  note); when the host supplies its registered agents' names, a quoted, capped
+  list of them follows that paragraph. action_digest.md is the GENERAL
+  policy for a source under foundation/action-digests/ (the host's daily Action
+  digest, see [INTEGRATION.md](INTEGRATION.md#the-daily-action-digest)): it
+  files lasting facts only, creates no nodes for tasks, documents, runs or
+  events and no "agent did X" edges, and prefers existing nodes. The host files
+  recorded Actions through that digest; OPERATIONAL_ACTION remains for Action
+  inputs already queued and for direct library callers. Bootstrap remains entity discovery, not a trust classifier.
 - A successful finish and completed model turn are both still required.
   An already published event recovers without another model invocation. A
   ready draft includes the exact mode outputs. Failed drafts retain them for
-  explicit retry; no automatic retries or outbox implementation.
+  retry; the library has no automatic retries or outbox implementation (the
+  host's queue driver retries a retryable failure itself, see INTEGRATION.md).
 - A low-level caller can stage controlled changes, but cannot publish the new
   event shape with missing/inconsistent mode outputs. Meaning is assessed by
   the propagator/caller, not by string matching in the validator.

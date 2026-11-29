@@ -145,6 +145,17 @@ def external_connections(resolver, data) -> list[str]:
     return sorted({*declared, *served})
 
 
+def extension_registration(resolver, agent_id) -> dict:
+    """What the activity hook notes per root turn for the hooks of the agent's extensions: the operations named in
+    ``if_used``/``unless_used``, and whether a message started the turn (for ``stop`` entries). Each key is written only
+    when it is needed, so an agent with no extension in effect gets the registration it had before extensions."""
+    from qorqut import extension_hooks
+    entries = extension_hooks.entries_for(getattr(resolver, "extensions", None), agent_id)
+    watched = extension_hooks.watched_tools(entries)
+    return {**({"extension_watched_tools": watched} if watched else {}),
+            **({"extension_owner_turn": True} if extension_hooks.needs_owner_turn(entries) else {})}
+
+
 def _contribution_path(name, owned) -> str:
     """A generated helper must stay under the managed integration directory with a plain relative path."""
     parts = name.split("/") if isinstance(name, str) else ()
@@ -220,7 +231,8 @@ def skill_projection(resolver, data) -> tuple[dict, dict]:
     view = resolver.require_agentic_view()
 
     def read():
-        metadata, bodies = resolver.managed_skills(data, selection=data["agentic_selection"])
+        metadata, bodies = resolver.managed_skills(data, selection=data["agentic_selection"], in_effect=tuple(
+            tuple(item) for item in data.get("extensions_in_effect", ())))
         files = {directory + name + "/" + relative_path(path): body
                  for name, resources in bodies.items() for path, body in resources.items()
                  for directory in (".claude/skills/", ".agents/skills/")}
@@ -491,6 +503,12 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             # Longer than the gate's own request timeout: Claude Code lets a call continue when a hook times out.
             hooks['PreToolUse'].append({'matcher': 'mcp__claude_ai_.*', 'hooks': [
                 {'type': 'command', 'command': activity_command + ' --connector-gate', 'timeout': 30}]})
+            # The skill-read gate: a Qorqut tool a listed, unread skill names is refused until that skill is read. It
+            # fails open, and a timed-out hook lets the call continue too, so a fault never locks an agent out.
+            hooks['PreToolUse'].append({'matcher': 'mcp__qorqut__.*', 'hooks': [
+                {'type': 'command', 'command': activity_command + ' --skill-gate', 'timeout': 5}]})
+            hooks['PostToolUse'].append({'matcher': 'Skill', 'hooks': [
+                {'type': 'command', 'command': activity_command + ' --skill-gate', 'timeout': 5}]})
     skills_script = str(workspace / '.qorqut/always-skills.py')
     # The main hook composes skills and runtime rules before contextual data.
     profile = {key: data[key] for key in ("schema_version", "agent_id", "profile_revision", "name", "display_name", "status", "runtime", "role", "scope", "assignment_brief", "plugins", "tool_policy", "presentation", "created_at")}
@@ -556,7 +574,9 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
             "service_url": endpoint, "credential_file": ".qorqut/credential",
             "capture_transcripts": capture_transcripts,
             "checkpoint_protocol": dict(checkpoint_protocol or {}),
-            "read_operations": read_operations, **({"runtime_mode": "terminal"} if terminal else {})}),
+            "read_operations": read_operations,
+            **extension_registration(resolver, data["agent_id"]),
+            **({"runtime_mode": "terminal"} if terminal else {})}),
     }
     # Claude Code's own memory is off for every agent: the file is passed with ``--settings`` at each launch, which
     # outranks the owner's own Claude settings for that launch only and changes none of them.

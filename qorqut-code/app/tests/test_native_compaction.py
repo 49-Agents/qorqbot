@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from qorqut_operations.contracts import DomainError
 
-from qorqut.native_chat import compaction
+from qorqut.native_chat import compaction, projection
 from qorqut.native_chat.compaction import CompactionController, limit, transcript_tail
 
 from test_compaction_handoff import STOPPED, HandoffCase
@@ -187,12 +187,66 @@ class NativeCompactionTests(HandoffCase):
         self.step()
         self.assertEqual(len(self.session.sent), 1)
 
-    def test_a_session_of_another_client_keeps_its_own_compaction(self):
+    def test_a_session_of_a_client_this_does_not_know_keeps_its_own_compaction(self):
         self.say('Pay the creators today.', 10)
-        self.session.kind = 'codex'
+        self.session.kind = 'gemini'
         self.fill()
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
+
+    def test_a_codex_session_is_asked_at_the_limit_and_not_below_it_in_each_mode_as_claude_codes(self):
+        self.say('Pay the creators today.', 10)
+        self.session.kind = 'codex'
+        self.fill(299_999, 828_400)                        # Codex's reported window with the raised setting: the limit stays 300,000
+        self.step()
+        self.assertEqual((self.session.sent, self.rows()), ([], []))
+        self.fill(300_000, 828_400)
+        self.step(controller=self.make(mode='off'))
+        self.assertEqual(self.session.sent, [])
+        for mode, agent_id, session in (('on', self.lead, OLD), ('only', self.worker, WORKER_OLD)):
+            with self.subTest(mode=mode):
+                self.managed.hosts.clear()
+                host = self.join(agent_id, session)
+                host.kind = 'codex'
+                self.fill(300_000, 828_400, session=host)
+                self.step(controller=self.make(mode=mode))
+                request, = host.sent
+                self.assertTrue(request.startswith('<qorqut-handoff-request>\nYour context is nearly full.'))
+                self.assertEqual(self.rows_of(agent_id)[0]['request_json']['limit'], 300_000)
+
+    def test_a_codex_conversation_is_replaced_with_the_last_messages_of_its_rollout(self):
+        self.say('Pay the creators today.', 10)
+        self.session.kind = 'codex'
+        self.session.transcript = self.transcript(
+            self.codex_said('user', 'Pay the creators today.'), self.codex_said('assistant', 'Sent the transfer to Liam.'))
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.step(1.0)
+        text, = self.opener.texts
+        self.assertIn('THE LAST MESSAGES OF THE CLOSED CONVERSATION, WORD FOR WORD\nOWNER: Pay the creators today.\n'
+                      'YOU: Sent the transfer to Liam.', text)
+
+    def test_the_client_compacting_by_itself_is_one_warning_line_each_time(self):
+        self.session.kind = 'codex'
+        self.session.status = lambda: {'status': 'ok', 'state': 'ready', 'phase': 'idle', 'session_id': OLD, 'client': 'codex',
+                                       'usage': None, 'client_compacted': self.compacted}
+        self.compacted = None
+        with self.assertLogs(compaction.LOG, 'WARNING') as logged:
+            self.step()
+            self.compacted = {'count': 1, 'at': '2026-11-28T10:00:00Z'}
+            self.step()
+            self.step()                                    # the same one again: nothing more
+            self.compacted = {'count': 2, 'at': '2026-11-28T11:00:00Z'}
+            self.step()
+            compaction.LOG.warning('end')
+        lines = logged.output[:-1]
+        self.assertEqual(len(lines), 2)
+        self.assertIn(self.lead, lines[0])
+        self.assertIn(OLD, lines[0])
+        self.assertIn('by itself', lines[1])
+        self.assertEqual(self.rows(), [])
 
     def test_at_the_limit_the_handoff_is_asked_for_once_and_the_row_says_why(self):
         self.say('Pay the creators today.', 10)
@@ -583,6 +637,66 @@ class NativeCompactionTests(HandoffCase):
             'TOOL RESULT: ERROR [{"type": "text", "text": "no such payee"}]',
             'OWNER: And book the car in.'])
 
+    @staticmethod
+    def codex_said(role, text):
+        kind = 'output_text' if role == 'assistant' else 'input_text'
+        return {'type': 'response_item', 'payload': {'type': 'message', 'role': role, 'content': [{'type': kind, 'text': text}]}}
+
+    def test_the_tail_of_a_codex_rollout_is_the_last_messages_before_the_request_word_for_word(self):
+        said = self.codex_said
+        item = lambda **payload: {'type': 'response_item', 'payload': payload}
+        event = lambda kind, **payload: {'type': 'event_msg', 'payload': {'type': kind, **payload}}
+        path = self.transcript(
+            {'type': 'session_meta', 'payload': {'id': OLD, 'instructions': 'base'}},
+            said('developer', '<permissions instructions>\nfull access\n</permissions instructions>'),
+            said('user', '<environment_context>\n<cwd>/x</cwd>\n</environment_context>'),
+            said('user', '# AGENTS.md instructions for /x/agent\n\n<INSTRUCTIONS>\nYou are Ordubashy.\n</INSTRUCTIONS>'),
+            said('developer', 'Start hook text, plain.'),
+            said('user', '$role'),
+            {'type': 'turn_context', 'payload': {'model': 'gpt'}},
+            event('task_started'),
+            said('user', 'Pay the creators today. The card is 4111 1111 1111 1111 and the password: hunter2.'),
+            event('user_message', message='Pay the creators today.'),
+            said('user', '<qorqut-system-input id="abcdefgh" type="inbox_nudge">\nYou have new inbox events.\n</qorqut-system-input>'),
+            item(type='reasoning', summary=[{'type': 'summary_text', 'text': 'private'}]),
+            said('assistant', 'Paying Liam now.'),
+            item(type='custom_tool_call', name='exec', input='wise transfer --to Liam --memo ' + 'x' * 400, call_id='c1',
+                 status='completed'),
+            item(type='custom_tool_call_output', call_id='c1', output='accepted ' + 'y' * 1200),
+            item(type='function_call', name='qorqut__ping', arguments='{"to": "Liam"}', call_id='c2'),
+            item(type='function_call_output', call_id='c2', output=[{'type': 'input_text', 'text': 'no such payee'}]),
+            item(type='additional_tools', tools=[]),
+            {'type': 'world_state', 'payload': {'x': 1}}, {'type': 'token_usage_record', 'payload': {'tokens': 1}},
+            {'type': 'compacted', 'payload': {'message': 'This session is being continued'}},
+            {'type': 'something_new', 'payload': ['odd']}, item(type='message', role='user', content='not a list'),
+            item(type='local_shell_call', action={}), {'type': 'response_item', 'payload': 'odd'},
+            event('agent_message', message='Paying Liam now.'),
+            said('user', 'And book the car in.'),
+            said('user', '<qorqut-handoff-request>\nYour context is nearly full.\n</qorqut-handoff-request>'),
+            said('assistant', 'Filing my handoff.'))
+        self.assertEqual(transcript_tail(path, 'codex').split('\n'), [
+            'OWNER: Pay the creators today. The card is [number removed] and the password: [removed]',
+            'YOU: Paying Liam now.',
+            'TOOL CALL: exec wise transfer --to Liam --memo ' + 'x' * 269 + ' …[cut]',
+            'TOOL RESULT: accepted ' + 'y' * 991 + ' …[cut]',
+            'TOOL CALL: qorqut__ping {"to": "Liam"}',
+            'TOOL RESULT: no such payee',
+            'OWNER: And book the car in.'])
+        self.assertEqual(transcript_tail(path), '')        # read as a Claude Code transcript it says nothing
+        self.assertEqual(transcript_tail(path, 'claude'), '')
+
+    def test_the_two_tagged_messages_are_never_the_owners_in_a_codex_conversation(self):
+        request = '<qorqut-handoff-request>\nYour context is nearly full.\n</qorqut-handoff-request>'
+        opening = '<qorqut-handoff>\nThis conversation continues your work.\n</qorqut-handoff>'
+        path = self.transcript(self.codex_said('user', opening), self.codex_said('assistant', 'Continuing.'))
+        self.assertEqual(transcript_tail(path, 'codex'), 'YOU: Continuing.')
+        projector = projection.Projector('codex', OLD)
+        projector.feed(NS(kind='json', value={'type': 'session_meta', 'payload': {'id': OLD}}, offset=0, length=10, end=10))
+        for offset, text in ((10, request), (20, opening)):
+            result = projector.feed(NS(kind='json', value={'type': 'event_msg', 'payload': {'type': 'user_message', 'message': text}},
+                                       offset=offset, length=10, end=offset + 10))
+            self.assertEqual((result.entries, result.hidden), ((), True))
+
     def test_the_tail_keeps_the_newest_messages_within_its_bounds_and_is_empty_without_a_transcript(self):
         records = [{'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': f'step {number} ' + 'z' * 900}]}}
                    for number in range(30)]
@@ -593,3 +707,9 @@ class NativeCompactionTests(HandoffCase):
         self.assertEqual(transcript_tail(None), '')
         self.assertEqual(transcript_tail('/nonexistent/conversation.jsonl'), '')
         self.assertEqual(transcript_tail(self.transcript({'type': 'response_item', 'payload': {'role': 'user'}})), '')
+        codex = [self.codex_said('assistant', f'step {number} ' + 'z' * 900) for number in range(30)]
+        tail = transcript_tail(self.transcript(*codex), 'codex')
+        self.assertLessEqual(len(tail), compaction.TAIL_CAP)
+        self.assertTrue(tail.endswith('step 29 ' + 'z' * 900))
+        self.assertNotIn('step 17 ', tail)
+        self.assertEqual(transcript_tail('/nonexistent/rollout.jsonl', 'codex'), '')

@@ -20,13 +20,13 @@ Downloads and setup instructions are available at
 acceptance and native macOS 14 acceptance remain pending.
 
 GitHub Releases hosts versioned releases, including
-[1.6.1](https://github.com/49-Agents/qorqbot/releases/tag/v1.6.1),
-published November 25, 2026. A release
+[1.6.4](https://github.com/49-Agents/qorqbot/releases/tag/v1.6.4),
+published November 29, 2026. A release
 page can host both the application and separate
 connector assets, with a short index linking to each connector's setup guide.
-This requires no separate marketplace or automatic extension registry. The
-WhatsApp bundle must be accompanied by the exact helper corresponding-source
-archive and its build instructions. Preserve the separate Apache 2.0 adapter/UI
+This requires no separate marketplace or automatic extension registry. WhatsApp
+is built into every download; each release must be accompanied by the exact helper
+corresponding-source archive for each platform and its build instructions. Preserve the separate Apache 2.0 adapter/UI
 and GPL-3.0-only helper notices alongside dependency notices.
 
 Verify the checksum from the trusted release channel before installation. A
@@ -39,7 +39,8 @@ The [release runbook](qorqut-code/docs/distribution/RELEASE-RUNBOOK.md) describe
 build and acceptance steps. Publication is a distinct maintainer action after
 source, artifact and license checks are complete. The release's scope and
 platform limitations are described in
-[1.6.1](qorqut-code/docs/distribution/RELEASE-1.6.1.md); the earlier
+[1.6.4](qorqut-code/docs/distribution/RELEASE-1.6.4.md); the earlier
+[1.6.1](qorqut-code/docs/distribution/RELEASE-1.6.1.md),
 [1.6.0](qorqut-code/docs/distribution/RELEASE-1.6.0.md),
 [1.5.0](qorqut-code/docs/distribution/RELEASE-1.5.0.md),
 [1.4.0](qorqut-code/docs/distribution/RELEASE-1.4.0.md),

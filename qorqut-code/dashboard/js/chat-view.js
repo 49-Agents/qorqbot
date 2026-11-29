@@ -73,12 +73,28 @@ function chatViewTable(head, align, rows) {
   const row = (tag, cells) => `<tr>${align.map((_, i) => cell(tag, cells[i] ?? '', i)).join('')}</tr>`;
   return `<div class="gc-table-wrap" role="region" aria-label="Table" tabindex="0"><table><thead>${row('th', head)}</thead>${rows.length ? `<tbody>${rows.map(cells => row('td', cells)).join('')}</tbody>` : ''}</table></div>`;
 }
+// List items nest by indentation: an item indented more than the one before opens a list inside it. A bullet and a
+// numbered item side by side at one level are two lists.
+function chatViewList(items) {
+  let html = '';
+  const open = [];
+  for (const item of items) {
+    while (open.length > 1 && item.indent < open.at(-1).indent) html += `</li></${open.pop().tag}>`;
+    const top = open.at(-1);
+    if (!top || item.indent > top.indent) { html += `<${item.tag}><li>`; open.push({tag: item.tag, indent: item.indent}); }
+    else if (top.tag !== item.tag) { html += `</li></${top.tag}><${item.tag}><li>`; open[open.length - 1] = {tag: item.tag, indent: item.indent}; }
+    else html += '</li><li>';
+    html += chatViewInline(item.text);
+  }
+  while (open.length) html += `</li></${open.pop().tag}>`;
+  return html;
+}
 function chatViewMarkdown(source) {
   const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n');
   const out = [];
   let paragraph = [], list = null, quote = [];
   const flushParagraph = () => { if (paragraph.length) out.push(`<p>${paragraph.map(chatViewInline).join('<br>')}</p>`); paragraph = []; };
-  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map(item => `<li>${chatViewInline(item)}</li>`).join('')}</${list.tag}>`); list = null; };
+  const flushList = () => { if (list) out.push(chatViewList(list.items)); list = null; };
   const flushQuote = () => { if (quote.length) out.push(`<blockquote>${quote.map(chatViewInline).join('<br>')}</blockquote>`); quote = []; };
   const flush = () => { flushParagraph(); flushList(); flushQuote(); };
   for (let index = 0; index < lines.length; index++) {
@@ -94,12 +110,11 @@ function chatViewMarkdown(source) {
     if (!line.trim()) { flush(); continue; }
     const heading = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
     if (heading) { flush(); out.push(`<p class="gc-heading">${chatViewInline(heading[2])}</p>`); continue; }
-    const bullet = /^\s*[-*+]\s+(.+)$/.exec(line), numbered = /^\s*\d{1,3}[.)]\s+(.+)$/.exec(line);
+    const bullet = /^(\s*)[-*+]\s+(.+)$/.exec(line), numbered = /^(\s*)\d{1,3}[.)]\s+(.+)$/.exec(line);
     if (bullet || numbered) {
-      const tag = bullet ? 'ul' : 'ol';
+      const match = bullet || numbered;
       flushParagraph(); flushQuote();
-      if (list && list.tag !== tag) flushList();
-      (list ||= {tag, items: []}).items.push((bullet || numbered)[1]);
+      (list ||= {items: []}).items.push({tag: bullet ? 'ul' : 'ol', indent: match[1].replace(/\t/g, '    ').length, text: match[2]});
       continue;
     }
     const quoted = /^\s*>\s?(.*)$/.exec(line);
@@ -645,7 +660,7 @@ function mountChatView(host, options = {}) {
   const input = form.querySelector('textarea'), send = form.querySelector('.gchat-send');
   // Voice input (js/voice-input.js) adds its microphone beside Send when the OpenRouter extension is part of this Qorqbot.
   const mic = options.voiceInput !== false && typeof voiceInput !== 'undefined'
-    ? voiceInput.attach({form, input, before: send, maxLength: defaults.maxLength}) : null;
+    ? voiceInput.attach({form, input, before: send, maxLength: defaults.maxLength, onChange: () => { if (ready) { paintSend(); tuck(); } }}) : null;
   host.append(root);
   if (options.composerHost) options.composerHost.append(form);
   else { if (options.footer) root.append(options.footer); root.append(form); }
@@ -657,12 +672,56 @@ function mountChatView(host, options = {}) {
   const emit = (name, ...args) => { if (!disposed && ready) options[name]?.(...args); };
   if (mic) cleanups.push(() => mic.dispose());
 
+  // On a device with a mouse the text line is tucked away until the pointer is over the chat (its feed or its composer).
+  // It stays out while the line has focus or the microphone is recording or turning words into text. Pointing at the chat
+  // also puts the caret in the line (see hoverFocus below).
+  const hoverDevice = typeof matchMedia === 'function' && matchMedia('(hover: hover) and (pointer: fine)').matches;
+  let pointerOver = false;
+  function tuck() {
+    if (disposed) return;
+    const open = !hoverDevice || pointerOver || form.contains(document.activeElement) || !!mic?.busy;
+    if (form.classList.contains('gchat-composer-tucked') === open) { form.classList.toggle('gchat-composer-tucked', !open); if (open) resizeComposer(); }
+  }
+  if (hoverDevice) {
+    // Entering either part, or leaving one for the other, keeps the line out; leaving both (or the window) tucks it.
+    const inside = node => node instanceof Node && (host.contains(node) || form.contains(node));
+    // Pointing at the chat puts the caret in its input, so typing can start at once. It never takes the caret from another
+    // text field or editor, or from a text selection. A caret the pointer put there, with nothing typed, leaves with the pointer.
+    let hoverFocused = false;
+    const typingElsewhere = () => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== input && (active.isContentEditable || active.matches?.('input, textarea, select'))) return true;
+      const selection = typeof getSelection === 'function' ? getSelection() : null;
+      return !!selection && !selection.isCollapsed && String(selection).trim() !== '';
+    };
+    const hoverFocus = () => {
+      if (disposed || form.hidden || input.disabled || document.activeElement === input || typingElsewhere()) return;
+      input.focus({preventScroll: true});
+      hoverFocused = document.activeElement === input;
+    };
+    const hoverLeave = () => {
+      if (hoverFocused && document.activeElement === input && !input.value.trim() && !mic?.busy) input.blur();
+      hoverFocused = false;
+    };
+    listen(input, 'input', () => { hoverFocused = false; });
+    const track = event => {
+      const over = event.type === 'pointerenter' || inside(event.relatedTarget);
+      if (over === pointerOver) return;
+      pointerOver = over;
+      if (over) hoverFocus(); else hoverLeave();
+      tuck();
+    };
+    for (const target of new Set([host, form])) { listen(target, 'pointerenter', track); listen(target, 'pointerleave', track); }
+    listen(form, 'focusin', tuck); listen(form, 'focusout', () => setTimeout(tuck));
+  }
+
   // Measure at the compact width first so wrapping never oscillates between layouts.
   // Refreshes with an unchanged draft leave selection and textarea scrolling alone.
   let composerMeasure = '';
   function resizeComposer() {
-    if (disposed || form.hidden || !input.clientWidth) return;
-    const signature = JSON.stringify([input.value, form.clientWidth, attachments.hidden, model.composer.sendLabel]);
+    // A tucked line is measured again when it opens.
+    if (disposed || form.hidden || !input.clientWidth || form.classList.contains('gchat-composer-tucked')) return;
+    const signature = JSON.stringify([input.value, form.clientWidth, attachments.hidden, model.composer.sendLabel, !!mic?.wave.hidden]);
     if (signature === composerMeasure) return;
     composerMeasure = signature;
     const top = input.scrollTop;
@@ -679,6 +738,8 @@ function mountChatView(host, options = {}) {
   if (typeof ResizeObserver === 'function') {
     const composerResize = new ResizeObserver(resizeComposer);
     composerResize.observe(form);
+    // The recording waveform narrows the text field without resizing the form; its appearing and going re-measure the draft.
+    if (mic?.wave) composerResize.observe(mic.wave);
     cleanups.push(() => composerResize.disconnect());
   }
 
@@ -1278,7 +1339,8 @@ function mountChatView(host, options = {}) {
   }
   // While the agent works and nothing is typed or attached, Send is Stop (`composer.stop`): one press stops the agent. Typing
   // anything turns it back into Send, so a message can still go in mid-turn.
-  const stopMode = () => !!model.composer.stop && !model.composer.hidden && !input.value.trim() && !(model.composer.attachments || []).length;
+  // A recording in progress (or being turned into text) is a message on its way, so the button stays Send.
+  const stopMode = () => !!model.composer.stop && !model.composer.hidden && !input.value.trim() && !(model.composer.attachments || []).length && !mic?.busy;
   function paintSend() {
     const c = model.composer, stopping = stopMode(), label = stopping ? 'Stop' : c.sendLabel;
     send.type = stopping ? 'button' : 'submit';
@@ -1472,11 +1534,16 @@ function mountChatView(host, options = {}) {
     event.preventDefault();
     // inputDisabled only locks editing: a visible, enabled Send (a retry of a locked draft) still dispatches.
     if (model.composer.hidden || send.disabled) return;
+    // Send while recording means stop, turn the words into text and send them with the draft.
+    if (mic?.busy) {
+      mic.sendWhenDone(() => { if (!disposed && (input.value.trim() || (model.composer.attachments || []).length)) form.requestSubmit(); });
+      return;
+    }
     emit('onSubmit', input.value);
   });
 
   paintComposer(); paintOlder(); paintBanner();
-  ready = true;
+  ready = true; tuck();
   return {
     root,
     elements: {scroll: scroller, log, pending: pendingHost, composer: form, input, send, older: olderButton, jump, banner, empty: emptyNote},

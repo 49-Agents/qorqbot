@@ -229,34 +229,87 @@ def verify(runtime):
     return manifest
 
 
-def run(argv, *, env, cwd):
-    subprocess.run(list(map(str, argv)), env=env, cwd=cwd, check=True)
+def run(argv, *, env, cwd, log=None):
+    """Run one set-up step. With ``log`` its output goes to that file instead of the terminal, and a failure is raised
+    with the step's last lines and the file's path, so the owner sees the real error and where the rest is."""
+    if log is None:
+        subprocess.run(list(map(str, argv)), env=env, cwd=cwd, check=True)
+        return
+    with Path(log).open('ab') as stream:
+        stream.write(('\n$ ' + shlex.join(map(str, argv)) + '\n').encode())
+        stream.flush()
+        start = stream.tell()
+        code = subprocess.run(list(map(str, argv)), env=env, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT).returncode
+    if code:
+        with Path(log).open('rb') as stream:
+            stream.seek(max(start, Path(log).stat().st_size - 8192))
+            lines = [line for line in stream.read().decode(errors='replace').splitlines() if line.strip()][-5:]
+        raise RuntimeError('Setting up Qorqbot did not finish:\n  ' + '\n  '.join(lines or ['no details'])
+                           + '\nThe full details are in ' + str(log))
+
+
+INITIALIZATION_RECEIPT = 'instance/config/initialization-receipt.json'
+
+
+def setup_log(root):
+    """The file set-up output goes to: ``instance/logs/setup.log``, beside the application's log. The instance folder
+    must stay empty until it is initialized, so until then the log waits in ``.run`` (``keep_setup_log`` moves it)."""
+    root = Path(root)
+    if not (root / INITIALIZATION_RECEIPT).exists():
+        (root / '.run').mkdir(mode=0o700, exist_ok=True)
+        return root / '.run/setup.log'
+    logs = root / 'instance/logs'
+    logs.mkdir(mode=0o700, exist_ok=True)
+    return logs / 'setup.log'
+
+
+def keep_setup_log(root):
+    waiting = Path(root) / '.run/setup.log'
+    if waiting.is_file():
+        with setup_log(root).open('ab') as stream:
+            stream.write(waiting.read_bytes())
+        waiting.unlink()
 
 
 def install_hint(*packages, system=None):
     """The command that installs ``packages`` here: Homebrew on macOS, apt on Ubuntu (including Ubuntu in WSL)."""
     if (system or platform.system()) == 'Darwin':
-        names = {'python3.12': 'python@3.12', 'python3.12-venv': None}
-        return 'brew install ' + ' '.join(n for n in (names.get(p, p) for p in packages) if n)
-    return 'sudo apt install ' + ' '.join(packages)
+        # Homebrew's Python comes with venv support, so a Python that lacks it is answered with Homebrew's Python.
+        names = {'python3.12': 'python@3.12', 'python3.12-venv': 'python@3.12'}
+        return 'brew install ' + ' '.join(dict.fromkeys(names.get(p, p) for p in packages))
+    return 'sudo apt install ' + ' '.join(dict.fromkeys(packages))
 
 
-def require_prerequisites(env, self_contained=False):
+def missing_prerequisites(env):
+    """``(names, packages)`` of what this computer lacks to build Qorqbot's environment, all of it at once."""
+    names, packages = [], []
+    if sys.version_info[:2] != (3, 12):
+        names.append('Python 3.12 with venv support')
+        packages += ['python3.12', 'python3.12-venv']
+    else:
+        try:
+            import ensurepip  # noqa: F401
+        except ImportError:
+            names.append('Python 3.12 venv support')
+            packages.append('python3.12-venv')
+    if not shutil.which('git', path=env.get('PATH')):
+        names.append('Git')
+        packages.append('git')
+    return names, packages
+
+
+def require_prerequisites(env, self_contained=False, system=None):
     if self_contained:
         # The package runs on the Python and git it ships; nothing has to be installed first.
         if sys.version_info[:2] != (3, 12):
             raise RuntimeError('Start Qorqbot with its own ./qorqbot command, which uses the Python shipped in this folder.')
         return
-    if sys.version_info[:2] != (3, 12):
-        raise RuntimeError('This download requires Python 3.12 with venv support. Install it with: '
-                           + install_hint('python3.12', 'python3.12-venv'))
-    if not shutil.which('git', path=env.get('PATH')):
-        raise RuntimeError('Git is required. Install it with: ' + install_hint('git'))
-    try:
-        import ensurepip
-    except ImportError:
-        raise RuntimeError('Python venv support is required. Install it with: '
-                           + install_hint('python3.12-venv')) from None
+    names, packages = missing_prerequisites(env)
+    if names:
+        listed = names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' and ' + names[-1]
+        raise RuntimeError(f"{listed} {'is' if len(names) == 1 else 'are'} required. Install "
+                           f"{'it' if len(names) == 1 else 'them'} with this command, then run ./qorqbot again:\n  "
+                           + install_hint(*packages, system=system))
 
 
 # The browser tool the agents' own browser control drives (qorqut.browser), pinned to the version and npm integrity
@@ -374,10 +427,11 @@ def agent_cli_path(root, provider):
 
 
 def chrome_installed(path=None, system=None):
-    """Google Chrome, which the agents' browsers run on. Qorqbot cannot install it; the owner is told when it is missing."""
+    """Google Chrome, which the agents' browsers run on (Chromium does not count, as in ``qorqut.native_paths``). Qorqbot
+    cannot install it; the owner is told when it is missing."""
     if (system or platform.system()) == 'Darwin' and os.access(MAC_CHROME, os.X_OK):
         return True
-    return any(shutil.which(name, path=path) for name in ('google-chrome-stable', 'google-chrome', 'chromium', 'chromium-browser'))
+    return any(shutil.which(name, path=path) for name in ('google-chrome-stable', 'google-chrome'))
 
 
 def readiness_notes(path, system=None):
@@ -385,7 +439,7 @@ def readiness_notes(path, system=None):
     dashboard downloads them and signs them in. Returned as lines to print, never raised."""
     notes = []
     if not chrome_installed(path, system):
-        notes.append('Your agents need Google Chrome to work on the web. Install it from ' + CHROME_URL)
+        notes.append('Your agents need Google Chrome to work on websites. Get it from ' + CHROME_URL)
     return notes
 
 
@@ -698,7 +752,8 @@ def prepare(root, env):
         if read_json(marker)['root'] != str(root):
             raise RuntimeError('This installation has moved. Restore its original folder before starting it.')
         return
-    print('Preparing Qorqbot from the bundled files…', flush=True)
+    if (root / INITIALIZATION_RECEIPT).exists():
+        print('Preparing Qorqbot from the bundled files…', flush=True)  # a first start has said so already (main)
     verify(runtime)
     venv = runtime / 'venv'
     if 'venv' in bundled(runtime):
@@ -710,20 +765,21 @@ def prepare(root, env):
     if venv.exists():
         raise RuntimeError('An incomplete Python environment remains in runtime/venv. Keep it for diagnosis; setup was not retried.')
     require_prerequisites(env)
-    run([sys.executable, '-I', '-B', '-m', 'venv', '--copies', venv], env=env, cwd=root)
+    log = setup_log(root)
+    run([sys.executable, '-I', '-B', '-m', 'venv', '--copies', venv], env=env, cwd=root, log=log)
     python = venv / 'bin/python'
     # Standard pip resolves the declared library dependencies from the verified
     # local wheelhouse. External programs are never installed by this command.
     run([python, '-I', '-B', '-m', 'pip', 'install', '--no-index', '--no-compile',
          '--find-links', runtime / 'wheelhouse', '--find-links', runtime / 'wheels',
-         '--require-hashes', '-r', runtime / 'requirements.lock'], env=env, cwd=root)
-    run([python, '-I', '-B', '-m', 'pip', 'check'], env=env, cwd=root)
+         '--require-hashes', '-r', runtime / 'requirements.lock'], env=env, cwd=root, log=log)
+    run([python, '-I', '-B', '-m', 'pip', 'check'], env=env, cwd=root, log=log)
     save_json(marker, {'format': 1, 'root': str(root)})
 
 
 def initialize(root, env):
     runtime, instance = root / 'runtime', root / 'instance'
-    receipt = instance / 'config/initialization-receipt.json'
+    receipt = root / INITIALIZATION_RECEIPT
     if receipt.exists():
         record = read_json(receipt)
         if record.get('state') != 'initialized' or record.get('instance_root') != str(instance):
@@ -732,8 +788,16 @@ def initialize(root, env):
         return record
     if instance.exists() and any(instance.iterdir()):
         raise RuntimeError('The instance folder is not empty and has no successful initialization receipt; nothing was replaced')
+    selection = []
+    if shipped_whatsapp(runtime):
+        # A new installation selects the bundled WhatsApp connector from the start, so its guidance is imported with
+        # everything else (``select_whatsapp`` adopts it for an installation initialized without it).
+        initial = root / '.run/initial-extensions.json'
+        save_json(initial, {'extensions': [{'factory': WHATSAPP_FACTORY, 'config': {}}]})
+        selection = ['--extensions-config', initial]
     run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.initialize',
-         '--prepared-root', runtime, '--instance-root', instance], env=env, cwd=root)
+         '--prepared-root', runtime, '--instance-root', instance, *selection], env=env, cwd=root, log=setup_log(root))
+    keep_setup_log(root)
     (instance / 'config/operational-timezone').write_text(env['QORQUT_TIMEZONE'] + '\n')
     # A new installation keeps Claude Code and Codex in folders of its own from its first start (``client_homes``).
     (root / OWN_CLIENT_HOMES).write_text('1\n')
@@ -748,11 +812,15 @@ def ensure_context_repository(root, env, record):
     command = [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.context_repository', '--instance-root', instance]
     for name, location in record['components'].items():
         command.extend(['--component', f'{name}={location}'])
-    run(command, env=env, cwd=root)
+    run(command, env=env, cwd=root, log=setup_log(root))
 
 
 TREG_FACTORY = 'qorqut_treg.extension:create'
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
+WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
+GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'
+# The extensions this app's own bundle carries, which an update keeps and the release's name rules check against.
+BUNDLED_FACTORIES = frozenset({GOOGLE_CALENDAR_FACTORY, TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY})
 
 
 def select_bundled(root, name, factory):
@@ -781,6 +849,49 @@ def select_openrouter(root):
     the OpenRouter card and the Chat microphone only; it contacts nothing and stays idle until the owner connects their own
     OpenRouter account in the dashboard."""
     return select_bundled(root, 'openrouter', OPENROUTER_FACTORY)
+
+
+def shipped_whatsapp(runtime):
+    """The receipt row of the WhatsApp wheel this runtime carries, or None: a runtime with no helper for its platform has
+    none, and its installations start without WhatsApp."""
+    receipt = runtime / 'PREPARATION-RECEIPT.json'
+    if not receipt.exists():
+        return None
+    data = read_json(receipt)
+    if not (data.get('selection') or {}).get('whatsapp'):
+        return None
+    return next((row for row in data.get('wheels') or () if row.get('name') == 'qorqut-whatsapp'), None)
+
+
+def select_whatsapp(root, env):
+    """The WhatsApp connector ships in the runtime and belongs to every installation, new or updated, once. It stays
+    dormant: nothing starts its helper or contacts WhatsApp until the owner asks Ordubashy to set it up.
+
+    A new installation selected it when it was initialized. One initialized without it has no WhatsApp guidance in its
+    instructions, so selecting the factory alone would stop it from starting: the offline extension installer adopts
+    the guidance, then selects it, as an optional connector bundle would. An existing entry is left alone. A refusal
+    changes nothing and Qorqbot starts without WhatsApp; an interrupted adoption is resumed at the next start."""
+    runtime, config = root / 'runtime', root / 'instance/config'
+    row = shipped_whatsapp(runtime)
+    if row is None or any(item.get('factory') == WHATSAPP_FACTORY for item in read_json(config / 'extensions.json')['extensions']):
+        return False
+    journal = config / 'extension-install.json'
+    state = read_json(journal) if journal.exists() else {'phase': 'complete'}
+    if state.get('phase') != 'complete' and ((state.get('request') or {}).get('entry') or {}).get('factory') != WHATSAPP_FACTORY:
+        return False  # another connector's installation is unfinished; the service start reports it
+    command = [runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.extension_install', '--prepared-root', runtime,
+               '--instance-root', root / 'instance', '--factory', WHATSAPP_FACTORY, '--bundle-sha256', row['sha256']]
+    if state.get('phase') != 'complete':
+        command.append('--resume')
+    print('Adding WhatsApp to this installation…', flush=True)
+    done = subprocess.run(list(map(str, command)), env=env, cwd=root, capture_output=True, text=True)
+    if done.returncode == 0:
+        return True
+    reason = (done.stderr or done.stdout).strip().splitlines()[-1:] or ['no details']
+    if journal.exists() and read_json(journal).get('phase') != 'complete':
+        raise RuntimeError('Adding WhatsApp was interrupted; start Qorqbot again to finish it. ' + reason[0])
+    print('WhatsApp was not added to this installation; Qorqbot starts without it. ' + reason[0], flush=True)
+    return False
 
 
 def identity(pid):
@@ -819,6 +930,78 @@ def require_completed_update(root):
     journal = root / '.run/update.json'
     if journal.exists() and read_json(journal).get('phase') not in {'complete', 'restored-before-start'}:
         raise RuntimeError('An update was interrupted. Run ./qorqbot update --recover before starting Qorqbot.')
+
+
+# The service's exit code asking to be started again (qorqut/service/restart.py EXIT_RESTART): sysexits' EX_TEMPFAIL.
+RESTART = os.EX_TEMPFAIL
+
+
+def run_service(argv, *, env, cwd, log, state, url, show):
+    """Run the service child until it stops, starting it again whenever it exits with ``RESTART``.
+
+    The caller holds the app lock for the whole run; the record file names this launcher and stays while the child
+    restarts. Every restart uses the same arguments and the same readiness wait. Any other exit ends the run as before.
+    """
+    def start():
+        return subprocess.Popen(list(map(str, argv)), env=env, cwd=cwd, stdout=log, stderr=log)
+    child = start()
+    stop_requested = False
+    def stop(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        if child.poll() is None:
+            child.send_signal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    save_json(state, {'pid': os.getpid(), 'identity': identity(os.getpid()), 'url': url,
+                      'terminal': sys.stdin.isatty()})
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        restarted = False
+        while True:
+            for _ in range(300):
+                if child.poll() is not None:
+                    if stop_requested and child.returncode in (0, -signal.SIGTERM, -signal.SIGINT):
+                        return 0
+                    raise RuntimeError('Qorqbot exited during startup. Details are in instance/logs/application.log')
+                try:
+                    with opener.open(url, timeout=1) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    time.sleep(.2)
+            else:
+                child.terminate()
+                child.wait(timeout=30)
+                raise RuntimeError('Qorqbot did not become ready. Details are in instance/logs/application.log')
+            if restarted:
+                print(f'Qorqbot restarted and is running at {url}', flush=True)
+            else:
+                print(f'Qorqbot is running at {url}\nKeep this window open while you use Qorqbot. Press Ctrl+C to stop it.',
+                      flush=True)
+                if sys.stdout.isatty():
+                    for note in readiness_notes(env.get('PATH')):
+                        print(note, flush=True)
+                if show and not open_browser(url):
+                    print('Open the address above in your browser.', flush=True)
+            code = child.wait()
+            if code == RESTART and not stop_requested:
+                child, restarted = start(), True
+                # A stop that arrived while the old child was being replaced still reaches the new one.
+                if stop_requested:
+                    child.send_signal(signal.SIGTERM)
+                continue
+            # Uvicorn can finish graceful shutdown by re-raising the received
+            # signal. An owner-requested stop is a successful launcher exit,
+            # also when the service had just asked to be started again.
+            if stop_requested and code in (0, -signal.SIGTERM, -signal.SIGINT, RESTART):
+                return 0
+            return code if code >= 0 else 128 - code
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=30)
+        state.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -883,10 +1066,14 @@ def main(argv=None):
         require_completed_update(root)
         env = environment(root, runtime / 'setup-state')
         require_prerequisites(env, self_contained=bool(bundled(runtime)))
+        if not (root / INITIALIZATION_RECEIPT).exists():
+            # Set-up output goes to its log (``setup_log``); the owner sees this line, then the address.
+            print('Setting up Qorqbot for the first time. This takes about half a minute.', flush=True)
         prepare(root, env)
         record = initialize(root, env)
         select_treg(root)
         select_openrouter(root)
+        select_whatsapp(root, env)
         # First launch installs the agents' browser tool; later launches find it in place.
         try:
             _, browser_problem = ensure_agent_browser(root)
@@ -900,7 +1087,7 @@ def main(argv=None):
                  *remaining, '--config', root / 'instance/config/calendar.json'], env=env, cwd=root)
             config = root / 'instance/config/extensions.json'
             selected = read_json(config)
-            factory = 'qorqut_google_calendar.extension:create'
+            factory = GOOGLE_CALENDAR_FACTORY
             if not any(item.get('factory') == factory for item in selected['extensions']):
                 selected['extensions'].append({'factory': factory, 'config': {}})
                 save_json(config, selected)
@@ -928,52 +1115,7 @@ def main(argv=None):
         logdir = root / 'instance/logs'
         logdir.mkdir(mode=0o700, exist_ok=True)
         with (logdir / 'application.log').open('ab') as log:
-            child = subprocess.Popen(list(map(str, argv)), env=env, cwd=root, stdout=log, stderr=log)
-            stop_requested = False
-            def stop(signum, frame):
-                nonlocal stop_requested
-                stop_requested = True
-                if child.poll() is None:
-                    child.send_signal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, stop)
-            signal.signal(signal.SIGINT, stop)
-            url = f'http://127.0.0.1:{args.port}'
-            save_json(state, {'pid': os.getpid(), 'identity': identity(os.getpid()), 'url': url,
-                              'terminal': sys.stdin.isatty()})
-            try:
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                for _ in range(300):
-                    if child.poll() is not None:
-                        if stop_requested and child.returncode in (0, -signal.SIGTERM, -signal.SIGINT):
-                            return 0
-                        raise RuntimeError('Qorqbot exited during startup. Details are in instance/logs/application.log')
-                    try:
-                        with opener.open(url, timeout=1) as response:
-                            if response.status == 200:
-                                break
-                    except OSError:
-                        time.sleep(.2)
-                else:
-                    child.terminate()
-                    child.wait(timeout=30)
-                    raise RuntimeError('Qorqbot did not become ready. Details are in instance/logs/application.log')
-                print(f'Qorqbot is running at {url}\nPress Ctrl+C to stop.', flush=True)
-                if sys.stdout.isatty():
-                    for note in readiness_notes(env.get('PATH')):
-                        print(note, flush=True)
-                if show and not open_browser(url):
-                    print('Open the address above in your browser.', flush=True)
-                code = child.wait()
-                # Uvicorn can finish graceful shutdown by re-raising the received
-                # signal. An owner-requested stop is a successful launcher exit.
-                if stop_requested and code in (0, -signal.SIGTERM, -signal.SIGINT):
-                    return 0
-                return code if code >= 0 else 128 - code
-            finally:
-                if child.poll() is None:
-                    child.terminate()
-                    child.wait(timeout=30)
-                state.unlink(missing_ok=True)
+            return run_service(argv, env=env, cwd=root, log=log, state=state, url=f'http://127.0.0.1:{args.port}', show=show)
 
 
 if __name__ == '__main__':

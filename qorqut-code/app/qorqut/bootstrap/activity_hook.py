@@ -67,9 +67,14 @@ CLAUDE_READS = frozenset({'Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebFetc
     'ListMcpResourcesTool', 'ReadMcpResourceTool', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'})
 
 
+def operation_name(tool):
+    """The operation a reported tool name calls: its last part, whether the parts are joined by ``__`` or by ``.``."""
+    return tool.replace('.', '__').rsplit('__', 1)[-1]
+
+
 def substantive(tool, arguments=None, reads=frozenset()):
     """Whether one tool or batch entry changes work; reads come from the prepared registration."""
-    operation = tool.replace('.', '__').rsplit('__', 1)[-1]
+    operation = operation_name(tool)
     if not operation or tool in CLAUDE_READS or operation in reads or operation.endswith(('_get', '_list', '_describe')):
         return False
     if operation == 'notes_create' and isinstance(arguments, dict) and 'target_project_id' in arguments:
@@ -197,6 +202,80 @@ def matches_continuation(prompt, state):
     return bool(state.get('continuation') and prompt==state['continuation'])
 
 
+# Chat's rule for what is not the owner's own words (``native_chat/projection.py``, ``Projector._user``): Claude's paste
+# wrapper is taken off first (``unwrap_claude_paste``); then the client's note about a stopped turn (``_INTERRUPT_RECORD``)
+# and text whose first character after leading space opens a tag (``internal_notification``) are not. The tag rule covers the
+# application's system marker (nudges, recovery wakes) and the compaction handoff. This file runs with the standard library
+# only, so the rule is copied here; a test compares both copies over many inputs.
+CLAUDE_PASTE = re.compile(r'\s*<pasted_content id="([0-9a-fA-F]+)">\n(.*?)\n</pasted_content id="\1">\s*', re.S)
+INTERRUPT_RECORD = re.compile(r"\[Request interrupted by user(?: for tool use)?\]")
+OPENING_TAG = re.compile(r"<[A-Za-z].*>", re.S)
+# A system input typed behind a marker whose id starts with ``MESSAGE_MARKER_PREFIX`` (native_chat/contracts.py) carries a
+# message to the agent: Ordubashy's message to a worker. Its turn is a message turn.
+MESSAGE_MARKER = re.compile(r'<qorqut-system-input\s+id="message-[A-Za-z0-9_-]+"')
+LEADING_SPACE = " \t\n\r\x0b\x0c"
+# The first message of a fresh session (``managed_runtime/clients.py`` ``TABLE[...]["role"]``) and Claude Code's menu-only
+# commands (``native_chat/contracts.py`` ``MANAGED_MENU_COMMANDS``, read as ``managed_menu_command`` reads them). The same test
+# compares these copies.
+ROLE_COMMANDS = frozenset({'/role', '$role'})
+MANAGED_MENU_COMMANDS = frozenset({'/model', '/resume', '/cost', '/usage', '/status', '/context', '/permissions', '/mcp',
+                                   '/memory', '/agents', '/config', '/doctor', '/help', '/clear'})
+
+
+def owner_prompt(prompt, state, *, runtime='claude-code', ordubashy=False):
+    """Whether a submitted prompt is a message from the owner: not a system notice, a nudge, the handoff, the checkpoint
+    continuation (``state`` is the session's checkpoint state), the role command or a menu-only command. With
+    ``ordubashy`` (a ``stop`` entry's message turn), the inbox nudge that carries Ordubashy's message to a worker
+    (``MESSAGE_MARKER``) counts as well."""
+    if not isinstance(prompt, str) or matches_continuation(prompt, state or {}):
+        return False
+    if runtime == 'claude-code':
+        match = CLAUDE_PASTE.fullmatch(prompt)
+        prompt = match.group(2) if match else prompt
+    if ordubashy and MESSAGE_MARKER.match(prompt.lstrip(LEADING_SPACE)):
+        return True
+    if (not prompt.strip() or INTERRUPT_RECORD.fullmatch(prompt.strip())
+            or OPENING_TAG.match(prompt.lstrip(LEADING_SPACE))):
+        return False
+    words = prompt.split()
+    first = words[0].lower()
+    if first in ROLE_COMMANDS:
+        return False
+    return not (first in MANAGED_MENU_COMMANDS and not (first == '/model' and len(words) > 1))
+
+
+def turn_activity(hook, checkpoint, previous, *, runtime='codex', watched=frozenset(), owner_turn=False, before=None):
+    """This root turn's record for the hooks of extensions, as ``{root_turn_id, used[, owner_turn]}``, or ``None`` when it
+    does not change. ``used`` holds the watched operations the agent called (named as ``substantive`` reads them); ``owner_turn`` (kept only when asked)
+    says whether a message from the owner started the root turn, by ``owner_prompt`` on the prompt with the checkpoint
+    state ``before`` it. A new root turn starts a new record; a continuation after a correction keeps the same root turn
+    and so the same record. It is kept beside the activity file, which must stay small."""
+    event = hook.get('hook_event_name')
+    root = checkpoint.get('root_turn_id')
+    if event not in {'UserPromptSubmit', 'PreToolUse'} or not root:
+        return None
+    same = previous.get('root_turn_id') == root
+    used = list(previous['used']) if same and isinstance(previous.get('used'), list) else []
+    current = {'root_turn_id': root, 'used': used}
+    if owner_turn:
+        # A turn without a prompt (Claude, started by a notification after a finished Stop) was started by no message.
+        current['owner_turn'] = (previous['owner_turn'] if same and isinstance(previous.get('owner_turn'), bool)
+                                 else event == 'UserPromptSubmit'
+                                 and owner_prompt(hook.get('prompt'), before or {}, runtime=runtime, ordubashy=True))
+    tool = hook.get('tool_name')
+    if event == 'PreToolUse' and watched and isinstance(tool, str):
+        current_turn = True
+        if runtime != 'claude-code':
+            try:
+                current_turn = str(uuid.UUID(hook.get('turn_id'))) == checkpoint.get('turn_id')
+            except (ValueError, TypeError, AttributeError):
+                current_turn = False  # checkpoint_activity counts no action outside the current turn either.
+        if current_turn:
+            names = skill_gate_operations(operation_name(tool), hook.get('tool_input'))
+            used.extend(name for name in dict.fromkeys(names) if name in watched and name not in used)
+    return None if current == previous else current
+
+
 def checkpoint_activity(hook, previous, *, runtime='codex', reads=frozenset()):
     """Native metadata only; no database/HTTP work on ordinary action hooks."""
     current = dict(previous or {})
@@ -228,7 +307,7 @@ def checkpoint_activity(hook, previous, *, runtime='codex', reads=frozenset()):
         name = str(hook.get('tool_name', ''))
         tool_input = hook.get('tool_input')
         action = substantive(name, tool_input, reads)
-        if name.replace('.', '__').rsplit('__',1)[-1] == 'operations_batch':
+        if operation_name(name) == 'operations_batch':
             entries = tool_input.get('operations') if isinstance(tool_input, dict) else None
             if isinstance(entries,list) and 0 < len(entries) <= 20 and all(isinstance(e,dict) and isinstance(e.get('operation'),str) for e in entries):
                 action = any(substantive(entry['operation'], entry.get('arguments'), reads) for entry in entries)
@@ -306,6 +385,22 @@ def activity_lock(path):
 
 def read_activity(path):
     return json.loads(path.read_text()) if safe_path(path) and path.is_file() and path.stat().st_size <= 8192 else {}
+
+
+# The used list holds only names from the registration's watched list, so it is never larger than the registration,
+# which ``record`` reads up to this size.
+REGISTRATION_BYTES = 1024 * 1024
+
+
+def read_used(path):
+    """The per-turn used file beside the activity file, or ``{}``."""
+    try:
+        if not safe_path(path) or not path.is_file() or path.stat().st_size > REGISTRATION_BYTES:
+            return {}
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def checkpoint_stop(hook, registration, path, value, *, post=checkpoint_post):
@@ -462,7 +557,7 @@ def record(hook, registration_path, runtime, *, now=None):
     event=hook.get('hook_event_name')
     if event not in PHASES: return {}
     session_id=str(uuid.UUID(hook['session_id']))
-    if not safe_path(registration_path) or registration_path.stat().st_size>1024*1024:
+    if not safe_path(registration_path) or registration_path.stat().st_size>REGISTRATION_BYTES:
         raise ValueError('invalid registration')
     registration=json.loads(registration_path.read_text())
     workspace=Path(registration['workspace'])
@@ -513,6 +608,15 @@ def record(hook, registration_path, runtime, *, now=None):
             reads = registration.get('read_operations')
             value['checkpoint'] = checkpoint_activity(hook, previous_checkpoint, runtime=runtime,
                 reads=frozenset(reads) if isinstance(reads, list) else frozenset())
+            watched = registration.get('extension_watched_tools')
+            watched = frozenset(name for name in watched if isinstance(name, str)) if isinstance(watched, list) else frozenset()
+            owner_turn = registration.get('extension_owner_turn') is True
+            if watched or owner_turn:
+                turn_path = path.with_suffix('.used.json')
+                turn = turn_activity(hook, value['checkpoint'], read_used(turn_path), runtime=runtime,
+                                     watched=watched, owner_turn=owner_turn, before=previous_checkpoint)
+                if turn is not None:
+                    write_state(turn_path, turn)
         output={}
         feedback=directory/(session_id+'.feedback.json')
         work_at=None
@@ -578,15 +682,188 @@ def connector_main(registration_path):
         sys.stdout.write(json.dumps(output, separators=(',', ':')) + '\n')
 
 
+SKILL_GATE_PREFIX = 'mcp__qorqut__'
+SKILL_GATE_ROUNDS = 3  # Refusal rounds per skill per conversation; after the last one the calls go through.
+SKILL_GATE_ROUND_SECONDS = 10  # Refusals within this time of a round's first refusal are that round (a parallel batch).
+SKILL_GATE_RECORD_BYTES = 64 * 1024
+
+
+def skill_gate_record_path(workspace, session_id):
+    import hashlib
+    return Path(workspace) / '.qorqut/skill-reads' / (hashlib.sha256(session_id.encode()).hexdigest() + '.json')
+
+
+def skill_gate_setup(hook, registration_path):
+    """The prepared registration, the prepared instruction helper and this conversation's record path."""
+    session = hook.get('session_id')
+    if not isinstance(session, str) or not 0 < len(session) <= 200:
+        raise ValueError('session')
+    registration_path = Path(registration_path)
+    if not safe_path(registration_path) or registration_path.stat().st_size > 1024 * 1024:
+        raise ValueError('registration')
+    registration = json.loads(registration_path.read_text())
+    workspace = Path(registration['workspace'])
+    if not workspace.is_absolute() or registration_path != workspace / '.qorqut/registration.json':
+        raise ValueError('workspace mismatch')
+    return registration, workspace, skill_gate_record_path(workspace, session)
+
+
+def skill_gate_load(path):
+    if not safe_path(path) or not path.exists():
+        return {}
+    if path.stat().st_size > SKILL_GATE_RECORD_BYTES:
+        raise ValueError('record')
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError('record')
+    return value
+
+
+def skill_gate_save(path, value):
+    data = json.dumps(value, separators=(',', ':'))
+    if len(data) <= SKILL_GATE_RECORD_BYTES:
+        write_state(path, value)
+
+
+@contextmanager
+def skill_gate_record(path):
+    directory = path.parent
+    if not safe_path(directory):
+        raise ValueError('unsafe directory')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with activity_lock(path):
+        yield skill_gate_load(path)
+
+
+def skill_gate_read(hook, registration_path):
+    """A successful Skill call records that skill as read in this conversation; `plugin:name` counts as `name`."""
+    response = hook.get('tool_response')
+    if hook.get('tool_name') != 'Skill' or isinstance(response, dict) and response.get('success') is False:
+        return
+    tool_input = hook.get('tool_input')
+    name = tool_input.get('skill') if isinstance(tool_input, dict) else None
+    if not isinstance(name, str):
+        return
+    name = name.strip().lstrip('/').rsplit(':', 1)[-1]
+    if not name or len(name) > 200:
+        return
+    _, _, path = skill_gate_setup(hook, registration_path)
+    with skill_gate_record(path) as record:
+        read = record.get('read') if isinstance(record.get('read'), list) else []
+        if name not in read:
+            record['read'] = [*read, name][-200:]
+            skill_gate_save(path, record)
+
+
+def skill_gate_operations(operation, tool_input):
+    """The Qorqut calls one tool call makes: itself, or for a batch the calls inside it."""
+    if operation != 'operations_batch':
+        return [operation]
+    entries = tool_input.get('operations') if isinstance(tool_input, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return list(dict.fromkeys(entry['operation'] for entry in entries[:100]
+                              if isinstance(entry, dict) and isinstance(entry.get('operation'), str)))
+
+
+def skill_gate(hook, registration_path, *, now=None):
+    """None lets the call continue. A refusal only for a Qorqut tool that an unread listed skill covers."""
+    tool = hook.get('tool_name')
+    if hook.get('hook_event_name') != 'PreToolUse' or not isinstance(tool, str) or not tool.startswith(SKILL_GATE_PREFIX):
+        return None
+    operation = tool[len(SKILL_GATE_PREFIX):]
+    if not operation:
+        return None
+    registration, workspace, path = skill_gate_setup(hook, registration_path)
+    policy = agentic_policy(registration_path)
+    # The same rule as the start's "Skills to read first" section (claude_session.py), except that the first-
+    # conversation skills always count as loaded for the configured Ordubashy: whether this start carried them is not
+    # known here, and a wrong refusal costs more than a missed one.
+    loaded = (*policy.ALWAYS_SKILLS, *policy.FIRST_CONVERSATION_SKILLS) if registration.get('operational_intake_enabled') is True else ()
+    listed = policy.skill_gate_map(workspace, 'claude-code', loaded)
+    checks = []
+    for name in skill_gate_operations(operation, hook.get('tool_input')):
+        covering = sorted({skill for pattern, skill in listed if policy.skill_gate_covers(pattern, name)})
+        if covering:
+            checks.append((name, covering))
+    if not checks:
+        return None
+    now = time.time() if now is None else now
+    refused = None
+    with skill_gate_record(path) as record:
+        before = json.dumps(record, sort_keys=True)
+        read = record.get('read') if isinstance(record.get('read'), list) else []
+        rounds = record.get('refusals') if isinstance(record.get('refusals'), dict) else {}
+        for name, covering in checks:
+            blocking = []
+            for skill in covering:
+                if skill in read:
+                    continue
+                entry = rounds.get(skill) if isinstance(rounds.get(skill), dict) else {}
+                count, started = entry.get('rounds', 0), entry.get('round_at')
+                if not isinstance(count, int) or not isinstance(started, (int, float, type(None))):
+                    count, started = SKILL_GATE_ROUNDS, None  # A record this code did not write: let the call through.
+                if entry.get('released_at') is not None:
+                    entry['passed'] = entry.get('passed', 0) + 1 if isinstance(entry.get('passed'), int) else 1
+                elif started is not None and 0 <= now - started < SKILL_GATE_ROUND_SECONDS:
+                    blocking.append(skill)  # The same round, for example a parallel batch.
+                elif count >= SKILL_GATE_ROUNDS:
+                    entry.update({'released_at': now, 'passed': 1})  # The safety valve: counted, then let through.
+                else:
+                    entry.update({'rounds': count + 1, 'round_at': now})
+                    blocking.append(skill)
+                rounds[skill] = entry
+            if blocking:
+                refused = (name, blocking)  # A batch is refused at its first covered call with an unread skill.
+                break
+        if rounds:
+            record['refusals'] = rounds
+        if json.dumps(record, sort_keys=True) != before:
+            skill_gate_save(path, record)
+    if not refused:
+        return None
+    return connector_denial(policy.skill_gate_refusal(skill_gate_messages(policy, registration_path), *refused))
+
+
+def skill_gate_messages(policy, registration_path):
+    try:
+        return policy.from_prepared(registration_path)
+    except Exception:
+        return None  # The built-in wording is used.
+
+
+def skill_gate_main(registration_path):
+    """Fail open: any fault lets the call continue and records nothing."""
+    try:
+        raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            return
+        hook = json.loads(raw)
+        if not isinstance(hook, dict):
+            return
+        if hook.get('hook_event_name') == 'PostToolUse':
+            skill_gate_read(hook, registration_path)
+            return
+        output = skill_gate(hook, registration_path)
+        if output:
+            sys.stdout.write(json.dumps(output, separators=(',', ':')) + '\n')
+    except Exception:
+        pass
+
+
 def main():
     deadline = time.monotonic() + ATTENTION_SECONDS
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--registration',type=Path,required=True)
     parser.add_argument('--runtime',choices=('claude-code','codex'),required=True)
     parser.add_argument('--connector-gate',action='store_true')
+    parser.add_argument('--skill-gate',action='store_true')
     args=parser.parse_args()
     if args.connector_gate:
         connector_main(args.registration)
+        return
+    if args.skill_gate:
+        skill_gate_main(args.registration)
         return
     output={}
     hook={}

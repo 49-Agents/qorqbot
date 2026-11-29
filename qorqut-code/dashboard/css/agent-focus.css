@@ -169,6 +169,16 @@
 .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip svg{width:18px;height:18px}
 .agfocus-surfaces .agfocus-surface-chip[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
 .agfocus-surface-board{display:flex;align-items:center;gap:6px;flex:1;min-width:0;padding:3px 1px;overflow-x:auto;scrollbar-width:thin}
+/* A 3px scroll bar whose room is always kept (bottom padding gives it up), so the row does not jump when chips overflow.
+   The app-wide scrollbar-width and scrollbar-color are reset here, since Chrome ignores ::-webkit-scrollbar while either is set.
+   Browsers without ::-webkit-scrollbar keep the thin bar above. */
+@supports selector(::-webkit-scrollbar){
+  .agfocus-surface-board{padding-bottom:0;overflow-x:scroll;scrollbar-width:auto;scrollbar-color:auto}
+  .agfocus-surface-board::-webkit-scrollbar{height:3px}
+  .agfocus-surface-board::-webkit-scrollbar-track{background:transparent}
+  .agfocus-surface-board::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:var(--r-full)}
+  .agfocus-surface-board::-webkit-scrollbar-button{display:none}
+}
 .agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip::after{display:none}
 .agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip[data-attention="true"]::after{display:block}
 .agfocus-surface-chip[data-attention="true"]{border-color:var(--fg)}
@@ -223,8 +233,15 @@
 /* Notes: the Journal's lines editor (css/notes.css) fills the board below the launcher and attention rows.
    Only while nothing is open: an opened item (signoff, browser, desktop) owns the board instead. */
 .agfocus:not([data-attention-board]):not(.agfocus-surface-open) > .agfocus-layout{display:flex;flex-direction:column;align-items:stretch;overflow:hidden}
-.agfocus-notes{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
-.agfocus .agfocus-notes .agfocus-notes-input{display:block;flex:1;width:100%;min-height:120px;box-sizing:border-box;margin:0;padding:10px 12px;border-radius:8px;overflow:auto;cursor:text}
+.agfocus-notes{position:relative;display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
+/* The floating microphone (js/focus-text.js) in the bottom left corner, over the notes; the reminder cards take the right. */
+/* The notes microphone floats in the bottom right corner, 48px, its waveform to its left (voice-input.js puts it first); the notes keep a strip clear
+   below their last line so the button never covers text. */
+.agfocus .agfocus-notes-voice{position:absolute;right:12px;bottom:12px;z-index:3}
+.agfocus .agfocus-notes-voice .gchat-mic{width:48px;height:48px;min-height:48px;padding:12px}
+.agfocus .agfocus-notes-voice .gchat-mic svg{width:22px;height:22px}
+.agfocus .agfocus-notes-voice .gchat-wave{height:48px;border-radius:24px}
+.agfocus .agfocus-notes .agfocus-notes-input{display:block;flex:1;width:100%;min-height:120px;box-sizing:border-box;margin:0;padding:10px 12px 72px;border-radius:8px;overflow:auto;cursor:text}
 .agfocus .agfocus-notes .agfocus-notes-input:focus-within{background:rgba(255,255,255,.03)}
 .agfocus .agfocus-notes .agfocus-notes-input.loading{opacity:.6;cursor:default}
 .agfocus .agfocus-notes .ntdoc{min-height:0}

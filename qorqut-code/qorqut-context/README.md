@@ -3,8 +3,13 @@
 [INPUT_MODES.md](INPUT_MODES.md) defines the implemented context-only
 increment: GENERAL sources file ordinary state and prepare one main-agent
 handoff note; controlled OPERATIONAL_ACTION submissions file accepted action
-effects and shared Action history, with optional object timelines. The handoff
-note is operational only. Format 3 adds atomic **notes** (separate Context records
+effects and shared Action history, with optional object timelines. The Qorqut
+host files recorded Actions as one GENERAL daily Action digest per local day
+(`foundation/action-digests/`, filed under `prompts/action_digest.md`); see
+[INTEGRATION.md](INTEGRATION.md#the-daily-action-digest). Every filing run is
+told that the installation's own agents are not entities of the Context
+(`prompts/installation_agents.md`), with their names when the host supplies
+them. The handoff note is operational only. Format 3 adds atomic **notes** (separate Context records
 for reported happenings, intentions and qualified information), controlled
 **supervised edits** (a preserved supporting document plus explicit node/edge/note
 operations, no model) and add-only **question output** (runtime material outside
@@ -40,9 +45,10 @@ field, its values and a mode (`add`, `replace`, `remove`), with the statement,
 source and date they come from. It builds the `qorqut-graph-edit-v1` plan from
 the published record (same node, every other attribute and the present support
 kept, the edit cited as `self`) and admits it exactly as `context_edit` does. A
-queued edit is refused as stale once anything ahead of it in the shared queue
-publishes, so `personal_set` refuses at once with `busy` while any input is
-unfinished, and saves nothing.
+queued edit runs on the published head when its turn comes if nothing it depends on
+changed since its base, and is refused as `stale_base` and discarded otherwise. A
+`personal_set` behind a change to the owner's record is merged field by field onto
+the current record; only a change to the same field refuses it.
 The host permits only its currently configured Ordubashy to edit the profile or
 its incident relationships, through `personal_set` or `context_edit`, rechecking
 queued edits before publication. Other agents relay facts through the existing inbox. The ordinary
@@ -231,8 +237,11 @@ python -m qorqut_context --repo /tmp/acme-context --runtime /tmp/acme-runtime di
 `recover` performs only mechanical publication/index recovery. `retry` first
 checks Git, then an exact completed ready draft, before starting a fresh model
 attempt. A partial, blocked, or incomplete turn cannot publish. Failed input and
-staged objects remain available for explicit retry or discard; there are no
-automatic new model attempts. The lower-level `Context.publish` remains a
+staged objects remain available for retry or discard; the library itself starts
+no new model attempt on its own. In a host, the queue driver
+(`integration/driver.py`) retries a retryable failure automatically (up to three
+times, after about 1, 5 and 15 minutes) and then lets the blocked input step
+aside for later inputs of other sources. The lower-level `Context.publish` remains a
 controlled-caller API and does not itself require a model completion.
 
 Use `submit edit` with the same foundation path and a new input file, or
