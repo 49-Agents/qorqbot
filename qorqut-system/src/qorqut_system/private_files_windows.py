@@ -1,81 +1,578 @@
-"""Owner-private files on Windows: a first version, not shipped and not hardened.
+"""Owner-private files on Windows.
 
-Windows has no mode bits. This version refuses symbolic links and junctions, keeps private data inside the current
-user's own profile folder, and compares the file it opened with the file it checked before opening. Reading the
-file's own access rules is left to the Windows step of the work; nothing here runs in a delivered installation.
+Windows has no mode bits and no calls relative to an open folder, so this version does three things instead.
+
+**It opens by handle.** Every file and folder is opened with ``FILE_FLAG_OPEN_REPARSE_POINT``, so a symbolic link or a
+junction at the name is opened as itself and refused, never followed. What was opened is then compared with what was
+asked for: the final path of the handle must lie in the folder the caller opened and its last part must be exactly the
+name that was asked for. That comparison is also what refuses the tricks this file system plays: a name in another case,
+the short 8.3 name, and a name with a trailing dot or space all reach the same file under another spelling, and a name
+holding a colon reaches an alternate data stream. A device name (``CON``, ``NUL``, ...) is refused before the system can
+open a device instead of a file.
+
+**It judges privacy by the file's own access rules.** A folder or file is private when this user owns it and its access
+list names nobody but this user, the system account and the administrators group, which is how Windows itself sets up a
+user's application data folder. "Set private" writes that list as a protected list, so the rules of the folder above no
+longer reach the file.
+
+**It retries a replacement.** Another program may hold a file open for a moment, and Windows refuses to rename over or
+remove a file that is open without delete sharing. A replacement writes beside the file, flushes it, and retries the
+rename a few times.
+
+A folder has no flush on Windows; a created file is flushed through its own handle. A path longer than the 260
+characters older Windows versions allowed is written in the extended form (``\\\\?\\``), so it needs no machine setting.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
+from functools import lru_cache
 import os
-import shutil
 from pathlib import Path
 import secrets
+import shutil
 import stat
+import time
 
-from .errors import PrivateFileError, UnsupportedSystem
+from .errors import PrivateFileError
 
 DIRECTORY_MODE = 0o700
 FILE_MODE = 0o600
 REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-_NOINHERIT = getattr(os, "O_NOINHERIT", 0)
-_BINARY = getattr(os, "O_BINARY", 0)
+FILE_ATTRIBUTE_DIRECTORY = 0x10
+
+# How a replacement waits for a file another program holds open for a moment.
+REPLACE_RETRIES = 10
+REPLACE_FIRST_WAIT = 0.05
+
+SYSTEM_SID = "S-1-5-18"
+ADMINISTRATORS_SID = "S-1-5-32-544"
+
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_READ_CONTROL = 0x00020000
+_FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_APPEND_DATA = 0x00000004
+_FILE_SHARE_ALL = 0x00000007                # read, write and delete: a holder never deadlocks a replacement
+_OPEN_EXISTING = 3
+_CREATE_NEW = 1
+_CREATE_ALWAYS = 2
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_NORMAL = 0x00000080
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000     # a folder may be opened as an object of its own
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000   # open a link itself, never what it points at
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+_ERROR_ACCESS_DENIED = 5
+_ERROR_SHARING_VIOLATION = 32
+_ERROR_LOCK_VIOLATION = 33
+_ERROR_ALREADY_EXISTS = 183
+_ERROR_FILE_EXISTS = 80
+_ERROR_DELETE_PENDING = 303
+
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
+_DACL_SECURITY_INFORMATION = 0x00000004
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_SE_DACL_PROTECTED = 0x1000
+_SDDL_REVISION_1 = 1
+_TOKEN_QUERY = 0x0008
+_TOKEN_USER_CLASS = 1
+_ACL_SIZE_INFORMATION = 2
+
+# The names Windows reads as a device instead of a file, whatever extension follows them.
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+_RESERVED_NAMES |= {f"COM{number}" for number in range(1, 10)}
+_RESERVED_NAMES |= {f"LPT{number}" for number in range(1, 10)}
+
+_kernel32 = _advapi32 = None
 
 
 def _refuse(message):
     return PrivateFileError(message)
 
 
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL)]
+
+
+class _ACE_HEADER(ctypes.Structure):
+    _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD)]
+
+
+class _ACCESS_ALLOWED_ACE(ctypes.Structure):
+    _fields_ = [("Header", _ACE_HEADER), ("Mask", wintypes.DWORD), ("SidStart", wintypes.DWORD)]
+
+
+class _ACL_SIZE(ctypes.Structure):
+    _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD), ("AclBytesFree", wintypes.DWORD)]
+
+
+class _TOKEN_USER(ctypes.Structure):
+    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [("dwFileAttributes", wintypes.DWORD), ("ftCreationTime", wintypes.FILETIME),
+                ("ftLastAccessTime", wintypes.FILETIME), ("ftLastWriteTime", wintypes.FILETIME),
+                ("dwVolumeSerialNumber", wintypes.DWORD), ("nFileSizeHigh", wintypes.DWORD),
+                ("nFileSizeLow", wintypes.DWORD), ("nNumberOfLinks", wintypes.DWORD),
+                ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD)]
+
+
+def _api():
+    """The two libraries and the shapes of the calls this module makes, set up once."""
+    global _kernel32, _advapi32
+    if _kernel32 is not None:
+        return _kernel32, _advapi32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                     ctypes.POINTER(_SecurityAttributes), wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.HANDLE)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    kernel32.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION))
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    # LocalFree is the memory manager of kernel32; advapi32 does not export it on every Windows version.
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.ReadFile.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                  ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                                   ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.FlushFileBuffers.argtypes = (wintypes.HANDLE,)
+    kernel32.FlushFileBuffers.restype = wintypes.BOOL
+    kernel32.SetEndOfFile.argtypes = (wintypes.HANDLE,)
+    kernel32.SetEndOfFile.restype = wintypes.BOOL
+    advapi32.GetSecurityInfo.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+                                         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                         ctypes.POINTER(ctypes.c_void_p))
+    advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.GetNamedSecurityInfoW.argtypes = (wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+                                               ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                               ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                               ctypes.POINTER(ctypes.c_void_p))
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.SetNamedSecurityInfoW.argtypes = (wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+                                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.WORD),
+                                                      ctypes.POINTER(wintypes.DWORD))
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                                                   ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL))
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.GetAclInformation.argtypes = (ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int)
+    advapi32.GetAclInformation.restype = wintypes.BOOL
+    advapi32.GetAce.argtypes = (ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p))
+    advapi32.GetAce.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR))
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG))
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD))
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    _kernel32, _advapi32 = kernel32, advapi32
+    return _kernel32, _advapi32
+
+
+def _error(path):
+    """The error the system raised, as the error type the call sites expect."""
+    number = ctypes.get_last_error()
+    message = ctypes.FormatError(number).strip() or "the system refused the request"
+    if number in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+        return FileNotFoundError(number, message, str(path))
+    if number in (_ERROR_ALREADY_EXISTS, _ERROR_FILE_EXISTS):
+        return FileExistsError(number, message, str(path))
+    if number in (_ERROR_ACCESS_DENIED, _ERROR_SHARING_VIOLATION, _ERROR_LOCK_VIOLATION, _ERROR_DELETE_PENDING):
+        return PermissionError(number, message, str(path))
+    return OSError(number, message, str(path))
+
+
+def _native(path):
+    """The extended form of an absolute path, so a path longer than 260 characters needs no machine setting."""
+    text = str(path)
+    if text.startswith("\\\\?\\"):
+        return text
+    text = os.path.abspath(text)
+    if text.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + text[2:]
+    return "\\\\?\\" + text
+
+
+def _plain(native_path):
+    """The ordinary form of a path that may be written in the extended form."""
+    if native_path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + native_path[8:]
+    if native_path.startswith("\\\\?\\"):
+        return native_path[4:]
+    return native_path
+
+
+def _same(left, right):
+    """Whether two paths name the same path, whatever their case and their extended form."""
+    return os.path.normcase(_plain(str(left))) == os.path.normcase(_plain(str(right)))
+
+
+def _handle_path(handle):
+    """The final path of an open handle, in the ordinary form."""
+    kernel32, _ = _api()
+    needed = kernel32.GetFinalPathNameByHandleW(handle, None, 0, 0)
+    if not needed:
+        raise _error("a file")
+    buffer = ctypes.create_unicode_buffer(needed + 1)
+    if not kernel32.GetFinalPathNameByHandleW(handle, buffer, needed + 1, 0):
+        raise _error("a file")
+    return _plain(buffer.value)
+
+
+def _handle_index(handle):
+    """The volume, the file number and the attributes of an open handle."""
+    kernel32, _ = _api()
+    information = _BY_HANDLE_FILE_INFORMATION()
+    if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(information)):
+        raise _error("a file")
+    return (information.dwVolumeSerialNumber,
+            (information.nFileIndexHigh << 32) | information.nFileIndexLow,
+            information.dwFileAttributes)
+
+
+def _handle_for(fd):
+    """The system handle behind a descriptor this process holds."""
+    import msvcrt
+    return msvcrt.get_osfhandle(fd)
+
+
+def _descriptor(handle, flags):
+    """A descriptor for an open handle, for the callers that write through a file object."""
+    import msvcrt
+    return msvcrt.open_osfhandle(handle, flags)
+
+
+def _free(pointer):
+    """Release a block the system allocated for one of the calls above."""
+    _api()[0].LocalFree(pointer)
+
+
+def _close(handle):
+    if handle not in (None, _INVALID_HANDLE):
+        _api()[0].CloseHandle(handle)
+
+
+# ------------------------------------------------------------------------------------------------ names and paths
+
+def _checked_name(name):
+    """A name inside a folder, refused when Windows would read it as something other than that name."""
+    if not isinstance(name, str) or name in ("", ".", ".."):
+        raise _refuse("Invalid private file name")
+    if os.sep in name or (os.altsep and os.altsep in name):
+        raise _refuse("Invalid private file name")
+    if ":" in name:
+        raise _refuse("A private file name may not name a stream")
+    if name != name.rstrip(" ."):
+        raise _refuse("A private file name may not end with a dot or a space")
+    if name.split(".")[0].upper() in _RESERVED_NAMES:
+        raise _refuse("A private file name may not be a device name")
+    return name
+
+
 class Folder:
     """An opened folder: every later access is relative to it.
 
-    Windows has no calls relative to an open folder, so this version holds the folder's path. Feature code passes the
-    object from function to function and never a descriptor.
+    Windows has no calls relative to an open folder, so this holds the folder's path, the final path of the handle it was
+    opened with, and that handle's file number. Every later operation opens the folder again and refuses it when either
+    no longer matches, which is what stops a folder that was swapped for a junction in the meantime.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, final, index):
         self.path = Path(path)
+        self._final = final
+        self._index = index
 
     def close(self):
-        pass
+        """Nothing is held open between two operations."""
+
+    def __repr__(self):
+        return f"Folder({str(self.path)!r})"
 
 
-def _path(folder, name=None):
+def _folder_path(folder, name=None):
     if isinstance(folder, int):
-        raise UnsupportedSystem("A folder passed as a descriptor has no Windows version")
+        raise _refuse("A folder passed as a descriptor has no Windows version")
     base = folder.path if isinstance(folder, Folder) else Path(folder)
-    return base / name if name is not None else base
+    return base / name if name is not None else Path(base)
 
+
+def _open_folder(folder, name=None, *, follow_link=False):
+    """Open a folder by handle and refuse a link or a junction where the folder belongs."""
+    kernel32, _ = _api()
+    path = _folder_path(folder, name)
+    flags = _FILE_FLAG_BACKUP_SEMANTICS
+    if not follow_link:
+        flags |= _FILE_FLAG_OPEN_REPARSE_POINT
+    handle = kernel32.CreateFileW(_native(path), _FILE_READ_ATTRIBUTES, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+                                  _FILE_ATTRIBUTE_NORMAL | flags, None)
+    if handle in (None, _INVALID_HANDLE):
+        raise _error(path)
+    try:
+        volume, number, attributes = _handle_index(handle)
+        if not follow_link and attributes & REPARSE_POINT:
+            raise _refuse("A private directory must be a real directory, not a symlink")
+        if not attributes & FILE_ATTRIBUTE_DIRECTORY:
+            raise FileNotFoundError(20, "Not a directory", str(path))
+        return handle, _handle_path(handle), (volume, number)
+    except BaseException:
+        _close(handle)
+        raise
+
+
+def _verified(folder):
+    """Open the folder again and refuse it when it is no longer the folder that was opened."""
+    if not isinstance(folder, Folder):
+        raise _refuse("An operation inside a folder needs the folder that was opened")
+    handle, final, index = _open_folder(folder)
+    _close(handle)
+    if not _same(final, folder._final) or index != folder._index:
+        raise _refuse("The folder was replaced while it was open")
+    return folder
+
+
+def _inside_folder(folder, name, final):
+    """Whether an open handle's final path is exactly that name in the folder that was opened."""
+    parent, last = os.path.split(final)
+    return last == name and _same(parent, folder._final)
+
+
+# ---------------------------------------------------------------------------------------------------- access rules
+
+@lru_cache(maxsize=1)
+def _user_sid():
+    """The security identifier of the account this process runs as."""
+    kernel32, advapi32 = _api()
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)):
+        raise _error("this process's token")
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, _TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(max(needed.value, 16))
+        if not advapi32.GetTokenInformation(token, _TOKEN_USER_CLASS, buffer, len(buffer), ctypes.byref(needed)):
+            raise _error("this process's token")
+        return _sid_text(ctypes.cast(buffer, ctypes.POINTER(_TOKEN_USER)).contents.Sid)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _sid_text(sid):
+    advapi32 = _api()[1]
+    text = wintypes.LPWSTR()
+    if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise _error("a security identifier")
+    try:
+        return text.value
+    finally:
+        _free(text)
+
+
+def _security_of(*, path=None, handle=None):
+    """A file's owner and its access list, as the file's own security settings hold them.
+
+    ``None`` means the settings could not be read at all, which does not mean that nobody may read the file.
+    """
+    advapi32 = _api()[1]
+    owner, group, dacl, sacl, descriptor = (ctypes.c_void_p() for _ in range(5))
+    information = _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION
+    if handle is not None:
+        status = advapi32.GetSecurityInfo(handle, _SE_FILE_OBJECT, information, ctypes.byref(owner),
+                                          ctypes.byref(group), ctypes.byref(dacl), ctypes.byref(sacl),
+                                          ctypes.byref(descriptor))
+    else:
+        status = advapi32.GetNamedSecurityInfoW(str(_native(path)), _SE_FILE_OBJECT, information,
+                                                ctypes.byref(owner), ctypes.byref(group), ctypes.byref(dacl),
+                                                ctypes.byref(sacl), ctypes.byref(descriptor))
+    if status:
+        return None
+    try:
+        control, revision = wintypes.WORD(0), wintypes.DWORD(0)
+        protected = False
+        if advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+            protected = bool(control.value & _SE_DACL_PROTECTED)
+        entries = []
+        if dacl.value:
+            size = _ACL_SIZE()
+            if advapi32.GetAclInformation(dacl, ctypes.byref(size), ctypes.sizeof(size), _ACL_SIZE_INFORMATION):
+                for position in range(size.AceCount):
+                    ace = ctypes.c_void_p()
+                    if not advapi32.GetAce(dacl, position, ctypes.byref(ace)):
+                        continue
+                    header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
+                    allowed = ctypes.cast(ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
+                    sid = ctypes.c_void_p(ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset)
+                    try:
+                        entries.append((_sid_text(sid), int(allowed.Mask), int(header.AceType)))
+                    except OSError:
+                        continue
+        return {"owner": _sid_text(owner) if owner.value else None, "protected": protected, "entries": entries}
+    finally:
+        _free(descriptor)
+
+
+def _security_private(security):
+    """Whether an access list names nobody but this user, the system account and the administrators."""
+    if not security or not security["entries"]:
+        return False
+    allowed = {_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID}
+    return all(sid in allowed for sid, _mask, _type in security["entries"])
+
+
+class _Noted:
+    """A stat of this layer: the system's own stat, and what was read about the file's own access rules.
+
+    A plain stat of Windows holds no owner and no access list, so every operation here returns this instead: the same
+    answers as a stat, with the security settings kept beside them for the questions about privacy.
+    """
+
+    __slots__ = ("_info", "_security", "_path")
+
+    def __init__(self, info, security=None, path=None):
+        self._info = info
+        self._security = security
+        self._path = str(path) if path is not None else None
+
+    def __getattr__(self, name):
+        try:
+            info = object.__getattribute__(self, "_info")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(info, name)
+
+    def __getitem__(self, index):
+        return tuple(self._info)[index]
+
+    def __iter__(self):
+        return iter(tuple(self._info))
+
+    def __len__(self):
+        return len(tuple(self._info))
+
+    def __eq__(self, other):
+        return tuple(self._info) == tuple(getattr(other, "_info", other))
+
+    def __hash__(self):
+        return hash(tuple(self._info))
+
+    def __repr__(self):
+        return repr(self._info)
+
+
+def _note(info, *, path=None, handle=None, read_security=True):
+    """A stat of this layer, with the file's access rules read through its path or its handle."""
+    security = None
+    if read_security:
+        try:
+            security = _security_of(path=path, handle=handle)
+        except OSError:
+            security = None
+    return _Noted(info, security, path)
+
+
+def _security_of_stat(info):
+    return object.__getattribute__(info, "_security") if isinstance(info, _Noted) else None
+
+
+def _is_link(info):
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & REPARSE_POINT)
+
+
+# -------------------------------------------------------------------------------------------------------- opening
+
+def _open_handle(path, *, access, disposition, flags=0):
+    """Open a path by handle and return the handle; a link at the name is opened as itself, never followed."""
+    kernel32, _ = _api()
+    handle = kernel32.CreateFileW(_native(path), access, _FILE_SHARE_ALL, None, disposition,
+                                  _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_OPEN_REPARSE_POINT | flags, None)
+    if handle in (None, _INVALID_HANDLE):
+        raise _error(path)
+    return handle
+
+
+def _open_entry(folder, name, *, access, disposition):
+    """Open a name in a verified folder, refusing a link and refusing a name the file system rewrote."""
+    name = _checked_name(name)
+    _verified(folder)
+    handle = _open_handle(_folder_path(folder, name), access=access, disposition=disposition)
+    try:
+        if _handle_index(handle)[2] & REPARSE_POINT:
+            raise _refuse("A private file must be a real file, not a symlink")
+        final = _handle_path(handle)
+        if not _inside_folder(folder, name, final):
+            raise _refuse("The file that was opened is not the file that was asked for")
+        return handle, Path(final)
+    except BaseException:
+        _close(handle)
+        raise
+
+
+# ---------------------------------------------------------------------------------------------------- the operations
 
 def open_folder(folder, name=None, *, create=False, mode=DIRECTORY_MODE, follow_link=False):
     """Open a folder for relative access, creating it (with its parents) private when asked.
 
-    ``name`` opens that folder inside an already opened one, so a caller walks a tree without building a path and
-    without following a link. ``follow_link`` opens the folder named by its own path even when that path is a
-    symbolic link, for a root the caller already holds; every name below it is still refused."""
-    path = _path(folder, name)
-    if create:
-        path.mkdir(parents=True, exist_ok=True, mode=mode)
-    info = os.stat(path) if follow_link else os.lstat(path)
-    if (not follow_link and _is_link(info)) or not stat.S_ISDIR(info.st_mode):
-        raise _refuse("A private directory must be a real directory, not a symlink")
-    return Folder(path)
+    ``name`` opens that folder inside an already opened one. ``follow_link`` opens the folder named by its own path even
+    when that path is a symbolic link, for a root the caller already holds."""
+    if name is not None and isinstance(folder, Folder):
+        _verified(folder)
+    path = _folder_path(folder, name)
+    if create and not os.path.isdir(_native(path)):
+        make_private_directory(path, parents=True)
+    handle, final, index = _open_folder(path, follow_link=follow_link)
+    _close(handle)
+    return Folder(path, final, index)
 
 
 def stat_folder(folder):
-    """The identity of the open folder itself."""
-    return os.lstat(_path(folder))
+    """The identity of the open folder itself, with its access rules; a descriptor is read as it is held."""
+    if isinstance(folder, int):
+        return _note(os.fstat(folder), handle=_handle_for(folder))
+    if isinstance(folder, Folder):
+        handle, final, index = _open_folder(folder)
+        try:
+            if not _same(final, folder._final) or index != folder._index:
+                raise _refuse("The folder was replaced while it was open")
+            return _note(os.stat(_native(final)), path=Path(final))
+        finally:
+            _close(handle)
+    path = Path(folder)
+    return _note(os.lstat(_native(path)), path=path)
 
 
 def list_entries(folder):
     """The names in the open folder."""
-    return os.listdir(_path(folder))
+    return os.listdir(_native(_verified(folder)._final))
 
 
 def walk_entries(folder):
     """The names in the folder one at a time, so a caller that stops at its own bound does not list the rest."""
-    scanned = os.scandir(_path(folder))
+    scanned = os.scandir(_native(_verified(folder)._final))
     with scanned:
         for entry in scanned:
             yield entry.name
@@ -83,96 +580,115 @@ def walk_entries(folder):
 
 def stat_entry(folder, name):
     """The identity of ``name`` inside the open folder, without following a final link."""
-    return os.lstat(_path(folder, name))
+    name = _checked_name(name)
+    _verified(folder)
+    path = _folder_path(folder, name)
+    info = os.lstat(_native(path))
+    if getattr(info, "st_file_attributes", 0) & REPARSE_POINT:
+        return _note(info, path=path, read_security=False)
+    return _note(info, path=path)
 
 
 def open_read(folder, name, *, nonblock=False):
     """Open a file inside the folder for reading.
 
-    ``nonblock`` has no Windows form: the version here has no non-blocking read of a pipe to offer, so it opens the
-    file it checked."""
-    path = _path(folder, name)
-    named = os.lstat(path)
-    if _is_link(named) or not stat.S_ISREG(named.st_mode):
-        raise _refuse("A private file must be a regular file")
-    return os.open(path, os.O_RDONLY | _NOINHERIT | _BINARY)
+    ``nonblock`` has no Windows form here: a caller that asks for it is given the ordinary open."""
+    handle, _final = _open_entry(folder, name, access=_GENERIC_READ | _READ_CONTROL, disposition=_OPEN_EXISTING)
+    return _descriptor(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
 
 def create_file(folder, name, *, mode=FILE_MODE):
-    """Create a new file in the folder exclusively and return its open descriptor, for a caller that writes it in
-    pieces; an existing file is never replaced."""
-    path = _path(folder, name)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOINHERIT | _BINARY, mode)
-    if os.name == "nt":                       # no ``O_NOFOLLOW``: refuse a link that appeared between the checks
-        named = os.lstat(path)
-        if _is_link(named):
-            os.close(descriptor)
-            raise _refuse("A private file must be a regular file")
-    return descriptor
+    """Create a new file in the folder exclusively and return its open descriptor."""
+    handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
+    try:
+        _adopt_security(final)
+        return _descriptor(handle, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except BaseException:
+        _close(handle)
+        raise
 
 
 def create_entry(folder, name, data, *, mode=FILE_MODE, sync=True):
     """Create a new file in the folder exclusively; an existing file is never replaced."""
-    path = _path(folder, name)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOINHERIT | _BINARY, mode)
+    handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(descriptor, view):]
+        _adopt_security(final)
+        _write_all(handle, data)
         if sync:
-            os.fsync(descriptor)
+            _flush(handle)
     finally:
-        os.close(descriptor)
+        _close(handle)
 
 
 def replace_entry(folder, name, data, *, mode=FILE_MODE, sync=True, prefix=None, suffix="", token_bytes=8,
                   chmod=True):
-    """Write a new file beside ``name``, flush it, then swap it in atomically."""
-    path = _path(folder, name)
-    temporary = path.parent / ((prefix or "." + name + ".") + secrets.token_hex(8))
+    """Write a new file beside ``name``, flush it, then swap it in, retrying while another program holds the target."""
+    name = _checked_name(name)
+    _verified(folder)
+    temporary = _folder_path(folder, (prefix or "." + name + ".") + secrets.token_hex(token_bytes) + suffix)
     try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOINHERIT | _BINARY, mode)
+        handle = _open_handle(temporary, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
         try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(descriptor, view):]
+            _adopt_security(temporary)
+            _write_all(handle, data)
             if sync:
-                os.fsync(descriptor)
+                _flush(handle)
         finally:
-            os.close(descriptor)
-        os.replace(temporary, path)
+            _close(handle)
+        _retry_rename(temporary, _folder_path(folder, name), replace=True)
     finally:
         try:
-            temporary.unlink()
-        except FileNotFoundError:
+            os.unlink(_native(temporary))
+        except OSError:
             pass
 
 
 def ensure_entry(folder, name, *, mode=FILE_MODE):
     """Make sure a private file exists, keeping what a file that is there already holds."""
-    path = _path(folder, name)
+    name = _checked_name(name)
+    _verified(folder)
+    path = _folder_path(folder, name)
     try:
-        named = os.lstat(path)
+        info = os.lstat(_native(path))
     except FileNotFoundError:
-        named = None
-    if named is not None and _is_link(named):
+        info = None
+    if info is not None and getattr(info, "st_file_attributes", 0) & REPARSE_POINT:
         raise _refuse("A private file must be a real file, not a symlink")
-    os.close(os.open(path, os.O_RDWR | os.O_CREAT | _NOINHERIT | _BINARY, mode))
+    handle = _open_handle(path, access=_GENERIC_READ | _GENERIC_WRITE, disposition=_OPEN_ALWAYS)
+    try:
+        final = _handle_path(handle)
+        if not _inside_folder(folder, name, final):
+            raise _refuse("The file that was opened is not the file that was asked for")
+        _close(handle)
+        handle = None
+        if info is None:
+            _adopt_security(Path(final))
+    finally:
+        _close(handle)
 
 
 def append_entry(folder, name, data, *, mode=FILE_MODE):
     """Append to a file in the folder, creating it private when it is missing."""
-    descriptor = os.open(_path(folder, name), os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOINHERIT | _BINARY, mode)
+    name = _checked_name(name)
+    _verified(folder)
+    created = not os.path.lexists(_native(_folder_path(folder, name)))
+    handle, final = _open_entry(folder, name, access=_FILE_APPEND_DATA, disposition=_OPEN_ALWAYS)
     try:
-        os.write(descriptor, data)
+        _write_all(handle, data)
+        if created:
+            _close(handle)
+            handle = None
+            _adopt_security(final)
     finally:
-        os.close(descriptor)
+        _close(handle)
 
 
 def remove_entry(folder, name, *, missing_ok=False):
     """Remove a file inside the folder."""
+    name = _checked_name(name)
+    _verified(folder)
     try:
-        _path(folder, name).unlink()
+        os.unlink(_native(_folder_path(folder, name)))
     except FileNotFoundError:
         if not missing_ok:
             raise
@@ -180,62 +696,120 @@ def remove_entry(folder, name, *, missing_ok=False):
 
 def sync_folder(folder):
     """Windows does not flush a folder; a created file is flushed through its own handle."""
-    if not _path(folder).is_dir():
-        raise _refuse("A private directory is missing")
+    _verified(folder)
 
 
 def is_mine(info):
-    """Whether a stat belongs to the user this process runs as; its access rules are read in the Windows step."""
-    return True
+    """Whether the stat names a file this user owns.
+
+    A stat of this layer carries the file's own access rules, so the owner is known. A stat taken elsewhere holds no
+    owner at all on this system, and is accepted as before: the folder itself was checked when it was opened."""
+    security = _security_of_stat(info)
+    if security is None:
+        return True
+    return security["owner"] == _user_sid()
 
 
 def is_private(info):
-    """Whether a stat holds no group or other access; the first version can only refuse links."""
-    return not _is_link(info)
+    """Whether a file's own access rules name nobody but this user, the system account and the administrators."""
+    security = _security_of_stat(info)
+    if security is None:
+        return not _is_link(info)
+    return _security_private(security)
 
 
 def is_private_and_mine(info):
-    """Whether a file holds no access outside this user; the first version can only refuse links."""
+    """Whether a file is owned by this user and holds no access outside it."""
     return is_private(info) and is_mine(info)
 
 
 def ownership_of(info):
-    """The user and group numbers that own the file a stat describes; a Windows stat names none, so both are zero."""
+    """The user and group that own a file; Windows names no group, so the second answer is ``None``."""
+    security = _security_of_stat(info)
+    if security is not None:
+        return security["owner"], None
     return getattr(info, "st_uid", 0), getattr(info, "st_gid", 0)
 
 
+def owner_of(info):
+    """The user that owns the file a stat describes."""
+    return ownership_of(info)[0]
+
+
 def mode_of(info, *, mask=0o777):
-    """The permission bits of a stat, as ``set_private`` writes them, limited to ``mask``."""
+    """The permission bits of a stat, limited to ``mask``.
+
+    Windows has no mode bits; this is what the system's own stat carries, which a caller writes into its journal."""
     return stat.S_IMODE(info.st_mode) & mask
 
 
-def owner_of(info):
-    """The user number that owns a stat; the first version reports what its own stats carry, because reading an
-    object's security settings is left to the Windows step."""
-    return info.st_uid
-
-
 def set_private(target, *, mode=FILE_MODE):
-    """Remove group and other access from a path; descriptor access rules are set in the Windows step."""
+    """Write a protected access list that names this user, the system account and the administrators, and nobody else."""
     if isinstance(target, int):
-        return
-    os.chmod(target, mode)
+        path = Path(_handle_path(_handle_for(target)))
+    else:
+        path = Path(target)
+    owner = (_security_of(path=path) or {}).get("owner") or _user_sid()
+    _apply_dacl(path, owner, inherit=os.path.isdir(_native(path)))
+
+
+def _apply_dacl(path, owner, *, inherit):
+    """Set a protected access list with one owner and the two system principals, and nobody else.
+
+    ``inherit`` writes each entry so that what is created inside a folder takes the same rules; a file's own list does
+    not reach anything and is written without it."""
+    advapi32 = _api()[1]
+    # An access entry has six fields: (A;<inheritance flags>;<rights>;;;<trustee>).  The inheritance flags belong in
+    # their own field; put in front of the rights, they shift everything by one and the system refuses the text.
+    flags = "OICI" if inherit else ""
+    sddl = "D:P" + "".join(f"(A;{flags};FA;;;{sid})" for sid in (owner, SYSTEM_SID, ADMINISTRATORS_SID))
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, _SDDL_REVISION_1,
+                                                                        ctypes.byref(descriptor), None):
+        raise _error(path)
+    try:
+        present, dacl, defaulted = wintypes.BOOL(0), ctypes.c_void_p(), wintypes.BOOL(0)
+        if not advapi32.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present), ctypes.byref(dacl),
+                                                  ctypes.byref(defaulted)):
+            raise _error(path)
+        status = advapi32.SetNamedSecurityInfoW(str(_native(path)), _SE_FILE_OBJECT,
+                                               _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+                                               None, None, dacl, None)
+        if status:
+            raise OSError(status, ctypes.FormatError(status).strip() or "the access list was refused", str(path))
+    finally:
+        _free(descriptor)
+
+
+def _adopt_security(path):
+    """A file this layer made takes the private access list, so its access does not depend on the folder above it."""
+    try:
+        _apply_dacl(Path(path), _user_sid(), inherit=os.path.isdir(_native(path)))
+    except OSError:
+        pass
 
 
 @contextmanager
 def private_umask(mode=0o077):
-    """Windows has no mask: what the block creates takes its access rules from its folder, set in the Windows step."""
+    """Windows has no mask: a file made here takes its access rules from its folder, and a file this layer makes takes
+    the private list of its own."""
     yield
 
 
 def make_private_directory(path, *, mode=DIRECTORY_MODE, parents=False):
-    """Create a folder when it is missing and make it private; an existing folder is kept and made private.
-
-    ``parents`` also makes the folders above it that are missing, as the call sites that prepare a run folder did.
-    A Windows folder has no mode bits; the access rules are set in the Windows step."""
+    """Create a folder when it is missing and make it private; an existing folder is kept and made private."""
     path = Path(path)
-    path.mkdir(mode=mode, parents=parents, exist_ok=True)
+    if not os.path.isdir(_native(path)):
+        _make_folders(path, parents=parents)
+    _apply_dacl(path, _user_sid(), inherit=True)
     return path
+
+
+def _make_folders(path, *, parents):
+    if parents:
+        os.makedirs(_native(path), exist_ok=True)
+    else:
+        os.mkdir(_native(path))
 
 
 def user_key():
@@ -243,155 +817,147 @@ def user_key():
     return os.environ.get("USERNAME") or os.environ.get("USERPROFILE") or "user"
 
 
-def _inside_profile(path):
-    profile = os.environ.get("USERPROFILE")
-    if not profile:
-        raise _refuse("A private directory must sit inside the user's profile folder")
-    try:
-        Path(path).relative_to(profile)
-    except ValueError:
-        raise _refuse("A private directory must sit inside the user's profile folder") from None
-
-
-def _is_link(info):
-    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & REPARSE_POINT)
-
-
-def _same_object(before, after):
-    return (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino)
-
-
 def read_link(folder, name=None):
-    """What a link points at, exactly as the system writes it; a missing link raises ``OSError``.
-
-    ``name`` reads a link inside an opened folder, so a walk of a tree reads one without building a path."""
-    return os.readlink(_path(folder, name))
+    """What a link points at, exactly as the system writes it; a missing link raises ``OSError``."""
+    if isinstance(folder, Folder):
+        _verified(folder)
+    return os.readlink(_native(_folder_path(folder, name)))
 
 
 def make_link(target, link, *, target_is_directory=False):
     """Make ``link`` point at ``target``; an existing link is never replaced."""
-    os.symlink(target, link, target_is_directory=target_is_directory)
+    os.symlink(str(target), _native(link), target_is_directory=target_is_directory)
 
 
 def require_private_directory(path, *, create=False):
+    """Refuse a path that is not a private folder of this user, making it first when ``create`` is set."""
     path = Path(path)
     if not path.is_absolute():
         raise _refuse("Private directories must be absolute paths")
-    if create and not os.path.lexists(path):
-        path.mkdir(mode=DIRECTORY_MODE, parents=True)
-    info = os.lstat(path)
+    if create and not os.path.isdir(_native(path)):
+        make_private_directory(path, parents=True)
+    try:
+        info = os.lstat(_native(path))
+    except FileNotFoundError:
+        raise _refuse("A private directory must exist") from None
     if _is_link(info) or not stat.S_ISDIR(info.st_mode):
         raise _refuse("A private directory must be a real directory, not a symlink")
-    _inside_profile(path)
+    security = _security_of(path=path)
+    if not _security_private(security) or (security or {}).get("owner") != _user_sid():
+        raise _refuse("A private directory must be owned by this user and hold no access outside it")
     return path
 
 
 def read_private_file(path, *, max_bytes=65536, directory_check=True):
-    """Read a private regular file; the parent must be private too."""
+    """Read a private regular file; the file and, unless the caller says otherwise, its folder must both be private."""
     path = Path(path)
     if not path.is_absolute():
         raise _refuse("Private files must be absolute paths")
     if directory_check:
         require_private_directory(path.parent)
+    handle = _open_handle(path, access=_GENERIC_READ | _READ_CONTROL, disposition=_OPEN_EXISTING)
     try:
-        named = os.lstat(path)
-    except OSError as exc:
-        raise _refuse("A private file cannot be opened (missing or a symlink)") from exc
-    if _is_link(named) or not stat.S_ISREG(named.st_mode):
-        raise _refuse("A private file must be a regular file")
-    try:
-        fd = os.open(path, os.O_RDONLY | _NOINHERIT | _BINARY)
-    except OSError as exc:
-        raise _refuse("A private file cannot be opened (missing or a symlink)") from exc
-    try:
-        info = os.fstat(fd)
-        if not _same_object(named, info):
-            raise _refuse("A private file changed while it was opened")
-        if not stat.S_ISREG(info.st_mode):
+        if _handle_index(handle)[2] & (REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY):
             raise _refuse("A private file must be a regular file")
-        if info.st_size > max_bytes:
-            raise _refuse("A private file is larger than its documented bound")
-        data = os.read(fd, max_bytes + 1)
+        final = Path(_handle_path(handle))
+        if not _same(final.parent, path.parent) or final.name != path.name:
+            raise _refuse("The file that was opened is not the file that was asked for")
+        security = _security_of(handle=handle)
+        if not _security_private(security) or (security or {}).get("owner") != _user_sid():
+            raise _refuse("A private file must be owned by this user and hold no access outside it")
+        data = _read_all(handle, max_bytes + 1)
         if len(data) > max_bytes:
             raise _refuse("A private file is larger than its documented bound")
         return data
     finally:
-        os.close(fd)
+        _close(handle)
 
 
 def fsync_directory(path):
-    # Windows does not flush a folder. A created file is flushed through its own handle before it is renamed.
-    if not Path(path).is_dir():
-        raise _refuse("A private directory is missing")
+    """Windows does not flush a folder. A created file is flushed through its own handle before it is renamed."""
+    if not os.path.isdir(_native(path)):
+        raise FileNotFoundError(2, "A private directory is missing", str(path))
 
 
 def open_private_file(folder, name, *, append=False):
-    """Open (or create) a private file in the folder for writing; the caller closes the stream. A first version."""
-    path = _path(folder, name)
+    """Open (or create) a private file in the folder for writing; the caller closes the stream."""
+    name = _checked_name(name)
+    if isinstance(folder, Folder):
+        _verified(folder)
+    created = not os.path.lexists(_native(_folder_path(folder, name)))
+    handle, final = _open_entry(folder, name, access=_GENERIC_WRITE | (_FILE_APPEND_DATA if append else 0),
+                                disposition=_OPEN_ALWAYS)
     try:
-        named = os.lstat(path)
-    except FileNotFoundError:
-        named = None
-    except OSError as exc:
-        raise _refuse("A private file cannot be opened (missing or a symlink)") from exc
-    if named is not None and (_is_link(named) or not stat.S_ISREG(named.st_mode)):
-        raise _refuse("A private file must be a regular file")
-    flags = os.O_WRONLY | os.O_CREAT | _NOINHERIT | _BINARY | (os.O_APPEND if append else os.O_TRUNC)
-    return os.fdopen(os.open(path, flags, FILE_MODE), "ab" if append else "wb")
+        if not append:
+            _truncate(handle)
+        flags = os.O_WRONLY | (os.O_APPEND if append else 0) | getattr(os, "O_BINARY", 0)
+        stream = os.fdopen(_descriptor(handle, flags), "ab" if append else "wb")
+    except BaseException:
+        _close(handle)
+        raise
+    if created:
+        _adopt_security(final)
+    return stream
 
 
 def write_private_file(directory, name, data):
     """Create a new file exclusively, flush it and its folder. Existing files are never replaced."""
     directory = require_private_directory(directory)
-    if os.sep in name or name in {"", ".", ".."}:
-        raise _refuse("Invalid private file name")
+    name = _checked_name(name)
     target = directory / name
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOINHERIT | _BINARY)
+    handle = _open_handle(target, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
+        _write_all(handle, data)
+        _flush(handle)
     except BaseException:
-        os.close(fd)
+        _close(handle)
         try:
-            os.unlink(target)
+            os.unlink(_native(target))
         except OSError:
             pass
         raise
-    os.close(fd)
-    fsync_directory(directory)
+    _close(handle)
+    _adopt_security(target)
     return target
 
 
 def open_child_folder(folder, name, *, create=False, mode=DIRECTORY_MODE, sync=True):
     """Open a folder inside the folder, creating it private when asked."""
-    path = _path(folder, name)
-    if create:
+    name = _checked_name(name)
+    _verified(folder)
+    path = _folder_path(folder, name)
+    if create and not os.path.isdir(_native(path)):
         try:
-            path.mkdir(mode=mode)
+            os.mkdir(_native(path))
         except FileExistsError:
             pass
-    info = os.lstat(path)
-    if _is_link(info) or not stat.S_ISDIR(info.st_mode):
-        raise _refuse("A private directory must be a real directory, not a symlink")
-    return Folder(path)
+        _adopt_security(path)
+    handle, final, index = _open_folder(path)
+    _close(handle)
+    return Folder(path, final, index)
 
 
 def make_folder_path(path, *, mode=DIRECTORY_MODE, parents=False):
-    """Make the folder at ``path`` when it is missing, with the mode the caller asked for and no other step."""
-    Path(path).mkdir(mode=mode, parents=parents, exist_ok=True)
+    """Make the folder at ``path`` when it is missing, with no other step."""
+    path = Path(path)
+    if os.path.isdir(_native(path)):
+        return
+    _make_folders(path, parents=parents)
 
 
 def make_folder(folder, name, *, mode=DIRECTORY_MODE):
     """Make a folder inside the folder, refusing an existing name."""
-    _path(folder, name).mkdir(mode=mode)
+    name = _checked_name(name)
+    _verified(folder)
+    os.mkdir(_native(_folder_path(folder, name)))
 
 
 def remove_folder(folder, name, *, missing_ok=False):
     """Remove an empty folder inside the folder."""
+    name = _checked_name(name)
+    _verified(folder)
     try:
-        _path(folder, name).rmdir()
+        os.rmdir(_native(_folder_path(folder, name)))
     except FileNotFoundError:
         if not missing_ok:
             raise
@@ -399,40 +965,129 @@ def remove_folder(folder, name, *, missing_ok=False):
 
 def remove_tree(folder, name, *, ignore_errors=False):
     """Remove a folder inside the folder with everything it holds; the folder itself is not removed."""
-    shutil.rmtree(_path(folder, name), ignore_errors=ignore_errors)
+    name = _checked_name(name)
+    _verified(folder)
+    shutil.rmtree(_native(_folder_path(folder, name)), ignore_errors=ignore_errors)
 
 
 def open_entry(folder, name, flags, *, mode=FILE_MODE):
     """Open a name inside the folder with the caller's own flags, refusing a final link or junction."""
-    path = _path(folder, name)
+    name = _checked_name(name)
+    _verified(folder)
+    handle = _open_handle(_folder_path(folder, name), access=_access_for(flags),
+                          disposition=_disposition_for(flags))
     try:
-        named = os.lstat(path)
-    except FileNotFoundError:
-        named = None
-    if named is not None and _is_link(named):
-        raise _refuse("A private file must be a real file, not a symlink")
-    return os.open(path, flags | _NOINHERIT | _BINARY, mode)
+        if _handle_index(handle)[2] & REPARSE_POINT:
+            raise _refuse("A private file must be a real file, not a symlink")
+        final = _handle_path(handle)
+        if not _inside_folder(folder, name, final):
+            raise _refuse("The file that was opened is not the file that was asked for")
+        if flags & os.O_TRUNC:
+            _truncate(handle)
+        return _descriptor(handle, flags & ~os.O_TRUNC)
+    except BaseException:
+        _close(handle)
+        raise
 
 
 def rename_entry(folder, source, target):
     """Give the name ``source`` in the folder the new name ``target``; an existing target is replaced."""
-    os.replace(_path(folder, source), _path(folder, target))
+    source = _checked_name(source)
+    target = _checked_name(target)
+    _verified(folder)
+    _retry_rename(_folder_path(folder, source), _folder_path(folder, target), replace=True)
 
 
 def rename_entry_exclusive(folder, source, target, *, target_folder=None):
-    """Give ``source`` in ``folder`` the new name ``target`` in ``target_folder``; an existing target is refused.
-
-    Windows never replaces an existing name when it renames, so the first version needs nothing beyond ``os.rename``.
-    """
+    """Give ``source`` in ``folder`` the new name ``target`` in ``target_folder``; an existing target is refused."""
+    source = _checked_name(source)
+    target = _checked_name(target)
+    _verified(folder)
     target_folder = folder if target_folder is None else target_folder
-    os.rename(_path(folder, source), _path(target_folder, target))
+    if target_folder is not folder:
+        _verified(target_folder)
+    _retry_rename(_folder_path(folder, source), _folder_path(target_folder, target), replace=False)
 
 
 def link_entry(folder, source, target, *, target_folder=None, follow_symlinks=False):
     """Make ``source`` in ``folder`` appear under the name ``target`` in ``target_folder``.
 
-    The target folder is ``folder`` itself unless another one is given. An existing target is refused.
-    ``follow_symlinks`` is accepted so the shapes match; the first Windows version links the entry it is given.
+    A hard link names the file itself, so there is no link to follow; ``follow_symlinks`` is accepted so the shapes match
+    and changes nothing here. An existing target is refused.
     """
+    source = _checked_name(source)
+    target = _checked_name(target)
+    _verified(folder)
     target_folder = folder if target_folder is None else target_folder
-    os.link(_path(folder, source), _path(target_folder, target))
+    if target_folder is not folder:
+        _verified(target_folder)
+    os.link(_native(_folder_path(folder, source)), _native(_folder_path(target_folder, target)))
+
+
+# ------------------------------------------------------------------------------------------------------- the tools
+
+def _access_for(flags):
+    if flags & os.O_RDWR:
+        return _GENERIC_READ | _GENERIC_WRITE
+    if flags & os.O_WRONLY:
+        return _GENERIC_WRITE
+    return _GENERIC_READ
+
+
+def _disposition_for(flags):
+    if flags & os.O_CREAT:
+        if flags & os.O_EXCL:
+            return _CREATE_NEW
+        return _CREATE_ALWAYS if flags & os.O_TRUNC else _OPEN_ALWAYS
+    return _OPEN_EXISTING
+
+
+def _write_all(handle, data):
+    kernel32, _ = _api()
+    buffer = bytes(data)
+    offset = 0
+    while offset < len(buffer):
+        written = wintypes.DWORD(0)
+        if not kernel32.WriteFile(handle, buffer[offset:], len(buffer) - offset, ctypes.byref(written), None):
+            raise _error("a private file")
+        if not written.value:
+            raise OSError("The file accepted no data")
+        offset += written.value
+
+
+def _read_all(handle, limit):
+    kernel32, _ = _api()
+    buffer = ctypes.create_string_buffer(max(1, int(limit)))
+    read = wintypes.DWORD(0)
+    if not kernel32.ReadFile(handle, buffer, len(buffer), ctypes.byref(read), None):
+        raise _error("a private file")
+    return buffer.raw[:read.value]
+
+
+def _flush(handle):
+    """Flush a file's written bytes to the disk through its own handle."""
+    if not _api()[0].FlushFileBuffers(handle):
+        raise _error("a private file")
+
+
+def _truncate(handle):
+    if not _api()[0].SetEndOfFile(handle):
+        raise _error("a private file")
+
+
+def _retry_rename(source, target, *, replace):
+    """Rename, waiting a moment while another program holds the target open or has just asked to delete it."""
+    wait = REPLACE_FIRST_WAIT
+    for attempt in range(REPLACE_RETRIES + 1):
+        try:
+            if replace:
+                os.replace(_native(source), _native(target))
+            else:
+                os.rename(_native(source), _native(target))
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in (_ERROR_ACCESS_DENIED, _ERROR_SHARING_VIOLATION,
+                                                        _ERROR_DELETE_PENDING) or attempt == REPLACE_RETRIES:
+                raise
+            time.sleep(wait)
+            wait = min(wait * 1.5, 0.5)

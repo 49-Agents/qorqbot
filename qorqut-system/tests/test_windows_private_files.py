@@ -241,7 +241,8 @@ class AccessRules(WindowsTestCase):
         self.assertIn(helpers.user_sid(), allowed)
         self.assertNotIn(helpers.EVERYONE_SID, allowed)
         self.assertLessEqual(allowed, {helpers.user_sid(), helpers.SYSTEM_SID, helpers.ADMINISTRATORS_SID})
-        self.assertEqual(private_files.read_private_file(shared / "token"), b"secret")
+        # The folder above it still lets everyone in; the file's own list is what was set right.
+        self.assertEqual(private_files.read_private_file(shared / "token", directory_check=False), b"secret")
 
     def test_a_folder_the_layer_makes_private_is_private_wherever_it_lies(self):
         outside = Path(tempfile.mkdtemp(prefix="qorqut-elsewhere-"))
