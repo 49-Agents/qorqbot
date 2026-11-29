@@ -9,8 +9,8 @@ environments (every interpreter runs ``-I -B``), and contacts no service or prov
 
 * the manifest components equal the receipt's ``source_components`` and own each wheel's source directory, commit and tree;
 * the receipt carries the wheels and environments of the extensions it selected (``content``, ``paper``, ``fastmail``,
-  ``google_calendar``) and none of an extension it did not: a standard preparation has the host environment only, with no email
-  engine, Fastmail package or Google Calendar package;
+  ``google_calendar``, ``google``) and none of an extension it did not: a standard preparation has the host environment only
+  (with the email engine every installation carries), with no Fastmail package, Google Calendar package or Google package;
 * every receipt wheel exists under ``wheels/`` with the recorded SHA-256, name and version;
 * in each environment the receipt lists (its owned ``bin/python``), every first-party distribution is one of the receipt's
   wheels, was installed from that exact local wheel file (a missing wheel, another file, a VCS/directory/URL origin or an
@@ -44,9 +44,9 @@ exec(compile(Path(_spec.origin).read_bytes(), _spec.origin, "exec"), _snapshot._
 PROBE = Path(__file__).with_name("installed_host_probe.py")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 # The wheels every preparation builds, and the ones added by each selected extension (prepare-local.py's receipt keys).
-BASE_WHEELS = ("qorqut-agentic", "qorqut-operations", "qorqut-context", "document-history", "host")
+BASE_WHEELS = ("qorqut-agentic", "qorqut-operations", "qorqut-context", "document-history", "email-engine", "host")
 SELECTED_WHEELS = {"paper": ("paper-service", "qorqut-paper"), "content": ("content-library", "qorqut-content"),
-                   "fastmail": ("email-engine", "qorqut-fastmail"), "google_calendar": ("qorqut-google-calendar",),
+                   "fastmail": ("qorqut-fastmail",), "google_calendar": ("qorqut-google-calendar",), "google": ("qorqut-google",),
                    "treg": ("qorqut-treg",), "openrouter": ("qorqut-openrouter",)}
 BASE_ENVIRONMENTS = ("venv",)
 # The environments a selected extension adds (the host environment always holds the extension bridges).

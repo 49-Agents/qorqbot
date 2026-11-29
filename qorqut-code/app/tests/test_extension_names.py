@@ -53,6 +53,7 @@ class ExtensionNamesTest(unittest.TestCase):
         factories = self.tool.shipped_factories()
         self.assertIn("qorqut_telegram.extension:create", factories)
         self.assertIn("qorqut_whatsapp.extension:create", factories)
+        self.assertIn("qorqut_google.extension:create", factories)
         # Telegram's own tables are composed from this checkout's package, in a process of its own.
         telegram = [name for name in self.core if name.startswith("telegram_")]
         self.assertIn("telegram_events", telegram)

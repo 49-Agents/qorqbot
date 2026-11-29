@@ -261,7 +261,7 @@ class ConnectionsTest(KeyedCase):
         runtime = SimpleNamespace(selection=SimpleNamespace(extensions=()), database=self.database,
                                   extension_registry=self.start())
         today = connectors.view(runtime)
-        self.assertEqual([item["id"] for item in today["connectors"]], ["openrouter", "treg", "whatsapp"])
+        self.assertEqual([item["id"] for item in today["connectors"]], ["openrouter", "treg", "whatsapp", "google"])
         self.assertEqual(today, connectors.view(SimpleNamespace(selection=SimpleNamespace(extensions=()))))
         # A folder named like one of today's extensions whose manifest cannot be read leaves today's card.
         broken = self.downloaded / "treg"
@@ -283,7 +283,7 @@ class ConnectionsTest(KeyedCase):
         self.assertEqual(runtime.extension_registry.get("treg").refused_findings, ())
         items = connectors.view(runtime)["connectors"]
         self.assertEqual([(item["id"], item["kind"]) for item in items],
-                         [("openrouter", "extension"), ("whatsapp", "extension"), ("keyed", "contract"),
+                         [("openrouter", "extension"), ("whatsapp", "extension"), ("google", "extension"), ("keyed", "contract"),
                           ("treg", "contract")])
 
     def test_actions_are_checked_for_their_shape(self):

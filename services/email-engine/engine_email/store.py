@@ -143,6 +143,14 @@ class Store:
                     computed_at TEXT NOT NULL, PRIMARY KEY(mailbox, message_id));
                 CREATE TABLE IF NOT EXISTS correlation_cursor (
                     mailbox TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS arrivals (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    address TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT, sender TEXT NOT NULL,
+                    subject TEXT NOT NULL, received_at TEXT, recorded_at TEXT NOT NULL,
+                    UNIQUE(account_id, message_id));
+                CREATE INDEX IF NOT EXISTS arrivals_recorded ON arrivals(recorded_at);
+                CREATE TABLE IF NOT EXISTS arrival_cursors (
+                    account_id TEXT PRIMARY KEY, cursor TEXT NOT NULL, updated_at TEXT NOT NULL);
             """)
             # Never reinterpret a saved approval when an owner changes transport.
             # This additive column preserves every legacy payload and wire digest.
@@ -581,6 +589,60 @@ class Store:
         return {"request_id": row["request_id"], "account_id": payload.get("account_id"),
             "digest": row["digest"], "action": row["action"], "state": row["state"],
             "updated_at": row["updated_at"], "result": json.loads(row["result"])}
+
+    def bound_account_id(self):
+        """The pinned Fastmail account id, read from the ledger without any provider call."""
+        with self.connect() as db:
+            row = db.execute("SELECT account_id FROM provider_binding WHERE singleton=1").fetchone()
+            return row[0] if row else None
+
+    # -- New-mail arrivals (see arrivals.py); never a body, never a credential --
+
+    ARRIVAL_SENDER_LIMIT = 320
+    ARRIVAL_SUBJECT_LIMIT = 998
+
+    def arrival_cursor(self, account_id):
+        with self.connect() as db:
+            row = db.execute("SELECT cursor FROM arrival_cursors WHERE account_id=?", (account_id,)).fetchone()
+            return row[0] if row else None
+
+    def record_arrivals(self, account_id, kind, address, cursor, items, *, recorded_at=None):
+        """Store this pass's items and the account's new cursor in ONE transaction.
+
+        A crash can therefore never advance the cursor without the items (lost mail) or keep items without the cursor.
+        Duplicates (same account and message id) are ignored. Returns the number of new rows."""
+        stamp = recorded_at or now()
+        inserted = 0
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for item in items:
+                done = db.execute(
+                    "INSERT OR IGNORE INTO arrivals(account_id,kind,address,message_id,thread_id,sender,subject,"
+                    "received_at,recorded_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (account_id, kind, address, item["message_id"], item.get("thread_id"),
+                        item["sender"][:self.ARRIVAL_SENDER_LIMIT], item["subject"][:self.ARRIVAL_SUBJECT_LIMIT],
+                        item.get("received_at"), stamp))
+                inserted += done.rowcount
+            db.execute("INSERT INTO arrival_cursors(account_id,cursor,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(account_id) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at",
+                (account_id, cursor, stamp))
+        return inserted
+
+    def forget_arrival_cursor(self, account_id):
+        with self.connect() as db:
+            return db.execute("DELETE FROM arrival_cursors WHERE account_id=?", (account_id,)).rowcount > 0
+
+    def arrivals_after(self, after, limit):
+        """Oldest first. ``latest`` is the highest sequence ever issued, so pruning never moves it backwards."""
+        with self.connect() as db:
+            rows = db.execute("SELECT seq,account_id,kind,address,message_id,thread_id,sender,subject,received_at "
+                "FROM arrivals WHERE seq>? ORDER BY seq LIMIT ?", (after, limit)).fetchall()
+            latest = db.execute("SELECT seq FROM sqlite_sequence WHERE name='arrivals'").fetchone()
+        return {"items": [dict(row) for row in rows], "latest": latest[0] if latest else 0}
+
+    def prune_arrivals(self, older_than):
+        with self.connect() as db:
+            return db.execute("DELETE FROM arrivals WHERE recorded_at<?", (older_than,)).rowcount
 
     def pending_sends(self, *, due_only=False, as_of=None):
         with self.connect() as db:
