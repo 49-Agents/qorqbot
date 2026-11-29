@@ -38,6 +38,12 @@ import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
+try:                                        # installed with the server: the layer is a package like any other
+    from qorqut_system import private_files
+except ImportError:                         # run from a checkout: the layer lives beside the server's packages
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "qorqut-system" / "src"))
+    from qorqut_system import private_files
+
 # Load the exact pure helper shipped in the host; no installed runtime is needed.
 _spec = importlib.util.spec_from_file_location("qorqut_source_snapshot", Path(__file__).resolve().parents[1] / "app/qorqut/source_snapshot.py")
 _snapshot = importlib.util.module_from_spec(_spec)
@@ -199,8 +205,10 @@ def extract(component, repository, root):
                             lexical_link_check(parts, member.linkname, name)
                             os.symlink(member.linkname, target)
                         else:
-                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                            with os.fdopen(os.open(target, flags, 0o755 if member.mode & 0o111 else 0o644), "wb") as handle:
+                            # Created through the layer: exclusive, and never through a link, on both systems.
+                            mode = 0o755 if member.mode & 0o111 else 0o644
+                            descriptor = private_files.create_file(parent, parts[-1], mode=mode)
+                            with os.fdopen(descriptor, "wb") as handle:
                                 shutil.copyfileobj(archive.extractfile(member), handle)
                     else:
                         raise ExportError(f"{name}: unsupported archive entry {member.name!r}")

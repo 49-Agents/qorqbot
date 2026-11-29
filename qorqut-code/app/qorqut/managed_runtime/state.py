@@ -93,7 +93,7 @@ def read_private(path, limit: int) -> bytes:
     path = Path(path)
     descriptor = private_files.open_read(path.parent, path.name)
     try:
-        info = os.fstat(descriptor)
+        info = private_files.stat_folder(descriptor)
         if not stat.S_ISREG(info.st_mode) or not private_files.is_mine(info) or not private_files.is_private(info):
             raise ValueError("not a private file")
         if info.st_size > limit:
