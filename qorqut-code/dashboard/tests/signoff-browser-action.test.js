@@ -41,6 +41,11 @@ test('a browser action chip wears the browser icon, says Browser and leaves othe
   assert.match(q.signoffIcon(request), /data-signoff-kind="request"/);
   assert.match(q.signoffIcon(review), /data-signoff-kind="approval"/);
   assert.deepEqual([question, request, review].map(q.label), ['Question · Sign in to Mercury', 'Request · Sign in to Mercury', 'Review · Sign in to Mercury']);
+  // A Delta proposal (its request key) wears the graduation cap; another request keeps the circle.
+  const delta = {...row, asks: 'request', title: 'Delta proposal 4: Shorter replies', request_key: 'agentic-delta-proposal:p1:1'};
+  assert.match(q.signoffIcon(delta), /data-signoff-kind="learning"/);
+  assert.ok(q.signoffIcon(delta).includes('M2 9l10-5 10 5-10 5L2 9Z'), 'the graduation cap');
+  assert.match(q.signoffIcon({...request, request_key: 'other:p1'}), /data-signoff-kind="request"/);
   assert.equal(q.askKind({asks: true}), 'question');
   assert.equal(q.askKind({input: {kind: 'request'}}), 'request');
   assert.equal(q.askKind({input: {kind: 'draft_review'}}), null);
