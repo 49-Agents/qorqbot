@@ -9,7 +9,7 @@ import types
 import unittest
 from unittest import mock
 
-from qorqut_system import channel, channel_unix, places
+from qorqut_system import channel, channel_unix, places, private_files
 from qorqut_system.errors import PathChanged, UnsafePath, UnsupportedSystem
 
 
@@ -194,6 +194,34 @@ class DirectoryChannel(unittest.TestCase):
                 channel.listen_in_directory(self.handle, "wrong-kind.sock")
         self.assertNotIsInstance(raised.exception, PathChanged)
         self.assertFalse((self.root / "wrong-kind.sock").exists())
+
+
+class DirectoryChannelThroughTheFolder(unittest.TestCase):
+    """The same three calls take the layer folder itself, which is the form the recovery administration passes."""
+
+    def setUp(self):
+        if sys.platform == "win32":
+            self.skipTest("a named pipe has no name inside a folder")
+        if not sys.platform.startswith("linux"):
+            self.skipTest("only Linux has the descriptor paths this needs")
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.folder = private_files.open_folder(self.root)
+        self.addCleanup(self.folder.close)
+
+    def test_a_listener_and_a_client_meet_inside_the_open_folder(self):
+        listener, identity = channel.listen_in_directory(self.folder, "control.sock", timeout=5)
+        self.addCleanup(listener.close)
+        connection = channel.connect_in_directory(self.folder, "control.sock", timeout=5)
+        self.addCleanup(connection.close)
+        accepted, _address = listener.accept()
+        self.addCleanup(accepted.close)
+        connection.sendall(b"hello\n")
+        self.assertEqual(accepted.recv(64), b"hello\n")
+        self.assertEqual(stat.S_IMODE((self.root / "control.sock").stat().st_mode), 0o600)
+        listener.close()
+        channel.remove_in_directory(self.folder, "control.sock", identity)
+        self.assertFalse((self.root / "control.sock").exists())
 
 
 @unittest.skipIf(sys.platform.startswith("linux") or sys.platform == "win32",
