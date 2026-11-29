@@ -409,34 +409,39 @@
 .sg-browser-foot .sg-browser-error { flex-basis:100%; margin:0; color:var(--danger); font-size:12px; }
 .sg-browser-foot [hidden] { display:none; }
 
-/* Attachments: the files, tables and records a Signoff's text links to, shown under the text. Each has its own capped scroll. */
-.sg-attachments:not([hidden]) { display:flex; flex-direction:column; gap:12px; margin:0 0 16px; }
+/* Attachments: the files, tables and records a Signoff's text links to, as a row of filled pills under the text. A pill opens
+   its attachment as a cover over the right pane. `button.sg-attachment-pill:not(.btn)` outranks Focus's general bordered-button
+   rule (app.css `.agfocus button:not(.btn)`). */
+.sg-attachments:not([hidden]) { display:flex; flex-direction:column; gap:8px; margin:0 0 16px; }
 .sg-attachments-heading { margin:0; font-size:12px; font-weight:600; color:var(--fg-2); }
-.sg-attachment { border:1px solid var(--line); border-radius:8px; outline:none; transition:box-shadow .3s, border-color .3s; scroll-margin-top:12px; }
-.sg-attachment-flash { border-color:var(--fg-2); box-shadow:0 0 0 3px var(--hover); }
-.sg-attachment-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 10px; border-bottom:1px solid var(--line); }
-.sg-attachment-names { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; min-width:0; overflow-wrap:anywhere; }
-.sg-attachment-title { font-size:13px; font-weight:600; }
-.sg-attachment-kind, .sg-attachment-sub { font-size:11px; color:var(--fg-2); }
-.sg-attachment-open { flex:none; }
-.sg-attachment-head .sg-attachment-full-toggle { flex:none; display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; min-height:30px; padding:0; margin-left:auto; border:0; border-radius:6px; background:none; color:var(--fg-2); }
-.sg-attachment-head .sg-attachment-full-toggle:hover { background:var(--hover); color:var(--fg); }
-/* View in full (js/signoff-attachments.js): the attachment covers its pane; only the body and the minimize button remain. */
-.sg-attachment.sg-attachment-full { position:fixed; z-index:60; display:flex; flex-direction:column; box-sizing:border-box; margin:0; border:0; border-radius:0; background:var(--bg); box-shadow:none; }
-.sg-attachment.sg-attachment-full > .sg-attachment-head { position:absolute; top:8px; right:12px; z-index:1; padding:0; border:0; }
-.sg-attachment.sg-attachment-full > .sg-attachment-head > :not(.sg-attachment-full-toggle) { display:none; }
-.sg-attachment.sg-attachment-full .sg-attachment-full-toggle { background:color-mix(in srgb, var(--fg) 9%, var(--bg)); }
-.sg-attachment.sg-attachment-full > .sg-attachment-body { flex:1; min-height:0; max-height:none; padding:16px 52px 16px 20px; }
-.sg-attachment.sg-attachment-full > .sg-attachment-body-pdf { padding:0; }
-.sg-attachment.sg-attachment-full .sg-attachment-pdf { height:100%; min-height:0; }
-.sg-attachment-body { max-height:480px; overflow:auto; padding:10px 12px; }
+.sg-attachment-pills { display:flex; flex-wrap:wrap; gap:6px; }
+.sg-attachments button.sg-attachment-pill:not(.btn) { display:inline-flex; align-items:center; gap:7px; height:30px; min-height:30px; max-width:100%; margin:0; padding:0 12px 0 10px;
+  border:0; border-radius:999px; background:color-mix(in srgb, var(--fg) 7%, transparent); color:var(--fg); font:500 12.5px/1 var(--sans); cursor:pointer; transform:none; box-sizing:border-box; }
+.sg-attachments button.sg-attachment-pill:not(.btn):hover { background:color-mix(in srgb, var(--fg) 11%, transparent); color:var(--fg); transform:none; }
+.sg-attachment-pill-icon { flex:none; display:inline-flex; color:var(--fg-2); }
+.sg-attachment-pill-icon svg { width:14px; height:14px; }
+.sg-attachment-pill-name { min-width:0; max-width:230px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sg-attachment-pill-kind { flex:none; color:var(--fg-2); font-size:11px; font-weight:400; }
+
+/* The open attachment covers the whole right pane (placed by signoff-attachments.js): its names, Open and minimize on top,
+   its body below with its own scroll. */
+.sg-attachment.sg-attachment-full { position:fixed; z-index:60; display:flex; flex-direction:column; box-sizing:border-box; margin:0; background:var(--bg); outline:none; }
+.sg-attachment-full > .sg-attachment-head { flex:none; display:flex; align-items:center; gap:8px; min-width:0; margin:0; padding:8px 12px 8px 20px; border-bottom:1px solid var(--line); }
+.sg-attachment-names { flex:1; display:flex; align-items:baseline; gap:6px; min-width:0; overflow:hidden; white-space:nowrap; }
+.sg-attachment-title { min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:13px; font-weight:600; }
+.sg-attachment-kind { flex:none; font-size:11px; color:var(--fg-2); }
+.sg-attachment-sub { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:11px; color:var(--fg-2); }
+.sg-attachment-full .sg-attachment-open { flex:none; }
+.sg-attachment-full button.sg-attachment-min:not(.btn) { flex:none; display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; min-height:30px; padding:0;
+  border:0; border-radius:6px; background:color-mix(in srgb, var(--fg) 9%, var(--bg)); color:var(--fg-2); transform:none; }
+.sg-attachment-full button.sg-attachment-min:not(.btn):hover { background:var(--hover); color:var(--fg); transform:none; }
+.sg-attachment-full > .sg-attachment-body { flex:1; min-height:0; overflow:auto; padding:16px 20px; }
+.sg-attachment-full > .sg-attachment-body.sg-attachment-body-pdf { overflow:hidden; padding:0; }
 .sg-attachment-body > .sg-notice { margin:0 0 6px; }
 .sg-attachment-body > :last-child { margin-bottom:0; }
 .sg-attachment-text { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .sg-attachment-image { display:block; max-width:100%; height:auto; }
-/* A PDF in the browser's own viewer: a tall page window with the viewer's own scrolling, zoom and search. */
-.sg-attachment-body.sg-attachment-body-pdf { max-height:none; overflow:hidden; padding:0; }
-.sg-attachment-pdf { display:block; width:100%; height:min(78vh, 900px); min-height:360px; border:0; background:var(--bg); }
+.sg-attachment-pdf { display:block; width:100%; height:100%; border:0; background:var(--bg); }
 .sg-attachment-table { max-width:100%; overflow-x:auto; margin:0 0 6px; }
 .sg-attachment-table table { border-collapse:collapse; font-size:12px; }
 .sg-attachment-table th, .sg-attachment-table td { padding:3px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; overflow-wrap:anywhere; }
