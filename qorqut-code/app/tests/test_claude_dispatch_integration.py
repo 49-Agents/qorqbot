@@ -29,11 +29,13 @@ from qorqut_system import processes
 
 class ClaudeDispatchIntegration(unittest.TestCase):
     def test_claim_execute_checkpoint_and_usage_with_real_store(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            state = root / 'state'
-            with mock.patch.dict('os.environ', {'XDG_STATE_HOME': str(state)}):
-                self.exercise(root, state)
+        # The cleanup list runs newest first, so the store closes before the folder it lives in is removed.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        state = root / 'state'
+        with mock.patch.dict('os.environ', {'XDG_STATE_HOME': str(state)}):
+            self.exercise(root, state)
 
     def exercise(self, root, state):
         database = Database(root / 'operations.sqlite3', assembly=host_assembly(ChangeFeed())).initialize_target()

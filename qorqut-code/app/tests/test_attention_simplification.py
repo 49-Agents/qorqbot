@@ -1,5 +1,5 @@
 """Attention work stays scoped; membership mutations return durable small receipts."""
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -93,8 +93,9 @@ class AttentionTests(unittest.TestCase):
         def render(*_):
             # This is a separate connection to the same real SQLite database.
             # Before the fix, the reminder claim still held its writer lock.
-            with sqlite3.connect(path, timeout=.05) as other:
+            with closing(sqlite3.connect(path, timeout=.05)) as other:
                 other.execute("INSERT INTO independent_write VALUES ('unblocked')")
+                other.commit()
             return 'Current task reminder'
         self.delivery._text = render
 

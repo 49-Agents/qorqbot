@@ -4,7 +4,7 @@ A fake tmux server (an injected runner) and fake processes (a ``Machine`` stand-
 is a real folder with a small real SQLite store. Nothing here starts a process or touches a real tmux server. The same tool was also
 rehearsed against real tmux, Claude Code and Codex (see the package report).
 """
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import hashlib
 import io
 import json
@@ -175,7 +175,7 @@ class Installation(unittest.TestCase):
 
     # -- the installation ----------------------------------------------------------------------------------------------
     def build_database(self):
-        with sqlite3.connect(self.paths.database) as db:
+        with closing(sqlite3.connect(self.paths.database)) as db:
             db.executescript('''
                 CREATE TABLE agent_profiles(agent_id TEXT PRIMARY KEY, name TEXT, status TEXT, profile_json TEXT);
                 CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT, binding_json TEXT, generation INTEGER,
@@ -185,6 +185,7 @@ class Installation(unittest.TestCase):
                            (agent_id, name, 'active', json.dumps({'runtime': runtime})))
                 db.execute('INSERT INTO native_session_owners VALUES(?,?,?,?,?)',
                            (agent_id, conversation, json.dumps({'runtime': bound}), 1, 'running'))
+            db.commit()
 
     def make_workspace(self, agent):
         from qorqut.composition.locations import agent_workspace_of

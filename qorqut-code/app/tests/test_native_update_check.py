@@ -147,7 +147,7 @@ def load_updater(path=UPDATER):
 
 def judged_before(db, schema_target):
     """The updater's store judgment before the record existed, line for line."""
-    with sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True) as connection:
+    with closing(sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True)) as connection:
         observed = connection.execute("SELECT name, version, digest FROM target_identity WHERE id='target'").fetchone()
     if list(observed or ()) != schema_target:
         raise ValueError('The existing database does not match the update’s supported schema')

@@ -1,6 +1,7 @@
 """WhatsApp setup without a terminal: the dormant state, linking, finishing by itself after the scan, the tool's access rule,
 the owner routes. A fake helper process and a fake connector client stand in for WhatsApp; nothing contacts it."""
 import asyncio
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -144,9 +145,10 @@ class Base(unittest.TestCase):
 
     def link_phone(self):
         data = self.data()
-        with sqlite3.connect(data / "session.sqlite3") as connection:
+        with closing(sqlite3.connect(data / "session.sqlite3")) as connection:
             connection.execute("CREATE TABLE IF NOT EXISTS whatsmeow_device (jid TEXT PRIMARY KEY)")
             connection.execute("INSERT OR IGNORE INTO whatsmeow_device VALUES ('device')")
+            connection.commit()
 
     def binding_value(self):
         path = binding.root_binding(self.root)
