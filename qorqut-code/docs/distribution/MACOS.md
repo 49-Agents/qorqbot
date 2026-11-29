@@ -135,6 +135,13 @@ and agent-browser, so the app needs nothing installed on the Mac.
   Details and Show Log actions. The log is shown only then.
 - Links to the dashboard's own pages open new app windows; other links open in
   the default browser. **View > Open in Browser** shows the dashboard there.
+- Only the dashboard gets web permissions (notifications, clipboard), and of
+  media only the microphone, for voice input; never the camera or the screen. The
+  signed app carries the `com.apple.security.device.audio-input` entitlement and
+  a microphone purpose string: macOS asks once, and a refusal is changed in
+  **System Settings > Privacy & Security > Microphone**. Without the entitlement
+  a hardened-runtime app gets a silent microphone and no prompt (Qorqbot
+  1.6.0 and 1.6.1, the first signed releases).
 - The app log is `~/Qorqbot/launcher.log`; the server log stays in
   `instance/logs/application.log`.
 

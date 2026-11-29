@@ -4,10 +4,11 @@
 // Lifecycle: the app being open means Qorqbot is running. Closing the window
 // hides it (Dock icon reopens it); Quit (Cmd+Q) stops the local server first.
 
-const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, session, shell } = require('electron');
 const path = require('node:path');
 const { Engine } = require('./engine');
 const { runsFromTemporaryPlace } = require('./placement');
+const { installPermissionHandlers } = require('./permissions');
 
 const STATUS_PAGE = path.join(__dirname, 'ui', 'status.html');
 const HELP_PAGE = path.join(__dirname, 'ui', 'help.html');
@@ -433,6 +434,8 @@ if (!app.requestSingleInstanceLock()) {
       copyright: 'Copyright 49 Agents LLC. PolyForm Noncommercial License 1.0.0.',
     });
     app.on('web-contents-created', (_event, contents) => guardNavigation(contents));
+    // Only the dashboard gets web permissions; of media, only the microphone (voice input).
+    installPermissionHandlers(session.defaultSession, serverOrigin);
     createMainWindow();
     rebuildMenu();
     boot();
