@@ -38,6 +38,7 @@ from pathlib import Path
 import uvicorn
 
 from qorqut.agentic.installation import initialize_installation, prepare_installation
+from qorqut.bootstrap.preparation import MINIMUM_CLAUDE_VERSION
 from qorqut.bootstrap.initialize import COMPONENT_SOURCES, seed_instance
 from qorqut.extensions import NO_EXTENSIONS
 from qorqut.instance_paths import InstancePaths
@@ -119,7 +120,9 @@ class ServerFirstStartTest(unittest.TestCase):
     timeout = 600
 
     def setUp(self):
-        self.workspace = Path(tempfile.mkdtemp(prefix="qorqut-first-start-"))
+        # Resolved: a temporary folder under /var is a link to /private/var on Mac, and the export
+        # check rightly refuses a linked component.
+        self.workspace = Path(tempfile.mkdtemp(prefix="qorqut-first-start-")).resolve()
         self.addCleanup(lambda: shutil.rmtree(self.workspace, ignore_errors=True))
 
     def free_port(self) -> int:
@@ -189,7 +192,10 @@ class ServerFirstStartTest(unittest.TestCase):
                     actor = app.state.authentication.installation_owner(connection=uow.connection)[0]
                 context, _ = app.state.http_api.context(AuthenticatedPrincipal(actor))
                 profile, _ = runtime.managed_launch.agent(context, AGENT)
-                runtime.managed_launch.prepare(profile.agent_id)
+                # A runner has no Claude or Codex installed; name the version a service's own
+                # `--claude-version` would name, built from the baseline this build supports.
+                runtime.managed_launch.prepare(profile.agent_id, versions={
+                    "claude-code": ".".join(map(str, MINIMUM_CLAUDE_VERSION))})
                 prepared["ok"] = True
             except BaseException as error:               # reported, never swallowed
                 prepared["error"] = traceback.format_exc()
