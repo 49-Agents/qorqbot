@@ -273,6 +273,22 @@ class AccessRules(WindowsTestCase):
         self.assertEqual(private_files.owner_of(info), helpers.user_sid())
         self.assertEqual(private_files.ownership_of(info)[0], helpers.user_sid())
 
+    def test_a_file_others_may_read_is_still_writable_by_nobody_else(self):
+        private_files.write_private_file(self.path, "token", b"secret")
+        self.assertTrue(private_files.is_owner_only_writable(private_files.stat_entry(self.folder, "token")))
+        helpers.allow_everyone_read(self.path / "token")
+        info = private_files.stat_entry(self.folder, "token")
+        self.assertFalse(private_files.is_private(info))
+        self.assertTrue(private_files.is_owner_only_writable(info))
+
+    def test_a_file_another_account_may_write_is_not_writable_by_nobody_else(self):
+        private_files.write_private_file(self.path, "token", b"secret")
+        helpers.set_access(self.path / "token", "D:P(A;;GR;;;" + helpers.EVERYONE_SID + ")(A;;FW;;;" + helpers.EVERYONE_SID + ")")
+        info = private_files.stat_entry(self.folder, "token")
+        self.assertFalse(private_files.is_owner_only_writable(info))
+        # A plain stat carries no access list at all, so it proves nothing about who may write either.
+        self.assertFalse(private_files.is_owner_only_writable((self.path / "token").stat()))
+
 
 class Flushing(WindowsTestCase):
     """A folder has no flush of its own on Windows; a file is flushed through its own handle."""

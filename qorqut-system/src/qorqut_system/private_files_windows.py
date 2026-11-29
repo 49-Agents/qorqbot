@@ -13,7 +13,8 @@ open a device instead of a file.
 **It judges privacy by the file's own access rules.** A folder or file is private when this user owns it and its access
 list names nobody but this user, the system account and the administrators group, which is how Windows itself sets up a
 user's application data folder. "Set private" writes that list as a protected list, so the rules of the folder above no
-longer reach the file.
+longer reach the file. A list that could not be read in full is never taken as private, as this user's alone or as
+writable by nobody else: an answer nothing proves is the answer that refuses.
 
 **It retries a replacement.** Another program may hold a file open for a moment, and Windows refuses to rename over or
 remove a file that is open without delete sharing. A replacement writes beside the file, flushes it, and retries the
@@ -35,6 +36,7 @@ from pathlib import Path
 import secrets
 import shutil
 import stat
+import struct
 import time
 
 from .errors import PrivateFileError
@@ -53,9 +55,17 @@ ADMINISTRATORS_SID = "S-1-5-32-544"
 
 _GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_GENERIC_ALL = 0x10000000
+_MAXIMUM_ALLOWED = 0x02000000
 _READ_CONTROL = 0x00020000
 _FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_WRITE_DATA = 0x00000002
 _FILE_APPEND_DATA = 0x00000004
+_FILE_WRITE_EA = 0x00000010
+_FILE_WRITE_ATTRIBUTES = 0x00000100
+_DELETE = 0x00010000
+_WRITE_DAC = 0x00040000
+_WRITE_OWNER = 0x00080000
 _FILE_SHARE_ALL = 0x00000007                # read, write and delete: a holder never deadlocks a replacement
 _OPEN_EXISTING = 3
 _CREATE_NEW = 1
@@ -85,6 +95,20 @@ _SDDL_REVISION_1 = 1
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER_CLASS = 1
 _ACL_SIZE_INFORMATION = 2
+
+# The access entries the notes below read exactly: the simple allow and deny forms, and their object forms, whose
+# identifier follows the object type names instead of lying where the simple form has it.
+_ALLOWED_ACE = 0
+_DENIED_ACE = 1
+_ALLOWED_OBJECT_ACE = 5
+_DENIED_OBJECT_ACE = 6
+_OBJECT_TYPE_PRESENT = 0x1
+_INHERITED_OBJECT_TYPE_PRESENT = 0x2
+
+# Every right that lets its holder write, delete or change the rules of a file; these are what "writable by others"
+# means. Read and execute rights are not among them, so an entry that only lets others read stays harmless.
+_WRITE_ACCESS = (_FILE_WRITE_DATA | _FILE_APPEND_DATA | _FILE_WRITE_EA | _FILE_WRITE_ATTRIBUTES | _DELETE
+                 | _WRITE_DAC | _WRITE_OWNER | _GENERIC_WRITE | _GENERIC_ALL | _MAXIMUM_ALLOWED)
 
 # The names Windows reads as a device instead of a file, whatever extension follows them.
 _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
@@ -491,10 +515,39 @@ def _sid_text(sid):
         _free(text)
 
 
+def _ace(pointer):
+    """One access entry of a file's list: the identifier it names, its rights, and whether it grants them.
+
+    Only the simple allow and deny forms and their object forms are read exactly, each with the identifier at the
+    place its own form puts it. Any other form, or one too short for its own form, raises: the note that holds it is
+    then incomplete instead of guessed at. A deny entry grants nothing, so it never makes a file less private.
+    """
+    ace_type, _flags, size = struct.unpack("<BBH", ctypes.string_at(pointer, 4))
+    if ace_type in (_ALLOWED_ACE, _DENIED_ACE):
+        offset = 8
+    elif ace_type in (_ALLOWED_OBJECT_ACE, _DENIED_OBJECT_ACE):
+        object_flags, = struct.unpack("<I", ctypes.string_at(pointer + 8, 4))
+        offset = 12
+        if object_flags & _OBJECT_TYPE_PRESENT:
+            offset += 16
+        if object_flags & _INHERITED_OBJECT_TYPE_PRESENT:
+            offset += 16
+    else:
+        raise ValueError("an access entry of a type this version does not parse")
+    if size < offset + 8:
+        raise ValueError("an access entry does not hold the identifier its form asks for")
+    mask, = struct.unpack("<I", ctypes.string_at(pointer + 4, 4))
+    grants = ace_type in (_ALLOWED_ACE, _ALLOWED_OBJECT_ACE)
+    return _sid_text(ctypes.c_void_p(pointer + offset)), mask, grants
+
+
 def _security_of(*, path=None, handle=None):
     """A file's owner and its access list, as the file's own security settings hold them.
 
-    ``None`` means the settings could not be read at all, which does not mean that nobody may read the file.
+    ``None`` means the settings could not be read at all, which does not mean that nobody may read the file. The note
+    also says whether the list is null (everyone, full access) or empty (nobody), and whether every entry was read
+    exactly: an entry that could not be read is not proof that nobody else may write, so the checks below refuse
+    instead of trusting it.
     """
     advapi32 = _api()[1]
     owner, group, dacl, sacl, descriptor = (ctypes.c_void_p() for _ in range(5))
@@ -514,32 +567,36 @@ def _security_of(*, path=None, handle=None):
         protected = False
         if advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
             protected = bool(control.value & _SE_DACL_PROTECTED)
-        entries = []
+        entries, complete = [], True
         if dacl.value:
             size = _ACL_SIZE()
-            if advapi32.GetAclInformation(dacl, ctypes.byref(size), ctypes.sizeof(size), _ACL_SIZE_INFORMATION):
+            if not advapi32.GetAclInformation(dacl, ctypes.byref(size), ctypes.sizeof(size), _ACL_SIZE_INFORMATION):
+                complete = False
+            else:
                 for position in range(size.AceCount):
                     ace = ctypes.c_void_p()
                     if not advapi32.GetAce(dacl, position, ctypes.byref(ace)):
+                        complete = False
                         continue
-                    header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
-                    allowed = ctypes.cast(ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
-                    sid = ctypes.c_void_p(ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset)
                     try:
-                        entries.append((_sid_text(sid), int(allowed.Mask), int(header.AceType)))
-                    except OSError:
-                        continue
-        return {"owner": _sid_text(owner) if owner.value else None, "protected": protected, "entries": entries}
+                        entries.append(_ace(ace.value))
+                    except (OSError, ValueError):
+                        complete = False
+        return {"owner": _sid_text(owner) if owner.value else None, "protected": protected,
+                "null": not dacl.value, "complete": complete, "entries": entries}
     finally:
         _free(descriptor)
 
 
 def _security_private(security):
-    """Whether an access list names nobody but this user, the system account and the administrators."""
-    if not security or not security["entries"]:
+    """Whether an access list names nobody but this user, the system account and the administrators.
+
+    A list that could not be read in full is not private, and neither is a null one that lets everyone in; an empty one
+    lets nobody in and stays private. Only allow entries grant, so a deny entry never makes a file less private."""
+    if not security or not security["complete"] or security["null"]:
         return False
     allowed = {_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID}
-    return all(sid in allowed for sid, _mask, _type in security["entries"])
+    return all(sid in allowed for sid, _mask, grants in security["entries"] if grants)
 
 
 class _Noted:
@@ -911,25 +968,36 @@ def sync_folder(folder):
 def is_mine(info):
     """Whether the stat names a file this user owns.
 
-    A stat of this layer carries the file's own access rules, so the owner is known. A stat taken elsewhere holds no
-    owner at all on this system, and is accepted as before: the folder itself was checked when it was opened."""
+    A stat of this layer carries the file's own owner, so the owner is known. A stat taken elsewhere holds no owner at
+    all on this system, and is refused rather than trusted: pass ``stat_folder`` or ``stat_entry`` instead."""
     security = _security_of_stat(info)
-    if security is None:
-        return True
-    return security["owner"] == _user_sid()
+    return bool(security) and security["owner"] == _user_sid()
 
 
 def is_private(info):
-    """Whether a file's own access rules name nobody but this user, the system account and the administrators."""
-    security = _security_of_stat(info)
-    if security is None:
-        return not _is_link(info)
-    return _security_private(security)
+    """Whether a file's own access rules name nobody but this user, the system account and the administrators.
+
+    A plain stat carries no access rules and no link's rules are read, so both answer no."""
+    return _security_private(_security_of_stat(info))
 
 
 def is_private_and_mine(info):
     """Whether a file is owned by this user and holds no access outside it."""
     return is_private(info) and is_mine(info)
+
+
+def is_owner_only_writable(info):
+    """Whether a file belongs to this user and nobody else may write it.
+
+    Read access for other accounts is allowed, as on Unix. The rights that count are write, modify, delete, change the
+    rules and full control, which are what an access entry may grant; a deny entry never grants anything. A list that
+    could not be read in full, and a null list that lets everyone in, are not proof that nobody else may write."""
+    security = _security_of_stat(info)
+    if not security or not security["complete"] or security["null"] or security["owner"] != _user_sid():
+        return False
+    allowed = {_user_sid(), SYSTEM_SID, ADMINISTRATORS_SID}
+    return all(sid in allowed or not mask & _WRITE_ACCESS
+               for sid, mask, grants in security["entries"] if grants)
 
 
 def ownership_of(info):

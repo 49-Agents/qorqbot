@@ -256,6 +256,13 @@ def is_private_and_mine(info):
     return is_private(info) and is_mine(info)
 
 
+def is_owner_only_writable(info):
+    """Whether a file belongs to this user and nobody else may write it.
+
+    Group and other read or execute access stays allowed, as it always was for the instance lifetime lock file."""
+    return is_mine(info) and not info.st_mode & 0o022
+
+
 def ownership_of(info):
     """The user and group numbers that own the file a stat describes, for a record kept about it."""
     return info.st_uid, info.st_gid
