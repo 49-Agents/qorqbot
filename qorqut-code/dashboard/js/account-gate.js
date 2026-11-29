@@ -2,7 +2,7 @@
 // The local server talks to the account service and keeps the token (qorqut/account.py); this page never sees it.
 // Where sign-in is required there is no way past this screen: when the service cannot be reached the owner can only
 // try again. Opened from Settings on an installation that does not require it, the card can be cancelled.
-// Also paints the one-line "new version" notice from the same /root/account read, checked again every six hours.
+// Also shows the "new version" pop-up from the same /root/account read, checked again every six hours.
 // `accountGate.updateMessage` and `accountGate.licenseMessage` are pure (tested with node --test).
 const accountGate = (() => {
   const LICENSE_URL = 'https://qorqbot.com/license/';
@@ -44,22 +44,25 @@ const accountGate = (() => {
     return {status: 'unknown', text: work
       ? `Commercial license free until ${free || 'January 1, 2027'}. Paid status not known yet.` : 'Paid status not known yet.'};
   }
+  // The new-version notice is an ordinary pop-up (core.js notify), like every other notification: it stays until
+  // Later, Download or its close button. Later and Download keep it away for this browser session; the close button only
+  // until the page is next loaded. The six-hourly recheck never shows the same version twice on one page.
+  // The Qorqbot mark in white (css/brand/qorqbot-mark.svg with the colours swapped): a white body, its eyes and mustache
+  // in the pop-up's own background colour.
+  const UPDATE_ICON = '<svg viewBox="26 32 110 110" aria-hidden="true"><path fill="#fff" d="M31 86 C31 60 52 37 79 37 C106 36 129 59 130 86 C131 113 109 136 81 136 C54 137 31 115 31 86 Z"/>'
+    + '<g style="fill:var(--elevated,#161616)" transform="rotate(-22 80 86)"><path transform="translate(90 73) rotate(-12)" d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/><path transform="translate(116.5 72) rotate(-12)" d="M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z"/></g>'
+    + '<g style="fill:var(--elevated,#161616)" transform="translate(5 0) rotate(-22 80 86)"><path transform="translate(91 103) scale(.65) translate(-91 -103)" d="M91 101 C86 96 82 97 75 101 C64 107 54 103 53 90 C46 108 58 120 73 115 C82 113 88 108 91 105 C95 108 101 113 109 114 C123 117 134 106 127 89 C126 102 117 106 107 101 C100 97 96 96 91 101 Z"/></g></svg>';
+  let shownUpdate = null;
   function paintUpdate(view) {
-    document.querySelector('.update-notice')?.remove();
     const notice = updateMessage(view);
     let dismissed = null;
     try { dismissed = sessionStorage.getItem(UPDATE_DISMISSED); } catch (_) { /* Shown again next time. */ }
-    if (!notice || dismissed === notice.version) return;
-    const bar = document.createElement('div');
-    bar.className = 'setup-notice update-notice'; bar.setAttribute('role', 'status');
-    bar.innerHTML = `<span>${esc(notice.text)}</span>
-      <a href="${esc(notice.url)}" target="_blank" rel="noopener noreferrer">${esc(notice.action)}</a>
-      <button type="button" class="setup-notice-close" aria-label="Dismiss">×</button>`;
-    bar.querySelector('.setup-notice-close').onclick = () => {
-      try { sessionStorage.setItem(UPDATE_DISMISSED, notice.version); } catch (_) { /* Still closes for this page. */ }
-      bar.remove();
-    };
-    document.body.prepend(bar);
+    if (!notice || dismissed === notice.version || shownUpdate === notice.version) return;
+    shownUpdate = notice.version;
+    const later = () => { try { sessionStorage.setItem(UPDATE_DISMISSED, notice.version); } catch (_) { /* Still closes for this page. */ } };
+    notify({text: notice.text, sub: 'New version', icon: UPDATE_ICON, actions: [
+      {label: 'Later', run: later},
+      {label: notice.action, run: () => { later(); window.open(notice.url, '_blank', 'noopener,noreferrer'); }}]});
   }
 
   async function read() { return coreData(await api('/root/account')); }

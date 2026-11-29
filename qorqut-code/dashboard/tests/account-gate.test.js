@@ -15,6 +15,23 @@ test('nothing is announced without a newer release', () => {
   assert.strictEqual(gate.updateMessage(null), null);
 });
 
+test('a newer release is an ordinary pop-up, shown once per page and not again after Later', () => {
+  const notes = [], store = new Map(), opened = [];
+  global.notify = n => notes.push(n);
+  global.sessionStorage = {getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v)};
+  global.window = {open: (...args) => opened.push(args)};
+  try {
+    const release = {update: {version: '9.9.1', url: 'https://qorqbot.com/downloads/'}};
+    gate.paintUpdate(release); gate.paintUpdate(release);
+    assert.strictEqual(notes.length, 1);
+    assert.strictEqual(notes[0].text, 'Qorqbot 9.9.1 is available.');
+    assert.deepStrictEqual(notes[0].actions.map(a => a.label), ['Later', 'Download']);
+    notes[0].actions[1].run();
+    assert.deepStrictEqual(opened, [['https://qorqbot.com/downloads/', '_blank', 'noopener,noreferrer']]);
+    assert.strictEqual(store.get('qorqbot:update-notice-dismissed'), '9.9.1');
+  } finally { delete global.notify; delete global.sessionStorage; delete global.window; }
+});
+
 test('the license and privacy links point at the website pages', () => {
   assert.strictEqual(gate.LICENSE_URL, 'https://qorqbot.com/license/');
   assert.strictEqual(gate.PRIVACY_URL, 'https://qorqbot.com/privacy/');
