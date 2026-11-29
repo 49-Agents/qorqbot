@@ -54,7 +54,7 @@ def require_same_device(*directories) -> None:
         raise _unsupported(error) from error
 
 
-def anonymous_file(dir_fd: int, *, read: bool = False):
+def anonymous_file(dir_fd, *, read: bool = False):
     """A new file, mode 0600, that will be published into ``dir_fd``."""
     try:
         return _publication.anonymous_file(dir_fd, read=read)
@@ -62,7 +62,7 @@ def anonymous_file(dir_fd: int, *, read: bool = False):
         raise _unsupported(error) from error
 
 
-def publish(pending, dir_fd: int, name: str) -> None:
+def publish(pending, dir_fd, name: str) -> None:
     """Give a fully written and synced file its name in ``dir_fd``; FileExistsError if the name already exists."""
     try:
         _publication.publish(pending, dir_fd, name)

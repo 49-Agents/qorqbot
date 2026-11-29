@@ -19,6 +19,7 @@ import stat
 import sys
 
 from .errors import UnsafePath, UnsupportedSystem
+from .private_files_unix import _descriptor
 
 RENAME_EXCL = 0x00000004
 _staging: dict = {}
@@ -102,8 +103,9 @@ class Pending:
         self.fd, self.staging_fd, self.staged, self.published = fd, staging_fd, staged, False
 
 
-def anonymous_file(dir_fd: int, *, read: bool = False) -> Pending:
-    """A new file, mode 0600, that will be published into ``dir_fd``."""
+def anonymous_file(dir_fd, *, read: bool = False) -> Pending:
+    """A new file, mode 0600, that will be published into the folder: a ``Folder`` or its descriptor."""
+    dir_fd = _descriptor(dir_fd)
     access = (os.O_RDWR if read else os.O_WRONLY) | os.O_CLOEXEC
     if sys.platform.startswith("linux") and hasattr(os, "O_TMPFILE"):
         return Pending(os.open(".", access | os.O_TMPFILE, 0o600, dir_fd=dir_fd))
@@ -118,8 +120,11 @@ def anonymous_file(dir_fd: int, *, read: bool = False) -> Pending:
     return Pending(fd, staging, name)
 
 
-def publish(pending: Pending, dir_fd: int, name: str) -> None:
-    """Give a fully written and synced file its name in ``dir_fd``; FileExistsError if the name already exists."""
+def publish(pending: Pending, dir_fd, name: str) -> None:
+    """Give a fully written and synced file its name in the folder; FileExistsError if the name already exists.
+
+    The folder is a ``Folder`` or its descriptor, as everywhere else in the layer."""
+    dir_fd = _descriptor(dir_fd)
     if pending.published:
         raise OSError(errno.EINVAL, "File already published")
     import ctypes

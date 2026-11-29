@@ -132,7 +132,7 @@ def _probe(parent):
     """Exercise the exact publication primitives in an isolated owned directory."""
     directory = Path(tempfile.mkdtemp(prefix='.layout-probe-', dir=parent))
     private_files.set_private(directory, mode=0o700)
-    fd = private_files.open_folder(directory).descriptor
+    fd = private_files.open_folder(directory)
     try:
         from qorqut import posix_files
         pending = posix_files.anonymous_file(fd, read=True)
@@ -184,7 +184,7 @@ def _probe(parent):
                 except FileNotFoundError:
                     pass
     finally:
-        os.close(fd)
+        fd.close()
         private_files.remove_folder(Path(directory).parent, Path(directory).name)
         fsync_directory(parent)
     if os.path.lexists(directory):
