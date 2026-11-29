@@ -20,6 +20,7 @@ from ctypes import wintypes
 import hashlib
 import os
 import socket
+import threading
 import time
 
 from .errors import UnsupportedSystem
@@ -36,6 +37,7 @@ _ERROR_PIPE_CONNECTED = 535
 _ERROR_PIPE_NOT_CONNECTED = 233
 _ERROR_SEM_TIMEOUT = 121
 _ERROR_IO_PENDING = 997
+_ERROR_OPERATION_ABORTED = 995
 _WAIT_OBJECT_0 = 0
 _WAIT_TIMEOUT = 258
 _INFINITE = 0xFFFFFFFF
@@ -276,12 +278,22 @@ class _Connection:
 
 
 class _Listener:
-    """A listening pipe: ``accept()`` gives the next connection, ``settimeout`` and ``close`` as a socket has them."""
+    """A listening pipe: ``accept()`` gives the next connection, ``settimeout`` and ``close`` as a socket has them.
+
+    One thread waits for a client at a time, and the thread that started the wait owns its overlapped operation and the
+    event beside it: nobody else frees them. ``close`` only records that the channel is closing and asks the wait to
+    stop, so a wait and a close may run at the same time without either using something the other has freed.
+    """
+
+    # How long close() waits for a running wait to report that its operation has ended before the pipe is closed.
+    CLOSE_WAIT_SECONDS = 2.0
 
     def __init__(self, path, backlog):
         self.path, self._backlog, self._handle, self._timeout = path, backlog, None, None
-        self._pending = None
-        self._waiting = False
+        self._lock = threading.Lock()             # guards _pending, _waiting, _closing and the handover of _handle
+        self._pending = None                      # (overlapped, event, done) of the wait that is running right now
+        self._waiting = False                     # a client is connected on this instance and accept() has not taken it
+        self._closing = False
         self._open(first=True)
 
     def _open(self, *, first=False):
@@ -307,7 +319,11 @@ class _Listener:
         self._timeout = seconds
 
     def _begin(self):
-        """Start waiting for the next client on the current instance; True when one is already connected."""
+        """Start waiting for the next client on the current instance; True when one is already connected.
+
+        Called under the lock. An operation that has to wait is recorded in ``_pending`` together with the event it will
+        signal and a ``done`` event the accept thread sets once it has freed both.
+        """
         kernel32, _ = _api()
         overlapped, event = _overlapped_with_event()
         if kernel32.ConnectNamedPipe(self._handle, ctypes.byref(overlapped)):
@@ -318,43 +334,76 @@ class _Listener:
             kernel32.CloseHandle(event)
             return True
         if error == _ERROR_IO_PENDING:
-            self._pending = (overlapped, event)
+            self._pending = (overlapped, event, threading.Event())
             return False
         kernel32.CloseHandle(event)
         raise ctypes.WinError(error)
 
-    def accept(self):
+    def _wait_for_client(self, pending, handle):
+        """Wait for the operation in ``pending``, then free it: only this thread touches its event and ``OVERLAPPED``."""
         kernel32, _ = _api()
-        if self._handle is None:
-            raise OSError("The channel is closed")
-        if not self._waiting and self._pending is None:
-            self._waiting = self._begin()
-        if not self._waiting:
-            _overlapped, event = self._pending
-            milliseconds = _INFINITE if self._timeout is None else max(1, int(self._timeout * 1000))
-            if kernel32.WaitForSingleObject(event, milliseconds) == _WAIT_TIMEOUT:
-                # The wait stays ready: the next call continues it, so a client is never lost to a timeout.
-                raise socket.timeout("no client came in time")
-            kernel32.CloseHandle(event)
+        overlapped, event, done = pending
+        milliseconds = _INFINITE if self._timeout is None else max(1, int(self._timeout * 1000))
+        result = kernel32.WaitForSingleObject(event, milliseconds)
+        if result == _WAIT_TIMEOUT:
+            # The wait stays ready: the next call continues it, so a client is never lost to a timeout.
+            raise socket.timeout("no client came in time")
+        if result != _WAIT_OBJECT_0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        transferred = wintypes.DWORD(0)
+        connected = kernel32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), True)
+        error = None if connected else ctypes.get_last_error()
+        kernel32.CloseHandle(event)                       # the operation is over, so its event goes with it
+        with self._lock:
             self._pending = None
-            self._waiting = True
-        handle, self._handle = self._handle, None
-        self._waiting = False
-        try:
-            self._open()                                 # ready for the next client
-        except OSError:
-            pass                                         # this connection is made; the next accept reports it
-        return _Connection(handle, self.path), str(self.path)
+            closing = self._closing
+            self._waiting = bool(connected) and not closing
+            done.set()
+        if closing or error == _ERROR_OPERATION_ABORTED:   # close() cancelled this wait: the answer a closed Unix socket gives
+            raise OSError("The channel is closed")
+        if not connected:
+            raise ctypes.WinError(error)
+
+    def accept(self):
+        with self._lock:
+            if self._closing or self._handle is None:
+                raise OSError("The channel is closed")
+            if not self._waiting and self._pending is None:
+                self._waiting = self._begin()
+            pending, handle = self._pending, self._handle
+        if pending is not None and not self._waiting:
+            self._wait_for_client(pending, handle)
+        with self._lock:
+            if self._closing or self._handle is None:
+                raise OSError("The channel is closed")
+            connection, self._handle = self._handle, None
+            self._waiting = False
+            try:
+                self._open()                              # ready for the next client
+            except OSError:
+                pass                                      # this connection is made; the next accept reports it
+        return _Connection(connection, self.path), str(self.path)
 
     def close(self):
+        """Stop listening: a wait that is running is cancelled, and then the pipe is closed.
+
+        The wait's event and overlapped structure are freed by the thread that started them, never here. A second close
+        does nothing.
+        """
         kernel32, _ = _api()
-        if self._pending is not None:
-            kernel32.CancelIoEx(self._handle, ctypes.byref(self._pending[0]))
-            kernel32.CloseHandle(self._pending[1])
-            self._pending = None
-        if self._handle is not None:
-            kernel32.CloseHandle(self._handle)
-            self._handle = None
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+            pending, handle = self._pending, self._handle
+            if pending is not None and handle is not None:
+                kernel32.CancelIoEx(handle, ctypes.byref(pending[0]))
+        if pending is not None:
+            pending[2].wait(self.CLOSE_WAIT_SECONDS)      # the waiting thread frees the operation and answers "closed"
+        with self._lock:
+            if self._handle is not None:
+                kernel32.CloseHandle(self._handle)
+                self._handle = None
 
 
 def listen(path, *, backlog=16, mode=CHANNEL_MODE, timeout=None):

@@ -12,6 +12,8 @@ from pathlib import Path
 import shutil
 import socket
 import tempfile
+import threading
+import time
 import unittest
 
 from qorqut_system import channel
@@ -129,6 +131,64 @@ class Pipes(unittest.TestCase):
         accepted, _address = listener.accept()
         self.addCleanup(accepted.close)
         self.assertEqual(accepted.recv(64), b"hello from the client\n")
+
+    # -- closing, also while another thread waits for a client ------------------------------------------------------------
+
+    def begin_wait(self, listener):
+        """Ask for a client in another thread and wait, with a bound, until that thread is really waiting."""
+        outcome = {}
+
+        def waiting():
+            try:
+                listener.accept()
+                outcome["result"] = "a connection"
+            except socket.timeout:
+                outcome["result"] = "a timeout"
+            except OSError:
+                outcome["result"] = "closed"
+        thread = threading.Thread(target=waiting, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while listener._pending is None and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(listener._pending, "the listener never began waiting for a client")
+        return thread, outcome
+
+    def test_closing_a_listener_that_waits_for_a_client_ends_that_wait_as_closed(self):
+        """A channel closed while another thread waits gives that thread the answer a closed Unix socket gives."""
+        listener = channel.listen(self.path, timeout=20)
+        thread, outcome = self.begin_wait(listener)
+        listener.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the waiting accept did not end after close")
+        self.assertEqual(outcome["result"], "closed")
+
+    def test_closing_a_listener_with_nothing_pending_works_and_a_second_close_does_nothing(self):
+        listener = channel.listen(self.path, timeout=20)
+        listener.close()
+        listener.close()                                    # the second close does nothing
+        with self.assertRaises(OSError):
+            listener.accept()                               # closed, as accept on a closed socket is
+
+    def test_the_name_is_free_again_after_a_close_that_ended_a_wait(self):
+        """The host closes its listener when it ends, so the next host on that path must be able to take the name."""
+        listener = channel.listen(self.path, timeout=20)
+        thread, _outcome = self.begin_wait(listener)
+        listener.close()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the waiting accept did not end after close")
+        again = channel.listen(self.path, timeout=20)        # it must be refused if anything of the pipe is still there
+        again.close()
+
+    def test_many_open_wait_close_rounds(self):
+        for round_number in range(10):
+            with self.subTest(round=round_number):
+                listener = channel.listen(self.path, timeout=20)
+                thread, outcome = self.begin_wait(listener)
+                listener.close()
+                thread.join(10)
+                self.assertFalse(thread.is_alive(), "a waiting accept did not end after close")
+                self.assertEqual(outcome["result"], "closed")
 
 
 if __name__ == "__main__":
