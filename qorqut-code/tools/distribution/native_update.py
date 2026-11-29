@@ -6,6 +6,7 @@ is no feed or automatic download. Schema-changing and extension-bearing updates
 require a qualified migration and are refused by this first updater.
 """
 import argparse
+from contextlib import closing
 import fcntl
 import hashlib
 import importlib.util
@@ -86,7 +87,7 @@ def require_supported_store(db, schema_target):
     instance's selection and the record, and its refusal restores the previous runtime. A new runtime whose check does
     not know that option refuses it, so a record is never admitted by a runtime that cannot read it. The payload
     ``schema_target`` equality, checked before this, still holds the core schema fixed."""
-    with sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True) as connection:
+    with closing(sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True)) as connection:
         observed = connection.execute("SELECT name, version, digest FROM target_identity WHERE id='target'").fetchone()
         recorded = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                                       (RECORD_TABLE,)).fetchone() is not None
