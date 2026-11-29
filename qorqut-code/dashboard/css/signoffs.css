@@ -384,30 +384,14 @@
 .sg-focus.sg-single .sg-toread:not([hidden]){margin-top:0}
 .sg-focus.sg-single .sg > section:not([hidden]) > h2{margin-top:0}
 .sg-focus.sg-single .sg-detail > .sg-detail-footer{margin-top:0}
-/* Browser action: the heading, the tab's line (its page label and Open browser), Chat's own tab card where there is no live view
-   (styled in chat-view.css), or a plain line when the tab is gone. */
+/* Browser action: the heading, the tab's live view, Chat's own tab card where there is no live view (styled in chat-view.css),
+   or a plain line when the tab is gone. */
 .sg-browser-heading { margin:0 0 6px; font-size:14px; font-weight:600; color:var(--fg); }
-.sg-browser-tab { display:flex; align-items:center; gap:10px; margin:0 0 14px; min-width:0; max-width:100%; }
+.sg-browser-tab { margin:0 0 14px; min-width:0; max-width:100%; }
 .sg-browser-tab button.gchat-tab-reference { max-width:100%; padding:7px 10px; font-size:12px; }
 .sg-browser-tab .sg-notice { margin:0; }
-.sg-browser-label { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; color:var(--fg-2); }
-.sg-browser-tab button.sg-browser-open { flex:none; height:30px; padding:0 14px; font-size:12px; }
-/* The live view's pop-up (signoffs.js openBrowserPopup), on the shared modal: large, the live view filling it, the page label
-   as its title and the note with the two answers at its foot. The picture keeps its shape and fits the space both ways. */
-/* Over everything, notices and toasts included (setup notices sit at 10060). */
-.overlay.sg-browser-overlay { z-index:10100; align-items:center; padding:3vh 3vw; }
-.modal.sg-browser-popup { display:flex; flex-direction:column; width:min(1280px, 94vw); height:88vh; max-height:100%; }
-.sg-browser-popup .mhead { flex:none; padding:12px 16px 10px; }
-.sg-browser-popup .mhead .mt { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.sg-browser-popup .mbody { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; max-height:none; padding:10px 16px; overflow:hidden; }
-.sg-browser-live { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
-.sg-browser-live > .aglive { flex:1 1 auto; min-height:0; padding:0; }
-.sg-browser-live .aglive-stage { flex:1 1 auto; min-height:0; }
-.sg-browser-live .aglive-screen { width:auto; height:auto; max-width:100%; max-height:100%; }
-.sg-browser-foot { flex:none; flex-wrap:wrap; padding:10px 16px 14px; }
-.sg-browser-foot textarea.sg-browser-note { flex:1 1 220px; min-width:0; height:36px; min-height:36px; padding:8px 12px; resize:none; box-sizing:border-box; font-size:13px; }
-.sg-browser-foot .sg-browser-error { flex-basis:100%; margin:0; color:var(--danger); font-size:12px; }
-.sg-browser-foot [hidden] { display:none; }
+.sg-browser-tab .agfocus-desktop-view { min-height:0; padding:0; }
+.sg-browser-tab .aglive-screen { max-width:100%; }
 
 /* Attachments: the files, tables and records a Signoff's text links to, as a row of filled pills under the text. A pill opens
    its attachment as a cover over the right pane. `button.sg-attachment-pill:not(.btn)` outranks Focus's general bordered-button
