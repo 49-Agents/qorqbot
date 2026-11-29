@@ -112,7 +112,7 @@ The owner edits everything locally, then clicks one **Send** button. There is no
 saved partial response, no automatic submission, and no per-question notification.
 Local edits survive polling and switching dashboard surfaces, but not a full
 browser reload. Until the whole submission succeeds, the Signoff and its linked
-work remain pending. Telegram replies are comments; reactions cannot answer it.
+work remain pending.
 
 After `state: answered`, read the complete `signoffs_get` evidence:
 `decision.schema_version: 2` and `decision.answers` in the original question
