@@ -91,6 +91,11 @@ def list_entries(folder):
     return os.listdir(folder if isinstance(folder, (str, os.PathLike)) else _descriptor(folder))
 
 
+def scan_folder(folder):
+    """The folder's entries as the system's own directory entries, for a walk that reads each entry's kind."""
+    return os.scandir(folder if isinstance(folder, (str, os.PathLike)) else _descriptor(folder))
+
+
 def walk_entries(folder):
     """The names in the folder one at a time, so a caller that stops at its own bound does not list the rest."""
     scanned = os.scandir(folder if isinstance(folder, (str, os.PathLike)) else _descriptor(folder))

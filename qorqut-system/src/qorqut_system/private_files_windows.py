@@ -313,6 +313,17 @@ class Folder:
         return f"Folder({str(self.path)!r})"
 
 
+def scan_folder(folder):
+    """The folder's entries as the system's own directory entries.
+
+    Windows lists a folder by its path, which the opened folder carries, so the entries are the same objects the Unix
+    half returns and a walk reads their kinds the same way."""
+    if isinstance(folder, Folder):
+        folder = _verified(folder)
+        return os.scandir(folder.path)
+    return os.scandir(folder)
+
+
 def duplicate_folder(folder):
     """The same folder a second time.
 
