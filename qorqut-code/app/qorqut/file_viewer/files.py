@@ -99,7 +99,7 @@ def open_directory(root, relative):
             child = _open(folder, name, _FOLDER)
             folder.close()
             folder = child
-        yield folder.descriptor
+        yield folder
     finally:
         folder.close()
 
