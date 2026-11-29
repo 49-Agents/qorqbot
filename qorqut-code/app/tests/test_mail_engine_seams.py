@@ -1,17 +1,20 @@
 """The mail-engine seams of the extension contract, and the Fastmail extension's arrival source."""
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
-from qorqut_fastmail.arrivals import NAME, RETRY_UNSUPPORTED_SECONDS, ArrivalSource
-from qorqut_fastmail.client import EngineClient
-from qorqut_fastmail.config import from_config
-from qorqut_fastmail.extension import Fastmail
-from qorqut_operations.contracts import DomainError
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "extensions" / "qorqut-fastmail"))
 
-from qorqut.extensions import BUILT_IN_MAIL_SOURCE, NO_EXTENSIONS, Extension, ExtensionSet, SourceHandler, SourceHandlers
+import httpx  # noqa: E402
+from qorqut_fastmail.arrivals import NAME, RETRY_UNSUPPORTED_SECONDS, ArrivalSource  # noqa: E402
+from qorqut_fastmail.client import EngineClient  # noqa: E402
+from qorqut_fastmail.config import from_config  # noqa: E402
+from qorqut_fastmail.extension import Fastmail  # noqa: E402
+from qorqut_operations.contracts import DomainError  # noqa: E402
+
+from qorqut.extensions import BUILT_IN_MAIL_SOURCE, NO_EXTENSIONS, Extension, ExtensionSet, SourceHandler, SourceHandlers  # noqa: E402
 
 ACCOUNT = {"kind": "gmail", "address": "me@example.com", "client_id": "c", "client_secret": "s", "refresh_token": "r"}
 
