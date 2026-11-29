@@ -152,21 +152,21 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
                         if info.st_size > MAX_FILE_BYTES or total + info.st_size > 96 * 1024 * 1024:
                             conflicts.append({'code': 'file_limit_exceeded', 'path': path})
                             continue
-                        child = private_files.open_read(parent, name)
+                        stream = private_files.open_read(parent, name)
                         try:
-                            opened = private_files.stat_folder(child)
+                            opened = private_files.stat_folder(stream)
                             if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                                 raise OSError('file changed during inspection')
                             chunks, count = [], 0
                             while True:
-                                chunk = os.read(child, min(65536, MAX_FILE_BYTES + 1 - count))
+                                chunk = os.read(stream, min(65536, MAX_FILE_BYTES + 1 - count))
                                 if not chunk:
                                     break
                                 chunks.append(chunk)
                                 count += len(chunk)
                                 if count > MAX_FILE_BYTES or total + count > 96 * 1024 * 1024:
                                     raise OSError('file exceeds inspection bound')
-                            finished = private_files.stat_folder(child)
+                            finished = private_files.stat_folder(stream)
                             if count != opened.st_size or (finished.st_size, finished.st_mtime_ns, finished.st_ctime_ns, finished.st_mode) != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_mode):
                                 raise OSError('file changed during inspection')
                             files[path] = b''.join(chunks)
@@ -176,7 +176,7 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
                                                   'bytes': count, 'mode': private_files.mode_of(opened, mask=0o7777)}
                             total += count
                         finally:
-                            child.close()
+                            os.close(stream)
                     else:
                         conflicts.append({'code': 'unsafe_authored_file', 'path': path})
                 except (OSError, ImportFailure) as exc:

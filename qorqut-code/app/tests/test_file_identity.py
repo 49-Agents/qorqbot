@@ -106,7 +106,7 @@ class AgenticDirectories(unittest.TestCase):
             self.assertNotEqual(live_dirs, self.saved_dirs)  # the old exact comparison failed here
             self.assertTrue(file_identity.tree_matches(self.saved_dirs, live_dirs, os.fstat(self.rootfd).st_dev))
             self.assertTrue(layout_files._root_matches(self.rootfd, self.root, self.saved_root))
-            os.close(layout_files._open_dir(self.rootfd, "packages/a/b", self.saved_dirs))
+            layout_files._open_dir(self.rootfd, "packages/a/b", self.saved_dirs).close()
 
     def test_a_replaced_directory_is_still_rejected_after_a_restart(self):
         # Keep the old directory alive so the replacement cannot reuse its inode.

@@ -237,7 +237,7 @@ def _probe_filesystems(paths, plan):
     try:
         _, encoded = layout_files._head_identity(rootfd)
     finally:
-        os.close(rootfd)
+        rootfd.close()
     head = base64.b64decode(encoded, validate=True)
     if head.startswith(b'ref: refs/heads/') and head.endswith(b'\n'):
         ref = os.fsdecode(head[5:-1])

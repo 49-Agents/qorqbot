@@ -284,7 +284,7 @@ class Capture:
             self._incomplete(path, 'unreadable')
             return
         finally:
-            fd.close()
+            os.close(fd)
         if PRIVATE_KEY.search(head):
             self._exclude(path, 'private_key')
             return
@@ -309,6 +309,6 @@ class Capture:
                 stored = self.git.write_blob(stdin=stream)
             _verify(parent, name, fd, before)
         finally:
-            fd.close()
+            os.close(fd)
         if stored != oid:
             raise Changed
