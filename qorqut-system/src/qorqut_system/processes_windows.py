@@ -542,9 +542,20 @@ def start_token(pid):
 
 
 def is_zombie(pid):
+    """Whether the process has ended but is still addressable through a handle.
+
+    Windows keeps a process object alive while a handle to it is open -- this layer's own job object holds one -- so an
+    ended process can still be opened and asked about, and was reported as running to every caller that checks
+    liveness. Its exit code answers the question instead: anything but ``STILL_ACTIVE`` means it has ended, as a child
+    that is not yet reaped reports on Unix. A process that is gone raises ``ProcessLookupError``, as it does there."""
     handle = _open_process(pid)
-    kernel32.CloseHandle(handle)
-    return False
+    try:
+        code = wintypes.DWORD(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            raise _last_error("Cannot read the process state")
+        return code.value != STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def pid_identity(pid):
