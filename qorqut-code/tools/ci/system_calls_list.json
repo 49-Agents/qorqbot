@@ -203,8 +203,7 @@
     },
     "qorqut-code/tools/export-source.py": {
       "link": 1,
-      "permission_bits": 2,
-      "safe_file_access": 1
+      "permission_bits": 2
     },
     "qorqut-code/tools/export-unified.py": {
       "permission_bits": 2
