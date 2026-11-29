@@ -113,14 +113,14 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
     total, seen = 0, 0
     if not root.is_absolute() or '..' in root.parts:
         return files, [{'code': 'unsafe_root', 'path': str(root)}]
-    descriptor = private_files.open_folder('/', follow_link=True).descriptor       # the filesystem root is never a link
+    descriptor = private_files.open_folder('/', follow_link=True)       # the filesystem root is never a link
     try:
         try:
             if area not in ('packages', 'roles', 'operations', 'overseer', 'plugins', 'user-preferences'):
                 raise OSError('invalid authored area')
             for part in (*root.parts[1:], area):
-                next_descriptor = private_files.open_child_folder(descriptor, part).descriptor
-                os.close(descriptor)
+                next_descriptor = private_files.open_child_folder(descriptor, part)
+                descriptor.close()
                 descriptor = next_descriptor
         except OSError as exc:
             return files, [{'code': 'unsafe_or_missing_area', 'path': area, 'reason': type(exc).__name__}]
@@ -143,18 +143,18 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
                         continue
                     info = private_files.stat_entry(parent, name)
                     if stat.S_ISDIR(info.st_mode):
-                        child = private_files.open_child_folder(parent, name).descriptor
+                        child = private_files.open_child_folder(parent, name)
                         try:
                             walk(child, path)
                         finally:
-                            os.close(child)
+                            child.close()
                     elif stat.S_ISREG(info.st_mode):
                         if info.st_size > MAX_FILE_BYTES or total + info.st_size > 96 * 1024 * 1024:
                             conflicts.append({'code': 'file_limit_exceeded', 'path': path})
                             continue
                         child = private_files.open_read(parent, name)
                         try:
-                            opened = os.fstat(child)
+                            opened = private_files.stat_folder(child)
                             if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                                 raise OSError('file changed during inspection')
                             chunks, count = [], 0
@@ -166,7 +166,7 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
                                 count += len(chunk)
                                 if count > MAX_FILE_BYTES or total + count > 96 * 1024 * 1024:
                                     raise OSError('file exceeds inspection bound')
-                            finished = os.fstat(child)
+                            finished = private_files.stat_folder(child)
                             if count != opened.st_size or (finished.st_size, finished.st_mtime_ns, finished.st_ctime_ns, finished.st_mode) != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_mode):
                                 raise OSError('file changed during inspection')
                             files[path] = b''.join(chunks)
@@ -176,14 +176,14 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
                                                   'bytes': count, 'mode': private_files.mode_of(opened, mask=0o7777)}
                             total += count
                         finally:
-                            os.close(child)
+                            child.close()
                     else:
                         conflicts.append({'code': 'unsafe_authored_file', 'path': path})
                 except (OSError, ImportFailure) as exc:
                     conflicts.append({'code': 'unsafe_authored_file', 'path': path, 'reason': type(exc).__name__})
         walk(descriptor, area)
     finally:
-        os.close(descriptor)
+        descriptor.close()
     return files, conflicts
 
 
@@ -200,12 +200,12 @@ def inspect_runtime(state_dir, root, instance_id):
     if not state_dir.is_absolute() or '..' in state_dir.parts:
         result['conflicts'].append({'code': 'unsafe_state_path', 'path': str(state_dir)})
         return result
-    directory = private_files.open_folder('/', follow_link=True).descriptor       # the filesystem root is never a link
+    directory = private_files.open_folder('/', follow_link=True)       # the filesystem root is never a link
     db = None
     try:
         for component in state_dir.parts[1:]:
-            next_directory = private_files.open_child_folder(directory, component).descriptor
-            os.close(directory)
+            next_directory = private_files.open_child_folder(directory, component)
+            directory.close()
             directory = next_directory
         def state(name):
             try:
@@ -276,7 +276,7 @@ def inspect_runtime(state_dir, root, instance_id):
     finally:
         if db is not None:
             os.close(db)
-        os.close(directory)
+        directory.close()
     return result
 
 
