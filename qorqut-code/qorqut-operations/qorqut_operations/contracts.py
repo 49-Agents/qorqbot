@@ -31,6 +31,20 @@ def new_id() -> str:
     return str(uuid4())
 
 
+def utc_time(value: Any) -> str:
+    """A time carrying its UTC offset, as UTC ISO text. Raises ``ValueError`` for anything else."""
+    text = value.strip() if isinstance(value, str) else ""
+    if not text or len(text) > 64:
+        raise ValueError("A run time must be a time with its UTC offset, for example 2026-12-01T09:00:00+03:00")
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("A run time must be a time with its UTC offset, for example 2026-12-01T09:00:00+03:00") from None
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("A run time must carry its UTC offset, for example 2026-12-01T09:00:00+03:00")
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def plain(value: Any) -> Any:
     """Make a fresh JSON value; reject values whose canonical meaning is unclear."""
     if is_dataclass(value) and not isinstance(value, type):
@@ -199,6 +213,8 @@ class InvocationOptions:
     review_project_id: str | None = None
     supersedes_signoff_id: str | None = None
     expected_superseded_status_revision: int | None = None
+    # The time this call runs, as UTC ISO text in the future. It waits as an approved Signoff; see the Signoff service.
+    run_at: str | None = None
     # Transport-internal read projection hint. It is deliberately absent from
     # public option schemas: callers select it through MCP response_detail.
     omit_work_briefing: bool = False
@@ -219,6 +235,11 @@ class InvocationOptions:
         for name in ("project_id", "review_project_id", "supersedes_signoff_id"):
             try:
                 _uuid(getattr(self, name), name)
+            except ValueError as exc:
+                raise DomainError("validation_error", str(exc)) from exc
+        if self.run_at is not None:
+            try:
+                object.__setattr__(self, "run_at", utc_time(self.run_at))
             except ValueError as exc:
                 raise DomainError("validation_error", str(exc)) from exc
 

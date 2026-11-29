@@ -8,9 +8,17 @@ WHERE signoff_id IS NULL AND state IN ('prepared','applying','failed')""",
     "CREATE INDEX resource_claims_application ON resource_claims(apply_id)",
     """CREATE INDEX signoffs_approved_queue ON signoffs(updated_sequence,id)
 WHERE state='approved'""",
+    # The worker's schedule reads and its two sweeps only look at rows that wait for a run time.
+    "CREATE INDEX signoffs_scheduled_run ON signoffs(run_at,state) WHERE run_at IS NOT NULL",
+    # A scheduled send's job is found from the proposal that filed it, and its deadline from the same row, without
+    # reading every proposal each time the queue looks for work.
+    """CREATE INDEX signoffs_scheduled_job ON signoffs(json_extract(execution_json,'$.job_id'),
+    json_extract(execution_json,'$.expire_at'))
+WHERE json_extract(execution_json,'$.job_id') IS NOT NULL""",
 )
 OBJECTS = frozenset({('index', 'apply_receipts_recovery'), ('index', 'resource_claims_application'),
-                     ('index', 'signoffs_approved_queue')})
+                     ('index', 'signoffs_approved_queue'), ('index', 'signoffs_scheduled_run'),
+                     ('index', 'signoffs_scheduled_job')})
 
 # The explicit state bound and both equality columns let SQLite prefer this
 # queue index over the unique signoff_id index, even without ANALYZE statistics

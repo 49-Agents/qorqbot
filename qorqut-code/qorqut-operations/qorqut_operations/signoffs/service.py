@@ -6,17 +6,20 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import base64
 from contextlib import nullcontext
+from datetime import timedelta
 import json
 from dataclasses import replace
 from threading import Event, RLock, Thread
 from time import monotonic
 
 from qorqut_operations.application.catalog import CatalogContribution
+from qorqut_operations.application.plans import PlanBuilder
 from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
+from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.project_lifecycle import owner_may_act
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationOptions, OperationResult,
-                                         canonical_bytes, canonical_hash, new_id, plain, utc_now)
+                                         canonical_bytes, canonical_hash, new_id, plain, utc_now, utc_time)
 from qorqut_operations.storage.assembly import AssemblyError, StorageContribution
 from qorqut_operations.storage.executor import application_claim
 from qorqut_operations.storage.locks import LockPaths
@@ -28,8 +31,9 @@ from .lookup import LOCATED, SignoffLookup
 from . import questions
 from .drafts import SCHEMA as DRAFT_SCHEMA, DraftReviews, is_draft, validate_values
 from .notes import SignoffNotes, eligible, note_required
-from .notifications import SignoffNotifications
+from .notifications import SignoffNotifications, instant, stamp
 from .ports import ABSENT, SignoffPorts, checked_narrowing
+from .schedule import SCHEDULE_STATES, SCHEDULE_WAITING, SCHEDULE_URGENT, schedule_view  # noqa: F401  (re-exported)
 from .rejection import Rejection
 from .reports import ReportTasks
 from .sources import SignoffSources
@@ -42,6 +46,10 @@ CONFLICTS = frozenset({"revision_conflict", "forbidden", "policy_denied", "inact
                        "operation_unavailable", "profile_conflict", "document_conflict",
                        "artifact_conflict"})
 FILE_RECOVERY_INTERVAL = 5.0
+# The owner's number: an approved proposal that is later than this after its run time is never applied.
+RUN_WINDOW = timedelta(minutes=10)
+# How many stale scheduled rows one sweep ends.
+SWEEP_LIMIT = 100
 PLATFORM_UNAVAILABLE = "Platform action domain is not installed"
 UUID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
 _UNSET = object()
@@ -53,7 +61,8 @@ SIGNOFF_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in ("signoffs_list", "signoffs_get", "signoffs_notes_list")),
     *(CatalogEntry(name, False, "records") for name in (
         "signoffs_comment", "signoffs_reject", "signoffs_input_create", "signoffs_input_cancel",
-        "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink")),
+        "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink",
+        "signoffs_cancel_scheduled")),
     *(CatalogEntry(name, False, "records", frozenset({"dashboard", "worker"}), True)
       for name in ("signoffs_review", "signoffs_retry_apply")),
 )
@@ -67,6 +76,18 @@ def storage_contribution() -> StorageContribution:
     contributes immutable draft versions here. These host-created tables must also exist in the composed target."""
     return StorageContribution("signoffs", {"signoff_draft_revisions": TableSpec(("signoff_id", "revision"), mutable=False, revision_column=None)},
                                schema=DRAFT_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
+
+
+def scheduled_job(row, plan):
+    """``execution_json`` of a scheduled proposal whose apply filed one background job: the wait is gone, the job's
+    deadline stays on the proposal so the queue and this worker agree on it. None for unscheduled work."""
+    if row["run_at"] is None:
+        return None
+    jobs = [change for change in plan.changes if change.resource.resource_type == "jobs"]
+    if len(jobs) != 1:
+        return None
+    return {"scheduled": True, "state": "queued", "job_id": jobs[0].resource.resource_id,
+            "run_at": row["run_at"], "expire_at": stamp(instant(row["run_at"]) + RUN_WINDOW)}
 
 
 class SignoffService:
@@ -139,12 +160,21 @@ class SignoffService:
                 **common, "responded": {"type": "boolean"}, "include_managed": {"type": "boolean"}, "category": {"enum": list(CATEGORIES)},
                 "execution_states": {"type": "array", "items": {"enum": list(self.ports.execution.execution_states)}, "uniqueItems": True},
                 "states": {"type": "array", "items": {"enum": list(STATES)}, "uniqueItems": True},
+                "scheduled": {"type": "boolean",
+                              "description": instruction_text('service-optional-only-proposals-that-carry-a-run-time')},
                 "proposer_principal_id": UUID_SCHEMA, "initiated_by_principal_id": UUID_SCHEMA,
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "cursor": {"type": "string", "maxLength": 4096},
                 "updated_after": {"oneOf": [{"const": 0}, {"type": "string", "maxLength": 4096}]} }},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._list_operation,
                 description=instruction_text('service-list-visible-proposals-in-the-selected-project-or')),
+            OperationDescriptor("signoffs_cancel_scheduled", {"type": "object",
+                "required": ["signoff_id"], "properties": {
+                    **common, "signoff_id": {"type": "string", "format": "uuid"},
+                    "note": {"type": "string", "maxLength": 8000}}},
+                **scopes, effect_kind="records", supports_signoff=False, locate_scope=self.lookup,
+                prepare=self._cancel_prepare, apply=self._cancel_apply,
+                description=instruction_text('service-cancel-work-that-waits-for-its-scheduled-time') + ' ' + LOCATED),
             *self.notes.descriptors(), *self.inputs.descriptors(), *self.sources.descriptors(), *self.rejection.descriptors())
 
     def contribution(self) -> CatalogContribution:
@@ -221,7 +251,7 @@ class SignoffService:
         keys = ("id", "review_project_id", "proposal_revision", "payload_hash", "status_revision",
                 "state", "operation_name", "operation_version", "proposer_principal_id", "proposer_agent_id",
                 "initiated_by_principal_id", "created_at", "updated_at", "updated_sequence",
-                "supersedes_id", "superseded_by_id")
+                "supersedes_id", "superseded_by_id", "run_at")
         value = {key: row[key] for key in keys}
         value["rejection_requires_message"] = note_required(self.app, uow, row)
         value["note_count"] = uow.connection.execute("SELECT count(*) FROM signoff_notes WHERE signoff_id=?", (row["id"],)).fetchone()[0]
@@ -254,6 +284,7 @@ class SignoffService:
             value["decision_state"] = "acknowledged"
         value["actionable"] = row["state"] == "pending" and not row["superseded_by_id"]
         value["execution_state"] = self.ports.execution.execution_state(row, uow)
+        value["schedule"] = schedule_view(row)
         if row["category"] == "platform_action":
             if self.ports.platform is ABSENT:
                 # Removing an optional integration must not make retained Signoffs,
@@ -352,7 +383,7 @@ class SignoffService:
         # Pending read-and-acknowledge requests inside ``counts["pending"]``: something to read, not a decision to make.
         to_read = uow.connection.execute(f"SELECT COUNT(*) FROM signoffs s WHERE {clause} AND s.state='pending' "
             f"AND s.superseded_by_id IS NULL AND {ACKNOWLEDGE_SQL}", params).fetchone()[0]
-        filters = {key: arguments[key] for key in ("states", "proposer_principal_id", "initiated_by_principal_id", "category", "execution_states", "responded", "include_managed") if key in arguments}
+        filters = {key: arguments[key] for key in ("states", "proposer_principal_id", "initiated_by_principal_id", "category", "execution_states", "responded", "include_managed", "scheduled") if key in arguments}
         if "states" in filters:
             filters["states"] = sorted(filters["states"])
             if filters["states"]:
@@ -362,6 +393,9 @@ class SignoffService:
             if name in filters:
                 clause += f" AND s.{name} = ?"
                 params.append(filters[name])
+        scheduled = filters.get("scheduled")
+        if scheduled is not None:
+            clause += " AND s.run_at IS " + ("NOT NULL" if scheduled else "NULL")
         binding = canonical_hash({"principal": context.principal_id, "project": context.project_id, "filters": filters})
         limit = arguments.get("limit", 50)
         high_water = uow.connection.execute("SELECT value FROM change_sequences WHERE name = 'signoffs'").fetchone()[0]
@@ -374,6 +408,15 @@ class SignoffService:
             clause += " AND s.updated_sequence > ?"
             params.append(position)
             order = "s.updated_sequence, s.id"
+        elif scheduled is not None:
+            # Scheduled work is read by its time, soonest first, whatever its state.
+            order = "s.run_at, s.id"
+            if arguments.get("cursor"):
+                position = self._position(arguments["cursor"], "scheduled", binding)
+                if not isinstance(position, list) or len(position) != 2 or not all(isinstance(x, str) for x in position):
+                    raise DomainError("validation_error", "Invalid scheduled cursor position")
+                clause += " AND (s.run_at, s.id) > (?, ?)"
+                params.extend(position)
         else:
             order = "CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id"
             if arguments.get("cursor"):
@@ -392,8 +435,9 @@ class SignoffService:
             updated_cursor = self._cursor("updated", binding, rows[-1]["updated_sequence"] if rows else position)
         elif rows and has_more:
             last = rows[-1]
-            next_cursor = self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
-                                                         last["created_at"], last["id"]])
+            next_cursor = (self._cursor("scheduled", binding, [last["run_at"], last["id"]]) if scheduled is not None
+                           else self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
+                                                                last["created_at"], last["id"]]))
         return {"review_scope": {"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"},
                 "review_project_id": context.project_id, "items": [self._dto(row, uow, detail=False) for row in rows],
                 "counts": counts, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more}
@@ -442,6 +486,11 @@ class SignoffService:
             self.ports.require("platform", PLATFORM_UNAVAILABLE).transition(row, updated, uow)
         if self.ports.focus is not ABSENT:
             self.ports.focus.release_signoff(row, updated, uow)
+        # Every ending of a scheduled item passes through here: one that did not run as planned is told at once.
+        if updated["run_at"] is not None:
+            schedule = schedule_view(updated)
+            if schedule["state"] in SCHEDULE_URGENT:
+                self.notifications.raise_ending(updated, schedule, uow)
         return updated
 
     def stage(self, context, descriptor, plan, options, uow):
@@ -484,7 +533,7 @@ class SignoffService:
             "proposal_revision": revision, "payload_hash": plan.payload_hash, "change_set": plan.canonical,
             "preview_json": plain(plan.preview), "expected_targets_json": plain(plan.expected_targets),
             "policy_binding_json": plain(plan.policy_binding), "affected_scope_json": plain(plan.affected_scope),
-            "state": "pending", "updated_sequence": uow.next_sequence("signoffs"),
+            "state": "pending", "run_at": options.run_at, "updated_sequence": uow.next_sequence("signoffs"),
             "supersedes_id": old["id"] if old else None, "created_at": self.clock(), "updated_at": self.clock()})
         if descriptor.name == "project_archive":
             self.inputs.attention(row["id"], {"notify": True, "urgent": True, "blocking": False,
@@ -500,6 +549,20 @@ class SignoffService:
         summary["review_scope"] = plain(plan.review_scope)
         summary["category"] = row["category"]
         return OperationResult(context.request_id, "signoff_required", signoff=summary)
+
+    def stage_allowed(self, context, descriptor, plan, options, uow):
+        """File a call policy allows now as an approved proposal that runs at its run time.
+
+        No owner decision is recorded; the proposal keeps the same exact change set, targets and binding an approval
+        would, so the one worker applies it through ``run_pending`` when its time comes.
+        """
+        staged = self.stage(context, descriptor, plan, options, uow)
+        identity = staged.signoff["id"]
+        row = uow.repository("signoffs", project_id=plan.review_project_id).get(identity, required=True)
+        ApplyReceipts(uow).create(plan, receipt_id=identity, signoff_id=identity)
+        row = self._update(row, {"state": "approved", "error_json": None,
+            "decision_json": {"kind": "approve", "by": None, "at": self.clock(), "allowed_by_policy": True}}, uow)
+        return OperationResult(context.request_id, "accepted", data={"signoff": self._dto(row, uow)})
 
     def _proposer_context(self, plan, uow):
         loader = getattr(self.app.policy, "context_for", None)
@@ -541,6 +604,10 @@ class SignoffService:
     def _binding_matches(row, proposal_revision, payload_hash):
         return row["proposal_revision"] == proposal_revision and row["payload_hash"] == payload_hash
 
+    def scheduled_time_passed(self, row):
+        """Whether this proposal's run time has already come, so an approval now would be too late."""
+        return row["run_at"] is not None and instant(row["run_at"]) <= instant(self.clock())
+
     @staticmethod
     def decision_text(decision, uow):
         if decision.get('message_id'):
@@ -576,6 +643,22 @@ class SignoffService:
                         or row["status_revision"] != expected_status_revision
                         or not self._binding_matches(row, proposal_revision, payload_hash)):
                     raise self._stale(context, row, uow, "This proposal changed; reload it before editing")
+                if "schedule" in changes:
+                    # The run time is outside the approved payload, so the engine changes it itself: the proposal's
+                    # bytes, revision and hash stay as they are, and the tool's own ``revise`` never sees it.
+                    if set(changes) != {"schedule"}:
+                        raise DomainError("validation_error", "Change the run time on its own")
+                    try:
+                        run_at = utc_time(changes["schedule"])
+                    except ValueError as exc:
+                        raise DomainError("validation_error", str(exc)) from None
+                    if instant(run_at) <= instant(self.clock()):
+                        raise DomainError("validation_error", "A run time must be in the future")
+                    row = self._update(row, {"run_at": run_at}, uow)
+                    self.notes.append(context, row, "Changed the scheduled run time.", uow)
+                    result = self._decision_result(context, row, uow)
+                    receipts.save(context.principal_id, namespace, "signoffs_amend", idempotency_key, input_hash, result)
+                    return result
                 descriptor = self.app.registry.get(row["operation_name"])
                 if not descriptor.revise or not changes or set(changes) - set(descriptor.editable_fields):
                     raise DomainError("validation_error", "These proposal fields cannot be edited")
@@ -661,6 +744,9 @@ class SignoffService:
                     required_state = "failed" if decision == "retry" else "pending"
                     if row["state"] != required_state or row["status_revision"] != expected_status_revision:
                         raise self._stale(context, row, uow, "Proposal state changed; read its current outcome")
+                    if decision == "approve" and self.scheduled_time_passed(row):
+                        raise self._stale(context, row, uow, "Its scheduled time has passed, so it cannot be approved; "
+                                          "comment a new time and ask the agent to propose it again")
                     if decision == "retry" and (not previous or previous["kind"] != "approve"
                                                   or not (row["error_json"] or {}).get("retryable")):
                         raise self._stale(context, row, uow, "This application cannot be safely retried")
@@ -700,6 +786,50 @@ class SignoffService:
             return result
         except DomainError as exc:
             return OperationResult.failure(exc, request_id=context.request_id)
+
+    def _cancel_target(self, context, arguments, uow):
+        """The waiting approved proposal this caller may cancel, and the error code naming who is cancelling."""
+        if arguments.get("scope") == "global":
+            context = replace(context, project_id=None, review_project_id=None)
+        context = self._context(context, uow)
+        self._review_selector(context, arguments)
+        row = self._row(context, arguments["signoff_id"], uow)
+        if row["run_at"] is None or row["state"] != "approved" or self.scheduled_time_passed(row):
+            raise self._stale(context, row, uow, "Only work still waiting for its scheduled time can be cancelled")
+        if context.principal_kind == "human":
+            self._context(context, uow, owner=True)
+            return context, row, "cancelled_by_owner"
+        if row["proposer_principal_id"] == context.principal_id:
+            return context, row, "cancelled_by_proposer"
+        if not context.delegation_assignment_id and is_coordinator(uow.connection, context.principal_id):
+            return context, row, "cancelled_by_coordinator"
+        raise DomainError("forbidden", "Only the owner, the proposing agent or the coordinator can cancel this work")
+
+    def _cancel_prepare(self, context, arguments, options, uow):
+        context, row, who = self._cancel_target(context, arguments, uow)
+        builder = PlanBuilder(context, "signoffs_cancel_scheduled", plain(arguments), "Cancel scheduled work",
+            namespace="project:" + context.project_id if context.project_id else "global",
+            affected_scope={"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"})
+        builder.record("signoffs", row["id"], row, {}, action="cancel")
+        return builder.build()
+
+    def _cancel_apply(self, context, plan, uow):
+        arguments = plain(plan.arguments)
+        context, row, who = self._cancel_target(context, arguments, uow)
+        note = (arguments.get("note") or "").strip()
+        if note:
+            self.notes.append(context, row, note, uow)
+        error = {"code": who, "message": {"cancelled_by_owner": "The owner cancelled this work before its time.",
+                                          "cancelled_by_proposer": "The proposing agent cancelled this work before its time.",
+                                          "cancelled_by_coordinator": "The coordinator cancelled this work before its time."}[who],
+                 "retryable": False}
+        if note and who == "cancelled_by_owner":
+            # The proposer's own event text carries the reason: a worker agent cannot read Signoff notes.
+            error["note"] = note[:300]
+        ApplyReceipts(uow).release_unapplied(row["id"], DomainError("cancelled", error["message"], retryable=False),
+                                             verified_before={})
+        row = self._update(row, {"state": "cancelled", "error_json": error}, uow)
+        return {"signoff": self._dto(row, uow)}
 
     def save_draft(self, context, signoff_id, *, values, proposal_revision, payload_hash,
                    expected_status_revision, idempotency_key):
@@ -870,6 +1000,10 @@ class SignoffService:
                 row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
                 if row is None or row["state"] != "approved":
                     return None
+                if row["run_at"] is not None and instant(row["run_at"]) < instant(self.clock()) - RUN_WINDOW:
+                    # Selected before its window closed and claimed after: the late row is never applied.
+                    raise DomainError("run_window_missed", "Its run time passed while the work could not run; "
+                                      "propose it again")
                 context, plan = self._validate(row, uow, approved=True)
                 has_files = any(change.kind == "file" for change in plan.changes)
                 if has_files and self.file_applier is None:
@@ -884,8 +1018,12 @@ class SignoffService:
                 result = self.app.apply_prepared(context, plan, uow,
                     approval=ApprovalBinding(signoff_id, plan.payload_hash), receipt_id=signoff_id)
                 ApplyReceipts(uow).finish(signoff_id, result.to_dict())
-                row = self._update(row, {"state": "applied", "applied_at": self.clock(),
-                    "apply_result_json": result.to_dict(), "error_json": None}, uow)
+                change = {"state": "applied", "applied_at": self.clock(),
+                          "apply_result_json": result.to_dict(), "error_json": None}
+                queued = scheduled_job(row, plan)
+                if queued is not None:
+                    change["execution_json"] = queued
+                row = self._update(row, change, uow)
                 return self._dto(row, uow)
         except DomainError as exc:
             self._record_failure(signoff_id, exc)
@@ -897,14 +1035,73 @@ class SignoffService:
     def run_pending(self, *, limit=50):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Application batch must contain 1-100 proposals")
+        # The sweeps come first, in this same pass, so no restart can apply work whose time cannot be met.
+        self.sweep_schedule()
+        run_by = stamp(instant(self.clock()))
         with self.database.read() as uow:
             ids = [row[0] for row in uow.connection.execute(
-                "SELECT id FROM signoffs WHERE state = 'approved' ORDER BY updated_sequence, id LIMIT ?", (limit,))]
+                "SELECT id FROM signoffs WHERE state = 'approved' AND (run_at IS NULL OR run_at <= ?) "
+                "ORDER BY updated_sequence, id LIMIT ?", (run_by, limit))]
         for signoff_id in ids:
             if self._stop.is_set():
                 break
             self.run_one(signoff_id)
         return len(ids)
+
+    def sweep_schedule(self, *, limit=SWEEP_LIMIT):
+        """End proposals whose scheduled time cannot be met, before this pass applies anything.
+
+        A ``pending`` proposal whose run time has passed can no longer be approved, so it ends ``cancelled`` with
+        ``approval_too_late``. An ``approved`` proposal more than ``RUN_WINDOW`` past its run time is never applied and
+        ends ``failed`` with ``run_window_missed``, which cannot be retried.
+        """
+        now = instant(self.clock())
+        with self.database.read() as uow:
+            too_late = [row[0] for row in uow.connection.execute(
+                "SELECT id FROM signoffs WHERE state = 'pending' AND run_at IS NOT NULL AND run_at <= ? "
+                "ORDER BY run_at, id LIMIT ?", (stamp(now), limit))]
+            missed = [row[0] for row in uow.connection.execute(
+                "SELECT id FROM signoffs WHERE state = 'approved' AND run_at IS NOT NULL AND run_at < ? "
+                "ORDER BY run_at, id LIMIT ?", (stamp(now - RUN_WINDOW), limit))]
+        for signoff_id in too_late:
+            self._end_scheduled(signoff_id, state="pending", error={
+                "code": "approval_too_late", "message": "Its scheduled time passed before it was approved; "
+                "comment a new time and ask the agent to propose it again", "retryable": False})
+        for signoff_id in missed:
+            self._end_scheduled(signoff_id, state="approved", error={
+                "code": "run_window_missed", "message": "Its run time passed while the work could not run; "
+                "propose it again", "retryable": False, "effect_status": "none"})
+        return len(too_late) + len(missed)
+
+    def _end_scheduled(self, signoff_id, *, state, error):
+        """End one stale scheduled proposal the sweeps found, rechecking it inside the writing transaction."""
+        with self.database.transaction() as uow:
+            row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
+            if row is None or row["state"] != state or row["run_at"] is None:
+                return False
+            now = instant(self.clock())
+            late = instant(row["run_at"])
+            if (state == "pending" and late > now) or (state == "approved" and late >= now - RUN_WINDOW):
+                return False
+            domain = DomainError(error["code"], error["message"], retryable=False)
+            if state == "approved":
+                ApplyReceipts(uow).release_unapplied(signoff_id, domain, verified_before={})
+            self._update(row, {"state": "failed" if state == "approved" else "cancelled", "error_json": error}, uow)
+            return True
+
+    def raise_scheduled_notice(self, signoff_id, uow):
+        """Tell the owner at once when a scheduled item's ending needs it: the urgent mark and one delivery.
+
+        Called for an ending written outside ``_update`` (a job that failed or never ran). A waiting or cancelled item
+        is not announced."""
+        raw = uow.connection.execute("SELECT * FROM signoffs WHERE id=?", (signoff_id,)).fetchone()
+        if raw is None:
+            return False
+        row = decode_row(raw)
+        schedule = schedule_view(row)
+        if schedule is None or schedule["state"] not in SCHEDULE_URGENT:
+            return False
+        return self.notifications.raise_ending(row, schedule, uow)
 
     def _recover_pending_files(self, *, limit=50):
         """Retry retained file applications while the service worker is alive.
@@ -926,6 +1123,14 @@ class SignoffService:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        # A restart after a long stop ends work whose time cannot be met before anything is applied.
+        try:
+            self.sweep_schedule()
+        except DomainError as exc:
+            if exc.code != "maintenance":
+                self.last_worker_error = exc.code
+        except Exception as exc:
+            self.last_worker_error = type(exc).__name__
         self._next_file_recovery_tick = 0
         self._thread = Thread(target=self._work, name="operations-signoffs", daemon=True)
         self._thread.start()

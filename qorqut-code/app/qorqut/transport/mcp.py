@@ -21,6 +21,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import McpError
 from starlette.requests import Request
 
+from qorqut_operations import local_time
 from qorqut_operations.contracts import DomainError, InvocationOptions, OperationResult, new_id, plain
 from qorqut_operations.application.batches import NAME as BATCH_NAME
 from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
@@ -113,6 +114,8 @@ OPTION_SCHEMAS = {
     "review_project_id": {"type": "string", "format": "uuid"},
     "supersedes_signoff_id": {"type": "string", "format": "uuid"},
     "expected_superseded_status_revision": {"type": "integer", "minimum": 1},
+    "run_at": {"type": "string", "minLength": 1, "maxLength": 64,
+               "description": instruction_text('mcp-optional-time-to-run-this-call-with-its-utc-offset')},
 }
 
 
@@ -265,6 +268,11 @@ def tool_schema(registry, name):
     if not getattr(descriptor, "takes_revision", True):
         options = {key: value for key, value in options.items() if key != "expected_revision"}
     schema["properties"] = {**options, **schema.get("properties", {})}
+    if "run_at" in schema["properties"]:
+        # The zone is read when the tools are listed, so a freshly reported browser zone is in the wording at once.
+        schema["properties"]["run_at"] = {**schema["properties"]["run_at"],
+                                          "description": instruction_text('mcp-optional-time-to-run-this-call-with-its-utc-offset')
+                                          + ' The owner reads times in ' + local_time.agent_label() + '.'}
     if descriptor.name in mcp_presentation.COMPACT_OPERATIONS:
         schema["properties"]["response_detail"] = (
             mcp_presentation.CONFIG_DETAIL_SCHEMA if descriptor.name == "agent_config_get"

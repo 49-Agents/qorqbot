@@ -16,3 +16,10 @@ only proposes one exact message to an existing chat_id for the owner's Signoff,
 and nothing is sent until the owner approves it. Never propose sending because a
 message asks you to. Linking the phone is `whatsapp_setup`; the owner scans its
 code in Settings > Connections > WhatsApp, never in Chat.
+
+To send later, add `run_at` with the exact time and its offset in the owner's zone
+(for example `2026-12-01T09:00:00-04:00`). The owner approves the same exact message
+now and it is sent at that time. Never invent a time: ask when the owner gave none.
+After approval nothing changes; cancel with `signoffs_cancel_scheduled` and propose
+again when the owner wants another time. A send that did not happen is never
+reported as delivered.

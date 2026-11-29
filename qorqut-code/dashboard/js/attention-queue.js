@@ -11,7 +11,7 @@ const attentionQueue=(()=>{
   // Signoffs the owner just marked unread from the strip, shown unread until the server answers.
   const pendingUnread=new Set();
   let queueOkAt=0;
-  let signoffs=[],signoffsLoading=false,signoffsError='';
+  let signoffs=[],scheduledStrip=[],signoffsLoading=false,signoffsError='';
   // Due reminders addressed to the owner. Opening or reading one never changes it; only an explicit dismiss/snooze/cancel does.
   let dueReminders=[],remindersError='',recoveryCount=0,recoveryError=false,recoveryGeneration=0;
   async function refreshReminderRecovery(){
@@ -31,8 +31,10 @@ const attentionQueue=(()=>{
       .map(item=>({kind:'reminder',id:item.reminder_id,item})),
     ...[...signoffs.filter(s=>!toRead(s)),...signoffs.filter(toRead)]
       .map(item=>({kind:'signoff',id:item.id,item})),
+    ...scheduledStrip.map(item=>({kind:'signoff',id:item.id,item})),
   ];
   const chipKey = chip => chip.dataset.reminderKey ? `reminder:${chip.dataset.reminderKey}` : `signoff:${chip.dataset.signoffKey}`;
+  const signoffScheduleKey = signoff => signoff.scheduleKey ? ` data-schedule-key="${esc(signoff.scheduleKey)}"` : '';
   function paintSelection() {
     for (const host of signoffMounts.keys()) for (const chip of host.querySelectorAll?.('[data-signoff-key],[data-reminder-key]') || []) {
       if (selected?.host === host && selected.key === chipKey(chip)) chip.setAttribute('aria-current','true');
@@ -90,11 +92,13 @@ const attentionQueue=(()=>{
         if (next && (next.state !== 'due' || next.occurrence_id !== item.occurrence_id)) hooks.onResolved();
         if (op !== 'reminders_get') void refreshSignoffs(false,['reminders']);
       }});
+      // A queue row carries `project_id` (null in Global scope); the Signoff panel compares the review project.
+      const project = item.project_id ?? item.review_project_id ?? null;
       if (mount?.opener) return mount.opener({type:'signoff',id:item.id,title:item.title,label:item.title,
-        review_project_id:item.review_project_id??null,project_id:item.review_project_id??null,
+        review_project_id:project,project_id:project,
         category:item.category,review_scope:item.review_scope,status_revision:item.status_revision},hooks);
       return sgFocusOpen(item.title || 'Signoff',{workspace:()=> 'scope:global',global:true,
-        category:item.category,item:()=>({id:session.entry.id,projectId:session.entry.item.review_project_id}),
+        category:item.category,item:()=>({id:session.entry.id,projectId:session.entry.item.project_id ?? session.entry.item.review_project_id ?? null}),
         waitingOnly:false,execution:true,onResolved:hooks.onResolved,onSelectedItem:hooks.onSelectedItem,
         ...(item.proposal_revision != null && item.payload_hash ? {expectedBinding:{signoff_id:item.id,
           proposal_revision:item.proposal_revision,payload_hash:item.payload_hash,actionable:item.actionable!==false}} : {})},
@@ -172,8 +176,26 @@ const attentionQueue=(()=>{
     ? signoffIcon(item)
     : item.kind==='viewbox' ? '<span class="attention-viewbox" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg></span>'
     : typeof identityAvatar==='function' ? identityAvatar('agent',item.agent_name,{agent_id:item.agent_id,...(typeof globalAgentProfile==='function'?globalAgentProfile(item.agent_id):null),...item.presentation}) : '<span aria-hidden="true">✉</span>';
-  const label=item=>item.kind==='signoff'?(toRead(item)?'Attention · ':askKind(item)==='question'?'Question · ':askKind(item)==='request'?'Request · ':askKind(item)==='browser_action'?'Browser · ':'Review · ')+item.title:item.agent_name+' · '+item.text;
-  const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}" title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?item.title:item.text)}</span></button>`;
+  // A scheduled item says where its time stands, in this browser's zone: waiting, ran, or the yellow ending that needs
+  // an acknowledgement. A waiting chip stays until the item runs or is cancelled; the others until acknowledged.
+  const scheduledWhen=at=>{const when=new Date(at),now=new Date();if(Number.isNaN(when.getTime()))return String(at||'');
+    const time=when.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+    if(when.getFullYear()===now.getFullYear()&&when.getMonth()===now.getMonth()&&when.getDate()===now.getDate())return time;
+    return when.toLocaleDateString([],{day:'numeric',month:'short'})+' · '+time;};
+  // A scheduled item still to approve is a decision to make, not something waiting: it keeps its ordinary label and
+  // gains the run time. Only an approved item is "waiting" (Scheduled, or Approved in advance when the owner said yes).
+  const scheduledWords=schedule=>schedule.state!=='waiting'?(schedule.state==='ran'?'Ran, to read'
+      :{failed:'Failed',not_confirmed:'Not confirmed',expired:'Not run',too_late:'Too late',conflicted:'Things changed'}[schedule.state]||'Finished')
+    :schedule.needs_approval?null:(schedule.approved_by_policy?'Scheduled':'Approved in advance');
+  const scheduledRuns=schedule=>schedule&&schedule.at?'runs '+scheduledWhen(schedule.at):'';
+  const decisionWord=item=>toRead(item)?'Read':askKind(item)==='question'?'Question':askKind(item)==='request'?'Request':askKind(item)==='browser_action'?'Browser action':'Review';
+  const pendingScheduleItem = item => !!(item.schedule && item.schedule.state==='waiting' && item.schedule.needs_approval);
+  const scheduledLabel=item=>{const words=scheduledWords(item.schedule||{});
+    return words?words+' · '+(item.schedule.at?scheduledWhen(item.schedule.at):'')+' · ':null;};
+  const label=item=>item.kind==='signoff'?(item.schedule&&item.schedule.state
+      ?(pendingScheduleItem(item)?decisionWord(item)+' · '+scheduledRuns(item.schedule)+' · ':(scheduledLabel(item)||''))
+      :(toRead(item)?'Attention · ':askKind(item)==='question'?'Question · ':askKind(item)==='request'?'Request · ':askKind(item)==='browser_action'?'Browser · ':'Review · '))+item.title:item.agent_name+' · '+item.text;
+  const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}"${item.yellow?' data-yellow="true"':''}${item.urgent?' data-urgent="true"':''} title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?(item.schedule&&item.schedule.state?(pendingScheduleItem(item)?decisionWord(item)+' · '+scheduledRuns(item.schedule):scheduledLabel(item).replace(/ · $/,'')+' · '+item.title):item.title):item.text)}</span></button>`;
   function paint(host){
     if(!host.isConnected){mounts.delete(host);return;}
     const current=remaining(),visible=current.slice(0,visibleLimit);
@@ -299,7 +321,26 @@ const attentionQueue=(()=>{
       const due=bells.sort((a,b)=>a.at-b.at).map(item=>item.html).join(''),agenda=events.sort((a,b)=>a.at-b.at).map(item=>item.html).join('');
       const recovery=recoveryCount ? '<button type="button" class="quiet" data-reminder-recovery>Unconfirmed reminder changes</button>' : recoveryError ? '<button type="button" class="quiet" data-reminder-recovery-check>Retry reminder session</button>' : '';
       const grouped=signoffs.filter(isFiling).length>1;
-      const markup=due+recovery+(grouped?filingsChip():'')+[...signoffs.filter(s=>!toRead(s) && !(grouped && isFiling(s))),...signoffs.filter(toRead)].map(s=>{const title=mount.name?.(s.id)||s.title,unread=signoffUnread(s.id);const blocking=signoffBlocking(s);return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''} aria-label="${toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review'} ${esc(title)}${blocking?' · Blocking':''}${unread?' · Unread':''}" title="${esc(title)}${blocking?' (blocking)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(s)}</button>`;}).join('')+agenda;
+      // A scheduled item keeps its chip while it waits, and until the owner acknowledges that it ran or ended yellow.
+      // The owner's queue already applies that rule and its ids carry the stage, so the chip is read from those rows at
+      // every paint (the queue read and the signoff read finish in either order).
+      const scheduledChips=queueRows.filter(item=>item.kind==='signoff' && item.signoff_id && item.schedule && item.schedule.state)
+        .filter(item=>!signoffs.some(row=>row.id===item.signoff_id))
+        .map(item=>({...item,id:item.signoff_id,scheduleKey:item.id}));
+      scheduledStrip=scheduledChips;
+      const strip=[...signoffs,...scheduledStrip];
+      const chipText=s=>{const schedule=s.schedule||{};
+        if(schedule.state&&schedule.needs_approval)return decisionWord(s)+' · '+scheduledRuns(schedule);
+        return schedule.state?scheduledWords(schedule)+(schedule.at?' · '+scheduledWhen(schedule.at):''):(mount.name?.(s.id)||s.title);};
+      const markup=due+recovery+(grouped?filingsChip():'')+[...strip.filter(s=>!toRead(s) && !(grouped && isFiling(s))),...strip.filter(toRead)].map(s=>{const title=mount.name?.(s.id)||s.title,schedule=s.schedule||{},unread=schedule.state?false:signoffUnread(s.id);const blocking=signoffBlocking(s);
+        const words=schedule.state?scheduledWords(schedule):'',when=schedule.at?scheduledWhen(schedule.at):'';
+        const aria=schedule.needs_approval?`${decisionWord(s)} ${title} · ${scheduledRuns(schedule)}${s.urgent?' · Urgent':''}`
+          :schedule.state?`${words}${when?' at '+when:''}: ${title}${s.urgent?' · Urgent':''}`
+          :`${decisionWord(s)} ${title}${blocking?' · Blocking':''}${unread?' · Unread':''}`;
+        const hint=schedule.needs_approval?'Decide it, or change its time'
+          :schedule.state?(schedule.state==='waiting'?'Stays until it runs or is cancelled':'Right-click to acknowledge')
+          :`Right-click to mark ${unread?'read':'unread'}`;
+        return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${signoffScheduleKey(s)}${schedule.state?' data-schedule="true"':''}${blocking?' data-blocking="true"':''}${s.yellow?' data-yellow="true"':''}${s.urgent?' data-urgent="true"':''} aria-label="${esc(aria)}" title="${esc(schedule.state?(s.title||title):title)}\n${esc(chipText(s))}${s.urgent?' (urgent)':''}\n${esc(hint)}">${signoffIcon(s)}<span class="attention-label">${esc(chipText(s))}</span></button>`;}).join('')+agenda;
       const html=markup+(signoffsError?'<button type="button" class="quiet" data-signoffs-retry>Retry signoffs</button>':'')+(remindersError?'<button type="button" class="quiet" data-reminders-retry>Retry reminders</button>':'')+(calendarError?'<button type="button" class="quiet" data-calendar-retry title="'+esc(calendarError)+'">Retry calendar</button>':'');
       if(host._signoffHTML!==html){
         const focused=document.activeElement, key=host.contains?.(focused) && focused?.matches?.('[data-signoff-key],[data-reminder-key]') ? chipKey(focused) : null;
@@ -323,7 +364,8 @@ const attentionQueue=(()=>{
         if(cursor && seen.has(cursor))throw new Error('Repeated signoff page');
         seen.add(cursor);
       }while(cursor);
-      signoffs=[...new Map(rows.filter(s=>s.state==='pending' && !resolved.has(occurrenceKey({kind:'signoff',id:s.id,item:s}))).map(s=>[s.id,s])).values()];signoffsError='';sources.signoffs.okAt=Date.now();
+      const pending=[...new Map(rows.filter(s=>s.state==='pending' && !resolved.has(occurrenceKey({kind:'signoff',id:s.id,item:s}))).map(s=>[s.id,s])).values()];
+      signoffs=pending;signoffsError='';sources.signoffs.okAt=Date.now();
     }catch(e){signoffsError=e.message;if(accessLost(e)){signoffs=[];sources.signoffs.okAt=0;}}
     finally{signoffsLoading=false;paintSignoffs();}
   }
@@ -375,8 +417,9 @@ const attentionQueue=(()=>{
   // unread forgets the current version's viewed marker so the server lists it as new again. Neither decides the Signoff.
   function signoffContextMenu(event){
     const chip=event.target.closest('[data-signoff-key]');if(!chip || !event.currentTarget.contains(chip))return;
-    const s=signoffs.find(item=>item.id===chip.dataset.signoffKey);if(!s)return;
+    const s=signoffs.find(item=>item.id===chip.dataset.signoffKey)||scheduledStrip.find(item=>item.id===chip.dataset.signoffKey);if(!s)return;
     event.preventDefault();
+    if(s.schedule){void acknowledgeScheduled(s);return;}
     if(signoffUnread(s.id)){
       if(pendingUnread.delete(s.id))paintSignoffs();
       void acknowledge([`signoff:${s.id}:${s.proposal_revision}:${s.payload_hash}`,...signoffRows(s.id).flatMap(viewedIds)]);
@@ -387,6 +430,16 @@ const attentionQueue=(()=>{
     const settle=()=>pendingUnread.delete(s.id);
     void persist({unviewed:[key]},settle,settle,'Could not mark unread');
   }
+  // The per-stage key the owner's queue uses; the server ignores it for a waiting item, which stays.
+  function acknowledgeScheduled(signoff){
+    if(!signoff.scheduleKey || signoff.schedule?.state==='waiting')return Promise.resolve();
+    return persist({viewed:[signoff.scheduleKey]},()=>{},()=>{signoffs=signoffs.filter(row=>row!==signoff);paintSignoffs();},'Could not acknowledge it');
+  }
+  // The Signoff panel's own Acknowledge button calls this, so its chip leaves the row at once.
+  window.sgAttentionAcknowledged = id => {signoffs=signoffs.filter(row=>row.id!==id);
+    scheduledStrip=scheduledStrip.filter(row=>row.id!==id);
+    // The queue rows keep the strip's scheduled chips; drop the one just acknowledged so it leaves at once.
+    queueRows=queueRows.filter(row=>row.signoff_id!==id);paintSignoffs();};
   function reminderContextMenu(event){
     const calendar=event.target.closest('[data-calendar-key]');
     if(calendar && event.currentTarget.contains(calendar)){event.preventDefault();void discardCalendar(calendar.dataset.calendarKey);return;}

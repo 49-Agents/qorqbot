@@ -1,6 +1,6 @@
 schema_version: 1
 id: ordubashy
-version: 1.93.0
+version: 1.97.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/ordubashy/BRIEF.md
@@ -40,6 +40,9 @@ skills:
   path: operations/imported-role-skills/native/skills/environment/SKILL.md
 - id: get-set-up
   path: operations/imported-role-skills/native/skills/get-set-up/SKILL.md
+- id: scheduled-work
+  path: operations/imported-role-skills/native/skills/scheduled-work/SKILL.md
+
 default_tool_policy:
   actions_config_get: allow
   actions_get: allow
@@ -193,6 +196,7 @@ default_tool_policy:
   signoffs_notes_list: allow
   signoffs_comment: allow
   signoffs_list: allow
+  signoffs_cancel_scheduled: allow
   tasks_assign: allow
   tasks_comment: allow
   tasks_complete: allow

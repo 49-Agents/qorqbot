@@ -663,6 +663,24 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            if parts == ["root", "browser-timezone"] and request.method in {"GET", "POST"}:
+                # The dashboard reports the browser's zone on load. It is the clock the owner reads, so agent-facing
+                # text states times in it; Settings > Timezone still governs stored dates and reminders.
+                if request.headers.get("authorization") is not None:
+                    raise DomainError("forbidden", "The timezone is for the owner's dashboard")
+                from qorqut.dashboard_preferences import browser_timezone
+                body = await read_json(request, limit=4096) if request.method == "POST" else None
+                if body is not None and not isinstance(body, dict):
+                    raise DomainError("validation_error", "The timezone must be an object")
+                if body is not None:
+                    with self.runtime.database.read() as uow:
+                        installation = uow.repository("installation").get("service")
+                    if not installation or installation["owner_principal_id"] != actor.principal.id:
+                        raise DomainError("forbidden", "Only the installation owner reports the browser timezone")
+                data = await anyio.to_thread.run_sync(partial(browser_timezone, self.runtime.paths.runtime, body))
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
             if parts == ["root", "display-preferences"] and request.method == "GET":
                 # Theme, text size and desktop alerts the coordinator set for the owner (``settings_set``). Read only: a
                 # browser applies them to its own stored choice; the owner's own changes stay in the browser.
@@ -799,7 +817,8 @@ class HTTPAPI:
                     "relationships_update", "relationships_remove", "context_items_list", "context_items_get",
                     "tasks_follow", "actions_thread_get", "actions_follow", "actions_comment", "tags_list", "tags_create",
                     "tasks_list", "tasks_get", "tasks_notes_list", "tasks_associated_records", "agents_activity_list", "agent_work_update", "tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_config_get", "tasks_config_update", "assignees_list",
-                    "project_create", "signoffs_input_create", "signoffs_input_cancel", "signoffs_source_link", "signoffs_source_unlink",
+                    "project_create", "signoffs_input_create", "signoffs_input_cancel", "signoffs_cancel_scheduled",
+                    "signoffs_source_link", "signoffs_source_unlink",
                     "context_home", "context_object", "context_expand", "context_find", "context_changes", "context_overview", "context_upload_map", "context_filings", "context_filing_costs", "context_instruct", "context_edit",
                     # Raw Global sources (scope=shared) and the exact-input and document commands of the source status UI: only these eight.
                     "context_list", "context_get", "context_search", "context_retry", "context_retract",

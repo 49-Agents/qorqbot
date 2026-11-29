@@ -38,6 +38,9 @@ class PlatformApproval(Rejection):
         if ((submission['plugin_id'], submission['tool']) not in self.allowed
                 or not row['proposer_agent_id'] or row['proposer_agent_id'] == ctx.principal_id):
             raise DomainError('forbidden', 'Ordubashy may approve only another agent’s eligible platform action')
+        if self.service.scheduled_time_passed(row):
+            raise self.service._stale(ctx, row, uow, 'Its scheduled time has passed, so it cannot be approved; '
+                                      'comment a new time and ask the agent to propose it again')
         return row
 
     def prepare(self, ctx, args, options, uow):

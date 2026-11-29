@@ -59,6 +59,91 @@ class SignoffNotifications:
                 rows.append(row)
         return context, projects, rows
 
+    def scheduled_rows(self, context, uow):
+        """The scheduled Signoffs the owner still has to read, in every scope they can see.
+
+        One waiting for its time, one that ran, or one that ended yellow (too late, never run, things changed, failed).
+        One still to approve, one cancelled by someone else, and a replaced one are not here: the first is an ordinary
+        decision and the others are gone."""
+        context, projects = self._scopes(context, uow)
+        rows = []
+        for project in projects:
+            scoped = replace(context, project_id=project['id'], review_project_id=project['id'])
+            clause, params = self.service._visibility(scoped, uow)
+            found = uow.connection.execute(f'''SELECT s.* FROM signoffs s WHERE {clause}
+                AND s.review_project_id IS ? AND s.run_at IS NOT NULL AND s.superseded_by_id IS NULL
+                AND (s.state IN ('approved','applied','failed','conflicted')
+                     OR (s.state='cancelled' AND coalesce(json_extract(s.error_json,'$.code'),'')='approval_too_late'))
+                ORDER BY s.run_at,s.id''', [*params, project['id']])
+            for raw in found:
+                row = self.service._dto(decode_row(raw), uow, detail=False)
+                row.update(project_slug=project['slug'], project_name=project['name'])
+                rows.append(row)
+        return rows
+
+    def scheduled_today(self, context, uow):
+        """What is still waiting to run today, in the owner's zone (the last browser zone, else Settings), soonest first.
+
+        One already approved for later or filed by policy counts; one still to approve is an ordinary decision and the
+        summary already lists it. One that ran or ended is not scheduled to run any more."""
+        from qorqut_operations import local_time
+        zone = local_time.agent_zone()
+        today = local_time.local(self.service.clock(), zone).date()
+        items = []
+        for row in self.scheduled_rows(context, uow):
+            schedule = row['schedule'] or {}
+            if schedule.get('state') != 'waiting' or schedule.get('needs_approval'):
+                continue
+            at = local_time.local(row['run_at'], zone)
+            if at is None or at.date() != today:
+                continue
+            items.append({'id': row['id'], 'title': row['title'], 'at': row['run_at'],
+                          'state': schedule.get('state'), 'project': row.get('project_name')})
+        return sorted(items, key=lambda item: item['at'])
+
+    def raise_ending(self, row, schedule, uow):
+        """One urgent mark and one individual delivery for a scheduled ending that needs the owner now.
+
+        The dashboard's existing urgent notice (the Signoff panel and the queue row read ``signoff_attention``) and its
+        existing delivery toast and desktop alert (``signoff_notifications`` kind ``individual``) show it. One ending of
+        an item is announced once. Never for "too late": that one is yellow alone."""
+        reason = {"expired": "It did not run at its scheduled time.",
+                  "failed": "It failed at its scheduled time.",
+                  "not_confirmed": "Its result was not confirmed after its scheduled time.",
+                  "conflicted": "Things changed at its scheduled time, so it did not run."}.get(schedule.get("state"))
+        if reason is None:
+            return False
+        now = self.service.clock()
+        self.service.inputs.attention(row["id"], {"notify": True, "urgent": True, "blocking": False,
+                                                  "reason": reason, "deadline": None}, uow, once=True)
+        owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
+        if owner is None:
+            return False
+        uow.connection.execute("INSERT OR IGNORE INTO signoff_notifications(id,owner_id,delivery_key,kind,"
+            "signoff_ids_json,created_at) VALUES(?,?,?,?,?,?)",
+            (new_id(), owner[0], canonical_hash({"owner": owner[0], "signoff": row["id"],
+                                                 "ending": schedule.get("state")}),
+             "individual", json.dumps([row["id"]]), now))
+        return True
+
+    def acknowledge_ending(self, signoff_id, uow):
+        """The owner acknowledged a scheduled ending: stop its alert and its one delivery.
+
+        The queue's per-stage acknowledgement keeps the item out of the strip; this clears the urgent mark that reopens
+        the panel and dismisses the individual delivery that shows the toast again on every page load."""
+        owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
+        if owner is None:
+            return False
+        now = self.service.clock()
+        cleared = uow.connection.execute(
+            "UPDATE signoff_attention SET notify=0, urgent=0, reason='', next_notify_at=NULL, updated_at=? "
+            "WHERE signoff_id=? AND (notify=1 OR urgent=1)", (now, signoff_id)).rowcount
+        dismissed = uow.connection.execute(
+            "UPDATE signoff_notifications SET dismissed_at=? WHERE owner_id=? AND kind='individual' "
+            "AND dismissed_at IS NULL AND EXISTS(SELECT 1 FROM json_each(signoff_ids_json) WHERE value=?)",
+            (now, owner[0], signoff_id)).rowcount
+        return bool(cleared or dismissed)
+
     def overview(self, context, *, all_items=False):
         with self.database.read() as uow:
             context, projects, rows = self._rows(context, uow, include_managed=all_items)
@@ -164,6 +249,11 @@ class SignoffNotifications:
         now = instant(self.service.clock())
         visible = {r['id']:r for r in rows if r['attention']['notify'] and
             (not r['attention'].get('snoozed_until') or instant(r['attention']['snoozed_until']) <= now)}
+        # A scheduled item that ended without running as planned is delivered once, as an individual notice, although
+        # it is no longer pending: its attention row says urgent and the item is still here to be read.
+        for row in self.scheduled_rows(context, uow):
+            if (row['schedule'] or {}).get('state') in ('expired', 'failed', 'not_confirmed', 'conflicted'):
+                visible[row['id']] = row
         deliveries = []
         for raw in uow.connection.execute('SELECT * FROM signoff_notifications WHERE owner_id=? AND dismissed_at IS NULL ORDER BY created_at,id', (context.principal_id,)):
             items = [visible[i] for i in json.loads(raw['signoff_ids_json']) if i in visible]
@@ -171,7 +261,11 @@ class SignoffNotifications:
                      == (raw['kind']=='individual')]
             if items:
                 deliveries.append({'id':raw['id'], 'kind':raw['kind'], 'created_at':raw['created_at'], 'items':items})
-        return {'items':deliveries}
+        # The daily summary says what is scheduled to run today as its own line; an individual notice does not.
+        result = {'items': deliveries}
+        if any(delivery['kind'] == 'summary' for delivery in deliveries):
+            result['scheduled_today'] = self.scheduled_today(context, uow)
+        return result
 
     def dismiss(self, context, identity):
         with self.database.transaction(operation="signoffs_notification_dismiss") as uow:

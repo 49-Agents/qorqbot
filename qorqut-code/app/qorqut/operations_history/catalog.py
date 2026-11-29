@@ -220,6 +220,7 @@ def catalog(extensions=()):
                 'updated_at': Text(),
                 'category': Text(),
                 'execution_job_id': Text(nullable=True),
+                'run_at': Text(nullable=True),
             }, ('id',)),
             # The Task a read-and-acknowledge report belongs to: identities only, no report text.
             TableExport('signoff_report_tasks', {

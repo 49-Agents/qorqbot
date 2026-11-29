@@ -15,7 +15,9 @@ def queue_fixture(connection):
     for statement in CORE_SCHEMA:
         if statement.startswith(('CREATE TABLE apply_receipts', 'CREATE TABLE resource_claims')):
             connection.execute(statement)
-    connection.execute('CREATE TABLE signoffs(id TEXT PRIMARY KEY,state TEXT,updated_sequence INTEGER UNIQUE)')
+    # Every column the queue indexes read: the schedule indexes look at run_at and at the job a scheduled send filed.
+    connection.execute('CREATE TABLE signoffs(id TEXT PRIMARY KEY,state TEXT,updated_sequence INTEGER UNIQUE,run_at TEXT,'
+                       'execution_json TEXT)')
 
 
 def add_receipt(connection, identifier, state, *, error=None, signoff=None, created='same', payload=b'plan'):
@@ -73,7 +75,7 @@ class QueueSelectionTests(unittest.TestCase):
         self.assertLess(after, 100)
 
     def test_approved_signoffs_remain_ordered_and_use_the_partial_index(self):
-        self.connection.executemany('INSERT INTO signoffs VALUES(?,?,?)',
+        self.connection.executemany('INSERT INTO signoffs(id,state,updated_sequence) VALUES(?,?,?)',
             ((str(i), 'approved' if i % 11 == 0 else 'applied', 1000-i) for i in range(200)))
         query = "SELECT id FROM signoffs WHERE state='approved' ORDER BY updated_sequence,id LIMIT 50"
         expected = self.connection.execute(query).fetchall()
@@ -82,3 +84,20 @@ class QueueSelectionTests(unittest.TestCase):
         plan = ' '.join(row[3] for row in self.connection.execute('EXPLAIN QUERY PLAN ' + query))
         self.assertIn('signoffs_approved_queue', plan)
         self.assertNotIn('TEMP B-TREE', plan)
+
+    def test_scheduled_reads_use_their_two_indexes(self):
+        # A waiting and a filed send, then the two reads the schedule worker makes.
+        self.connection.executemany('INSERT INTO signoffs(id,state,updated_sequence,run_at,execution_json) VALUES(?,?,?,?,?)',
+            (('waiting', 'approved', 1, '2026-11-28T09:00:00.000000Z', None),
+             ('filed', 'applied', 2, '2026-11-27T09:00:00.000000Z',
+              json.dumps({'job_id': 'job-1', 'expire_at': '2026-11-27T09:10:00.000000Z'})),
+             ('pending', 'pending', 3, '2026-11-29T09:00:00.000000Z', None)))
+        self.indexes()
+        run = ("SELECT s.id FROM signoffs s WHERE s.run_at IS NOT NULL ORDER BY s.run_at,s.id LIMIT 50")
+        plan = ' '.join(row[3] for row in self.connection.execute('EXPLAIN QUERY PLAN ' + run))
+        self.assertIn('signoffs_scheduled_run', plan)
+        self.assertEqual([row[0] for row in self.connection.execute(run)], ['filed', 'waiting', 'pending'])
+        lookup = "SELECT * FROM signoffs WHERE json_extract(execution_json,'$.job_id')=?"
+        plan = ' '.join(row[3] for row in self.connection.execute('EXPLAIN QUERY PLAN ' + lookup, ('job-1',)))
+        self.assertIn('signoffs_scheduled_job', plan)
+        self.assertEqual(self.connection.execute(lookup, ('job-1',)).fetchone()[0], 'filed')

@@ -119,3 +119,25 @@ browserTest('attention selection survives refresh and advances only after a conf
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
 });
+
+test('a ran or yellow scheduled item offers Acknowledge with its own stage key, and a waiting one does not', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../js/signoffs.js'), 'utf8');
+  const start = source.indexOf('  const sgScheduleAcknowledgeable'),
+    end = source.indexOf('  function paintSchedule(', start);
+  assert.ok(start > 0 && end > start, 'the scheduled helpers are in one block');
+  const posts = [], acknowledged = new Set();
+  const make = new Function('post', 'toast', 'window', 'set', 'render',
+    `${source.slice(start, end)}\nreturn {sgScheduleAcknowledgeable, sgScheduleAcknowledge, sgScheduleAcknowledged};`);
+  const helpers = make(async (url, body) => posts.push([url, body]), () => {}, {}, acknowledged, () => {});
+  for (const state of ['ran', 'failed', 'expired', 'too_late', 'conflicted', 'not_confirmed'])
+    assert.equal(helpers.sgScheduleAcknowledgeable({state}), true, state);
+  for (const state of ['waiting', 'cancelled'])
+    assert.equal(helpers.sgScheduleAcknowledgeable({state}), false, state);
+  await helpers.sgScheduleAcknowledge({id: 's1', proposal_revision: 2, payload_hash: 'hash', schedule: {state: 'expired'}});
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0][0], '/root/attention-queue');
+  assert.deepEqual([...posts[0][1].viewed], ['signoff:s1:2:hash:expired']);
+  assert.ok(helpers.sgScheduleAcknowledged.has('s1:expired'));
+  // The panel never acknowledges a waiting item, which has no button at all.
+  assert.match(source.slice(end, source.indexOf('  async function sgScheduleCancel', end)), /sgScheduleAcknowledgeable\(schedule\)/);
+});

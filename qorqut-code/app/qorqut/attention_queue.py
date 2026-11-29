@@ -19,6 +19,29 @@ def signoff_key(row):
     return f"signoff:{row['id']}:{row['proposal_revision']}:{row['payload_hash']}"
 
 
+# A scheduled Signoff the owner still has to read is acknowledged by its own stage, not by the version it was proposed
+# with: seeing it before its time does not acknowledge the result when it ran.
+SCHEDULED_READ = ('ran',)
+SCHEDULED_YELLOW = ('failed', 'expired', 'too_late', 'conflicted', 'not_confirmed')
+
+
+def scheduled_candidate(row):
+    """A queue row for a scheduled Signoff that has not run yet, ran, or ended yellow.
+
+    The strip says its time in the browser's zone; ``yellow`` is the short-lived state that needs the owner's
+    acknowledgement, and an ending that needs an urgent notice (never run, things changed, failed) is ``urgent``."""
+    schedule = row.get('schedule') or {}
+    state = schedule.get('state')
+    return {'id': signoff_key(row) + ':' + str(state), 'kind': 'signoff', 'signoff_id': row['id'],
+            'title': row['title'], 'text': row['title'], 'category': row['category'],
+            'project_id': row['review_project_id'], 'project': row.get('project_slug'),
+            'created_at': row.get('updated_at') or row.get('created_at'), 'schedule': schedule,
+            'to_read': state in SCHEDULED_READ, 'yellow': state in SCHEDULED_YELLOW,
+            # The ending paths store the existing urgent mark; the state alone still says it for a row read before that.
+            'urgent': bool((row.get('attention') or {}).get('urgent')) or state in ('expired', 'failed', 'conflicted',
+                                                                                    'not_confirmed')}
+
+
 def reminder_key(row):
     return f"reminder:{row['reminder_id']}:{row['occurrence_id']}:{row['revision']}"
 
@@ -122,6 +145,7 @@ def queue(runtime, ctx, change=None):
                 data = json.loads(profile[0])
                 item['presentation'] = {k: data[k] for k in ('role', 'icon', 'name', 'scope') if k in data}
         _, _, signoffs = runtime.signoffs.notifications._rows(ctx, uow)
+        scheduled = runtime.signoffs.notifications.scheduled_rows(ctx, uow)
         # Reuse the reminder reader's scope and recipient checks. Each recurrence
         # and edit gets its own read marker; viewing never dismisses the reminder.
         runtime.application.authorize(ctx, runtime.application.registry.get('reminders_list'), (), uow, namespace='global')
@@ -143,15 +167,27 @@ def queue(runtime, ctx, change=None):
             # shows as one.
             **({'to_read': True} if row.get('input_kind') == 'acknowledge' else {}),
             **({'asks': row['input_kind']} if row.get('input_kind') in ('question', 'request', 'browser_action') else {})})
-    # Only acknowledge exact versions the owner could see; a newer reply remains new.
-    allowed = {item['id'] for item in candidates}
-    seen = viewed(runtime.paths.runtime, ctx.principal_id, [x for x in (change or {}).get('viewed', []) if x in allowed],
+    for row in scheduled:
+        candidates.append(scheduled_candidate(row))
+    # Only acknowledge exact versions the owner could see; a newer reply remains new. A waiting scheduled item is never
+    # acknowledged away: it stays in the queue until it runs or is cancelled.
+    allowed = {item['id'] for item in candidates if (item.get('schedule') or {}).get('state') != 'waiting'}
+    viewing = [x for x in (change or {}).get('viewed', []) if x in allowed]
+    # Acknowledging an ended scheduled item ends its alert too: the urgent mark and the one delivery it raised.
+    ending = [item for item in candidates if item['id'] in viewing and (item.get('schedule') or {}).get('state')
+              not in (None, 'waiting')]
+    if ending:
+        with runtime.database.transaction(operation='signoff_ending_acknowledged') as uow:
+            for item in ending:
+                runtime.signoffs.notifications.acknowledge_ending(item['signoff_id'], uow)
+    seen = viewed(runtime.paths.runtime, ctx.principal_id, viewing,
                   [x for x in (change or {}).get('unviewed', []) if x in allowed])
     gone = discarded(runtime.paths.runtime, ctx.principal_id, (change or {}).get('discarded', []))
     groups = {}
     order = lambda item: (item['created_at'] or '', item.get('placement_sequence', 0), item['id'])
     for item in sorted(candidates, key=order):
-        if item['id'] in seen or item.get('unread') is False:
+        waiting = (item.get('schedule') or {}).get('state') == 'waiting'
+        if item.get('unread') is False or (item['id'] in seen and not waiting):
             continue
         source = item.get('source', {})
         if item['kind'] == 'viewbox':

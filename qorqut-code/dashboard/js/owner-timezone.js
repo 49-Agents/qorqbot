@@ -29,6 +29,19 @@ async function ownerTimezoneSave(zone) {
   ownerTimezoneApply(result);
   return result;
 }
+// Every load: report this browser's zone, which is the clock the owner reads. The app keeps the last one seen and
+// states scheduled times to agents in it; Settings > Timezone still governs stored dates and reminders.
+const BROWSER_TZ_ENDPOINT = '/root/browser-timezone';
+function ownerTimezoneReport(session) {
+  if (!session || session.is_installation_owner !== true) return null;
+  const zone = ownerTimezoneBrowserZone();
+  if (!zone) return null;
+  return post(BROWSER_TZ_ENDPOINT, {timezone: zone}).then(result => {
+    const data = coreData(result);
+    if (session) session.browser_timezone = data.timezone;
+    return data;
+  }).catch(() => null);   // refused or offline: agents keep the last zone, no retry loop
+}
 // First run: the owner never chose, so take this browser's zone, once. A later explicit choice makes the source "owner" and ends this.
 function ownerTimezoneAdopt(session) {
   if (!session || session.is_installation_owner !== true || session.operational_timezone_source === 'owner') return null;

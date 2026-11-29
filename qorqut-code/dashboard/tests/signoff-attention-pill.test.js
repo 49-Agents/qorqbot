@@ -51,6 +51,21 @@ test('a capsule names what is wanted: an approval, something to read, or a brows
   assert.equal(heading('browser_action'), 'Browser action needed');
 });
 
+test('the daily summary puts what still waits to run today on its own line', () => {
+  const t = setup([{id: 'd4', kind: 'summary', items: [item('a', 'p', 'Project'), item('b', 'p', 'Project')]}]);
+  t.context.sub.sgAttention.scheduledToday = [{id: 's1', title: 'Send the note at nine', at: '2026-11-27T21:00:00.000000Z', state: 'waiting'}];
+  t.context.sub.sgAttentionPaint();
+  const html = t.host.innerHTML;
+  assert.match(html, /class="reply-preview sg-scheduled-today">Scheduled today: /);
+  assert.match(html, /Send the note at nine/);
+  // The line is an element of its own, not a newline inside the title.
+  assert.match(html, /<span class="reply-copy"><span class="reply-name">[^<]*<\/span><span class="reply-preview">[^<]*<\/span><span class="reply-preview sg-scheduled-today">/);
+  // Without anything waiting to run, the summary keeps its one line.
+  t.context.sub.sgAttention.scheduledToday = [];
+  t.context.sub.sgAttentionPaint();
+  assert.doesNotMatch(t.host.innerHTML, /Scheduled today/);
+});
+
 test('a grouped capsule opens its single project list, or lists projects in Focus', async () => {
   const one = setup([{id: 'd2', kind: 'group', items: [item('a', 'p', 'Project'), item('b', 'p', 'Project')]}]);
   await one.handlers.click({target: one.pill});

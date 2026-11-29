@@ -1040,6 +1040,12 @@ class AgentConfigResolver:
                 if management:
                     intake = management.startup(principal,data)
                     if intake: team = (team+'\n\n'+intake).strip()
+                # Scheduled work is built fresh at every start, beside the team section: what this agent (or the
+                # coordinator, for everyone) approved for later.
+                scheduled = getattr(self, 'scheduled_work', None)
+                if scheduled:
+                    waiting = scheduled.startup(principal, self.invocation_context(principal))
+                    if waiting: team = (team+'\n\n'+waiting).strip()
                 if team:
                     # Existing container helpers already render work_briefing.
                     # Keep the summary usable without replacing their running image.

@@ -686,7 +686,7 @@ class ToolSchemaTest(ToolsCase):
         for name in (tools.INSTALL_TOOL, tools.REMOVE_TOOL):
             properties = tool_schema(self.rt.application.registry, name)["properties"]
             self.assertEqual((set(properties) - {"idempotency_key", "project_id", "review_project_id", "supersedes_signoff_id",
-                                                 "expected_superseded_status_revision"}), {"extension"}, name)
+                                                 "expected_superseded_status_revision", "run_at"}), {"extension"}, name)
 
 
 class NothingNewTest(ToolsCase):

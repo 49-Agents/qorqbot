@@ -322,6 +322,61 @@ test('the strip host and a fallback host share one read, paint the same chips an
   dispose();disposeFallback();assert.equal(strip.listeners.click,undefined);assert.equal(strip.listeners.contextmenu,undefined);assert.equal(fallback.listeners.click,undefined);
 });
 
+test('a scheduled chip keeps its place in the row, says when it runs and turns yellow', async () => {
+  const makeHost=()=>({isConnected:true,innerHTML:'',hidden:false,listeners:{},contains(){return true;},
+    addEventListener(type,fn){this.listeners[type]=fn;},removeEventListener(type,fn){if(this.listeners[type]===fn)delete this.listeners[type];}});
+  const host=makeHost(), writes=[];
+  const queue={items:[
+    {id:'signoff:s1:1:h:waiting',kind:'signoff',signoff_id:'s1',title:'Send the note',created_at:'2026-11-27T10:00:00.000000Z',
+      schedule:{state:'waiting',at:'2026-12-01T09:00:00.000000Z',needs_approval:false,approved_by_policy:false}},
+    {id:'signoff:s2:1:h:ran',kind:'signoff',signoff_id:'s2',title:'Ran note',created_at:'2026-11-27T09:00:00.000000Z',to_read:true,
+      schedule:{state:'ran',at:'2026-11-27T08:00:00.000000Z'}},
+    {id:'signoff:s3:1:h:expired',kind:'signoff',signoff_id:'s3',title:'Old note',created_at:'2026-11-26T08:00:00.000000Z',yellow:true,urgent:true,
+      schedule:{state:'expired',at:'2026-11-26T08:00:00.000000Z'}},
+    {id:'signoff:s4:1:h:waiting',kind:'signoff',signoff_id:'s4',title:'Ask the owner',created_at:'2026-11-27T11:00:00.000000Z',
+      schedule:{state:'waiting',at:'2026-11-28T09:00:00.000000Z',needs_approval:true}}]};
+  const context={document:{addEventListener(){},createElement:()=>({}),dispatchEvent(){}},
+    window:{addEventListener(){},removeEventListener(){}},state:{session:{principal_id:'owner'},projects:[]},
+    loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),newRequestId:()=>'key',
+    remAttempts:new Map(),remVerifiedOwner:async()=>'owner',
+    remindersOwnerDue:async()=>[],api:async url=>url.startsWith('/root/signoffs')?{items:[]}:queue,
+    post:async(url,body)=>{writes.push([url,body]);
+      // The server stops listing an acknowledged stage, so the next read no longer carries it.
+      if(body?.viewed)queue.items=queue.items.filter(item=>!body.viewed.includes(item.id));
+      return queue;},
+    coreData:x=>x,esc:String,URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,Date,
+    AbortController:class{constructor(){this.signal={};}abort(){}},toast:()=>{}};
+  vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/attention-queue.js'),'utf8')+'\nthis.queue=attentionQueue;',context);
+  const dispose=context.queue.mountSignoffs(host);
+  // The strip reads the pending list and the owner's queue separately; both paints land within a few ticks.
+  for(let tick=0;tick<4;tick++)await new Promise(resolve=>setImmediate(resolve));
+  // Waiting, ran and yellow all keep a chip; the words and the time are its text.
+  assert.match(host.innerHTML,/data-schedule-key="signoff:s1:1:h:waiting"/);
+  assert.match(host.innerHTML,/Approved in advance/);
+  assert.match(host.innerHTML,/Ran, to read/);
+  assert.match(host.innerHTML,/data-yellow="true"/);
+  assert.match(host.innerHTML,/data-urgent="true"/);
+  // One still to approve is a decision to make, not something waiting: its ordinary label and the run time, never Waiting.
+  assert.match(host.innerHTML,/Review · runs /);
+  assert.doesNotMatch(host.innerHTML,/Waiting/);
+  // Right-click on a waiting chip acknowledges nothing: it stays until the item runs or is cancelled.
+  const chip=key=>({dataset:{signoffKey:key.split(':')[1],scheduleKey:key},
+    closest(selector){return selector.includes('signoff-key')?this:null;}});
+  const event=target=>({target,currentTarget:host,preventDefault(){}});
+  host.listeners.contextmenu(event(chip('signoff:s1:1:h:waiting')));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(writes,[]);
+  // Right-click on an ended one acknowledges its own stage, and its chip leaves the row.
+  host.listeners.contextmenu(event(chip('signoff:s3:1:h:expired')));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes.length,1);
+  assert.equal(writes[0][0],'/root/attention-queue');
+  assert.deepEqual([...writes[0][1].viewed],['signoff:s3:1:h:expired']);
+  assert.doesNotMatch(host.innerHTML,/signoff:s3:1:h:expired/);
+  dispose();
+});
+
 test('ordinary reminder Create prompts for retry or deliberate separate creation after an uncertain result', async () => {
   class Node {
     constructor(){this.children=[];this.isConnected=true;this.hidden=false;this.disabled=false;}

@@ -64,7 +64,7 @@ TASK_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status"
 SIGNOFF_FIELDS = ("id", "review_project_id", "review_scope", "proposal_revision", "payload_hash", "status_revision",
     "state", "decision_state", "actionable", "execution_state", "category", "input_kind", "operation_name", "operation_version",
     "title", "report_task", "proposer_principal_id", "proposer_agent_id", "proposer_display_name",
-    "initiated_by_principal_id", "initiated_by_display_name", "attention", "job_id",
+    "initiated_by_principal_id", "initiated_by_display_name", "attention", "job_id", "run_at", "schedule",
     "created_at", "updated_at", "updated_sequence", "supersedes_id", "superseded_by_id", "legacy_review_routing")
 MESSAGE_RECEIPT_FIELDS = ("id", "event_id", "thread_id", "created_at", "recipient_id", "recipient_name")
 # Index rows keep identities/revisions the agent passes back and the human-readable
@@ -73,7 +73,7 @@ MESSAGE_RECEIPT_FIELDS = ("id", "event_id", "thread_id", "created_at", "recipien
 SIGNOFF_INDEX_FIELDS = ("id", "review_scope", "proposal_revision", "status_revision", "state",
     "decision_state", "actionable", "execution_state", "category", "input_kind", "operation_name", "title", "report_task",
     "proposer_agent_id", "proposer_display_name", "initiated_by_display_name",
-    "attention", "job_id", "outcome", "created_at", "updated_at", "supersedes_id", "superseded_by_id")
+    "attention", "job_id", "outcome", "run_at", "schedule", "created_at", "updated_at", "supersedes_id", "superseded_by_id")
 INBOX_EVENT_FIELDS = ("id", "source_type", "source_id", "event_type", "summary", "created_at",
     "project_id", "project_slug", "actor_name", "message", "source", "entries")
 # A reminder event's compact pointer: the identities the reminder operations take back, the due time, the explicit urgency and
