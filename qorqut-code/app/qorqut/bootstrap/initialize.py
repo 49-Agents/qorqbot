@@ -304,7 +304,7 @@ def seed_instance(paths: InstancePaths, workspace: Path, selection, owner_name: 
 def _make_private(root: Path) -> None:
     """Drop every group/other permission under ``root``: the primitives write the packaged instructions as 0644."""
     for path in sorted(root.rglob("*")):
-        info = path.lstat()
+        info = private_files.stat_folder(path)
         if not stat.S_ISLNK(info.st_mode) and not private_files.is_private(info):
             private_files.set_private(path, mode=private_files.mode_of(info, mask=0o7777) & ~0o077)
 

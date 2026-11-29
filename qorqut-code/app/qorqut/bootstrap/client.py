@@ -73,7 +73,7 @@ def load_registration(path: Path) -> dict:
 
 def auth_headers(registration: dict) -> dict[str, str]:
     credential = Path(registration["workspace"]) / registration["credential_file"]
-    if path_has_symlink(credential) or not credential.is_file() or not private_files.is_private(credential.stat()):
+    if path_has_symlink(credential) or not credential.is_file() or not private_files.is_private(private_files.stat_folder(credential)):
         raise DomainError("missing_credential", "Scoped credential is missing or must have mode 0600")
     try:
         token = read_bytes(credential, limit=1024, private=True).decode().strip()

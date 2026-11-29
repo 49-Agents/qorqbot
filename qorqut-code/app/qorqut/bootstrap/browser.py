@@ -436,7 +436,7 @@ def _read_private_text(path: Path, *, limit: int = OBSERVATION_EVIDENCE_LIMIT) -
     except OSError as exc:
         raise BrowserError("Observation evidence cannot be opened safely.") from exc
     try:
-        info = os.fstat(descriptor)
+        info = private_files.stat_folder(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise BrowserError("Observation evidence is not an ordinary file.")
         if not private_files.is_private(info):

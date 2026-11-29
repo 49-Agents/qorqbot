@@ -469,7 +469,7 @@ def _verify_ownership(ownership: InstanceOwnership) -> None:
 
 def _require_store_file(path: Path) -> None:
     try:
-        info = os.lstat(path)
+        info = private_files.stat_folder(path)
     except OSError as exc:
         raise DomainError("invalid_database", "The existing Operations database is missing") from exc
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -500,7 +500,7 @@ def _readonly_uri(database: Path) -> str:
         return Path(database).resolve().as_uri() + "?mode=ro&immutable=1"
     for sidecar in (wal, shm):
         try:
-            info = os.lstat(sidecar)
+            info = private_files.stat_folder(sidecar)
         except OSError as exc:
             raise DomainError("invalid_database", "A SQLite sidecar of the Operations store is unavailable") from exc
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not private_files.is_mine(info):
@@ -684,7 +684,7 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
         except FileExistsError as exc:
             raise DomainError("backup_exists", "The backup destination already exists; a backup is never replaced") from exc
         fsync_directory(destination.parent)
-        published = os.lstat(destination)
+        published = private_files.stat_folder(destination)
         if (not stat.S_ISREG(published.st_mode) or not private_files.is_private_and_mine(published)
                 or (published.st_dev, published.st_ino) != (written.st_dev, written.st_ino)):
             raise DomainError("invalid_backup", "The published backup is not the private file this transition wrote")
