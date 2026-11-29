@@ -467,6 +467,9 @@ function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClo
   if (parentOverlay) {parentOverlay.inert = true;parent.el.setAttribute('aria-hidden','true');}
   const ov = document.createElement("div");
   ov.className = "overlay";
+  // A dialog stacked on one whose layer is raised above the usual (a browser Signoff's pop-up) goes above it, not under it.
+  const below = parentOverlay ? parseInt(getComputedStyle(parentOverlay).zIndex, 10) : NaN;
+  if (below > 300) ov.style.zIndex = String(below + 10);
   ov.innerHTML = `<div class="modal" style="width:${Number(width) || 520}px" role="dialog" aria-modal="true">
     <div class="mhead"><div class="mt">${title}</div><button class="mx" type="button" aria-label="Close">${SVG_X}</button></div>
     <div class="mbody">${body}</div>

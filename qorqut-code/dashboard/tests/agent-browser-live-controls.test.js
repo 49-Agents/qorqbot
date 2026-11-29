@@ -70,11 +70,16 @@ const A = 'A'.repeat(32), B = 'B'.repeat(32);
 // The dashboard's agents menu button as the agent workspace styles it: fixed at the top left, over every page.
 const LOGO_RULE = fs.readFileSync(path.join(__dirname, '../css/agent-workspace.css'), 'utf8').split('\n')
   .find(line => line.startsWith('.agent-workspace-app .global-agents .agent-nav-trigger {'));
-async function mounted(browser, {control = null, size = {width: 900, height: 700}, logo = false} = {}) {
+async function mounted(browser, {control = null, size = {width: 900, height: 700}, logo = false, popup = false} = {}) {
   const page = await browser.newPage({viewport: size});
-  // As in the dashboard, the agent workspace's class is on the body itself.
+  // As in the dashboard, the agent workspace's class is on the body itself. A pop-up is a browser Signoff's: a raised layer
+  // (signoffs.css) whose dialog closes on an Escape caught on document, capturing (core.js modal).
+  const main = '<main id="host" style="display:flex;height:100vh"><div id="body" style="flex:1;display:flex;min-width:0"></div></main>';
   await page.setContent((logo ? '<div class="global-agents"><button class="agent-nav-trigger">Q</button></div>' : '') +
-    '<main id="host" style="display:flex;height:100vh"><div id="body" style="flex:1;display:flex;min-width:0"></div></main>');
+    (popup ? `<div class="overlay" style="position:fixed;inset:10vh 10vw;z-index:10100;background:#111">${main}</div>` +
+      '<div class="setup-notices" style="position:fixed;right:0;bottom:0;width:200px;height:200px;z-index:10060">notice</div>' : main));
+  if (popup) await page.evaluate(() => { window.popupClosed = false;
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') window.popupClosed = true; }, true); });
   if (logo) await page.evaluate(() => document.body.classList.add('agent-workspace-app'));
   await page.addStyleTag({content: ':root{--line-2:#34424a;--wash:#19232c;--elevated:#1c2730;--fg:#fff;--fg-2:#ccc;--accent:#a2d7b3;--bg:#000;--hover:#222}body{margin:0}'});
   await page.addStyleTag({content: LOGO_RULE});
@@ -217,5 +222,29 @@ test('full screen covers the window, sizes the page to it, and Escape puts the v
     await page.evaluate(() => window.disposers.forEach(fn => fn()));
     assert.equal(await page.evaluate(() => document.querySelectorAll('.aglive-full').length), 0);
     assert.equal(await onTop(), 'logo');
+  } finally { await browser.close(); }
+});
+
+test('full screen from a pop-up covers the pop-up and the notices over it, and Escape leaves full screen without closing the pop-up', skip, async () => {
+  const browser = await chromium.launch({headless: true});
+  try {
+    const page = await mounted(browser, {size: {width: 1200, height: 800}, popup: true});
+    await live(page, 900, 700);
+    await page.click('[data-live-full]');
+    const onTop = (x, y) => page.evaluate(([x, y]) => { const at = document.elementFromPoint(x, y);
+      return at.closest('.aglive') ? 'view' : at.closest('.setup-notices') ? 'notice' : at.closest('.overlay') ? 'popup' : at.tagName; }, [x, y]);
+    assert.equal(await onTop(600, 400), 'view');
+    assert.equal(await onTop(1150, 750), 'view');
+    // Exit full screen can be clicked: nothing lies over it.
+    const exit = await page.locator('[data-live-full]').boundingBox();
+    assert.equal(await onTop(exit.x + exit.width / 2, exit.y + exit.height / 2), 'view');
+    await page.locator('[data-live-tabs]').focus();
+    await page.keyboard.press('Escape');
+    assert.deepEqual(await page.evaluate(() => [document.querySelector('.aglive').closest('.overlay') !== null,
+      document.querySelector('.aglive').style.zIndex, window.popupClosed]), [true, '', false]);
+    // Out of full screen, Escape is the pop-up's again.
+    await page.locator('[data-live-tabs]').focus();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.evaluate(() => window.popupClosed), true);
   } finally { await browser.close(); }
 });

@@ -362,7 +362,9 @@ def _skeleton(password):
         # innerText and Chrome's address parser trim it.
         core = part.lstrip() if leading else part.rstrip()
         space = part[:len(part) - len(core)] if leading else part[len(core):]
-        return run(space, 0) + run(core, len(core)) if leading else run(core, len(core)) + run(space, 0)
+        # Text readers also collapse a run of spaces inside it to one.
+        fewest = len(re.sub(r"\s+", " ", core))
+        return run(space, 0) + run(core, fewest) if leading else run(core, fewest) + run(space, 0)
     pieces = [re.escape(part) if _PLAIN_RUN.fullmatch(part) else stretch(part) for part in parts]
     if not _PLAIN_RUN.fullmatch(parts[0]):
         pieces[0] = edge(parts[0], leading=True)

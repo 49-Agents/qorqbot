@@ -238,13 +238,22 @@ async function agliveMount(agentId, body, options) {
   const setFull = on => {
     if (on === !!leaveFull) return;
     if (on) {
+      // A view inside a pop-up (a browser Signoff's) goes just above the pop-up's own layer, still under a dialog stacked on it.
+      const over = section.closest('.overlay');
+      const layer = over ? (parseInt(getComputedStyle(over).zIndex, 10) || 0) + 1 : 0;
       const mark = document.createComment('live view');
       section.replaceWith(mark); document.body.append(section); section.classList.add('aglive-full');
+      if (layer) section.style.zIndex = String(layer);
       document.body.classList.add('aglive-full-open');           // the agents menu button goes under the view (agent-focus.css)
-      const onKey = event => { if (event.key === 'Escape' && event.target !== screen && !event.defaultPrevented) { event.preventDefault(); setFull(false); } };
-      document.addEventListener('keydown', onKey);
+      // Escape leaves full screen before a pop-up's own Escape (on document, capturing) can close the pop-up; an Escape typed
+      // into the picture stays the page's, and one in a dialog opened over the view stays the dialog's.
+      const onKey = event => {
+        if (event.key !== 'Escape' || event.target === screen || event.defaultPrevented || event.target?.closest?.('.overlay')) return;
+        event.preventDefault(); event.stopPropagation(); setFull(false);
+      };
+      window.addEventListener('keydown', onKey, true);
       leaveFull = () => {
-        leaveFull = null; document.removeEventListener('keydown', onKey); section.classList.remove('aglive-full');
+        leaveFull = null; window.removeEventListener('keydown', onKey, true); section.classList.remove('aglive-full'); section.style.zIndex = '';
         document.body.classList.remove('aglive-full-open');
         if (mark.isConnected) mark.replaceWith(section); else section.remove();
         full.innerHTML = AGLIVE_ICON.full; full.setAttribute('aria-pressed', 'false'); full.setAttribute('aria-label', 'Full screen'); full.title = 'Full screen';

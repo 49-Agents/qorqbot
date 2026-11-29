@@ -174,6 +174,18 @@ class RedactorTest(unittest.TestCase):
         self.assertEqual(redact("Spc5Qzw"), "Spc5Qzw")
         self.assertEqual(redact("! Spc5Qzw"), HIDDEN)
 
+    def test_a_password_read_back_with_spaces_next_to_an_edge_symbol_collapsed_is_hidden(self):
+        # An eighth verifier's run: innerText, the snapshot and get text write two spaces as one.
+        for index, password in enumerate(("Spc3Qzw  !", "!  Spc5Qzw", "Spc4Qzw   ?!")):
+            self.save(password, site=f"site{index}.com")
+        redact = saved_sign_ins.redactor(self.root)
+        for collapsed in ("Spc3Qzw !", "! Spc5Qzw", "Spc4Qzw ?!"):
+            with self.subTest(collapsed):
+                self.assertEqual(redact(f'- StaticText "{collapsed}"\n'), f'- StaticText "{HIDDEN}"\n')
+                self.assertEqual(json.loads(redact(json.dumps({"p": collapsed, "next": "ok"}))), {"p": HIDDEN, "next": "ok"})
+        # The symbol is still required: the letters alone are not taken for these passwords.
+        self.assertEqual(redact("Spc3Qzw"), "Spc3Qzw")
+
     def test_a_long_run_of_backslashes_is_searched_in_linear_time(self):
         # A password that starts with a symbol once rescanned a run of backslashes from every position.
         import time
