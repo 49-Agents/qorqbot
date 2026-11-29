@@ -358,7 +358,7 @@ def prepare(paths, plan, *, attribution):
                     'commit': journal['commit'], 'tree': journal['tree'],
                     'index_sha256': journal['final_index']['sha256'], 'worked': worked}
         finally:
-            os.close(rootfd)
+            rootfd.close()
 
 
 def _destination(git, journal):
@@ -379,7 +379,7 @@ def _destination(git, journal):
 
 def _head_state(git, rootfd, journal, destination):
     gitdir, encoded = files._head_identity(rootfd)
-    if not file_identity.matches(journal['gitdir'], gitdir, os.fstat(rootfd).st_dev):
+    if not file_identity.matches(journal['gitdir'], gitdir, private_files.stat_folder(rootfd).st_dev):
         raise _conflict('Git directory identity changed')
     raw = base64.b64decode(encoded, validate=True)
     if destination == 'HEAD':
@@ -649,7 +649,7 @@ def publish_ref(paths, plan, *, attribution):
                     'final_index_sha256': journal['final_index']['sha256'], 'active_index': 'original',
                     'runtime_binding_activated': False, 'worked': worked}
         finally:
-            os.close(rootfd)
+            rootfd.close()
 
 
 def _stable_index_identity(info):
@@ -696,7 +696,7 @@ def _verify_open_index(gitfd, name, heldfd, expected, identity, *, original=Fals
         held = os.fstat(heldfd)
         current = _original_index_identity(held) if original else _stable_index_identity(held)
         named = seen if original else {k: seen[k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        volume = os.fstat(gitfd).st_dev
+        volume = private_files.stat_folder(gitfd).st_dev
         if (not file_identity.matches(identity, current, volume) or not file_identity.matches(identity, named, volume)
                 or data != expected):
             raise _conflict('Git index identity or contents changed: ' + name)
@@ -719,7 +719,7 @@ def _index_state(gitfd, journal, original, final):
         evidence = journal['index_publication']
         owned = {k: evidence['replacement'][k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
         index_stable = {k: identity[k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        volume = os.fstat(gitfd).st_dev
+        volume = private_files.stat_folder(gitfd).st_dev
         if file_identity.matches(evidence['original'], identity, volume) and raw == original:
             if lockfd is None:
                 return 'original', identity, None
@@ -799,7 +799,7 @@ def _index_effect(gitfd, path, journal, original, final, check):
                 expected_original = journal['index_publication']['original']
                 expected_owned = {k: journal['index_publication']['replacement'][k]
                                   for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-                if not file_identity.matches(expected_original, oldidentity, os.fstat(gitfd).st_dev) or oldraw != original:
+                if not file_identity.matches(expected_original, oldidentity, private_files.stat_folder(gitfd).st_dev) or oldraw != original:
                     raise _conflict('Original index changed before replacement')
                 _verify_open_index(gitfd, 'index.lock', lockfd, final, expected_owned)
                 _verify_open_index(gitfd, 'index', oldfd, original, expected_original, original=True)
@@ -864,7 +864,7 @@ def publish_index(paths, plan, *, attribution):
         destination = _destination(git, journal)
         rootfd = files._open_root(paths.agentic_root)
         try:
-            gitfd = private_files.open_child_folder(rootfd, '.git').descriptor
+            gitfd = private_files.open_child_folder(rootfd, '.git')
             try:
                 def check(held_lock, *, expected):
                     _reject_filters(git)
@@ -881,7 +881,7 @@ def publish_index(paths, plan, *, attribution):
                         if (incomplete_intents(paths) != [intent] or files._journal_read(relocation_path) != relocation
                                 or _read_journal(path) != journal):
                             raise _conflict('Private layout receipts changed')
-                        if not file_identity.matches(relocation['gitdir'], files._identity(os.fstat(gitfd)), os.fstat(rootfd).st_dev):
+                        if not file_identity.matches(relocation['gitdir'], files._identity(private_files.stat_folder(gitfd)), private_files.stat_folder(rootfd).st_dev):
                             raise _conflict('Git directory identity changed')
                         files._environment_facts(paths, plan, relocation, rootfd)
                         if _head_state(git, rootfd, journal, destination) != 'candidate':
@@ -912,9 +912,9 @@ def publish_index(paths, plan, *, attribution):
                         'index_publication': journal['index_publication'], 'active_index': 'final',
                         'runtime_binding_activated': False, 'worked': worked}
             finally:
-                os.close(gitfd)
+                gitfd.close()
         finally:
-            os.close(rootfd)
+            rootfd.close()
 
 
 def publish(paths, plan, *, attribution):
