@@ -1,8 +1,9 @@
 """Exclusive publication of a fully written file on Windows: not available in this first version.
 
-A Windows version needs a different shape: Windows has no folder handle that is passed from function to function, and
-the package update runs through the app rather than through a folder handle. The operations are present so that a
-caller fails with a clear message instead of a missing import.
+The only callers are the offline package update and the managed layout upgrade, which publish a written file into a
+folder that is held open. Windows has no folder handle that is passed from function to function, and the update runs
+through the app there rather than through such a handle, so every operation of this service refuses with its reason
+instead of a caller missing an import.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 from .errors import UnsupportedSystem
 
 RENAME_EXCL = 0x00000004
-_MESSAGE = "Offline managed instruction/layout upgrades are not yet supported on this operating system"
+_MESSAGE = ("Offline managed instruction/layout upgrades publish a file into an open folder, which this system has no form of; the package update runs through the app on Windows")
 
 
 class Pending:

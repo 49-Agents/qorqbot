@@ -1,7 +1,9 @@
-"""Atomic replacement of one small file on Windows: a first version, written beside it and renamed over it.
+"""Atomic replacement of one small file on Windows.
 
-Windows does not change permission bits the way Unix does, so the requested mode is applied on a best-effort basis.
-Another program may hold the target open for a moment; the replacement is retried a few times before it gives up.
+The new content is written beside the old file, flushed to the disk, and then renamed over it, so a reader sees either
+the old file or the new one. Windows does not change permission bits the way Unix does, so the requested mode is applied
+on a best-effort basis. Another program may hold the target open for a moment, and a file that is being deleted is still
+in the way until the system finishes; a replacement therefore retries a few times before it gives up.
 """
 from __future__ import annotations
 
@@ -12,6 +14,8 @@ import time
 
 RETRIES = 10
 FIRST_WAIT = 0.05
+# A refused replacement that is worth another try: the target is still held open or is being deleted.
+HELD_OPEN = (5, 32, 33, 303)
 
 
 def atomic_write(path: Path, content: bytes, *, mode: int) -> None:
@@ -31,8 +35,8 @@ def atomic_write(path: Path, content: bytes, *, mode: int) -> None:
             try:
                 os.replace(temporary, path)
                 return
-            except PermissionError:
-                if attempt + 1 == RETRIES:
+            except OSError as error:
+                if getattr(error, "winerror", None) not in HELD_OPEN or attempt + 1 == RETRIES:
                     raise
                 time.sleep(FIRST_WAIT * (attempt + 1))
     finally:

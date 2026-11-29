@@ -24,7 +24,10 @@ def data_folder() -> Path:
 
 
 def run_folder() -> Path | None:
-    """Windows has no short per-user runtime folder that is private by construction, so there is none to hand out."""
+    """Windows has no short per-user runtime folder that is private by construction, so there is none to hand out.
+
+    The one caller (a short folder for a control channel) walks on to the temporary folder when this is ``None``, and a
+    named pipe has no path limit in the first place."""
     return None
 
 
