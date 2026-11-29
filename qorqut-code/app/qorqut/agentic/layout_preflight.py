@@ -38,11 +38,11 @@ def check(root, run):
     from .layout_git import _index_entries
 
     try:
-        rootfd = private_files.open_folder(root).descriptor
+        rootfd = private_files.open_folder(root)
         try:
-            gitfd = private_files.open_child_folder(rootfd, '.git').descriptor
+            gitfd = private_files.open_child_folder(rootfd, '.git')
             try:
-                git_identity = _identity(os.fstat(gitfd))
+                git_identity = _identity(private_files.stat_folder(gitfd))
                 try:
                     _read_at(gitfd, 'packed-refs', 96 * 1024 * 1024)
                 except FileNotFoundError:
@@ -71,15 +71,15 @@ def check(root, run):
                     raise OSError('Git HEAD identity diverged')
                 if destination == 'HEAD' and head != oid + b'\n':
                     raise OSError('Git HEAD identity diverged')
-                if (_identity(os.fstat(gitfd)) != git_identity or
+                if (_identity(private_files.stat_folder(gitfd)) != git_identity or
                         _identity(private_files.stat_entry(rootfd, '.git')) != git_identity or
                         _read_at(gitfd, 'HEAD', 4096) != (head, head_identity) or
                         _read_at(gitfd, 'index', 96 * 1024 * 1024) != (index, index_identity)):
                     raise OSError('Git metadata changed')
             finally:
-                os.close(gitfd)
+                gitfd.close()
         finally:
-            os.close(rootfd)
+            rootfd.close()
     except (OSError, UnicodeError, DomainError):
         return [{'code': 'git_preflight_failed', 'reason': 'Unsupported or unsafe Git state'}]
     return []
