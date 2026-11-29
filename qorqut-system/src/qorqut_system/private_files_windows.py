@@ -313,6 +313,25 @@ class Folder:
         return f"Folder({str(self.path)!r})"
 
 
+def _takes_a_folder(function):
+    """A folder position takes what the Unix half takes: an opened ``Folder``, or a path, opened here and closed after.
+
+    The Unix half accepts both for every operation inside a folder, so a caller written once works on either system.
+    Nothing changes for a caller that already holds the folder."""
+    def wrapper(folder, *args, **kwargs):
+        if not isinstance(folder, (str, bytes, os.PathLike)):
+            return function(folder, *args, **kwargs)
+        opened = open_folder(folder)
+        try:
+            return function(opened, *args, **kwargs)
+        finally:
+            opened.close()
+    wrapper.__name__ = function.__name__
+    wrapper.__doc__ = function.__doc__
+    return wrapper
+
+
+@_takes_a_folder
 def scan_folder(folder):
     """The folder's entries as the system's own directory entries.
 
@@ -324,6 +343,7 @@ def scan_folder(folder):
     return os.scandir(folder)
 
 
+@_takes_a_folder
 def duplicate_folder(folder):
     """The same folder a second time.
 
@@ -569,6 +589,7 @@ def open_folder(folder, name=None, *, create=False, mode=DIRECTORY_MODE, follow_
     return Folder(path, final, index)
 
 
+@_takes_a_folder
 def stat_folder(folder):
     """The identity of the open folder itself, with its access rules; a descriptor is read as it is held."""
     if isinstance(folder, int):
@@ -585,11 +606,13 @@ def stat_folder(folder):
     return _note(os.lstat(_native(path)), path=path)
 
 
+@_takes_a_folder
 def list_entries(folder):
     """The names in the open folder."""
     return os.listdir(_native(_verified(folder)._final))
 
 
+@_takes_a_folder
 def walk_entries(folder):
     """The names in the folder one at a time, so a caller that stops at its own bound does not list the rest."""
     scanned = os.scandir(_native(_verified(folder)._final))
@@ -598,6 +621,7 @@ def walk_entries(folder):
             yield entry.name
 
 
+@_takes_a_folder
 def stat_entry(folder, name):
     """The identity of ``name`` inside the open folder, without following a final link."""
     name = _checked_name(name)
@@ -609,6 +633,7 @@ def stat_entry(folder, name):
     return _note(info, path=path)
 
 
+@_takes_a_folder
 def open_read(folder, name, *, nonblock=False):
     """Open a file inside the folder for reading.
 
@@ -624,6 +649,7 @@ def read_only_flags():
     return os.O_RDONLY | getattr(os, "O_BINARY", 0)
 
 
+@_takes_a_folder
 def create_file(folder, name, *, mode=FILE_MODE):
     """Create a new file in the folder exclusively and return its open descriptor."""
     handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
@@ -635,6 +661,7 @@ def create_file(folder, name, *, mode=FILE_MODE):
         raise
 
 
+@_takes_a_folder
 def create_entry(folder, name, data, *, mode=FILE_MODE, sync=True):
     """Create a new file in the folder exclusively; an existing file is never replaced."""
     handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
@@ -647,6 +674,7 @@ def create_entry(folder, name, data, *, mode=FILE_MODE, sync=True):
         _close(handle)
 
 
+@_takes_a_folder
 def replace_entry(folder, name, data, *, mode=FILE_MODE, sync=True, prefix=None, suffix="", token_bytes=8,
                   chmod=True):
     """Write a new file beside ``name``, flush it, then swap it in, retrying while another program holds the target."""
@@ -670,6 +698,7 @@ def replace_entry(folder, name, data, *, mode=FILE_MODE, sync=True, prefix=None,
             pass
 
 
+@_takes_a_folder
 def ensure_entry(folder, name, *, mode=FILE_MODE):
     """Make sure a private file exists, keeping what a file that is there already holds."""
     name = _checked_name(name)
@@ -694,6 +723,7 @@ def ensure_entry(folder, name, *, mode=FILE_MODE):
         _close(handle)
 
 
+@_takes_a_folder
 def append_entry(folder, name, data, *, mode=FILE_MODE):
     """Append to a file in the folder, creating it private when it is missing."""
     name = _checked_name(name)
@@ -710,6 +740,7 @@ def append_entry(folder, name, data, *, mode=FILE_MODE):
         _close(handle)
 
 
+@_takes_a_folder
 def remove_entry(folder, name, *, missing_ok=False):
     """Remove a file inside the folder."""
     name = _checked_name(name)
@@ -721,6 +752,7 @@ def remove_entry(folder, name, *, missing_ok=False):
             raise
 
 
+@_takes_a_folder
 def sync_folder(folder):
     """Windows does not flush a folder; a created file is flushed through its own handle."""
     _verified(folder)
@@ -808,6 +840,12 @@ def _apply_dacl(path, owner, *, inherit):
         _free(descriptor)
 
 
+def _seal_if_private(path, mode):
+    """A mode with no group or other bits means this user alone on Unix; on Windows it means the private list."""
+    if mode & 0o077 == 0:
+        _apply_dacl(Path(path), _user_sid(), inherit=os.path.isdir(_native(path)))
+
+
 def _adopt_security(path):
     """A file this layer made takes the private access list, so its access does not depend on the folder above it."""
     try:
@@ -844,6 +882,7 @@ def user_key():
     return os.environ.get("USERNAME") or os.environ.get("USERPROFILE") or "user"
 
 
+@_takes_a_folder
 def read_link(folder, name=None):
     """What a link points at, exactly as the system writes it; a missing link raises ``OSError``."""
     if isinstance(folder, Folder):
@@ -906,6 +945,7 @@ def fsync_directory(path):
         raise FileNotFoundError(2, "A private directory is missing", str(path))
 
 
+@_takes_a_folder
 def open_private_file(folder, name, *, append=False):
     """Open (or create) a private file in the folder for writing; the caller closes the stream."""
     name = _checked_name(name)
@@ -948,6 +988,7 @@ def write_private_file(directory, name, data):
     return target
 
 
+@_takes_a_folder
 def open_child_folder(folder, name, *, create=False, mode=DIRECTORY_MODE, sync=True):
     """Open a folder inside the folder, creating it private when asked."""
     name = _checked_name(name)
@@ -965,20 +1006,25 @@ def open_child_folder(folder, name, *, create=False, mode=DIRECTORY_MODE, sync=T
 
 
 def make_folder_path(path, *, mode=DIRECTORY_MODE, parents=False):
-    """Make the folder at ``path`` when it is missing, with no other step."""
+    """Make the folder at ``path`` when it is missing, with the access rules its mode asks for."""
     path = Path(path)
     if os.path.isdir(_native(path)):
         return
     _make_folders(path, parents=parents)
+    _seal_if_private(path, mode)
 
 
+@_takes_a_folder
 def make_folder(folder, name, *, mode=DIRECTORY_MODE):
-    """Make a folder inside the folder, refusing an existing name."""
+    """Make a folder inside the folder, refusing an existing name, with the access rules its mode asks for."""
     name = _checked_name(name)
     _verified(folder)
-    os.mkdir(_native(_folder_path(folder, name)))
+    path = _folder_path(folder, name)
+    os.mkdir(_native(path))
+    _seal_if_private(path, mode)
 
 
+@_takes_a_folder
 def remove_folder(folder, name, *, missing_ok=False):
     """Remove an empty folder inside the folder."""
     name = _checked_name(name)
@@ -990,6 +1036,7 @@ def remove_folder(folder, name, *, missing_ok=False):
             raise
 
 
+@_takes_a_folder
 def remove_tree(folder, name, *, ignore_errors=False):
     """Remove a folder inside the folder with everything it holds; the folder itself is not removed."""
     name = _checked_name(name)
@@ -997,6 +1044,7 @@ def remove_tree(folder, name, *, ignore_errors=False):
     shutil.rmtree(_native(_folder_path(folder, name)), ignore_errors=ignore_errors)
 
 
+@_takes_a_folder
 def open_entry(folder, name, flags, *, mode=FILE_MODE):
     """Open a name inside the folder with the caller's own flags, refusing a final link or junction."""
     name = _checked_name(name)
@@ -1017,6 +1065,7 @@ def open_entry(folder, name, flags, *, mode=FILE_MODE):
         raise
 
 
+@_takes_a_folder
 def rename_entry(folder, source, target):
     """Give the name ``source`` in the folder the new name ``target``; an existing target is replaced."""
     source = _checked_name(source)
@@ -1025,6 +1074,7 @@ def rename_entry(folder, source, target):
     _retry_rename(_folder_path(folder, source), _folder_path(folder, target), replace=True)
 
 
+@_takes_a_folder
 def rename_entry_exclusive(folder, source, target, *, target_folder=None):
     """Give ``source`` in ``folder`` the new name ``target`` in ``target_folder``; an existing target is refused."""
     source = _checked_name(source)
@@ -1036,6 +1086,7 @@ def rename_entry_exclusive(folder, source, target, *, target_folder=None):
     _retry_rename(_folder_path(folder, source), _folder_path(target_folder, target), replace=False)
 
 
+@_takes_a_folder
 def link_entry(folder, source, target, *, target_folder=None, follow_symlinks=False):
     """Make ``source`` in ``folder`` appear under the name ``target`` in ``target_folder``.
 
