@@ -323,6 +323,9 @@ PREPARED_HOOKS = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "
                             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/bin/sh /x/.qorqut/codex-hook activity"}]}]}}
 
 
+@unittest.skipIf(sys.platform == "win32",
+                 "these tests start a stand-in client, a script with a Unix start line, which Windows cannot run; "
+                 "starting a client on Windows comes in a later step")
 class DriverCase(unittest.TestCase):
     def setUp(self):
         self.isolated = isolated_cli_environment.isolate(self)
