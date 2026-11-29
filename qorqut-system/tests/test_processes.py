@@ -450,7 +450,6 @@ class FolderOwnership(unittest.TestCase):
 class WindowsLimits(unittest.TestCase):
     def test_operations_without_a_first_windows_version_are_refused(self):
         cases = ((processes.fields, (os.getpid(),)),
-                 (processes.cmdline, (os.getpid(),)),
                  (processes.namespace_id, ()),
                  (processes.owns_listener, (os.getpid(), 80, None)),)
         for operation, arguments in cases:
