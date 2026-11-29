@@ -74,7 +74,7 @@ test('a note with actions shows them on their own line, stays until handled and 
     {label:'In 1 hour',run:()=>calls.push('hour')},{label:'Tomorrow',run:()=>calls.push('tomorrow')},{label:'Done',run:async()=>{if(fail)throw new Error('Could not dismiss');calls.push('done');}}]});
   const el=box.children[0];
   assert.match(el.className,/has-actions/);
-  assert.match(el.innerHTML,/<span class="reply-name">Text Fares.<\/span><span class="reply-preview">Reminder · due now<\/span>/);
+  assert.match(el.innerHTML,/<span class="reply-name" title="Text Fares.">Text Fares.<\/span><span class="reply-preview">Reminder · due now<\/span>/);
   assert.match(el.innerHTML,/<div class="toast-actions sg-body sg-chat"><div class="sg"><div class="sg-actions"><button type="button" class="sg-reject" data-note-action="0">In 1 hour<\/button><button type="button" class="sg-reject" data-note-action="1">Tomorrow<\/button><button type="button" class="sg-approve sg-primary-action" data-note-action="2">Done<\/button>/);
   assert.equal(timers.length,0);
   const button=index=>({dataset:{noteAction:String(index)}}),click=index=>{const b=button(index);let stopped=false;el.listeners.click({target:{closest:sel=>sel==='[data-note-action]'?b:null},stopPropagation(){stopped=true}});return stopped;};

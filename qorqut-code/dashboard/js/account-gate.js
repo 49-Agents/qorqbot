@@ -47,7 +47,11 @@ const accountGate = (() => {
   // The new-version notice is an ordinary pop-up (core.js notify), like every other notification: it stays until
   // Later, Download or its close button. Later and Download keep it away for this browser session; the close button only
   // until the page is next loaded. The six-hourly recheck never shows the same version twice on one page.
-  const UPDATE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>';
+  // The Qorqbot mark in white (css/brand/qorqbot-mark.svg with the colours swapped): a white body, its eyes and mustache
+  // in the pop-up's own background colour.
+  const UPDATE_ICON = '<svg viewBox="26 32 110 110" aria-hidden="true"><path fill="#fff" d="M31 86 C31 60 52 37 79 37 C106 36 129 59 130 86 C131 113 109 136 81 136 C54 137 31 115 31 86 Z"/>'
+    + '<g style="fill:var(--elevated,#161616)" transform="rotate(-22 80 86)"><path transform="translate(90 73) rotate(-12)" d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/><path transform="translate(116.5 72) rotate(-12)" d="M0 -10.5 C6 -6 6 6 0 10.5 C-6 6 -6 -6 0 -10.5 Z"/></g>'
+    + '<g style="fill:var(--elevated,#161616)" transform="translate(5 0) rotate(-22 80 86)"><path transform="translate(91 103) scale(.65) translate(-91 -103)" d="M91 101 C86 96 82 97 75 101 C64 107 54 103 53 90 C46 108 58 120 73 115 C82 113 88 108 91 105 C95 108 101 113 109 114 C123 117 134 106 127 89 C126 102 117 106 107 101 C100 97 96 96 91 101 Z"/></g></svg>';
   let shownUpdate = null;
   function paintUpdate(view) {
     const notice = updateMessage(view);
