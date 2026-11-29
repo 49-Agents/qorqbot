@@ -6,7 +6,6 @@ The shared service samples these small files once per minute.
 """
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,11 @@ import tempfile
 import time
 import uuid
 from urllib.error import HTTPError
+
+try:
+    import fcntl
+except ImportError:          # Windows takes the installed layer's lock, the same lock the server takes
+    fcntl = None
 
 PROC_ROOT = Path('/proc')
 CONNECTOR_TIMEOUT = 20
@@ -371,14 +375,26 @@ def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeou
 
 
 @contextmanager
+def _locked(fd):
+    """Hold an exclusive lock on the open lock file: ``flock`` here, the layer's own lock on Windows."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+        return
+    from qorqut_system import locks
+    with locks.held(fd):
+        yield
+
+
+@contextmanager
 def activity_lock(path):
     lock = path.with_suffix('.lock')
     if not safe_path(lock):
         raise ValueError('unsafe activity lock')
     fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        with _locked(fd):
+            yield
     finally:
         os.close(fd)
 
