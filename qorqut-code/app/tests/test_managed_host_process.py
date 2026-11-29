@@ -5,7 +5,6 @@ import isolated_cli_environment
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -16,6 +15,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
+from qorqut_system import processes
 
 from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROTECTED, SLEEPER, new_uuid, settle,  # noqa: F401
                                wait_for)
@@ -215,8 +215,8 @@ class SubprocessHostTest(ManagedTestCase):
 
     def test_stale_files_of_a_dead_host_are_cleaned_and_the_next_start_works(self):
         verified = self.start()
-        os.kill(verified.host_pid, signal.SIGKILL)
-        os.killpg(verified.claude_pid, signal.SIGKILL)
+        processes.kill_pid(verified.host_pid)            # the layer: SIGKILL on Unix, the same abrupt end on Windows
+        processes.kill_process_group(verified.claude_pid)
         wait_for(lambda: not layout.lock_held(self.state / layout.LOCK_FILE), message="the lock to be released")
         self.assertEqual(launcher.inspect_host(self.state).status, "absent")
         self.assertTrue((self.state / layout.TOKEN_FILE).exists())
@@ -772,7 +772,7 @@ class StaleClaudeTest(SubprocessHostTest):
 
     def test_a_new_host_does_not_start_beside_the_orphaned_claude_of_a_killed_host(self):
         verified, claude, identity = self.orphan()
-        os.kill(verified.host_pid, signal.SIGKILL)                    # SIGKILL / OOM: no chance to close anything
+        processes.kill_pid(verified.host_pid)                         # killed outright, as a crash or OOM does: no chance to close
         wait_for(lambda: not layout.lock_held(self.state / layout.LOCK_FILE), message="the lock to be released")
         self.assertTrue(layout.process_alive(claude, identity), "the fake driver has no death signal: the orphan is still there")
         again = self.start()
@@ -784,7 +784,7 @@ class StaleClaudeTest(SubprocessHostTest):
 
     def test_clean_stale_records_that_it_stopped_the_orphan(self):
         verified, claude, identity = self.orphan()
-        os.kill(verified.host_pid, signal.SIGKILL)
+        processes.kill_pid(verified.host_pid)
         wait_for(lambda: not layout.lock_held(self.state / layout.LOCK_FILE), message="the lock to be released")
         self.assertTrue(layout.clean_stale(self.state))
         self.assertFalse(layout.process_alive(claude, identity))

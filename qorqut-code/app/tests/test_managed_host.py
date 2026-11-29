@@ -19,7 +19,6 @@ import collections
 import json
 import os
 import queue
-import signal
 import socket
 import subprocess
 import sys
@@ -33,6 +32,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
+from qorqut_system import processes
 
 
 PROTECTED = {"-p", "--print", "--input-format", "--output-format", "--permission-prompt-tool", "--resume", "-r", "--session-id"}
@@ -196,7 +196,7 @@ class FakeSession:
         child = self._child
         if child is not None and child.poll() is None:
             try:
-                os.killpg(child.pid, signal.SIGKILL)
+                processes.kill_process_group(child.pid)   # the layer: a Unix process group, this one process on Windows
             except OSError:
                 pass
             child.wait()
