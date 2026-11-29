@@ -326,7 +326,7 @@ def _takes_a_folder(function):
     A base path follows links exactly as it does on Unix, because that is what the Unix half does with a path; the name
     the operation reads or writes inside it is never followed on either system. The three operations that give a path a
     meaning of its own -- ``stat_folder``, ``scan_folder`` and ``walk_entries`` -- are not wrapped and keep their own
-    path branches."""
+    path branches, and neither is ``read_link``, which reads the link itself."""
     def wrapper(folder, *args, **kwargs):
         if not isinstance(folder, (str, bytes, os.PathLike)):
             return function(folder, *args, **kwargs)
@@ -897,10 +897,12 @@ def user_key():
     return os.environ.get("USERNAME") or os.environ.get("USERPROFILE") or "user"
 
 
-@_takes_a_folder
 def read_link(folder, name=None):
-    """What a link points at, exactly as the system writes it; a missing link raises ``OSError``."""
-    if isinstance(folder, Folder):
+    """What a link points at, exactly as the system writes it; a missing link raises ``OSError``.
+
+    ``name`` reads a link inside an opened folder, so a walk of a tree reads one without building a path. The link
+    itself is read through the system's own call, never opened as the folder or file it points at, as on Unix."""
+    if isinstance(folder, Folder) and name is not None:
         _verified(folder)
     return os.readlink(_native(_folder_path(folder, name)))
 
