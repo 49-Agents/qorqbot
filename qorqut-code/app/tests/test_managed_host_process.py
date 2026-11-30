@@ -15,7 +15,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
-from qorqut_system import locks, processes
+from qorqut_system import locks, private_files, processes
 
 from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROTECTED, SLEEPER, new_uuid, settle,  # noqa: F401
                                read_line, stop_and_wait, wait_for)
@@ -252,7 +252,9 @@ class LauncherTest(ManagedTestCase):
     def test_prepare_launch_writes_a_private_file_and_refuses_bad_specs(self):
         record = launcher.prepare_launch(self.state, self.spec())
         path = self.state / layout.LAUNCH_FILE
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, layout.LAUNCH_FILE)))
+        if sys.platform != "win32":                 # Windows keeps no owner/group/other bits: its access list holds them
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(path.read_text())["token"], record["token"])
         self.assertGreaterEqual(len(record["token"]), 32)
         for bad in ({"agent_id": new_uuid()}, {"folder": "relative"}, {"folder": str(self.root / "missing")}, {"args": [1]},
@@ -363,10 +365,13 @@ class StateHelpersTest(ManagedTestCase):
 
     def test_private_files_are_refused_when_others_can_read_them(self):
         path = self.state / "x.json"
-        path.write_text("{}")
-        os.chmod(path, 0o644)
-        self.assertIsNone(layout.read_json(path))
-        os.chmod(path, 0o600)
+        layout.write_private(path, b"{}")
+        if sys.platform != "win32":
+            # A Windows file keeps its readers in its own access list, which a mode cannot loosen; the other systems say the
+            # same thing in mode bits, so only there can this test make the file readable by another account.
+            os.chmod(path, 0o644)
+            self.assertIsNone(layout.read_json(path))
+            os.chmod(path, 0o600)
         self.assertEqual(layout.read_json(path), {})
         link = self.state / "link.json"
         link.symlink_to(path)
@@ -614,7 +619,9 @@ class HostEnvironmentFileTest(ManagedTestCase):
         launch = launcher.prepare_launch(self.state, self.spec())
         launcher._add_host_environment(self.state, {"HTTPS_PROXY": proxy})
         self.assertEqual(json.loads((self.state / layout.LAUNCH_FILE).read_text())["host_env"], {"HTTPS_PROXY": proxy})
-        self.assertEqual((self.state / layout.LAUNCH_FILE).stat().st_mode & 0o777, 0o600)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, layout.LAUNCH_FILE)))
+        if sys.platform != "win32":                 # Windows keeps no owner/group/other bits: its access list holds them
+            self.assertEqual((self.state / layout.LAUNCH_FILE).stat().st_mode & 0o777, 0o600)
         stop = threading.Event()
         host = host_module.ManagedHost(self.state, driver_class=Watching)
         with mock.patch.dict(os.environ):

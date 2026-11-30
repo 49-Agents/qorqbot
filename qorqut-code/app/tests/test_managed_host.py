@@ -32,7 +32,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
-from qorqut_system import processes
+from qorqut_system import private_files, processes
 
 
 PROTECTED = {"-p", "--print", "--input-format", "--output-format", "--permission-prompt-tool", "--resume", "-r", "--session-id"}
@@ -420,9 +420,12 @@ class HostStateTest(ManagedTestCase):
         running = InProcessHost(self)
         running.ready()
         self.assertFalse((self.state / layout.LAUNCH_FILE).exists())
-        for name in (layout.TOKEN_FILE, layout.HOST_FILE, layout.EVENTS_FILE, layout.SENT_FILE, layout.SOCKET_FILE, layout.LOCK_FILE):
-            mode = (self.state / name).lstat().st_mode & 0o777
-            self.assertEqual(mode & 0o077, 0, "%s is not private: %o" % (name, mode))
+        for name in (layout.TOKEN_FILE, layout.HOST_FILE, layout.EVENTS_FILE, layout.SENT_FILE, layout.LOCK_FILE):
+            # A Windows file keeps its readers in its own access list, the other systems in its mode bits; the layer asks
+            # whichever one that system keeps. The channel itself is a pipe there, a name outside the folder.
+            self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, name)), name)
+        if sys.platform != "win32":
+            self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, layout.SOCKET_FILE)))
         record = layout.read_host(self.state)
         self.assertEqual((record["agent_id"], record["state"], record["host_pid"]), (self.agent, "ready", os.getpid()))
         self.assertNotIn(running.launch["token"], json.dumps(record))
@@ -470,7 +473,9 @@ class HostStateTest(ManagedTestCase):
         for marker in (seen["marker"], layout.read_json(marker_path)):
             self.assertEqual(marker, {"schema_version": 1, "host_id": launch["instance"], "host_pid": os.getpid(),
                                       "host_ticks": ticks, "agent_id": self.agent, "instance": launch["instance"]})
-        self.assertEqual(marker_path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(marker_path.parent, marker_path.name)))
+        if sys.platform != "win32":                    # Windows keeps no owner/group/other bits: its access list holds them
+            self.assertEqual(marker_path.stat().st_mode & 0o777, 0o600)
         self.assertLess(marker_path.stat().st_size, 4096)
         self.assertIsInstance(seen["marker"]["host_ticks"], str)
         # hello and status expose the same ticks the probe-side owner string is built from, for host and claude
