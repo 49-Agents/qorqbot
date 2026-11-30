@@ -148,6 +148,16 @@ class ReplacingALinkToAFolder(WindowsTestCase):
         shutil.rmtree(first)                                          # and the folder it named can go
         self.assertFalse(first.exists())
 
+    def test_a_folder_on_the_name_is_refused_as_the_rename_refuses_it_on_unix(self):
+        """``replace_link`` promises a link for a link; a real folder is left to the refusal Unix gives."""
+        _first, _second, link = self.builds()
+        os.unlink(link)
+        link.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            private_files.replace_link("build-2", link)
+        self.assertTrue(link.is_dir())
+        self.assertEqual([entry.name for entry in self.parent.iterdir() if entry.name.startswith(".")], [])
+
     def test_the_rename_through_the_link_handle_replaces_a_link_to_a_folder(self):
         """The atomic form ``replace_link`` tries first; the run's log says whether this system allows it."""
         _first, _second, link = self.builds()

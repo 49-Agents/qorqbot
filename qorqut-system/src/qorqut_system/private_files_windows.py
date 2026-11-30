@@ -1236,6 +1236,9 @@ def replace_link(target, link):
     refuses that form too, the old link is renamed aside, the new one renamed in, and the old one removed: between those
     two renames a reader finds no link at all, which Unix never does."""
     link = Path(link)
+    if os.path.lexists(link) and not os.path.islink(link) and os.path.isdir(link):
+        # What the rename refuses on Unix: a folder is not replaced by a link, and a file on the name is.
+        raise IsADirectoryError(errno.EISDIR, "Is a directory", str(link))
     temporary = link.with_name(f".{link.name}.{secrets.token_hex(8)}")
     make_link(target, temporary)
     try:
