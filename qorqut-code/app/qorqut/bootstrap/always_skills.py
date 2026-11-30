@@ -16,8 +16,7 @@ import json
 import os
 from pathlib import Path
 import sys
-
-from qorqut_system import private_files
+import tempfile
 
 
 def agentic_policy(registration_path):
@@ -50,7 +49,7 @@ def _write_private(path: Path, value: dict) -> None:
     if not _no_symlink(path):
         raise OSError("Receipts cannot follow symlinks")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temporary = private_files.make_temporary_file(folder=path.parent, prefix=".skills-")
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".skills-")
     try:
         with os.fdopen(fd, "w") as handle:
             json.dump(value, handle)

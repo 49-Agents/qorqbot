@@ -30,8 +30,6 @@ import stat
 import tarfile
 import zipfile
 
-from qorqut_system import private_files
-
 LIMIT = 1024 ** 3
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
 # A bundle's platform: ``any``, or the manifest's platform word and the processor (``extension_index.bundle_platform``).
@@ -350,6 +348,7 @@ def check_bundle(archive):
     beside the archive, so the archive's folder must be writable.
     """
     from qorqut.extension_contract import ContractError, check_folder, load_manifest
+    from qorqut_system import private_files
 
     # Unpacked beside the archive, not in the system temporary folder: on macOS that is under /var, a symlink to
     # /private/var, and a bundle is unpacked only on a path without links.
