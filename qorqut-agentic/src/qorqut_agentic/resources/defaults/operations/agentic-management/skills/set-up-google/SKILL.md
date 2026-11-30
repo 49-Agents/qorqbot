@@ -27,11 +27,13 @@ Call `google_setup` with action `status`.
 
 1. Call `google_setup_start`. The owner approves once on one card. Nothing is
    made in Google before that.
-2. Follow the steps in its result. The owner signs in to Google in the live
-   browser view when Google asks; never type or ask for a password.
+2. Follow the steps in its result. The owner only signs in to Google in the
+   live browser view when Google asks; never type or ask for a password. Do
+   everything else yourself.
 3. Call `google_setup` with action `connect`, the client id and the client
-   secret. Open the Google address it returns in the agent browser and let the
-   owner approve every permission. Qorqbot finishes by itself.
+   secret. Open the Google address it returns in the agent browser and approve
+   every permission yourself; the owner approved this on the card. Qorqbot
+   finishes by itself.
 
 Work Google's pages out yourself; do not ask the owner where to click. Never
 write the client secret in Chat, a note, a Task or anywhere except that one

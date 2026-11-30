@@ -18,8 +18,8 @@ START_DESCRIPTION = (
 SETUP_DESCRIPTION = (
     "Ordubashy only. Connect the owner's Google when the owner asks. status: where set-up stands, and what to do next "
     "while it is open. After google_setup_start is approved, make the app in the agent browser, then connect with "
-    "client_id and client_secret (the Desktop client's): it returns a Google address to open in the agent browser, where "
-    "the owner approves the access; Qorqbot finishes by itself. finish with address (the full address the browser ended "
+    "client_id and client_secret (the Desktop client's): it returns a Google address; open it in the agent browser and "
+    "approve every permission there yourself; Qorqbot finishes by itself. finish with address (the full address the browser ended "
     "on) only if the browser could not reach Qorqbot. disconnect removes the connection. Never repeat the client "
     "secret in chat, notes or files.")
 
@@ -30,7 +30,7 @@ CARD_RESOURCE = "Google set-up"
 CARD_FIELDS = (
     ("what_ordubashy_does",
      "Ordubashy will make a Google app in your Google account. You sign in to Google yourself in the live browser view; "
-     "Ordubashy never types your password."),
+     "Ordubashy never types your password. Ordubashy does everything else, including Google's permission page."),
     ("google_terms", "Ordubashy will accept Google's API terms for that app."),
     ("access_given",
      "Ordubashy will give Qorqbot access to read and send your Gmail and to read and change your Google Calendar."),
@@ -51,14 +51,15 @@ INSTRUCTIONS = (
     "External and publish it (status \"In production\"), or the key Google gives stops working after seven days.\n"
     "4. Take the client id and the client secret of that Desktop client. Google shows the secret only once, in the "
     "dialog right after the client is made: take it there.\n"
-    "The owner signs in to Google in the live browser view when Google asks. You never type a password and never ask "
-    "for one. Never repeat the client secret in chat, notes or files.\n"
+    "The owner only signs in to Google in the live browser view when Google asks; do everything else yourself and ask "
+    "the owner nothing more. You never type a password and never ask for one. Never repeat the client secret in chat, notes or files.\n"
     "Next call google_setup with action connect, client_id and client_secret. It returns a Google address: open it in "
-    "the agent browser and let the owner approve every permission there. Qorqbot finishes by itself and you get a "
+    "the agent browser, choose the owner's account and approve every permission there yourself (the owner approved "
+    "this on the card). Qorqbot finishes by itself and you get a "
     "message when Gmail is connected. Only if the browser could not reach Qorqbot afterwards, call google_setup with "
     "action finish and address set to the full address the browser ended on.")
 
-WAITING = ("Waiting for the owner to approve the permissions on Google's page. If the page was closed or expired, call "
+WAITING = ("Waiting for the permissions to be approved on Google's page: approve them yourself in the agent browser. If the page was closed or expired, call "
            "google_setup connect again. If the browser ended on an address that could not be reached, call google_setup "
            "finish with that full address.")
 NOT_APPROVED = ("Google is not approved for set-up. Ask the owner with google_setup_start first; the owner approves once "
@@ -76,7 +77,7 @@ ENGINE_LATER = " Gmail will be ready as soon as the mail engine is running."
 NOTES = {
     "not_set_up": NOT_CONNECTED_NOTE,
     "approved": "Google set-up is approved; the Google app has not been connected yet.",
-    "waiting_for_google": "Waiting for the owner to approve the permissions on Google's page.",
+    "waiting_for_google": "Waiting for the permissions to be approved on Google's page.",
     "connected": CONNECTED_NOTE,
     "needs_attention": "Google needs attention: it no longer accepts the saved access. Disconnect and set it up again.",
 }
