@@ -17,6 +17,8 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut import agent_trust as trust
+
+import windows_access
 from qorqut_system import private_files
 
 
@@ -88,7 +90,10 @@ class EnvironmentTests(Base):
 class ClaudeTests(Base):
     def test_trust_is_added_and_everything_else_kept(self):
         self.claude({"userID": "u", "projects": {"/other": {"hasTrustDialogAccepted": False}, "/a": {"history": [1]}}})
-        os.chmod(self.home / ".claude.json", 0o600)
+        if os.name == "nt":
+            private_files.set_private(self.home / ".claude.json")     # what 0600 means here
+        else:
+            os.chmod(self.home / ".claude.json", 0o600)
         self.assertEqual(trust.trust_claude(self.home / ".claude.json", ["/a"]), trust.TRUSTED)
         data = self.claude_data()
         self.assertEqual(data["userID"], "u")
@@ -99,6 +104,19 @@ class ClaudeTests(Base):
             self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(self.home / ".claude.json")))
         else:
             self.assertEqual(os.stat(self.home / ".claude.json").st_mode & 0o777, 0o600)
+
+    def test_a_file_that_is_not_private_is_not_made_private_by_the_write(self):
+        self.claude({"projects": {"/a": {"hasTrustDialogAccepted": False}}})
+        path = self.home / ".claude.json"
+        if os.name == "nt":
+            windows_access.let_everyone_read(path)                    # what 0644 means here
+        else:
+            os.chmod(path, 0o644)
+        self.assertEqual(trust.trust_claude(path, ["/a"]), trust.TRUSTED)
+        if os.name == "nt":
+            self.assertFalse(private_files.is_private(private_files.stat_folder(path)))
+        else:
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
 
     def test_already_trusted_writes_nothing(self):
         self.claude({"projects": {"/a": {"hasTrustDialogAccepted": True}}})
