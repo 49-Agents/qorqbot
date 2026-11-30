@@ -359,6 +359,11 @@ def extract(archive, destination, top):
             # folder members and every link's target are read first, so a link to a link can be followed before the loop
             # reaches either. On Unix the answer is ignored; on Windows a link to a folder must be made as one.
             folders = {member.filename.rstrip("/") for member in members if member.is_dir()}
+            # A folder is in the list twice over: written as its own entry, and implied by everything below it. A link to
+            # such a folder has to be made as a folder link too, or the link that names it cannot be entered either.
+            for member in members:
+                names = member.filename.rstrip("/").split("/")
+                folders.update("/".join(names[:index]) for index in range(1, len(names)))
             links = {member.filename: package.read(member).decode()
                      for member in members
                      if stat.S_ISLNK(member.external_attr >> 16) and member.file_size <= LIMITS["link"]}
