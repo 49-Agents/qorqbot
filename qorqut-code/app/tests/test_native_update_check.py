@@ -25,6 +25,7 @@ import yaml
 
 from qorqut.bootstrap import native_update_check as module
 from qorqut.composition.assembly import host_assembly
+from qorqut_system import locks
 from qorqut.extensions import NO_EXTENSIONS
 from qorqut.instance_paths import InstancePaths
 from qorqut.service.changes import ChangeFeed
@@ -437,6 +438,42 @@ class UpdaterTests(StoreCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.update(CHECK_BEFORE_RECORD="1")
         self.assertEqual(self.state(), ("restored-before-start", "old", "old launcher\n"))
+
+
+
+class UpdateLockTests(StoreCase):
+    """The updater takes the folder's lock and the instance's lifetime lock before it changes anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.folder / "root"
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        shutil.copy2(UPDATER, runtime / "update.py")
+        (runtime / "launch.py").write_text(LAUNCHER)
+        (self.root / ".run").mkdir()
+        self.archive = self.root / "update.tar.gz"
+        self.archive.write_bytes(b"archive")
+        self.digest = hashlib.sha256(b"archive").hexdigest()
+        self.updater = load_updater(runtime / "update.py")
+
+    def hold(self, path):
+        handle = path.open("a")
+        locks.acquire(handle, exclusive=True, wait=True)
+        self.addCleanup(handle.close)
+
+    def update(self):
+        return self.updater.main([str(self.archive), "--sha256", self.digest])
+
+    def test_a_held_folder_lock_stops_the_update(self):
+        self.hold(self.root / ".run" / "app.lock")
+        with self.assertRaises(BlockingIOError):
+            self.update()
+
+    def test_a_held_instance_lock_stops_the_update(self):
+        self.hold(self.instance / "operations" / ".runtime" / "instance-lifetime.lock")
+        with self.assertRaises(BlockingIOError):
+            self.update()
 
 
 if __name__ == "__main__":

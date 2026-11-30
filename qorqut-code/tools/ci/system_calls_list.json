@@ -190,7 +190,7 @@
       "system_module": 1
     },
     "qorqut-code/tools/distribution/native_update.py": {
-      "file_lock": 2,
+      "file_lock": 1,
       "permission_bits": 1,
       "system_module": 1
     },

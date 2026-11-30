@@ -7,7 +7,6 @@ require a qualified migration and are refused by this first updater.
 """
 import argparse
 from contextlib import closing
-import fcntl
 import hashlib
 import importlib.util
 import os
@@ -19,6 +18,20 @@ import sys
 import tarfile
 import uuid
 from urllib.parse import quote
+
+try:
+    import fcntl
+except ImportError:             # Windows has no fcntl; take_lock uses the installed layer's lock there
+    fcntl = None
+
+
+def take_lock(stream):
+    """Hold the file's exclusive lock without waiting; a holder already there raises ``BlockingIOError``."""
+    if fcntl is None:
+        from qorqut_system import locks
+        locks.acquire(stream, exclusive=True, wait=False)
+    else:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def load_launcher(runtime):
@@ -165,10 +178,10 @@ def main(argv=None):
     journal = root / '.run/update.json'
     root.joinpath('.run').mkdir(mode=0o700, exist_ok=True)
     with (root / '.run/app.lock').open('a') as app_lock:
-        fcntl.flock(app_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take_lock(app_lock)
         lifetime = instance / 'operations/.runtime/instance-lifetime.lock'
         with lifetime.open('a') as instance_lock:
-            fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            take_lock(instance_lock)
             if args.recover:
                 if runtime_processes(runtime) or runtime_processes(previous):
                     raise ValueError('Stop this installation’s remaining processes before recovery')
