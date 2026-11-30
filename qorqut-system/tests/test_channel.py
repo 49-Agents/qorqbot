@@ -20,8 +20,13 @@ class Channel(unittest.TestCase):
         self.path = self.root / "control.sock"
 
     def test_the_application_places_its_channel_under_the_bound_both_systems_share(self):
-        """A path of 103 bytes fits, one of 104 does not: 104 is macOS's socket address, and Linux allows 108."""
+        """A path of 103 bytes fits, one of 104 does not: 104 is macOS's socket address, and Linux allows 108. A Windows
+        pipe name is derived from its path, so no length of path is too long there."""
         self.assertTrue(channel.path_fits(self.path))
+        if sys.platform == "win32":
+            self.assertTrue(channel.path_fits("/" + "x" * 103))
+            self.assertTrue(channel.path_fits(Path("/" + "y" * 103)))
+            return
         self.assertTrue(channel.path_fits("/" + "x" * 102))
         self.assertFalse(channel.path_fits("/" + "x" * 103))
         self.assertTrue(channel.path_fits(Path("/" + "y" * 102)))      # a folder's own path is read as it is given

@@ -1,7 +1,6 @@
 """Processes: start in the background, observe, identify and stop, with everything a process started."""
 import os
 from pathlib import Path
-import pty
 import shutil
 import signal
 import socket
@@ -181,6 +180,8 @@ class BackgroundProcesses(Started):
 
     @unittest.skipIf(WINDOWS, "Windows has no terminal whose foreground group could be read")
     def test_the_foreground_group_of_a_terminal_is_the_group_that_runs_in_it(self):
+        import pty                            # imported here: the module needs termios, which Windows does not have
+
         try:
             master, slave = pty.openpty()
         except OSError:

@@ -124,13 +124,14 @@ class StartedProcesses(Started):
 
     def test_the_job_of_a_process_is_named_after_its_identity(self):
         """A reused process id names no job, because the job of a process is named after its identity and not its id."""
+        from qorqut_system import processes_windows       # the facade carries the public names only
         first = self.start()
         second = self.start()
         one = self.wait_for(lambda: processes.identity(first.pid), "the first process did not start")
         other = self.wait_for(lambda: processes.identity(second.pid), "the second process did not start")
         self.assertNotEqual(one, other)
-        self.assertEqual(processes._job_name(first.pid), "Local\\qorqut-" + one)
-        self.assertNotEqual(processes._job_name(first.pid), processes._job_name(second.pid))
+        self.assertEqual(processes_windows._job_name(first.pid), "Local\\qorqut-" + one)
+        self.assertNotEqual(processes_windows._job_name(first.pid), processes_windows._job_name(second.pid))
 
     def test_a_started_program_is_let_run(self):
         """A start returns a program that runs, not one left suspended where it was created."""
