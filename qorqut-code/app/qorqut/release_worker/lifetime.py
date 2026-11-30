@@ -42,7 +42,8 @@ def exclusion(root, *, shared=False, blocking=True):
 
 def identity(pid):
     try:
-        if _platform.family() == "mac":
+        if _platform.family() in ("mac", "windows"):
+            # Neither has the stat line this reads: the layer answers whether the process has ended and which start it was.
             return None if _processes.is_zombie(pid) else _processes.start_token(pid)
         fields = _processes.fields_as_given(pid)
         return fields[19] if fields[0] != "Z" else None
@@ -52,6 +53,8 @@ def identity(pid):
 
 def exited_process(pid):
     try:
+        if _platform.family() == "windows":
+            return _processes.is_zombie(pid)
         return _processes.is_zombie_as_given(pid)
     except (FileNotFoundError, ProcessLookupError):return True
     except (OSError,IndexError):return False
