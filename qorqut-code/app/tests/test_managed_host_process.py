@@ -156,13 +156,33 @@ class SubprocessHost(ManagedTestCase):
 
         The host publishes its record by writing a new file and renaming it over the old one, on every state change. On
         Windows a name is refused for an instant while it is replaced, which is the same refusal the product's own
-        readers retry (the event log's compact does)."""
+        readers retry (the event log's compact does). A file that stays refused says which one it is, and whether the
+        product's own reader can read it, so the next run names what holds it."""
+        refused = None
         for _attempt in range(tries):
             try:
                 return path.read_bytes()
-            except PermissionError:
-                time.sleep(0.05)
-        return path.read_bytes()
+            except PermissionError as error:
+                refused = error
+                # A file held by another process is refused to a plain read; the product's own reader shares
+                # everything it opens, so it is tried as well before this is called a failure.
+                try:
+                    return layout.read_private(path, 1 << 20)
+                except (OSError, ValueError):
+                    time.sleep(0.05)
+        learned = []
+        try:
+            info = path.stat()
+            learned.append("size %d, mode %o" % (info.st_size, info.st_mode))
+        except OSError as problem:
+            learned.append("its stat failed too: %r" % (problem,))
+        try:
+            layout.read_private(path, 1 << 20)
+            learned.append("the layer's reader reads it")
+        except (OSError, ValueError) as problem:
+            learned.append("the layer's reader fails too: %r" % (problem,))
+        raise AssertionError("%s stayed unreadable for %d tries: %r (%s)"
+                             % (path.name, tries, refused, "; ".join(learned)))
 
     def host_log(self, lines=40):
         try:
