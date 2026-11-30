@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -12,6 +11,7 @@ from urllib.parse import urlsplit
 
 from qorqut_operations.errors import DomainError
 from qorqut_operations.storage.safe_io import read_bytes
+from qorqut_system import private_files
 
 
 # These budgets cover actual service work, including configuration resolution
@@ -72,7 +72,7 @@ def load_registration(path: Path) -> dict:
 
 def auth_headers(registration: dict) -> dict[str, str]:
     credential = Path(registration["workspace"]) / registration["credential_file"]
-    if path_has_symlink(credential) or not credential.is_file() or credential.stat().st_mode & 0o077:
+    if path_has_symlink(credential) or not credential.is_file() or not private_files.is_private(private_files.stat_folder(credential)):
         raise DomainError("missing_credential", "Scoped credential is missing or must have mode 0600")
     try:
         token = read_bytes(credential, limit=1024, private=True).decode().strip()
@@ -172,13 +172,8 @@ def write_text_private(path: Path, text: str) -> None:
     if path_has_symlink(path):
         raise DomainError("projection_conflict", "Local receipts cannot follow symlinks")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_name(path.name + "." + str(os.getpid()) + ".tmp")
-    try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    # The file is written through the layer: on Windows a file carries its readers in an access list, and an open with a
+    # mode leaves the folder's own, so a private reader would refuse a receipt this writer had just written. The folder
+    # is made as before and never changed: some receipts sit in the agent's own workspace folder.
+    # The receipt is text: encoded as UTF-8 keeps the line breaks the writer chose, not a second translation.
+    private_files.replace_entry(path.parent, path.name, text.encode("utf-8"))

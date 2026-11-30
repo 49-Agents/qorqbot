@@ -25,7 +25,6 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.inbox_nudges.contracts import Binding as NudgeBinding, TRANSPORTS as NUDGE_TRANSPORTS
 
-from qorqut.bootstrap.terminal_chat import process_fields
 from qorqut.composition import compactions
 from qorqut.domains.compaction_handoff import CompactionHandoff
 from qorqut.managed_runtime.manager import CLOSED_VIEW, ManagedError, ManagedRuntime
@@ -38,6 +37,7 @@ from qorqut.native_chat.probe import SessionProbe
 from qorqut.native_chat.service import NativeBackend
 from qorqut.native_chat.sessions import SessionRegistry
 from qorqut.storage.host_writers import ManagedHostWriters
+from qorqut_system import processes
 
 AGENT, OWNER = "agent-1", "owner-1"
 CONVERSATION = "11111111-1111-4111-8111-111111111111"
@@ -47,7 +47,7 @@ OPEN_VIEW = {"open": True, "state": "ready", "phase": "idle", "activity": None, 
 
 
 def ticks(pid):
-    return process_fields(pid)[19]
+    return processes.start_token(pid)
 
 
 class Database:

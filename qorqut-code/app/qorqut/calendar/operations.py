@@ -12,6 +12,7 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
 from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut.agents.worker_access import is_worker
+from qorqut_system import private_files
 
 from . import invite
 
@@ -160,7 +161,9 @@ class CalendarOperations:
         if not path.exists():
             return {}
         try:
-            if path.stat().st_mode & 0o077:
+            # A link at the name is followed, as reading the file follows it; the file it reaches is what is checked.
+            resolved = Path(os.path.realpath(path))
+            if not private_files.is_private(private_files.stat_entry(resolved.parent, resolved.name)):
                 raise ValueError("permissions")
             value = json.loads(path.read_text())
             if not isinstance(value, dict) or not isinstance(value.get("connections", {}), dict):

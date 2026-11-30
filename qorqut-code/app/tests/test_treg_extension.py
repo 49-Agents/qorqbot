@@ -14,6 +14,7 @@ from qorqut.extension_lookups import PaidLookups
 from qorqut.extension_private import PrivateFolder
 from qorqut.extension_setup import KeySetup
 from qorqut.extensions import ExtensionSet
+from qorqut_system import private_files
 
 # The extension is bundled source beside the host (qorqut-code/extensions/treg/code).
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "treg" / "code"))
@@ -85,8 +86,8 @@ class Base(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve() / "instance"
-        (self.root / "config").mkdir(parents=True, mode=0o700)
-        os.chmod(self.root, 0o700)
+        private_files.make_private_directory(self.root / "config", parents=True)
+        private_files.make_private_directory(self.root)
         self.client = FakeClient()
         self.extension = Treg(client=self.client)
         self.registry = Registry()
@@ -236,6 +237,9 @@ class CeilingTest(Base):
             refused = self.refused("invalid_configuration", self.ops.ceiling)
             self.assertEqual(refused.message, settings.INVALID)
 
+    @unittest.skipIf(sys.platform == "win32",
+                     "Windows has no chmod: a file's access rules are not widened by its mode; the layer's own Windows "
+                     "tests hold a file others may read")
     def test_a_settings_file_other_users_can_read_is_refused(self):
         self.folder.write("settings.json", b'{"lookup_ceiling_usd": 0.25}')
         os.chmod(self.folder.path / "settings.json", 0o644)
@@ -458,10 +462,18 @@ class KeyTest(Base):
         self.assertEqual(self.client.accounts, [KEY])
         path = self.folder.path / "setup.json"
         self.assertEqual(json.loads(path.read_bytes()), {"key": f"  {KEY}\n"})      # what the owner typed
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)))
+        else:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.ops.key(), KEY)                                       # stripped for the call
         self.assertEqual(self.files(KEY), ["private/extensions/treg/setup.json"])
-        self.assertEqual(os.stat(self.folder.path).st_mode & 0o777, 0o700)
+        if os.name == "nt":
+            # Windows keeps no modes: 0700 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(self.folder.path)))
+        else:
+            self.assertEqual(os.stat(self.folder.path).st_mode & 0o777, 0o700)
         setup.accept({"key": KEY + "2"})            # replaced, not appended
         self.assertEqual(setup.values(), {"key": KEY + "2"})
         self.assertEqual(setup.disconnect().state, "not_set_up")

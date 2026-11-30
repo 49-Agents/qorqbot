@@ -26,15 +26,15 @@ from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import codex_session, native_binding
 from qorqut.bootstrap.bridge_binding import BridgeBinding
 from qorqut.bootstrap.native_binding import MANAGED_PROBE, NativeBindingAdapter, managed_host
-from qorqut.bootstrap.terminal_chat import process_fields
 from qorqut.native_chat.probe import SessionProbe
+from qorqut_system import processes
 
 AGENT = "agent-1"
 HOST_ARGV = [b"/usr/bin/python3", b"-B", b"-m", b"qorqut.managed_runtime.host", b"--state", b"/runtime/managed-agents/a"]
 
 
 def ticks(pid):
-    return process_fields(pid)[19]
+    return processes.start_token(pid)
 
 
 class FakeProcesses:
@@ -43,9 +43,14 @@ class FakeProcesses:
     def __init__(self, table):
         self.table = table
 
-    def fields(self, pid):
-        state, parent, started, _, _ = self.table[pid]
-        return [state, str(parent)] + ["0"] * 17 + [started]
+    def start_token(self, pid):
+        return self.table[pid][2]
+
+    def parent_pid(self, pid):
+        return int(self.table[pid][1])
+
+    def is_zombie(self, pid):
+        return self.table[pid][0] == "Z"
 
     def comm(self, pid):
         return self.table[pid][3]
@@ -301,9 +306,8 @@ class CodexRealCase(unittest.TestCase):
 
     @staticmethod
     def reap(process_):
-        import signal
         try:
-            os.killpg(process_.pid, signal.SIGKILL)
+            processes.kill_process_group(process_.pid)
         except ProcessLookupError:
             pass
         process_.wait()

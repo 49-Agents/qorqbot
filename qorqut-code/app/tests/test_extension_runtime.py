@@ -4,9 +4,11 @@ folder, then starts of ``build_runtime``.
 
 The instance is made from an export of this checkout's last commit (``tools/export-unified.py``), which gives the role
 and instruction sources; the code that runs is the code being tested. Without a Git checkout the test is skipped."""
+import gc
 import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -17,6 +19,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import InvocationOptions, Principal, new_id, plain
+from qorqut_system import private_files
 
 from qorqut.service.runtime import SERVICES_DO_NOT_FIT
 
@@ -25,6 +28,36 @@ EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / 
 KEYED = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "keyed"
 STATUS_TOOL = "keyed_status"
 TEST_TOKEN = "keyed-test-token"
+
+
+def remove_tree(path):
+    """Remove a tree: Windows keeps the read-only mark Git gives the object files of a repository, and a store the
+    seeding left open is closed once its last reference has gone."""
+    gc.collect()
+
+    def clear(function, name, error):
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+    shutil.rmtree(path, onexc=clear)
+
+
+def stop_runtime(runtime):
+    """Stop a started runtime, then close the kept data-version connection of every agentic store it holds: Windows
+    keeps the file while a handle is open, and the view's catalog keeps one of its own."""
+    try:
+        runtime.stop()
+    finally:
+        layers = (getattr(runtime, "agentic_layer", None),
+                  getattr(getattr(runtime, "agentic_view", None), "layer", None))
+        for layer in {id(layer): layer for layer in layers if layer is not None}.values():
+            store = getattr(getattr(layer, "_ctx", None), "store", None)
+            connection = getattr(store, "_version_conn", None)
+            if store is not None:
+                store._version_conn = None
+            if connection is not None:
+                connection.close()
+
+
 # Appended to the example: its install also registers a tool on the real registry, past the view it is given.
 STRAY = """
 _install = Keyed.install
@@ -69,9 +102,8 @@ class RuntimeCase(unittest.TestCase):
         from qorqut.instance_paths import InstancePaths
         from qorqut.source_snapshot import validate_export
 
-        directory = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(directory.cleanup)
-        root = Path(directory.name).resolve()
+        root = Path(tempfile.mkdtemp()).resolve()
+        cls.addClassCleanup(remove_tree, root)
         spec = importlib.util.spec_from_file_location("export_unified", tool)
         exporter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(exporter)
@@ -117,7 +149,7 @@ class RuntimeCase(unittest.TestCase):
         if before is not None:
             before(runtime)
         runtime.start()
-        self.addCleanup(runtime.stop)
+        self.addCleanup(stop_runtime, runtime)
         return runtime
 
     def invoke(self, runtime, operation, args):
@@ -383,9 +415,9 @@ class KeyedRuntimeTest(RuntimeCase):
 
         # The token is in the private file only, which only this user can read.
         saved = self.paths.instance_root / "private" / "extensions" / "keyed" / "setup.json"
-        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertTrue(private_files.is_private_and_mine(private_files.stat_entry(saved.parent, saved.name)))
         for folder in (saved.parent, saved.parent.parent, saved.parent.parent.parent):
-            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(folder)))
         self.assertEqual(self.holding(TEST_TOKEN), [saved])
         self.assertEqual(self.holding("wrong-token-canary"), [])
         listed = self.call(runtime, ordubashy, "extensions_list")

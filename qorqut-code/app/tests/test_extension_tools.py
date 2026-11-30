@@ -20,6 +20,15 @@ from qorqut.composition.policy import EXTENSION_DOWNLOADS, resolve_operation_pol
 from qorqut.domains import extension_tools as tools
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+
+def local_path(url):
+    """The file a ``file://`` address names, in this system's spelling of a path."""
+    return Path(url2pathname(urlsplit(url).path))
+
+
 from private_thread_runtime import Policy, build_runtime  # noqa: E402
 from test_extension_change import ChangeCase  # noqa: E402
 
@@ -300,7 +309,7 @@ class InstallTest(ToolsCase):
     def test_a_failure_before_the_restart_is_reported_and_changes_nothing(self):
         row = self.held(tools.INSTALL_TOOL)
         job = self.approve(row)
-        bundle = Path(self.index.entry("network").bundles[0].url.removeprefix("file://"))
+        bundle = local_path(self.index.entry("network").bundles[0].url)
         bundle.write_bytes(bundle.read_bytes()[:-1] + b"x")
         with self.assertRaises(DomainError) as failed:
             self.run_job(job)
@@ -546,7 +555,7 @@ class OwnerCardTest(ToolsCase):
         return entry["result"]
 
     def test_a_failure_before_the_restart_is_said_and_changes_nothing(self):
-        bundle = Path(self.index.entry("network").bundles[0].url.removeprefix("file://"))
+        bundle = local_path(self.index.entry("network").bundles[0].url)
         bundle.write_bytes(bundle.read_bytes()[:-1] + b"x")
         self.assertEqual(self.refused("checksum", action="install", version="1.0.0"),
                          "Network was not installed. The downloaded bundle does not have the checksum the index gives.")

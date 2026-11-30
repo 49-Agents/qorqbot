@@ -5,7 +5,7 @@ import isolated_cli_environment  # before any Qorqbot import
 
 import json
 import os
-import stat
+import sys
 import subprocess
 import tempfile
 from pathlib import Path
@@ -14,6 +14,7 @@ import unittest
 
 from qorqut import terminal_support
 from qorqut.managed_runtime import mode
+from qorqut_system import private_files
 
 
 class ModeTests(unittest.TestCase):
@@ -25,9 +26,9 @@ class ModeTests(unittest.TestCase):
         self.file = mode.mode_file(self.paths)
 
     def put(self, value):
-        self.file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_files.make_private_directory(self.file.parent, parents=True)
         self.file.write_text(value if isinstance(value, str) else json.dumps(value))
-        os.chmod(self.file, 0o600)
+        private_files.set_private(self.file, mode=0o600)
 
     def test_no_file_means_managed(self):
         self.assertEqual(mode.current(self.paths), mode.MANAGED)
@@ -58,8 +59,8 @@ class ModeTests(unittest.TestCase):
         self.assertTrue(written["last"]["ok"])
         self.assertEqual(mode.current(self.paths), mode.TERMINAL)
         self.assertTrue(mode.is_terminal(self.paths))
-        self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.file.parent.stat().st_mode), 0o700)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(self.file.parent, self.file.name)))
+        self.assertTrue(private_files.is_private(private_files.stat_folder(self.file.parent)))
         mode.commit(self.paths, mode.MANAGED)
         self.assertEqual(mode.current(self.paths), mode.MANAGED)
         self.assertEqual(mode.document(self.paths)["previous"], mode.TERMINAL)
@@ -90,6 +91,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual((after["last"]["to"], after["last"]["ok"]), (mode.TERMINAL, False))
         self.assertEqual(len(after["last"]["message"]), mode.MESSAGE_LIMIT)
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows folder cannot be made unwritable with a mode")
     def test_the_gate_opens_even_when_the_final_write_fails(self):
         mode.begin(self.paths, mode.TERMINAL)
         os.chmod(self.file.parent, 0o500)
@@ -109,7 +111,7 @@ class ModeTests(unittest.TestCase):
         self.assertIsNone(mode.recover(self.paths))
 
     def test_a_symlink_in_place_of_the_file_is_not_written_through(self):
-        self.file.parent.mkdir(parents=True, mode=0o700)
+        private_files.make_private_directory(self.file.parent, parents=True)
         target = Path(self.folder.name) / "elsewhere.json"
         target.write_text("{}")
         self.file.symlink_to(target)
@@ -118,7 +120,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "{}")
 
     def test_per_agent_folders_beside_the_file_are_untouched(self):
-        self.file.parent.mkdir(mode=0o700)
+        private_files.make_private_directory(self.file.parent, parents=True)
         agent = self.file.parent / "0b0b0b0b-0000-4000-8000-000000000001"
         agent.mkdir(mode=0o700)
         (agent / "options.json").write_text("{}")

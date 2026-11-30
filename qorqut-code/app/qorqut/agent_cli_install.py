@@ -35,7 +35,6 @@ import errno
 import hashlib
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
@@ -43,6 +42,8 @@ import tarfile
 import threading
 import time
 import urllib.request
+
+from qorqut_system import platform, private_files, programs
 
 PROVIDERS = ('claude', 'codex')
 VERSIONS = {'claude': '2.1.327', 'codex': '0.170.0'}
@@ -112,7 +113,7 @@ def _check(provider):
 
 def target_name(system=None, machine=None):
     """``darwin-arm64``, ``darwin-x64`` or ``linux-x64``, or None where Qorqbot has no native package."""
-    system, machine = (system or platform.system()), (machine or platform.machine()).lower()
+    system, machine = (system or platform.system_name()), (machine or platform.machine()).lower()
     if system == 'Darwin' and machine in ('arm64', 'aarch64'):
         return 'darwin-arm64'
     if system == 'Darwin' and machine in ('x86_64', 'amd64'):
@@ -179,33 +180,22 @@ _VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)')
 
 
 def _runnable(path):
-    try:
-        return Path(path).is_file() and os.access(path, os.X_OK)
-    except (OSError, ValueError):
-        return False
+    """Whether this system would run the file: the layer's one rule for a program (an execute bit on Unix, an ``.exe``
+    ending on Windows, where ``os.access`` says only that the file is there)."""
+    return programs.runnable(path)
 
 
 def _point_current(provider, root):
-    """Make ``<provider>-current`` name the folder of the installed pinned version, atomically (a new link is renamed over the
-    old one, so a reader sees the old target or the new, never none). True when it names it now; never raises."""
+    """Make ``<provider>-current`` name the folder of the installed pinned version, through the layer's link replacement
+    (which states what this system can promise a reader). True when it names it now; never raises."""
     try:
         target = install_directory(provider, root)
         link = current_directory(provider, root)
-        if os.path.islink(link) and os.readlink(link) == target.name:
+        if os.path.islink(link) and private_files.read_link(link) == target.name:
             return True
         if not installed(provider, root):
             return False
-        fresh = link.with_name(f'.{link.name}-{os.getpid()}-{threading.get_ident()}')
-        try:
-            os.unlink(fresh)
-        except FileNotFoundError:
-            pass
-        os.symlink(target.name, fresh)
-        try:
-            os.replace(fresh, link)  # fails when something that is not a link sits there; it is left alone
-        except OSError:
-            os.unlink(fresh)
-            return False
+        private_files.replace_link(target.name, link)  # fails when something that is not a link sits there
         return True
     except (OSError, ValueError):
         return False
@@ -353,7 +343,7 @@ def _extract(archive, root, only, staged, cancelled=None):
             destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with package_file.extractfile(member) as source, destination.open('wb') as output:
                 shutil.copyfileobj(source, output)
-            destination.chmod(0o755 if member.mode & 0o111 else 0o644)
+            private_files.set_private(destination, mode=0o755 if member.mode & 0o111 else 0o644)
             count += 1
     return count
 

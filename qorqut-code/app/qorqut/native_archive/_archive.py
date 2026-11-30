@@ -24,6 +24,7 @@ import os
 from typing import Callable
 
 from qorqut import file_identity
+from qorqut_system import private_files
 
 from . import _files, _format as fmt, _providers, _relocation
 from ._proven import PROOFS
@@ -57,13 +58,13 @@ def _common_prefix(left: bytes, right: bytes) -> int:
 
 
 class _Lineage:
-    """Open directory descriptors of one lineage; closed together."""
+    """Open folders of one lineage; closed together."""
 
-    def __init__(self, fd: int, archive_id: str):
-        self.fd, self.archive_id = fd, archive_id
-        self._children: dict[str, int] = {}
+    def __init__(self, folder, archive_id: str):
+        self.fd, self.archive_id = folder, archive_id
+        self._children = {}
 
-    def child(self, name: str, *, create: bool = False) -> int | None:
+    def child(self, name: str, *, create: bool = False):
         if name in self._children:
             return self._children[name]
         try:
@@ -74,10 +75,10 @@ class _Lineage:
         return fd
 
     def close(self) -> None:
-        for fd in self._children.values():
-            os.close(fd)
+        for child in self._children.values():
+            child.close()
         self._children.clear()
-        os.close(self.fd)
+        self.fd.close()
 
 
 class _State:
@@ -382,9 +383,9 @@ class TranscriptArchive:
                 if create:
                     raise _fail("archive_root_missing", "The archive root's parent directory does not exist") from None
                 raise
-            stack.callback(os.close, root)
+            stack.callback(root.close)
             provider_fd = _files.open_child_directory(root, provider, create=create)
-            stack.callback(os.close, provider_fd)
+            stack.callback(provider_fd.close)
             lineage = _Lineage(_files.open_child_directory(provider_fd, encoded, create=create), f"{provider}:{encoded}")
             stack.callback(lineage.close)
             yield lineage
@@ -722,7 +723,7 @@ class TranscriptArchive:
                 moved = candidate.source_path != binding.source_path
                 replaced = not file_identity.matches(
                     {"device": candidate.source_device, "inode": candidate.source_inode},
-                    {"device": first.st_dev, "inode": first.st_ino}, os.fstat(source.parent_fd).st_dev)
+                    {"device": first.st_dev, "inode": first.st_ino}, private_files.stat_folder(source.parent).st_dev)
                 if (moved or replaced) and not _relocation.permits(
                         lineage, candidate, binding.source_path, first.st_dev, first.st_ino, binding.generation):
                     raise _fail("source_path_changed" if moved else "source_replaced",
@@ -886,7 +887,7 @@ class TranscriptArchive:
     def _stage_suffix(self, staging: int, source: _files.Source, start: int, stop: int, hasher, scan: _Scan) -> _Staged:
         """Copy only ``source[start:stop]`` to a private staging file while hashing and framing it."""
         name = f"{os.urandom(8).hex()}.suffix"
-        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=staging)
+        fd = private_files.open_entry(staging, name, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode=0o600)
         staged = _Staged(staging, name, fd)
         try:
             position = start

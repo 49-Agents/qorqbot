@@ -23,11 +23,15 @@ class ShippedPrograms(unittest.TestCase):
         self.addCleanup(patch.stop)
         os.environ.pop('QORQUT_NATIVE_ROOT', None)
 
-    def program(self, name, mode=0o755):
+    def file(self, name, mode=0o755):
         path = self.bin / name
         path.write_text('#!/bin/sh\n')
         path.chmod(mode)
         return str(path)
+
+    def program(self, name, mode=0o755):
+        """A file the package ships as a program: Windows runs one only from a ``.exe`` file."""
+        return self.file(name + ('.exe' if os.name == 'nt' else ''), mode)
 
     def test_a_shipped_program_is_used_before_the_computers_own(self):
         git = self.program('git')
@@ -35,7 +39,7 @@ class ShippedPrograms(unittest.TestCase):
         self.assertEqual(native_paths.executable('git', '/usr/bin/git'), git)
 
     def test_a_program_the_package_does_not_ship_keeps_its_default(self):
-        self.program('notes', mode=0o644)  # present but not a program
+        self.file('notes', mode=0o644)     # present but not a program
         self.assertIsNone(native_paths.shipped('notes'))
         self.assertIsNone(native_paths.shipped('tmux'))
         self.assertEqual(native_paths.executable('tmux', '/usr/bin/tmux'), '/usr/bin/tmux')

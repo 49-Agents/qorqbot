@@ -15,11 +15,13 @@ import hashlib
 import hmac
 import http.client
 import json
-import os
 from pathlib import Path
 import re
 import socket
 import time
+
+from qorqut_system import private_files
+from qorqut_system.errors import LayerError
 
 from qorqut_operations.contracts import DomainError
 
@@ -98,16 +100,21 @@ def validate_payload(chat_id, text) -> None:
 # -- transport -------------------------------------------------------------------------------------------------------
 
 def read_secret(path) -> bytes:
-    """The operator-created secret: an absolute, real, private (0600) file of this user. Never logged or returned."""
+    """The operator-created secret: an absolute, real, private file of this user. Never logged or returned.
+
+    The owner and the privacy of the file are the installed layer's answers, so the same rule holds where the system
+    keeps no user numbers or mode bits."""
     target = Path(path)
     fixed = DomainError("operation_unavailable", "The personal WhatsApp send credential is unavailable")
     try:
-        info = target.lstat()
-        if (not target.is_absolute() or not os.path.isfile(target) or target.is_symlink() or info.st_uid != os.getuid()
-                or info.st_mode & 0o177 or not SECRET_MIN <= info.st_size <= SECRET_MAX + 1):
+        if not target.is_absolute() or not target.is_file() or target.is_symlink():
+            raise fixed
+        info = private_files.stat_entry(target.parent, target.name)
+        if (not private_files.is_private_and_mine(info) or private_files.mode_of(info, mask=0o100)
+                or not SECRET_MIN <= info.st_size <= SECRET_MAX + 1):
             raise fixed
         raw = target.read_bytes()
-    except OSError:
+    except (OSError, LayerError):
         raise fixed from None
     secret = raw[:-1] if raw.endswith(b"\n") else raw
     if not SECRET_MIN <= len(secret) <= SECRET_MAX:

@@ -28,7 +28,6 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import tarfile
-import tempfile
 import zipfile
 
 LIMIT = 1024 ** 3
@@ -349,10 +348,12 @@ def check_bundle(archive):
     beside the archive, so the archive's folder must be writable.
     """
     from qorqut.extension_contract import ContractError, check_folder, load_manifest
+    from qorqut_system import private_files
 
     # Unpacked beside the archive, not in the system temporary folder: on macOS that is under /var, a symlink to
     # /private/var, and a bundle is unpacked only on a path without links.
-    with tempfile.TemporaryDirectory(prefix='.extension-bundle-', dir=Path(archive).absolute().parent) as temporary:
+    with private_files.temporary_folder(folder=Path(archive).absolute().parent,
+                                        prefix='.extension-bundle-') as temporary:
         try:
             value = unpack(archive, temporary)
         except (OSError, ValueError, tarfile.TarError) as error:

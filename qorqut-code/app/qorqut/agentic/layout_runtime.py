@@ -16,6 +16,7 @@ from pathlib import Path
 
 from qorqut import file_identity
 from qorqut.private_files import read_private_file, require_private_directory
+from qorqut_system import private_files
 from qorqut_agentic.changes import Changes, event_dict, normalize_attribution
 from qorqut_agentic.core import LayerContext
 from qorqut_agentic.store import Store, _verify_layout
@@ -135,7 +136,7 @@ def _evidence(paths, plan, attribution, *, binding, current=True, retained=False
         return directory, path, intent, relocation, journal, candidate, candidate_digest, None
     if binding and digest(read_binding_bytes(paths)) != plan['binding']['record_sha256']:
         raise _conflict('Original active binding changed')
-    state = os.stat(paths.agentic_runtime, follow_symlinks=False)
+    state = private_files.stat_folder(paths.agentic_runtime)
     if not file_identity.matches(plan['identity']['state'], {'device': state.st_dev, 'inode': state.st_ino},
                                  file_identity.parent_volume(paths.agentic_runtime)):
         raise _conflict('Runtime directory identity changed')
@@ -152,9 +153,10 @@ def _evidence(paths, plan, attribution, *, binding, current=True, retained=False
         git._check_operation_locks(paths.agentic_root, destination)
         if git._head_state(runner, rootfd, journal, destination) != 'candidate':
             raise _conflict('Published ref changed')
-        gitfd = os.open('.git', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=rootfd)
+        gitfd = private_files.open_child_folder(rootfd, '.git')
         try:
-            if not file_identity.matches(relocation['gitdir'], files._identity(os.fstat(gitfd)), os.fstat(rootfd).st_dev):
+            if not file_identity.matches(relocation['gitdir'], files._identity(private_files.stat_folder(gitfd)),
+                                            private_files.stat_folder(rootfd).st_dev):
                 raise _conflict('Git directory changed')
             state, _, held = git._index_state(gitfd, journal, base64.b64decode(intent['index']['content_base64']), base64.b64decode(journal['final_index']['content_base64']))
             if held is not None:
@@ -162,13 +164,13 @@ def _evidence(paths, plan, attribution, *, binding, current=True, retained=False
             if state != 'final':
                 raise _conflict('Published index changed')
         finally:
-            os.close(gitfd)
+            gitfd.close()
         authored = files._verify_tree(paths, rootfd, relocation, originals, targets)
         if validate_catalog({p: b for p, (b, _) in authored.items()}):
             raise _conflict('Published catalogue invalid')
         git._verify_candidate(runner, journal, intent, authored)
     finally:
-        os.close(rootfd)
+        rootfd.close()
     return directory, path, intent, relocation, journal, candidate, candidate_digest, authored
 
 
@@ -337,7 +339,8 @@ def _offline_reader(store):
     path = Path(store.state_dir)
     if not path.is_absolute() or '..' in path.parts:
         raise _conflict('Unsafe offline runtime path')
-    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').)
+    directory = private_files.open_folder(path.anchor, follow_link=True)
     db = None
     conn = None
     parents = []
@@ -345,7 +348,7 @@ def _offline_reader(store):
         return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
     def state(name):
         try:
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            info = private_files.stat_entry(directory, name)
         except FileNotFoundError:
             return None
         if not stat.S_ISREG(info.st_mode):
@@ -353,17 +356,17 @@ def _offline_reader(store):
         return identity(info)
     try:
         for component in path.parts[1:]:
-            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
-            info = os.fstat(directory)
+            child = private_files.open_child_folder(directory, component)
+            previous, directory = directory, child
+            previous.close()
+            info = private_files.stat_folder(directory)
             parents.append((component, info.st_dev, info.st_ino))
         before = {name: state(name) for name in ('state.sqlite3', 'state.sqlite3-wal', 'state.sqlite3-shm')}
         if before['state.sqlite3'] is None or before['state.sqlite3'][3] > 1024 * 1024 * 1024:
             raise _conflict('Missing or oversized offline runtime database')
         if before['state.sqlite3-wal'] is not None and before['state.sqlite3-wal'][3]:
             raise _conflict('Nonempty runtime WAL requires offline checkpoint before preparation')
-        db = os.open('state.sqlite3', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        db = private_files.open_read(directory, 'state.sqlite3', nonblock=True)
         if identity(os.fstat(db)) != before['state.sqlite3']:
             raise _conflict('Offline runtime database changed before inspection')
         conn = sqlite3.connect(immutable_database_uri(db), uri=True)
@@ -374,17 +377,18 @@ def _offline_reader(store):
         finally:
             if identity(os.fstat(db)) != before['state.sqlite3'] or any(state(name) != value for name, value in before.items()):
                 raise _conflict('Offline runtime database or sidecar changed during inspection')
-            check = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+            # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
+            check = private_files.open_folder(path.anchor, follow_link=True)
             try:
                 for component, device, inode in parents:
-                    child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=check)
-                    os.close(check)
-                    check = child
-                    info = os.fstat(check)
+                    child = private_files.open_child_folder(check, component)
+                    previous, check = check, child
+                    previous.close()
+                    info = private_files.stat_folder(check)
                     if (info.st_dev, info.st_ino) != (device, inode):
                         raise _conflict('Offline runtime path changed during inspection')
             finally:
-                os.close(check)
+                check.close()
     except (OSError, sqlite3.Error) as exc:
         raise _conflict('Cannot safely inspect offline runtime: ' + str(exc)) from exc
     finally:
@@ -392,7 +396,7 @@ def _offline_reader(store):
             conn.close()
         if db is not None:
             os.close(db)
-        os.close(directory)
+        directory.close()
 
 
 def _read_verified_receipt(store, plan, attr, intent, relocation, gj, candidate_digest, journal, *, offline_read_only=False):

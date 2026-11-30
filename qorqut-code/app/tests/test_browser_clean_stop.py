@@ -1,12 +1,19 @@
 """Stopping an agent's headless Chrome keeps what it had not written yet: Chrome is asked to close itself first."""
 
 import json
+import os
+from pathlib import Path
+import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import unittest
 from unittest import mock
+import uuid
 
 from qorqut.browser import agent_supervisor as supervisor
+from qorqut_system import private_files
 
 
 class Chrome:
@@ -38,7 +45,7 @@ class Chrome:
 class StopChildTest(unittest.TestCase):
     def stop(self, chrome, port, request=None):
         with mock.patch.object(supervisor, "request_close", request or chrome.close), \
-                mock.patch.object(supervisor.os, "killpg", side_effect=ProcessLookupError) as group:
+                mock.patch.object(supervisor._processes, "kill_process_group", side_effect=ProcessLookupError) as group:
             supervisor.stop_child(chrome, port)
         self.assertEqual(group.call_args.args[0], chrome.pid)                       # only its own process group is cleared
 
@@ -119,6 +126,22 @@ class RequestCloseTest(unittest.TestCase):
             free.bind(("127.0.0.1", 0))
             port = free.getsockname()[1]
         self.assertFalse(supervisor.request_close(port, timeout=0.5))
+
+
+class ShortTemporaryTest(unittest.TestCase):
+    def test_a_new_temporary_folder_is_private_and_still_a_folder_its_owner_can_enter(self):
+        # The folder holds Chrome's singleton socket: private to its owner, and on Unix still 0700, so the owner can
+        # make the socket inside it (a file mode of 0600 would take that away).
+        # Whether the socket path fits is a check of its own: the shared temporary path of a Mac is too long for it.
+        state = Path(tempfile.mkdtemp()) / ("state-" + uuid.uuid4().hex)
+        self.addCleanup(shutil.rmtree, state.parent, True)
+        with mock.patch.object(supervisor, "socket_fits", return_value=True):
+            directory = supervisor.short_temporary(state)
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(directory)))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700)
+        (directory / "entered").write_text("")
 
 
 if __name__ == "__main__":

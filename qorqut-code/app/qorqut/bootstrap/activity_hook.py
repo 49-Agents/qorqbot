@@ -2,11 +2,12 @@
 
 The installed helper runs this module without importing project preparation.
 Linux uses the standard library; macOS uses the installed process helper and psutil.
+Windows reads a file's privacy, its boot identity and its locks through the installed system layer, because a plain
+stat there says nothing about who may read the file and it keeps no /proc.
 The shared service samples these small files once per minute.
 """
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,13 @@ import time
 import uuid
 from urllib.error import HTTPError
 
+try:
+    import fcntl
+except ImportError:          # Windows takes the installed layer's lock, the same lock the server takes
+    fcntl = None
+
 PROC_ROOT = Path('/proc')
+FOLDER_FLAGS = getattr(os, 'O_DIRECTORY', 0)   # a folder opened by its handle; Windows has no such flag
 CONNECTOR_TIMEOUT = 20
 # Leave room within the native three-second timeout for process startup, local
 # recording, output, and a durable receipt. All attention requests share this.
@@ -174,6 +181,17 @@ def session_owner(runtime, session_id):
 
 def write_state(path, value, *, durable=False):
     if not safe_path(path): raise ValueError('unsafe path')
+    if fcntl is None:
+        # Windows: the installed layer writes the new file beside this one and swaps it in, retrying while another
+        # program holds the target open, which a plain os.replace refuses there.
+        from qorqut_system import private_files
+        from qorqut_system.errors import LayerError
+        try:
+            private_files.replace_entry(path.parent, path.name,
+                json.dumps(value, separators=(',', ':')).encode(), sync=durable)
+        except LayerError as problem:
+            raise OSError(str(problem)) from None
+        return
     fd,temporary=tempfile.mkstemp(prefix='.activity-',dir=path.parent)
     try:
         with os.fdopen(fd,'w') as stream:
@@ -183,11 +201,15 @@ def write_state(path, value, *, durable=False):
                 os.fsync(stream.fileno())
         os.replace(temporary,path)
         if durable:
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            if FOLDER_FLAGS:
+                directory = os.open(path.parent, os.O_RDONLY | FOLDER_FLAGS)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            else:
+                from qorqut_system import private_files
+                private_files.fsync_directory(path.parent)
     finally:
         if os.path.exists(temporary): os.unlink(temporary)
 
@@ -340,7 +362,10 @@ def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeou
             or endpoint.path.rstrip('/') not in {'','/mcp'}):
         raise ValueError('invalid endpoint')
     path = Path(registration['workspace']) / '.qorqut/credential'
-    if not safe_path(path) or path.stat().st_mode & 0o077 or path.stat().st_size > 1024:
+    if not safe_path(path):
+        raise ValueError('invalid credential')
+    size, open_to_others = private_size(path)
+    if open_to_others or size > 1024:
         raise ValueError('invalid credential')
     token = path.read_text().strip()
     if not 32 <= len(token) <= 512 or any(c.isspace() for c in token):
@@ -370,15 +395,50 @@ def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeou
     return result
 
 
+def private_folder(path):
+    """Create a folder the hook keeps its own state in; Windows has to have a private access list written for it."""
+    if fcntl is not None:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
+    from qorqut_system import private_files
+    private_files.make_private_directory(path, parents=True)
+
+
+def private_size(path):
+    """The file's size, and whether another account may read it, as this system reports it.
+
+    Linux and Mac read the plain stat the hook has always read. Windows keeps no modes and has no ``fcntl`` either, so a
+    plain stat cannot say who may read a file: the installed system layer's private files read its access rules instead,
+    the same layer the lock comes from."""
+    if fcntl is not None:
+        info = path.stat()
+        return info.st_size, bool(info.st_mode & 0o077)
+    from qorqut_system import private_files
+    info = private_files.stat_entry(path.parent, path.name)
+    return info.st_size, not private_files.is_private(info)
+
+
+@contextmanager
+def _locked(fd):
+    """Hold an exclusive lock on the open lock file: ``flock`` here, the layer's own lock on Windows."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+        return
+    from qorqut_system import locks
+    with locks.held(fd):
+        yield
+
+
 @contextmanager
 def activity_lock(path):
     lock = path.with_suffix('.lock')
     if not safe_path(lock):
         raise ValueError('unsafe activity lock')
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        with _locked(fd):
+            yield
     finally:
         os.close(fd)
 
@@ -468,7 +528,8 @@ def checkpoint_receipt(path):
         raise ValueError('unsafe checkpoint receipt')
     if not path.exists():
         return {}
-    if path.stat().st_mode & 0o077 or path.stat().st_size > 4096:
+    size, open_to_others = private_size(path)
+    if open_to_others or size > 4096:
         raise ValueError('invalid checkpoint receipt')
     receipt = json.loads(path.read_text())
     if not isinstance(receipt, dict):
@@ -566,7 +627,7 @@ def record(hook, registration_path, runtime, *, now=None):
     cwd_matches = Path(hook.get('cwd','')).resolve() == workspace.resolve()
     directory=workspace/'.qorqut/activity'
     if not safe_path(directory): raise ValueError('unsafe directory')
-    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    private_folder(directory)
     path=directory/(session_id+'.json')
     with activity_lock(path):
         previous=read_activity(path)
@@ -574,9 +635,12 @@ def record(hook, registration_path, runtime, *, now=None):
         if sys.platform == 'darwin':
             from qorqut import process_info
             boot_id=process_info.boot_id();pid_namespace=process_info.namespace_id()
-        else:
+        elif FOLDER_FLAGS:
             boot_id=(PROC_ROOT/'sys/kernel/random/boot_id').read_text().strip()
             pid_namespace=str((PROC_ROOT/'self/ns/pid').readlink())
+        else:
+            from qorqut_system import processes
+            boot_id=processes.boot_id();pid_namespace=processes.namespace_id()
         if not cwd_matches and not continuing_claude_session(
                 previous, registration, session_id, runtime, owner, boot_id, pid_namespace):
             raise ValueError('workspace mismatch')
@@ -730,7 +794,7 @@ def skill_gate_record(path):
     directory = path.parent
     if not safe_path(directory):
         raise ValueError('unsafe directory')
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_folder(directory)
     with activity_lock(path):
         yield skill_gate_load(path)
 

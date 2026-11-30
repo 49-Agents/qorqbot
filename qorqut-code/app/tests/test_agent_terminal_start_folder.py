@@ -112,7 +112,7 @@ class Fixture(unittest.TestCase):
             if isinstance(item, Exception):
                 raise item
             return Path(item)
-        self.process_cwd = mock.patch("qorqut.process_info.cwd", cwd)
+        self.process_cwd = mock.patch("qorqut_system.processes.cwd", cwd)
         self.process_cwd.start()
         self.addCleanup(self.process_cwd.stop)
         self.row = row or {"agent_id": "ordubashy", "profile_json": json.dumps({"runtime": "claude-code", "role": {"id": "ordubashy"}})}
@@ -283,9 +283,10 @@ class RealProcessFolderTest(Fixture):
 
     def test_other_folders_are_refused(self):
         for folder in (self.project, self.subfolder, self.workspace.parent, self.base):
-            with self.subTest(folder=folder), self.assertRaises(DomainError) as raised:
-                self.check(folder)
-            self.assertEqual(raised.exception.code, "invalid_transition")
+            with self.subTest(folder=folder):
+                with self.assertRaises(DomainError) as raised:
+                    self.check(folder)
+                self.assertEqual(raised.exception.code, "invalid_transition")
 
     def test_a_deleted_folder_and_a_vanished_process_cannot_be_verified(self):
         gone = self.base / "gone"

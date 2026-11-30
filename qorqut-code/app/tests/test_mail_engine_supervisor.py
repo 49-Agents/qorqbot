@@ -20,7 +20,7 @@ from qorqut.mail_engine.supervisor import MailEngine, child_environment, free_po
 # The stand-in engine: serves /health/live, and /accounts with the bearer administration token, and writes its environment to
 # the file named by its one argument.
 FAKE = r"""
-import json, os, sys
+import json, os, socketserver, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 env = dict(os.environ)
 open(sys.argv[1], "w").write(json.dumps(env))
@@ -43,8 +43,15 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length", "0"))))
         held[self.path.rsplit("/", 1)[1]] = body
         self.send(200, {"account_id": self.path.rsplit("/", 1)[1], "state": "ready"})
-HTTPServer((env["EMAIL_HOST"], int(env["EMAIL_PORT"])), Handler).serve_forever()
+class Server(HTTPServer):
+    def server_bind(self):
+        # HTTPServer looks up the host's full name before it listens, which can take longer than the health wait on a Mac.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+Server((env["EMAIL_HOST"], int(env["EMAIL_PORT"])), Handler).serve_forever()
 """
+# What a Python child needs from the system on Windows (without SYSTEMROOT it cannot open a socket); all are on the allow-list.
+SYSTEM = {name: os.environ[name] for name in ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP") if name in os.environ}
 SLEEPER = "import time; time.sleep(120)"
 
 
@@ -76,8 +83,9 @@ class SupervisorCase(unittest.TestCase):
         self.engines = []
 
     def engine(self, command=None, **options):
-        options.setdefault("environ", {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root), "SECRET_TOKEN": "leak-me",
-                                       "FASTMAIL_API_TOKEN": "leak-fastmail", "EMAIL_READ_TOKEN": "leak-read", "LC_ALL": "C"})
+        options.setdefault("environ", {**SYSTEM, "PATH": os.environ.get("PATH", ""), "HOME": str(self.root),
+                                       "SECRET_TOKEN": "leak-me", "FASTMAIL_API_TOKEN": "leak-fastmail",
+                                       "EMAIL_READ_TOKEN": "leak-read", "LC_ALL": "C"})
         options.setdefault("backoff", (0.05, 0.2))
         options.setdefault("health_timeout", 10)
         engine = MailEngine(self.paths, self.selection, command=command or [sys.executable, "-c", FAKE, str(self.env_out)], **options)
@@ -104,7 +112,10 @@ class SupervisorCase(unittest.TestCase):
     def started(self, engine):
         engine.start()
         data = until(self.endpoint)
-        self.assertIsNotNone(data, "the endpoint file did not appear")
+        if data is None:
+            log = self.paths.instance_root / "logs" / "mail-engine" / "engine.log"
+            tail = log.read_bytes()[-2000:].decode("utf-8", "replace") if log.exists() else "(no engine log)"
+            self.fail(f"the endpoint file did not appear (supervisor {engine.state}); the child's log ends:\n{tail}")
         return data
 
 
@@ -247,10 +258,10 @@ class Restart(SupervisorCase):
             return subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"], **{k: v for k, v in options.items() if k != "env"})
         engine = self.engine(popen=popen, backoff=(0.05, 0.4))
         engine.start()
-        self.assertTrue(until(lambda: len(starts) >= 5, 10))
+        self.assertTrue(until(lambda: len(starts) >= 5, 20))         # a Windows child takes longer to start and end
         gaps = [b - a for a, b in zip(starts, starts[1:])]
         self.assertGreater(gaps[3], gaps[0])                         # doubling
-        self.assertLess(max(gaps), 2.0)                              # capped
+        self.assertLess(max(gaps), 3.0)                              # capped
         self.assertFalse(self.endpoint_path().exists())
         engine.stop()
         count = len(starts)
@@ -346,7 +357,7 @@ class Helpers(unittest.TestCase):
         env = child_environment(base, host="127.0.0.1", port=1234, admin="a" * 40, read="r" * 40, send="s" * 40, database=Path("/d/e.sqlite3"))
         self.assertEqual(set(env), {"PATH", "LC_TIME", "LANG", "EMAIL_HOST", "EMAIL_PORT", "EMAIL_ADMIN_TOKEN", "EMAIL_READ_TOKEN",
                                     "EMAIL_SEND_TOKEN", "EMAIL_DATABASE", "PYTHONUNBUFFERED"})
-        self.assertEqual((env["EMAIL_PORT"], env["EMAIL_DATABASE"]), ("1234", "/d/e.sqlite3"))
+        self.assertEqual((env["EMAIL_PORT"], env["EMAIL_DATABASE"]), ("1234", str(Path("/d/e.sqlite3"))))
 
     def test_free_port_is_a_loopback_port_nobody_listens_on(self):
         port = free_port()

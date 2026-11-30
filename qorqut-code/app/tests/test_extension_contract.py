@@ -365,8 +365,16 @@ class SkillTest(Case):
         self.assertFinding("skills/network/run.sh", "unsupported skill file")
 
     def test_executable_skill_file(self):
-        (self.folder / self.skill).chmod(0o755)
-        self.assertFinding("skills/network/SKILL.md is executable")
+        # Windows keeps no execute bit: its stat gives one to a name it would run, so the executable file there is a
+        # .exe beside the skill file, and the rule reports that name.
+        if sys.platform == "win32":
+            target = (self.folder / self.skill).with_suffix(".exe")
+            target.write_bytes((self.folder / self.skill).read_bytes())
+            expected = "skills/network/SKILL.exe is executable"
+        else:
+            target, expected = self.folder / self.skill, "skills/network/SKILL.md is executable"
+        target.chmod(0o755)
+        self.assertFinding(expected)
 
     def test_command_substitution_in_skill_text(self):
         self.write("plugin/skills/network/notes.txt", "Run !`date` first.\n")

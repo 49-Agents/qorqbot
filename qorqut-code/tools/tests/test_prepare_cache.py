@@ -16,7 +16,8 @@ class WheelReuse(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        # A Mac reaches its temporary folder through a link, and the source snapshot refuses a path that crosses one.
+        self.root = Path(folder.name).resolve()
         self.cache = self.root / "cache"
         self.source = self.root / "export"
         (self.source / "pkg").mkdir(parents=True)

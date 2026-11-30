@@ -11,11 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import stat
-import subprocess
 import struct
-import tempfile
 import time
 
 from qorqut_agentic.changes import normalize_attribution
@@ -24,6 +21,8 @@ from qorqut_agentic.store import Store
 from qorqut_operations.contracts import DomainError
 from qorqut import file_identity
 from qorqut.private_files import read_private_file, require_private_directory
+from qorqut_system import private_files, processes
+from qorqut_system.errors import PipeExchange
 from . import layout_files as files
 from .layout_inspection import validate_catalog
 from .layout_intent import _conflict, incomplete_intents
@@ -207,7 +206,7 @@ def _unrelated_index_view(git, index):
 def _make_candidates(git, directory, intent, journal, authored):
     raw = base64.b64decode(intent['index']['content_base64'], validate=True)
     original = _index_entries(raw)
-    with tempfile.TemporaryDirectory(prefix='.git-layout-', dir=directory) as temporary:
+    with private_files.temporary_folder(folder=directory, prefix='.git-layout-') as temporary:
         temp = Path(temporary)
         tree_index = temp / 'tree-index'
         live_index = temp / 'live-index'
@@ -357,7 +356,7 @@ def prepare(paths, plan, *, attribution):
                     'commit': journal['commit'], 'tree': journal['tree'],
                     'index_sha256': journal['final_index']['sha256'], 'worked': worked}
         finally:
-            os.close(rootfd)
+            rootfd.close()
 
 
 def _destination(git, journal):
@@ -378,7 +377,7 @@ def _destination(git, journal):
 
 def _head_state(git, rootfd, journal, destination):
     gitdir, encoded = files._head_identity(rootfd)
-    if not file_identity.matches(journal['gitdir'], gitdir, os.fstat(rootfd).st_dev):
+    if not file_identity.matches(journal['gitdir'], gitdir, private_files.stat_folder(rootfd).st_dev):
         raise _conflict('Git directory identity changed')
     raw = base64.b64decode(encoded, validate=True)
     if destination == 'HEAD':
@@ -414,11 +413,11 @@ def _check_operation_locks(root, destination, *, transaction=False, owned_index=
                  'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG'):
         if os.path.lexists(gitdir / name):
             if name == 'index.lock' and owned_index is not None:
-                info = os.lstat(gitdir / name)
+                info = private_files.stat_folder(gitdir / name)
                 if (stat.S_ISREG(info.st_mode) and file_identity.matches(
-                        owned_index, _stable_index_identity(info), os.stat(gitdir, follow_symlinks=False).st_dev)):
+                        owned_index, _stable_index_identity(info), private_files.stat_folder(gitdir).st_dev)):
                     continue
-            if not transaction or name not in allowed or not stat.S_ISREG(os.lstat(gitdir / name).st_mode):
+            if not transaction or name not in allowed or not stat.S_ISREG(private_files.stat_folder(gitdir / name).st_mode):
                 raise _conflict('Unfinished Git operation: .git/' + name)
             seen.add(name)
     refs = gitdir / 'refs'
@@ -431,125 +430,54 @@ def _check_operation_locks(root, destination, *, transaction=False, owned_index=
             raise _conflict('Unsafe Git refs directory')
         for name in names:
             path = Path(directory) / name
-            if not stat.S_ISREG(os.lstat(path).st_mode):
+            if not stat.S_ISREG(private_files.stat_folder(path).st_mode):
                 raise _conflict('Unsafe Git ref')
             if name.endswith('.lock'):
                 relative = str(path.relative_to(gitdir))
-                if not transaction or relative not in allowed or not stat.S_ISREG(os.lstat(path).st_mode):
+                if not transaction or relative not in allowed or not stat.S_ISREG(private_files.stat_folder(path).st_mode):
                     raise _conflict('Unfinished Git operation: .git/' + relative)
                 seen.add(relative)
     if transaction and seen != allowed:
         raise _conflict('Expected native Git transaction locks are missing')
 
 
+_TRANSACTION_ERRORS = {'timeout': 'Git reference transaction timed out',
+                       'bound': 'Git reference transaction output exceeds bound',
+                       'ended': 'Git reference transaction ended before acknowledgement',
+                       'acknowledgement': 'Unexpected Git reference transaction acknowledgement',
+                       'dirty': 'Git reference transaction did not finish cleanly'}
+
+
 def _transaction(git, parent, candidate, guard, *, timeout=30):
-    """Bounded native update-ref transaction. Never remove Git's lock files."""
+    """Bounded native update-ref transaction. Never remove Git's lock files.
+
+    The conversation with the program belongs to the system layer: this says what is sent and which answer is
+    expected, the layer bounds the exchange and refuses it in one of the ways listed above."""
     env = git.env({'GIT_NO_REPLACE_OBJECTS': '1'})
     command = [git.executable, '-C', git.root, *_GIT_OPTIONS, '-c', 'core.splitIndex=false',
                '-c', 'index.sparse=false', 'update-ref', '--stdin']
-    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env=env, bufsize=0)
     deadline = time.monotonic() + timeout
-    selector = selectors.DefaultSelector()
-    output = bytearray()
-    errors = bytearray()
+    talk = processes.converse(command, env=env, timeout=timeout)
     commit_sent = False
     try:
-        for stream in (process.stdout, process.stderr, process.stdin):
-            os.set_blocking(stream.fileno(), False)
-        selector.register(process.stdout, selectors.EVENT_READ, output)
-        selector.register(process.stderr, selectors.EVENT_READ, errors)
-
-        def pump():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise _conflict('Git reference transaction timed out')
-            events = selector.select(remaining)
-            if not events:
-                raise _conflict('Git reference transaction timed out')
-            for key, _ in events:
-                chunk = os.read(key.fd, 65536)
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                else:
-                    key.data.extend(chunk)
-                    if len(key.data) > 65536:
-                        raise _conflict('Git reference transaction output exceeds bound')
-
-        def send(data):
-            view = memoryview(data)
-            while view:
-                if time.monotonic() >= deadline:
-                    raise _conflict('Git reference transaction timed out')
-                try:
-                    count = os.write(process.stdin.fileno(), view)
-                    view = view[count:]
-                except BlockingIOError:
-                    # Drain both output pipes while waiting for stdin to become writable.
-                    selector.register(process.stdin, selectors.EVENT_WRITE, None)
-                    try:
-                        remaining = max(0, deadline - time.monotonic())
-                        events = selector.select(remaining)
-                        if not events:
-                            raise _conflict('Git reference transaction timed out')
-                        for key, _ in events:
-                            if key.fileobj is not process.stdin:
-                                chunk = os.read(key.fd, 65536)
-                                if not chunk:
-                                    selector.unregister(key.fileobj)
-                                else:
-                                    key.data.extend(chunk)
-                                    if len(key.data) > 65536:
-                                        raise _conflict('Git reference transaction output exceeds bound')
-                    finally:
-                        selector.unregister(process.stdin)
-
-        def ack(expected):
-            while b'\n' not in output:
-                if process.poll() is not None and not selector.get_map():
-                    raise _conflict('Git reference transaction ended before acknowledgement')
-                pump()
-            line, _, rest = output.partition(b'\n')
-            output[:] = rest
-            if line != expected:
-                raise _conflict('Unexpected Git reference transaction acknowledgement')
-
-        send(b'start\nupdate HEAD ' + candidate.encode() + b' ' + parent.encode() + b'\nprepare\n')
-        ack(b'start: ok')
-        ack(b'prepare: ok')
+        talk.send(b'start\nupdate HEAD ' + candidate.encode() + b' ' + parent.encode() + b'\nprepare\n')
+        talk.expect(b'start: ok')
+        talk.expect(b'prepare: ok')
         guard()
         if time.monotonic() >= deadline:
             raise _conflict('Git reference transaction timed out before commit')
-        send(b'commit\n')
+        talk.send(b'commit\n')
         commit_sent = True
-        ack(b'commit: ok')
-        process.stdin.close()
-        while selector.get_map():
-            pump()
-        if process.wait(timeout=max(0.01, deadline - time.monotonic())) != 0 or output or errors:
-            raise _conflict('Git reference transaction did not finish cleanly')
-    except BaseException:
-        if not commit_sent and process.poll() is None:
-            try:
-                os.write(process.stdin.fileno(), b'abort\n')
-            except (BrokenPipeError, OSError):
-                pass
+        talk.expect(b'commit: ok')
+        talk.finish()
+    except BaseException as error:
+        if not commit_sent:
+            talk.abort(b'abort\n')
+        if isinstance(error, PipeExchange):
+            raise _conflict(_TRANSACTION_ERRORS[error.reason]) from None
         raise
     finally:
-        selector.close()
-        if process.poll() is None:
-            try:
-                process.stdin.close()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if not stream.closed:
-                stream.close()
+        talk.close()
 
 
 def publish_ref(paths, plan, *, attribution):
@@ -648,11 +576,11 @@ def publish_ref(paths, plan, *, attribution):
                     'final_index_sha256': journal['final_index']['sha256'], 'active_index': 'original',
                     'runtime_binding_activated': False, 'worked': worked}
         finally:
-            os.close(rootfd)
+            rootfd.close()
 
 
 def _stable_index_identity(info):
-    return {'device': info.st_dev, 'inode': info.st_ino, 'mode': stat.S_IMODE(info.st_mode),
+    return {'device': info.st_dev, 'inode': info.st_ino, 'mode': private_files.mode_of(info, mask=0o7777),
             'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
 
 
@@ -662,10 +590,10 @@ def _original_index_identity(info):
 
 def _read_index_at(gitfd, name):
     """Read a bounded regular named index using a retained no-follow handle."""
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=gitfd)
+    fd = private_files.open_read(gitfd, name, nonblock=True)
     try:
         before = os.fstat(fd)
-        if (not stat.S_ISREG(before.st_mode) or stat.S_IMODE(before.st_mode) & ~0o777
+        if (not stat.S_ISREG(before.st_mode) or private_files.mode_of(before, mask=0o7777) & ~0o777
                 or before.st_size > 96 * 1024 * 1024):
             raise _conflict('Unsafe or oversized Git index file')
         chunks, size = [], 0
@@ -678,7 +606,7 @@ def _read_index_at(gitfd, name):
                 raise _conflict('Git index exceeds capture bound')
             chunks.append(chunk)
         after = os.fstat(fd)
-        named = os.stat(name, dir_fd=gitfd, follow_symlinks=False)
+        named = private_files.stat_entry(gitfd, name)
         if (_original_index_identity(before) != _original_index_identity(after)
                 or _original_index_identity(after) != _original_index_identity(named)
                 or not stat.S_ISREG(named.st_mode) or size != before.st_size):
@@ -695,7 +623,7 @@ def _verify_open_index(gitfd, name, heldfd, expected, identity, *, original=Fals
         held = os.fstat(heldfd)
         current = _original_index_identity(held) if original else _stable_index_identity(held)
         named = seen if original else {k: seen[k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        volume = os.fstat(gitfd).st_dev
+        volume = private_files.stat_folder(gitfd).st_dev
         if (not file_identity.matches(identity, current, volume) or not file_identity.matches(identity, named, volume)
                 or data != expected):
             raise _conflict('Git index identity or contents changed: ' + name)
@@ -718,7 +646,7 @@ def _index_state(gitfd, journal, original, final):
         evidence = journal['index_publication']
         owned = {k: evidence['replacement'][k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
         index_stable = {k: identity[k] for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-        volume = os.fstat(gitfd).st_dev
+        volume = private_files.stat_folder(gitfd).st_dev
         if file_identity.matches(evidence['original'], identity, volume) and raw == original:
             if lockfd is None:
                 return 'original', identity, None
@@ -744,7 +672,7 @@ def _link_index(gitfd, pending):
 
 
 def _replace_index(gitfd):
-    os.replace('index.lock', 'index', src_dir_fd=gitfd, dst_dir_fd=gitfd)
+    private_files.rename_entry(gitfd, 'index.lock', 'index')
 
 
 def _index_effect(gitfd, path, journal, original, final, check):
@@ -760,7 +688,7 @@ def _index_effect(gitfd, path, journal, original, final, check):
             raise _conflict('Original Git index required')
         if state == 'final':
             check(None, expected='final')
-            os.fsync(gitfd)
+            private_files.sync_folder(gitfd)
         else:
             if state == 'original':
                 check(None, expected='original')
@@ -774,8 +702,8 @@ def _index_effect(gitfd, path, journal, original, final, check):
                         if count <= 0:
                             raise OSError('short anonymous index write')
                         view = view[count:]
-                    os.fchmod(fd, original_identity['mode'])
-                    os.fsync(fd)
+                    private_files.set_private(fd, mode=original_identity['mode'])
+                    private_files.sync_folder(fd)
                     replacement = {**_stable_index_identity(os.fstat(fd)), 'sha256': digest(final)}
                     if journal['phase'] == 'ref_published':
                         journal['index_publication'] = {'original': original_identity, 'replacement': replacement}
@@ -785,20 +713,20 @@ def _index_effect(gitfd, path, journal, original, final, check):
                     files._journal_write(path, journal)
                     check(None, expected='original')
                     _link_index(gitfd, pending)
-                    os.fsync(gitfd)
+                    private_files.sync_folder(gitfd)
                     lockfd = fd
                     fd = None
                 finally:
                     if fd is not None:
                         posix_files.discard(pending)
-            os.fsync(gitfd)
+            private_files.sync_folder(gitfd)
             check(lockfd, expected='locked')
             oldfd, oldidentity, oldraw = _read_index_at(gitfd, 'index')
             try:
                 expected_original = journal['index_publication']['original']
                 expected_owned = {k: journal['index_publication']['replacement'][k]
                                   for k in ('device', 'inode', 'mode', 'size', 'mtime_ns')}
-                if not file_identity.matches(expected_original, oldidentity, os.fstat(gitfd).st_dev) or oldraw != original:
+                if not file_identity.matches(expected_original, oldidentity, private_files.stat_folder(gitfd).st_dev) or oldraw != original:
                     raise _conflict('Original index changed before replacement')
                 _verify_open_index(gitfd, 'index.lock', lockfd, final, expected_owned)
                 _verify_open_index(gitfd, 'index', oldfd, original, expected_original, original=True)
@@ -806,7 +734,7 @@ def _index_effect(gitfd, path, journal, original, final, check):
                 _replace_index(gitfd)
             finally:
                 os.close(oldfd)
-            os.fsync(gitfd)
+            private_files.sync_folder(gitfd)
             check(None, expected='final')
         journal['phase'] = 'git_published'
         files._journal_write(path, journal)
@@ -863,7 +791,7 @@ def publish_index(paths, plan, *, attribution):
         destination = _destination(git, journal)
         rootfd = files._open_root(paths.agentic_root)
         try:
-            gitfd = os.open('.git', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rootfd)
+            gitfd = private_files.open_child_folder(rootfd, '.git')
             try:
                 def check(held_lock, *, expected):
                     _reject_filters(git)
@@ -880,7 +808,7 @@ def publish_index(paths, plan, *, attribution):
                         if (incomplete_intents(paths) != [intent] or files._journal_read(relocation_path) != relocation
                                 or _read_journal(path) != journal):
                             raise _conflict('Private layout receipts changed')
-                        if not file_identity.matches(relocation['gitdir'], files._identity(os.fstat(gitfd)), os.fstat(rootfd).st_dev):
+                        if not file_identity.matches(relocation['gitdir'], files._identity(private_files.stat_folder(gitfd)), private_files.stat_folder(rootfd).st_dev):
                             raise _conflict('Git directory identity changed')
                         files._environment_facts(paths, plan, relocation, rootfd)
                         if _head_state(git, rootfd, journal, destination) != 'candidate':
@@ -911,9 +839,9 @@ def publish_index(paths, plan, *, attribution):
                         'index_publication': journal['index_publication'], 'active_index': 'final',
                         'runtime_binding_activated': False, 'worked': worked}
             finally:
-                os.close(gitfd)
+                gitfd.close()
         finally:
-            os.close(rootfd)
+            rootfd.close()
 
 
 def publish(paths, plan, *, attribution):

@@ -10,7 +10,9 @@ import unittest
 from unittest import mock
 
 from qorqut.browser import agent_browsers, agent_supervisor as supervisor
-from qorqut.browser.agent_browsers import SYSTEMD_RUN, UserUnitLauncher, outside_private_mounts
+from qorqut.browser.agent_browsers import UserUnitLauncher, outside_private_mounts
+from qorqut_system import private_files
+from qorqut_system.places import SYSTEMD_RUN
 
 AGENT = "8fdca155-2f3b-4735-800f-41624c6d26cc"
 UNIT = f"qorqut-agent-browser-0123456789ab-{AGENT}.service"
@@ -92,7 +94,10 @@ class SupervisorRecordTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.state = Path(os.path.realpath(temporary.name)) / AGENT
         self.state.mkdir(mode=0o700)
-        self.recorded = Path("/srv/app/agent-browsers") / AGENT
+        # 0700 is private by itself on Unix; the layer sets the rules where the system keeps an access list instead.
+        private_files.set_private(self.state, mode=0o700)
+        # The manager's view of the same agent's directory, which is a bind mount on Linux and another absolute path here.
+        self.recorded = Path(tempfile.gettempdir()).resolve() / "recorded-elsewhere" / AGENT
 
     def write(self, profile):
         (self.state / "meta.json").write_text(json.dumps({
@@ -130,6 +135,8 @@ class SupervisorRecordTest(unittest.TestCase):
         self.assertEqual(supervisor.load_meta(self.state)["managed"]["profile"], str(self.state / "profile"))
 
 
+@unittest.skipIf(os.name == "nt", "the short temporary folder answers the Unix socket address limit, which this system "
+                                       "does not have: its temporary folder is kept wherever the state folder is")
 class TemporaryDirectoryTest(unittest.TestCase):
     """Chrome aborts when its singleton socket, kept under TMPDIR, has a path longer than a Unix socket address."""
 
@@ -144,7 +151,7 @@ class TemporaryDirectoryTest(unittest.TestCase):
 
     def environment(self, state, short):
         with mock.patch.object(supervisor.tempfile, "gettempdir", return_value=str(short)), \
-                mock.patch.object(supervisor.os, "getuid", return_value=2 ** 31 - 7):       # no /run/user directory for it
+                mock.patch.object(supervisor._private_files, "user_key", return_value=str(2 ** 31 - 7)):   # no runtime folder for it
             return supervisor.chrome_environment(state)
 
     def test_a_shallow_state_directory_keeps_its_own_temporary_folder(self):

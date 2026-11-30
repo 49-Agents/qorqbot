@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
+from qorqut_system import programs
+
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,11 +23,11 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
 from typing import Protocol
 from uuid import UUID
 
 from qorqut_operations.contracts import DomainError, utc_now
+from qorqut_system import private_files
 from qorqut.migration.snapshots import _fsync_directory, restore_snapshot, verify_snapshot
 from qorqut_context.integration.recovery import CAPTURE_DIRECTORY, ContextRecovery
 from qorqut.storage.recovery import BackupStore, require_target_projects, snapshot_database
@@ -86,7 +88,7 @@ def _git_metadata_line(path: Path, *, description: str) -> str:
     try:
         if not stat.S_ISREG(path.lstat().st_mode):
             raise ValueError
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = private_files.open_read(path.parent, path.name)
     except (OSError, ValueError) as exc:
         raise DomainError("backup_incomplete", f"{description} cannot be read") from exc
     try:
@@ -218,11 +220,11 @@ class _Restic:
         if json_output:
             command.append("--json")
         command.extend(arguments)
-        cache = Path(tempfile.mkdtemp(prefix=".restic-cache-"))
+        cache = Path(private_files.make_temporary_folder(prefix=".restic-cache-"))
         try:
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", check=False,
-                                       env={"PATH": os.defpath, "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
+                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired:
             raise DomainError("backup_incomplete", "Encrypted recovery repository command timed out", retryable=True) from None
         except OSError as exc:
@@ -238,7 +240,7 @@ class _Restic:
         try:
             completed = subprocess.run([str(self.binary.executable), "version"], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                                       errors="replace", check=False, env={"PATH": os.defpath}, timeout=self.timeout_seconds)
+                                       errors="replace", check=False, env={"PATH": programs.system_path()}, timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired as exc:
             raise DomainError("invalid_configuration", "Pinned restic version check timed out") from exc
         except OSError as exc:
@@ -441,9 +443,9 @@ class FullRecoveryStore:
             return FullRecoveryGeneration(generation_id, existing["short_id"], existing.get("time", ""), str(self.root),
                                           tuple(existing.get("paths", ()))).to_dict()
         self.repository.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.repository.chmod(0o700)
+        private_files.set_private(self.repository, mode=0o700)
         self.authority_staging.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.authority_staging.chmod(0o700)
+        private_files.set_private(self.authority_staging, mode=0o700)
         authority = self._authority_source(generation_id)
         if authority.exists():
             raise DomainError("invalid_backup", "Unverified authority staging already exists for this generation")
@@ -582,7 +584,7 @@ class FullRecoveryStore:
         snapshot = self._snapshot(generation_id)
         self.restic.verify()
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        raw = Path(tempfile.mkdtemp(prefix=".full-recovery-", dir=destination.parent))
+        raw = Path(private_files.make_temporary_folder(folder=destination.parent, prefix=".full-recovery-"))
         try:
             self.restic.restore(snapshot["short_id"], raw)
             raw_root = self._raw_path(raw, self.root)

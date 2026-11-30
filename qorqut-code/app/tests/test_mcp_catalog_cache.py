@@ -47,15 +47,17 @@ class CatalogSnapshotTest(unittest.TestCase):
         self.write_skill(SKILL)
 
     # -- fixture --------------------------------------------------------------
+    # Written with exact line breaks: a text-mode write turns each of them into two on Windows, and the layer reads
+    # these files' own bytes.
     def write_manifest(self, body=MANIFEST):
         directory = self.tree / 'roles' / 'demo'
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / 'agentic.yaml').write_text(body)
+        (directory / 'agentic.yaml').write_text(body, newline="\n")
 
     def write_skill(self, body=SKILL):
         path = self.tree / 'roles' / 'demo' / 'skills' / 'greeting' / 'SKILL.md'
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body)
+        path.write_text(body, newline="\n")
 
     def inventory(self, reader=None):
         """One ordinary outer snapshot with two inventories and one resource body."""

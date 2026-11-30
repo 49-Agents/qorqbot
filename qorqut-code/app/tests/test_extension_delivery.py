@@ -18,6 +18,7 @@ from qorqut.native_chat.arbiter import InputArbiter
 from qorqut.native_chat.contracts import TYPE_DIRECT, TYPE_NUDGE, InputRequest
 from qorqut.transport import http, mcp
 from qorqut_agentic.behavior.seeds import runtime_defaults
+from qorqut_system import private_files
 
 from test_checkpoint_transaction_cost import CheckpointTests
 from test_extension_hooks import FakeRegistry
@@ -137,7 +138,7 @@ class StartHook(unittest.TestCase):
         self.response.pop("mandatory_context")
         continuation = "Finish the records before you stop."
         receipt = self.root / ".qorqut/activity" / (self.session + ".checkpoint.json")
-        receipt.parent.mkdir(parents=True)
+        private_files.make_private_directory(receipt.parent, parents=True)      # the hook refuses a receipt others may read
         receipt.write_text(json.dumps({"continuation": continuation}))
         receipt.chmod(0o600)
         nudge = InputArbiter._typed(InputRequest("worker", TYPE_NUDGE, "k", "x").origin, "f" * 32, TYPE_NUDGE,

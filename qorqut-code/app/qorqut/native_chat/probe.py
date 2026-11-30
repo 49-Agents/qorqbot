@@ -16,13 +16,13 @@ import json
 import logging
 from pathlib import Path
 import re
-import sys
 
 from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import codex_session
 from qorqut.bootstrap.client import path_has_symlink
-from qorqut.bootstrap.terminal_chat import CODEX_SUFFIX, NATIVE_IDENTITY, process_fields
+from qorqut.bootstrap.terminal_chat import CODEX_SUFFIX, NATIVE_IDENTITY
 from qorqut.bootstrap.transcript_snapshot import SESSION_ID
+from qorqut_system import platform, processes as _processes
 
 from .contracts import RUNTIME_PROVIDERS
 
@@ -35,7 +35,7 @@ MAX_MARKER_BYTES = 16384
 
 
 def _process_argv(pid):
-    if sys.platform == 'darwin':
+    if platform.family() == 'mac':
         from qorqut.process_info import cmdline
         return [arg.encode() for arg in cmdline(pid)]
     return (codex_session.PROC_ROOT / str(pid) / 'cmdline').read_bytes().split(b'\0')
@@ -242,12 +242,11 @@ class SessionProbe:
     def _serves_thread(pid: int, session: str) -> bool:
         if not codex_session.runs_app_server(_process_argv(pid)):
             return False
-        return sys.platform == "darwin" or codex_session.thread_owner(pid, session, home=False) is not None
+        return platform.family() == "mac" or codex_session.thread_owner(pid, session, home=False) is not None
 
     def _verify_process(self, profile: dict, marker: dict) -> dict | None:
         pid = int(marker["pid"])
-        native = process_fields(pid)
-        if native[0] == "Z" or native[19] != marker["started"]:
+        if _processes.is_zombie(pid) or _processes.start_token(pid) != marker["started"]:
             return None
         if self._managed is not None and marker["runtime"] in ("claude-code", "codex"):
             # The client has no pane: Claude's ``claude -p``, Codex's ``app-server --listen stdio://`` (one thread per app-server).
@@ -259,8 +258,7 @@ class SessionProbe:
         """Terminals mode: the marker's process is alive with its start ticks, is a descendant of the agent's one registered tmux
         pane, and shares the pane shell's foreground process group. Nothing else counts (no host is asked)."""
         pid = int(marker["pid"])
-        native = process_fields(pid)
-        if native[0] == "Z" or native[19] != marker["started"] or marker["runtime"] != "claude-code":
+        if _processes.is_zombie(pid) or _processes.start_token(pid) != marker["started"] or marker["runtime"] != "claude-code":
             return None
         backend = self._backend()
         if backend is None:
@@ -270,12 +268,12 @@ class SessionProbe:
         if code or len(output.strip().splitlines()) != 1:
             return None
         pane_pid = int(output.strip())
-        if native[2] != process_fields(pane_pid, terminal=True)[5]:
+        if _processes.process_group(pid) != _processes.foreground_group(pane_pid):
             return None
         for _ in range(24):
             if pid == pane_pid:
                 return {"transport": "terminal", "owner": None}
-            pid = int(process_fields(pid)[1])
+            pid = int(_processes.parent_pid(pid))
             if pid <= 1:
                 break
         return None
@@ -330,9 +328,8 @@ def _runtime(profile: dict) -> str | None:
 def process_alive(pid: int, started: str) -> bool:
     """Whether the recorded process still exists with its start ticks (a recycled PID does not count)."""
     try:
-        fields = process_fields(pid)
-        return fields[0] != "Z" and fields[19] == started
-    except (OSError, IndexError, ValueError):
+        return not _processes.is_zombie(pid) and _processes.start_token(pid) == started
+    except (OSError, ValueError):
         return False
 
 

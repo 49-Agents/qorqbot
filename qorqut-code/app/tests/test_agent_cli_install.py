@@ -21,6 +21,12 @@ from qorqut import agent_cli_install as cli
 
 MACHINE = {"system": "Darwin", "machine": "arm64"}
 
+# Windows has no download target for the agent clients in this step (``target_name()`` is None there), and the fake
+# clients these tests plant are POSIX shell scripts. A test that starts one, or that installs a macOS download, is a
+# Linux and macOS test; one that only looks a client up names it the way Windows names a program.
+STARTS_A_SCRIPT = "the fake client is a POSIX shell script that this test starts; Windows cannot run it"
+NO_DOWNLOAD = "the agent clients are not downloaded on Windows: this test forces a macOS machine and starts the download"
+
 
 def tarball(provider, extra=(), links=()):
     """A package shaped like the registry's for ``provider`` on darwin-arm64."""
@@ -105,21 +111,26 @@ class Case(unittest.TestCase):
         path.chmod(0o755)
         return str(path)
 
+    def program_name(self, name):
+        """The name this system gives the owner's own program: Windows runs a program only from a ``.exe`` file."""
+        return name + ".exe" if os.name == "nt" else name
+
     def own_cli(self, provider, version):
         """The owner's own CLI on PATH, printing ``version`` the way the real one does."""
         said = cli.VERSION_OUTPUT[provider].format(version=version)
-        return self.executable(self.root / "bin" / provider, f'#!/bin/sh\necho "{said}"\n')
+        return self.executable(self.root / "bin" / self.program_name(provider), f'#!/bin/sh\necho "{said}"\n')
 
 
 class ResolveTests(Case):
     def test_an_explicit_path_wins_over_everything(self):
         managed = self.executable(cli.managed_path("claude", self.root))
         self.own_cli("claude", "2.1.300")
-        mine = self.executable(self.root / "mine/claude")
+        mine = self.executable(self.root / "mine" / self.program_name("claude"))
         self.environ["QORQUT_CLAUDE_EXECUTABLE"] = mine
         self.assertEqual(cli.resolve("claude", self.environ), {"path": mine, "source": "override", "version": None})
         self.assertTrue(Path(managed).is_file())
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_an_explicit_path_that_is_gone_or_cannot_run_is_skipped(self):
         # The launcher points the variable at our own copy; deleting tools/claude-<version> must not leave the row "installed".
         gone = str(cli.managed_path("claude", self.root))
@@ -150,12 +161,14 @@ class ResolveTests(Case):
         self.environ["QORQUT_CLAUDE_EXECUTABLE"] = managed
         self.assertEqual(cli.resolve("claude", self.environ)["source"], "managed")
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_the_owners_own_cli_is_used_when_we_have_none_and_it_is_new_enough(self):
         found = self.own_cli("claude", "2.1.327")
         self.assertEqual(cli.resolve("claude", self.environ), {"path": found, "source": "system", "version": "2.1.327"})
         found = self.own_cli("codex", "0.200.1")
         self.assertEqual(cli.resolve("codex", self.environ), {"path": found, "source": "system", "version": "0.200.1"})
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_the_owners_own_cli_below_the_minimum_does_not_count(self):
         for provider, old in (("claude", "2.0.99"), ("codex", "0.153.9")):
             self.own_cli(provider, old)
@@ -167,12 +180,13 @@ class ResolveTests(Case):
             self.assertIsNone(cli.managed_launch(provider, self.environ))
 
     def test_a_system_cli_that_will_not_say_its_version_does_not_count(self):
-        self.executable(self.root / "bin/claude", "#!/bin/sh\necho hello\n")
+        self.executable(self.root / "bin" / self.program_name("claude"), "#!/bin/sh\necho hello\n")
         self.assertIsNone(cli.resolve("claude", self.environ))
         self.assertIn("did not report its version", cli.status("claude", environ=self.environ, **MACHINE)["message"])
-        self.executable(self.root / "bin/codex", "#!/bin/sh\nexit 4\n")
+        self.executable(self.root / "bin" / self.program_name("codex"), "#!/bin/sh\nexit 4\n")
         self.assertIsNone(cli.resolve("codex", self.environ))
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_the_version_of_a_script_client_is_read_with_the_path_it_was_found_on(self):
         # An npm-installed Codex is ``#!/usr/bin/env node``: under a service whose own PATH has no node the probe must still use
         # the owner's PATH, the one the file was looked up in.
@@ -194,6 +208,7 @@ class ResolveTests(Case):
             pinned = tuple(int(part) for part in cli.VERSIONS[provider].split("."))
             self.assertLessEqual(cli.MINIMUM_VERSIONS[provider], pinned)
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_the_owners_version_is_read_once_per_file_and_failures_are_remembered_too(self):
         calls = []
 
@@ -255,6 +270,7 @@ class ManagedLaunchTests(Case):
         self.assertEqual(cli.resolve("codex", self.environ)["path"], str(cli.managed_path("codex", self.root)))
         self.assertEqual((launch["env"], launch["args"]), ({}, ["-c", "check_for_update_on_startup=false"]))
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_nothing_is_started_to_answer(self):
         self.executable(self.root / "bin/claude", "#!/bin/sh\ntouch %s\necho '2.1.300 (Claude Code)'\n" % (self.root / "ran"))
         # Not asked about its version yet: usable, version unknown, and it was not run.
@@ -357,6 +373,7 @@ class InstallTests(Case):
     def install(self, provider, opener, **options):
         return cli.install(provider, self.root, opener=opener, **MACHINE, **options)
 
+    @unittest.skipIf(os.name == "nt", NO_DOWNLOAD)
     def test_claude_installs_only_its_binary_where_the_launcher_expects_it(self):
         data = tarball("claude", extra=[("README.md", b"x", 0o644)])
         self.pin("claude", data)
@@ -366,6 +383,7 @@ class InstallTests(Case):
         self.assertEqual([p.name for p in path.parent.iterdir()], ["claude"])
         self.assertEqual(sorted(p.name for p in (self.root / "tools").iterdir()), ["claude-2.1.327", "claude-current"])
 
+    @unittest.skipIf(os.name == "nt", NO_DOWNLOAD)
     def test_codex_keeps_the_folders_it_finds_beside_its_program(self):
         data = tarball("codex")
         self.pin("codex", data)
@@ -378,6 +396,7 @@ class InstallTests(Case):
         self.assertFalse(os.access(folder / "codex-package.json", os.X_OK))
         self.assertFalse((folder / "package.json").exists())
 
+    @unittest.skipIf(os.name == "nt", NO_DOWNLOAD)
     def test_an_installed_copy_is_not_downloaded_again(self):
         data = tarball("claude")
         self.pin("claude", data)
@@ -617,6 +636,7 @@ class BackgroundDownloadTests(Case):
     def status(self, provider):
         return cli.status(provider, environ=self.environ, **MACHINE)
 
+    @unittest.skipIf(os.name == "nt", NO_DOWNLOAD)
     def test_not_downloaded_then_ready_with_progress_reported_in_between(self):
         data = tarball("claude")
         self.pin("claude", data)
@@ -637,6 +657,7 @@ class BackgroundDownloadTests(Case):
         self.assertEqual(self.status("claude"), {"phase": "ready", "progress": 100, "message": None, "version": "2.1.327"})
         self.assertEqual(cli.resolve("claude", self.environ)["source"], "managed")
 
+    @unittest.skipIf(os.name == "nt", NO_DOWNLOAD)
     def test_starting_twice_downloads_once(self):
         data = tarball("claude")
         self.pin("claude", data)
@@ -661,6 +682,7 @@ class BackgroundDownloadTests(Case):
         self.assertIn("cancelled", result["message"])
         self.assertEqual(list((self.root / "tools").iterdir()), [])
 
+    @unittest.skipIf(os.name == "nt", NO_DOWNLOAD)
     def test_a_failure_is_an_error_with_a_reason_and_a_retry_works(self):
         data = tarball("claude")
         self.pin("claude", data)

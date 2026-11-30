@@ -149,7 +149,8 @@ class PlatformTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory)
         version = directory / "version"
         version.write_text("Linux version 5.15.153.1-microsoft-standard-WSL2")
-        with mock.patch.object(connectors.os, "uname", return_value=SimpleNamespace(sysname="Linux")):
+        with mock.patch.object(connectors._platform, "family", return_value="linux"), \
+                mock.patch.object(connectors.os, "uname", return_value=SimpleNamespace(sysname="Linux"), create=True):
             self.assertEqual(connectors.host_platform(str(version)), "wsl")
             version.write_text("Linux version 6.8.0-generic")
             self.assertEqual(connectors.host_platform(str(version)), "linux")

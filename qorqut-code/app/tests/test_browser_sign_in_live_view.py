@@ -12,6 +12,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import qorqbot_guide
 from qorqut.browser import agent_browsers, live, operations, setup, sign_in
 from qorqut.browser.agent_browsers import SHARED_ID
+from qorqut_system import private_files
 
 ORDUBASHY, ATLAS, SCOUT = "ordubashy", "atlas", "scout"
 # Nothing connects: only the tab opener is replaced. The agents' ports are records of the Chromes they had before there was one browser.
@@ -31,7 +32,7 @@ class Read:
 def private_file(path, content):
     """Browser records are read only when they are private to their owner, as the ones Qorqbot writes are."""
     path.write_text(json.dumps(content))
-    path.chmod(0o600)
+    private_files.set_private(path, mode=0o600)
 
 
 class LiveViewSignInTest(unittest.TestCase):

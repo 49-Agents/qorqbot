@@ -14,8 +14,9 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
-import tempfile
 import time
+
+from qorqut_system import private_files
 
 from qorqut_operations.background.programs import ProgramPending, ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_bytes, utc_now
@@ -99,7 +100,7 @@ class GitVersioner:
             # Continue the existing history on the new ref without rewriting or deleting it.
             legacy, legacy_code = git("rev-parse", "--verify", "refs/heads/bazarlyk-history", allowed=(0, 128)) if current is None else (None, 128)
             base = current or (oid(legacy) if legacy_code == 0 else oid(git("rev-parse", "--verify", "HEAD")[0]))
-            with tempfile.TemporaryDirectory(prefix=".nightly-index-", dir=generation.parent) as temporary:
+            with private_files.temporary_folder(folder=generation.parent, prefix=".nightly-index-") as temporary:
                 env["GIT_INDEX_FILE"] = str(Path(temporary) / "index")
                 git("read-tree", base)
                 tracked = git("ls-tree", "-r", "--name-only", "-z", base, strip=False)[0].split("\0")

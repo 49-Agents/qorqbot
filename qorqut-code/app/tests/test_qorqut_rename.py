@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tarfile
 from types import SimpleNamespace
@@ -53,6 +54,7 @@ class RenameCompatibilityTests(unittest.TestCase):
         self.assertEqual(set(servers), {'qorqut', 'foreign'})
         self.assertEqual(servers['foreign']['url'], 'http://foreign.invalid')
 
+    @unittest.skipIf(sys.platform == "win32", "a terminal server is an AF_UNIX socket under /tmp: a Unix path")
     def test_runtime_update_refuses_a_live_pre_rename_terminal(self):
         path = Path(__file__).parents[2] / 'tools/distribution/native_launch.py'
         spec = importlib.util.spec_from_file_location('rename_native_launch', path)
@@ -72,6 +74,7 @@ class RenameCompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'managed cutover'):
                 launch.require_no_terminal_agents(root)
 
+    @unittest.skipIf(sys.platform == "win32", "a terminal server is an AF_UNIX socket under /tmp: a Unix path")
     def test_runtime_update_in_terminals_mode_waits_for_running_terminals_and_does_not_name_the_cutover(self):
         path = Path(__file__).parents[2] / 'tools/distribution/native_launch.py'
         spec = importlib.util.spec_from_file_location('rename_native_launch_terminals', path)

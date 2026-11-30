@@ -425,7 +425,7 @@ class JudgementTest(DepsCase):
 
     def test_the_markers_of_a_platform_word_are_those_of_the_system_qorqbot_runs_in_there(self):
         from qorqut import connectors
-        for host, word in (("darwin", "mac"), ("linux", "linux"), ("wsl", "linux")):
+        for host, word in (("darwin", "mac"), ("linux", "linux"), ("wsl", "linux"), ("windows", "linux")):
             with mock.patch.object(connectors, "host_platform", lambda: host):
                 self.assertEqual(registry.current_platform(), word, host)
             manifest_word = deps.HOSTS[host]

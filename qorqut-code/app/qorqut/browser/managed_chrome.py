@@ -23,28 +23,28 @@ Chrome for Testing does not update itself: the version changes only when ``VERSI
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
 from http.client import HTTPException
 import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
-import platform as host_platform
 import posixpath
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import urllib.request
 import zipfile
 import zlib
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import locks as _locks
+from qorqut_system import platform as _platform
+from qorqut_system import private_files as _private_files
+from qorqut_system import processes as _processes
 
 logger = logging.getLogger(__name__)
 
@@ -97,14 +97,14 @@ _RUNS = {}
 _RUNS_LOCK = threading.Lock()
 
 
-def platform_key(system=None, machine=None):
+def platform_key(family=None, machine=None):
     """The Chrome for Testing platform of this computer, or None where Qorqbot pins no build."""
-    system, machine = system or host_platform.system(), (machine or host_platform.machine()).lower()
-    if system == "Linux" and machine in ("x86_64", "amd64"):
+    family, machine = family or _platform.family(), (machine or _platform.machine()).lower()
+    if family == "linux" and machine in ("x86_64", "amd64"):
         return "linux64"
-    if system == "Darwin" and machine in ("arm64", "aarch64"):
+    if family == "mac" and machine in ("arm64", "aarch64"):
         return "mac-arm64"
-    if system == "Darwin" and machine in ("x86_64", "amd64"):
+    if family == "mac" and machine in ("x86_64", "amd64"):
         return "mac-x64"
     return None
 
@@ -165,7 +165,8 @@ def _marker(directory, platform):
         info = (directory / program(platform)).stat()
         if (marker["schema_version"] == 1 and marker["platform"] == platform and isinstance(marker["version"], str)
                 and isinstance(marker["archive_sha256"], str) and stat.S_ISREG(info.st_mode)
-                and info.st_mode & 0o100 and info.st_size == marker["program_size"]):
+                and _private_files.is_executable(directory / program(platform))
+                and info.st_size == marker["program_size"]):
             return marker
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -179,10 +180,11 @@ def _pinned(marker, platform):
 def _selected(root):
     """The name of the build ``current`` points at, or None. Only a plain folder name beside the link counts."""
     try:
-        name = os.readlink(root / CURRENT)
+        name = _private_files.read_link(root / CURRENT)
     except OSError:
         return None
-    return name if name and "/" not in name and not name.startswith(".") else None
+    separate = [sep for sep in (os.sep, os.altsep) if sep]
+    return name if name and not name.startswith(".") and not any(sep in name for sep in separate) else None
 
 
 def current_program(runtime_directory, platform=None):
@@ -215,11 +217,14 @@ def preferred(runtime_directory):
 
 def is_own(chrome, runtime_directory):
     """Whether the Chrome path a browser's record names is one of Qorqbot's own builds (anything under the runtime folder's
-    ``chrome/``), by the path the application sees or by the one valid outside its private bind mounts."""
+    ``chrome/``), by the path the application sees or by the one valid outside its private bind mounts.
+
+    Both names are compared as this system spells a path: on Unix that is the same comparison as a POSIX path, and on
+    Windows a path is one component to a POSIX path, so every build would read as somebody else's."""
     from .agent_browsers import outside_private_mounts
     root = chrome_root(runtime_directory)
-    path = PurePosixPath(os.path.normpath(str(chrome)))
-    return any(path.is_relative_to(os.path.normpath(str(folder))) for folder in {root, outside_private_mounts(root)})
+    path = Path(os.path.normpath(str(chrome)))
+    return any(path.is_relative_to(Path(os.path.normpath(str(folder)))) for folder in {root, outside_private_mounts(root)})
 
 
 def settled(runtime_directory, platform=None):
@@ -274,6 +279,35 @@ def _member_parts(name, top):
     return parts
 
 
+def _inside_the_archive(name, targets, limit=64):
+    """The archive's own name of what a member's path holds, following any link on the way.
+
+    A link's target is spelled from the link's own folder, and a target may itself name a link; the archive's member
+    list is the only thing that says which names are folders and which are links, so the path is walked here the way it
+    will be walked when it is read."""
+    pending = name.split("/")
+    resolved = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        candidate = "/".join(resolved + [part])
+        target = targets.get(candidate)
+        if target is not None:
+            hops += 1
+            if hops > limit:
+                return None
+            pending = target.split("/") + pending
+            continue
+        resolved.append(part)
+    return "/".join(resolved)
+
+
 def _link_is_safe(name, target, top):
     """Only leading ``..`` steps then plain names, resolving inside the top folder (no ``link/..`` tricks)."""
     if not target or "\0" in target or "\\" in target or target.startswith("/"):
@@ -322,6 +356,18 @@ def extract(archive, destination, top):
             members = package.infolist()
             if len(members) > LIMITS["members"]:
                 raise _unsafe("too many entries")
+            # A link is made where it stands, and whether it points at a folder is only in the archive's own list: the
+            # folder members and every link's target are read first, so a link to a link can be followed before the loop
+            # reaches either. On Unix the answer is ignored; on Windows a link to a folder must be made as one.
+            folders = {member.filename.rstrip("/") for member in members if member.is_dir()}
+            # A folder is in the list twice over: written as its own entry, and implied by everything below it. A link to
+            # such a folder has to be made as a folder link too, or the link that names it cannot be entered either.
+            for member in members:
+                names = member.filename.rstrip("/").split("/")
+                folders.update("/".join(names[:index]) for index in range(1, len(names)))
+            links = {member.filename: package.read(member).decode()
+                     for member in members
+                     if stat.S_ISLNK(member.external_attr >> 16) and member.file_size <= LIMITS["link"]}
             for member in members:
                 parts = _member_parts(member.filename, top)
                 mode = member.external_attr >> 16
@@ -335,25 +381,26 @@ def extract(archive, destination, top):
                     link = package.read(member).decode()
                     if not _link_is_safe("/".join(parts), link, top):
                         raise _unsafe(f"link {member.filename} -> {link}")
-                    os.symlink(link, target)
+                    holds_a_folder = _inside_the_archive("/".join(parts), links) in folders
+                    _private_files.make_link(link, target, target_is_directory=holds_a_folder)
                 elif stat.S_ISREG(mode) or not stat.S_IFMT(mode):
-                    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    descriptor = _private_files.create_file(destination, os.path.relpath(target, destination))
                     with package.open(member) as source, os.fdopen(descriptor, "wb") as output:
                         while chunk := source.read(1 << 20):
                             written += len(chunk)
                             if written > LIMITS["unpacked"]:
                                 raise _unsafe("it unpacks to more than the allowed size")
                             output.write(chunk)
-                    os.chmod(target, 0o755 if mode & 0o111 else 0o644)
+                    _private_files.set_private(target, mode=0o755 if mode & 0o111 else 0o644)
                 else:
                     raise _unsafe("unsupported entry type in " + member.filename)
     except (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError, NotImplementedError, RuntimeError, OSError) as error:
         raise _unsafe(str(error)) from None
-    real = os.path.realpath(destination / top)
+    real = os.path.realpath(destination / top) + os.sep
     for directory, names, files in os.walk(destination):
         for name in names + files:
             path = os.path.join(directory, name)
-            if os.path.islink(path) and not (os.path.realpath(path) + "/").startswith(real + "/"):
+            if os.path.islink(path) and not (os.path.realpath(path) + os.sep).startswith(real):
                 raise _unsafe("a link leaves the build: " + os.path.relpath(path, destination))
 
 
@@ -368,7 +415,7 @@ def install(root, platform, download=fetch):
     try:
         for leftover in root.glob(STAGING + "*"):           # the install lock is held: these belong to nobody
             shutil.rmtree(leftover, ignore_errors=True)
-        work = Path(tempfile.mkdtemp(prefix=STAGING, dir=root))
+        work = Path(_private_files.make_temporary_folder(folder=root, prefix=STAGING))
     except OSError as error:
         raise DomainError("chrome_install_failed", _bound(f"Could not prepare the Chrome folder: {error}")) from None
     try:
@@ -385,7 +432,7 @@ def install(root, platform, download=fetch):
         (build / MARKER).write_text(json.dumps({
             "schema_version": 1, "version": VERSION, "platform": platform, "archive_sha256": ARCHIVES[platform],
             "program_size": binary.stat().st_size}, indent=2) + "\n")
-        os.sync()                                # a published build must not be a folder of files still in memory
+        _private_files.sync_tree(build)          # a published build must not be a folder of files still in memory
         if os.path.lexists(final):               # an incomplete or altered build of this version: set aside, then removed
             used = _recorded_builds(root)
             if used is None or final.name in used:
@@ -409,16 +456,16 @@ def start_check(binary, work):
         work.mkdir(mode=0o700)
         command = [str(binary), "--headless=new", *agent_supervisor.profile_flags({"profile": str(work / "profile")}),
                    "--disable-background-networking", "--disable-3d-apis", "--dump-dom", "about:blank"]
-        child = subprocess.Popen(command, cwd=work, env=agent_supervisor.chrome_environment(work), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                                 start_new_session=True)
+        child = _processes.start_in_background(command, cwd=work, env=agent_supervisor.chrome_environment(work),
+                                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True, errors="replace")
         try:
             output, errors = child.communicate(timeout=CHECK_TIMEOUT)
         except subprocess.TimeoutExpired:
             output, errors = "", f"no page within {CHECK_TIMEOUT} seconds"
         finally:
             try:
-                os.killpg(child.pid, signal.SIGKILL)       # the group this Chrome created for itself; helpers included
+                _processes.kill_process_group(child.pid)  # the group this Chrome created for itself; helpers included
             except (ProcessLookupError, PermissionError):
                 pass
             child.wait()
@@ -442,24 +489,24 @@ def start_check(binary, work):
 @contextmanager
 def _install_lock(root):
     """One download and install at a time for this runtime folder, across processes."""
-    descriptor = os.open(root / LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    handle = _locks.open_lock(root, LOCK)
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            handle.acquire(wait=False)
         except BlockingIOError:
             raise DomainError("chrome_install_busy", "Chrome is already being installed") from None
-        yield
+        try:
+            yield
+        finally:
+            handle.release()
     finally:
-        os.close(descriptor)
+        handle.close()
 
 
 def _select(root, name):
-    """Point ``current`` at a build in one step, so a reader sees the old build or the new one, never neither."""
-    temporary = root / f".{CURRENT}-{os.getpid()}"
+    """Point ``current`` at a build through the layer's link replacement, in one step where this system allows it."""
     try:
-        temporary.unlink(missing_ok=True)
-        os.symlink(name, temporary)
-        os.replace(temporary, root / CURRENT)
+        _private_files.replace_link(name, root / CURRENT)
     except OSError as error:
         raise DomainError("chrome_install_failed", _bound(f"Could not select the installed Chrome: {error}")) from None
 
@@ -467,14 +514,13 @@ def _select(root, name):
 def _running_programs():
     """Paths of the programs running on this computer, or None when they cannot be listed."""
     try:
-        if sys.platform == "linux":
+        if _platform.family() == "linux":
             found = []
-            for entry in os.scandir("/proc"):
-                if entry.name.isdigit():
-                    try:
-                        found.append(os.readlink(f"/proc/{entry.name}/exe"))
-                    except OSError:
-                        continue                 # gone, or another user's process: not a browser of this installation
+            for pid in _processes.pids():
+                try:
+                    found.append(str(_processes.exe(pid)))
+                except OSError:
+                    continue                 # gone, or another user's process: not a browser of this installation
             return found
         listed = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True, timeout=10,
                                 stdin=subprocess.DEVNULL)
@@ -529,7 +575,11 @@ def _recorded_names(root):
 
 def _prune(root, keep):
     """Remove superseded builds that no process runs from. A browser started before the new pin keeps its files until it
-    stops; where the running build cannot be told apart (the path goes through ``current``), every old build stays."""
+    stops; where the running build cannot be told apart (the path goes through ``current``), every old build stays.
+
+    A path is compared the way this system matches its own names: ``normcase`` folds the separators and the case where the
+    system does, and the prefix ends in this system's separator -- on Windows a listing spelled with ``/`` or in another
+    case still names the folder inside the build."""
     from .agent_browsers import outside_private_mounts
     old = [entry for entry in root.iterdir() if entry.name != keep and not entry.name.startswith(".")
            and not entry.is_symlink() and entry.is_dir()]
@@ -540,11 +590,13 @@ def _prune(root, keep):
     programs = _running_programs() if old else []
     if programs is None:
         return
-    through_link = [str(path) + "/" for path in {root / CURRENT, outside_private_mounts(root) / CURRENT}]
+    programs = [os.path.normcase(path) for path in programs]
+    through_link = [os.path.normcase(str(path)) + os.sep for path in {root / CURRENT, outside_private_mounts(root) / CURRENT}]
     if any(path.startswith(prefix) for path in programs for prefix in through_link):
         return
     for entry in old:
-        prefixes = {str(path) + "/" for path in (entry, Path(os.path.realpath(entry)), outside_private_mounts(entry))}
+        prefixes = {os.path.normcase(str(path)) + os.sep
+                    for path in (entry, Path(os.path.realpath(entry)), outside_private_mounts(entry))}
         if not any(path.startswith(prefix) for path in programs for prefix in prefixes):
             shutil.rmtree(entry, ignore_errors=True)
 
@@ -587,8 +639,8 @@ def converge(runtime_directory, *, download=fetch, check=start_check, automatic=
     root = chrome_root(runtime_directory)
     try:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        info = root.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        info = _private_files.stat_folder(root)
+        if not stat.S_ISDIR(info.st_mode) or not _private_files.is_mine(info):
             raise OSError("the Chrome folder is not a folder of the application user")
         with _install_lock(root):
             if automatic and (known := _known_failure(root)) is not None:
@@ -680,7 +732,7 @@ def main(argv=None):
     if len(arguments) != 2 or arguments[0] != "hashes" or not re.fullmatch(r"\d+(\.\d+){3}", arguments[1]):
         print("usage: python -m qorqut.browser.managed_chrome hashes <version>", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory() as folder:
+    with _private_files.temporary_folder() as folder:
         for platform in ARCHIVES:
             archive = Path(folder) / (platform + ".zip")
             digest = fetch(ARCHIVE_URL.format(version=arguments[1], platform=platform), archive)

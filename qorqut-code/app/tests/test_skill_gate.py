@@ -292,8 +292,12 @@ class StandaloneTests(unittest.TestCase):
         script = space.root / ".qorqut/activity-hook.py"
         shutil.copyfile(hook.__file__, script)
 
+        # -S proves the copy needs nothing but the standard library, which is the rule on Linux and Mac; Windows takes
+        # the installed system layer for its lock, so the copy is run there as the installed helper runs it, with -I.
+        isolated = ["-I"] if sys.platform == "win32" else ["-I", "-S"]
+
         def run(event):
-            done = subprocess.run([sys.executable, "-I", "-S", str(script), "--registration", str(space.registration),
+            done = subprocess.run([sys.executable, *isolated, str(script), "--registration", str(space.registration),
                                    "--runtime", "claude-code", "--skill-gate"], input=json.dumps(event),
                                   capture_output=True, text=True, timeout=20)
             self.assertEqual((done.returncode, done.stderr), (0, ""))
