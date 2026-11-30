@@ -216,11 +216,14 @@ def preferred(runtime_directory):
 
 def is_own(chrome, runtime_directory):
     """Whether the Chrome path a browser's record names is one of Qorqbot's own builds (anything under the runtime folder's
-    ``chrome/``), by the path the application sees or by the one valid outside its private bind mounts."""
+    ``chrome/``), by the path the application sees or by the one valid outside its private bind mounts.
+
+    Both names are compared as this system spells a path: on Unix that is the same comparison as a POSIX path, and on
+    Windows a path is one component to a POSIX path, so every build would read as somebody else's."""
     from .agent_browsers import outside_private_mounts
     root = chrome_root(runtime_directory)
-    path = PurePosixPath(os.path.normpath(str(chrome)))
-    return any(path.is_relative_to(os.path.normpath(str(folder))) for folder in {root, outside_private_mounts(root)})
+    path = Path(os.path.normpath(str(chrome)))
+    return any(path.is_relative_to(Path(os.path.normpath(str(folder)))) for folder in {root, outside_private_mounts(root)})
 
 
 def settled(runtime_directory, platform=None):

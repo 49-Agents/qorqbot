@@ -1119,6 +1119,17 @@ class NewAndExistingBrowsersTest(SharedProfileTest):
         self.assertIn("google.com/chrome", setup.explanation("stopped", failure_code="browser_chrome_missing"))
 
 
+class IsOwnTest(unittest.TestCase):
+    def test_a_build_under_the_runtime_folder_is_ours_and_an_installed_program_is_not(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        runtime = Path(folder.name)
+        self.assertTrue(mc.is_own(mc.chrome_root(runtime) / "158.0.8127.36-linux64" / "chrome-linux64" / "chrome", runtime))
+        self.assertTrue(mc.is_own(mc.chrome_root(runtime) / "158.0.8127.36-linux64", runtime), "the build folder itself")
+        self.assertFalse(mc.is_own(Path("/usr/bin/google-chrome"), runtime))
+        self.assertFalse(mc.is_own(mc.chrome_root(runtime).parent / "elsewhere" / "chrome", runtime))
+
+
 del SharedProfileTest          # its own tests run from their module, not again from here
 
 
