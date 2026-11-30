@@ -15,7 +15,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
-from qorqut_system import locks, private_files, processes
+from qorqut_system import channel, locks, private_files, processes
 
 from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROTECTED, SLEEPER, new_uuid, settle,  # noqa: F401
                                read_line, stop_and_wait, wait_for)
@@ -24,7 +24,7 @@ from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROT
 class SocketPathTest(ManagedTestCase):
     def deep_state(self):
         directory = self.root
-        while len(os.fsencode(str(directory / self.agent / layout.SOCKET_FILE))) < layout.SOCKET_PATH_LIMIT + 10:
+        while channel.path_fits(directory / self.agent / layout.SOCKET_FILE):
             directory = directory / ("nested-directory-%d" % len(directory.parts))
         state = directory / self.agent
         layout.private_directory(state)
@@ -34,6 +34,8 @@ class SocketPathTest(ManagedTestCase):
         path, fallback = layout.socket_path_for(self.state)
         self.assertEqual((path, fallback), (self.state / layout.SOCKET_FILE, False))
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows channel's name is a digest of its path, so a state folder's "
+                                             "length never forces another one")
     def test_a_too_deep_state_directory_gets_a_short_private_socket_path(self):
         state = self.deep_state()
         path, fallback = layout.socket_path_for(state)
@@ -43,6 +45,8 @@ class SocketPathTest(ManagedTestCase):
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(path, layout.socket_path_for(state)[0])          # stable for the same directory
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows channel's name is a digest of its path, so a state folder's "
+                                             "length never forces another one")
     def test_a_host_in_a_deep_directory_works_and_records_the_real_path(self):
         state = self.deep_state()
         running = InProcessHost(self, state=state)

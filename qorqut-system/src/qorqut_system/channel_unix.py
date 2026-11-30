@@ -22,6 +22,15 @@ from .retained import require_descriptor_socket_paths
 CHANNEL_MODE = 0o600
 # While the socket is bound, nothing else this process creates may be readable by another user.
 _BIND_UMASK = 0o177
+# The bound this application keeps its channel path under: macOS's socket address is 104 bytes and Linux's 108, so a
+# path under the smaller one fits wherever the application is installed.
+FITTED_PATH_LIMIT = 104
+
+
+def path_fits(path) -> bool:
+    """Whether this application may place a channel at ``path``: the address must be shorter than the bound both
+    systems share, its final NUL included."""
+    return len(os.fsencode(str(path))) < FITTED_PATH_LIMIT
 
 
 def listen(path, *, backlog=16, mode=CHANNEL_MODE, timeout=None):

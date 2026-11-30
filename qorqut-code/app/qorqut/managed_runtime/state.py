@@ -44,7 +44,6 @@ HOST_FIELDS = ("schema_version", "agent_id", "instance", "host_pid", "host_ident
                "session_id", "transcript_path", "claude_pid", "claude_identity", "last_activity_at", "socket_path",
                "socket_fallback", "exit", "client")
 
-SOCKET_PATH_LIMIT = 104     # macOS; Linux allows 108
 HOST_RECORD_LIMIT = 64 * 1024
 TOKEN_LIMIT = 256
 LAUNCH_LIMIT = 4 * 1024 * 1024
@@ -287,7 +286,9 @@ def host_command_matches(pid, state) -> bool:
 # -- the socket --------------------------------------------------------------------------------------------------------------
 
 def socket_fits(path) -> bool:
-    return len(os.fsencode(str(path))) < SOCKET_PATH_LIMIT
+    """Whether the control channel may be placed at ``path``: the layer knows the bound this system keeps, and Windows,
+    whose pipe name is derived from the path, has none."""
+    return channel.path_fits(path)
 
 
 def short_socket_directory(state) -> Path:

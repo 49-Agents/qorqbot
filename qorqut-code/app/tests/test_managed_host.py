@@ -788,6 +788,7 @@ class EventLogTest(ManagedTestCase):
 
 
 class RefusalTest(ManagedTestCase):
+    @unittest.skipIf(sys.platform == "win32", "Windows has no unix socket to connect with: its channel is a named pipe")
     def test_a_wrong_token_is_refused_and_a_missing_one_gets_no_service(self):
         running = InProcessHost(self)
         client = running.ready()
@@ -821,6 +822,8 @@ class RefusalTest(ManagedTestCase):
             running.client().status()
         self.assertEqual(caught.exception.reason, "connection_lost")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no effective user id: a pipe's caller is checked by the "
+                                              "token it sends, not by peer credentials")
     def test_a_socket_whose_peer_pid_is_not_the_recorded_host_is_not_trusted(self):
         running = InProcessHost(self)
         client = running.ready()
@@ -833,6 +836,7 @@ class RefusalTest(ManagedTestCase):
                 client.hello()                                         # fails closed when the platform cannot say
         self.assertEqual(client.hello()["status"], "ok")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no unix socket to connect with: its channel is a named pipe")
     def test_bad_requests_are_errors_not_crashes(self):
         running = InProcessHost(self)
         running.ready()
@@ -875,6 +879,7 @@ class ClientTest(ManagedTestCase):
             client.status()
         self.assertEqual(caught.exception.reason, "instance_changed")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no unix socket to listen on directly: its channel is a named pipe")
     def test_a_silent_host_times_out_and_the_error_says_the_request_was_written(self):
         # a stand-in that accepts and never answers; the recorded pid is this process, which holds the listener
         listener = socket.socket(socket.AF_UNIX)

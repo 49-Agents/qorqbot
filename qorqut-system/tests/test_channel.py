@@ -19,6 +19,14 @@ class Channel(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root)
         self.path = self.root / "control.sock"
 
+    def test_the_application_places_its_channel_under_the_bound_both_systems_share(self):
+        """A path of 103 bytes fits, one of 104 does not: 104 is macOS's socket address, and Linux allows 108."""
+        self.assertTrue(channel.path_fits(self.path))
+        self.assertTrue(channel.path_fits("/" + "x" * 102))
+        self.assertFalse(channel.path_fits("/" + "x" * 103))
+        self.assertTrue(channel.path_fits(Path("/" + "y" * 102)))      # a folder's own path is read as it is given
+        self.assertFalse(channel.path_fits(Path("/" + "y" * 103)))
+
     def pair(self):
         listener = channel.listen(self.path, timeout=5)
         self.addCleanup(listener.close)
@@ -245,7 +253,7 @@ class Loading(unittest.TestCase):
     def test_the_module_names_its_operations(self):
         self.assertEqual(sorted(channel.__all__),
                          ["check_caller", "connect", "connect_in_directory", "connect_socket", "listen", "listen_here",
-                          "listen_in_directory", "new_socket", "new_token", "peer", "remove_in_directory",
+                          "listen_in_directory", "new_socket", "new_token", "path_fits", "peer", "remove_in_directory",
                           "token_matches"])
 
 

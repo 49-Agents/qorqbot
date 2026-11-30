@@ -406,6 +406,11 @@ class _Listener:
                 self._handle = None
 
 
+def path_fits(path) -> bool:
+    """Every path fits: the pipe's name is derived from it, so the folder's own length never matters."""
+    return True
+
+
 def listen(path, *, backlog=16, mode=CHANNEL_MODE, timeout=None):
     """Listen on the pipe of ``path``, open to this user only; ``OSError`` when one is already listening there."""
     listener = _Listener(path, backlog)

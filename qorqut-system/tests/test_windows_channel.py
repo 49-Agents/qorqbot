@@ -51,6 +51,11 @@ class Pipes(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.folder, True)
         self.path = self.folder / "control.sock"
 
+    def test_every_path_fits_because_the_pipe_name_is_derived_from_it(self):
+        """A pipe's name is a digest of the path, so a folder as deep as the system allows never forces another one."""
+        self.assertTrue(channel.path_fits(self.path))
+        self.assertTrue(channel.path_fits(Path(tempfile.gettempdir()) / ("x" * 300) / "control.sock"))
+
     def meet(self):
         listener = channel.listen(self.path, timeout=20)
         self.addCleanup(listener.close)
