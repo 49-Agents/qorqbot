@@ -147,7 +147,19 @@ class ClaudeDispatchIntegration(unittest.TestCase):
             worker_error = root / 'worker-error.txt'
             # The worker keeps its own traceback in a file: the client closes the worker's error stream, so the stream
             # alone cannot say why the worker stopped.
-            child_code = '''import json,pathlib,sys,traceback,urllib.request
+            child_code = '''import io,json,pathlib,sys,traceback,urllib.request
+class Kept(io.TextIOBase):
+    """The client closes the stream it was given, so every line written to it is kept in a file as well."""
+    def __init__(self, stream, path):
+        self.stream, self.path = stream, path
+    def write(self, text):
+        self.stream.write(text)
+        with open(self.path, "a", encoding="utf-8") as kept:
+            kept.write(text)
+        return len(text)
+    def flush(self):
+        self.stream.flush()
+sys.stderr=Kept(sys.stderr,sys.argv[2])
 def main():
     sys.stdin.read()
     registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
@@ -165,9 +177,17 @@ except BaseException:
     raise
 '''
 
+            # The child is a file rather than a `-c` argument: a multi-line -c is re-quoted by a Windows command
+            # line. The stream it writes its errors to stays the pipe its client reads, and the child keeps a copy in a
+            # file of its own, so the reason it stopped survives the client closing the stream.
+            worker_path = root / 'worker.py'
+            worker_path.write_text(child_code)
+            worker_log = root / 'worker-stderr.txt'
+
             def launch(command, **kwargs):
                 invoked.extend(command)
-                process = processes.start_in_background([sys.executable, '-c', child_code, conversation], **kwargs)
+                process = processes.start_in_background(
+                    [sys.executable, str(worker_path), conversation, str(worker_log)], **kwargs)
                 started.append(process)
                 return process
 
@@ -181,7 +201,8 @@ except BaseException:
                 # The worker's own error text says why the client gave up on it, which the reason alone does not.
                 self.fail("the client reported " + "; ".join(str(failure) for failure in failures)
                           + ". " + worker_reports(started)
-                          + (". The worker wrote: " + worker_error.read_text() if worker_error.exists() else ""))
+                          + (". The worker wrote: " + worker_error.read_text() if worker_error.exists() else "")
+                          + (". Its error stream: " + worker_log.read_text() if worker_log.exists() else ""))
             self.assertEqual(invoked[:2], ['claude', '-p'])
             with database.read() as uow:
                 completed = store.get(uow, saved['id'])
