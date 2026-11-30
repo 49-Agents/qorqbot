@@ -102,6 +102,22 @@ def deny_adding_files(path):
     set_access(path, "D:P(D;OICI;" + ADDING_FILES + ";;;" + user_sid() + ")(A;OICI;FA;;;" + user_sid() + ")")
 
 
+def withhold_writing(case, folder, attempt):
+    """Make the folder a copy is written in one this user may not write, as ``0o500`` does on Unix.
+
+    On Windows the attempt folder itself is made private through the layer and given the refusal: the product seals a
+    folder it makes as private with a list of its own, so a refusal on the folder above never reaches the copy.
+    """
+    if not WINDOWS:
+        folder.mkdir(mode=0o500)
+        case.addCleanup(folder.chmod, 0o700)
+        return
+    private_files.make_private_directory(folder, parents=True)
+    private_files.make_private_directory(attempt)
+    deny_adding_files(attempt)
+    case.addCleanup(private_files.make_private_directory, attempt)
+
+
 def access_text(path):
     """A file's own access rules as text, read through the layer the product reads them with."""
     security = private_files.stat_folder(path)._security

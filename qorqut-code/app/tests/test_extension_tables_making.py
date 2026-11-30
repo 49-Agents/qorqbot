@@ -5,7 +5,6 @@ The store here is a new store made by ``initialize_target``; the start that runs
 ``test_extension_tables_runtime.py``."""
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -318,25 +317,25 @@ class MakingFaultsTest(PlainStoreCase):
         self.assertEqual([item.owner for item in recorded(self.paths.database)][1:],
                          ["extension.tablenote", "extension.tableother", "extension.tablethird"])
 
+    def why(self, folder, attempt):
+        """The folder's rules and what this test could add, and the attempt folder's when it is there."""
+        answer = windows_access.why_writing_allowed(folder)
+        return answer + ("; inside, " + windows_access.why_writing_allowed(attempt) if attempt.exists() else "")
+
     def test_a_copy_that_cannot_be_written_refuses_the_extension_and_leaves_the_store(self):
         folder = self.paths.instance_root / making.BACKUPS
-        private_files.make_private_directory(folder)
-        if os.name == "nt":
-            self.addCleanup(private_files.make_private_directory, folder)
-            windows_access.deny_adding_files(folder)          # what 0o500 withholds from a folder, as a rule
-        else:
-            folder.chmod(0o500)
-            self.addCleanup(folder.chmod, 0o700)
+        attempt = folder / making.AT_START
+        windows_access.withhold_writing(self, folder, attempt)
         before = objects(self.paths.database)
-        tables_before, why_before = (folder / making.AT_START).exists(), windows_access.why_writing_allowed(folder)
+        tables_before = attempt.exists()
+        why_before = self.why(folder, attempt)
         due = {"tablenote": Loaded(None, (), Path("/nowhere"), ROW)}
         with self.assertLogs("qorqut.bootstrap.extension_tables", "WARNING") as logged:
             refused = making.make(self.paths, NO_EXTENSIONS, due)
         self.assertEqual(refused, {"tablenote": "Its tables were not made, because the copy of the database that is "
                                                 "made first could not be written."},
                          f"before: tables {tables_before}, {why_before}\n"
-                         f"after: tables {(folder / making.AT_START).exists()}, "
-                         f"{windows_access.why_writing_allowed(folder)}; copies: {self.copies()}")
+                         f"after: tables {attempt.exists()}, {self.why(folder, attempt)}; copies: {self.copies()}")
         self.assertIn("code=os_error error=PermissionError", logged.output[-1])
         self.assertEqual(objects(self.paths.database), before)
 

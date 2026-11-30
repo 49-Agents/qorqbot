@@ -4,11 +4,10 @@ database cannot be written, and the service's own start refusing a wrong ``--pro
 Each start is the real ``build_runtime`` on the seeded instance of ``test_extension_tables_runtime.py``. Nothing is
 replaced except where a test says so."""
 import logging
-import os
 from unittest import mock
 
+from qorqut.bootstrap import extension_tables as making
 from qorqut_operations.contracts import plain
-from qorqut_system import private_files
 
 from test_extension_tables_runtime import TablesRuntimeCase
 import windows_access
@@ -42,14 +41,8 @@ class NotMadeTest(TablesRuntimeCase):
                          (before, []))
 
     def test_a_copy_that_cannot_be_written_leaves_it_needing_attention_and_qorqbot_starts(self):
-        folder = self.paths.instance_root / "extension-backups"
-        private_files.make_private_directory(folder)
-        if os.name == "nt":
-            self.addCleanup(private_files.make_private_directory, folder)
-            windows_access.deny_adding_files(folder)          # what 0o500 withholds from a folder, as a rule
-        else:
-            folder.chmod(0o500)
-            self.addCleanup(folder.chmod, 0o700)
+        folder = self.paths.instance_root / making.BACKUPS
+        windows_access.withhold_writing(self, folder, folder / making.AT_START)
         self.place()
         with self.assertLogs("qorqut.bootstrap.extension_tables", logging.WARNING) as logged:
             runtime = self.start()
