@@ -54,7 +54,10 @@ const onboarding = (() => {
   let replay = false;
   // The agent the first message goes to when a first walkthrough finishes on the hello step; null when the owner types it.
   let greet = null, unanswered = false;
+  // The pointer at the first Signoff (see signoffHint): the saved state ('armed' or 'shown') and the Signoff it points at.
+  let hint = null, hintKey = null;
   const HELLO = 'hi, help me get set up';
+  const SIGNOFF_HINT = 'Ordubashy is asking for your answer. Click the highlighted signoff to open it. Nothing he asks for happens until you answer.';
   const holdMenu = hold => { if (typeof globalAgentNavHold === 'function') globalAgentNavHold(hold); };
   const visible = el => !!el?.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
   const findAgent = role => globalAgentProfiles.find(a => globalRosterAgent(a) && (a.role?.id || a.role_id) === role);
@@ -74,7 +77,8 @@ const onboarding = (() => {
   function persist(status, step = onboardingPlan.saveId(steps[index])) {
     if (replay) return Promise.resolve();
     saved = {status, step};
-    writes = writes.catch(() => {}).then(() => post('/root/onboarding', {status, step})).then(coreData);
+    writes = writes.catch(() => {}).then(() => post('/root/onboarding', {status, step})).then(coreData)
+      .then(data => { if (data?.signoff_hint) hint = data.signoff_hint; return data; });
     writes.catch(() => { if (root) notice('Progress couldn’t be saved. You can still continue or skip.'); });
     return writes;
   }
@@ -125,6 +129,7 @@ const onboarding = (() => {
     document.removeEventListener('keydown', keydown, true); document.removeEventListener('focusin', focusin, true);
     const app = document.querySelector('.app'); if (app) app.inert = savedInert;
     holdMenu(false);
+    document.removeEventListener('click', hintClick, true); hintKey = null;
     root?.remove(); root = card = null; busy = false;
     if (visible(previousFocus)) previousFocus.focus({preventScroll: true});
   }
@@ -182,13 +187,14 @@ const onboarding = (() => {
         return;
       }
     }
-    onboardingPlan.handleKey(event, {target, active: document.activeElement, focusables, exit: pause});
+    onboardingPlan.handleKey(event, {target, active: document.activeElement, focusables, exit: hintKey ? dispose : pause});
   }
   function schedule() { if (root && !frame) frame = requestAnimationFrame(() => { frame = 0; position(); }); }
   function position() {
     if (!root) return;
     root.classList.toggle('is-paused', appDialog());
-    if (!welcome) describeTarget(stepTargetReady && visible(steps[index].target()) ? steps[index].target() : null);
+    if (hintKey && !hintChip()) { dispose(); return; }          // the Signoff was answered or left the strip
+    if (!welcome) describeTarget(hintKey ? hintChip() : stepTargetReady && visible(steps[index].target()) ? steps[index].target() : null);
     // Text size zooms the whole page (appearance.js). Everything is measured on screen, then placed in the page's own zoomed
     // pixels: `scale` is the ratio between the two, read from the tour's full-window layer.
     const frameBox = root.getBoundingClientRect(), scale = root.offsetWidth ? frameBox.width / root.offsetWidth : 1;
@@ -416,12 +422,34 @@ const onboarding = (() => {
       }
     }
   }
+  // The first Signoff after a first walkthrough: the tour's card and dimming, pointing at that Signoff's icon in Focus. The server
+  // arms it when a first walkthrough ends (installations that finished one earlier never see it); the attention queue calls this
+  // whenever it paints Signoffs. Shown once: clicking the Signoff, the close button or Esc ends it.
+  const hintChip = () => hintKey ? [...document.querySelectorAll(`.focus-signoff-chip[data-signoff-key="${CSS.escape(hintKey)}"]`)].find(visible) || null : null;
+  function hintClick(event) { if (!card?.contains(event.target) && event.target.closest?.('.focus-signoff-chip[data-signoff-key]')) dispose(); }
+  function signoffHint() {
+    if (hint !== 'armed' || root || _modal || document.hidden || agentWorkspaceEmbedded()) return;
+    const chip = [...document.querySelectorAll('.focus-signoff-chip[data-signoff-key]')].find(visible);
+    if (!chip) return;
+    hint = 'shown';
+    post('/root/onboarding', {signoff_hint: 'shown'}).catch(() => {});
+    create(); setWelcome(false); stepTargetReady = false; card.classList.remove('is-wide');
+    hintKey = chip.dataset.signoffKey;
+    card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close">×</button>
+      <h2 id="onboarding-title">your first signoff</h2>
+      <p id="onboarding-description">${SIGNOFF_HINT}</p>`;
+    card.querySelector('.onboarding-close').onclick = dispose;
+    document.addEventListener('click', hintClick, true);
+    position(); card.querySelector('.onboarding-close').focus({preventScroll: true});
+  }
   return {
+    signoffHint,
     async boot() {
       if (booted || agentWorkspaceEmbedded()) return; booted = true;
       try {
         saved = coreData(await api('/root/onboarding'));
-        if (!['new','in_progress'].includes(saved.status) || root) return;
+        hint = saved.signoff_hint || null;
+        if (!['new','in_progress'].includes(saved.status) || root) { signoffHint(); return; }
         await waitFor(() => document.querySelector('.global-agents,.settingspane'));
         if (root || _modal) return;
         if (!root && !_modal) invitation(onboardingPlan.resumeIndex(steps, saved));

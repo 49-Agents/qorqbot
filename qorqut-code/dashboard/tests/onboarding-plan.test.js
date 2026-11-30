@@ -172,7 +172,7 @@ test('a failed step never highlights a previously visible target', () => {
   const source = fs.readFileSync(path.join(__dirname, '../js/onboarding.js'), 'utf8');
   const position = source.slice(source.indexOf('  function position()'), source.indexOf('    // Text size zooms the whole page',source.indexOf('  function position()'))) + '\n}';
   let described, queried=0;const ctx={root:{classList:{toggle(){}}},welcome:false,steps:[{target(){queried++;return {};}}],index:0,
-    stepTargetReady:false,appDialog:()=>false,visible:()=>true,describeTarget:value=>{described=value}};
+    stepTargetReady:false,appDialog:()=>false,visible:()=>true,describeTarget:value=>{described=value},hintKey:null,hintChip:()=>null,dispose(){}};
   vm.createContext(ctx);vm.runInContext(position+'\nthis.position=position;',ctx);ctx.position();
   assert.equal(described,null);assert.equal(queried,0);
   ctx.stepTargetReady=true;ctx.position();assert.notEqual(described,null);assert.ok(queried>0);
