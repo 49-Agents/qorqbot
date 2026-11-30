@@ -27,6 +27,26 @@ from qorqut.transport.auth import Authentication
 from qorqut_system import processes
 
 
+def worker_reports(started):
+    """What each started worker wrote to its error stream, for the message of a client that gave up on it."""
+    reports = []
+    for process in started:
+        stream = getattr(process, "stderr", None)
+        ended = process.poll() is not None
+        if stream is None:
+            text = "no error stream was kept"
+        elif not ended:
+            text = "the worker is still running, so its error stream was left alone"
+        else:
+            try:
+                text = stream.read()
+            except (OSError, ValueError) as error:
+                text = f"its error stream could not be read: {error}"
+        reports.append(f"worker {getattr(process, 'pid', '?')} ended={ended} "
+                       f"exit={getattr(process, 'returncode', None)}: {text!r}")
+    return "; ".join(reports) or "no worker was started"
+
+
 class ClaudeDispatchIntegration(unittest.TestCase):
     def test_claim_execute_checkpoint_and_usage_with_real_store(self):
         # The cleanup list runs newest first, so the store closes before the folder it lives in is removed.
@@ -123,6 +143,7 @@ class ClaudeDispatchIntegration(unittest.TestCase):
                     return operations.dispatch_failed(context, **body)
 
             invoked = []
+            started = []
             child_code = '''import json,pathlib,sys,urllib.request
 sys.stdin.read()
 registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
@@ -137,7 +158,9 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,
 
             def launch(command, **kwargs):
                 invoked.extend(command)
-                return processes.start_in_background([sys.executable, '-c', child_code, conversation], **kwargs)
+                process = processes.start_in_background([sys.executable, '-c', child_code, conversation], **kwargs)
+                started.append(process)
+                return process
 
             parent_registration = {'agent_id': parent, 'registration_id': registration,
                 'workspace': str(workspace), 'service_url': endpoint, 'durable_delegation_enabled': True}
@@ -145,7 +168,10 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,
                 runtime='claude-code', executable='claude', client=Client(), popen=launch,
                 state_root=state / 'qorqut' / 'delegated-workers')
             driver._execute(claim)
-            self.assertEqual(failures, [])
+            if failures:
+                # The worker's own error text says why the client gave up on it, which the reason alone does not.
+                self.fail("the client reported " + "; ".join(str(failure) for failure in failures)
+                          + ". " + worker_reports(started))
             self.assertEqual(invoked[:2], ['claude', '-p'])
             with database.read() as uow:
                 completed = store.get(uow, saved['id'])
