@@ -17,7 +17,7 @@ from unittest import mock
 
 from qorqut_operations.contracts import plain
 
-from test_extension_runtime import EXAMPLE, RuntimeCase
+from test_extension_runtime import EXAMPLE, RuntimeCase, remove_tree
 
 TABLENOTE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "tablenote"
 
@@ -66,7 +66,7 @@ class TablesRuntimeCase(RuntimeCase):
 
     def setUp(self):
         super().setUp()
-        shutil.rmtree(self.paths.instance_root)
+        remove_tree(self.paths.instance_root)
         shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True)
         path, modules = list(sys.path), set(sys.modules)
 

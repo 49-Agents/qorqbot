@@ -4,9 +4,11 @@ folder, then starts of ``build_runtime``.
 
 The instance is made from an export of this checkout's last commit (``tools/export-unified.py``), which gives the role
 and instruction sources; the code that runs is the code being tested. Without a Git checkout the test is skipped."""
+import gc
 import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -25,6 +27,19 @@ EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / 
 KEYED = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "keyed"
 STATUS_TOOL = "keyed_status"
 TEST_TOKEN = "keyed-test-token"
+
+
+def remove_tree(path):
+    """Remove a tree: Windows keeps the read-only mark Git gives the object files of a repository, and a store the
+    seeding left open is closed once its last reference has gone."""
+    gc.collect()
+
+    def clear(function, name, error):
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+    shutil.rmtree(path, onexc=clear)
+
+
 # Appended to the example: its install also registers a tool on the real registry, past the view it is given.
 STRAY = """
 _install = Keyed.install
@@ -69,9 +84,8 @@ class RuntimeCase(unittest.TestCase):
         from qorqut.instance_paths import InstancePaths
         from qorqut.source_snapshot import validate_export
 
-        directory = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(directory.cleanup)
-        root = Path(directory.name).resolve()
+        root = Path(tempfile.mkdtemp()).resolve()
+        cls.addClassCleanup(remove_tree, root)
         spec = importlib.util.spec_from_file_location("export_unified", tool)
         exporter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(exporter)
