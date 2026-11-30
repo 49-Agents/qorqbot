@@ -678,7 +678,7 @@ def _write_options_fallback(paths, agent_id, changes):
     merged = {**current, **changes}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(descriptor, 'w') as handle:
         json.dump({'schema_version': 1, **merged}, handle)
     os.replace(temporary, path)
@@ -1023,7 +1023,7 @@ def record_path(paths, stamp):
 def write_record(path, document):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(descriptor, 'w') as handle:
         json.dump(document, handle, indent=1, sort_keys=True)
     os.replace(temporary, path)
