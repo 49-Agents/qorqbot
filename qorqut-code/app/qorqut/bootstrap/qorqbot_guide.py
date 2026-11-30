@@ -172,7 +172,7 @@ approval, then makes the Google app in the owner's Google account and connects i
 
 ## The walkthrough
 
-Five chapters: get online, your workspace, projects and decisions, make it yours, connect your tools. It ends in Chat:
+Three chapters: get started, your workspace, connect your tools. It ends in Chat:
 the owner types "hi, help me get set up" and Ordubashy starts the get-set-up workflow, asking a few questions,
 connecting the tools the owner wants and offering voice input. Reopen it with **Walkthrough** in the menu at the top left, with **Settings >
 Walkthrough**, or in the Mac app with **Help > Show Walkthrough**.
