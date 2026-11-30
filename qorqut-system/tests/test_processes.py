@@ -646,6 +646,7 @@ class OutputWaiting(unittest.TestCase):
         self.addCleanup(self.end, process)
         waiter = processes.output_waiter(process.stdout)
         self.addCleanup(waiter.close)
+        self.addCleanup(process.stdout.close)
         self.assertFalse(waiter.wait(0.05))
         self.assertTrue(waiter.wait(20.0))
         self.assertEqual(os.read(process.stdout.fileno(), 1), b"x")
