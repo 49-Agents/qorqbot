@@ -32,6 +32,7 @@ import tempfile
 import uuid
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
 
 LOGGER = logging.getLogger(__name__)
 BACKUPS = "extension-backups"
@@ -59,7 +60,7 @@ def copy_for(paths, attempt):
             return None
         folder = paths.instance_root / BACKUPS / attempt
         for part in (folder.parent, folder):
-            part.mkdir(mode=0o700, exist_ok=True)
+            private_files.make_folder_path(part, mode=0o700)
         made.append(folder / f"{uuid.uuid4().hex}.sqlite3")
         return made[-1]
     return wanted
