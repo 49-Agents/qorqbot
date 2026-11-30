@@ -16,6 +16,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from qorqut_system import private_files
 from qorqut_system.errors import PrivateFileError
@@ -118,26 +119,59 @@ class LinksInPlaceOfFilesAndFolders(WindowsTestCase):
 class ReplacingALinkToAFolder(WindowsTestCase):
     """``<client>-current`` names the version folder through a link that a new install replaces with another link.
 
-    What ``agent_cli_install._point_current`` does: make the new link beside the old one, ``os.replace`` the new link
-    over the old one, then remove the folder the old link named. Which of those two calls this system refuses is what
-    the run says; the test fails on the call that Windows does not make."""
+    What ``agent_cli_install._point_current`` does: make the new link beside the old one, rename it over the old one,
+    then remove the folder the old link named. Which of those calls this system refuses is what the run says; the plain
+    ``os.replace`` half stays until the run shows whether the rename through the link's own handle is allowed."""
 
-    def test_the_old_link_is_replaced_and_the_folder_it_named_removed(self):
+    def builds(self):
+        """Two version folders and a ``current`` link that names the first, as an installed build leaves them."""
         first, second = self.parent / "build-1", self.parent / "build-2"
         for folder, body in ((first, b"1"), (second, b"2")):
             folder.mkdir()
             (folder / "program").write_bytes(body)
         link = self.parent / "current"
         try:
-            private_files.make_link("build-1", link)                 # the link an installed build leaves
-            private_files.make_link("build-2", self.parent / ".current-fresh")
+            private_files.make_link("build-1", link)
         except OSError:
             self.skipTest("this account may not make a symbolic link on this machine")
-        os.replace(self.parent / ".current-fresh", link)              # the replacement _point_current makes
+        return first, second, link
+
+    def test_the_old_link_is_replaced_and_the_folder_it_named_removed(self):
+        first, _second, link = self.builds()
+        private_files.make_link("build-2", self.parent / ".current-fresh")
+        os.replace(self.parent / ".current-fresh", link)              # what os.replace refuses is the evidence
         self.assertEqual(os.readlink(link), "build-2")
         self.assertEqual((link / "program").read_bytes(), b"2")
         shutil.rmtree(first)                                          # _prune, without ignore_errors
         self.assertFalse(first.exists())
+
+    def test_the_rename_through_the_link_handle_replaces_a_link_to_a_folder(self):
+        """The atomic form ``replace_link`` tries first; the run's log says whether this system allows it."""
+        _first, _second, link = self.builds()
+        fresh = self.parent / "fresh"
+        private_files.make_link("build-2", fresh)
+        from qorqut_system import private_files_windows
+        private_files_windows._rename_link_over(fresh, link)
+        self.assertEqual(os.readlink(link), "build-2")
+        self.assertEqual((link / "program").read_bytes(), b"2")
+
+    def test_the_operation_replaces_the_link_and_the_old_folder_can_go(self):
+        first, _second, link = self.builds()
+        private_files.replace_link("build-2", link)
+        self.assertEqual(os.readlink(link), "build-2")
+        self.assertEqual((link / "program").read_bytes(), b"2")
+        self.assertEqual([path.name for path in self.parent.iterdir() if path.name.startswith(".")], [])
+        shutil.rmtree(first)                                          # _prune, without ignore_errors
+        self.assertFalse(first.exists())
+
+    def test_the_operation_falls_back_when_the_handle_rename_is_refused(self):
+        _first, _second, link = self.builds()
+        from qorqut_system import private_files_windows
+        with mock.patch.object(private_files_windows, "_rename_link_over",
+                               side_effect=PermissionError(5, "Access is denied")):
+            private_files.replace_link("build-2", link)
+        self.assertEqual(os.readlink(link), "build-2")
+        self.assertEqual([path.name for path in self.parent.iterdir() if path.name.startswith(".")], [])
 
 
 class AFileAnotherProgramHolds(WindowsTestCase):

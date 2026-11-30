@@ -556,6 +556,16 @@ class EntriesAreLinkedRenamedAndOpened(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             private_files.make_link(target, link)
 
+    def test_a_link_is_replaced_by_another_one(self):
+        """``current`` names the build in use; a new install moves it to the new build in one step."""
+        for name in ("build-1", "build-2"):
+            (self.parent / name).mkdir()
+        link = self.parent / "current"
+        self.link(link, "build-1")
+        private_files.replace_link("build-2", link)
+        self.assertEqual(private_files.read_link(link), "build-2")
+        self.assertEqual([path.name for path in self.parent.iterdir() if path.name.startswith(".")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

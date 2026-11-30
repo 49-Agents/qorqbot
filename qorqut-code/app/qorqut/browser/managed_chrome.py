@@ -458,12 +458,9 @@ def _install_lock(root):
 
 
 def _select(root, name):
-    """Point ``current`` at a build in one step, so a reader sees the old build or the new one, never neither."""
-    temporary = root / f".{CURRENT}-{os.getpid()}"
+    """Point ``current`` at a build through the layer's link replacement, in one step where this system allows it."""
     try:
-        temporary.unlink(missing_ok=True)
-        _private_files.make_link(name, temporary)
-        os.replace(temporary, root / CURRENT)
+        _private_files.replace_link(name, root / CURRENT)
     except OSError as error:
         raise DomainError("chrome_install_failed", _bound(f"Could not select the installed Chrome: {error}")) from None
 

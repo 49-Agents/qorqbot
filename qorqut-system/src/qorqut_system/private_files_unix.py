@@ -337,6 +337,25 @@ def make_link(target, link, *, target_is_directory=False):
     os.symlink(target, link, target_is_directory=target_is_directory)
 
 
+def replace_link(target, link):
+    """Point ``link`` at ``target``, replacing a link that is already there in one step.
+
+    A new link is made beside the old one and renamed over it, so a reader sees the old target or the new one, never
+    none: ``make_link`` and ``os.replace``, the calls the callers made themselves before this operation existed."""
+    link = Path(link)
+    temporary = link.with_name(f".{link.name}.{secrets.token_hex(8)}")
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    make_link(target, temporary)
+    try:
+        os.replace(temporary, link)
+    except OSError:
+        os.unlink(temporary)
+        raise
+
+
 def require_private_directory(path, *, create=False):
     path = Path(path)
     if not path.is_absolute():

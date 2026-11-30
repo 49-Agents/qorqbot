@@ -87,6 +87,11 @@ _ERROR_ALREADY_EXISTS = 183
 _ERROR_FILE_EXISTS = 80
 _ERROR_DELETE_PENDING = 303
 
+# Replacing a name through a handle: ``FileRenameInfoEx`` replaces the destination even while it is open.
+_FILE_RENAME_INFO_EX = 22
+_FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001
+_FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x00000002
+
 _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
@@ -192,6 +197,8 @@ def _api():
     kernel32.FlushFileBuffers.restype = wintypes.BOOL
     kernel32.SetEndOfFile.argtypes = (wintypes.HANDLE,)
     kernel32.SetEndOfFile.restype = wintypes.BOOL
+    kernel32.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
     advapi32.GetSecurityInfo.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
                                          ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
                                          ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
@@ -1168,6 +1175,76 @@ def read_link(folder, name=None):
 def make_link(target, link, *, target_is_directory=False):
     """Make ``link`` point at ``target``; an existing link is never replaced."""
     os.symlink(str(target), _native(link), target_is_directory=target_is_directory)
+
+
+def replace_link(target, link):
+    """Point ``link`` at ``target``, replacing a link that is already there.
+
+    The new link is made beside the old one and renamed over it, so a reader sees the old target or the new one. On this
+    system ``os.replace`` (``MoveFileExW``) refuses to replace a link that names a folder -- ``Access is denied``,
+    measured in run 18 -- so the replacement goes through the new link's own handle (``FileRenameInfoEx`` with
+    ``REPLACE_IF_EXISTS | POSIX_SEMANTICS``), which also replaces a link another program holds open. Where this system
+    refuses that form too, the old link is renamed aside, the new one renamed in, and the old one removed: between those
+    two renames a reader finds no link at all, which Unix never does."""
+    link = Path(link)
+    temporary = link.with_name(f".{link.name}.{secrets.token_hex(8)}")
+    make_link(target, temporary)
+    try:
+        try:
+            _rename_link_over(temporary, link)
+            return
+        except OSError:
+            pass
+        aside = link.with_name(f".{link.name}.{secrets.token_hex(8)}")
+        moved = False
+        try:
+            os.replace(link, aside)
+            moved = True
+        except FileNotFoundError:
+            pass
+        try:
+            os.replace(temporary, link)
+        except OSError:
+            if moved:
+                os.replace(aside, link)
+            raise
+        if moved:
+            try:
+                os.unlink(aside)
+            except OSError:
+                pass
+    except BaseException:
+        try:
+            os.unlink(temporary)         # nothing is left beside the link when the replacement fails
+        except OSError:
+            pass
+        raise
+
+
+def _rename_link_over(source, target):
+    """Rename the link ``source`` over ``target`` through the link's own handle, in one step.
+
+    ``SetFileInformationByHandle`` with ``FileRenameInfoEx`` replaces the destination even while another program holds it
+    open (``POSIX_SEMANTICS``), which ``MoveFileExW`` does not do for a link that names a folder."""
+    kernel32, _ = _api()
+    handle = _open_handle(source, access=_DELETE, disposition=_OPEN_EXISTING)
+    try:
+        name = _nt_name(target).encode("utf-16-le")
+        record = struct.pack("<I4xQI", _FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _FILE_RENAME_FLAG_POSIX_SEMANTICS,
+                             0, len(name)) + name
+        buffer = ctypes.create_string_buffer(record, len(record))
+        if not kernel32.SetFileInformationByHandle(handle, _FILE_RENAME_INFO_EX, buffer, len(record)):
+            raise _error(target)
+    finally:
+        _close(handle)
+
+
+def _nt_name(path):
+    """The name in the form the object manager reads, which a rename record carries: ``\\??\\C:\\...``."""
+    text = _native(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return "\\??\\UNC\\" + text[8:]
+    return "\\??\\" + text[4:]
 
 
 def require_private_directory(path, *, create=False):
