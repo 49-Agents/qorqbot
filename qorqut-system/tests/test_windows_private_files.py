@@ -15,6 +15,7 @@ import errno
 import os
 from pathlib import Path
 import shutil
+import stat
 import tempfile
 import time
 import unittest
@@ -214,6 +215,47 @@ class ALinkThroughAnotherLink(WindowsTestCase):
         self.assertTrue(link.is_dir())
         self.assertEqual(os.listdir(link), [])
 
+
+class TemporaryNamesOnWindows(WindowsTestCase):
+    """What this system's ``tempfile`` would try name after name, the layer refuses or passes over as this system means."""
+
+    def test_a_closing_file_removes_its_name_when_it_is_closed(self):
+        with private_files.temporary_file(self.path) as stream:
+            stream.write(b"text")
+            name = Path(stream.name)
+            self.assertTrue(name.is_file(), name)
+        self.assertFalse(name.exists())
+
+    def test_a_temporary_folder_removes_what_was_read_only_inside(self):
+        with private_files.temporary_folder(self.path) as path:
+            held = Path(path) / "read-only"
+            held.write_bytes(b"data")
+            held.chmod(stat.S_IREAD)
+        self.assertFalse(Path(path).exists())
+
+    def test_a_name_already_there_is_passed_over(self):
+        from qorqut_system import private_files_windows
+        (self.path / "taken").mkdir()
+        names = iter(["taken", "free"])
+        with mock.patch.object(private_files_windows, "_temporary_name", lambda *arguments: next(names)):
+            descriptor, path = private_files.make_temporary_file(self.path)
+        os.close(descriptor)
+        self.assertEqual(Path(path).name, "free")
+        self.assertTrue(Path(path).is_file())
+
+    def test_a_folder_that_refuses_new_names_refuses_at_once(self):
+        refusing = self.path / "refusing"
+        refusing.mkdir()
+        self.addCleanup(helpers.set_access, refusing, "D:P(A;OICI;FA;;;BA)")
+        helpers.set_access(refusing, "D:P"
+                           f"(D;;WD;;;{helpers.user_sid()})(D;;AD;;;{helpers.user_sid()})"
+                           f"(A;OICI;FA;;;{helpers.user_sid()})")
+        started = time.monotonic()
+        with self.assertRaises(PermissionError):
+            private_files.make_temporary_file(refusing)
+        with self.assertRaises(PermissionError):
+            private_files.make_temporary_folder(refusing)
+        self.assertLess(time.monotonic() - started, 10.0, "a refusal must not be tried name after name")
 
 class ChangeTime(WindowsTestCase):
     """``st_ctime`` is the creation time here, so the change time is read through the file's own handle."""
