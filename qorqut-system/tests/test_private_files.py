@@ -110,6 +110,7 @@ class TemporaryNames(unittest.TestCase):
             stream.seek(0)
             self.assertEqual(stream.read(), b"text")
 
+    @unittest.skipIf(os.name == "nt", "a refusal here is an access rule; TemporaryNamesOnWindows states it")
     def test_a_folder_that_refuses_new_names_refuses_at_once(self):
         refusing = self.root / "refusing"
         refusing.mkdir()

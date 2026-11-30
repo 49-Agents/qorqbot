@@ -246,10 +246,9 @@ class TemporaryNamesOnWindows(WindowsTestCase):
     def test_a_folder_that_refuses_new_names_refuses_at_once(self):
         refusing = self.path / "refusing"
         refusing.mkdir()
-        self.addCleanup(helpers.set_access, refusing, "D:P(A;OICI;FA;;;BA)")
-        helpers.set_access(refusing, "D:P"
-                           f"(D;;WD;;;{helpers.user_sid()})(D;;AD;;;{helpers.user_sid()})"
-                           f"(A;OICI;FA;;;{helpers.user_sid()})")
+        self.addCleanup(helpers.set_access, refusing, f"D:P(A;OICI;FA;;;{helpers.user_sid()})")
+        # 0x6: adding a file (0x2) and adding a folder (0x4); the refusal comes before the allowance, as rules are read
+        helpers.set_access(refusing, f"D:P(D;;0x6;;;{helpers.user_sid()})(A;OICI;FA;;;{helpers.user_sid()})")
         started = time.monotonic()
         with self.assertRaises(PermissionError):
             private_files.make_temporary_file(refusing)
