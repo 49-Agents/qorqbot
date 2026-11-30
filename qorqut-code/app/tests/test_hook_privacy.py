@@ -10,6 +10,7 @@ import unittest
 from urllib.error import URLError
 
 from qorqut.bootstrap import activity_hook as hook
+from qorqut_system import private_files
 
 if sys.platform == "win32":
     try:
@@ -48,7 +49,7 @@ class TemporaryFolder(unittest.TestCase):
     def workspace(self):
         """A registration's workspace with its private folder and nothing else in it."""
         folder = self.root / "work"
-        (folder / ".qorqut").mkdir(parents=True, mode=0o700, exist_ok=True)
+        private_files.make_private_directory(folder / ".qorqut", parents=True)   # what the product makes, on every system
         return folder
 
 

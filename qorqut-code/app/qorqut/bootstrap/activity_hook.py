@@ -2,8 +2,8 @@
 
 The installed helper runs this module without importing project preparation.
 Linux uses the standard library; macOS uses the installed process helper and psutil.
-Windows reads a file's privacy and takes its lock through the installed system layer, because a plain stat there says
-nothing about who may read the file.
+Windows reads a file's privacy, its boot identity and its locks through the installed system layer, because a plain
+stat there says nothing about who may read the file and it keeps no /proc.
 The shared service samples these small files once per minute.
 """
 import argparse
@@ -24,6 +24,7 @@ except ImportError:          # Windows takes the installed layer's lock, the sam
     fcntl = None
 
 PROC_ROOT = Path('/proc')
+FOLDER_FLAGS = getattr(os, 'O_DIRECTORY', 0)   # a folder opened by its handle; Windows has no such flag
 CONNECTOR_TIMEOUT = 20
 # Leave room within the native three-second timeout for process startup, local
 # recording, output, and a durable receipt. All attention requests share this.
@@ -189,11 +190,15 @@ def write_state(path, value, *, durable=False):
                 os.fsync(stream.fileno())
         os.replace(temporary,path)
         if durable:
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            if FOLDER_FLAGS:
+                directory = os.open(path.parent, os.O_RDONLY | FOLDER_FLAGS)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            else:
+                from qorqut_system import private_files
+                private_files.fsync_directory(path.parent)
     finally:
         if os.path.exists(temporary): os.unlink(temporary)
 
@@ -610,9 +615,12 @@ def record(hook, registration_path, runtime, *, now=None):
         if sys.platform == 'darwin':
             from qorqut import process_info
             boot_id=process_info.boot_id();pid_namespace=process_info.namespace_id()
-        else:
+        elif FOLDER_FLAGS:
             boot_id=(PROC_ROOT/'sys/kernel/random/boot_id').read_text().strip()
             pid_namespace=str((PROC_ROOT/'self/ns/pid').readlink())
+        else:
+            from qorqut_system import processes
+            boot_id=processes.boot_id();pid_namespace=processes.namespace_id()
         if not cwd_matches and not continuing_claude_session(
                 previous, registration, session_id, runtime, owner, boot_id, pid_namespace):
             raise ValueError('workspace mismatch')

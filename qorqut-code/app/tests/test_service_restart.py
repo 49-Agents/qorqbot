@@ -29,7 +29,7 @@ class RequestTest(unittest.TestCase):
 
     def test_the_code_is_ex_tempfail(self):
         self.assertEqual(restart.EXIT_RESTART, 75)
-        self.assertEqual(restart.EXIT_RESTART, os.EX_TEMPFAIL)
+        self.assertEqual(restart.EXIT_RESTART, getattr(os, "EX_TEMPFAIL", 75))
 
     def test_no_server_no_restart(self):
         restart.attach(None)
