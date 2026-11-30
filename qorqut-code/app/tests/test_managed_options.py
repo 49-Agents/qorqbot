@@ -110,9 +110,12 @@ class OptionsFile(base.Fixture):
         private_files.replace_entry(folder, path.name, json.dumps(
             {"schema_version": 1, "client": "codex", "model": "-bad", "effort": "low"}).encode("utf-8"))
         self.assertEqual(options.read(self.paths, AGENT), options.Options("codex", None, "low"), "a bad field is dropped, not the rest")
-        if sys.platform != "win32":      # a Windows file's readers are its access list, which a mode cannot loosen
+        if sys.platform == "win32":
+            from windows_access import let_everyone_read
+            let_everyone_read(path)              # what a mode of 0644 means there: the file's readers are its access list
+        else:
             path.chmod(0o644)
-            self.assertEqual(options.read(self.paths, AGENT), options.Options(), "a file others can read is not ours")
+        self.assertEqual(options.read(self.paths, AGENT), options.Options(), "a file others can read is not ours")
 
 
 class EffectiveClient(base.Fixture):
