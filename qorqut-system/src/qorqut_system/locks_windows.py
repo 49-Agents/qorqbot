@@ -28,8 +28,12 @@ _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _ERROR_LOCK_VIOLATION = 33
 _ERROR_IO_PENDING = 997
-# The range this layer locks: one byte, at the start of the file. Every holder asks for the same one.
+# The range this layer locks: one byte, far past the end of any lock file the product writes. Every holder asks for
+# the same one. A Windows byte-range lock is enforced on every read and write of the locked bytes by any other handle,
+# while Unix's flock refuses none of the file's own reads and writes; a range past the content keeps the file's bytes
+# readable and writable from another handle, as on Unix, and excludes other lockers exactly as before.
 _LOCK_LENGTH = 1
+_LOCK_OFFSET = 1 << 62
 
 _kernel32 = None
 
@@ -57,8 +61,8 @@ def _api():
 def _range():
     """The start of the locked range, as the system reads it: a byte range of a file, which is not its file pointer."""
     made = _OVERLAPPED()
-    made.Offset = 0
-    made.OffsetHigh = 0
+    made.Offset = _LOCK_OFFSET & 0xFFFFFFFF
+    made.OffsetHigh = _LOCK_OFFSET >> 32
     return made
 
 
