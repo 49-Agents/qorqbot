@@ -61,7 +61,7 @@ def user_sid():
         if not api.GetTokenInformation(token, TOKEN_USER_CLASS, buffer, len(buffer), ctypes.byref(needed)):
             raise ctypes.WinError(ctypes.get_last_error())
         # The token's user is a SID and its length, and the SID is the first thing in the answer.
-        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).value
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
     finally:
         kernel32.CloseHandle(token)
     text = wintypes.LPWSTR()
