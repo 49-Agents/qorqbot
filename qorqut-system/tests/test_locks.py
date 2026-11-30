@@ -82,7 +82,7 @@ class Locks(unittest.TestCase):
         path.write_bytes(b"")
         if os.name == "nt":
             import windows_helpers as helpers
-            helpers.allow_everyone_read(path)
+            helpers.set_access(path, "D:P(A;;FA;;;" + helpers.user_sid() + ")(A;;GR;;;" + helpers.EVERYONE_SID + ")")
         else:
             os.chmod(path, 0o644)
         with lock(self.root, "lock"):
