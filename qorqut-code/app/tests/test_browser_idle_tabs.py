@@ -131,7 +131,7 @@ class SupervisorSessions(unittest.TestCase):
                     mock.patch.object(native_launcher._processes, "start_in_background") as started:
                 self.assertTrue(native_launcher.NativeLauncher(folder).start(unit_name(Path(folder), directory.name), directory))
         self.assertEqual(started.call_args.kwargs["env"][idle_tabs.SESSIONS],
-                         f"/run/app/agent-browser{os.pathsep}/home/app/.agent-browser")
+                         os.path.normpath(f"/run/app/agent-browser{os.pathsep}/home/app/.agent-browser"))
 
 
 class UnloadedPage(unittest.TestCase):

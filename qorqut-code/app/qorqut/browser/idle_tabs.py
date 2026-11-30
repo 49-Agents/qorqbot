@@ -130,7 +130,9 @@ def recent_uses(now, directories=None):
 def note_watch(marks, tab):
     """Record in the directory ``marks`` that the owner watches ``tab`` now."""
     marks.mkdir(mode=0o700, exist_ok=True)
-    (marks / tab).touch(mode=0o600)
+    # The mark itself is written through the layer: on Windows a file is private by its access list, which a mode does
+    # not set.
+    private_files.replace_entry(marks, tab, b"")
 
 
 def recent_watches(now, marks):

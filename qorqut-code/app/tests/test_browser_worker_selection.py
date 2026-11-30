@@ -14,6 +14,7 @@ from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE
 from qorqut.bootstrap import browser
 from qorqut.browser import agent_browsers, operations, setup
 from qorqut.browser.access import BrowserAccess
+from qorqut_system import private_files
 
 ORDUBASHY = "0a6f3c52-9d1e-4b7a-8c35-2f4e6d8b1a90"
 ATLAS = "8fdca155-2f3b-4735-800f-41624c6d26cc"
@@ -156,7 +157,7 @@ class WorkerBrowserSelectionTest(unittest.TestCase):
 
     def test_the_list_names_a_workers_tabs_in_the_shared_browser(self):
         record = agent_browsers.agent_state(self.access.runtime.paths, ATLAS) / agent_browsers.MEMBERSHIP_FILE
-        record.parent.mkdir(parents=True, mode=0o700)
+        private_files.make_private_directory(record.parent, parents=True)
         agent_browsers.write_json_private(record, {"agent_id": ATLAS, "browser": "shared", "schema_version": 1})
         with mock.patch.object(self.access.targets, "catalog", return_value=[]):
             listed = self.access.tool(actor(ORDUBASHY), "list", {"action": "list"})["browsers"]
