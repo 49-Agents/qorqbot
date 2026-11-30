@@ -55,7 +55,7 @@ class InstructionReadTests(unittest.TestCase):
             path = self.tree / 'roles/demo/skills/greeting/SKILL.md'
             before = path.stat()
             changed = SKILL.replace('hello', 'HELLO')
-            path.write_text(changed)
+            path.write_text(changed, newline="\n")
             os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
             self.assertEqual(self.body(), changed)
             self.assertEqual(parse.call_count, 1)
@@ -105,6 +105,7 @@ class InstructionReadTests(unittest.TestCase):
                 'agentic_revision_conflict', 'Managed skills changed after configuration resolution')))
         self.assertEqual(caught.exception.message, 'Managed skills changed after configuration resolution')
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no named FIFO, so the walk cannot be given a special file")
     def test_inventory_matches_independent_walk_and_rejects_file_swap_to_symlink(self):
         tree = SafeTree(self.tree)
         nested = self.tree / 'roles/demo/deep/nested'
@@ -173,7 +174,7 @@ class RuntimeInstructionTests(unittest.TestCase):
         before = self.view.runtime_instructions().render(self.key)
         stat = self.path.stat()
         changed = before.swapcase()
-        self.path.write_text(changed)
+        self.path.write_text(changed, newline="\n")
         os.utime(self.path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         self.assertEqual(self.view.runtime_instructions().render(self.key), changed)
 
@@ -189,12 +190,12 @@ class RuntimeInstructionTests(unittest.TestCase):
     def test_failed_exit_does_not_publish_new_prose(self):
         self.view.runtime_instructions()
         cached = self.view._runtime_instruction_bytes
-        self.path.write_text('New instruction.\n')
+        self.path.write_text('New instruction.\n', newline="\n")
         original = self.view.resource
         def change_during_read(*args, **kwargs):
             value = original(*args, **kwargs)
             if args[1].endswith('/' + self.key + '.md'):
-                self.path.write_text(self.path.read_text() + 'Changed again.\n')
+                self.path.write_text(self.path.read_text() + 'Changed again.\n', newline="\n")
             return value
         with mock.patch.object(self.view, 'resource', side_effect=change_during_read):
             with self.assertRaises(DomainError) as caught:
@@ -215,6 +216,6 @@ class RuntimeInstructionTests(unittest.TestCase):
         with self.assertRaises(DomainError) as caught:
             with self.view.read_snapshot():
                 self.view.runtime_instructions()
-                self.path.write_text('Changed before the outer snapshot exits.\n')
+                self.path.write_text('Changed before the outer snapshot exits.\n', newline="\n")
         self.assertEqual(caught.exception.code, 'agentic_revision_conflict')
         self.assertEqual(self.view.runtime_instructions().render(self.key), self.path.read_text())

@@ -10,8 +10,9 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
 import threading
+
+from qorqut_system import private_files
 
 from . import controlled
 from .input_modes import ACTION, GENERAL
@@ -93,7 +94,7 @@ def _stat_key(path, follow=False):
         found = os.stat(path) if follow else os.lstat(path)
     except FileNotFoundError:
         return None
-    return (found.st_dev, found.st_ino, found.st_mode, found.st_uid, found.st_size, found.st_mtime_ns)
+    return (found.st_dev, found.st_ino, found.st_mode, private_files.owner_of(found), found.st_size, found.st_mtime_ns)
 
 
 def _read_small(path):
@@ -130,8 +131,8 @@ def published_ref_signature(root) -> tuple | None:
         if any(text is not None and b"include" in text.lower() for text in texts):
             return None
         executable = shutil.which("git")
-        return ((top.st_dev, top.st_ino, top.st_mode, top.st_uid),
-                (directory.st_dev, directory.st_ino, directory.st_mode, directory.st_uid),
+        return ((top.st_dev, top.st_ino, top.st_mode, private_files.owner_of(top)),
+                (directory.st_dev, directory.st_ino, directory.st_mode, private_files.owner_of(directory)),
                 _stat_key(dot_git / "HEAD"), branch, _stat_key(dot_git / "packed-refs"), texts,
                 executable, _stat_key(executable, follow=True) if executable else None)
     except OSError:
@@ -323,7 +324,7 @@ class Git:
 
     def commit(self, files: dict[str, bytes | None], runtime: Path, base: str | None,
                message: str) -> str:
-        descriptor, name = tempfile.mkstemp(prefix="git-index-", dir=runtime)
+        descriptor, name = private_files.make_temporary_file(runtime, prefix="git-index-")
         os.close(descriptor)
         os.unlink(name)  # Git expects either a valid index or no file.
         env = {"GIT_INDEX_FILE": name}
@@ -393,7 +394,7 @@ class Git:
                      .decode().strip())
         lock = Path(str(index) + ".lock")
         try:
-            descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
         except FileExistsError as error:
             raise Conflict("Git index is locked; the existing lock was preserved") from error
         lock_identity = os.fstat(descriptor)
@@ -424,7 +425,7 @@ class Git:
                         raise Conflict(f"A checkout path has external changes: {name}")
                 if not updates:
                     return
-                fd, temporary = tempfile.mkstemp(prefix="checkout-index-", dir=index.parent)
+                fd, temporary = private_files.make_temporary_file(index.parent, prefix="checkout-index-")
                 os.close(fd)
                 env = {"GIT_INDEX_FILE": temporary}
                 if index.exists():

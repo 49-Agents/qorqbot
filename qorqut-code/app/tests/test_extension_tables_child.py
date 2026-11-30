@@ -46,7 +46,7 @@ def _kill(pid):
     import os
     import signal
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
     except ProcessLookupError:
         pass
 
@@ -66,14 +66,20 @@ class EndsByItselfTest(ChildCase):
                               "sys.stdin.read()\n")
         self.assertEqual(self.declared(folder, quiet=True), (example_row(), None))
 
-    def test_a_process_it_forks_at_import_does_not_hold_the_caller(self):
+    def test_a_process_it_starts_at_import_does_not_hold_the_caller(self):
         pid = self.root / "grandchild.pid"
-        folder = self.variant(f"\nimport os, time\nif os.fork() == 0:\n    open({str(pid)!r}, 'w').write(str(os.getpid()))\n"
-                              "    time.sleep(60)\n")
+        if sys.platform == "win32":
+            # Windows has no fork: the copy starts a process of its own, which holds the handles it was given.
+            started = (f"\nimport subprocess, sys\nprocess = subprocess.Popen([sys.executable, '-c', 'import time; "
+                       f"time.sleep(60)'])\nopen({str(pid)!r}, 'w').write(str(process.pid))\n")
+        else:
+            started = (f"\nimport os, time\nif os.fork() == 0:\n    open({str(pid)!r}, 'w').write(str(os.getpid()))\n"
+                       "    time.sleep(60)\n")
+        folder = self.variant(started)
         self.addCleanup(lambda: pid.is_file() and _kill(int(pid.read_text())))
-        started = time.monotonic()
+        begin = time.monotonic()
         self.assertEqual(self.declared(folder, quiet=True), (example_row(), None))
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.monotonic() - begin, 15)
 
     def test_a_large_answer_is_read_whole(self):
         row = {"id": "tablenote", "version": "1.0.0", "contribution": "x" * 20_000_000}

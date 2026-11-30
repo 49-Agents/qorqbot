@@ -6,9 +6,11 @@ replaced except where a test says so."""
 import logging
 from unittest import mock
 
+from qorqut.bootstrap import extension_tables as making
 from qorqut_operations.contracts import plain
 
 from test_extension_tables_runtime import TablesRuntimeCase
+import windows_access
 
 
 class NotMadeTest(TablesRuntimeCase):
@@ -39,13 +41,13 @@ class NotMadeTest(TablesRuntimeCase):
                          (before, []))
 
     def test_a_copy_that_cannot_be_written_leaves_it_needing_attention_and_qorqbot_starts(self):
-        folder = self.paths.instance_root / "extension-backups"
-        folder.mkdir(mode=0o500)
-        self.addCleanup(folder.chmod, 0o700)
+        folder = self.paths.instance_root / making.BACKUPS
+        windows_access.withhold_writing(self, folder, folder / making.AT_START)
         self.place()
         with self.assertLogs("qorqut.bootstrap.extension_tables", logging.WARNING) as logged:
             runtime = self.start()
-        self.assertIn("code=os_error error=PermissionError", logged.output[0])
+        self.assertIn("code=os_error error=PermissionError", logged.output[0],
+                      windows_access.why_writing_allowed(folder) + f"; copies: {self.copies()}")
         entry = self.entry(runtime, "tablenote")
         self.assertEqual(entry["status"], "needs_attention")
         self.assertIn("copy of the database", entry["note"])

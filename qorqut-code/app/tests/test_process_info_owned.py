@@ -14,9 +14,11 @@ import unittest
 from unittest import mock
 
 from qorqut import process_info
+from qorqut_system import processes, processes_unix
 
 ROOT = Path('/fake/qorqbot').resolve()
-UID = os.geteuid()
+UID = processes.effective_user_id()      # the layer's own scan compares with the effective user
+OTHER_UID = 'another-user'               # a value that is not this user's: an account is compared, never computed
 
 
 class FakeTable:
@@ -33,15 +35,15 @@ class FakeTable:
 
     def patches(self, darwin=True):
         return [
-            mock.patch.object(process_info, 'darwin', return_value=darwin),
-            mock.patch.object(process_info, 'pids', return_value=list(self.table)),
-            mock.patch.object(process_info, 'uids', side_effect=lambda pid: (self.table[pid].get('uid', UID),) * 3),
-            mock.patch.object(process_info, 'is_zombie', return_value=False),
-            mock.patch.object(process_info, 'identity', side_effect=lambda pid: f'boot:{pid}'),
-            mock.patch.object(process_info, 'exe', side_effect=lambda pid: Path(self._get(pid, 'exe'))),
-            mock.patch.object(process_info, 'cwd', side_effect=lambda pid: Path(self._get(pid, 'cwd'))),
-            mock.patch.object(process_info, 'environ', side_effect=lambda pid: self._get(pid, 'env')),
-            mock.patch.object(process_info, 'parent_pid', side_effect=lambda pid: self._get(pid, 'parent')),
+            mock.patch.object(processes_unix, 'darwin', return_value=darwin),
+            mock.patch.object(processes_unix, 'pids', return_value=list(self.table)),
+            mock.patch.object(processes_unix, 'uids', side_effect=lambda pid: (self.table[pid].get('uid', UID),) * 3),
+            mock.patch.object(processes_unix, 'is_zombie', return_value=False),
+            mock.patch.object(processes_unix, 'identity', side_effect=lambda pid: f'boot:{pid}'),
+            mock.patch.object(processes_unix, 'exe', side_effect=lambda pid: Path(self._get(pid, 'exe'))),
+            mock.patch.object(processes_unix, 'cwd', side_effect=lambda pid: Path(self._get(pid, 'cwd'))),
+            mock.patch.object(processes_unix, 'environ', side_effect=lambda pid: self._get(pid, 'env')),
+            mock.patch.object(processes_unix, 'parent_pid', side_effect=lambda pid: self._get(pid, 'parent')),
         ]
 
     def owned(self, darwin=True, exclude=()):
@@ -58,6 +60,8 @@ class FakeTable:
 MARKER = {'QORQUT_FOLDER_ROOT': str(ROOT)}
 
 
+@unittest.skipIf(sys.platform == 'win32', 'these stand in the Unix layer reader (processes_unix) and its darwin flag; '
+                                          'Windows reads processes through a module of its own')
 class DarwinOwnedTests(unittest.TestCase):
     def test_hidden_platform_processes_do_not_abort_the_scan(self):
         table = FakeTable({
@@ -119,11 +123,13 @@ class DarwinOwnedTests(unittest.TestCase):
 
     def test_other_users_are_ignored(self):
         table = FakeTable({
-            80: {'exe': str(ROOT / 'runtime/venv/bin/python'), 'cwd': str(ROOT), 'env': MARKER, 'parent': 1, 'uid': UID + 1},
+            80: {'exe': str(ROOT / 'runtime/venv/bin/python'), 'cwd': str(ROOT), 'env': MARKER, 'parent': 1, 'uid': OTHER_UID},
         })
         self.assertEqual(table.owned(), [])
 
 
+@unittest.skipIf(sys.platform == 'win32', 'these stand in the Unix layer reader (processes_unix) and its darwin flag; '
+                                          'Windows reads processes through a module of its own')
 class LinuxOwnedTests(unittest.TestCase):
     def test_linux_keeps_exe_or_marker_rule(self):
         table = FakeTable({

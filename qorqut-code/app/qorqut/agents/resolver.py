@@ -21,6 +21,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from qorqut.catalog.packages import (Catalog, content_hash, declared_plugin_tools, files_digest, relative_path,
                                      visible_plugin_tools)
 from qorqut_operations.contracts import ArtifactRef, DomainError, InvocationContext, Principal, canonical_hash, new_id, plain, utc_now
+from qorqut_system import platform
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.policy import AgentPolicyBasis
 from qorqut_operations.storage.database import unit_memo
@@ -164,6 +165,9 @@ def _legacy_tree_signature(path: Path) -> tuple:
     return tuple((item.relative_to(path).as_posix(), _stat(item)) for item in sorted(path.rglob("*")))
 
 
+_FOLDER_TIME_IS_LATE = platform.family() == "windows"    # a folder's scan entry can carry an older time
+
+
 def _tree_signature(path: Path) -> tuple:
     """Every entry beneath a published artifact with its ``_stat`` identity, as one hashable value.
 
@@ -179,13 +183,20 @@ def _tree_signature(path: Path) -> tuple:
             children = sorted(found, key=lambda entry: entry.name)
         for entry in children:
             info = entry.stat(follow_symlinks=False)
+            if _FOLDER_TIME_IS_LATE and stat_module.S_ISDIR(info.st_mode):
+                # A folder's own entry in the scan can carry timestamps older than the folder's own, so the folder is
+                # read as the walk this replaces reads it.
+                info = os.lstat(entry.path)
+            # The scan's stat carries no file number on Windows (0); ``entry.inode()`` reads it there. Elsewhere the
+            # number is the stat's own, which a scan's number can differ from at a mount point.
+            inode = info.st_ino or entry.inode()
             relative = prefix + entry.name
             if stat_module.S_ISDIR(info.st_mode):
-                entries.append((relative, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
+                entries.append((relative, (inode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
                 if not visit(entry.path, relative + "/"):
                     return False
             elif stat_module.S_ISREG(info.st_mode):
-                entries.append((relative, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
+                entries.append((relative, (inode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
             else:
                 return False
         return True

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,11 @@ import tarfile
 import time
 import urllib.request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import fcntl
+except ImportError:             # Windows has no fcntl; the launcher's locking stays a Unix operation in this step
+    fcntl = None
 
 
 def read_json(path):
@@ -970,7 +974,7 @@ def require_completed_update(root):
 
 
 # The service's exit code asking to be started again (qorqut/service/restart.py EXIT_RESTART): sysexits' EX_TEMPFAIL.
-RESTART = os.EX_TEMPFAIL
+RESTART = getattr(os, "EX_TEMPFAIL", 75)   # sysexits.h; Windows has no os.EX_TEMPFAIL
 
 
 def run_service(argv, *, env, cwd, log, state, url, show):

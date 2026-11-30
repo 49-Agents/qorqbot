@@ -14,6 +14,9 @@ import os
 from pathlib import Path
 import shutil
 
+from qorqut_system import platform as _platform
+from qorqut_system import programs
+
 # Standard locations a GUI-launched service may be missing from PATH; Node itself must be findable by npx's shebang.
 SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 CATALOG = (
@@ -24,6 +27,16 @@ CATALOG = (
     {"id": "slack", "kind": "extension", "clients": ["claude-code", "codex"]},
 )
 HAND_WRITTEN = frozenset(entry["id"] for entry in CATALOG)
+
+
+def _system_folders():
+    """The folders a client on this system is found in when the owner's own PATH names none of them.
+
+    Windows answers from the machine's own registry and program folders, by the layer's reading of them, and keeps the
+    answer to this system's spelling; the other systems keep the list they had."""
+    if _platform.family() == "windows":
+        return [path for path in programs.system_path().split(os.pathsep) if path]
+    return list(SYSTEM_PATH)
 
 
 def _probe_environment(environ=None):
@@ -41,7 +54,8 @@ def _probe_environment(environ=None):
         elif isinstance(value, str):
             base[key] = value
     if not shutil.which("claude", path=base.get("PATH")):
-        base["PATH"] = ":".join([base.get("PATH", ""), *SYSTEM_PATH, str(Path(base.get("HOME", "/")) / ".local/bin")])
+        base["PATH"] = os.pathsep.join([base.get("PATH", ""), *_system_folders(),
+                                        str(Path(base.get("HOME", "/")) / ".local/bin")])
     return base
 
 
@@ -112,15 +126,9 @@ def _slack_status(runtime) -> dict:
     return result
 
 
-def host_platform(proc_version="/proc/version") -> str:
+def host_platform(proc_version=_platform.KERNEL_RELEASE) -> str:
     """"darwin", "wsl" (Windows through WSL2) or "linux"."""
-    if os.uname().sysname == "Darwin":
-        return "darwin"
-    try:
-        with open(proc_version) as source:
-            return "wsl" if "microsoft" in source.read().lower() else "linux"
-    except OSError:
-        return "linux"
+    return _platform.host_kind(proc_version)
 
 
 def _contract_items(runtime) -> tuple[list, set]:

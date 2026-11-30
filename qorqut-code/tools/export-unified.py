@@ -28,6 +28,7 @@ CORE = {
     "qorqut-context": "qorqut-code/qorqut-context",
     "dashboard": "qorqut-code/dashboard",
     "qorqut-agentic": "qorqut-agentic",
+    "qorqut-system": "qorqut-system",
     "document-history": "dependencies/document-history",
     "email-management": "dependencies/email-management",
     # The email engine every installation runs as a child of the service (it carries its own Fastmail provider module).

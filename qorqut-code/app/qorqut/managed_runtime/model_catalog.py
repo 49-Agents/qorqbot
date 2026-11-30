@@ -22,9 +22,11 @@ import json
 import os
 import select
 import subprocess
-import tempfile
 import threading
 import time
+
+from qorqut_system import private_files
+from qorqut_system import processes as _processes
 
 CLAUDE, CODEX = "claude", "codex"
 TTL_SECONDS = 30 * 60
@@ -124,8 +126,8 @@ class _Lines:
 
 
 def _start(command, env, cwd):
-    return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=cwd,
-                            start_new_session=True)
+    return _processes.start_in_background(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, env=env, cwd=cwd)
 
 
 def _stop(process):
@@ -134,14 +136,14 @@ def _stop(process):
     except OSError:
         pass
     try:
-        os.killpg(process.pid, 15)
+        _processes.terminate_process_group(process.pid)
     except OSError:
         pass
     try:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(process.pid, 9)
+            _processes.kill_process_group(process.pid)
         except OSError:
             pass
         process.wait(timeout=3)
@@ -209,7 +211,7 @@ def _ask(client):
     path = (found or {}).get("path")
     if not path:
         return None
-    with tempfile.TemporaryDirectory(prefix="qorqbot-models-") as cwd:
+    with private_files.temporary_folder(prefix="qorqbot-models-") as cwd:
         if client == CLAUDE:
             models, current = _ask_claude(path, env, cwd)
         else:

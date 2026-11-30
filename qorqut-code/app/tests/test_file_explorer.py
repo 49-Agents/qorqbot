@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -51,16 +52,38 @@ class DirectoryTests(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(DomainError):
                 explorer.query(query, self.roots)
 
+    def test_an_absolute_path_spelled_the_way_this_system_spells_it(self):
+        """Windows writes a drive with its root, or a UNC share, where the other systems write "/"."""
+        with patch("qorqut_system.platform.family", return_value="windows"):
+            self.assertEqual(normalize_path("C:\\ops\\projects\\alpha\\plan.md", ("C:\\ops",)), "projects/alpha/plan.md")
+            self.assertEqual(normalize_path("C:/ops/docs/one.md", ("C:\\ops",)), "docs/one.md")
+            self.assertEqual(normalize_path("c:\\ops\\docs\\one.md", ("C:\\ops",)), "docs/one.md")   # the drive is read without case
+            with self.assertRaises(DomainError) as caught:
+                normalize_path("D:\\elsewhere\\one.md", ("C:\\ops",))
+            self.assertIn("outside the operations root", caught.exception.message)
+            # A value that starts with "/" keeps the meaning it has on every system.
+            with self.assertRaises(DomainError):
+                normalize_path("/docs/one.md", ("C:\\ops",))
+
     def test_pages_are_sorted_complete_and_bound_to_folder_and_hidden_setting(self):
         for name in ['Beta', 'alpha']:
             (self.root / name).mkdir()
-        for name in ['z.txt', 'A.md', 'a.md', '.hidden', 'bad\nname']:
+        for name in ['z.txt', 'A.md', 'a.md', '.hidden']:
             (self.root / name).write_text('note')
+        if sys.platform == "win32":
+            # A newline cannot be in a name on Windows at all: the refusal comes when the name is made, so a listing
+            # never meets one.
+            with self.assertRaises(OSError):
+                (self.root / 'bad\nname').write_text('note')
+        else:
+            (self.root / 'bad\nname').write_text('note')
         # A.md and a.md are one file on a case-insensitive filesystem (the macOS default).
         notes = sorted(name for name in os.listdir(self.root) if name.casefold() == 'a.md')
         first = self.read(limit='2')
         self.assertEqual([row['name'] for row in first['entries']], ['alpha', 'Beta'])
-        self.assertEqual((first['total'], first['skipped']), (3 + len(notes), 1))
+        # The one name the listing skips is the one it cannot show, the newline name; Windows never makes it (above),
+        # so nothing is skipped there. ``.hidden`` is left out on every system without being counted.
+        self.assertEqual((first['total'], first['skipped']), (3 + len(notes), 0 if os.name == "nt" else 1))
         page, names = first, []
         while True:
             names.extend(row['name'] for row in page['entries'])
@@ -73,6 +96,7 @@ class DirectoryTests(unittest.TestCase):
             with self.assertRaises(DomainError):
                 self.read(cursor=first['next_cursor'], **options)
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no named FIFO, so the special file this listing needs cannot be created")
     def test_links_and_special_files_are_listed_without_being_followed(self):
         outside = Path(self.temp.name) / 'outside'
         outside.mkdir()

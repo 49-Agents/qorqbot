@@ -99,7 +99,8 @@ class Fixture(unittest.TestCase):
     def write_skill(self, body):
         path = self.tree / SKILL_PATH
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body)
+        # Exact line breaks: a text-mode write turns each of them into two on Windows, and the layer reads these bytes.
+        path.write_text(body, newline="\n")
 
     def apply_skill(self, body):
         current = (self.tree / SKILL_PATH).read_bytes()

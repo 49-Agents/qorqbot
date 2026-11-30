@@ -85,7 +85,13 @@ class DigestCacheTests(unittest.TestCase):
 
     def inventory(self):
         result = self.tree.inventory()
-        self.assertEqual(result, reference_inventory(SafeTree(self.root)))
+        reference = reference_inventory(SafeTree(self.root))
+        if result != reference:
+            # The identities both sides saw, so a run on another system says why they differ.
+            identities = {rel: agentic_files._identity(os.lstat(self.root / rel)) for rel in reference[0]}
+            remembered = {rel: known[0] for rel, known in self.tree._digests.items()}
+            self.fail(f"the cached inventory differs from the walk: {result} != {reference}; "
+                      f"lstat={identities}; remembered={remembered}")
         return result
 
     def test_inventory_matches_the_uncached_walk(self):

@@ -14,4 +14,7 @@ uvicorn==0.52.4
 websockets==16.1.1
 tomli-w==1.2.0
 
+# Windows ships no system time zone database, so zoneinfo reads UTC from this package there.
+tzdata==2026.6
+
 # Outbound Telegram photo validation (static JPEG/PNG decoding only).

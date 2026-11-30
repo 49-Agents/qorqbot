@@ -25,6 +25,7 @@ import yaml
 
 from qorqut.bootstrap import native_update_check as module
 from qorqut.composition.assembly import host_assembly
+from qorqut_system import locks
 from qorqut.extensions import NO_EXTENSIONS
 from qorqut.instance_paths import InstancePaths
 from qorqut.service.changes import ChangeFeed
@@ -147,7 +148,7 @@ def load_updater(path=UPDATER):
 
 def judged_before(db, schema_target):
     """The updater's store judgment before the record existed, line for line."""
-    with sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True) as connection:
+    with closing(sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True)) as connection:
         observed = connection.execute("SELECT name, version, digest FROM target_identity WHERE id='target'").fetchone()
     if list(observed or ()) != schema_target:
         raise ValueError('The existing database does not match the update’s supported schema')
@@ -194,6 +195,15 @@ class StoreCase(unittest.TestCase):
             folder.mkdir()
         self.paths = InstancePaths(self.instance, self.components)
         self.db = self.paths.database
+        self.open_writers = []
+
+    def remove_stores(self):
+        """Delete the store files, closing what this test still holds open: Windows cannot remove an open file."""
+        for writer in self.open_writers:
+            writer.close()
+        self.open_writers.clear()
+        for path in self.db.parent.glob("operations.sqlite3*"):
+            path.unlink()
 
     def core_store(self):
         Database(self.db, assembly=host_assembly(ChangeFeed())).initialize_target().close()
@@ -219,8 +229,7 @@ class UpdateStoreTests(StoreCase):
         }
         made = self.folder / "made"
         for name, make in shapes.items():
-            for path in self.db.parent.glob("operations.sqlite3*"):
-                path.unlink()
+            self.remove_stores()
             make()
             shutil.rmtree(made, ignore_errors=True)
             made.mkdir()
@@ -230,8 +239,7 @@ class UpdateStoreTests(StoreCase):
                 with self.subTest(name, target=target[2][:6]):
                     copies = {}
                     for judge, call in (("before", judged_before), ("now", updater.require_supported_store)):
-                        for path in self.db.parent.glob("operations.sqlite3*"):
-                            path.unlink()
+                        self.remove_stores()
                         for path in made.iterdir():
                             shutil.copy2(path, self.db.parent / path.name)
                         copies[judge] = outcome(lambda: call(self.db, target)), files(self.db.parent)
@@ -257,7 +265,9 @@ class UpdateStoreTests(StoreCase):
         writer.execute("PRAGMA wal_autocheckpoint = 0")
         writer.execute("UPDATE target_identity SET created_at = created_at || ' '")
         writer.commit()
-        # Copied while the writer is open, so the pending WAL content is part of the shape.
+        # Copied while the writer is open, so the pending WAL content is part of the shape; remove_stores closes it
+        # before anything is deleted, which Windows requires.
+        self.open_writers.append(writer)
         self.addCleanup(writer.close)
 
     def test_a_store_with_a_valid_record_opens_in_the_new_composition(self):
@@ -285,8 +295,7 @@ class UpdateStoreTests(StoreCase):
                 "a row that is not what this version writes": None}
         for name, contribution in rows.items():
             with self.subTest(name):
-                for path in self.db.parent.glob("operations.sqlite3*"):
-                    path.unlink()
+                self.remove_stores()
                 self.recorded_store()
                 if contribution is None:
                     with closing(sqlite3.connect(self.db)) as connection:
@@ -364,6 +373,7 @@ def initialize(root, env): pass
 """
 
 
+@unittest.skipIf(sys.platform == "win32", "the updater starts the new runtime's venv/bin/python, a POSIX runtime")
 class UpdaterTests(StoreCase):
     """The whole update with stand-ins for the launcher and the new runtime's interpreter; the check itself is real."""
 
@@ -437,6 +447,42 @@ class UpdaterTests(StoreCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.update(CHECK_BEFORE_RECORD="1")
         self.assertEqual(self.state(), ("restored-before-start", "old", "old launcher\n"))
+
+
+
+class UpdateLockTests(StoreCase):
+    """The updater takes the folder's lock and the instance's lifetime lock before it changes anything."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.folder / "root"
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        shutil.copy2(UPDATER, runtime / "update.py")
+        (runtime / "launch.py").write_text(LAUNCHER)
+        (self.root / ".run").mkdir()
+        self.archive = self.root / "update.tar.gz"
+        self.archive.write_bytes(b"archive")
+        self.digest = hashlib.sha256(b"archive").hexdigest()
+        self.updater = load_updater(runtime / "update.py")
+
+    def hold(self, path):
+        handle = path.open("a")
+        locks.acquire(handle, exclusive=True, wait=True)
+        self.addCleanup(handle.close)
+
+    def update(self):
+        return self.updater.main([str(self.archive), "--sha256", self.digest])
+
+    def test_a_held_folder_lock_stops_the_update(self):
+        self.hold(self.root / ".run" / "app.lock")
+        with self.assertRaises(BlockingIOError):
+            self.update()
+
+    def test_a_held_instance_lock_stops_the_update(self):
+        self.hold(self.instance / "operations" / ".runtime" / "instance-lifetime.lock")
+        with self.assertRaises(BlockingIOError):
+            self.update()
 
 
 if __name__ == "__main__":

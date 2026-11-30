@@ -16,8 +16,9 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import plain
+from qorqut_system import private_files
 
-from test_extension_runtime import EXAMPLE, RuntimeCase
+from test_extension_runtime import EXAMPLE, RuntimeCase, remove_tree, stop_runtime
 
 TABLENOTE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "tablenote"
 
@@ -66,8 +67,11 @@ class TablesRuntimeCase(RuntimeCase):
 
     def setUp(self):
         super().setUp()
-        shutil.rmtree(self.paths.instance_root)
-        shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True)
+        remove_tree(self.paths.instance_root)
+        # The copy is made inside a private folder: Windows gives a copied folder and file only what the folder above
+        # hands down, so the root the seed made private would otherwise come back open.
+        private_files.make_private_directory(self.paths.instance_root, parents=True)
+        shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True, dirs_exist_ok=True)
         path, modules = list(sys.path), set(sys.modules)
 
         def restore():
@@ -85,7 +89,7 @@ class TablesRuntimeCase(RuntimeCase):
         if before is not None:
             before(runtime)
         runtime.start()
-        self.addCleanup(runtime.stop)
+        self.addCleanup(stop_runtime, runtime)
         return runtime
 
     def place(self, folder=TABLENOTE):
