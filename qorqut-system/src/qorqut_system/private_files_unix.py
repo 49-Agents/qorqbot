@@ -291,6 +291,19 @@ def mode_of(info, *, mask=0o777):
     return stat.S_IMODE(info.st_mode) & mask
 
 
+def is_executable(target, name=None):
+    """Whether this user may run the file: its owner's execute bit.
+
+    A link is followed, as running the file follows it. ``target`` is a path, an open file descriptor, or a folder; with
+    ``name`` it is that entry inside the folder."""
+    if name is not None:
+        path, directory = _relative(target, name)
+        return bool(os.stat(path, dir_fd=directory).st_mode & stat.S_IXUSR)
+    if isinstance(target, (str, os.PathLike)):
+        return bool(os.stat(target).st_mode & stat.S_IXUSR)
+    return bool(os.fstat(_descriptor(target)).st_mode & stat.S_IXUSR)
+
+
 def owner_of(info):
     """The user number that owns a stat, as the system reports it."""
     return info.st_uid

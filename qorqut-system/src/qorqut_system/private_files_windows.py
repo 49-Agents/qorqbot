@@ -60,6 +60,7 @@ _GENERIC_ALL = 0x10000000
 _MAXIMUM_ALLOWED = 0x02000000
 _READ_CONTROL = 0x00020000
 _FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_EXECUTE = 0x00000020
 _FILE_BASIC_INFO = 0                      # the information class of FILE_BASIC_INFO
 _FILE_BASIC_INFO_RECORD = 36              # four 64-bit times and the attributes
 _FILE_BASIC_INFO_LENGTH = 40              # ... laid out with the attributes padded to eight bytes
@@ -1178,6 +1179,23 @@ def mode_of(info, *, mask=0o777):
 
     Windows has no mode bits; this is what the system's own stat carries, which a caller writes into its journal."""
     return stat.S_IMODE(info.st_mode) & mask
+
+
+def is_executable(target, name=None):
+    """Whether this user may run the file, as the file's own rules answer it.
+
+    Windows keeps no mode bits, so the execute right is asked of the system: a handle opened for ``FILE_EXECUTE`` is
+    granted only where the file's rules let this user run it. Any other refusal to open answers no. A link is followed,
+    as running the file follows it, so the rules asked are the file's, not the link's. ``target`` is a path or a folder;
+    with ``name`` it is that entry inside the folder."""
+    path = _folder_path(target, name)
+    kernel32, _ = _api()
+    handle = kernel32.CreateFileW(_native(path), _FILE_EXECUTE, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+                                  _FILE_ATTRIBUTE_NORMAL, None)
+    if handle in (None, _INVALID_HANDLE):
+        return False
+    _close(handle)
+    return True
 
 
 def set_private(target, *, mode=FILE_MODE):

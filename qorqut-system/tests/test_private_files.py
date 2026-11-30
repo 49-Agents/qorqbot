@@ -44,6 +44,33 @@ class SyncTree(unittest.TestCase):
             private_files.sync_tree(self.root / "missing")
 
 
+class Executable(unittest.TestCase):
+    """Whether this system lets this user run a file, asked of the layer."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_a_file_the_layer_made_runnable_is_one(self):
+        path = private_files.write_private_file(self.root, "program", b"#!/bin/sh\n")
+        private_files.set_private(path, mode=0o755)
+        self.assertTrue(private_files.is_executable(path))
+
+    @unittest.skipIf(os.name == "nt", "Windows keeps the mode in the file's own rules, not in a bit")
+    def test_a_file_without_the_owners_execute_bit_is_not_one(self):
+        path = private_files.write_private_file(self.root, "data", b"data")
+        private_files.set_private(path, mode=0o600)
+        self.assertFalse(private_files.is_executable(path))
+
+    @unittest.skipIf(os.name == "nt", "Windows keeps the mode in the file's own rules, not in a bit")
+    def test_a_link_answers_for_the_file_it_names_as_running_it_would(self):
+        data = private_files.write_private_file(self.root, "data", b"data")
+        private_files.set_private(data, mode=0o600)
+        (self.root / "link").symlink_to("data")
+        self.assertFalse(private_files.is_executable(self.root / "link"))
+        self.assertFalse(private_files.is_executable(self.root, "link"))
+
+
 class ChangeTime(unittest.TestCase):
     """The fact a cache uses to tell the old bytes from the new ones."""
 
