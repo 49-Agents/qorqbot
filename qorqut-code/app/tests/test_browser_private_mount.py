@@ -135,6 +135,8 @@ class SupervisorRecordTest(unittest.TestCase):
         self.assertEqual(supervisor.load_meta(self.state)["managed"]["profile"], str(self.state / "profile"))
 
 
+@unittest.skipIf(os.name == "nt", "the short temporary folder answers the Unix socket address limit, which this system "
+                                       "does not have: its temporary folder is kept wherever the state folder is")
 class TemporaryDirectoryTest(unittest.TestCase):
     """Chrome aborts when its singleton socket, kept under TMPDIR, has a path longer than a Unix socket address."""
 
