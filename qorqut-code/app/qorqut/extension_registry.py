@@ -61,7 +61,7 @@ def extension_roots(paths):
 
 def current_platform() -> str:
     """This computer as the manifest's ``platforms`` names it: the system Qorqbot runs in there
-    (``extension_deps.RUNS_IN``). Windows runs Qorqbot inside WSL, so it is ``linux``."""
+    (``extension_deps.RUNS_IN``). A Windows computer answers ``windows``, whose word is ``linux`` today (WSL)."""
     from qorqut.connectors import host_platform
     return extension_deps.RUNS_IN[extension_deps.HOSTS[host_platform()]]
 
