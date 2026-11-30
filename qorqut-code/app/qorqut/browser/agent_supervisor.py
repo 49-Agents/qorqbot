@@ -128,7 +128,10 @@ def profile_flags(managed: dict) -> list[str]:
 
 def socket_fits(temporary: Path) -> bool:
     """Chrome keeps its singleton socket in a fresh folder under TMPDIR and aborts when that path exceeds a Unix socket address
-    (108 bytes on Linux, 104 on macOS)."""
+    (108 bytes on Linux, 104 on macOS). Chrome on Windows makes no such socket (its singleton is a lock file and a window),
+    so there is no address the path has to fit in."""
+    if _platform.family() == "windows":
+        return True
     return len(os.fsencode(temporary / "org.chromium.Chromium.XXXXXX/SingletonSocket")) < SOCKET_PATH_LIMIT
 
 
