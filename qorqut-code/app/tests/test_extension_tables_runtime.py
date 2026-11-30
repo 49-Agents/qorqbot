@@ -16,6 +16,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import plain
+from qorqut_system import private_files
 
 from test_extension_runtime import EXAMPLE, RuntimeCase, remove_tree
 
@@ -67,7 +68,10 @@ class TablesRuntimeCase(RuntimeCase):
     def setUp(self):
         super().setUp()
         remove_tree(self.paths.instance_root)
-        shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True)
+        # The copy is made inside a private folder: Windows gives a copied folder and file only what the folder above
+        # hands down, so the root the seed made private would otherwise come back open.
+        private_files.make_private_directory(self.paths.instance_root, parents=True)
+        shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True, dirs_exist_ok=True)
         path, modules = list(sys.path), set(sys.modules)
 
         def restore():
