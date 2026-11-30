@@ -18,7 +18,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import errno
 import os
-from pathlib import PurePosixPath
+from pathlib import PurePath
 import stat
 import time
 from uuid import uuid4
@@ -48,7 +48,7 @@ def _open_dir(name: str, parent, *, create: bool = False) -> private_files.Folde
 
 def open_directory_chain(path: str, *, create_last: bool = False):
     """Open ``path`` one component at a time from ``/``; create at most its final component."""
-    parts = PurePosixPath(path).parts
+    parts = PurePath(path).parts
     folder = private_files.open_folder("/")
     try:
         for index, part in enumerate(parts[1:], 1):
@@ -232,7 +232,7 @@ class Source:
 
     @classmethod
     def open(cls, path: str) -> "Source":
-        pure = PurePosixPath(path)
+        pure = PurePath(path)
         parent = open_directory_chain(str(pure.parent))
         try:
             info = private_files.stat_entry(parent, pure.name)
