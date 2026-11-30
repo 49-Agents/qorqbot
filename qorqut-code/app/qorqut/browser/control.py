@@ -4,7 +4,6 @@ the system layer only: a browser's supervisor imports this, and must not need th
 import json
 from urllib.request import ProxyHandler, build_opener
 
-from qorqut_system import platform as _platform
 from qorqut_system import processes as _processes
 
 
@@ -15,11 +14,9 @@ def devtools_json(port, path):
 
 
 def process_identity(pid):
-    """Boot identity and process start time prevent mistaking a reused PID for Chrome."""
-    if _platform.family() == "mac":
-        return _processes.identity(pid)
-    fields = _processes.fields(int(pid))
-    return _processes.boot_id_plain() + ":" + fields[19]
+    """Boot identity and process start time prevent mistaking a reused PID for Chrome: the layer's own identity of a
+    process, which is its boot identity joined with its start token on every system."""
+    return _processes.identity(pid)
 
 
 def owns_listener(pid, port, address=None):

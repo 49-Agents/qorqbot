@@ -240,11 +240,7 @@ def _read_json(path, limit=META_LIMIT):
 def _alive(pid, identity):
     """The exact process (boot identity + start time) is still running and not a zombie."""
     try:
-        if process_identity(pid) != identity:
-            return False
-        if _platform.family() == "mac":
-            return not _processes.is_zombie(pid) and process_identity(pid) == identity
-        return _processes.fields(pid)[0] != "Z"
+        return process_identity(pid) == identity and not _processes.is_zombie(pid)
     except (OSError, ValueError, IndexError, TypeError):
         return False
 
