@@ -1,0 +1,3 @@
+# Every file is stored and checked out with LF line endings. Windows would otherwise turn them into CRLF, and the
+# instruction and role texts are hashed and compared as the bytes they hold.
+* text=auto eol=lf
