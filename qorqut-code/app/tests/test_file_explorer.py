@@ -57,6 +57,7 @@ class DirectoryTests(unittest.TestCase):
         with patch("qorqut_system.platform.family", return_value="windows"):
             self.assertEqual(normalize_path("C:\\ops\\projects\\alpha\\plan.md", ("C:\\ops",)), "projects/alpha/plan.md")
             self.assertEqual(normalize_path("C:/ops/docs/one.md", ("C:\\ops",)), "docs/one.md")
+            self.assertEqual(normalize_path("c:\\ops\\docs\\one.md", ("C:\\ops",)), "docs/one.md")   # the drive is read without case
             with self.assertRaises(DomainError) as caught:
                 normalize_path("D:\\elsewhere\\one.md", ("C:\\ops",))
             self.assertIn("outside the operations root", caught.exception.message)

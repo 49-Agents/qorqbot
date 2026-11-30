@@ -42,6 +42,19 @@ def root_parts(root):
 _DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
 
 
+def _starts_with(names, prefix, *, fold_first):
+    """Whether ``names`` starts with ``prefix``; on Windows the drive (or server) is read without regard to case."""
+    if len(names) < len(prefix):
+        return False
+    for index, (part, expected) in enumerate(zip(names, prefix)):
+        if index == 0 and fold_first:
+            if part.casefold() != expected.casefold():
+                return False
+        elif part != expected:
+            return False
+    return True
+
+
 def _spelled_absolute(value):
     """Whether this system spells the path absolute where Unix writes "/": a drive with a root, or a UNC share.
 
@@ -81,9 +94,10 @@ def normalize_path(value, roots, *, directory=False):
         raise invalid("The file path may not contain '..'")
     if value.startswith("/") or spelled:
         names = [part for part in parts if part and part != "."]
+        fold_drive = spelled
         for root in roots:
             prefix = list(root_parts(root))
-            if names[:len(prefix)] == prefix:
+            if _starts_with(names, prefix, fold_first=fold_drive):
                 names = names[len(prefix):]
                 break
         else:
