@@ -86,6 +86,7 @@ _ERROR_HANDLE_EOF = 38                          # a read that starts at or past 
 _ERROR_ALREADY_EXISTS = 183
 _ERROR_FILE_EXISTS = 80
 _ERROR_DELETE_PENDING = 303
+_ERROR_INVALID_PARAMETER = 87
 
 # Replacing a name through a handle: ``FileRenameInfoEx`` replaces the destination even while it is open.
 _FILE_RENAME_INFO_EX = 22
@@ -766,6 +767,10 @@ def _open_by_id(folder):
         handle = kernel32.OpenFileById(volume_handle, ctypes.byref(descriptor), _FILE_READ_ATTRIBUTES,
                                        _FILE_SHARE_ALL, None, _FILE_FLAG_BACKUP_SEMANTICS)
         if handle in (None, _INVALID_HANDLE):
+            if ctypes.get_last_error() == _ERROR_INVALID_PARAMETER and not os.path.lexists(_native(folder._final)):
+                # A file number that named a removed folder no longer resolves, and the system calls that an incorrect
+                # parameter; the plain answer a caller needs is that the folder is gone.
+                raise FileNotFoundError(_ERROR_FILE_NOT_FOUND, "A private folder is no longer there", str(folder._final))
             raise _error(folder._final)
     finally:
         _close(volume_handle)
