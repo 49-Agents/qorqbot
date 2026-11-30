@@ -42,18 +42,20 @@ def remove_tree(path):
 
 
 def stop_runtime(runtime):
-    """Stop a started runtime, then close the agentic store's kept connection: the store reads its data version through
-    one, and Windows keeps the file while a handle is open."""
+    """Stop a started runtime, then close the kept data-version connection of every agentic store it holds: Windows
+    keeps the file while a handle is open, and the view's catalog keeps one of its own."""
     try:
         runtime.stop()
     finally:
-        layer = getattr(runtime, "agentic_layer", None)
-        store = getattr(getattr(layer, "_ctx", None), "store", None)
-        connection = getattr(store, "_version_conn", None)
-        if store is not None:
-            store._version_conn = None
-        if connection is not None:
-            connection.close()
+        layers = (getattr(runtime, "agentic_layer", None),
+                  getattr(getattr(runtime, "agentic_view", None), "layer", None))
+        for layer in {id(layer): layer for layer in layers if layer is not None}.values():
+            store = getattr(getattr(layer, "_ctx", None), "store", None)
+            connection = getattr(store, "_version_conn", None)
+            if store is not None:
+                store._version_conn = None
+            if connection is not None:
+                connection.close()
 
 
 # Appended to the example: its install also registers a tool on the real registry, past the view it is given.

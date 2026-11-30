@@ -18,7 +18,7 @@ from unittest import mock
 from qorqut_operations.contracts import plain
 from qorqut_system import private_files
 
-from test_extension_runtime import EXAMPLE, RuntimeCase, remove_tree
+from test_extension_runtime import EXAMPLE, RuntimeCase, remove_tree, stop_runtime
 
 TABLENOTE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "tablenote"
 
@@ -89,7 +89,7 @@ class TablesRuntimeCase(RuntimeCase):
         if before is not None:
             before(runtime)
         runtime.start()
-        self.addCleanup(runtime.stop)
+        self.addCleanup(stop_runtime, runtime)
         return runtime
 
     def place(self, folder=TABLENOTE):
