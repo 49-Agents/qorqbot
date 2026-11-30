@@ -26,7 +26,6 @@ from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import native_binding
 from qorqut.bootstrap.bridge_binding import BridgeBinding
 from qorqut.bootstrap.native_binding import MANAGED_PROBE, NativeBindingAdapter, ProcessTable, managed_host, runs_host_module
-from qorqut.bootstrap.terminal_chat import process_fields
 from qorqut.native_chat import arbiter as arbiter_module, liveness, schema, selection, store
 from qorqut.native_chat.arbiter import AgentLocks, InputArbiter, MANAGED_COMMAND, SESSION_CLOSED
 from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, RESULT_REJECTED, STATE_SUBMITTED, STATE_WAITING,
@@ -44,7 +43,7 @@ LINUX = sys.platform.startswith(("linux", "darwin"))
 
 
 def ticks(pid):
-    return process_fields(pid)[19]
+    return system_processes.start_token(pid)
 
 
 def process_name(pid):
@@ -706,10 +705,14 @@ class FakeProcesses:
     def __init__(self, table):
         self.table = table
 
-    def fields(self, pid):
-        state, parent, started, _, _ = self.table[pid]
-        values = [state, str(parent)] + ["0"] * 17 + [started]
-        return values
+    def start_token(self, pid):
+        return self.table[pid][2]
+
+    def parent_pid(self, pid):
+        return int(self.table[pid][1])
+
+    def is_zombie(self, pid):
+        return self.table[pid][0] == "Z"
 
     def comm(self, pid):
         return self.table[pid][3]
@@ -973,10 +976,9 @@ class RealProcessCase(unittest.TestCase):
     @staticmethod
     def children(pid):
         found = []
-        from qorqut import process_info
-        for number in (process_info.pids() if sys.platform == "darwin" else [int(e.name) for e in Path("/proc").iterdir() if e.name.isdigit()]):
+        for number in system_processes.pids():
             try:
-                if int(process_fields(number)[1]) == pid:
+                if system_processes.parent_pid(number) == pid:
                     found.append(number)
             except (OSError, IndexError, ValueError):
                 continue

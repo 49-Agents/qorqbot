@@ -45,6 +45,7 @@ import uuid
 from qorqut import account_state, agent_cli_launch
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks
+from qorqut_system import processes as _processes
 
 from . import account_errors
 from . import clients as table
@@ -1005,13 +1006,12 @@ class ManagedRuntime:
 
 def _descends(pid, ancestor) -> bool:
     """Whether ``ancestor`` is a proper ancestor of ``pid`` (bounded walk up the parent chain)."""
-    from qorqut.bootstrap.terminal_chat import process_fields
     if pid == ancestor:
         return False
     for _ in range(ANCESTOR_HOPS):
         try:
-            pid = int(process_fields(pid)[1])
-        except (OSError, IndexError, ValueError):
+            pid = _processes.parent_pid(pid)
+        except (OSError, ValueError):
             return False
         if pid == ancestor:
             return True
