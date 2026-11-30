@@ -221,8 +221,11 @@ def _snapshot_walk(root, *, exclude=()):
                 records.append({"path": path, "kind": "symlink", "target": target})
             elif stat.S_ISREG(info.st_mode):
                 file_path, folder = _inside(node, name)
+                # The bytes must be the file's own: Windows' C runtime translates line breaks on a descriptor opened
+                # without its binary flag, so a file with other line endings would read short and be refused below.
                 file = _open_checked(file_path, folder,
-                                     os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+                                     os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+                                     | getattr(os, "O_BINARY", 0))
                 try:
                     before = os.fstat(file)
                     if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE:
