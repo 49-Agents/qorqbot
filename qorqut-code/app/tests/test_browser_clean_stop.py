@@ -38,7 +38,7 @@ class Chrome:
 class StopChildTest(unittest.TestCase):
     def stop(self, chrome, port, request=None):
         with mock.patch.object(supervisor, "request_close", request or chrome.close), \
-                mock.patch.object(supervisor.os, "killpg", side_effect=ProcessLookupError) as group:
+                mock.patch.object(supervisor._processes, "kill_process_group", side_effect=ProcessLookupError) as group:
             supervisor.stop_child(chrome, port)
         self.assertEqual(group.call_args.args[0], chrome.pid)                       # only its own process group is cleared
 

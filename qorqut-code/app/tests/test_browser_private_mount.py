@@ -93,7 +93,8 @@ class SupervisorRecordTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.state = Path(os.path.realpath(temporary.name)) / AGENT
         self.state.mkdir(mode=0o700)
-        self.recorded = Path("/srv/app/agent-browsers") / AGENT
+        # The manager's view of the same agent's directory, which is a bind mount on Linux and another absolute path here.
+        self.recorded = Path(tempfile.gettempdir()).resolve() / "recorded-elsewhere" / AGENT
 
     def write(self, profile):
         (self.state / "meta.json").write_text(json.dumps({
@@ -145,7 +146,7 @@ class TemporaryDirectoryTest(unittest.TestCase):
 
     def environment(self, state, short):
         with mock.patch.object(supervisor.tempfile, "gettempdir", return_value=str(short)), \
-                mock.patch.object(supervisor.os, "getuid", return_value=2 ** 31 - 7):       # no /run/user directory for it
+                mock.patch.object(supervisor._private_files, "user_key", return_value=str(2 ** 31 - 7)):   # no runtime folder for it
             return supervisor.chrome_environment(state)
 
     def test_a_shallow_state_directory_keeps_its_own_temporary_folder(self):
