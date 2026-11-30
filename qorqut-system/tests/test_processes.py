@@ -482,6 +482,122 @@ class WindowsLimits(unittest.TestCase):
         process.wait()
 
 
+class BoundedConversation(unittest.TestCase):
+    """A program is talked to over its pipes, bounded in time and in the bytes it may answer.
+
+    The programs here read and write bytes, so a system that translates text lines in its standard streams does not
+    change the answer the conversation compares with."""
+
+    ECHO = [PYTHON, "-c", "import sys\nfor line in sys.stdin.buffer:\n"
+                          "    sys.stdout.buffer.write(b'got ' + line)\n"
+                          "    sys.stdout.buffer.flush()\n"]
+
+    def test_the_caller_sends_and_reads_each_answer_in_turn(self):
+        with processes.converse(self.ECHO, timeout=20) as talk:
+            talk.send(b"hello\n")
+            talk.expect(b"got hello")
+            talk.send(b"again\n")
+            talk.expect(b"got again")
+            talk.finish()
+
+    def test_an_answer_that_is_not_the_one_expected_is_refused(self):
+        with processes.converse(self.ECHO, timeout=20) as talk:
+            talk.send(b"hello\n")
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"other")
+        self.assertEqual(caught.exception.reason, "acknowledgement")
+
+    def test_a_program_that_never_answers_runs_out_of_time(self):
+        quiet = [PYTHON, "-c", "import time; time.sleep(30)"]
+        with processes.converse(quiet, timeout=0.5) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "timeout")
+
+    def test_a_program_that_answers_past_the_bound_is_refused(self):
+        noisy = [PYTHON, "-c", "import sys\nfor _ in range(1000):\n"
+                               "    sys.stdout.buffer.write(b'x' * 1000)\n"
+                               "    sys.stdout.buffer.flush()\n"]
+        with processes.converse(noisy, timeout=20, output_bound=4096) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "bound")
+
+    def test_a_program_that_ends_before_its_answer_is_refused(self):
+        empty = [PYTHON, "-c", "import sys; sys.exit(0)"]
+        with processes.converse(empty, timeout=20) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "ended")
+
+    def test_a_program_that_ends_dirty_is_refused(self):
+        failing = [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'junk\\n'); "
+                                 "sys.stdout.buffer.flush(); sys.exit(3)"]
+        with processes.converse(failing, timeout=20) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.finish()
+        self.assertEqual(caught.exception.reason, "dirty")
+
+    def test_the_callers_abort_word_reaches_a_program_that_is_still_running(self):
+        abortable = [PYTHON, "-c", "import sys\nfor line in sys.stdin.buffer:\n"
+                                   "    if line.strip() == b'stop':\n"
+                                   "        sys.stdout.buffer.write(b'stopped\\n')\n"
+                                   "        sys.stdout.buffer.flush()\n"
+                                   "        sys.exit(9)\n"]
+        with processes.converse(abortable, timeout=20) as talk:
+            talk.abort(b"stop\n")
+            talk.expect(b"stopped")
+            with self.assertRaises(PipeExchange) as caught:
+                talk.finish()
+        self.assertEqual(caught.exception.reason, "dirty")
+
+    def test_a_send_larger_than_the_pipe_is_drained_while_it_waits(self):
+        script = ("import sys, time\n"
+                  "sys.stdout.buffer.write(b'ready\\n')\n"
+                  "sys.stdout.buffer.flush()\n"
+                  "time.sleep(0.2)\n"
+                  "seen = 0\n"
+                  "for line in sys.stdin.buffer:\n"
+                  "    seen += len(line)\n"
+                  "    if seen >= 262144:\n"
+                  "        break\n"
+                  "sys.stdout.buffer.write(b'got %d\\n' % seen)\n"
+                  "sys.stdout.buffer.flush()\n")
+        with processes.converse([PYTHON, "-c", script], timeout=20) as talk:
+            talk.expect(b"ready")
+            line = b"x" * 1023 + b"\n"
+            talk.send(line * 256)
+            talk.expect(b"got 262144")
+            talk.finish()
+
+    def test_a_program_that_is_given_up_on_gets_time_to_end_by_itself(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        marker = root / "marker"
+        script = ("import sys, time\n"
+                  "rest = sys.stdin.buffer.read()\n"
+                  "time.sleep(0.3)\n"
+                  "open(sys.argv[1], 'wb').write(b'ended')\n")
+        talk = processes.converse([PYTHON, "-c", script, str(marker)], timeout=20)
+        try:
+            talk.abort(b"abort\n")
+        finally:
+            talk.close()
+        self.assertTrue(marker.exists(), "the program was killed before it could end by itself")
+
+    def test_a_line_that_arrives_after_the_deadline_is_refused(self):
+        late = [PYTHON, "-c", "import sys, time\ntime.sleep(0.4)\n"
+                              "sys.stdout.buffer.write(b'late\\n')\n"
+                              "sys.stdout.buffer.flush()\n"]
+        with processes.converse(late, timeout=0.2) as talk:
+            started = time.monotonic()
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"late")
+            elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(elapsed, 0.35, "the wait did not refuse at the deadline")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -536,110 +652,3 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class BoundedConversation(unittest.TestCase):
-    """A program is talked to over its pipes, bounded in time and in the bytes it may answer."""
-
-    ECHO = [PYTHON, "-c", "import sys\nfor line in sys.stdin:\n    sys.stdout.write('got ' + line)\n"
-                          "    sys.stdout.flush()\n"]
-
-    def test_the_caller_sends_and_reads_each_answer_in_turn(self):
-        with processes.converse(self.ECHO, timeout=20) as talk:
-            talk.send(b"hello\n")
-            talk.expect(b"got hello")
-            talk.send(b"again\n")
-            talk.expect(b"got again")
-            talk.finish()
-
-    def test_an_answer_that_is_not_the_one_expected_is_refused(self):
-        with processes.converse(self.ECHO, timeout=20) as talk:
-            talk.send(b"hello\n")
-            with self.assertRaises(PipeExchange) as caught:
-                talk.expect(b"other")
-        self.assertEqual(caught.exception.reason, "acknowledgement")
-
-    def test_a_program_that_never_answers_runs_out_of_time(self):
-        quiet = [PYTHON, "-c", "import time; time.sleep(30)"]
-        with processes.converse(quiet, timeout=0.5) as talk:
-            with self.assertRaises(PipeExchange) as caught:
-                talk.expect(b"never")
-        self.assertEqual(caught.exception.reason, "timeout")
-
-    def test_a_program_that_answers_past_the_bound_is_refused(self):
-        noisy = [PYTHON, "-c", "import sys\nfor _ in range(1000):\n    sys.stdout.write('x' * 1000)\n"
-                               "    sys.stdout.flush()\n"]
-        with processes.converse(noisy, timeout=20, output_bound=4096) as talk:
-            with self.assertRaises(PipeExchange) as caught:
-                talk.expect(b"never")
-        self.assertEqual(caught.exception.reason, "bound")
-
-    def test_a_program_that_ends_before_its_answer_is_refused(self):
-        empty = [PYTHON, "-c", "import sys; sys.exit(0)"]
-        with processes.converse(empty, timeout=20) as talk:
-            with self.assertRaises(PipeExchange) as caught:
-                talk.expect(b"never")
-        self.assertEqual(caught.exception.reason, "ended")
-
-    def test_a_program_that_ends_dirty_is_refused(self):
-        failing = [PYTHON, "-c", "import sys; sys.stdout.write('junk\\n'); sys.stdout.flush(); sys.exit(3)"]
-        with processes.converse(failing, timeout=20) as talk:
-            with self.assertRaises(PipeExchange) as caught:
-                talk.finish()
-        self.assertEqual(caught.exception.reason, "dirty")
-
-    def test_the_callers_abort_word_reaches_a_program_that_is_still_running(self):
-        abortable = [PYTHON, "-c", "import sys\nfor line in sys.stdin:\n"
-                                   "    if line.strip() == 'stop':\n"
-                                   "        sys.stdout.write('stopped\\n')\n"
-                                   "        sys.stdout.flush()\n"
-                                   "        sys.exit(9)\n"]
-        with processes.converse(abortable, timeout=20) as talk:
-            talk.abort(b"stop\n")
-            talk.expect(b"stopped")
-            with self.assertRaises(PipeExchange) as caught:
-                talk.finish()
-        self.assertEqual(caught.exception.reason, "dirty")
-
-    def test_a_send_larger_than_the_pipe_is_drained_while_it_waits(self):
-        script = ("import sys, time\n"
-                  "sys.stdout.write('ready\\n')\n"
-                  "sys.stdout.flush()\n"
-                  "time.sleep(0.2)\n"
-                  "seen = 0\n"
-                  "for line in sys.stdin:\n"
-                  "    seen += len(line)\n"
-                  "    if seen >= 262144:\n"
-                  "        break\n"
-                  "sys.stdout.write('got %d\\n' % seen)\n"
-                  "sys.stdout.flush()\n")
-        with processes.converse([PYTHON, "-c", script], timeout=20) as talk:
-            talk.expect(b"ready")
-            line = b"x" * 1023 + b"\n"
-            talk.send(line * 256)
-            talk.expect(b"got 262144")
-            talk.finish()
-
-    def test_a_program_that_is_given_up_on_gets_time_to_end_by_itself(self):
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root, True)
-        marker = root / "marker"
-        script = ("import sys, time\n"
-                  "rest = sys.stdin.read()\n"
-                  "time.sleep(0.3)\n"
-                  "open(sys.argv[1], 'w').write('ended')\n")
-        talk = processes.converse([PYTHON, "-c", script, str(marker)], timeout=20)
-        try:
-            talk.abort(b"abort\n")
-        finally:
-            talk.close()
-        self.assertTrue(marker.exists(), "the program was killed before it could end by itself")
-
-    def test_a_line_that_arrives_after_the_deadline_is_refused(self):
-        late = [PYTHON, "-c", "import sys, time\ntime.sleep(0.4)\nsys.stdout.write('late\\n')\n"
-                              "sys.stdout.flush()\n"]
-        with processes.converse(late, timeout=0.2) as talk:
-            started = time.monotonic()
-            with self.assertRaises(PipeExchange) as caught:
-                talk.expect(b"late")
-            elapsed = time.monotonic() - started
-        self.assertEqual(caught.exception.reason, "timeout")
-        self.assertLess(elapsed, 0.35, "the wait did not refuse at the deadline")
