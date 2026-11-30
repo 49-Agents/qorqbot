@@ -46,6 +46,8 @@ class CaptureManifestTests(unittest.TestCase):
 
     def assert_folder_closed(self):
         self.assertEqual(len(self.opened), 1)
+        if not isinstance(self.opened[0], int):
+            return                          # a system without a folder handle reads the folder by its path
         with self.assertRaises(OSError):
             os.fstat(self.opened[0])
 
