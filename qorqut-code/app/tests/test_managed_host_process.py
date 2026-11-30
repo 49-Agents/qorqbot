@@ -122,7 +122,20 @@ class SubprocessHostTest(ManagedTestCase):
         changes.setdefault("driver", "test_managed_host:FakeSession")
         changes.setdefault("idle_seconds", 0)
         changes.setdefault("env", {})["FAKE_SECRET"] = "SECRET-VALUE-0451"
-        return launcher.start_host(self.state, self.spec(**changes), launcher=self.launcher, timeout=20)
+        try:
+            return launcher.start_host(self.state, self.spec(**changes), launcher=self.launcher, timeout=20)
+        except launcher.LaunchError as error:
+            # The host's own output is the only place its traceback is: the launcher redirects it into the state directory,
+            # and a start that failed carries nothing else of it.
+            error.add_note("the host's log, last lines:\n" + self.host_log())
+            raise
+
+    def host_log(self, lines=40):
+        try:
+            written = (self.state / layout.LOG_FILE).read_text(errors="replace")
+        except OSError as problem:
+            return "no host log could be read: " + type(problem).__name__
+        return "\n".join(written.splitlines()[-lines:]) or "the host wrote nothing"
 
     def test_a_host_survives_its_clients_death_and_a_fresh_client_finds_verifies_and_drives_it(self):
         verified = self.start()
