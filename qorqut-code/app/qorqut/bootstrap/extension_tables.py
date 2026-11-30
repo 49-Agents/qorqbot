@@ -28,7 +28,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import uuid
 
 from qorqut_operations.contracts import DomainError
@@ -245,7 +244,7 @@ def declared(folder, *, others=()) -> tuple[dict | None, str | None]:
     if not sys.executable:
         return failed("no_interpreter", NOT_LOADED.format(NO_INTERPRETER))
     try:
-        with tempfile.TemporaryDirectory(prefix="qorqbot-tables-") as private:
+        with private_files.temporary_folder(prefix="qorqbot-tables-") as private:
             answer_path = Path(private) / "answer.json"
             child = subprocess.Popen(
                 [sys.executable, "-I", "-B", "-c", _CHILD, json.dumps(sys.path), str(folder), json.dumps(list(others)),

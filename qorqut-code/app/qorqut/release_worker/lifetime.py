@@ -3,7 +3,6 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import tempfile
 import socket
 
 from qorqut_system import locks as _locks
@@ -18,7 +17,7 @@ def atomic_json(path, value):
     while not directory.exists():
         missing.append(directory);directory=directory.parent
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    fd, temporary = _private_files.make_temporary_file(folder=path.parent, prefix=".write-")
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump(value, stream, sort_keys=True)

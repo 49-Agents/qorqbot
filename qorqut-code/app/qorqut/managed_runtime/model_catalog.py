@@ -22,10 +22,10 @@ import json
 import os
 import select
 import subprocess
-import tempfile
 import threading
 import time
 
+from qorqut_system import private_files
 from qorqut_system import processes as _processes
 
 CLAUDE, CODEX = "claude", "codex"
@@ -211,7 +211,7 @@ def _ask(client):
     path = (found or {}).get("path")
     if not path:
         return None
-    with tempfile.TemporaryDirectory(prefix="qorqbot-models-") as cwd:
+    with private_files.temporary_folder(prefix="qorqbot-models-") as cwd:
         if client == CLAUDE:
             models, current = _ask_claude(path, env, cwd)
         else:

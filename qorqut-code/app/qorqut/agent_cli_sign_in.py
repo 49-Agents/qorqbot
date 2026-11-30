@@ -42,7 +42,6 @@ import queue
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import unicodedata
@@ -607,7 +606,7 @@ def start_sign_in(provider, *, opener=None, environ=None, method=None, run=subpr
             # is a pipe that carries one thing: the code the sign-in page shows, which the owner pastes into Settings
             # (``submit_code``), for a computer that has no browser to receive it. A browser the CLI starts may inherit that
             # pipe's read end; it never writes to it.
-            output = tempfile.TemporaryFile()
+            output = _private_files.temporary_file()
             try:
                 pending.process = _popen([found["path"], "auth", "login", "--claudeai"], stdin=subprocess.PIPE,
                                          stdout=output, stderr=subprocess.STDOUT, env=env, cwd=cwd)

@@ -23,7 +23,6 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
 from typing import Protocol
 from uuid import UUID
 
@@ -221,7 +220,7 @@ class _Restic:
         if json_output:
             command.append("--json")
         command.extend(arguments)
-        cache = Path(tempfile.mkdtemp(prefix=".restic-cache-"))
+        cache = Path(private_files.make_temporary_folder(prefix=".restic-cache-"))
         try:
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", check=False,
@@ -585,7 +584,7 @@ class FullRecoveryStore:
         snapshot = self._snapshot(generation_id)
         self.restic.verify()
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        raw = Path(tempfile.mkdtemp(prefix=".full-recovery-", dir=destination.parent))
+        raw = Path(private_files.make_temporary_folder(folder=destination.parent, prefix=".full-recovery-"))
         try:
             self.restic.restore(snapshot["short_id"], raw)
             raw_root = self._raw_path(raw, self.root)

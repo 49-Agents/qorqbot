@@ -6,7 +6,6 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import tempfile
 
 from qorqut_system import private_files
 
@@ -48,7 +47,7 @@ def prepare(paths, intent, directory):
     runner = layout_git._runner(paths.agentic_root, directory)
     layout_git._reject_filters(runner)
     original, entries, expected = _project(intent)
-    with tempfile.TemporaryDirectory(prefix='.managed-index-', dir=directory) as temp:
+    with private_files.temporary_folder(folder=directory, prefix='.managed-index-') as temp:
         index = Path(temp) / 'index'
         fd = private_files.create_file(temp, 'index')
         with os.fdopen(fd, 'wb') as stream:

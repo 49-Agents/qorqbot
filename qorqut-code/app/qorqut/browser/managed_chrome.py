@@ -35,7 +35,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import urllib.request
 import zipfile
@@ -416,7 +415,7 @@ def install(root, platform, download=fetch):
     try:
         for leftover in root.glob(STAGING + "*"):           # the install lock is held: these belong to nobody
             shutil.rmtree(leftover, ignore_errors=True)
-        work = Path(tempfile.mkdtemp(prefix=STAGING, dir=root))
+        work = Path(_private_files.make_temporary_folder(folder=root, prefix=STAGING))
     except OSError as error:
         raise DomainError("chrome_install_failed", _bound(f"Could not prepare the Chrome folder: {error}")) from None
     try:
@@ -733,7 +732,7 @@ def main(argv=None):
     if len(arguments) != 2 or arguments[0] != "hashes" or not re.fullmatch(r"\d+(\.\d+){3}", arguments[1]):
         print("usage: python -m qorqut.browser.managed_chrome hashes <version>", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory() as folder:
+    with _private_files.temporary_folder() as folder:
         for platform in ARCHIVES:
             archive = Path(folder) / (platform + ".zip")
             digest = fetch(ARCHIVE_URL.format(version=arguments[1], platform=platform), archive)

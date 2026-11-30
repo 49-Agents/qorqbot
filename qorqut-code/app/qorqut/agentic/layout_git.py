@@ -13,7 +13,6 @@ from pathlib import Path
 import re
 import stat
 import struct
-import tempfile
 import time
 
 from qorqut_agentic.changes import normalize_attribution
@@ -207,7 +206,7 @@ def _unrelated_index_view(git, index):
 def _make_candidates(git, directory, intent, journal, authored):
     raw = base64.b64decode(intent['index']['content_base64'], validate=True)
     original = _index_entries(raw)
-    with tempfile.TemporaryDirectory(prefix='.git-layout-', dir=directory) as temporary:
+    with private_files.temporary_folder(folder=directory, prefix='.git-layout-') as temporary:
         temp = Path(temporary)
         tree_index = temp / 'tree-index'
         live_index = temp / 'live-index'

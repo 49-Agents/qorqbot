@@ -269,7 +269,7 @@ class RememberedProofTests(Chain):
         self.assertRegex(managed_verified.code_identity(), r'\A[0-9a-f]{64}\Z')
 
     def test_cache_write_failure_does_not_fail_the_check(self):
-        with mock.patch.object(managed_verified.tempfile, 'mkstemp', side_effect=OSError('disk full')):
+        with mock.patch.object(private_files, 'make_temporary_file', side_effect=OSError('disk full')):
             self.assertEqual(self.verify(), set(self.digests))
         self.assertEqual(managed_verified.load(self.paths), {})
 

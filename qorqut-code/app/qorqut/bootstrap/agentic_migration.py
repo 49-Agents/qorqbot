@@ -41,7 +41,6 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-import tempfile
 import time
 
 from qorqut_operations.contracts import DomainError, canonical_hash
@@ -531,7 +530,7 @@ def _recorded_tables(paths: InstancePaths, *, untouched=False):
             raise DomainError("invalid_database", "The existing Operations database cannot be read") from exc
         finally:
             connection.close()
-    with tempfile.TemporaryDirectory(prefix=".extension-tables-", dir=database.parent) as folder:
+    with private_files.temporary_folder(folder=database.parent, prefix=".extension-tables-") as folder:
         copy = Path(folder) / database.name
         shutil.copyfile(database, copy)
         wal = Path(str(database) + "-wal")
@@ -650,7 +649,7 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
     require_private_directory(destination.parent)
     if os.path.lexists(destination):
         raise DomainError("backup_exists", "The backup destination already exists; a backup is never replaced")
-    descriptor, name = tempfile.mkstemp(prefix=BACKUP_PREFIX, suffix=".sqlite3", dir=str(destination.parent))
+    descriptor, name = private_files.make_temporary_file(folder=str(destination.parent), prefix=BACKUP_PREFIX, suffix=".sqlite3")
     os.close(descriptor)
     temporary = Path(name)
     started = time.monotonic()

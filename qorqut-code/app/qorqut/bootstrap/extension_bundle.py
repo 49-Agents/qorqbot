@@ -28,8 +28,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
 import tarfile
-import tempfile
 import zipfile
+
+from qorqut_system import private_files
 
 LIMIT = 1024 ** 3
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
@@ -352,7 +353,8 @@ def check_bundle(archive):
 
     # Unpacked beside the archive, not in the system temporary folder: on macOS that is under /var, a symlink to
     # /private/var, and a bundle is unpacked only on a path without links.
-    with tempfile.TemporaryDirectory(prefix='.extension-bundle-', dir=Path(archive).absolute().parent) as temporary:
+    with private_files.temporary_folder(folder=Path(archive).absolute().parent,
+                                        prefix='.extension-bundle-') as temporary:
         try:
             value = unpack(archive, temporary)
         except (OSError, ValueError, tarfile.TarError) as error:
