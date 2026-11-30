@@ -106,9 +106,7 @@
       "platform_check": 1
     },
     "qorqut-code/extensions/whatsapp/qorqut_whatsapp/client.py": {
-      "local_socket": 1,
-      "owner_check": 2,
-      "permission_bits": 1
+      "local_socket": 1
     },
     "qorqut-code/extensions/whatsapp/qorqut_whatsapp/receiver.py": {
       "process_control": 1,
