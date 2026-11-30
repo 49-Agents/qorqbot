@@ -14,7 +14,6 @@ import tempfile
 import unittest
 
 from qorqut_system import identity, private_files
-from qorqut_system.errors import PrivateFileError
 
 import windows_helpers as helpers
 
@@ -45,10 +44,18 @@ class ParentVolume(unittest.TestCase):
         self.addCleanup(through_link.close)
         self.assertEqual(identity.fd_parent_volume(through_link), os.stat(self.parent).st_dev)
 
-    def test_a_folder_replaced_after_it_was_opened_is_refused(self):
+    def test_a_folder_whose_name_now_holds_another_folder_answers_that_place(self):
+        # Where the folder is now is what answers, as ``..`` through an open descriptor does on Unix: another folder
+        # at the same name is another place, and the caller's identity comparison is what notices, not this call.
         self.folder.path.rename(self.parent / "moved")
         (self.parent / "store").mkdir()
-        with self.assertRaises(PrivateFileError):
+        self.assertEqual(identity.fd_parent_volume(self.folder), os.stat(self.parent).st_dev)
+
+    def test_a_folder_deleted_after_it_was_opened_is_refused(self):
+        # Unix answers through the descriptor it still holds; Windows has only the path, which is gone: the one
+        # difference this operation has on this system, and it is a refusal, not a wrong answer.
+        self.folder.path.rmdir()
+        with self.assertRaises(FileNotFoundError):
             identity.fd_parent_volume(self.folder)
 
 

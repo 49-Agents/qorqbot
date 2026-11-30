@@ -450,7 +450,11 @@ def _folder_path(folder, name=None):
 
 
 def _open_folder(folder, name=None, *, follow_link=False):
-    """Open a folder by handle and refuse a link or a junction where the folder belongs."""
+    """Open a folder by handle and refuse a link or a junction where the folder belongs.
+
+    A link where a folder belongs, and a file where one belongs, are refused with what the Unix call answers for the same
+    case: ``ELOOP`` for the link, ``ENOTDIR`` for the file. A caller that handles ``OSError`` there needs no second
+    handler for this system."""
     kernel32, _ = _api()
     path = _folder_path(folder, name)
     flags = _FILE_FLAG_BACKUP_SEMANTICS
@@ -463,9 +467,9 @@ def _open_folder(folder, name=None, *, follow_link=False):
     try:
         volume, number, attributes = _handle_index(handle)
         if not follow_link and attributes & REPARSE_POINT:
-            raise _refuse("A private directory must be a real directory, not a symlink")
+            raise OSError(errno.ELOOP, "A private directory must be a real directory, not a symlink", str(path))
         if not attributes & FILE_ATTRIBUTE_DIRECTORY:
-            raise FileNotFoundError(20, "Not a directory", str(path))
+            raise NotADirectoryError(errno.ENOTDIR, "A private folder is not a folder", str(path))
         return handle, _handle_path(handle), (volume, number)
     except BaseException:
         _close(handle)
@@ -686,10 +690,11 @@ def _open_entry(folder, name, *, access, disposition):
     """Open a name in a verified folder, refusing a link and refusing a name the file system rewrote."""
     name = _checked_name(name)
     _verified(folder)
-    handle = _open_handle(_folder_path(folder, name), access=access, disposition=disposition)
+    path = _folder_path(folder, name)
+    handle = _open_handle(path, access=access, disposition=disposition)
     try:
         if _handle_index(handle)[2] & REPARSE_POINT:
-            raise _refuse("A private file must be a real file, not a symlink")
+            raise OSError(errno.ELOOP, "A private file must be a real file, not a symlink", str(path))
         final = _handle_path(handle)
         if not _inside_folder(folder, name, final):
             raise _refuse("The file that was opened is not the file that was asked for")
@@ -736,16 +741,15 @@ def _folder_parent_volume(folder):
     """The live volume of the folder's parent, read from the path the folder's own handle reports now.
 
     The path a ``Folder`` was opened with may be a link's path, or a spelling that no longer matches, so the parent is
-    taken from the final path of a fresh handle, as ``..`` read through an open descriptor is on Unix. A folder at a
-    root has no other folder above it, so it answers its own volume, which is what ``..`` gives there too."""
+    taken from the final path of a fresh handle, as ``..`` read through an open descriptor is on Unix: where the folder
+    is now is what answers, so a folder that moved gives its new parent and one whose name now holds another folder
+    answers that place's parent. A folder at a root has no other folder above it, so it answers its own volume, which is
+    what ``..`` gives there too. A folder that was deleted after it was opened has no path to open here, while Unix still
+    answers through the descriptor; that refusal is the one difference this operation has on this system."""
     if not isinstance(folder, Folder):
         raise _refuse("An operation inside a folder needs the folder that was opened")
-    handle, final, index = _open_folder(folder, follow_link=folder._follow_link)
-    try:
-        if not _same(final, folder._final) or index != folder._index:
-            raise _refuse("The folder was replaced while it was open")
-    finally:
-        _close(handle)
+    handle, final, _index = _open_folder(folder, follow_link=folder._follow_link)
+    _close(handle)
     return os.stat(_native(os.path.dirname(final) or final)).st_dev
 
 
@@ -943,7 +947,7 @@ def ensure_entry(folder, name, *, mode=FILE_MODE):
     except FileNotFoundError:
         info = None
     if info is not None and getattr(info, "st_file_attributes", 0) & REPARSE_POINT:
-        raise _refuse("A private file must be a real file, not a symlink")
+        raise OSError(errno.ELOOP, "A private file must be a real file, not a symlink", str(path))
     handle = _open_handle(path, access=_GENERIC_READ | _GENERIC_WRITE, disposition=_OPEN_ALWAYS)
     try:
         final = _handle_path(handle)
