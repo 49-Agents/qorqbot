@@ -313,6 +313,8 @@ const attentionQueue=(()=>{
     }
     notifyCalendar();
     paintSelection();
+    // The first Signoff after a first walkthrough gets the walkthrough's pointer once; onboarding decides whether it is due.
+    if(signoffs.length && typeof onboarding!=='undefined')onboarding.signoffHint();
   }
   async function loadSignoffs(){
     signoffsLoading=true;
