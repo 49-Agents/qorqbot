@@ -50,7 +50,7 @@ class QorqbotGuideTest(unittest.TestCase):
         self.assertIn("no Connect button, because set-up is Ordubashy's job", flat)
         self.assertIn("Ask Ordubashy to set it up: he asks the owner once for approval", flat)
         # Drive is not part of the Google connection yet: it stays on the browser path.
-        self.assertIn("Google Drive, Notion and Slack are used through the agent browser", flat)
+        self.assertIn("Google Drive and Notion are used through the agent browser", flat)
         for stale in ("It cannot be connected from Settings",
                       "`qorqbot calendar-connect` with the owner's own Google Cloud OAuth desktop client",
                       "It shows events only once Google Calendar is connected"):
