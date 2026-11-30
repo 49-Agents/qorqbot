@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from qorqut_system import processes
 from qorqut_system.errors import UnsupportedSystem
@@ -189,6 +190,27 @@ class AnotherProcess(Started):
             self.assertEqual(os.path.normcase(str(processes.cwd(process.pid))), os.path.normcase(str(self.root)))
             self.assertEqual(processes.cmdline(process.pid)[-1], "marker-value")
             self.assertIn("QORQUT_FOLDER_ROOT", processes.environ(process.pid))
+
+    def test_a_read_of_a_block_still_being_written_is_taken_again(self):
+        # A process that has just started, or a runtime rewriting its own block (the MSYS one rewrites its current
+        # folder), answers a read with ERROR_PARTIAL_COPY (299) while it changes. The whole read is taken again from the
+        # process's own structure, so a read that fails once answers.
+        from qorqut_system import processes_windows     # this half needs the system it is written for
+        process = self.child_here()
+        answered = processes_windows._read_remote
+        failed = []
+
+        def partial_copy_once(handle, address, size):
+            if not failed:
+                failed.append(address)
+                raise OSError(299, "Only part of a ReadProcessMemory request was completed")
+            return answered(handle, address, size)
+
+        with mock.patch.object(processes_windows, "_read_remote", partial_copy_once):
+            self.assertEqual(os.path.normcase(str(processes.cwd(process.pid))), os.path.normcase(str(self.root)))
+            self.assertEqual(processes.cmdline(process.pid)[-1], "marker-value")
+            self.assertIn("QORQUT_FOLDER_ROOT", processes.environ(process.pid))
+        self.assertEqual(len(failed), 1)
 
     def test_the_command_line_of_another_process_is_read(self):
         process = self.child_here()

@@ -368,6 +368,29 @@ def _parameters(handle):
     return _pointer(handle, basic.PebBaseAddress + _PEB_PARAMETERS)
 
 
+# A block that is still being written -- a process just started, or a runtime that rewrites its own -- answers a read of
+# the half-written part with "only part of a ReadProcessMemory request was completed" (ERROR_PARTIAL_COPY, 299).
+_ERROR_PARTIAL_COPY = 299
+_READ_ATTEMPTS = 5
+_READ_PAUSE = 0.02
+
+
+def _from_the_block(handle, read):
+    """One of a process's own texts, read again from the block while the block is still being written.
+
+    A process that has just started can be found with its block half-written, and a runtime that rewrites its own block
+    at start (the MSYS one rewrites its current folder) can be caught in the middle of it. The whole read is taken again
+    from the process's own structure, not only the piece that failed, with a short pause between attempts. A read that
+    keeps failing is raised as it is, and a process that has ended stays a missing one where the handle says so."""
+    for attempt in range(_READ_ATTEMPTS):
+        try:
+            return read(_parameters(handle))
+        except OSError as error:
+            if error.errno != _ERROR_PARTIAL_COPY or attempt == _READ_ATTEMPTS - 1:
+                raise
+            time.sleep(_READ_PAUSE)
+
+
 def _normalized(handle, base):
     """Whether the process has converted its block: read before the text it is asked for, every time."""
     return bool(int.from_bytes(_read_remote(handle, base + _PARAMETERS_FLAGS, 4), "little") & _PARAMETERS_NORMALIZED)
@@ -458,7 +481,7 @@ def cmdline_parts(pid):
     """The command line of another process, one argument at a time."""
     handle = _open_for_reading(pid)
     try:
-        return _command_line_words(_unicode_string(handle, _parameters(handle), _COMMAND_LINE))
+        return _command_line_words(_from_the_block(handle, lambda base: _unicode_string(handle, base, _COMMAND_LINE)))
     finally:
         kernel32.CloseHandle(handle)
 
@@ -475,7 +498,7 @@ def cwd(pid):
     """The current folder of another process."""
     handle = _open_for_reading(pid)
     try:
-        text = _unicode_string(handle, _parameters(handle), _CURRENT_DIRECTORY)
+        text = _from_the_block(handle, lambda base: _unicode_string(handle, base, _CURRENT_DIRECTORY))
     finally:
         kernel32.CloseHandle(handle)
     if text.startswith("\\??\\"):
@@ -496,7 +519,7 @@ def environ_strict(pid):
 def _environment_of(pid, *, strict):
     handle = _open_for_reading(pid)
     try:
-        entries = _environment_entries(handle, _parameters(handle), strict=strict)
+        entries = _from_the_block(handle, lambda base: _environment_entries(handle, base, strict=strict))
     finally:
         kernel32.CloseHandle(handle)
     return dict(entry.split("=", 1) for entry in entries if "=" in entry)
