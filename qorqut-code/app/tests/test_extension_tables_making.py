@@ -27,6 +27,7 @@ from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.specs import TableSpec
 
 from test_extension_tables import ROW, SIMPLE, SIMPLE_INDEX
+import windows_access
 
 ITEMS = StorageContribution("tablenote", {"tablenote_items": TableSpec(("id",))}, schema=(SIMPLE,))
 WITH_INDEX = StorageContribution("tablenote", {"tablenote_items": TableSpec(("id",))}, schema=(SIMPLE, SIMPLE_INDEX))
@@ -321,13 +322,8 @@ class MakingFaultsTest(PlainStoreCase):
         folder = self.paths.instance_root / making.BACKUPS
         private_files.make_private_directory(folder)
         if os.name == "nt":
-            import windows_access
             self.addCleanup(private_files.make_private_directory, folder)
-            # What 0o500 withholds from a folder: adding a file or a folder to it and removing one from it (0x46). The
-            # refusal comes first, because the system reads the rules in order and stops once everything asked for is
-            # granted; it names the folder alone, so the files in it keep the rules they have.
-            user = windows_access.user_sid()
-            windows_access.set_access(folder, "D:P(D;;0x46;;;" + user + ")(A;OICI;FA;;;" + user + ")")
+            windows_access.deny_adding_files(folder)          # what 0o500 withholds from a folder, as a rule
         else:
             folder.chmod(0o500)
             self.addCleanup(folder.chmod, 0o700)
@@ -336,7 +332,8 @@ class MakingFaultsTest(PlainStoreCase):
         with self.assertLogs("qorqut.bootstrap.extension_tables", "WARNING") as logged:
             refused = making.make(self.paths, NO_EXTENSIONS, due)
         self.assertEqual(refused, {"tablenote": "Its tables were not made, because the copy of the database that is "
-                                                "made first could not be written."})
+                                                "made first could not be written."},
+                         windows_access.why_writing_allowed(folder) + f"; copies: {self.copies()}")
         self.assertIn("code=os_error error=PermissionError", logged.output[-1])
         self.assertEqual(objects(self.paths.database), before)
 

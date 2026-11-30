@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
+import stat
 import sys
+
+from qorqut_system import private_files
 
 WINDOWS = sys.platform == "win32"
 
 DACL_SECURITY_INFORMATION = 0x00000004
 SDDL_REVISION_1 = 1
+# Add a file or a folder, and remove one: what a 0500 folder withholds from its owner.
+ADDING_FILES = "0x46"
 EVERYONE_SID = "S-1-1-0"
 TOKEN_QUERY = 0x0008
 TOKEN_USER_CLASS = 1
@@ -85,6 +91,43 @@ def set_access(path, sddl):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel32.LocalFree(descriptor)
+
+
+def deny_adding_files(path):
+    """The rule a 0500 folder has on Unix, written as Windows reads it: this user may not add a file or folder to it.
+
+    The refusal comes first, because the system reads the rules in order and stops once everything asked for is granted;
+    it names the folder alone, so the files in it keep the rules they have.
+    """
+    set_access(path, "D:P(D;;" + ADDING_FILES + ";;;" + user_sid() + ")(A;OICI;FA;;;" + user_sid() + ")")
+
+
+def access_text(path):
+    """A file's own access rules as text, read through the layer the product reads them with."""
+    security = private_files.stat_folder(path)._security
+    if not security:
+        return "its rules could not be read"
+    entries = ", ".join(f"{sid} {'allow' if grants else 'deny'} {mask:#010x}"
+                        for sid, mask, grants in security["entries"])
+    return f"owner {security['owner']}, protected {security['protected']}, rules [{entries}]"
+
+
+def why_writing_allowed(path):
+    """Why a folder did not keep a test out: the rules it has, and what a file this test made in it did."""
+    path = Path(path)
+    if not WINDOWS:
+        return f"its mode is {stat.S_IMODE(path.stat().st_mode):04o}"
+    rules = access_text(path)
+    probe = path / "probe"
+    try:
+        probe.write_bytes(b"")
+    except OSError as error:
+        return f"{rules}; this test could not add a file to it: {error}"
+    try:
+        probe.unlink()
+    except OSError:
+        pass
+    return f"{rules}; this test could add a file to it"
 
 
 def let_everyone_read(path):

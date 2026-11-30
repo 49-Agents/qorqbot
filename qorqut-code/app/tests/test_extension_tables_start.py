@@ -4,11 +4,14 @@ database cannot be written, and the service's own start refusing a wrong ``--pro
 Each start is the real ``build_runtime`` on the seeded instance of ``test_extension_tables_runtime.py``. Nothing is
 replaced except where a test says so."""
 import logging
+import os
 from unittest import mock
 
 from qorqut_operations.contracts import plain
+from qorqut_system import private_files
 
 from test_extension_tables_runtime import TablesRuntimeCase
+import windows_access
 
 
 class NotMadeTest(TablesRuntimeCase):
@@ -40,12 +43,18 @@ class NotMadeTest(TablesRuntimeCase):
 
     def test_a_copy_that_cannot_be_written_leaves_it_needing_attention_and_qorqbot_starts(self):
         folder = self.paths.instance_root / "extension-backups"
-        folder.mkdir(mode=0o500)
-        self.addCleanup(folder.chmod, 0o700)
+        private_files.make_private_directory(folder)
+        if os.name == "nt":
+            self.addCleanup(private_files.make_private_directory, folder)
+            windows_access.deny_adding_files(folder)          # what 0o500 withholds from a folder, as a rule
+        else:
+            folder.chmod(0o500)
+            self.addCleanup(folder.chmod, 0o700)
         self.place()
         with self.assertLogs("qorqut.bootstrap.extension_tables", logging.WARNING) as logged:
             runtime = self.start()
-        self.assertIn("code=os_error error=PermissionError", logged.output[0])
+        self.assertIn("code=os_error error=PermissionError", logged.output[0],
+                      windows_access.why_writing_allowed(folder) + f"; copies: {self.copies()}")
         entry = self.entry(runtime, "tablenote")
         self.assertEqual(entry["status"], "needs_attention")
         self.assertIn("copy of the database", entry["note"])
