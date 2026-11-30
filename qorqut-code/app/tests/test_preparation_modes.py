@@ -24,6 +24,22 @@ from qorqut.managed_runtime import mode
 SHELL_FILES = (".qorqut/agent-shell.bash", ".qorqut/zsh/.zshenv", ".qorqut/zsh/.zshrc")
 
 
+def git_bash():
+    """The shell that runs a generated bash script here.
+
+    On Windows that is the Git Bash beside the git this system uses, because the `bash` found first is often a launcher
+    for another system's shell, which reads no path of this form. Elsewhere it is the bash on the PATH."""
+    if sys.platform != "win32":
+        return shutil.which("bash")
+    git = shutil.which("git")
+    if not git:
+        return None
+    for candidate in (Path(git).parent.parent / "bin/bash.exe", Path(git).parent / "bash.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         isolated_cli_environment.isolate(self)
@@ -136,14 +152,13 @@ class TerminalProjection(Fixture):
             self.assertNotIn("$role", text)
         self.assertNotIn(b"claude()", projection.files[SHELL_FILES[1]])
 
-    @unittest.skipUnless(shutil.which("bash"), "bash is not installed")
-    @unittest.skipIf(sys.platform == "win32", "the bash here is not the Git Bash the package ships; it reads no such path")
+    @unittest.skipUnless(git_bash(), "the shell that runs a generated bash script is not installed")
     def test_the_generated_bash_shell_parses_and_defines_only_the_claude_wrapper(self):
         path = self.root / "agent-shell.bash"
         path.write_bytes(self.build(True).files[SHELL_FILES[0]])
-        process = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+        process = subprocess.run([git_bash(), "-n", str(path)], capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
-        process = subprocess.run(["bash", "-c", '. "$1"; declare -F', "bash", str(path)],
+        process = subprocess.run([git_bash(), "-c", '. "$1"; declare -F', "bash", str(path)],
                                  capture_output=True, text=True, env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"})
         functions = [line.split()[-1] for line in process.stdout.splitlines()]
         self.assertIn("claude", functions)
