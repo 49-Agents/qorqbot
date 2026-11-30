@@ -19,7 +19,7 @@ from jsonschema import Draft202012Validator
 from qorqut_operations.contracts import DomainError, freeze
 from qorqut_operations.storage.database import unit_memo
 from qorqut_operations.storage.structured import parse_yaml
-from qorqut_system import private_files
+from qorqut_system import platform, private_files
 
 
 
@@ -269,6 +269,10 @@ def load_package(source: Path, manifest_path: str, kind: str, registry: Any) -> 
 
 PACKAGE_CACHE_LIMIT = 64
 
+# A folder's entry in a directory scan can carry timestamps older than the folder's own, so a folder's own
+# facts are read through ``lstat`` there.
+_FOLDER_TIME_IS_LATE = platform.family() == "windows"
+
 
 class Catalog:
     """Registered published artifacts; development source paths are never authority.
@@ -351,12 +355,18 @@ class Catalog:
                 with os.scandir(directory) as found:
                     for entry in found:
                         info = entry.stat(follow_symlinks=False)
+                        is_directory = stat.S_ISDIR(info.st_mode)
+                        if _FOLDER_TIME_IS_LATE and is_directory:
+                            # A folder's own entry in the scan can carry timestamps older than its own (this
+                            # system writes them outside the enumeration data), so the folder is read as the
+                            # walk it replaced reads it.
+                            info = os.lstat(entry.path)
                         relative = prefix + entry.name
                         # The scan's stat carries no file number on Windows (0); ``entry.inode()`` reads it there.
                         # Elsewhere the number is the stat's own, which a scan's number can differ from at a mount point.
                         entries.append((relative, stat.S_ISLNK(info.st_mode),
                                         info.st_size, info.st_mtime_ns, info.st_ino or entry.inode(), info.st_mode))
-                        if stat.S_ISDIR(info.st_mode):
+                        if is_directory:
                             pending.append((entry.path, relative + "/"))
         except OSError:
             return None
