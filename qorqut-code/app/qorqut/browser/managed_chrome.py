@@ -184,7 +184,8 @@ def _selected(root):
         name = _private_files.read_link(root / CURRENT)
     except OSError:
         return None
-    return name if name and "/" not in name and not name.startswith(".") else None
+    separate = [sep for sep in (os.sep, os.altsep) if sep]
+    return name if name and not name.startswith(".") and not any(sep in name for sep in separate) else None
 
 
 def current_program(runtime_directory, platform=None):
