@@ -1,6 +1,7 @@
 """Explicit owner account mail controls, separate from project mail routing."""
 
 import json
+import re
 from email.message import EmailMessage
 from email.utils import formatdate
 from typing import Literal
@@ -14,6 +15,7 @@ from .fastmail import ProviderError
 
 ACCOUNT_MAX_RESULTS = 100
 ACCOUNT_MAX_BODY_BYTES = 128 * 1024
+ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 
 
 class AccountAction(BaseModel):
@@ -112,8 +114,35 @@ class AccountAction(BaseModel):
 class AccountMailService:
     """Owner-authorized account surface backed by Fastmail's typed JMAP methods."""
 
-    def __init__(self, settings, store, provider):
+    def __init__(self, settings, store, provider, *, account_key=None, protected=None):
+        """``account_key`` is the account id this service owns (a string, or a callable that reads it without a provider
+        call). Receipts of any other account are invisible to it. ``protected`` names the folders that must not be renamed
+        or deleted (default: the Fastmail project and private-history folders in ``settings``)."""
         self.settings, self.store, self.provider = settings, store, provider
+        self.account_key, self._protected_folders = account_key, protected
+
+    def _own_id(self):
+        key = self.account_key
+        return key() if callable(key) else key
+
+    @staticmethod
+    def _row_account(row):
+        """The account id frozen into a ledger row, or None for a row that never carried one."""
+        try:
+            value = json.loads(row["payload"]).get("account_id")
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return value if isinstance(value, str) else None
+
+    def _owns(self, row):
+        owner, mine = self._row_account(row), self._own_id()
+        return owner is None or mine is None or owner == mine
+
+    def _protected(self):
+        if self._protected_folders is not None:
+            return set(self._protected_folders())
+        return {box.folder_id for box in self.settings.mailboxes} | (
+            {*self.settings.history.private_folder_ids} if self.settings.history else set())
 
     def _json(self, row):
         return Store.account_receipt(row)
@@ -128,7 +157,8 @@ class AccountMailService:
 
     def receipt(self, request_id):
         row = self.store.account_operation(request_id)
-        if row is None:
+        if row is None or not self._owns(row):
+            # A receipt is served only through its own account's route; another account's is simply not found here.
             return None
         prior = json.loads(row["result"])
         # A receipt may outlive a provider/account reconfiguration. Only a
@@ -137,7 +167,7 @@ class AccountMailService:
         if (row["action"] == "send" and row["state"] in {"prepared", "uncertain"}
                 and prior.get("draft_id")):
             frozen = self._frozen_action(row)
-            if frozen is not None and frozen.account_id == self.provider.account_id:
+            if frozen is not None and frozen.account_id == (self._own_id() or self.provider.account_id):
                 query = getattr(self.provider, "account_submission", None)
                 if query is not None:
                     try:
@@ -201,6 +231,8 @@ class AccountMailService:
         except ValueError as exc:
             raise ProviderError("account_request_conflict", status=409) from exc
         if not created:
+            if not self._owns(row):
+                raise ProviderError("account_request_conflict", status=409)
             if row["state"] != "prepared":
                 return self._json(row)
             # Never submit again for an existing request. A crash after Fastmail
@@ -231,13 +263,11 @@ class AccountMailService:
         if action.action == "folder_update":
             return self.provider.account_rename_folder(action.folder_id, action.name,
                 expected_state=action.expected_state,
-                protected={box.folder_id for box in self.settings.mailboxes} |
-                    ({*self.settings.history.private_folder_ids} if self.settings.history else set()))
+                protected=self._protected())
         if action.action == "folder_delete":
             return self.provider.account_delete_folder(action.folder_id,
                 expected_state=action.expected_state,
-                protected={box.folder_id for box in self.settings.mailboxes} |
-                    ({*self.settings.history.private_folder_ids} if self.settings.history else set()))
+                protected=self._protected())
         if action.action == "message_delete":
             return self.provider.account_delete_message(action.message_id, expected_state=action.expected_state)
         if action.action == "update_draft":

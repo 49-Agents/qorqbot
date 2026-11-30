@@ -87,8 +87,9 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   - **Focus**: what needs the owner in one place. Signoffs waiting on the owner, due reminders and calendar alerts
     show as chips at its top; the rest is the owner's personal notes, which agents cannot read or write. It does not show calendar events.
   - **Todo**: the work on Ordubashy's board, the owner's and the agents'. The person icon shows only the owner's tasks.
-  - **Calendar**: day, 3-day and week views, **Add event**, **My calendars**. It shows events only once Google Calendar
-    is connected (see Calendar below).
+  - **Calendar**: day, 3-day and week views, **Add event**, **My calendars**. It shows events only once Google is
+    connected in **Settings > Connections**, which Ordubashy sets up, or a `calendar.json` connection exists (see
+    Calendar below).
   - **Journal**: the owner's notes, saved as they type.
 - **Learning Applier** is shown to the owner as **Overseer** and is available only when **Testing mode** is on
   (**Settings > Model/Provider**). Until then its entry says "Overseer, available in testing mode only" and opens nothing. While
@@ -123,7 +124,7 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
   - It is the default way agents use websites. When a site needs the owner's account (Slack, for example), Ordubashy connects it through the browser with `website_sign_in`: it says which site it is opening and opens the site's sign-in page in the Shared browser. The owner signs in there themselves through that agent's **Browser** tab, so no password passes through an agent, and no agent's browser is paused. Ordubashy asks for a password or code only if the owner cannot use that. Other agents ask Ordubashy to do this.
   - Connected sites are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
   - **Extensions** are extra tools that run inside Qorqbot, so they work the same in Claude Code and Codex. They are
-    listed below the websites, each with its status: OpenRouter, treg and WhatsApp.
+    listed below the websites, each with its status: OpenRouter, treg, WhatsApp and Google.
   - **OpenRouter** turns on voice input: the owner speaks a Chat message instead of typing it. In Chat they press the
     microphone beside Send, or Ctrl+Shift+Space, speak, and press again; the words appear in the message box to check
     before sending, and Escape discards a recording. It uses the owner's own OpenRouter account, which pays OpenRouter
@@ -144,10 +145,18 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
     the code there with their phone (WhatsApp > Settings > Linked devices > Link a device); the code is shown only on
     that card, never in Chat. The owner can also press **Link phone** on the card. The rest finishes by itself: Ordubashy
     gets a notice when WhatsApp is ready. If the card says it is not available, it cannot be linked on that computer.
-  - Email, calendar, documents and chat tools such as Gmail, Google Drive, Notion and Slack are used through the agent
-    browser. Settings does not list or set up connectors from the owner's Claude account. If a Claude Code agent has
-    one anyway, any connector action that changes something is blocked by Qorqbot until the owner approves that exact
-    content in a Signoff: tell the owner in Chat, then repeat the identical call after approval.
+  - **Google** connects the owner's Gmail and Google Calendar to Qorqbot, so Ordubashy reads and searches their mail,
+    tidies it (labels, archive, bin, drafts), is told when new mail arrives and reads and changes their calendar without
+    the browser. Sending an email always needs the owner's approval in a Signoff. When the owner asks for it, Ordubashy
+    runs `google_setup` (`status`, then the owner's one approval with `google_setup_start`) and follows what it returns:
+    with that approval he makes the Google app in the owner's Google account and connects it, and the owner signs in to
+    Google themselves in the live browser view, so no Google password passes through an agent. **Settings > Connections**
+    shows the connected address and **Disconnect**; it has no Connect button, because set-up is Ordubashy's job.
+  - Gmail and Google Calendar are used through the Google connection once Ordubashy has set it up; other services such as
+    Google Drive, Notion and Slack are used through the agent browser. Settings does not list or set up connectors from
+    the owner's Claude account. If a Claude Code agent has one anyway, any connector action that changes something is
+    blocked by Qorqbot until the owner approves that exact content in a Signoff: tell the owner in Chat, then repeat the
+    identical call after approval.
 - **Agents**: Claude Code and Codex status (**Download**, **Connect**), the client, model and effort of each agent,
   **How agents run** (see Starting an agent) and **Testing mode** (shows Overseer).
 - **Appearance**: theme and text size. **Notifications**: desktop alerts for agent replies and Signoffs.
@@ -157,9 +166,9 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
 
 ## Calendar
 
-The **Calendar** tab shows events only once Google Calendar is connected. That is a one-time technical setup:
-`qorqbot calendar-connect` with the owner's own Google Cloud OAuth desktop client (the calendar guide in the Qorqbot
-repository describes it). It cannot be connected from Settings.
+The **Calendar** tab shows events once Google is connected. Ask Ordubashy to set it up: he asks the owner once for
+approval, then makes the Google app in the owner's Google account and connects it. The Google card in
+**Settings > Connections** shows the connected address and has **Disconnect**; it has no Connect button.
 
 ## The walkthrough
 

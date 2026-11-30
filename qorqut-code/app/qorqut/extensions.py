@@ -19,6 +19,8 @@ declarations through a few explicit lists and maps at the call sites that used t
   resolver uses them; operation handlers are registered by ``install`` on the still-open registry;
 * lifecycle steps name an existing start-before and stop-before anchor, and recovery drains them as named writers;
 * source handlers are looked up by exact source key by the one inbox finalizer and the inbox, Focus and Task readers;
+* mail accounts (``mail_accounts``, asked at every start of the built-in email engine) and mail arrival sources
+  (``mail_arrival_sources``, asked by the new-mail note writer) are plain data and plain objects: no worker starts there;
 * native preparation contributions and calendar-provider adapters are ordinary objects with ordinary methods (the
   integrated Project-creation and agent-preparation code makes no extension call: an extension's workers read current
   database state, so those sites have nothing to call);
@@ -35,15 +37,20 @@ from typing import Protocol
 
 from dataclasses import dataclass
 import importlib
+import logging
 from pathlib import Path
 import re
 from types import MappingProxyType
 
 from qorqut_operations.contracts import DomainError
 
+LOGGER = logging.getLogger(__name__)
+
 EXTENSION_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 FACTORY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):([A-Za-z_][A-Za-z0-9_]*)$")
 SOURCE_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+# The name of the arrival source the host's own email engine is; no extension's source may take it.
+BUILT_IN_MAIL_SOURCE = "mail_engine"
 ASSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -125,6 +132,11 @@ class SourceHandlers:
 
     def __bool__(self):
         return bool(self._by_source)
+
+    def joined(self, *handlers):
+        """These handlers and ``handlers`` of the host itself, as one lookup. Used once, where the host builds its inbox:
+        a source the host owns (new-mail notes) is not an extension's and so is not part of any selection."""
+        return SourceHandlers((*self._by_source.values(), *handlers))
 
 
 @dataclass(frozen=True)
@@ -406,6 +418,21 @@ class Extension:
         """``CalendarProvider`` values: connection types the host's calendar operations can use."""
         return ()
 
+    def mail_accounts(self):
+        """Mail accounts the built-in email engine should hold now, as plain dicts ``{"kind": "gmail", "address",
+        "client_id", "client_secret", "refresh_token"}`` (``"account_id"`` is optional; the host derives it from the
+        address). Asked after every engine start, so it reads the current connection and keeps nothing; the engine holds
+        the credentials in memory only. An extension with no connected mailbox returns ``()``."""
+        return ()
+
+    def mail_arrival_sources(self):
+        """Objects with a lowercase ``name`` and ``arrivals(after, limit) -> {"items": [...], "latest": int | None}``: where
+        the new-mail note writer asks for mail that arrived after its own cursor (``items`` oldest first, each with an
+        integer ``seq``, ``account_id``, ``address``, ``sender``, ``subject``; ``latest`` None means "nothing to report,
+        keep the cursor"). The built-in engine is always one source; this adds others (an engine the extension is
+        configured for). Declared without a connection: nothing is contacted until ``arrivals`` is called."""
+        return ()
+
     def native_connections(self):
         return ()
 
@@ -542,6 +569,16 @@ class ExtensionSet:
         adapters = [extension.integration_adapter() for extension in self.extensions if extension.integration_adapter()]
         if len(adapters) > 1:
             raise _invalid("Only one integration credential adapter can be selected")
+        arrival_sources, arrival_names = [], {BUILT_IN_MAIL_SOURCE}
+        for extension in self.extensions:
+            for source in extension.mail_arrival_sources():
+                name = getattr(source, "name", None)
+                if (not isinstance(name, str) or not SOURCE_KEY.fullmatch(name) or name in arrival_names
+                        or not callable(getattr(source, "arrivals", None))):
+                    raise _invalid(f"Duplicate or invalid mail arrival source from extension {extension.id}")
+                arrival_names.add(name)
+                arrival_sources.append(source)
+        object.__setattr__(self, "mail_arrival_sources", tuple(arrival_sources))
         object.__setattr__(self, "package_validators", MappingProxyType(validators))
         object.__setattr__(self, "calendar_providers", MappingProxyType({name: item.adapter for name, item in calendars.items()}))
         object.__setattr__(self, "native_connections", MappingProxyType(connections))
@@ -603,6 +640,19 @@ class ExtensionSet:
 
     def instances(self):
         return MappingProxyType({extension.id: extension for extension in self.extensions})
+
+    def mail_accounts(self):
+        """The mail accounts every selected extension wants the built-in engine to hold right now (plain dicts). An
+        extension whose hook fails contributes nothing this time and is named in the log; it never stops the others."""
+        accounts = []
+        for extension in self.extensions:
+            try:
+                found = tuple(extension.mail_accounts())
+            except Exception:  # noqa: BLE001 - one extension's account read must not keep the engine from the rest
+                LOGGER.warning("Extension %s could not list its mail accounts", extension.id)
+                continue
+            accounts.extend(dict(account) for account in found if isinstance(account, Mapping))
+        return tuple(accounts)
 
     def routes(self):
         """``(owner, integration, agent)`` exact-key route maps. Core reserves its own routes: an extension may only

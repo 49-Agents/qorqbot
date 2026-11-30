@@ -73,7 +73,8 @@ test('extensions are shown open below the browser, and no Claude connector is of
   const panel = read('js/connectors.js');
   assert.match(panel, /<section class="cx-extensions" data-cx-extensions>/);
   assert.ok(panel.indexOf('data-cx-browser ') < panel.indexOf('data-cx-extensions>'));
-  for (const removed of ['cx-direct', 'claude.ai', 'Claude connectors', 'Gmail', 'Notion', 'Google Drive'])
+  // Gmail is named by Qorqbot's own Google card (an extension), not by a Claude connector.
+  for (const removed of ['cx-direct', 'claude.ai', 'Claude connectors', 'Notion', 'Google Drive'])
     assert.ok(!panel.includes(removed), removed);
 });
 

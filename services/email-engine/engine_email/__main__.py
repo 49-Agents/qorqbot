@@ -1,11 +1,11 @@
 """Run one engine service process; Trusted clients call its authenticated API."""
 
-import fcntl
 import ipaddress
 import os
 
 import uvicorn
 
+from . import instance_lock
 from .fastmail import Fastmail
 from .http import create_app
 from .models import Settings
@@ -20,15 +20,15 @@ def main():
         raise ValueError("Bind the engine only to loopback or Tailscale")
     settings = Settings.from_env()
     store = Store(settings.database)
-    lock = os.open(str(settings.database) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    lock = instance_lock.acquire(str(settings.database) + ".lock")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        provider = Fastmail(settings)
-        app = create_app(EmailService(settings, store, provider))
+        # Fastmail is optional: without its credential the engine runs idle (and serves any Gmail account Qorqbot hands over).
+        service = EmailService(settings, store, Fastmail(settings)) if settings.fastmail_configured else None
+        app = create_app(service) if service is not None else create_app(None, settings=settings, store=store)
         uvicorn.run(app, host=host, port=int(os.environ.get("EMAIL_PORT", "8835")),
             access_log=False, proxy_headers=False)
     finally:
-        os.close(lock)
+        instance_lock.release(lock)
 
 
 if __name__ == "__main__":
