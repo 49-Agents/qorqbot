@@ -436,7 +436,7 @@ const onboarding = (() => {
     create(); setWelcome(false); stepTargetReady = false; card.classList.remove('is-wide');
     hintKey = chip.dataset.signoffKey;
     card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close">×</button>
-      <h2 id="onboarding-title">your first signoff</h2>
+      <h2 id="onboarding-title" class="onboarding-signoff-title">your first signoff</h2>
       <p id="onboarding-description">${SIGNOFF_HINT}</p>`;
     card.querySelector('.onboarding-close').onclick = dispose;
     document.addEventListener('click', hintClick, true);
