@@ -41,6 +41,21 @@ def remove_tree(path):
     shutil.rmtree(path, onexc=clear)
 
 
+def stop_runtime(runtime):
+    """Stop a started runtime, then close the agentic store's kept connection: the store reads its data version through
+    one, and Windows keeps the file while a handle is open."""
+    try:
+        runtime.stop()
+    finally:
+        layer = getattr(runtime, "agentic_layer", None)
+        store = getattr(getattr(layer, "_ctx", None), "store", None)
+        connection = getattr(store, "_version_conn", None)
+        if store is not None:
+            store._version_conn = None
+        if connection is not None:
+            connection.close()
+
+
 # Appended to the example: its install also registers a tool on the real registry, past the view it is given.
 STRAY = """
 _install = Keyed.install
@@ -109,7 +124,7 @@ class RuntimeCase(unittest.TestCase):
         if before is not None:
             before(runtime)
         runtime.start()
-        self.addCleanup(runtime.stop)
+        self.addCleanup(stop_runtime, runtime)
         return runtime
 
     def invoke(self, runtime, operation, args):
