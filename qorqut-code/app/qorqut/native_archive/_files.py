@@ -47,9 +47,10 @@ def _open_dir(name: str, parent, *, create: bool = False) -> private_files.Folde
 
 
 def open_directory_chain(path: str, *, create_last: bool = False):
-    """Open ``path`` one component at a time from ``/``; create at most its final component."""
-    parts = PurePath(path).parts
-    folder = private_files.open_folder("/")
+    """Open ``path`` one component at a time from its own root; create at most its final component."""
+    pure = PurePath(path)
+    parts = pure.parts
+    folder = private_files.open_folder(parts[0] if pure.is_absolute() else ".")
     try:
         for index, part in enumerate(parts[1:], 1):
             if create_last and index == len(parts) - 1:
