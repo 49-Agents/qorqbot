@@ -59,10 +59,11 @@ def program_file(path):
     """An executable file standing in for an installed Chrome.
 
     A program is found on PATH by its extension on Windows, so the file written there carries the one this system's
-    lookup uses; the answer is the file that was written, whichever system wrote it."""
+    lookup uses -- spelled as ``PATHEXT`` spells it, because that is the text the lookup answers with. The answer is the
+    file that was written, whichever system wrote it."""
     path = Path(path)
     if os.name == "nt":
-        path = path.with_name(path.name + ".cmd")
+        path = path.with_name(path.name + ".CMD")
     path.write_text("#!/bin/sh\n")
     path.chmod(0o755)
     return str(path)
