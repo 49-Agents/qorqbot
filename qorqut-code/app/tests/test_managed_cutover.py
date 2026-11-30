@@ -32,6 +32,7 @@ AGENTS = (  # id, name, profile runtime, db conversation, db runtime
     ('agent-c', 'qa', 'codex', CONV_C, 'claude-code'),   # profile says codex, Claude Code really runs
 )
 OTHER_USER = 'another-user'  # a value that is not this user's: the tool compares owners, it never computes one
+KILL = getattr(signal, 'SIGKILL', -9)   # the forced end; a system that has no such signal names it by no number
 
 
 class FakeMachine(cutover.Machine):
@@ -107,7 +108,7 @@ class FakeMachine(cutover.Machine):
 
     def kill(self, pid):
         self._proc(pid)
-        self.signals.append((pid, signal.SIGKILL))
+        self.signals.append((pid, KILL))
         self.kill_tree(pid)
 
     def sleep(self, seconds):
@@ -490,7 +491,7 @@ class PartialFailureAndRerun(Installation):
         self.assertEqual(failed['error']['code'], 'client_did_not_end')
         self.assertIn('options written', failed['done'])         # what was done before the failure is reported
         self.assertIn(f'SIGTERM to pid {pid_b}', failed['done'])
-        self.assertEqual(self.machine.signals.count((pid_b, signal.SIGKILL)), 0)                   # never harsher without --force
+        self.assertEqual(self.machine.signals.count((pid_b, KILL)), 0)                            # never harsher without --force
         self.assertIn(pid_b, self.machine.procs)
         self.assertIn(self.session_ids['agent-a'], self.server.sessions)                           # its session was not ended
         self.assertIn(self.session_ids['agent-c'], self.server.sessions)                           # the next agent was not touched
@@ -511,7 +512,7 @@ class PartialFailureAndRerun(Installation):
         self.machine.stubborn.add(pid)
         document = self.apply(only='agent-a', force=True, term_wait=5.0)
         self.assertEqual(document['results'][0]['status'], 'done')
-        self.assertEqual([sig for _, sig in self.machine.signals], [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual([sig for _, sig in self.machine.signals], [signal.SIGTERM, KILL])
         self.assertTrue(any('SIGKILL' in item and '--force' in item for item in document['results'][0]['done']))
 
     def test_a_session_that_is_already_gone_is_not_an_error(self):
@@ -684,7 +685,7 @@ class LeftoverProcesses(Installation):
         self.assertIn(bridge, self.machine.procs)
         forced = self.apply(only='agent-a', term_wait=8.0, force=True)
         self.assertNotIn(bridge, self.machine.procs)
-        self.assertIn(signal.SIGKILL, self.signalled(bridge))
+        self.assertIn(KILL, self.signalled(bridge))
         self.assertEqual(forced['results'][0]['status'], 'done')
 
     def daemon(self, parent=1):
