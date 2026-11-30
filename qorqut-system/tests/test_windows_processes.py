@@ -179,6 +179,17 @@ class AnotherProcess(Started):
         return self.start([PYTHON, "-c", "import time; time.sleep(120)", "marker-value"],
                           env={**os.environ, "QORQUT_FOLDER_ROOT": str(self.root)}, cwd=self.root)
 
+    def test_a_block_the_process_has_not_converted_yet_is_read(self):
+        # A process carries the block its parent wrote for a moment, and there every text is named by its offset from
+        # the block's start; reading an offset as an address answers "only part of a ReadProcessMemory request was
+        # completed" (299). All three readers add the block's base while the normalized bit is clear, so a read straight
+        # after the start answers.
+        for _ in range(8):
+            process = self.child_here()
+            self.assertEqual(os.path.normcase(str(processes.cwd(process.pid))), os.path.normcase(str(self.root)))
+            self.assertEqual(processes.cmdline(process.pid)[-1], "marker-value")
+            self.assertIn("QORQUT_FOLDER_ROOT", processes.environ(process.pid))
+
     def test_the_command_line_of_another_process_is_read(self):
         process = self.child_here()
         line = self.wait_for(lambda: processes.cmdline(process.pid), "the process did not start")

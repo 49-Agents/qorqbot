@@ -160,7 +160,8 @@ class AgentToolTest(unittest.TestCase):
 
 class GuardTest(unittest.TestCase):
     def test_protects_the_hook_files_from_edit_and_bash(self):
-        workspace = Path("/w")
+        # A rule names an absolute path, so the workspace is one that has a drive on Windows and is "/w" on Unix.
+        workspace = Path(tempfile.gettempdir()) if os.name == "nt" else Path("/w")
         rules = connector_gate_guard(workspace)
         for name in (".claude/settings.json", ".claude/settings.local.json", ".qorqut/activity-hook.py"):
             # The rule names the file as a permission rule spells a path, which is the layer's answer here.

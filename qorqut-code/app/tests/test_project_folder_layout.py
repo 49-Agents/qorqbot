@@ -73,8 +73,9 @@ class Permissions(PreparationFixture):
         return projection, claude, codex
 
     def project_rules(self, claude, codex):
-        below_projects = os.sep + "projects" + os.sep          # a path is spelled with this system's separator
-        mine = [rule for rule in claude["allow"] if below_projects in rule]
+        in_a_rule = "/projects/"                                # a Claude rule spells a path in POSIX form
+        below_projects = os.sep + "projects" + os.sep           # the Codex file list names native paths
+        mine = [rule for rule in claude["allow"] if in_a_rule in rule]
         return mine, {path: mode for path, mode in codex.items() if below_projects in path}
 
     def test_a_missing_code_folder_grants_nothing(self):

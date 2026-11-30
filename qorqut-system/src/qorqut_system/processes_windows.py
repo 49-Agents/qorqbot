@@ -298,6 +298,9 @@ class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
 # Where the 64-bit layout keeps what this module reads. The process structure of a 32-bit process on a 64-bit system is
 # reached through the same numbers; a 32-bit system is refused before anything is read.
 _PEB_PARAMETERS = 0x20          # PEB -> RTL_USER_PROCESS_PARAMETERS
+_PARAMETERS_SIZE = 0x00         # RTL_USER_PROCESS_PARAMETERS -> MaximumLength, the block's own length in bytes
+_PARAMETERS_FLAGS = 0x08        # RTL_USER_PROCESS_PARAMETERS -> Flags
+_PARAMETERS_NORMALIZED = 0x00000001   # the texts in the block are addresses the process itself wrote
 _CURRENT_DIRECTORY = 0x38       # RTL_USER_PROCESS_PARAMETERS -> CURDIR.DosPath
 _COMMAND_LINE = 0x70            # RTL_USER_PROCESS_PARAMETERS -> CommandLine
 _ENVIRONMENT = 0x80             # RTL_USER_PROCESS_PARAMETERS -> Environment
@@ -365,12 +368,33 @@ def _parameters(handle):
     return _pointer(handle, basic.PebBaseAddress + _PEB_PARAMETERS)
 
 
+def _normalized(handle, base):
+    """Whether the process has converted its block: read before the text it is asked for, every time."""
+    return bool(int.from_bytes(_read_remote(handle, base + _PARAMETERS_FLAGS, 4), "little") & _PARAMETERS_NORMALIZED)
+
+
+def _address_of(handle, base, value, normalized):
+    """Where a text the block names starts: the block itself, until the process has converted it to an address.
+
+    A process that was just started can still carry the block its parent wrote, where every text is named by its offset
+    from the block's start; the process's own start converts those to addresses one by one and sets the normalized bit
+    after the last. Reading an offset as an address is what answers "only part of a ReadProcessMemory request was
+    completed". ``normalized`` is the bit as it was read before ``value``: once set it stays set, so the value is an
+    address. While it was clear the conversion may be under way, so the value itself says which it is: an offset lies
+    inside the block's own length, and an address the process wrote lies at or past the block's start."""
+    if not value or normalized:
+        return value
+    size = int.from_bytes(_read_remote(handle, base + _PARAMETERS_SIZE, 4), "little")
+    return base + value if value < size else value
+
+
 def _unicode_string(handle, base, offset):
     """One counted text of a process's own block, decoded as UTF-16."""
+    normalized = _normalized(handle, base)
     block = _read_remote(handle, base + offset, _UNICODE_STRING_BYTES)
     length = int.from_bytes(block[0:2], "little")
     maximum = int.from_bytes(block[2:4], "little") or length
-    pointer = int.from_bytes(block[8:16], "little")
+    pointer = _address_of(handle, base, int.from_bytes(block[8:16], "little"), normalized)
     if not pointer or not length:
         return ""
     if length > _MAXIMUM_TEXT or maximum > _MAXIMUM_TEXT:
@@ -380,7 +404,8 @@ def _unicode_string(handle, base, offset):
 
 def _environment_entries(handle, base, *, strict):
     """The environment block of a process, one entry at a time, up to its own end of two empty entries."""
-    pointer = _pointer(handle, base + _ENVIRONMENT)
+    normalized = _normalized(handle, base)
+    pointer = _address_of(handle, base, _pointer(handle, base + _ENVIRONMENT), normalized)
     if not pointer:
         return []
     data = b""
