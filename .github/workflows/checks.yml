@@ -160,7 +160,8 @@ jobs:
     runs-on: windows-latest
     # The install and the layer tests take a few minutes on a Linux runner; a Windows runner is slower, and each Git
     # process starts slowly there, so the server's tests that make an installation take several times longer.
-    timeout-minutes: 60
+    # The server's tests alone took about 50 minutes there on 2026-11-30.
+    timeout-minutes: 90
     defaults:
       run:
         # The steps below are written for a shell that reads a backslash as a continuation, as the Linux job does.
@@ -208,7 +209,7 @@ jobs:
           import time
           import unittest
 
-          faulthandler.dump_traceback_later(max(1, 50 * 60 - (time.time() - int(os.environ["WINDOWS_CHECKS_STARTED"]))),
+          faulthandler.dump_traceback_later(max(1, 80 * 60 - (time.time() - int(os.environ["WINDOWS_CHECKS_STARTED"]))),
                                            exit=True)
           unittest.main(module=None, argv=["unittest", "discover", "-s", "qorqut-code/app/tests", "-v"])
           PY
