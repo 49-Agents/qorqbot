@@ -333,8 +333,8 @@ class MakingFaultsTest(PlainStoreCase):
         """The copy refused by the store itself (here its destination exists, so it is never replaced)."""
         from qorqut.extension_registry import TABLES_NOT_COPIED
         folder = self.paths.instance_root / making.BACKUPS
-        folder.mkdir(mode=0o700)
-        (folder / making.AT_START).mkdir(mode=0o700)
+        private_files.make_private_directory(folder)
+        private_files.make_private_directory(folder / making.AT_START)
         taken = folder / making.AT_START / "taken.sqlite3"
         taken.write_bytes(b"")
         due = {"tablenote": Loaded(None, (), Path("/nowhere"), ROW)}
