@@ -21,8 +21,8 @@ the retired per-Project mailbox model (still readable in Git history).
   cannot execute, retry or cancel.
 - **Calendar keeps its API.** The `calendar_*` operations, the native screen, the permissions and validation, the provider-neutral
   `save_connection` and the common provider helpers remain in core; no provider adapter does. The host asks a `CalendarProvider`
-  registered by an extension for each connection type (`google` from the optional `qorqut-google-calendar` package, whose OAuth
-  helper is `python -m qorqut_google_calendar.connect`; `fastmail` from `qorqut-fastmail`), and reports `provider_unavailable`
+  registered by an extension for each connection type (`google` from the `qorqut-google` package, whose own-client OAuth
+  helper is `python -m qorqut_google.calendar_connect`; `fastmail` from `qorqut-fastmail`), and reports `provider_unavailable`
   for one when its extension is not selected.
 
 ## Where mail went

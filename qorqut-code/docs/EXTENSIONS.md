@@ -3,8 +3,8 @@
 This page describes how extensions are loaded today. How every extension is to look and behave, and what is still to
 build for that, is in [EXTENSION-CONTRACT.md](EXTENSION-CONTRACT.md).
 
-The core host starts and serves with no extension. Google Calendar is bundled without an account. WhatsApp and the Google
-connection (`google`: Gmail under the built-in email engine) are built into every download and stay dormant until the owner
+The core host starts and serves with no extension. WhatsApp and the Google
+connection (`google`: Gmail under the built-in email engine, and Google Calendar) are built into every download and stay dormant until the owner
 asks Ordubashy to set them up (or uses Settings > Connections); Fastmail and
 Telegram are separate optional installations. Paper and content creation remain outside the publication repository.
 Installed distributions are selected once by the trusted installation configuration, for example:
@@ -51,14 +51,12 @@ Installed distributions are selected once by the trusted installation configurat
   table, so the store fingerprint is the same with or without it. Other extensions find it by id through `runtime.extensions`
   (Paper's explicit sender-route compatibility does). Without it those paths report `provider_unavailable`. See
   [Email ownership](EMAIL-OWNERSHIP.md).
-- **Google Calendar provider**: `qorqut_google_calendar.extension:create` (extension id `google_calendar`; source in
-  `extensions/google-calendar/` of this repository) supplies the `google` connection type to the same `calendar_*` operations.
-  Its configuration is empty (connections stay in the private calendar configuration), it reads no credential or Google service
-  when selected, and it owns no table or worker. See [Calendar](CALENDAR.md).
 - **Google connection**: `qorqut_google.extension:create` (extension id `google`; source in `extensions/google/` of this
   repository) is shipped and selected in every installation, like WhatsApp, and stays dormant until the owner has set up their
   own Google key with Ordubashy. It hands the connected Gmail account to the built-in email engine through `mail_accounts()` and
-  adds the Gmail tools; it contacts no Google service when selected. See its [README](../extensions/google/README.md).
+  adds the Gmail tools; it contacts no Google service when selected. It also supplies the `google` calendar connection type to the
+  `calendar_*` operations: the connection `google` exists while Google is connected, and a `calendar.json` entry with its own OAuth
+  client keeps working. See [Calendar](CALENDAR.md) and its [README](../extensions/google/README.md).
 - **OpenRouter**: `qorqut_openrouter.extension:create` (extension id `openrouter`; source in `extensions/openrouter/` of this
   repository) keeps the owner's own OpenRouter key and uses it for voice input in Chat. It adds the Global read
   `openrouter_status` for Ordubashy and three owner routes under `/api/root/extensions/openrouter/` (`key`, `connect`,

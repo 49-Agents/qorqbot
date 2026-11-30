@@ -25,9 +25,7 @@ manifest contains no local repository paths: commit/tree IDs identify the input
 history, while recomputed snapshot digests identify the selected runtime bytes.
 
 The default selection contains host, Operations, Context, dashboard, Agentic,
-roles, document history and provider-neutral Email Management. Google Calendar
-remains under the host's `extensions/google-calendar` directory. Selecting its
-source does not configure an account or activate a provider. The treg toolkit
+roles, document history and provider-neutral Email Management. The treg toolkit
 is under the host's `extensions/treg` directory in the same way; the launcher
 selects it for every installation, and it contacts nothing until the owner adds
 a treg key in the dashboard. The OpenRouter extension is under the host's
@@ -37,7 +35,7 @@ OpenRouter account in the dashboard. The WhatsApp connector is under
 `extensions/whatsapp` without its Go source and build tools; its wheel carries the
 compiled helper, the launcher selects it for every installation, and it contacts
 nothing until the owner sets it up. The Google connection is under the host's
-`extensions/google` directory in the same way (Gmail under the built-in email engine); the
+`extensions/google` directory in the same way (Gmail under the built-in email engine, and Google Calendar); the
 launcher selects it for every installation, and it contacts nothing until the owner sets up
 their own Google key. The email engine (`services/email-engine`, run by
 the service as a child process) is core content. Fastmail, Telegram, Paper, content

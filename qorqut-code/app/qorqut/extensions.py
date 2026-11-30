@@ -151,12 +151,15 @@ class CalendarProvider:
 
     name: str
     adapter: Callable
+    connections: Callable | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not SOURCE_KEY.fullmatch(self.name):
             raise _invalid("A calendar provider is a lowercase connection type")
         if not callable(self.adapter):
             raise _invalid("A calendar provider adapter is a class")
+        if self.connections is not None and not callable(self.connections):
+            raise _invalid("A calendar provider's connections are a function")
 
 
 class NativeOrientation(Protocol):
@@ -581,6 +584,8 @@ class ExtensionSet:
         object.__setattr__(self, "mail_arrival_sources", tuple(arrival_sources))
         object.__setattr__(self, "package_validators", MappingProxyType(validators))
         object.__setattr__(self, "calendar_providers", MappingProxyType({name: item.adapter for name, item in calendars.items()}))
+        object.__setattr__(self, "calendar_connections", MappingProxyType(
+            {name: item.connections for name, item in calendars.items() if item.connections is not None}))
         object.__setattr__(self, "native_connections", MappingProxyType(connections))
         object.__setattr__(self, "error_statuses", MappingProxyType(statuses))
         object.__setattr__(self, "integration_adapter", adapters[0] if adapters else None)
@@ -721,15 +726,27 @@ def _factory(entry, position):
     return match.group(1), match.group(2), dict(config)
 
 
+# An installation made before the Google Calendar extension was folded into ``google`` still names its factory; it is read as
+# the ``google`` factory, so an old entry never stops a start or an update check.
+RETIRED_FACTORIES = {("qorqut_google_calendar.extension", "create"): ("qorqut_google.extension", "create")}
+
+
 def validate_entries(entries):
-    """Structure of the installation ``extensions`` list: object entries, valid factory names, no repeats. No import."""
+    """Structure of the installation ``extensions`` list: object entries, valid factory names, no repeats. No import.
+    A retired factory name is read as the factory that replaced it, and dropped when that one is also listed."""
     if entries is None:
         return ()
     if not isinstance(entries, (list, tuple)):
         raise _invalid("The extensions setting must be a list")
+    listed = [_factory(entry, position) for position, entry in enumerate(entries)]
+    named = {(module_name, attribute) for module_name, attribute, _ in listed}
     seen, parsed = set(), []
-    for position, entry in enumerate(entries):
-        module_name, attribute, config = _factory(entry, position)
+    for module_name, attribute, config in listed:
+        renamed = RETIRED_FACTORIES.get((module_name, attribute))
+        if renamed is not None:
+            if renamed in named or renamed in seen:
+                continue
+            module_name, attribute = renamed
         if (module_name, attribute) in seen:
             raise _invalid(f"Extension factory selected twice: {module_name}:{attribute}")
         seen.add((module_name, attribute))

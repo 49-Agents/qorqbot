@@ -97,7 +97,6 @@ REQUIRED_RUNTIME_ASSETS = {
                           "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml", "qorqut-code/app/qorqut/release_worker/lifetime.py"),
     "email-engine": ("services/email-engine/pyproject.toml", "services/email-engine/LICENSE",
                      "services/email-engine/engine_email/__main__.py"),
-    "google-calendar": ("qorqut-code/extensions/google-calendar/pyproject.toml",),
     "google": ("qorqut-code/extensions/google/pyproject.toml", "qorqut-code/extensions/google/LICENSE"),
     "treg": ("qorqut-code/extensions/treg/pyproject.toml",),
     "openrouter": ("qorqut-code/extensions/openrouter/pyproject.toml",),

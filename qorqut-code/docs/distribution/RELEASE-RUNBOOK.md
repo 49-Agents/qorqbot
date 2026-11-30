@@ -21,7 +21,7 @@ For a local build:
 4. Build the WhatsApp helper wheel and its corresponding-source archive with
    `python3 qorqut-code/extensions/whatsapp/tools/build.py --work WHATSAPP` (Mac:
    `--target macos-arm64 --sign-identity IDENTITY`), then run
-   `python3 qorqut-code/tools/prepare-local.py --source-root RUNTIME_SOURCE --output PREPARED --with-google-calendar --with-treg --with-openrouter --with-whatsapp WHATSAPP/WHEEL.whl`.
+   `python3 qorqut-code/tools/prepare-local.py --source-root RUNTIME_SOURCE --output PREPARED --with-google --with-treg --with-openrouter --with-whatsapp WHATSAPP/WHEEL.whl`.
    Unchanged pure-Python first-party wheels reuse the content-checked cache. The
    receipt records source, wheel hashes, reuse and resolved dependencies. No
    native toolchain is built or copied.
