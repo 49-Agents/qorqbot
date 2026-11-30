@@ -6,6 +6,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -56,12 +57,20 @@ class ChangeTime(unittest.TestCase):
         before = os.stat(path)
         first = private_files.changed_at(path)
         self.assertIsInstance(first, int)
+        # The change time comes from a coarse clock on some file systems: a rewrite inside one step leaves it equal,
+        # so wait until the clock has stepped past the file's own time before writing.
+        probe = self.root / "tick"
+        for _ in range(5000):
+            probe.write_bytes(b"")
+            if private_files.changed_at(probe) > first:
+                break
+            time.sleep(0.001)
+        else:
+            self.fail("the file system clock did not advance")
         path.write_bytes(b"other")
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
         after = os.stat(path)
         self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
-        if after.st_ctime_ns == before.st_ctime_ns and os.name != "nt":
-            self.skipTest("this file system does not record a change time")     # the Windows half states its own
         self.assertNotEqual(private_files.changed_at(path), first)
 
     def test_a_missing_file_is_refused(self):
