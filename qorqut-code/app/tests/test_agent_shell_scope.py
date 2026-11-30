@@ -6,6 +6,7 @@ a temporary directory (isolated_cli_environment). Nothing here reads or writes a
 """
 import isolated_cli_environment
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -228,11 +229,18 @@ class Scope:
                 self.assertEqual(self.launch(self.base, "claude", "hi", shell_file=shell_file), ["hi"])
 
 
+# Terminals mode is refused on Windows in this step, and the prepared agent shell is its own: nothing here has a Windows
+# meaning yet, so the scenarios say so instead of running a shell the product never starts there.
+TERMINALS_REFUSED = "Terminals mode, and with it the prepared bash/zsh agent shell, is refused on Windows in this step"
+
+
+@unittest.skipIf(os.name == "nt", TERMINALS_REFUSED)
 class BashScope(Scope, unittest.TestCase):
     SHELL, command = "bash", ["bash", "-c"]
     generate = staticmethod(agent_shell)
 
 
+@unittest.skipIf(os.name == "nt", TERMINALS_REFUSED)
 class ZshScope(Scope, unittest.TestCase):
     """Skipped where zsh is not installed (it is the macOS default shell)."""
     SHELL, command = "zsh", ["zsh", "-f", "-c"]
