@@ -66,6 +66,7 @@ class EndsByItselfTest(ChildCase):
                               "sys.stdin.read()\n")
         self.assertEqual(self.declared(folder, quiet=True), (example_row(), None))
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no os.fork, so import cannot start another process")
     def test_a_process_it_forks_at_import_does_not_hold_the_caller(self):
         pid = self.root / "grandchild.pid"
         folder = self.variant(f"\nimport os, time\nif os.fork() == 0:\n    open({str(pid)!r}, 'w').write(str(os.getpid()))\n"
