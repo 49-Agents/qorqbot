@@ -52,6 +52,18 @@ class DirectoryTests(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(DomainError):
                 explorer.query(query, self.roots)
 
+    def test_an_absolute_path_spelled_the_way_this_system_spells_it(self):
+        """Windows writes a drive with its root, or a UNC share, where the other systems write "/"."""
+        with patch("qorqut_system.platform.family", return_value="windows"):
+            self.assertEqual(normalize_path("C:\\ops\\projects\\alpha\\plan.md", ("C:\\ops",)), "projects/alpha/plan.md")
+            self.assertEqual(normalize_path("C:/ops/docs/one.md", ("C:\\ops",)), "docs/one.md")
+            with self.assertRaises(DomainError) as caught:
+                normalize_path("D:\\elsewhere\\one.md", ("C:\\ops",))
+            self.assertIn("outside the operations root", caught.exception.message)
+            # A value that starts with "/" keeps the meaning it has on every system.
+            with self.assertRaises(DomainError):
+                normalize_path("/docs/one.md", ("C:\\ops",))
+
     def test_pages_are_sorted_complete_and_bound_to_folder_and_hidden_setting(self):
         for name in ['Beta', 'alpha']:
             (self.root / name).mkdir()
