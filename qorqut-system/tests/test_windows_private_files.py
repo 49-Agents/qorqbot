@@ -165,31 +165,55 @@ class ReplacingALinkToAFolder(WindowsTestCase):
 
     def describe(self, parent):
         """Every name in the folder with what it is: a link's target, a folder or a file."""
-        return sorted((entry.name, os.readlink(entry.path) if os.path.islink(entry.path)
-                       else "folder" if entry.is_dir() else "file") for entry in parent.iterdir())
+        lines = []
+        for entry in os.scandir(parent):
+            path = Path(parent) / entry.name
+            lines.append((entry.name, os.readlink(path) if os.path.islink(path)
+                          else "folder" if entry.is_dir() else "file"))
+        return sorted(lines)
 
-    def test_what_the_handle_rename_leaves_in_the_folder(self):
-        """Kept so the run's log says it: whether ``_rename_link_over`` returns or raises, and what it leaves.
+    def fresh(self):
+        """Two builds and the current link, in a folder of their own."""
+        parent = Path(tempfile.mkdtemp(dir=self.parent))
+        self.addCleanup(shutil.rmtree, parent, True)
+        for folder in ("build-1", "build-2"):
+            (parent / folder).mkdir()
+        try:
+            private_files.make_link("build-1", parent / "current")
+            private_files.make_link("build-2", parent / "fresh")
+        except OSError:
+            self.skipTest("this account may not make a symbolic link on this machine")
+        return parent
 
-        Run 21: ``replace_link`` left the old link in place and raised nothing, while the test below (whose source is
-        a plain name) passed, so the two source shapes are both reported here."""
+    def test_what_each_way_of_moving_a_link_does_in_the_folder(self):
+        """Kept so the run's log says it: every way of replacing a link that names a folder, and what each left.
+
+        Run 21: `replace_link` left the old link in place and raised nothing."""
         from qorqut_system import private_files_windows
         lines = []
-        for label, name in (("a plain name", "fresh"), ("the name replace_link uses", ".current-0123456789abcdef")):
-            parent = Path(tempfile.mkdtemp(dir=self.parent))
-            self.addCleanup(shutil.rmtree, parent, True)
-            for folder in ("build-1", "build-2"):
-                (parent / folder).mkdir()
-            link = parent / "current"
-            private_files.make_link("build-1", link)
-            source = parent / name
-            private_files.make_link("build-2", source)
+
+        def outcome(action):
             try:
-                private_files_windows._rename_link_over(source, link)
-                outcome = "returned"
+                action()
+                return "returned"
             except OSError as error:
-                outcome = f"raised {type(error).__name__} winerror={getattr(error, 'winerror', None)}: {error}"
-            lines.append(f"{label}: {outcome}; left {self.describe(parent)}")
+                return f"raised {type(error).__name__} winerror={getattr(error, 'winerror', None)}"
+
+        for label, name in (("handle rename, plain source", "fresh"),
+                            ("handle rename, source named as replace_link names it", ".current-0123456789abcdef")):
+            parent = self.fresh()
+            source = parent / name
+            if name != "fresh":
+                private_files.make_link("build-2", source)
+            lines.append(f"{label}: {outcome(lambda: private_files_windows._rename_link_over(source, parent / 'current'))}; "
+                         f"left {self.describe(parent)}")
+        parent = self.fresh()
+        lines.append(f"os.replace over the link: {outcome(lambda: os.replace(parent / 'fresh', parent / 'current'))}; "
+                     f"left {self.describe(parent)}")
+        parent = self.fresh()
+        aside = outcome(lambda: os.replace(parent / "current", parent / "aside"))
+        into = outcome(lambda: os.replace(parent / "fresh", parent / "current"))
+        lines.append(f"old link aside: {aside}; new link in: {into}; left {self.describe(parent)}")
         self.fail(" | ".join(lines))
 
     def test_the_rename_through_the_link_handle_replaces_a_link_to_a_folder(self):
