@@ -179,13 +179,16 @@ def _tree_signature(path: Path) -> tuple:
             children = sorted(found, key=lambda entry: entry.name)
         for entry in children:
             info = entry.stat(follow_symlinks=False)
+            # The scan's stat carries no file number on Windows (0); ``entry.inode()`` reads it there. Elsewhere the
+            # number is the stat's own, which a scan's number can differ from at a mount point.
+            inode = info.st_ino or entry.inode()
             relative = prefix + entry.name
             if stat_module.S_ISDIR(info.st_mode):
-                entries.append((relative, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
+                entries.append((relative, (inode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
                 if not visit(entry.path, relative + "/"):
                     return False
             elif stat_module.S_ISREG(info.st_mode):
-                entries.append((relative, (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
+                entries.append((relative, (inode, info.st_size, info.st_mtime_ns, info.st_ctime_ns, False)))
             else:
                 return False
         return True

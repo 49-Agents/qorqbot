@@ -17,6 +17,8 @@ from qorqut.extensions import Extension, SetupStart, SetupStatus
 from qorqut_operations.contracts import DomainError
 from qorqut_system import private_files
 
+import windows_access
+
 # Today's extensions are bundled source beside the host; they are not installed in the test environment.
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
 for name in ("whatsapp", "treg", "openrouter"):
@@ -169,7 +171,10 @@ class KeySetupTest(unittest.TestCase):
 
     def test_status_and_values_agree_on_a_file_that_is_not_private(self):
         self.setup.accept(VALUES)
-        os.chmod(self.folder.path / SETUP_FILE, 0o644)
+        if os.name == "nt":
+            windows_access.let_everyone_read(self.folder.path / SETUP_FILE)     # what 0644 means here
+        else:
+            os.chmod(self.folder.path / SETUP_FILE, 0o644)
         self.assertSetUpAgain()
 
     def test_status_and_values_agree_on_a_symbolic_link(self):

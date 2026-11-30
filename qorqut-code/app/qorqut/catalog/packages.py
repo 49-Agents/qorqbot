@@ -352,8 +352,10 @@ class Catalog:
                     for entry in found:
                         info = entry.stat(follow_symlinks=False)
                         relative = prefix + entry.name
+                        # The scan's stat carries no file number on Windows (0); ``entry.inode()`` reads it there.
+                        # Elsewhere the number is the stat's own, which a scan's number can differ from at a mount point.
                         entries.append((relative, stat.S_ISLNK(info.st_mode),
-                                        info.st_size, info.st_mtime_ns, info.st_ino, info.st_mode))
+                                        info.st_size, info.st_mtime_ns, info.st_ino or entry.inode(), info.st_mode))
                         if stat.S_ISDIR(info.st_mode):
                             pending.append((entry.path, relative + "/"))
         except OSError:
