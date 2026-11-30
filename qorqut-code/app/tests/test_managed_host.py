@@ -775,6 +775,22 @@ class EventLogTest(ManagedTestCase):
         self.assertEqual(json.loads(lines[-1])["seq"], reply["seq"])
         self.assertFalse(client.events(since=reply["seq"])["gap"])
 
+    def test_the_file_shrinks_when_the_log_compacts(self):
+        """Every system: past twice its limit the log rewrites the file to the entries it keeps. A system that would not
+        replace a file still held open leaves every line in place, which this sees as a file that never gets shorter."""
+        client = InProcessHost(self, event_limit=3).ready()
+        path = self.state / layout.EVENTS_FILE
+        counts = []
+        for number in range(8):
+            client.send("s%d" % number, new_uuid())
+            settle(client)
+            counts.append(len(path.read_text().splitlines()))
+            if any(later < earlier for earlier, later in zip(counts, counts[1:])):
+                break
+        self.assertTrue(any(later < earlier for earlier, later in zip(counts, counts[1:])),
+                        "the file never shrank: %r" % (counts,))
+        self.assertLessEqual(max(counts), 2 * 3 + 1)
+
     def test_the_file_remains_readable_after_the_host_is_gone(self):
         running = InProcessHost(self)
         client = running.ready()

@@ -145,10 +145,14 @@ class EventLog:
         with private_files.open_private_file(temporary.parent, temporary.name) as stream:
             for entry in self.items:
                 stream.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8") + b"\n")
-        os.replace(temporary, self.path)
+        # The stream is closed first: a system that will not replace a file its holder still has open (Windows) would
+        # leave every old line in place, and ``append`` swallows that failure.
         self._stream.close()
-        self._stream = self._open("ab")
-        self._lines = len(self.items)
+        try:
+            os.replace(temporary, self.path)
+        finally:
+            self._stream = self._open("ab")
+            self._lines = len(self.items)
 
     def since(self, seq: int, limit: int) -> dict:
         oldest = self.items[0]["seq"] if self.items else self.seq + 1
