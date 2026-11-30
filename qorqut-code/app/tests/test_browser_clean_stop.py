@@ -132,9 +132,11 @@ class ShortTemporaryTest(unittest.TestCase):
     def test_a_new_temporary_folder_is_private_and_still_a_folder_its_owner_can_enter(self):
         # The folder holds Chrome's singleton socket: private to its owner, and on Unix still 0700, so the owner can
         # make the socket inside it (a file mode of 0600 would take that away).
+        # Whether the socket path fits is a check of its own: the shared temporary path of a Mac is too long for it.
         state = Path(tempfile.mkdtemp()) / ("state-" + uuid.uuid4().hex)
         self.addCleanup(shutil.rmtree, state.parent, True)
-        directory = supervisor.short_temporary(state)
+        with mock.patch.object(supervisor, "socket_fits", return_value=True):
+            directory = supervisor.short_temporary(state)
         self.addCleanup(shutil.rmtree, directory, True)
         self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(directory)))
         if os.name != "nt":
