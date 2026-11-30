@@ -674,7 +674,8 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
             raise DomainError("invalid_backup", "The verified backup could not be written") from exc
         # The engine's own snapshot validation: exact predecessor identity and schema, integrity and references.
         Database(temporary, assembly=transition.predecessor).validate_snapshot(temporary)
-        with temporary.open("rb") as handle:
+        # The flush needs a handle that may write: Windows will not flush one opened for reading only.
+        with temporary.open("r+b") as handle:
             os.fsync(handle.fileno())
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
         written = os.lstat(temporary)
