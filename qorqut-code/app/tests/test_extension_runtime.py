@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import InvocationOptions, Principal, new_id, plain
+from qorqut_system import private_files
 
 from qorqut.service.runtime import SERVICES_DO_NOT_FIT
 
@@ -351,9 +352,9 @@ class KeyedRuntimeTest(RuntimeCase):
 
         # The token is in the private file only, which only this user can read.
         saved = self.paths.instance_root / "private" / "extensions" / "keyed" / "setup.json"
-        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertTrue(private_files.is_private_and_mine(private_files.stat_entry(saved.parent, saved.name)))
         for folder in (saved.parent, saved.parent.parent, saved.parent.parent.parent):
-            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(folder)))
         self.assertEqual(self.holding(TEST_TOKEN), [saved])
         self.assertEqual(self.holding("wrong-token-canary"), [])
         listed = self.call(runtime, ordubashy, "extensions_list")
