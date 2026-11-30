@@ -10,7 +10,6 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
 import threading
 
 from qorqut_system import private_files
@@ -325,7 +324,7 @@ class Git:
 
     def commit(self, files: dict[str, bytes | None], runtime: Path, base: str | None,
                message: str) -> str:
-        descriptor, name = tempfile.mkstemp(prefix="git-index-", dir=runtime)
+        descriptor, name = private_files.make_temporary_file(runtime, prefix="git-index-")
         os.close(descriptor)
         os.unlink(name)  # Git expects either a valid index or no file.
         env = {"GIT_INDEX_FILE": name}
@@ -426,7 +425,7 @@ class Git:
                         raise Conflict(f"A checkout path has external changes: {name}")
                 if not updates:
                     return
-                fd, temporary = tempfile.mkstemp(prefix="checkout-index-", dir=index.parent)
+                fd, temporary = private_files.make_temporary_file(index.parent, prefix="checkout-index-")
                 os.close(fd)
                 env = {"GIT_INDEX_FILE": temporary}
                 if index.exists():

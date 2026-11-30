@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 
 from qorqut_operations.background.programs import ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_hash, utc_now
 from qorqut_operations.storage.paths import registered_path
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.storage.safe_io import atomic_write
+from qorqut_system import private_files
 
 HISTORY_REF = "refs/heads/qorqut-tables"
 GLOBAL_DIRECTORY = "files/tables"
@@ -136,7 +136,7 @@ class TableHistory:
                 if canonical_hash(json.loads(saved)) != version["snapshot_hash"]:
                     raise DomainError("versioning_failed", "Existing version marker has different table bytes")
                 return found
-        with tempfile.TemporaryDirectory(prefix="qorqut-table-index-") as temporary:
+        with private_files.temporary_folder(prefix="qorqut-table-index-") as temporary:
             env["GIT_INDEX_FILE"] = str(Path(temporary) / "index")
             git("read-tree", current) if current else git("read-tree", "--empty")
             blob = oid(git("hash-object", "-w", "--stdin", data=self.bytes(snapshot)))

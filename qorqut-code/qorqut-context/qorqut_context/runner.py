@@ -12,7 +12,6 @@ import re
 import select
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Protocol
@@ -171,7 +170,7 @@ class AppServerRunner:
         log = PrivateLog(directory, self.config.diagnostic_bytes)
         try:
             # Scratch contains no data, runtime logs, repository, or host instructions.
-            with termination_guard(), tempfile.TemporaryDirectory(prefix="qorqut-context-model-") as scratch:
+            with termination_guard(), _private_files.temporary_folder(prefix="qorqut-context-model-") as scratch:
                 return self._run(stage, instructions, payload, definitions, tools, output_schema,
                                  directory, scratch, log, on_identity, on_usage)
         finally:

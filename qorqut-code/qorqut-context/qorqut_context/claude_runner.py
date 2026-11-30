@@ -19,11 +19,10 @@ import queue
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
-from qorqut_system import channel, processes
+from qorqut_system import channel, private_files, processes
 
 from .runner import PrivateLog, RunResult, RunnerError, termination_guard
 from .engine import atomic_write
@@ -65,7 +64,7 @@ class ClaudeRunner:
         directory = Path(directory)
         log = PrivateLog(directory, self.config.diagnostic_bytes)
         try:
-            with termination_guard(), tempfile.TemporaryDirectory(prefix="qorqut-context-model-") as scratch:
+            with termination_guard(), private_files.temporary_folder(prefix="qorqut-context-model-") as scratch:
                 return self._run(stage, instructions, payload, definitions, tools, output_schema,
                                  directory, Path(scratch), log, on_identity, on_usage)
         finally:

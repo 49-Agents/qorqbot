@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
 from typing import Iterable, Protocol
+
+from qorqut_system import private_files
 
 from .schema import ContextError, attributes as normalize_attributes, digest, value_key
 
@@ -132,7 +133,7 @@ class SQLiteIndex:
 
     def rebuild(self, revision, records):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix="search-", suffix=".sqlite3", dir=self.path.parent)
+        fd, temporary = private_files.make_temporary_file(self.path.parent, prefix="search-", suffix=".sqlite3")
         os.close(fd)
         try:
             with _connection(temporary) as db:

@@ -16,7 +16,6 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-import tempfile
 import threading
 import time
 import re
@@ -848,7 +847,7 @@ class Database:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
             raise DomainError("backup_exists", "Snapshot destination already exists")
-        fd, name = tempfile.mkstemp(prefix=".snapshot-", suffix=".sqlite3", dir=destination.parent)
+        fd, name = private_files.make_temporary_file(destination.parent, prefix=".snapshot-", suffix=".sqlite3")
         os.close(fd)
         temporary = Path(name)
         target = sqlite3.connect(temporary)

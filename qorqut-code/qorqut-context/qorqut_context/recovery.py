@@ -33,7 +33,6 @@ from pathlib import Path
 import re
 import shutil
 import stat
-import tempfile
 from typing import Mapping, Protocol
 
 from qorqut_system import locks, private_files
@@ -550,7 +549,7 @@ def capture(repository, runtime, destination, *, barrier, runtime_locks=(), cloc
             raise RecoveryError("invalid_request", f"The {name} must exist and must not contain the capture")
     _git_directory(repository)
     before = _barrier(barrier)
-    temporary = Path(tempfile.mkdtemp(prefix=".context-capture-", dir=destination.parent))
+    temporary = Path(private_files.make_temporary_folder(destination.parent, prefix=".context-capture-"))
     try:
         markers = {"repository": _marker(repository / MARKERS["repository"], "runtime_root", str(runtime), MARKERS["repository"]),
                    "runtime": _marker(runtime / MARKERS["runtime"], "context_root", str(repository), MARKERS["runtime"])}
@@ -764,7 +763,7 @@ def verify(directory, *, expected_manifest_sha256):
         pack = manifest["git"]["pack"]
         if (directory / PACK).stat().st_size != pack["bytes"] or _sha256(directory / PACK) != pack["sha256"]:
             raise RecoveryError("invalid_capture", "The captured object pack was modified")
-        with tempfile.TemporaryDirectory(prefix="qorqut-context-verify-") as scratch:
+        with private_files.temporary_folder(prefix="qorqut-context-verify-") as scratch:
             repository = Path(scratch) / "repository"
             _materialize_git(directory, manifest, repository, checkout=False)
             _check_closure(repository, manifest)
