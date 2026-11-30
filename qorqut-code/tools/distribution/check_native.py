@@ -73,8 +73,8 @@ def inside(phase):
     assert b'<html' in request('/').lower()
     session = request('/api/session')['data']
     assert session['is_installation_owner'] and session['operational_timezone'] == 'UTC'
-    # The bundled WhatsApp and Slack connectors are the only selected extensions with dashboard assets; they stay dormant.
-    assert sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions']) == ['slack', 'whatsapp']
+    # The bundled WhatsApp connector, Google connection and Slack connector are the only selected extensions with dashboard assets; they stay dormant.
+    assert sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions']) == ['google', 'slack', 'whatsapp']
     def command_line(process):
         try:
             return process.read_bytes()

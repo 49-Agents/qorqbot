@@ -1,6 +1,6 @@
 // One time grid over provider calendars; events stay in the provider.
 // The developer notes on connecting Google Calendar; linked from the empty Calendar only in Testing mode.
-const CALENDAR_GUIDE_URL = 'https://github.com/49-Agents/qorqbot/blob/main/qorqut-code/extensions/google-calendar/docs/CALENDAR.md';
+const CALENDAR_GUIDE_URL = 'https://github.com/49-Agents/qorqbot/blob/main/qorqut-code/extensions/google/docs/CALENDAR.md';
 const calendarZone = () => SJ_ZONE;
 // Navigation and all-day events use literal dates; only timed events are converted to the app zone.
 const calendarDateString = date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : sjDate(date);

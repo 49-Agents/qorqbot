@@ -20,12 +20,18 @@ class ChangeSelection(unittest.TestCase):
         self.assertEqual(self.enabled("qorqut-code/app/qorqut/service/web.py"), {"backend", "dashboard"})
 
     def test_bundled_extensions_run_the_backend_and_build_the_installer(self):
-        for path in ("qorqut-code/extensions/google-calendar/qorqut_google_calendar/calendar.py",
+        for path in ("qorqut-code/extensions/google/qorqut_google/calendar.py",
                      "qorqut-code/extensions/treg/qorqut_treg/operations.py",
                      "qorqut-code/extensions/openrouter/qorqut_openrouter/extension.py",
+                     "qorqut-code/extensions/google/qorqut_google/extension.py",
                      "qorqut-code/extensions/slack/qorqut_slack/extension.py"):
             with self.subTest(path=path):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
+
+    def test_built_in_google_changes_qualify_the_download_not_optional_bundles(self):
+        path = "qorqut-code/extensions/google/qorqut_google/extension.py"
+        self.assertEqual(self.enabled(path), {"backend", "distribution"})
+        self.assertEqual(changes.connector_selection([path]), "none")
 
     def test_docs_skip_but_managed_instructions_and_prompts_run(self):
         self.assertEqual(self.enabled("RELEASES.md", "qorqut-code/docs/INSTALLATION.md"), set())

@@ -1,8 +1,7 @@
 // A small owner-only walkthrough. Navigation is real; the only message the tour ever sends is the hello its last step types for the
 // owner, when the owner presses done. Progress belongs to the installation, not a browser.
 const onboarding = (() => {
-  const chapterTitles = {online: 'get started', workspace: 'your workspace', projects: 'projects and decisions', yours: 'make it yours',
-    connect: 'connect your tools'};
+  const chapterTitles = {online: 'get started', workspace: 'your workspace', connect: 'connect your tools'};
   const pane = () => document.querySelector('#agpad');
   // One tour for everyone: Qorqbot runs every agent, and the owner only uses Chat. Ordubashy starts with the first Chat message.
   const allSteps = [
@@ -22,46 +21,6 @@ const onboarding = (() => {
       body: 'The right side is Ordubashy’s workspace. Focus keeps what needs you in one place: signoffs waiting for your answer, with your own notes below. The feather beside Browser brings you back to them.',
       hint: 'Only you see these notes; agents never read them.',
       target: pane},
-    {id: 'projects', chapter: 'projects', title: 'start a project',
-      body: 'Projects keep the work, records and context for one client or company apart. You create them by asking.',
-      instructions: ['In Chat, ask Ordubashy: “Create a project for …” with a name and what it is for.', 'He prepares it and asks for your signoff before anything is created.'],
-      hint: 'Opening a project from a link or record switches the whole workspace to it.',
-      target: () => document.querySelector('#global-agent-chat .gchat-composer')},
-    {id: 'signoffs', chapter: 'projects', view: 'focus', title: 'signoffs',
-      body: 'When an agent needs your approval, such as for creating a project, it waits as a Signoff at the top of Focus. Nothing happens until you approve it. Due reminders show up there too.',
-      example: {agent: 'Ordubashy', title: 'Create the project “Acme Bakery”', detail: 'A project for the bakery’s orders, suppliers and weekly menu.'},
-      target: pane, action: 'open signoffs',
-      run: () => { sgAttentionNavigate(null); return 'Close the list, or press Esc, to continue the walkthrough.'; }},
-    {id: 'settings', chapter: 'yours', title: 'settings', menu: true,
-      body: 'Settings holds your connections, the client and model each agent uses, the theme and text size, and values such as API keys.',
-      hint: 'Walkthrough, in this same menu, takes this tour again, or one chapter of it.',
-      target: () => document.querySelector('[data-global-settings]'),
-      // terminals-begin
-      terminals: {body: 'Settings holds your connections, how agents run, the client and model each agent uses, the theme and text size, and values such as API keys.'},
-      // terminals-end
-    },
-    // No target: the whole screen dims and the promise stands on its own.
-    {id: 'privacy', chapter: 'connect', title: 'your data stays yours', wide: true, standalone: true,
-      body: '<b class="onboarding-promise">Your work stays on this computer.</b> Qorqbot’s servers know only your sign-in email and that Qorqbot is in use. Never your conversations, files or what your agents do.',
-      instructions: ['What you ask your agents goes to Claude or Codex under your own account, the same as when you use them directly.'],
-      target: () => null,
-      // terminals-begin
-      terminals: {instructions: ['What you ask your agents goes to Claude Code under your own account, the same as when you use it directly.']},
-      // terminals-end
-    },
-    {id: 'connect-overview', chapter: 'connect', title: 'two ways to reach your tools', wide: true, standalone: true,
-      body: 'Both are optional.',
-      instructions: ['<b>Agent browser:</b> built into Qorqbot and the default way agents use websites. Works with both Claude Code and Codex. To connect a site, ask Ordubashy, for example “connect my Notion”. It opens the sign-in page in the agent browser and you sign in yourself, so your password goes only to that website.',
-        '<b>Extensions:</b> extra tools that run inside Qorqbot and work with both Claude Code and Codex. Start with treg: one key gives your agents thousands of live data lookups, such as search results and company details. Add your key in Settings under Extensions.'],
-      target: () => null,
-      // terminals-begin
-      terminals: {instructions: ['<b>Agent browser:</b> built into Qorqbot and the default way agents use websites. Works with Claude Code. To connect a site, ask Ordubashy, for example “connect my Notion”. It opens the sign-in page in the agent browser and you sign in yourself, so your password goes only to that website.',
-        '<b>Extensions:</b> extra tools that run inside Qorqbot and work with Claude Code. Start with treg: one key gives your agents thousands of live data lookups, such as search results and company details. Add your key in Settings under Extensions.']},
-      // terminals-end
-    },
-    {id: 'browser-setup', chapter: 'connect', tab: 'settings', title: 'agent browser',
-      body: 'It sets itself up, and Ordubashy fixes it if something goes wrong. This card shows when it’s ready. Websites Ordubashy connects for you are listed with it.',
-      target: () => document.querySelector('[data-cx-browser-area]')},
     // The tour ends where the first conversation starts, so his questions never arrive behind the tour.
     {id: 'chat', chapter: 'connect', title: 'say hello', hello: true,
       body: 'Type “hi, help me get set up” and press send. Ordubashy asks a few quick questions about you, then connects the tools you want him to use.',
@@ -334,10 +293,7 @@ const onboarding = (() => {
     }
     // A standalone step dims the whole screen. Every other step opens its agent view first, because its target (Chat's
     // composer, for example) may not exist until then.
-    if (step.standalone) {
-      if (step.id === 'privacy' && (state.scope !== 'global' || state.globalTab !== 'settings')) await selectGlobal('settings');
-      return;
-    }
+    if (step.standalone) return;
     if (state.scope !== 'global' || state.globalTab !== 'agents' || !document.querySelector('.global-agents')) await selectGlobal('agents');
     if (!isCurrent(token)) return;
     await waitFor(() => document.querySelector('.global-agents')?.openAgent);

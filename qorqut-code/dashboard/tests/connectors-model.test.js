@@ -20,7 +20,7 @@ test('unknown statuses fall back safely', () => {
 });
 
 test('every catalog id has copy and an icon', () => {
-  for (const id of ['openrouter', 'treg', 'whatsapp', 'slack']) {
+  for (const id of ['openrouter', 'treg', 'whatsapp', 'google', 'slack']) {
     assert.ok(model.COPY[id]?.name && model.COPY[id].does && model.COPY[id].privacy, id);
     assert.ok(model.ICONS[id], id);
   }
@@ -96,4 +96,22 @@ test('slack has no connect button: Ordubashy sets it up, the card shows the work
     ['Not set up', 'Connected', 'Needs attention']);
   assert.strictEqual(model.polls(slack('connected')), false);
   assert.match(model.COPY.slack.does, /needs your approval/);
+});
+
+test('google has no connect button: Ordubashy sets it up, the card shows the account and disconnects or cancels', () => {
+  const google = (status, extra) => item('google', 'extension', status, extra);
+  assert.deepStrictEqual(model.action(google('not_set_up')), {kind: 'none'});
+  assert.deepStrictEqual(model.action(google('not_installed')), {kind: 'none'});
+  assert.deepStrictEqual(model.action(google('setting_up')), {kind: 'google-disconnect', label: 'Cancel set-up', quiet: true});
+  assert.deepStrictEqual(model.action(google('connected', {email: 'owner@example.com'})), {kind: 'google-disconnect', label: 'Disconnect', quiet: true});
+  assert.deepStrictEqual(model.action(google('needs_attention')), {kind: 'google-disconnect', label: 'Disconnect', quiet: true});
+  assert.match(model.note(google('not_set_up')).text, /connect my Gmail/);
+  assert.match(model.note(google('setting_up')).text, /never types your password/);
+  assert.deepStrictEqual(model.note(google('connected', {email: 'owner@example.com'})), {text: 'Connected as owner@example.com.', tone: 'info'});
+  assert.deepStrictEqual(model.note(google('connected')), {text: 'Connected.', tone: 'info'});
+  assert.strictEqual(model.note(google('needs_attention')).tone, 'warn');
+  assert.deepStrictEqual(['not_set_up', 'setting_up', 'connected', 'needs_attention'].map(state => model.status(google(state)).label),
+    ['Not set up', 'Setting up', 'Connected', 'Needs attention']);
+  assert.strictEqual(model.polls(google('setting_up')), false);
+  assert.match(model.COPY.google.does, /needs your approval/);
 });

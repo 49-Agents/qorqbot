@@ -157,6 +157,9 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     runtime.managed_launch = launch
     from qorqut.inbox.broadcasts import BroadcastDispatcher
     runtime.broadcast_dispatcher = BroadcastDispatcher(runtime, runtime.broadcasts, launch)
+    # The email engine child and the new-mail note writer: composed in every installation, started with the other services.
+    from qorqut.mail_engine import compose as compose_mail_engine
+    compose_mail_engine(runtime)
     if model_client_factory is None:
         service_provider = {key: os.environ[key] for key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "QORQUT_BACKGROUND_MODEL") if key in os.environ}
         model_client_factory = background_model_factory(local, service_provider)

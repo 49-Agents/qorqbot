@@ -53,6 +53,7 @@ class ExtensionNamesTest(unittest.TestCase):
         factories = self.tool.shipped_factories()
         self.assertIn("qorqut_telegram.extension:create", factories)
         self.assertIn("qorqut_whatsapp.extension:create", factories)
+        self.assertIn("qorqut_google.extension:create", factories)
         self.assertIn("qorqut_slack.extension:create", factories)
         # Telegram's own tables are composed from this checkout's package, in a process of its own.
         telegram = [name for name in self.core if name.startswith("telegram_")]
@@ -93,7 +94,7 @@ class ExtensionNamesTest(unittest.TestCase):
         self.assertEqual(self.tool.clashes([], ["telegram_bot"], self.core),
                          ["The id rule: the extension id telegram_bot is the id telegram followed by _ and more."])
         self.assertEqual(self.tool.id_clashes(["telegram_bot"]), [("telegram", "telegram_bot")])
-        self.assertEqual(self.tool.id_clashes(["google"]), [("google", "google_calendar")])
+        self.assertEqual(self.tool.id_clashes(["google"]), [])
 
     def test_a_shipped_package_this_copy_does_not_hold_is_left_out_and_said(self):
         # As in the release export, which leaves the optional Fastmail package out: neither a folder nor importable.

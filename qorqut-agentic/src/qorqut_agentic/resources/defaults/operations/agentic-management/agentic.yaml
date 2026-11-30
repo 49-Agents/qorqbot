@@ -33,6 +33,11 @@ entries:
     description: Turn on voice input (speech to text in Chat) for the owner with their own OpenRouter account, check it, or fix it.
     when_to_use: Ordubashy only. Whenever the owner asks to set up, turn on, check or fix voice input, speech to text, the Chat microphone or OpenRouter, and in the voice-input step of the get-set-up workflow.
     path: skills/set-up-voice-input/SKILL.md
+  - id: set-up-google
+    kind: skill
+    description: Connect the owner's own Google account so Ordubashy can read and send their Gmail (every send needs a Signoff), check it, fix it or disconnect it.
+    when_to_use: Ordubashy only. Whenever the owner asks to connect, check, fix or disconnect Google or Gmail, or Google is their mail tool in the connect-tools step of the get-set-up workflow.
+    path: skills/set-up-google/SKILL.md
   - id: set-up-slack
     kind: skill
     description: Connect the owner's Slack so Ordubashy can read, search and send as the owner (every send needs a Signoff), check it, fix it or disconnect it.

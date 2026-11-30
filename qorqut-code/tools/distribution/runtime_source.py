@@ -35,18 +35,17 @@ POLICY = "qorqbot-native-runtime-v1"
 
 # Default native-core components. Anything else must be an explicitly excluded family or it needs a reviewed decision.
 CORE_COMPONENTS = ("qorqut-code", "qorqut-operations", "qorqut-context", "dashboard", "qorqut-agentic",
-                   "document-history", "email-management")
+                   "document-history", "email-management", "email-engine")
 # Components that never ship in the default payload. Matched by name token so a renamed checkout of one is still recognised.
 EXCLUDED_FAMILIES = (
     ("fastmail", re.compile(r"(?:^|-)fastmail(?:-|$)")),
     ("telegram", re.compile(r"(?:^|-)telegram(?:-|$)")),
-    ("email-engine", re.compile(r"(?:^|-)email-engine(?:-|$)")),
     ("paper", re.compile(r"(?:^|-)paper(?:-|$)")),
     ("content", re.compile(r"(?:^|-)content(?:-(?:library|thinking))?(?:-|$)|^content-library$")),
     ("cloudflare", re.compile(r"cloudflare")),
 )
 # Import roots of the excluded components: a retained module must not import them unguarded.
-EXCLUDED_IMPORT_ROOTS = frozenset({"qorqut_fastmail", "engine_email", "qorqut_paper", "email_outreach", "qorqut_content",
+EXCLUDED_IMPORT_ROOTS = frozenset({"qorqut_fastmail", "qorqut_paper", "email_outreach", "qorqut_content",
                                    "content_library", "qorqut_telegram"})
 
 TEST_DIRS = {"tests", "test", "__tests__", "__snapshots__", "test-results", "coverage"}
@@ -96,7 +95,9 @@ REQUIRED_RUNTIME_ASSETS = {
                          "qorqut-code/dashboard/LICENSES/xterm-MIT.txt", "qorqut-code/dashboard/THIRD-PARTY-NOTICES.md"),
     "core-instructions": ("qorqut-agentic/src/qorqut_agentic/resources/defaults/roles/imported-roles",
                           "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/source-instructions/email/plugin.yaml", "qorqut-code/app/qorqut/release_worker/lifetime.py"),
-    "google-calendar": ("qorqut-code/extensions/google-calendar/pyproject.toml",),
+    "email-engine": ("services/email-engine/pyproject.toml", "services/email-engine/LICENSE",
+                     "services/email-engine/engine_email/__main__.py"),
+    "google": ("qorqut-code/extensions/google/pyproject.toml", "qorqut-code/extensions/google/LICENSE"),
     "treg": ("qorqut-code/extensions/treg/pyproject.toml",),
     "openrouter": ("qorqut-code/extensions/openrouter/pyproject.toml",),
     "slack": ("qorqut-code/extensions/slack/pyproject.toml", "qorqut-code/extensions/slack/LICENSE"),
@@ -115,9 +116,13 @@ NOTICE_NAMES = re.compile(r"^(?:LICENSE|LICENCE|NOTICE|COPYING|THIRD[-_ ]PARTY)(
 # bundles and dashboard assets whose own path names the provider are.
 PAYLOAD_GROUPS = {
     "telegram": (("telegram",),), "cloudflare": (("cloudflare",),), "fastmail": (("fastmail",),),
-    "paper": (("paper",),), "email-engine": (("engine", "email"), ("email", "engine")),
+    "paper": (("paper",),),
     "content": (("qorqut", "content"), ("content", "library")),
 }
+# The email engine is core content: every installation runs it as a child of the service. Its Fastmail provider module
+# (``fastmail.py``) is part of the engine, not the optional Fastmail extension, so the paths of the engine are never a payload
+# group. ``engine_email/`` is the same package as a wheel names it.
+CORE_ENGINE_PATHS = ("services/email-engine/", "engine_email/")
 CODE_SUFFIXES = {".py", ".go", ".js", ".mjs", ".cjs", ".css", ".html", ".svg"}
 MIGRATION_PARTS = re.compile(r"^(?:migrations?|migrate|migration_.*)$")
 DASHBOARD_ASSET_DIRS = {"js", "css", "icons"}
@@ -225,7 +230,7 @@ def exclusion(component, local):
             return "build-deployment-tools"
         if local.startswith(RELEASE_PACKAGE) and local[len(RELEASE_PACKAGE):] not in RELEASE_HELPERS:
             return "release-executor"
-    if component in {"dashboard", "qorqut-operations"} and parts[0] == "tools":
+    if component in {"dashboard", "qorqut-operations", "email-engine"} and parts[0] == "tools":
         return "build-tools"
     return None
 
@@ -469,6 +474,8 @@ def payload_group(relative, packaged=False):
     ``packaged`` is true for a path inside a Python package (or a wheel).
     """
     parts = PurePosixPath(relative).parts
+    if relative.startswith(CORE_ENGINE_PATHS):
+        return None
     # Agentic owns optional-connector prose too. These data-only sources cannot
     # load a provider or grant its tools; the selected native binding gates delivery.
     if ("qorqut_agentic/resources/defaults/operations/source-instructions/" in relative

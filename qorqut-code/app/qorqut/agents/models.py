@@ -30,7 +30,7 @@ def scope_schema(capabilities):
 # What a caller may write, and what a saved profile may still hold.
 SCOPE_SCHEMA = scope_schema(GLOBAL_CAPABILITIES)
 # Saved profiles retain this historical provider grant when its optional package is removed.
-KNOWN_OPTIONAL_CAPABILITIES = frozenset({"manage_fastmail"})
+KNOWN_OPTIONAL_CAPABILITIES = frozenset({"manage_fastmail", "manage_gmail"})
 STORED_SCOPE_SCHEMA = scope_schema(GLOBAL_CAPABILITIES | RETIRED_GLOBAL_CAPABILITIES | KNOWN_OPTIONAL_CAPABILITIES)
 PLUGIN_GRANT_SCHEMA = {"type": "object", "additionalProperties": False,
     "required": ["id", "version", "digest", "config"],

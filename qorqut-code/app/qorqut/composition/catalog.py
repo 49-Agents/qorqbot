@@ -147,6 +147,7 @@ BUILTIN_CATALOG = (
       ("calendar_calendars_list", "calendar_events_list", "calendar_event_get")),
     *(CatalogEntry(name, False, "compound", frozenset({"mcp", "dashboard"})) for name in
       ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")),
+    CatalogEntry("calendar_event_invite", True, "compound", frozenset({"mcp"})),
     # Legacy reminder alias remains available independently of an owner delivery connector.
     CatalogEntry("owner_reminder", False, "records", frozenset({"mcp", "dashboard"})),
     # Shared reminders for the owner, Ordubashy and other registered agents; owner_reminder and owner_reminders_list are thin wrappers.

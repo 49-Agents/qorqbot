@@ -65,7 +65,7 @@ source for the unified exporter; it is not the normal release entry point.
 
 ```sh
 python3.12 tools/prepare-local.py --source-root /abs/path/export --output /abs/path/prepared \
-  [--with-content] [--with-paper] [--with-fastmail] [--with-google-calendar]
+  [--with-content] [--with-paper] [--with-fastmail] [--with-google]
 ```
 
 `--output` must be absent or empty and must not contain or lie inside the export. Symlinks anywhere in the export that are
@@ -83,12 +83,14 @@ environment are ignored (index, proxy, certificate and cache settings are kept f
    environment (for example the Paper service's FastAPI closure), or does not match the local version is reported as an
    integration error, as is the same distribution built twice;
 3. installs `prepared/venv` in one `pip install` with the complete first-party set as explicit wheel files (Operations,
-   Context, document history, any selected content library/adapter, Paper host bridge and Fastmail host
-   bridge, the optional Google Calendar provider (`--with-google-calendar`, built from
-   `qorqut-code/extensions/google-calendar`) and the host as `qorqut_core-….whl[service]`) under `app/service-constraints.txt` (and, with
+   Context, document history, the email engine (`qorqut-engine-email`, always), any selected content library/adapter, Paper host
+   bridge and Fastmail host
+   bridge, the Google connection (`--with-google`, built from
+   `qorqut-code/extensions/google`) and the host as `qorqut_core-….whl[service]`) under `app/service-constraints.txt` (and, with
    `--with-fastmail`, the Fastmail package's own `constraints.txt`); third-party dependencies come from the package index;
-4. with `--with-fastmail`, creates `prepared/email-engine-venv` for the email engine (the transport of the Fastmail provider)
-   and installs its wheel there. A standard preparation builds no email engine and creates no such environment;
+4. with `--with-fastmail`, also creates `prepared/email-engine-venv` and installs the same email engine wheel there, as the
+   separate transport of the Fastmail provider. A standard preparation creates no such environment (the engine in `prepared/venv`
+   is started by the service itself, see below);
 5. with `--with-paper`, creates `prepared/paper-service-venv` from the service's hash-locked
    `requirements/runtime.lock` (which must name no first-party package) plus its wheel, so its web-framework dependencies
    never enter the host environment;
@@ -138,36 +140,43 @@ needs no copy of the map.
 
 **Extensions.** No extension is selected by default. To select one, write a JSON file naming its trusted factory
 (`qorqut_paper.extension:create`, `qorqut_content.extension:create`, `qorqut_fastmail.extension:create`,
-`qorqut_google_calendar.extension:create`), for example:
+`qorqut_google.extension:create`), for example:
 
 ```json
 {"extensions": [{"factory": "qorqut_paper.extension:create", "config": {}}]}
 ```
 
 The file holds exactly the `extensions` list and is passed to the initializer with `--extensions-config`. Each
-named package must have been prepared (`--with-paper`, `--with-content`, `--with-fastmail`, `--with-google-calendar`) and installed in `prepared/venv`;
+named package must have been prepared (`--with-paper`, `--with-content`, `--with-fastmail`, `--with-google`) and installed in `prepared/venv`;
 selecting anything else is refused before any file is written. See [Extensions](EXTENSIONS.md) for each factory's
 configuration.
 
 Optional integrations are configured per their own documents: [Email ownership](EMAIL-OWNERSHIP.md),
 [Calendar](CALENDAR.md), [Telegram](TELEGRAM-OWNER-BRIDGE.md),
-[browser control](BROWSER-CONTROL.md) and the WhatsApp README above. In the downloads WhatsApp is built in and
-dormant: the owner sets it up by asking Ordubashy or from Settings > Connections, with no terminal step.
+[browser control](BROWSER-CONTROL.md) and the WhatsApp README above. In the downloads WhatsApp and the Google connection
+(`google`, Gmail under the built-in email engine) are built in and dormant: the owner sets each up by asking Ordubashy or from
+Settings > Connections, with no terminal step.
 
-**Fastmail provider (optional).** The core contains no Fastmail code, no email engine and needs no mailbox file. To use the
+**Built-in email engine.** Every installation carries the email engine (`python -m engine_email`) in `prepared/venv` and the
+service runs it as a child process (service `mail_engine`): on a free loopback port, with a fresh administration token at every
+start, its database and `endpoint.json` under `<instance>/private/mail-engine/`, restarted with backoff if it dies and stopped
+with the service. With no mail account it only waits and is given no Fastmail access: the Fastmail extension below, when it is
+configured for an external engine, keeps using that engine.
+
+**Fastmail provider (optional).** The core contains no Fastmail code and needs no mailbox file. To use the
 `fastmail_*` operations and Fastmail CalDAV, prepare with `--with-fastmail`: this installs the `qorqut-fastmail` bridge into
-`prepared/venv` and the email engine into the separate `prepared/email-engine-venv` (`python -m engine_email`, see its README
+`prepared/venv` and the email engine again into the separate `prepared/email-engine-venv` (`python -m engine_email`, see its README
 and deployment notes in that component). Nothing is configured or started by the preparation. Run the engine yourself, then
 name `qorqut_fastmail.extension:create` in the extensions file with `engine_url` and `admin_token_file` (an absolute private
 file holding the engine administration token), as in [Extensions](EXTENSIONS.md). The extension adds no table, so a store
 prepared without it opens with it and the reverse.
 
-**Google Calendar provider (optional).** The core contains no Google Calendar adapter or OAuth helper. To use Google events,
-prepare with `--with-google-calendar`: this installs the `qorqut-google-calendar` wheel into `prepared/venv` and nothing else, so
-a standard preparation records and installs no Google wheel. Nothing is selected, connected or started by the preparation.
-Name `qorqut_google_calendar.extension:create` (empty `config`) in the extensions file, then connect an account with
-`python -m qorqut_google_calendar.connect` as described in [Calendar](CALENDAR.md). Until an account is connected the extension
-only makes a `google` connection type available; it contacts no Google service.
+**Google connection (shipped in the downloads).** The `google` extension (`qorqut_google.extension:create`, source in
+`qorqut-code/extensions/google`) is built into every download and selected like WhatsApp, and stays dormant until the owner sets
+up their own Google key with Ordubashy. A source preparation adds it with `--with-google`: this installs the `qorqut-google` wheel
+into `prepared/venv` and nothing else, and a standard preparation records and installs no such wheel. Nothing is selected,
+connected or started by the preparation, and no Google service is contacted. Its calendar side needs nothing more; an own-client
+entry is made with `python -m qorqut_google.calendar_connect` ([Calendar](CALENDAR.md)).
 
 Paper, when selected, runs separately from `prepared/paper-service-venv`. Always give it an explicit settings
 file (`EMAIL_OUTREACH_CONFIG`), for example with the safe fake transport, handoff and context kinds first:

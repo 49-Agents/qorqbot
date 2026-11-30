@@ -148,6 +148,13 @@ class Redaction(unittest.TestCase):
             self.assertNotIn(key, found[0]["arg"])
             self.assertNotIn(key, found[0]["error"])
 
+    def test_google_app_secret_and_one_time_code(self):
+        cmd = "open GOCSPX-made-up-for-tests-0001 'http://127.0.0.1:41000/?state=s1&code=made-up-one-time-code&scope=x'"
+        arg = tc.calls([use("1", "Bash", {"command": cmd}), result("1", "ok", False)])[0]["arg"]
+        for secret in ("GOCSPX-made-up-for-tests-0001", "made-up-one-time-code"):
+            self.assertNotIn(secret, arg)
+        self.assertIn("state=s1&code=[REDACTED]&scope=x", arg)
+
     def test_arg_and_error(self):
         cmd = "curl -H 'Authorization: Bearer abcdefghijklmnop1234' -d password=hunter2 sk-abcdefghijkl1234 ghp_aaaaaaaaaaaaaaaa"
         found = tc.calls([use("1", "Bash", {"command": cmd}), result("1", 'bad token: "s3 cret" api_key=zzz', True)])

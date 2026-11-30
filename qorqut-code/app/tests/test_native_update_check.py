@@ -349,7 +349,7 @@ except RuntimeError as exc:
 LAUNCHER = """
 import json, os
 from pathlib import Path
-TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, SLACK_FACTORY = "treg:create", "openrouter:create", "whatsapp:create", "slack:create"
+TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY, SLACK_FACTORY = "treg:create", "openrouter:create", "whatsapp:create", "google:create", "slack:create"
 def read_json(path): return json.loads(Path(path).read_text())
 def save_json(path, value): Path(path).write_text(json.dumps(value))
 def installation_processes(root): return []

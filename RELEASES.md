@@ -20,7 +20,7 @@ Downloads and setup instructions are available at
 acceptance and native macOS 14 acceptance remain pending.
 
 GitHub Releases hosts versioned releases, including
-[1.6.4](https://github.com/49-Agents/qorqbot/releases/tag/v1.6.4),
+[1.6.5](https://github.com/49-Agents/qorqbot/releases/tag/v1.6.5),
 published November 29, 2026. A release
 page can host both the application and separate
 connector assets, with a short index linking to each connector's setup guide.
@@ -39,7 +39,8 @@ The [release runbook](qorqut-code/docs/distribution/RELEASE-RUNBOOK.md) describe
 build and acceptance steps. Publication is a distinct maintainer action after
 source, artifact and license checks are complete. The release's scope and
 platform limitations are described in
-[1.6.4](qorqut-code/docs/distribution/RELEASE-1.6.4.md); the earlier
+[1.6.5](qorqut-code/docs/distribution/RELEASE-1.6.5.md); the earlier
+[1.6.4](qorqut-code/docs/distribution/RELEASE-1.6.4.md),
 [1.6.1](qorqut-code/docs/distribution/RELEASE-1.6.1.md),
 [1.6.0](qorqut-code/docs/distribution/RELEASE-1.6.0.md),
 [1.5.0](qorqut-code/docs/distribution/RELEASE-1.5.0.md),

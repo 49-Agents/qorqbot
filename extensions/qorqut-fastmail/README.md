@@ -44,9 +44,10 @@ mailbox, Project, folder or alias belongs to its configuration; aliases are ordi
 ```
 
 The package must be installed in the host's environment; the host core does not depend on it. The host's preparation tool
-(`qorqut-code/tools/prepare-local.py --with-fastmail`) builds and installs it there, installs `services/email-engine` into the
+(`qorqut-code/tools/prepare-local.py --with-fastmail`) builds and installs it there, installs `services/email-engine` also into the
 separate `email-engine-venv`, and applies this package's own `constraints.txt` (its calendar parser pin) to the host environment.
-A standard preparation (no `--with-fastmail`) builds none of these and records no Fastmail selection. Preparation configures and
+A standard preparation (no `--with-fastmail`) builds no Fastmail package and records no Fastmail selection (the host's own
+built-in engine is in every preparation; an extension configured with an `engine_url` keeps using that engine, not the built-in one). Preparation configures and
 starts nothing: running the engine and naming the extension remain a deliberate installation step.
 
 ## Checks
