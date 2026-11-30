@@ -847,7 +847,6 @@ def walk_entries(folder):
         opened.close()
 
 
-@_takes_a_folder
 def changed_at(target, name=None):
     """When the file's own metadata last changed, in nanoseconds since the epoch.
 
@@ -882,6 +881,7 @@ def _change_time(handle, path):
     return (changed - _FILETIME_EPOCH) * 100
 
 
+@_takes_a_folder
 def stat_entry(folder, name):
     """The identity of ``name`` inside the open folder, without following a final link."""
     name = _checked_name(name)
