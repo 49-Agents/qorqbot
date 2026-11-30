@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+from qorqut_system import platform as _platform
 from qorqut_system import private_files
 
 from .errors import AgenticError, ConflictError, StateConflictError, UnsafePathError
@@ -34,9 +35,23 @@ DIGEST_SETTLE_NS = 2_000_000_000
 DIGEST_CACHE_LIMIT = 20000
 
 
-def _identity(info: os.stat_result) -> tuple:
-    """Everything a content change must disturb: a write updates mtime and ctime; a replace changes the inode."""
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+# Windows keeps the change time apart from ``st_ctime`` (the creation time there), so the layer reads it; elsewhere the
+# stat's own ``st_ctime`` is that time, and no second read is made.
+_CHANGE_TIME_APART = _platform.family() == "windows"
+
+
+def _changed(target, name=None) -> int | None:
+    """The change time the layer reads where the stat does not carry it, else ``None`` (the stat's own is used)."""
+    return private_files.changed_at(target, name) if _CHANGE_TIME_APART else None
+
+
+def _identity(info: os.stat_result, changed: int | None = None) -> tuple:
+    """Everything a content change must disturb: a write updates mtime and the change time; a replace changes the inode.
+
+    ``changed`` is the change time the system layer read, for the systems that keep it apart from ``st_ctime`` (which is
+    the creation time there, so a rewrite would not move it); without it the stat's own value is used."""
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns if changed is None else changed)
 
 
 def split_path(rel: object, *, field: str = "path") -> tuple[str, ...]:
@@ -414,7 +429,7 @@ class SafeTree:
     def _digest_at(self, parent: int, name: str, rel: str) -> FileEntry | None:
         """``digest`` for one entry of an already confined directory; ``None`` when the file is gone."""
         try:
-            current = _identity(private_files.stat_entry(parent, name))
+            current = _identity(private_files.stat_entry(parent, name), _changed(parent, name))
         except FileNotFoundError:
             return None
         known = self._digests.get(rel)
@@ -431,6 +446,7 @@ class SafeTree:
             raise
         try:
             before = os.fstat(fd)
+            changed_before = _changed(fd)
             if not stat.S_ISREG(before.st_mode):
                 raise UnsafePathError(f"path is not a regular file: {rel}", details={"path": rel})
             chunks = []
@@ -442,14 +458,15 @@ class SafeTree:
             data = b"".join(chunks)
             hashed_at = time.time_ns()
             after = os.fstat(fd)
+            changed_after = _changed(fd)
         finally:
             os.close(fd)
         entry = FileEntry(sha256_hex(data), len(data))
-        identity = _identity(before)
+        identity = _identity(before, changed_before)
         # Remember only bytes that provably belong to one settled state of the file: unchanged while it was read,
         # exactly as long as its recorded size, and last changed well before the hash was taken.
-        if (identity == _identity(after) and len(data) == before.st_size
-                and hashed_at - max(before.st_mtime_ns, before.st_ctime_ns) >= DIGEST_SETTLE_NS):
+        if (identity == _identity(after, changed_after) and len(data) == before.st_size
+                and hashed_at - max(before.st_mtime_ns, identity[-1]) >= DIGEST_SETTLE_NS):
             self._digests[rel] = (identity, entry)
         else:
             self._digests.pop(rel, None)
