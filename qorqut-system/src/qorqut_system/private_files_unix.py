@@ -241,6 +241,11 @@ def sync_folder(folder):
     os.fsync(_descriptor(folder))
 
 
+def sync_tree(path):
+    """Make everything written under a folder durable: this system flushes every file system in one call."""
+    os.sync()
+
+
 def is_mine(info):
     """Whether a stat belongs to the user this process runs as."""
     return info.st_uid == os.geteuid()

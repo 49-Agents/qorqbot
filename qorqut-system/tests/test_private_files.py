@@ -6,11 +6,40 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from qorqut_system import private_files
 from qorqut_system.errors import PrivateFileError
 
 import windows_helpers as helpers
+
+
+class SyncTree(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        if os.name == "nt":
+            private_files.make_private_directory(self.root)
+
+    @unittest.skipIf(os.name == "nt", "this system flushes every file system in one call")
+    def test_this_system_flushes_everything_in_one_call(self):
+        with mock.patch.object(os, "sync") as sync:
+            self.assertIsNone(private_files.sync_tree(self.root))
+        sync.assert_called_once_with()
+
+    @unittest.skipIf(os.name != "nt", "this system has no call that flushes everything")
+    def test_windows_flushes_each_file_because_a_folder_cannot_be_flushed(self):
+        (self.root / "deep").mkdir()
+        for name in ("one", "deep/two", "deep/three"):
+            (self.root / name).write_bytes(b"x")
+        with mock.patch.object(os, "fsync") as flush:
+            self.assertIsNone(private_files.sync_tree(self.root))
+        self.assertEqual(flush.call_count, 3)
+
+    @unittest.skipIf(os.name != "nt", "this system does not read the folder")
+    def test_a_folder_that_is_missing_is_refused(self):
+        with self.assertRaises(FileNotFoundError):
+            private_files.sync_tree(self.root / "missing")
 
 
 class PrivateFiles(unittest.TestCase):

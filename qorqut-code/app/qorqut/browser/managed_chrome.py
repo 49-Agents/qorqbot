@@ -386,7 +386,7 @@ def install(root, platform, download=fetch):
         (build / MARKER).write_text(json.dumps({
             "schema_version": 1, "version": VERSION, "platform": platform, "archive_sha256": ARCHIVES[platform],
             "program_size": binary.stat().st_size}, indent=2) + "\n")
-        os.sync()                                # a published build must not be a folder of files still in memory
+        _private_files.sync_tree(build)          # a published build must not be a folder of files still in memory
         if os.path.lexists(final):               # an incomplete or altered build of this version: set aside, then removed
             used = _recorded_builds(root)
             if used is None or final.name in used:

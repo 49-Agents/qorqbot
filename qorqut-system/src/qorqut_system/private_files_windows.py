@@ -992,6 +992,23 @@ def sync_folder(folder):
     _verified(folder)
 
 
+def sync_tree(path):
+    """Make every file written under a folder durable, on a system that cannot flush a folder.
+
+    Each file is flushed through a handle of its own: Windows has no call that flushes every file system at once, and it
+    does not flush a folder. The rename that publishes the folder is what makes the folder's own entry durable."""
+    folder = _native(path)
+    if not os.path.isdir(folder):
+        raise FileNotFoundError(2, "A folder to sync with its files is missing", str(path))
+    for directory, _subfolders, names in os.walk(folder):
+        for name in names:
+            descriptor = os.open(os.path.join(directory, name), os.O_RDWR | os.O_BINARY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
 def is_mine(info):
     """Whether the stat names a file this user owns.
 
