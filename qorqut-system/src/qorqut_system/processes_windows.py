@@ -21,6 +21,7 @@ from ctypes import wintypes
 from collections import namedtuple
 from functools import lru_cache
 import json
+import msvcrt
 import os
 from pathlib import Path
 import platform
@@ -956,6 +957,56 @@ class Conversation:
 def converse(command, *, env=None, timeout=30, output_bound=65536):
     """Start a program and talk to it over its pipes, bounded by ``timeout`` and by ``output_bound`` per stream."""
     return Conversation(command, env=env, timeout=timeout, output_bound=output_bound)
+
+
+_ERROR_BROKEN_PIPE = 109
+_WAIT_STEP = 0.01
+
+
+class OutputWaiter:
+    """Whether one output pipe of a program this layer started has something to read.
+
+    Windows cannot wait on a pipe in ``select``, so this asks ``PeekNamedPipe`` how many bytes are waiting, in short
+    steps, until there are some or the time passes. A pipe whose other end closed answers true, so the next read
+    returns ``b""`` as it does at the end on the other systems."""
+
+    def __init__(self, stream):
+        self._handle = msvcrt.get_osfhandle(stream.fileno())
+        self._available = ctypes.c_ulong()
+        self._closed = False
+
+    def _waiting_bytes(self):
+        """How many bytes the pipe holds, or None when its other end has closed."""
+        handle = wintypes.HANDLE(self._handle)
+        if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(self._available), None):
+            error = ctypes.get_last_error()
+            if error == _ERROR_BROKEN_PIPE:
+                return None
+            raise ctypes.WinError(error)
+        return self._available.value
+
+    def wait(self, timeout):
+        """True when a read will not block: there is data, or the writer has closed its end."""
+        if self._closed:
+            return False
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            waiting = self._waiting_bytes()
+            if waiting is None or waiting > 0:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(_WAIT_STEP, remaining))
+
+    def close(self):
+        """Release the wait; the pipe belongs to the caller, so nothing of it is closed here."""
+        self._closed = True
+
+
+def output_waiter(stream):
+    """A waiter for one output stream of a program this layer started; ``close`` releases it."""
+    return OutputWaiter(stream)
 
 
 class OpenFile(namedtuple('OpenFile', 'name path device inode')):

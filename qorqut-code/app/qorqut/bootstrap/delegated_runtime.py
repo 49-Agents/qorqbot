@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import selectors
 import shlex
 import shutil
 import subprocess
@@ -523,14 +522,13 @@ class DelegatedRuntime:
                 del diagnostic_tail[:-16384]
         error_reader = threading.Thread(target=drain_errors, daemon=True)
         error_reader.start()
-        selector = None
+        waiter = None
         with self.lock:
             self.processes.add(process)
         try:
             process.stdin.write(prompt.encode())
             process.stdin.close()
-            selector = selectors.DefaultSelector()
-            selector.register(process.stdout, selectors.EVENT_READ)
+            waiter = _processes.output_waiter(process.stdout)
             buffer = bytearray()
             total = 0
             thread_id = prior_thread_id
@@ -555,7 +553,7 @@ class DelegatedRuntime:
                         service_stopped = True
                         break
                     heartbeat = time.monotonic() + HEARTBEAT_SECONDS
-                readable = selector.select(timeout=min(1, max(0.05, deadline - time.monotonic())))
+                readable = waiter.wait(min(1, max(0.05, deadline - time.monotonic())))
                 if not readable:
                     if process.poll() is not None:
                         chunk = os.read(process.stdout.fileno(), 65536)
@@ -622,7 +620,7 @@ class DelegatedRuntime:
                         raise DomainError("worker_turn_failed", self.name + " worker turn failed: " + startup_diagnostic(json.dumps(event)))
                 if service_stopped:
                     break
-            selector.close()
+            waiter.close()
             return_code = process.wait(timeout=2)
             error_reader.join(timeout=1)
             if service_stopped:
@@ -633,8 +631,8 @@ class DelegatedRuntime:
                 raise DomainError("worker_turn_failed", self.name + " worker did not complete the turn: " + startup_diagnostic(diagnostic_tail))
             return thread_id, usage, status, status.get("events", [])
         finally:
-            if selector is not None:
-                selector.close()
+            if waiter is not None:
+                waiter.close()
             with self.lock:
                 self.processes.discard(process)
             for stream in (process.stdin, process.stdout):

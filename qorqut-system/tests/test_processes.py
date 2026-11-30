@@ -631,6 +631,35 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class OutputWaiting(unittest.TestCase):
+    """A program's output stream is waited on before it is read, whichever way this system answers that.
+
+    The program writes one byte after a moment, so the first wait has nothing to see and the later ones have; it then
+    ends, which closes its end of the pipe."""
+
+    SLOW = [PYTHON, "-c", "import sys,time\ntime.sleep(0.4)\n"
+                         "sys.stdout.buffer.write(b'x')\nsys.stdout.buffer.flush()\n"]
+
+    def test_a_waiter_says_when_a_read_will_not_block_and_when_the_writer_has_closed(self):
+        process = processes.start_in_background(self.SLOW, stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.end, process)
+        waiter = processes.output_waiter(process.stdout)
+        self.addCleanup(waiter.close)
+        self.assertFalse(waiter.wait(0.05))
+        self.assertTrue(waiter.wait(20.0))
+        self.assertEqual(os.read(process.stdout.fileno(), 1), b"x")
+        self.assertTrue(waiter.wait(20.0))
+        self.assertEqual(os.read(process.stdout.fileno(), 1), b"")
+        waiter.close()
+
+    @staticmethod
+    def end(process):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
 class IdentifiedStopping(Started):
     """Stopping one exact process by its identity, and the signals a detached session host takes."""
 

@@ -582,6 +582,33 @@ def converse(command, *, env=None, timeout=30, output_bound=65536):
     return Conversation(command, env=env, timeout=timeout, output_bound=output_bound)
 
 
+class OutputWaiter:
+    """Whether one output stream of a program this layer started has something to read.
+
+    Unix waits on the stream's own descriptor, so the answer is the system's: data is there, or the other end closed."""
+
+    def __init__(self, stream):
+        self._selector = selectors.DefaultSelector()
+        try:
+            self._selector.register(stream, selectors.EVENT_READ)
+        except BaseException:
+            self._selector.close()
+            raise
+
+    def wait(self, timeout):
+        """True when a read will not block: there is data, or the writer has closed its end."""
+        return bool(self._selector.select(timeout))
+
+    def close(self):
+        """Release the wait; safe to call twice."""
+        self._selector.close()
+
+
+def output_waiter(stream):
+    """A waiter for one output stream of a program this layer started; ``close`` releases it."""
+    return OutputWaiter(stream)
+
+
 class OpenFile(namedtuple('OpenFile', 'name path device inode')):
     """One file a process holds open: its descriptor's name, what it is open on and that file's identity."""
 
