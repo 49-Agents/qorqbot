@@ -1,4 +1,5 @@
-"""Launchers for our programs on Linux and macOS: today's generated ``#!/bin/sh`` scripts and POSIX quoting.
+"""Launchers for our programs on Linux and macOS, the folders this system keeps its own programs in, and today's
+generated ``#!/bin/sh`` scripts and POSIX quoting.
 
 The lines are today's: ``'#!/bin/sh\\nexec ' + shlex.join(parts) + '\\n'`` for a prepared helper, the same with
 ``' "$@"'`` for one that passes an agent's arguments on, the comment line and pre-quoted words of the launchers in a
@@ -11,11 +12,17 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shlex
+import shutil
 
 SHELL = "/bin/sh"
 LAUNCHER_MODE = 0o755
 # Both clients run a hook through a POSIX shell on this system: ``/bin/sh`` itself, or the shell's own choice of it.
 HOOK_QUOTING = {"claude-code": "posix", "codex": "posix"}
+
+
+def rule_path(path) -> str:
+    """A path spelled for an absolute Claude Code permission rule: ``//`` and the path, as today's rules write it."""
+    return "/" + str(path)
 
 
 def launcher_text(parts, *, forward_arguments=False, header="", quoted=False) -> str:
@@ -93,3 +100,20 @@ def client_command(program, arguments=(), *, launcher=None) -> list:
     if launcher is None:
         raise ValueError("A client on this system is given a launcher file")
     return launcher_command(launcher)
+
+def system_path() -> str:
+    """The folders this system keeps its own programs in: the value every caller passes today."""
+    return os.defpath
+
+
+def find(name):
+    """A program of that name in those folders, or None: the ``which`` call every caller makes today."""
+    return shutil.which(str(name), path=os.defpath)
+
+
+def runnable(path):
+    """Whether this system would run the file: it is a file and this user may execute it."""
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False

@@ -60,6 +60,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut_system import platform as _platform
 from qorqut_system import private_files as _private_files
 from qorqut_system import processes as _processes
+from qorqut_system.errors import UnsupportedSystem
 
 DEFAULT_SOCKET = 'qorqut'
 LEGACY_SOCKET = 'bazarlyk'
@@ -130,7 +131,7 @@ class Machine:
 
     def session(self, pid):
         """The terminal session id of the process (a child whose parent ended keeps it; a daemon that made its own session has another)."""
-        return os.getsid(int(pid))
+        return _processes.session_id(int(pid))
 
     def owner(self, pid):
         return _processes.uids(pid)[0]
@@ -165,7 +166,7 @@ class Machine:
 def _try(function, *args, default=None):
     try:
         return function(*args)
-    except (OSError, ProcessLookupError, PermissionError, ValueError, KeyError, IndexError):
+    except (OSError, ProcessLookupError, PermissionError, ValueError, KeyError, IndexError, UnsupportedSystem):
         return default
 
 
@@ -675,12 +676,11 @@ def _write_options_fallback(paths, agent_id, changes):
         raise CutoverError('options_not_written', 'The agent state folder could not be derived')
     current = {key: (read_json(path, 4096) or {}).get(key) for key in ('client', 'model', 'effort')}
     merged = {**current, **changes}
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + f'.{os.getpid()}.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'w') as handle:
-        json.dump({'schema_version': 1, **merged}, handle)
-    os.replace(temporary, path)
+    # Written the way the options reader expects a private file: on Windows a file carries its readers in an access
+    # list, which an open with a mode does not set, so the file would be written and never read back.
+    _private_files.make_private_directory(path.parent, parents=True)
+    _private_files.replace_entry(path.parent, path.name,
+                                 json.dumps({'schema_version': 1, **merged}).encode('utf-8'))
     return merged
 
 
@@ -1022,7 +1022,7 @@ def record_path(paths, stamp):
 def write_record(path, document):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = path.with_name(path.name + '.tmp')
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(descriptor, 'w') as handle:
         json.dump(document, handle, indent=1, sort_keys=True)
     os.replace(temporary, path)

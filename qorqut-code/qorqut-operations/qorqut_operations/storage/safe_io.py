@@ -24,6 +24,14 @@ TEMPORARY_PREFIX = ".qorqut-"
 TEMPORARY_PREFIXES = (TEMPORARY_PREFIX, ".bazarlyk-")
 
 
+def _anchor(path):
+    """The absolute path's own anchor: the drive on Windows, "/" on Unix."""
+    path = Path(path).absolute()
+    if ".." in path.parts or "\0" in str(path):
+        raise DomainError("forbidden", "File path contains an invalid directory component")
+    return path.anchor
+
+
 def _parts(path):
     path = Path(path).absolute()
     if ".." in path.parts or "\0" in str(path):
@@ -33,11 +41,11 @@ def _parts(path):
 
 @contextmanager
 def directory(path, *, create=False):
-    descriptor = private_files.open_folder("/").descriptor
+    descriptor = private_files.open_folder(_anchor(path))
     try:
         for component in _parts(path):
             try:
-                child = private_files.open_child_folder(descriptor, component).descriptor
+                child = private_files.open_child_folder(descriptor, component)
             except FileNotFoundError:
                 if not create:
                     raise
@@ -45,8 +53,8 @@ def directory(path, *, create=False):
                     private_files.make_folder(descriptor, component)
                 except FileExistsError:
                     pass
-                child = private_files.open_child_folder(descriptor, component).descriptor
-            os.close(descriptor)
+                child = private_files.open_child_folder(descriptor, component)
+            descriptor.close()
             descriptor = child
         yield descriptor
     except OSError as exc:
@@ -54,7 +62,7 @@ def directory(path, *, create=False):
             raise DomainError("forbidden", "File path crosses a symbolic link or non-directory") from None
         raise
     finally:
-        os.close(descriptor)
+        descriptor.close()
 
 
 @contextmanager
@@ -75,7 +83,7 @@ def _file(descriptor, name, *, private=False):
             raise DomainError("forbidden", "Managed target is a symbolic link") from None
         raise
     with os.fdopen(file, "rb") as stream:
-        info = os.fstat(stream.fileno())
+        info = private_files.stat_folder(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise DomainError("forbidden", "Managed target is not an ordinary file")
         if private and not private_files.is_private(info):
@@ -164,11 +172,11 @@ def remove_empty_tree(path):
     """Remove only empty managed directories; never follow links or delete files."""
     def clear(descriptor):
         for name in private_files.list_entries(descriptor):
-            child = private_files.open_child_folder(descriptor, name).descriptor
+            child = private_files.open_child_folder(descriptor, name)
             try:
                 clear(child)
             finally:
-                os.close(child)
+                child.close()
             private_files.remove_folder(descriptor, name)
 
     with directory(path) as descriptor:

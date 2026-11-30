@@ -138,7 +138,10 @@ class KeptReadsTests(unittest.TestCase):
 
     def test_an_executable_file_is_still_refused(self):
         (self.root / "notes/shared.txt").chmod(0o755)
-        commit = self.commit("executable")
+        self.git.run("add", "-A")
+        self.git.run("update-index", "--chmod=+x", "notes/shared.txt")
+        self.git.run("commit", "-q", "-m", "executable")
+        commit = self.git.run("rev-parse", "HEAD").decode().strip()
         with self.assertRaises(ContextError):
             self.git.files(commit)
         with self.assertRaises(ContextError):

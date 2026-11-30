@@ -14,9 +14,9 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-import tempfile
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
 
 REF = 'refs/heads/history'
 FORMAT_KEY = 'qorqut.historyformat'
@@ -172,7 +172,7 @@ class Git:
 
     def build_tree(self, entries, work_directory):
         """Write the tree for exactly ``entries`` through a throwaway index."""
-        with tempfile.TemporaryDirectory(prefix='.history-index-', dir=work_directory) as temporary:
+        with private_files.temporary_folder(work_directory, prefix='.history-index-') as temporary:
             index = Path(temporary) / 'index'
             if entries:
                 lines = b''.join(f'{mode} {oid}\t'.encode('ascii') + os.fsencode(path) + b'\0'

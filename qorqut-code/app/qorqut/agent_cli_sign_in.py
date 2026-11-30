@@ -42,7 +42,6 @@ import queue
 import re
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 import unicodedata
@@ -51,6 +50,7 @@ import webbrowser
 
 from qorqut import account_state
 from qorqut_system import platform as _platform
+from qorqut_system import private_files as _private_files
 from qorqut_system import processes as _processes
 
 PROVIDERS = ("claude", "codex")
@@ -606,15 +606,12 @@ def start_sign_in(provider, *, opener=None, environ=None, method=None, run=subpr
             # is a pipe that carries one thing: the code the sign-in page shows, which the owner pastes into Settings
             # (``submit_code``), for a computer that has no browser to receive it. A browser the CLI starts may inherit that
             # pipe's read end; it never writes to it.
-            output = tempfile.TemporaryFile() if hasattr(os, "pread") else None
-            sink = output if output is not None else subprocess.DEVNULL
+            output = _private_files.temporary_file()
             try:
                 pending.process = _popen([found["path"], "auth", "login", "--claudeai"], stdin=subprocess.PIPE,
-                                         stdout=sink, stderr=subprocess.STDOUT if output is not None else subprocess.DEVNULL,
-                                         env=env, cwd=cwd)
+                                         stdout=output, stderr=subprocess.STDOUT, env=env, cwd=cwd)
             except BaseException:
-                if output is not None:
-                    output.close()
+                output.close()
                 raise
             pending.output = output
             pending.stdin = getattr(pending.process, "stdin", None)
@@ -684,7 +681,7 @@ def _read_claude_output(pending, opener):
             finished = pending.cancelled.is_set() or pending.process.poll() is not None
             try:
                 room = OUTPUT_LIMIT - seen["offset"]
-                data = os.pread(file.fileno(), room, seen["offset"]) if room > 0 else b""
+                data = _private_files.read_at(file.fileno(), room, seen["offset"]) if room > 0 else b""
             except (OSError, ValueError):
                 return
             seen["offset"] += len(data)

@@ -19,12 +19,14 @@ from qorqut.extensions import NO_EXTENSIONS
 from qorqut.extension_registry import Loaded
 from qorqut.instance_paths import InstancePaths
 from qorqut.service.changes import ChangeFeed
+from qorqut_system import private_files
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.specs import TableSpec
 
 from test_extension_tables import ROW, SIMPLE, SIMPLE_INDEX
+import windows_access
 
 ITEMS = StorageContribution("tablenote", {"tablenote_items": TableSpec(("id",))}, schema=(SIMPLE,))
 WITH_INDEX = StorageContribution("tablenote", {"tablenote_items": TableSpec(("id",))}, schema=(SIMPLE, SIMPLE_INDEX))
@@ -185,6 +187,7 @@ class PlainStoreCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         folder = Path(directory.name).resolve()
         root = folder / "instance"
+        private_files.make_private_directory(root, parents=True)
         (root / "operations" / ".runtime").mkdir(parents=True, mode=0o700)
         components = {name: folder / name for name in ("app", "dashboard")}
         for path in components.values():
@@ -314,16 +317,25 @@ class MakingFaultsTest(PlainStoreCase):
         self.assertEqual([item.owner for item in recorded(self.paths.database)][1:],
                          ["extension.tablenote", "extension.tableother", "extension.tablethird"])
 
+    def why(self, folder, attempt):
+        """The folder's rules and what this test could add, and the attempt folder's when it is there."""
+        answer = windows_access.why_writing_allowed(folder)
+        return answer + ("; inside, " + windows_access.why_writing_allowed(attempt) if attempt.exists() else "")
+
     def test_a_copy_that_cannot_be_written_refuses_the_extension_and_leaves_the_store(self):
         folder = self.paths.instance_root / making.BACKUPS
-        folder.mkdir(mode=0o500)
-        self.addCleanup(folder.chmod, 0o700)
+        attempt = folder / making.AT_START
+        windows_access.withhold_writing(self, folder, attempt)
         before = objects(self.paths.database)
+        tables_before = attempt.exists()
+        why_before = self.why(folder, attempt)
         due = {"tablenote": Loaded(None, (), Path("/nowhere"), ROW)}
         with self.assertLogs("qorqut.bootstrap.extension_tables", "WARNING") as logged:
             refused = making.make(self.paths, NO_EXTENSIONS, due)
         self.assertEqual(refused, {"tablenote": "Its tables were not made, because the copy of the database that is "
-                                                "made first could not be written."})
+                                                "made first could not be written."},
+                         f"before: tables {tables_before}, {why_before}\n"
+                         f"after: tables {attempt.exists()}, {self.why(folder, attempt)}; copies: {self.copies()}")
         self.assertIn("code=os_error error=PermissionError", logged.output[-1])
         self.assertEqual(objects(self.paths.database), before)
 
@@ -331,8 +343,8 @@ class MakingFaultsTest(PlainStoreCase):
         """The copy refused by the store itself (here its destination exists, so it is never replaced)."""
         from qorqut.extension_registry import TABLES_NOT_COPIED
         folder = self.paths.instance_root / making.BACKUPS
-        folder.mkdir(mode=0o700)
-        (folder / making.AT_START).mkdir(mode=0o700)
+        private_files.make_private_directory(folder)
+        private_files.make_private_directory(folder / making.AT_START)
         taken = folder / making.AT_START / "taken.sqlite3"
         taken.write_bytes(b"")
         due = {"tablenote": Loaded(None, (), Path("/nowhere"), ROW)}

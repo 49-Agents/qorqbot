@@ -41,9 +41,10 @@ SITE = "site"
 _NEW_SITE = ".site-new"
 NOT_JUDGED = "Its dependency wheels cannot be judged: {}."
 # The manifest's platform word of each computer, from ``connectors.host_platform``, and the word of the system Qorqbot
-# runs in there: on Windows it runs inside WSL, a Linux. ``extension_registry.current_platform`` and the markers below
-# both read these, so they cannot drift. This changes when a native Windows app exists.
-HOSTS = {"darwin": "mac", "wsl": "windows", "linux": "linux"}
+# runs in there: a Windows computer answers ``windows``. Inside WSL Qorqbot runs in a Linux; native Windows reads the
+# same Linux word for now, as an interim answer, since which extensions run there and with which wheels is not decided.
+# ``extension_registry.current_platform`` and the markers below both read these, so they cannot drift.
+HOSTS = {"darwin": "mac", "wsl": "windows", "linux": "linux", "windows": "windows"}
 RUNS_IN = {"linux": "linux", "mac": "mac", "windows": "linux"}
 # The markers of the system Qorqbot runs in, as Python reports them there.
 MARKERS = {"linux": {"sys_platform": "linux", "platform_system": "Linux", "os_name": "posix"},

@@ -16,6 +16,20 @@ def checksum(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def keep_inner_logs(installation, report):
+    """Copy the logs the install and the application write inside the installation into the report.
+
+    The report keeps only its own top-level files, and the container is removed afterwards, so a failure inside
+    the installation would otherwise leave nothing but a non-zero command.
+    """
+    for stage in sorted((installation / 'qorqbot/runtime/optional-install').glob('*')):
+        for path in (*sorted(stage.glob('*.log')), stage / 'install.json'):
+            if path.is_file():
+                shutil.copyfile(path, report / f'inner-install-{stage.name}-{path.name}')
+    for path in sorted((installation / 'qorqbot/instance/logs').glob('*.log')):
+        shutil.copyfile(path, report / ('inner-' + path.name))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, required=True)
@@ -151,6 +165,7 @@ def main():
         result['error'] = str(exc)
         raise
     finally:
+        keep_inner_logs(install, report)
         if app is not None:
             subprocess.run(['docker', 'exec', '-w', root, container, './qorqbot', 'stop'], capture_output=True, timeout=60)
         subprocess.run(['docker', 'rm', '-f', container], capture_output=True, timeout=60)

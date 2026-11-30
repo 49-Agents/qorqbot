@@ -10,6 +10,7 @@ import base64
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -45,6 +46,8 @@ class CaptureManifestTests(unittest.TestCase):
 
     def assert_folder_closed(self):
         self.assertEqual(len(self.opened), 1)
+        if not isinstance(self.opened[0], int):
+            return                          # a system without a folder handle reads the folder by its path
         with self.assertRaises(OSError):
             os.fstat(self.opened[0])
 
@@ -63,6 +66,7 @@ class CaptureManifestTests(unittest.TestCase):
         self.assertEqual(self.checked, [])
         self.assert_folder_closed()
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no named FIFO, so a pipe cannot stand in for the manifest")
     def test_refuses_a_pipe_in_place_of_the_manifest_without_waiting(self):
         os.mkfifo(self.root / 'SOURCE-MANIFEST.json')
         with self.assertRaisesRegex(ValueError, 'not a regular file'):

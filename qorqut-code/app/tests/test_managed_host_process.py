@@ -5,7 +5,6 @@ import isolated_cli_environment
 
 import json
 import os
-import signal
 import subprocess
 import sys
 import threading
@@ -16,15 +15,16 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
+from qorqut_system import channel, locks, private_files, processes
 
 from test_managed_host import (FakeSession, InProcessHost, ManagedTestCase, PROTECTED, SLEEPER, new_uuid, settle,  # noqa: F401
-                               wait_for)
+                               read_line, stop_and_wait, wait_for)
 
 
 class SocketPathTest(ManagedTestCase):
     def deep_state(self):
         directory = self.root
-        while len(os.fsencode(str(directory / self.agent / layout.SOCKET_FILE))) < layout.SOCKET_PATH_LIMIT + 10:
+        while channel.path_fits(directory / self.agent / layout.SOCKET_FILE):
             directory = directory / ("nested-directory-%d" % len(directory.parts))
         state = directory / self.agent
         layout.private_directory(state)
@@ -34,6 +34,8 @@ class SocketPathTest(ManagedTestCase):
         path, fallback = layout.socket_path_for(self.state)
         self.assertEqual((path, fallback), (self.state / layout.SOCKET_FILE, False))
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows channel's name is a digest of its path, so a state folder's "
+                                             "length never forces another one")
     def test_a_too_deep_state_directory_gets_a_short_private_socket_path(self):
         state = self.deep_state()
         path, fallback = layout.socket_path_for(state)
@@ -43,6 +45,8 @@ class SocketPathTest(ManagedTestCase):
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(path, layout.socket_path_for(state)[0])          # stable for the same directory
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows channel's name is a digest of its path, so a state folder's "
+                                             "length never forces another one")
     def test_a_host_in_a_deep_directory_works_and_records_the_real_path(self):
         state = self.deep_state()
         running = InProcessHost(self, state=state)
@@ -70,6 +74,15 @@ import time
 time.sleep(600)
 """
 
+LOCKING_PROGRAM = """
+import sys, time
+from qorqut_system import locks
+handle = locks.open_lock(sys.argv[1], sys.argv[2])
+handle.acquire()
+print("held", flush=True)
+time.sleep(600)
+"""
+
 
 def host_cmdline(pid) -> bytes:
     """The host's argument vector, NUL separated, from /proc on Linux and from process_info (psutil) on macOS."""
@@ -86,8 +99,9 @@ def host_cwd(pid) -> str:
     return str(process_info.cwd(pid))
 
 
-class SubprocessHostTest(ManagedTestCase):
-    """A real detached host process with the fake driver, started through the launcher. Linux only here."""
+class SubprocessHost(ManagedTestCase):
+    """A real detached host process with the fake driver, started through the launcher: the fixture, with no tests of
+    its own, so a class that needs only the fixture does not run these tests a second time."""
 
     def setUp(self):
         super().setUp()
@@ -103,15 +117,78 @@ class SubprocessHostTest(ManagedTestCase):
             pass
         launcher.wait_until_gone(self.state, 15)
         for process in self.spawned:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
+            stop_and_wait(process)
 
     def start(self, **changes):
         changes.setdefault("driver", "test_managed_host:FakeSession")
         changes.setdefault("idle_seconds", 0)
         changes.setdefault("env", {})["FAKE_SECRET"] = "SECRET-VALUE-0451"
-        return launcher.start_host(self.state, self.spec(**changes), launcher=self.launcher, timeout=20)
+        try:
+            return launcher.start_host(self.state, self.spec(**changes), launcher=self.launcher, timeout=20)
+        except launcher.LaunchError as error:
+            # The host's own output is the only place its traceback is: the launcher redirects it into the state directory,
+            # and a start that failed carries nothing else of it. The record and the events say how far it got.
+            error.add_note("the host's log, last lines:\n" + self.host_log())
+            error.add_note("the host's record:\n" + self.host_record())
+            error.add_note("the host's events, last lines:\n" + self.host_events())
+            error.add_note("the launcher's inspection: " + self.inspected().status + ": " + self.inspected().reason)
+            raise
+
+    def host_record(self):
+        try:
+            value = layout.read_json(self.state / layout.HOST_FILE)
+        except (OSError, ValueError, TypeError) as problem:
+            return "no record could be read: " + type(problem).__name__
+        return json.dumps(value, indent=1, sort_keys=True) if value else "no record was written"
+
+    def host_events(self, lines=30):
+        try:
+            written = (self.state / layout.EVENTS_FILE).read_text(errors="replace")
+        except OSError as problem:
+            return "no events could be read: " + type(problem).__name__
+        return "\n".join(written.splitlines()[-lines:]) or "the host recorded no event"
+
+    def inspected(self):
+        return launcher.inspect_host(self.state)
+
+    def read_while_running(self, path, tries=40):
+        """A file's bytes, read while the host may be rewriting it.
+
+        The host publishes its record by writing a new file and renaming it over the old one, on every state change. On
+        Windows a name is refused for an instant while it is replaced, which is the same refusal the product's own
+        readers retry (the event log's compact does). A file that stays refused says which one it is, with its size and
+        mode, so a run names what holds it."""
+        refused = None
+        for _attempt in range(tries):
+            try:
+                return path.read_bytes()
+            except PermissionError as error:
+                refused = error
+                time.sleep(0.05)
+        learned = []
+        try:
+            info = path.stat()
+            learned.append("size %d, mode %o" % (info.st_size, info.st_mode))
+        except OSError as problem:
+            learned.append("its stat failed too: %r" % (problem,))
+        try:
+            layout.read_private(path, 1 << 20)
+            learned.append("the layer's reader reads it")
+        except (OSError, ValueError) as problem:
+            learned.append("the layer's reader fails too: %r" % (problem,))
+        raise AssertionError("%s stayed unreadable for %d tries: %r (%s)"
+                             % (path.name, tries, refused, "; ".join(learned)))
+
+    def host_log(self, lines=40):
+        try:
+            written = (self.state / layout.LOG_FILE).read_text(errors="replace")
+        except OSError as problem:
+            return "no host log could be read: " + type(problem).__name__
+        return "\n".join(written.splitlines()[-lines:]) or "the host wrote nothing"
+
+
+class SubprocessHostTest(SubprocessHost):
+    """A real detached host process with the fake driver, started through the launcher. Linux only here."""
 
     def test_a_host_survives_its_clients_death_and_a_fresh_client_finds_verifies_and_drives_it(self):
         verified = self.start()
@@ -126,16 +203,15 @@ class SubprocessHostTest(ManagedTestCase):
         self.assertFalse((self.state / layout.LAUNCH_FILE).exists())
         for path in self.state.iterdir():
             if path.is_file():
-                self.assertNotIn(b"SECRET-VALUE-0451", path.read_bytes(), path.name)
+                self.assertNotIn(b"SECRET-VALUE-0451", self.read_while_running(path), path.name)
 
         # a client process starts a long turn and is killed
         slow = new_uuid()
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path if p))
         process = subprocess.Popen([sys.executable, "-c", CLIENT_PROGRAM, str(self.state), slow], stdout=subprocess.PIPE, env=environment)
         self.spawned.append(process)
-        self.assertEqual(process.stdout.readline().strip(), b"sent")
-        process.kill()
-        process.wait()
+        self.assertEqual(read_line(process.stdout).strip(), b"sent")
+        stop_and_wait(process)
         process.stdout.close()
 
         self.assertTrue(layout.process_alive(verified.host_pid, verified.host_identity))
@@ -199,7 +275,8 @@ class SubprocessHostTest(ManagedTestCase):
             launcher.start_host(self.state, self.spec(), launcher=self.launcher, timeout=2)
         self.assertEqual(caught.exception.reason, "host_unverified")
         self.assertTrue(layout.process_alive(verified.host_pid, verified.host_identity))     # nothing was killed
-        self.assertTrue((self.state / layout.SOCKET_FILE).exists())                           # nothing was cleaned
+        if sys.platform != "win32":      # a Windows channel is a pipe, so no socket file is left to look at
+            self.assertTrue((self.state / layout.SOCKET_FILE).exists())                       # nothing was cleaned
         layout.write_json_private(self.state / layout.HOST_FILE, {**record, "host_command": 1})
         self.assertEqual(launcher.inspect_host(self.state).status, "running")
 
@@ -215,8 +292,8 @@ class SubprocessHostTest(ManagedTestCase):
 
     def test_stale_files_of_a_dead_host_are_cleaned_and_the_next_start_works(self):
         verified = self.start()
-        os.kill(verified.host_pid, signal.SIGKILL)
-        os.killpg(verified.claude_pid, signal.SIGKILL)
+        processes.kill_pid(verified.host_pid)            # the layer: SIGKILL on Unix, the same abrupt end on Windows
+        processes.kill_process_group(verified.claude_pid)
         wait_for(lambda: not layout.lock_held(self.state / layout.LOCK_FILE), message="the lock to be released")
         self.assertEqual(launcher.inspect_host(self.state).status, "absent")
         self.assertTrue((self.state / layout.TOKEN_FILE).exists())
@@ -246,7 +323,9 @@ class LauncherTest(ManagedTestCase):
     def test_prepare_launch_writes_a_private_file_and_refuses_bad_specs(self):
         record = launcher.prepare_launch(self.state, self.spec())
         path = self.state / layout.LAUNCH_FILE
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, layout.LAUNCH_FILE)))
+        if sys.platform != "win32":                 # Windows keeps no owner/group/other bits: its access list holds them
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(json.loads(path.read_text())["token"], record["token"])
         self.assertGreaterEqual(len(record["token"]), 32)
         for bad in ({"agent_id": new_uuid()}, {"folder": "relative"}, {"folder": str(self.root / "missing")}, {"args": [1]},
@@ -357,10 +436,13 @@ class StateHelpersTest(ManagedTestCase):
 
     def test_private_files_are_refused_when_others_can_read_them(self):
         path = self.state / "x.json"
-        path.write_text("{}")
-        os.chmod(path, 0o644)
-        self.assertIsNone(layout.read_json(path))
-        os.chmod(path, 0o600)
+        layout.write_private(path, b"{}")
+        if sys.platform != "win32":
+            # A Windows file keeps its readers in its own access list, which a mode cannot loosen; the other systems say the
+            # same thing in mode bits, so only there can this test make the file readable by another account.
+            os.chmod(path, 0o644)
+            self.assertIsNone(layout.read_json(path))
+            os.chmod(path, 0o600)
         self.assertEqual(layout.read_json(path), {})
         link = self.state / "link.json"
         link.symlink_to(path)
@@ -374,7 +456,7 @@ class StateHelpersTest(ManagedTestCase):
         self.assertTrue(layout.descends_from(os.getpid(), os.getppid()))
         self.assertFalse(layout.descends_from(os.getpid(), os.getpid() + 100000))
         child = subprocess.Popen([sys.executable, "-c", SLEEPER])
-        self.addCleanup(lambda: (child.kill(), child.wait()))
+        self.addCleanup(stop_and_wait, child)
         self.assertTrue(layout.descends_from(child.pid, os.getpid()))
         self.assertFalse(layout.descends_from(os.getpid(), child.pid))
 
@@ -415,7 +497,7 @@ class ReadinessTest(ManagedTestCase):
                 super().start()
                 inner.crash()
         launcher.prepare_launch(self.state, self.spec())
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=Dies).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=Dies)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "claude_exited")
         self.assertNotIn("ready", [e["state"] for e in layout.read_events_file(self.state) if e["type"] == "host_state"])
 
@@ -425,7 +507,7 @@ class ReadinessTest(ManagedTestCase):
                 super().start()
                 threading.Timer(1.0, inner.crash).start()       # after the settle time: the host is ready by then
         launcher.prepare_launch(self.state, self.spec(resume_session_id=new_uuid(), ready_seconds=0.2))
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=DiesLater).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=DiesLater)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "resume_failed")
 
 
@@ -608,7 +690,9 @@ class HostEnvironmentFileTest(ManagedTestCase):
         launch = launcher.prepare_launch(self.state, self.spec())
         launcher._add_host_environment(self.state, {"HTTPS_PROXY": proxy})
         self.assertEqual(json.loads((self.state / layout.LAUNCH_FILE).read_text())["host_env"], {"HTTPS_PROXY": proxy})
-        self.assertEqual((self.state / layout.LAUNCH_FILE).stat().st_mode & 0o777, 0o600)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, layout.LAUNCH_FILE)))
+        if sys.platform != "win32":                 # Windows keeps no owner/group/other bits: its access list holds them
+            self.assertEqual((self.state / layout.LAUNCH_FILE).stat().st_mode & 0o777, 0o600)
         stop = threading.Event()
         host = host_module.ManagedHost(self.state, driver_class=Watching)
         with mock.patch.dict(os.environ):
@@ -624,7 +708,7 @@ class HostEnvironmentFileTest(ManagedTestCase):
     def test_a_bad_host_env_is_an_invalid_launch(self):
         launcher.prepare_launch(self.state, self.spec())
         launcher._add_host_environment(self.state, {"A": 1})
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
     @unittest.skipUnless(sys.platform == "linux", "UserUnitLauncher starts systemd units, which exist only on Linux")
     def test_only_variables_that_cannot_hold_credentials_travel_in_the_systemd_command_line(self):
@@ -652,7 +736,6 @@ class HostEnvironmentFileTest(ManagedTestCase):
 
 class LockProbeTest(ManagedTestCase):
     def test_probes_do_not_make_a_starting_host_see_the_lock_busy(self):
-        import fcntl
         path = self.state / "probe.lock"
         path.touch()
         stop = threading.Event()
@@ -666,17 +749,16 @@ class LockProbeTest(ManagedTestCase):
         try:
             failures = 0
             for _ in range(1500):                       # what a starting host does, while the service polls at full speed
-                descriptor = os.open(path, os.O_RDWR)
+                handle = locks.open_lock(self.state, "probe.lock")
                 try:
-                    if not layout.acquire_lock(descriptor, attempts=20, delay=0.001):
+                    if not layout.acquire_lock(handle.descriptor, attempts=20, delay=0.001):
                         failures += 1
-                    fcntl.flock(descriptor, fcntl.LOCK_UN)
                 finally:
-                    os.close(descriptor)
+                    handle.close()                      # closing the lock file lets go of the lock, as the host does
         finally:
             stop.set()
             for poller in pollers:
-                poller.join()
+                poller.join(10)
         self.assertEqual(failures, 0)
 
     def test_concurrent_probes_never_see_each_other_as_the_holder(self):
@@ -690,45 +772,42 @@ class LockProbeTest(ManagedTestCase):
         for poller in pollers:
             poller.start()
         for poller in pollers:
-            poller.join()
+            poller.join(10)
         self.assertEqual(len(results), 12000)
         self.assertFalse(any(results), "a free lock was reported held")
 
     def test_a_held_lock_is_seen_and_a_real_second_acquire_gives_up(self):
-        import fcntl
         path = self.state / "probe.lock"
-        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, descriptor)
-        self.assertTrue(layout.acquire_lock(descriptor))
+        holder = locks.open_lock(self.state, "probe.lock")
+        self.addCleanup(holder.close)
+        holder.acquire()                                # the layer's exclusive lock, as a running host holds it
         self.assertTrue(layout.lock_held(path))
-        other = os.open(path, os.O_RDWR)
-        self.addCleanup(os.close, other)
+        other = locks.open_lock(self.state, "probe.lock")
+        self.addCleanup(other.close)
         started = time.monotonic()
-        self.assertFalse(layout.acquire_lock(other, attempts=3, delay=0.01))
+        self.assertFalse(layout.acquire_lock(other.descriptor, attempts=3, delay=0.01))
         self.assertLess(time.monotonic() - started, 1.0)
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        holder.release()
         self.assertFalse(layout.lock_held(path))
 
     def test_lock_held_in_another_process(self):
         path = self.state / "probe.lock"
-        holder = subprocess.Popen([sys.executable, "-c", "import fcntl,os,sys,time\nfd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600)\n"
-                                   "fcntl.flock(fd,fcntl.LOCK_EX)\nprint('held',flush=True)\ntime.sleep(60)", str(path)],
-                                  stdout=subprocess.PIPE)
-        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close()))
-        self.assertEqual(holder.stdout.readline().strip(), b"held")
+        environment = dict(os.environ, PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path if p))
+        holder = subprocess.Popen([sys.executable, "-c", LOCKING_PROGRAM, str(self.state), "probe.lock"],
+                                  stdout=subprocess.PIPE, env=environment)
+        self.addCleanup(lambda: (stop_and_wait(holder), holder.stdout.close()))
+        self.assertEqual(read_line(holder.stdout).strip(), b"held")
         self.assertTrue(layout.lock_held(path))
-        holder.kill()
-        holder.wait()
+        stop_and_wait(holder)
         self.assertFalse(layout.lock_held(path))
 
 
 class NegativeCacheTest(ManagedTestCase):
     def test_a_host_that_holds_the_lock_but_never_answers_costs_one_timeout_not_one_per_call(self):
-        import fcntl
         runtime = launcher.HostClient
-        descriptor = os.open(self.state / layout.LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, descriptor)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        holder = locks.open_lock(self.state, layout.LOCK_FILE)
+        self.addCleanup(holder.close)
+        holder.acquire()                                # a host holds the lock for the whole test
         identity = layout.process_identity(os.getpid())
         layout.write_json_private(self.state / layout.HOST_FILE, {
             "schema_version": 1, "agent_id": self.agent, "instance": "i-1", "host_pid": os.getpid(), "host_identity": identity,
@@ -763,7 +842,7 @@ class NegativeCacheTest(ManagedTestCase):
                 self.assertEqual(unreachable.call_count, 2)
 
 
-class StaleClaudeTest(SubprocessHostTest):
+class StaleClaudeTest(SubprocessHost):
     """A host killed outright cannot stop its Claude. The next start must stop that exact process, and only that."""
 
     def orphan(self):
@@ -772,7 +851,7 @@ class StaleClaudeTest(SubprocessHostTest):
 
     def test_a_new_host_does_not_start_beside_the_orphaned_claude_of_a_killed_host(self):
         verified, claude, identity = self.orphan()
-        os.kill(verified.host_pid, signal.SIGKILL)                    # SIGKILL / OOM: no chance to close anything
+        processes.kill_pid(verified.host_pid)                         # killed outright, as a crash or OOM does: no chance to close
         wait_for(lambda: not layout.lock_held(self.state / layout.LOCK_FILE), message="the lock to be released")
         self.assertTrue(layout.process_alive(claude, identity), "the fake driver has no death signal: the orphan is still there")
         again = self.start()
@@ -784,7 +863,7 @@ class StaleClaudeTest(SubprocessHostTest):
 
     def test_clean_stale_records_that_it_stopped_the_orphan(self):
         verified, claude, identity = self.orphan()
-        os.kill(verified.host_pid, signal.SIGKILL)
+        processes.kill_pid(verified.host_pid)
         wait_for(lambda: not layout.lock_held(self.state / layout.LOCK_FILE), message="the lock to be released")
         self.assertTrue(layout.clean_stale(self.state))
         self.assertFalse(layout.process_alive(claude, identity))
@@ -793,7 +872,7 @@ class StaleClaudeTest(SubprocessHostTest):
 
     def test_a_reused_pid_or_a_live_host_is_never_signalled(self):
         bystander = subprocess.Popen([sys.executable, "-c", SLEEPER], start_new_session=True)
-        self.addCleanup(lambda: (bystander.kill(), bystander.wait()))
+        self.addCleanup(stop_and_wait, bystander)
         identity = layout.process_identity(bystander.pid)
         layout.write_json_private(self.state / layout.HOST_FILE, {
             "schema_version": 1, "agent_id": self.agent, "instance": "i", "host_pid": 1, "host_identity": "x", "protocol": 1,
@@ -805,13 +884,12 @@ class StaleClaudeTest(SubprocessHostTest):
         layout.write_json_private(self.state / layout.HOST_FILE, {
             "schema_version": 1, "agent_id": self.agent, "instance": "i", "host_pid": 1, "host_identity": "x", "protocol": 1,
             "state": "ready", "claude_pid": bystander.pid, "claude_identity": identity, "socket_path": None, "socket_fallback": False})
-        import fcntl
-        descriptor = os.open(self.state / layout.LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, descriptor)
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        holder = locks.open_lock(self.state, layout.LOCK_FILE)
+        self.addCleanup(holder.close)
+        holder.acquire()                                              # a host is running
         self.assertFalse(layout.clean_stale(self.state))
         self.assertIsNone(bystander.poll())
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        holder.release()
         self.assertTrue(layout.clean_stale(self.state))               # lock free and the identity matches: now it is stopped
         bystander.wait(5)
         self.assertIsNotNone(bystander.poll())
@@ -822,11 +900,54 @@ class StaleClaudeTest(SubprocessHostTest):
         (self.state / "qorqut_planted.py").write_text("")
         verified = self.start()
         self.assertFalse(marker.exists(), "a module in the state directory was imported by the host")
-        self.assertEqual(host_cwd(verified.host_pid), "/")
+        # The neutral folder is "/", which this system reads as the root of the drive the start ran on.
+        self.assertEqual(host_cwd(verified.host_pid), os.path.abspath("/"))
         argv = host_cmdline(verified.host_pid).split(b"\0")
         if sys.version_info >= (3, 11):
             self.assertIn(b"-P", argv)
         self.assertEqual(verified.client().hello()["status"], "ok")
+
+
+TRACED_ENTRY = """
+import sys, traceback
+from qorqut.managed_runtime import host
+
+original = host.ManagedHost._lifecycle
+def traced(self):
+    try:
+        return original(self)
+    except BaseException:
+        traceback.print_exc()
+        raise
+
+host.ManagedHost._lifecycle = traced
+raise SystemExit(host.main(sys.argv[1:]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "win32", "the host starts on the other systems; this runs its entry to name a failure where it does not")
+class HostEntryTrace(SubprocessHost):
+    """A failed start records the exception's name and nothing else, and the host writes no traceback. This starts a
+    second host at the same state with its lifecycle wrapped, so whatever escapes prints the call that raised it."""
+
+    def test_a_host_that_cannot_start_says_which_call_raised(self):
+        try:
+            self.start()
+        except launcher.LaunchError as error:
+            self.fail("%s\n%s" % (error, self.traced_entry()))
+        # It started: there is nothing to explain.
+
+    def traced_entry(self):
+        """Run the host's own entry the way the launcher does, and return what it printed."""
+        launcher.prepare_launch(self.state, self.spec(driver="test_managed_host:FakeSession", idle_seconds=0,
+                                                      env={"FAKE_SECRET": "SECRET-VALUE-0451"}))
+        command = [sys.executable, "-c", TRACED_ENTRY, "--state", str(self.state)]
+        try:
+            finished = subprocess.run(command, env=launcher.host_environment(), cwd=launcher.NEUTRAL_DIRECTORY,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return "the traced host started and served: the failure did not reproduce"
+        return "exit %s\n%s%s" % (finished.returncode, finished.stdout, finished.stderr)
 
 
 if __name__ == "__main__":

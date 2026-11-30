@@ -14,11 +14,13 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+from qorqut_system import private_files
 import zipfile
 
 import yaml
 
 from qorqut.bootstrap import extension_bundle as reading
+from qorqut_system import locks
 
 TESTS = Path(__file__).resolve().parent
 EXAMPLE = TESTS / "fixtures" / "extension-contract" / "network"
@@ -360,18 +362,25 @@ class CheckTest(Case):
             reading.unpack(built, target)
 
     def test_an_executable_file_stays_executable(self):
-        helper = self.folder / "plugin" / "instructions" / "weekly-review.md"
+        # Windows keeps no execute bit in a file's mode; its stat gives one to a name the system would run, so the
+        # executable file there is a .exe in the same place. Both assertions read the bits the bundle's rule reads.
+        source = self.folder / "plugin" / "instructions" / "weekly-review.md"
+        name = "weekly-review.exe" if sys.platform == "win32" else source.name
+        helper = source.with_name(name)
+        if helper != source:
+            helper.write_bytes(source.read_bytes())    # a file of its own: the fixture's hooks.yaml still names the .md
         helper.chmod(0o755)
         first = self.build("first.tar.gz")["path"]
         self.assertEqual(Path(first).read_bytes(), Path(self.build("second.tar.gz")["path"]).read_bytes())
         with tarfile.open(first, "r:gz") as tar:
             modes = {member.name: member.mode for member in tar.getmembers()}
-        self.assertEqual(modes.pop("network/plugin/instructions/weekly-review.md"), 0o755)
+        self.assertEqual(modes.pop("network/plugin/instructions/" + name), 0o755)
         self.assertEqual(set(modes.values()), {0o644})
         target = self.root / "target"
         reading.unpack(first, target)
-        self.assertTrue(os.access(target / "network/plugin/instructions/weekly-review.md", os.X_OK))
-        self.assertFalse(os.access(target / "network/README.md", os.X_OK))
+        unpacked = target / "network/plugin/instructions" / name
+        self.assertTrue(private_files.mode_of(unpacked.stat(), mask=0o111))
+        self.assertFalse(private_files.mode_of((target / "network/README.md").stat(), mask=0o111))
 
     def test_unpack_writes_only_the_listed_files(self):
         built = self.build()["path"]
@@ -454,3 +463,39 @@ class FormatOneTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LockTest(unittest.TestCase):
+    """The installer takes the folder's lock and the instance's lifetime lock; a holder already there stops it with the
+    sentence it has always given."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve() / "root"
+        for directory in (self.root / "runtime", self.root / "instance" / "operations" / ".runtime", self.root / ".run"):
+            directory.mkdir(parents=True)
+        mask = os.umask(0o077)
+        self.addCleanup(os.umask, mask)
+
+    def hold(self, path):
+        handle = path.open("a")
+        locks.acquire(handle, exclusive=True, wait=True)
+        self.addCleanup(handle.close)
+
+    def install(self):
+        with mock.patch.object(installer, "inspect_bundle", return_value={}), \
+                mock.patch.object(installer, "load_launcher", return_value=mock.Mock()):
+            return installer.install(self.root, self.root / "bundle.tar.gz", "network")
+
+    def test_a_held_folder_lock_stops_the_install_with_the_sentence_it_had(self):
+        self.hold(self.root / ".run" / "app.lock")
+        with self.assertRaises(ValueError) as caught:
+            self.install()
+        self.assertEqual(str(caught.exception), "Stop Qorqbot before installing an extension")
+
+    def test_a_held_instance_lock_stops_the_install_with_the_sentence_it_had(self):
+        self.hold(self.root / "instance" / "operations" / ".runtime" / "instance-lifetime.lock")
+        with self.assertRaises(ValueError) as caught:
+            self.install()
+        self.assertEqual(str(caught.exception), "Stop the running instance before installing an extension")

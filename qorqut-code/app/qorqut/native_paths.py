@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import shutil
 
-from qorqut_system import platform
+from qorqut_system import platform, programs
 
 
 MAC_CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -67,18 +67,36 @@ def shipped(name):
     folder = folder_root()
     if folder is None:
         return None
-    path = folder / 'runtime' / 'native' / 'bin' / name
-    return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+    path = folder / 'runtime' / 'native' / 'bin' / _program_name(name)
+    return str(path) if _runnable(path) else None
 
 
 def executable(name, default=None):
     native = root()
     if native is None:
-        return shipped(name) or default or name
-    path = native / 'bin' / name
-    if not path.is_file() or not os.access(path, os.X_OK):
+        return shipped(name) or default or _system_program(name) or name
+    path = native / 'bin' / _program_name(name)
+    if not _runnable(path):
         raise FileNotFoundError('Missing bundled tool: ' + str(path))
     return str(path)
+
+
+def _program_name(name):
+    """The file name this system gives a program: Windows keeps a program in a ``.exe`` file."""
+    name = str(name)
+    if platform.family() == 'windows' and not name.lower().endswith('.exe'):
+        return name + '.exe'
+    return name
+
+
+def _runnable(path):
+    """Whether a shipped program is there and this user may run it: the layer's one rule for a program on this system."""
+    return programs.runnable(path)
+
+
+def _system_program(name):
+    """A program in the system's own folders, where a bare name is not a path this system runs (Windows)."""
+    return programs.find(name) if platform.family() == 'windows' else None
 
 
 def environment(base):
@@ -93,5 +111,5 @@ def environment(base):
                        'GIT_EXEC_PATH': str(native / 'lib/git-core'),
                        'GIT_TEMPLATE_DIR': str(native / 'share/git-core/templates'),
                        'SSL_CERT_FILE': str(native / 'share/ca-certificates.crt')})
-        result['PATH'] = str(native / 'bin') + ':' + str(native / 'node/bin') + ':' + result.get('PATH', os.defpath)
+        result['PATH'] = os.pathsep.join([str(native / 'bin'), str(native / 'node/bin'), result.get('PATH', os.defpath)])
     return result

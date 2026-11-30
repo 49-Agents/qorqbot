@@ -57,6 +57,7 @@ class RecoveryCase(unittest.TestCase):
         for folder in components.values():
             folder.mkdir()
         self.paths = InstancePaths(root, components)
+        self.databases = []
         self.saved = self.folder / "saved"
         self.saved.mkdir()
         context = mock.MagicMock()
@@ -84,9 +85,15 @@ class RecoveryCase(unittest.TestCase):
         return Database(path, assembly=composed(contributions() if with_tables else ())).open_existing()
 
     def running(self, with_tables):
+        # A store an earlier step of the same test opened is closed before its file goes: Windows will not delete a
+        # file another handle still holds, and nothing here reads the old store again.
+        for database in self.databases:
+            database.close()
+        self.databases = []
         for path in self.paths.database.parent.glob("operations.sqlite3*"):
             path.unlink()
         database = self.store(self.paths.database, with_tables)
+        self.databases.append(database)
         self.addCleanup(database.close)
         return database
 

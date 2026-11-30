@@ -4,6 +4,7 @@ Nothing here starts tmux: the backend is a recording stand-in. The mode is set e
 """
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -61,7 +62,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(text, "hello")
         self.assertTrue(options["require_paste_echo"] and options["allow_busy"] and options["replace_composer"])
         self.assertEqual(options["workdir"], self.workspace / ".qorqut/chat-input")
-        self.assertEqual(options["workdir"].stat().st_mode & 0o777, 0o700)
+        if sys.platform != "win32":      # a Windows folder says private in its access list, not in a mode
+            self.assertEqual(options["workdir"].stat().st_mode & 0o777, 0o700)
 
     def test_a_bare_slash_command_gets_one_trailing_space(self):
         backend = Backend()

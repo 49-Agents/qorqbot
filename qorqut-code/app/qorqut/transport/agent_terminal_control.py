@@ -700,8 +700,8 @@ class AgentTerminalBackend:
         buffer = 'qorqut-owner-' + uuid4().hex
         try:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            descriptor = _private_files.open_entry(path.parent, path.name,
-                                                   os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode=0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _private_files.close_on_exec_flag()
+            descriptor = _private_files.open_entry(path.parent, path.name, flags, mode=0o600)
             try:
                 os.write(descriptor, text.encode('utf-8'))
             finally:

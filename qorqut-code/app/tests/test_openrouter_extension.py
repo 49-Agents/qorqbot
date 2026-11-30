@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from qorqut_operations.contracts import DomainError
 from qorqut.extensions import ExtensionSet
+from qorqut_system import private_files
 
 # The extension is bundled source beside the host (qorqut-code/extensions/openrouter); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "openrouter"))
@@ -63,8 +64,8 @@ class Base(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve() / "instance"
-        (self.root / "config").mkdir(parents=True, mode=0o700)
-        os.chmod(self.root, 0o700)
+        private_files.make_private_directory(self.root / "config", parents=True)
+        private_files.make_private_directory(self.root)
         self.client, self.now = FakeClient(), [1000.0]
         self.extension = create(None, client=self.client, clock=lambda: self.now[0])
         self.registry = Registry()
@@ -169,7 +170,11 @@ class SignInTest(Base):
         self.assertEqual((code, query["code_challenge"]), (CODE, [challenge(verifier)]))
         self.assertNotIn(verifier, url.query)
         self.assertEqual((self.saved(), self.client.checked), (KEY, [KEY]))
-        self.assertEqual(settings.key_path(self.root).stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(settings.key_path(self.root))))
+        else:
+            self.assertEqual(settings.key_path(self.root).stat().st_mode & 0o777, 0o600)
 
     def test_a_code_is_used_once_and_only_by_the_sign_in_that_asked_for_it(self):
         self.refused("openrouter_key_refused", self.extension.connect, LOCAL, {"action": "finish", "code": CODE})
@@ -222,6 +227,9 @@ class KeyTest(Base):
             self.refused("validation_error", self.extension.change_key, wrong)
         self.assertIsNone(self.saved())
 
+    @unittest.skipIf(sys.platform == "win32",
+                     "Windows has no chmod: a file's access rules are not widened by its mode; the layer's own Windows "
+                     "tests hold a file others may read")
     def test_a_key_file_others_can_read_is_refused(self):
         settings.save_key(self.root, KEY)
         os.chmod(settings.key_path(self.root), 0o644)

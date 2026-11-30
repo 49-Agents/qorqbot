@@ -12,7 +12,6 @@ from pathlib import Path, PurePosixPath
 from posixpath import join as posix_join
 import re
 import selectors
-import shutil
 import stat
 import subprocess
 import time
@@ -168,12 +167,13 @@ class Source:
 
     def _git_run(self, *args, allowed=(0,)):
         from qorqut import native_paths
+        from qorqut_system import programs
         executable = (native_paths.executable("git") if native_paths.root()
-                      else native_paths.shipped("git") or shutil.which("git", path=os.defpath))
+                      else native_paths.shipped("git") or programs.find("git"))
         if executable is None:
             raise FileNotFoundError("Git is unavailable")
         # No inherited GIT_DIR/WORK_TREE/INDEX/CONFIG/OBJECT_DIRECTORY or PATH.
-        environment = {"PATH": os.defpath, "HOME": os.devnull, "XDG_CONFIG_HOME": os.devnull,
+        environment = {"PATH": programs.system_path(), "HOME": os.devnull, "XDG_CONFIG_HOME": os.devnull,
                        "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_SYSTEM": os.devnull,
                        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
                        "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"}
@@ -245,7 +245,8 @@ class Source:
     @contextmanager
     def _directory(self, parts=()):
         """Open the root and descendants component by component, never following links."""
-        folder = _private_files.open_folder("/")
+        # The root's own anchor, so a root on another drive keeps its drive (on Unix the anchor is "/").
+        folder = _private_files.open_folder(self.root.anchor)
         try:
             for component in (*self.root.parts[1:], *parts):
                 child = _private_files.open_folder(folder, component)

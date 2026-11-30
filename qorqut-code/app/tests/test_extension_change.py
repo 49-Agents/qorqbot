@@ -13,6 +13,7 @@ import yaml
 
 from qorqut import extension_index, extension_registry as registry
 from qorqut.bootstrap import extension_change as change
+from qorqut_system import private_files
 
 from test_extension_registry import EXAMPLE, StoreCase
 
@@ -38,7 +39,7 @@ class ChangeCase(StoreCase):
     def setUp(self):
         super().setUp()
         self.paths.runtime.mkdir(parents=True)
-        (self.paths.instance_root / "config").mkdir(mode=0o700)
+        private_files.make_private_directory(self.paths.instance_root / "config", parents=True)
         self.release = self.root / "release"
         self.release.mkdir()
         self.restarts = []

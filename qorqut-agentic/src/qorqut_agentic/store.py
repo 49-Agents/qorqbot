@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from qorqut_system import locks, private_files
+from qorqut_system import locks, private_files, processes
 from qorqut_system.errors import PrivateFileError
 
 from .errors import AgenticError, StoreError
@@ -55,7 +55,7 @@ def _locks_after_fork():
     _LOCK_REGISTRY_MUTEX = threading.RLock()
 
 
-os.register_at_fork(after_in_child=_locks_after_fork)
+processes.register_after_fork(_locks_after_fork)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (

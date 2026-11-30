@@ -9,7 +9,6 @@ import shutil
 import sqlite3
 import stat
 import tarfile
-import tempfile
 from uuid import UUID
 
 from qorqut.catalog.packages import content_hash, files_digest
@@ -278,7 +277,7 @@ class BackupStore:
             return metadata
         self.destination.mkdir(mode=0o700, parents=True, exist_ok=True)
         private_files.set_private(self.destination, mode=0o700)
-        temporary = Path(tempfile.mkdtemp(prefix=".incomplete-", dir=self.destination))
+        temporary = Path(private_files.make_temporary_folder(folder=self.destination, prefix=".incomplete-"))
         try:
             check()
             proof.verify_active()
@@ -369,7 +368,7 @@ class BackupStore:
                 or destination.exists() and (not destination.is_dir() or any(destination.iterdir()))):
             raise DomainError("invalid_restore", "Restore rehearsal requires an empty, separate directory")
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=".restore-", dir=destination.parent))
+        temporary = Path(private_files.make_temporary_folder(folder=destination.parent, prefix=".restore-"))
         try:
             restore_snapshot(directory / "authored", temporary)
             saved = snapshot_database(self.database, self.extensions, directory / "state.sqlite3")
@@ -388,7 +387,13 @@ class BackupStore:
             if parity["record_counts"] != expected:
                 raise DomainError("invalid_restore", "Restored operational row counts differ from the saved snapshot")
             marker = self.context.mark_incomplete(temporary, generation_id)
-            os.rename(temporary, destination)
+            try:
+                os.rename(temporary, destination)
+            except PermissionError:
+                # Windows cannot rename a folder that still holds an open file: the rehearsal's store is closed and the
+                # rename tried once more. Linux and Mac move the folder with that connection open and never take this.
+                restored.close()
+                os.rename(temporary, destination)
             _fsync_directory(destination.parent)
         finally:
             if temporary.exists():

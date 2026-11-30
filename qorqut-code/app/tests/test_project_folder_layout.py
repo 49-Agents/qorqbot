@@ -25,6 +25,8 @@ from qorqut_operations.contracts import DomainError
 from qorqut_operations.projects.creation import creation as project_creation
 from qorqut_operations.storage.directories import DirectoryEffects
 from qorqut_operations.storage.directory_layout import checked_values, directory_values
+from qorqut_system import private_files
+from qorqut_system.programs import rule_path
 
 from test_preparation_modes import Fixture as PreparationFixture
 
@@ -71,13 +73,15 @@ class Permissions(PreparationFixture):
         return projection, claude, codex
 
     def project_rules(self, claude, codex):
-        mine = [rule for rule in claude["allow"] if "/projects/" in rule]
-        return mine, {path: mode for path, mode in codex.items() if "/projects/" in path}
+        in_a_rule = "/projects/"                                # a Claude rule spells a path in POSIX form
+        below_projects = os.sep + "projects" + os.sep           # the Codex file list names native paths
+        mine = [rule for rule in claude["allow"] if in_a_rule in rule]
+        return mine, {path: mode for path, mode in codex.items() if below_projects in path}
 
     def test_a_missing_code_folder_grants_nothing(self):
         projection, claude, codex = self.prepared()
         allowed, filesystem = self.project_rules(claude, codex)
-        self.assertEqual(allowed, [f"Read(/{self.folder}/{name}/**)" for name in ("context", "analytics", "assets")])
+        self.assertEqual(allowed, [f"Read({rule_path(self.folder / name)}/**)" for name in ("context", "analytics", "assets")])
         self.assertNotIn("additionalDirectories", claude)
         self.assertNotIn("write", filesystem.values())
         self.assertEqual(projection.metadata["project_code_roots"], [])
@@ -87,8 +91,9 @@ class Permissions(PreparationFixture):
         (self.folder / "code").mkdir(parents=True)
         projection, claude, codex = self.prepared()
         allowed, filesystem = self.project_rules(claude, codex)
-        self.assertIn(f"Edit(/{self.folder}/code/**)", allowed)
-        self.assertEqual([rule for rule in allowed if rule.startswith("Edit(")], [f"Edit(/{self.folder}/code/**)"])
+        self.assertIn(f"Edit({rule_path(self.folder / 'code')}/**)", allowed)
+        self.assertEqual([rule for rule in allowed if rule.startswith("Edit(")],
+                         [f"Edit({rule_path(self.folder / 'code')}/**)"])
         self.assertEqual(claude["additionalDirectories"], [str(self.folder / "code")])
         self.assertEqual({path for path, mode in filesystem.items() if mode == "write"}, {str(self.folder / "code")})
         self.assertEqual(projection.metadata["project_code_roots"], [str(self.folder / "code")])
@@ -98,7 +103,8 @@ class Permissions(PreparationFixture):
             if code:
                 (self.folder / "code").mkdir(parents=True)
             _, _, codex = self.prepared()
-            self.assertEqual({path: mode for path, mode in codex.items() if mode == "read" and "/projects/" in path},
+            below_projects = os.sep + "projects" + os.sep
+            self.assertEqual({path: mode for path, mode in codex.items() if mode == "read" and below_projects in path},
                              {str(self.folder / name): "read" for name in ("CLAUDE.md", "context", "tasks", "log")})
             self.assertNotIn(str(self.folder), codex)
 
@@ -164,20 +170,20 @@ class CreatedProject(unittest.TestCase):
     def test_the_created_code_folder_exists_and_is_empty(self):
         root = Path(tempfile.mkdtemp(prefix="created project ")).resolve()
         self.addCleanup(shutil.rmtree, root, True)
-        descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        descriptor = private_files.open_folder(root)
         try:
             DirectoryEffects._build(descriptor, checked_values(directory_values(project_creation.LAYOUT)))
         finally:
-            os.close(descriptor)
+            descriptor.close()
         self.assertEqual(sorted(path.name for path in root.iterdir()), ["code"])
         self.assertTrue((root / "code").is_dir())
         self.assertEqual(list((root / "code").iterdir()), [])
 
     def test_the_project_row_has_no_second_location(self):
-        root = Path("/instance/operations/projects")
+        root = INSTANCE / "operations/projects"
         operations = SimpleNamespace(project_root=lambda row: root / row["slug"], projects_directory="projects",
-                                     relative_path=lambda path: Path(path).relative_to("/instance/operations").as_posix(),
-                                     operations_root=Path("/instance/operations"), staging_root=Path("/instance/staging"))
+                                     relative_path=lambda path: Path(path).relative_to(INSTANCE / "operations").as_posix(),
+                                     operations_root=INSTANCE / "operations", staging_root=INSTANCE / "staging")
         rows = {"installation": {"owner_principal_id": "h"}, "principals": {"kind": "human", "active": 1, "id": "h"}}
         uow = SimpleNamespace(repository=lambda name: SimpleNamespace(get=lambda *a, **k: rows[name]),
                               connection=SimpleNamespace(execute=lambda *a: SimpleNamespace(fetchone=lambda: None)))
@@ -245,10 +251,15 @@ class CodeIsOptionalInFullRecovery(unittest.TestCase):
         self.assertEqual((target / "projects/alpha/code/main.py").read_text(), "print()")
 
 
+# An instance root that is absolute on this system: the tests below only spell paths, but the product refuses a root
+# that is not absolute, and `/instance` has no drive on Windows.
+INSTANCE = Path("C:/instance") if os.name == "nt" else Path("/instance")
+
+
 class BackupScope(unittest.TestCase):
     def test_the_manifest_names_the_project_folder_only(self):
-        paths = SimpleNamespace(operations=Path("/instance/operations"))
-        instance = InstancePaths(Path("/instance"), {})
+        paths = SimpleNamespace(operations=INSTANCE / "operations")
+        instance = InstancePaths(INSTANCE, {})
         connection = sqlite3.connect(":memory:")
         connection.row_factory = sqlite3.Row
         connection.execute("CREATE TABLE projects (id TEXT, slug TEXT)")

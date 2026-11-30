@@ -19,7 +19,6 @@ import collections
 import json
 import os
 import queue
-import signal
 import socket
 import subprocess
 import sys
@@ -33,6 +32,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import host as host_module, launcher, protocol, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
+from qorqut_system import private_files, processes
 
 
 PROTECTED = {"-p", "--print", "--input-format", "--output-format", "--permission-prompt-tool", "--resume", "-r", "--session-id"}
@@ -196,10 +196,13 @@ class FakeSession:
         child = self._child
         if child is not None and child.poll() is None:
             try:
-                os.killpg(child.pid, signal.SIGKILL)
+                processes.kill_process_group(child.pid)   # the layer: a Unix process group, this one process on Windows
             except OSError:
                 pass
-            child.wait()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                stop_and_wait(child)
 
     def _exit(self, code, unexpected):
         with self._lock:
@@ -286,6 +289,35 @@ def wait_for(condition, timeout=8.0, interval=0.02, message="condition"):
     raise AssertionError("timed out waiting for " + message)
 
 
+def stop_and_wait(process, timeout=10.0):
+    """Stop a process this test started and wait for it, with a bound: a test must never wait forever for one."""
+    try:
+        process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def read_line(stream, timeout=20.0):
+    """Read one line a child writes, with a bound: a child that never answers fails the test instead of hanging it."""
+    result = {}
+
+    def reading():
+        try:
+            result["line"] = stream.readline()
+        except (OSError, ValueError):
+            result["line"] = b""
+    thread = threading.Thread(target=reading, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise AssertionError("no line from the child within %s seconds" % timeout)
+    return result["line"]
+
+
 class ManagedTestCase(unittest.TestCase):
     def setUp(self):
         self.environment = isolated_cli_environment.isolate(self)
@@ -318,6 +350,24 @@ class ManagedTestCase(unittest.TestCase):
             return []
         records = [json.loads(line) for line in self.log.read_text().splitlines() if line]
         return [r for r in records if kind is None or r["kind"] == kind]
+
+    def run_host(self, host, timeout=20.0):
+        """Run a host to its end in a thread of this process and fail rather than wait forever for it."""
+        stop = threading.Event()
+        outcome = {}
+
+        def running():
+            outcome["code"] = host.run(stop)
+
+        thread = threading.Thread(target=running, daemon=True)
+        thread.start()
+        try:
+            thread.join(timeout)
+            self.assertIsNotNone(outcome.get("code"), "the host did not stop within %s seconds" % timeout)
+        finally:
+            stop.set()                                  # a host still there is asked to stop, and given a moment for it
+            thread.join(5)
+        return outcome["code"]
 
 
 class InProcessHost:
@@ -370,9 +420,12 @@ class HostStateTest(ManagedTestCase):
         running = InProcessHost(self)
         running.ready()
         self.assertFalse((self.state / layout.LAUNCH_FILE).exists())
-        for name in (layout.TOKEN_FILE, layout.HOST_FILE, layout.EVENTS_FILE, layout.SENT_FILE, layout.SOCKET_FILE, layout.LOCK_FILE):
-            mode = (self.state / name).lstat().st_mode & 0o777
-            self.assertEqual(mode & 0o077, 0, "%s is not private: %o" % (name, mode))
+        for name in (layout.TOKEN_FILE, layout.HOST_FILE, layout.EVENTS_FILE, layout.SENT_FILE, layout.LOCK_FILE):
+            # A Windows file keeps its readers in its own access list, the other systems in its mode bits; the layer asks
+            # whichever one that system keeps. The channel itself is a pipe there, a name outside the folder.
+            self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, name)), name)
+        if sys.platform != "win32":
+            self.assertTrue(private_files.is_private(private_files.stat_entry(self.state, layout.SOCKET_FILE)))
         record = layout.read_host(self.state)
         self.assertEqual((record["agent_id"], record["state"], record["host_pid"]), (self.agent, "ready", os.getpid()))
         self.assertNotIn(running.launch["token"], json.dumps(record))
@@ -382,7 +435,7 @@ class HostStateTest(ManagedTestCase):
         first = InProcessHost(self)
         client = first.ready()
         started = layout.read_host(self.state)["instance"]
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_BUSY)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_BUSY)
         self.assertEqual(client.hello()["instance"], started)
         self.assertEqual(client.status()["phase"], "idle")
 
@@ -420,7 +473,9 @@ class HostStateTest(ManagedTestCase):
         for marker in (seen["marker"], layout.read_json(marker_path)):
             self.assertEqual(marker, {"schema_version": 1, "host_id": launch["instance"], "host_pid": os.getpid(),
                                       "host_ticks": ticks, "agent_id": self.agent, "instance": launch["instance"]})
-        self.assertEqual(marker_path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(marker_path.parent, marker_path.name)))
+        if sys.platform != "win32":                    # Windows keeps no owner/group/other bits: its access list holds them
+            self.assertEqual(marker_path.stat().st_mode & 0o777, 0o600)
         self.assertLess(marker_path.stat().st_size, 4096)
         self.assertIsInstance(seen["marker"]["host_ticks"], str)
         # hello and status expose the same ticks the probe-side owner string is built from, for host and claude
@@ -720,6 +775,22 @@ class EventLogTest(ManagedTestCase):
         self.assertEqual(json.loads(lines[-1])["seq"], reply["seq"])
         self.assertFalse(client.events(since=reply["seq"])["gap"])
 
+    def test_the_file_shrinks_when_the_log_compacts(self):
+        """Every system: past twice its limit the log rewrites the file to the entries it keeps. A system that would not
+        replace a file still held open leaves every line in place, which this sees as a file that never gets shorter."""
+        client = InProcessHost(self, event_limit=3).ready()
+        path = self.state / layout.EVENTS_FILE
+        counts = []
+        for number in range(8):
+            client.send("s%d" % number, new_uuid())
+            settle(client)
+            counts.append(len(path.read_text().splitlines()))
+            if any(later < earlier for earlier, later in zip(counts, counts[1:])):
+                break
+        self.assertTrue(any(later < earlier for earlier, later in zip(counts, counts[1:])),
+                        "the file never shrank: %r" % (counts,))
+        self.assertLessEqual(max(counts), 2 * 3 + 1)
+
     def test_the_file_remains_readable_after_the_host_is_gone(self):
         running = InProcessHost(self)
         client = running.ready()
@@ -733,6 +804,7 @@ class EventLogTest(ManagedTestCase):
 
 
 class RefusalTest(ManagedTestCase):
+    @unittest.skipIf(sys.platform == "win32", "Windows has no unix socket to connect with: its channel is a named pipe")
     def test_a_wrong_token_is_refused_and_a_missing_one_gets_no_service(self):
         running = InProcessHost(self)
         client = running.ready()
@@ -743,6 +815,7 @@ class RefusalTest(ManagedTestCase):
         raw = socket.socket(socket.AF_UNIX)
         self.addCleanup(raw.close)
         raw.connect(str(self.state / layout.SOCKET_FILE))
+        raw.settimeout(10)                                            # an answer that never comes fails, not hangs
         raw.sendall(protocol.encode({"id": "a", "op": "status"}))
         reply = protocol.decode(protocol.LineReader(raw).readline())
         self.assertEqual((reply["status"], reply["error"]), ("error", "unauthorized"))
@@ -765,6 +838,8 @@ class RefusalTest(ManagedTestCase):
             running.client().status()
         self.assertEqual(caught.exception.reason, "connection_lost")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no effective user id: a pipe's caller is checked by the "
+                                              "token it sends, not by peer credentials")
     def test_a_socket_whose_peer_pid_is_not_the_recorded_host_is_not_trusted(self):
         running = InProcessHost(self)
         client = running.ready()
@@ -777,6 +852,7 @@ class RefusalTest(ManagedTestCase):
                 client.hello()                                         # fails closed when the platform cannot say
         self.assertEqual(client.hello()["status"], "ok")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no unix socket to connect with: its channel is a named pipe")
     def test_bad_requests_are_errors_not_crashes(self):
         running = InProcessHost(self)
         running.ready()
@@ -784,6 +860,7 @@ class RefusalTest(ManagedTestCase):
         raw = socket.socket(socket.AF_UNIX)
         self.addCleanup(raw.close)
         raw.connect(str(self.state / layout.SOCKET_FILE))
+        raw.settimeout(10)                                            # an answer that never comes fails, not hangs
         reader = protocol.LineReader(raw)
         for message, code in (({"id": "1", "op": "send", "token": token, "text": "x", "message_uuid": "bad"}, "bad_request"),
                               ({"id": "2", "op": "explode", "token": token}, "unknown_op")):
@@ -818,6 +895,7 @@ class ClientTest(ManagedTestCase):
             client.status()
         self.assertEqual(caught.exception.reason, "instance_changed")
 
+    @unittest.skipIf(sys.platform == "win32", "Windows has no unix socket to listen on directly: its channel is a named pipe")
     def test_a_silent_host_times_out_and_the_error_says_the_request_was_written(self):
         # a stand-in that accepts and never answers; the recorded pid is this process, which holds the listener
         listener = socket.socket(socket.AF_UNIX)
@@ -917,7 +995,7 @@ class LifecycleTest(ManagedTestCase):
                 super().start()
                 inner.crash()
         launcher.prepare_launch(self.state, self.spec(resume_session_id=new_uuid(), env={"FAKE_INIT": "never"}))
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=Dies).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=Dies)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "resume_failed")
 
     def test_a_driver_that_cannot_start_is_reported_as_unavailable(self):
@@ -928,7 +1006,7 @@ class LifecycleTest(ManagedTestCase):
 
     def test_an_unimportable_driver_named_in_launch_json_is_unavailable(self):
         launcher.prepare_launch(self.state, self.spec(driver="no_such_module_here:Nothing"))
-        self.assertEqual(host_module.ManagedHost(self.state).run(threading.Event()), layout.EXIT_FAILED)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state)), layout.EXIT_FAILED)
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "driver_unavailable")
 
     def test_arguments_the_driver_owns_are_a_configuration_error(self):
@@ -937,19 +1015,19 @@ class LifecycleTest(ManagedTestCase):
         self.assertEqual(layout.read_host(self.state)["exit"]["reason"], "invalid_launch")
 
     def test_missing_or_invalid_launch_files_are_a_configuration_error_and_leave_no_secret_behind(self):
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
         layout.write_private(self.state / layout.LAUNCH_FILE, b'{"schema_version": 1, "token": "short"}')
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
         self.assertFalse((self.state / layout.LAUNCH_FILE).exists())
         self.assertEqual(layout.read_host(self.state)["state"], "failed")
         wrong_agent = launcher.prepare_launch(self.state, self.spec())
         wrong_agent["agent_id"] = new_uuid()
         layout.write_json_private(self.state / layout.LAUNCH_FILE, wrong_agent)
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
     def test_a_state_directory_that_is_not_private_is_refused(self):
         os.chmod(self.state, 0o755)
-        self.assertEqual(host_module.ManagedHost(self.state, driver_class=FakeSession).run(threading.Event()), layout.EXIT_CONFIG)
+        self.assertEqual(self.run_host(host_module.ManagedHost(self.state, driver_class=FakeSession)), layout.EXIT_CONFIG)
 
 
 class RoleTest(ManagedTestCase):

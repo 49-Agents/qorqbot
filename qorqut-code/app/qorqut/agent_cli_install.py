@@ -43,7 +43,7 @@ import threading
 import time
 import urllib.request
 
-from qorqut_system import platform, private_files
+from qorqut_system import platform, private_files, programs
 
 PROVIDERS = ('claude', 'codex')
 VERSIONS = {'claude': '2.1.327', 'codex': '0.170.0'}
@@ -180,15 +180,14 @@ _VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)')
 
 
 def _runnable(path):
-    try:
-        return Path(path).is_file() and os.access(path, os.X_OK)
-    except (OSError, ValueError):
-        return False
+    """Whether this system would run the file: the layer's one rule for a program (an execute bit on Unix, an ``.exe``
+    ending on Windows, where ``os.access`` says only that the file is there)."""
+    return programs.runnable(path)
 
 
 def _point_current(provider, root):
-    """Make ``<provider>-current`` name the folder of the installed pinned version, atomically (a new link is renamed over the
-    old one, so a reader sees the old target or the new, never none). True when it names it now; never raises."""
+    """Make ``<provider>-current`` name the folder of the installed pinned version, through the layer's link replacement
+    (which states what this system can promise a reader). True when it names it now; never raises."""
     try:
         target = install_directory(provider, root)
         link = current_directory(provider, root)
@@ -196,17 +195,7 @@ def _point_current(provider, root):
             return True
         if not installed(provider, root):
             return False
-        fresh = link.with_name(f'.{link.name}-{os.getpid()}-{threading.get_ident()}')
-        try:
-            os.unlink(fresh)
-        except FileNotFoundError:
-            pass
-        private_files.make_link(target.name, fresh)
-        try:
-            os.replace(fresh, link)  # fails when something that is not a link sits there; it is left alone
-        except OSError:
-            os.unlink(fresh)
-            return False
+        private_files.replace_link(target.name, link)  # fails when something that is not a link sits there
         return True
     except (OSError, ValueError):
         return False

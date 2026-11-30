@@ -926,7 +926,7 @@ class InstallShimTest(unittest.TestCase):
     def test_without_the_install_module_the_cli_on_path_is_used(self):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home)
-        binary = home / "claude"
+        binary = home / ("claude.EXE" if os.name == "nt" else "claude")     # which spells the extension as PATHEXT does
         binary.write_text("#!/bin/sh\n"); binary.chmod(0o755)
         with mock.patch.object(sign_in, "_install", return_value=None):
             self.assertEqual(sign_in.resolve_cli("claude", {"PATH": str(home)}), {"path": str(binary), "source": "system", "version": None})

@@ -183,7 +183,7 @@ def _load(directory, name):
         raise _unreadable('could not be opened') from None
     try:
         with os.fdopen(descriptor, 'rb') as stream:
-            status = os.fstat(stream.fileno())
+            status = private_files.stat_folder(stream.fileno())
             if not stat.S_ISREG(status.st_mode) or not private_files.is_private_and_mine(status):
                 raise _unreadable('are not a private regular file')
             data = stream.read()

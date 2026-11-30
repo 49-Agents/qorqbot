@@ -1,4 +1,5 @@
 """Locks: one holder at a time, shared readers, waiting or failing at once."""
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -41,6 +42,25 @@ class Locks(unittest.TestCase):
                 with lock(self.root, "lock", wait=False):
                     pass
 
+    def test_a_holder_of_the_lock_leaves_the_files_own_bytes_readable_and_writable(self):
+        """A lock excludes other lockers, never the file's bytes.
+
+        A Windows byte-range lock is enforced on every read and write of the locked bytes by any other handle, while
+        Unix's flock refuses none of them; the range this layer locks sits past any content, so a lock file's own bytes
+        stay readable and writable from another handle on every system, and the second locker is still refused."""
+        handle = open_lock(self.root, "lock")
+        self.addCleanup(handle.close)
+        handle.acquire(wait=False)
+        self.addCleanup(handle.release)
+        with open(self.root / "lock", "r+b") as another:
+            self.assertEqual(another.read(), b"")
+            another.write(b"a line the holder never wrote\n")
+            another.flush()
+        self.assertEqual((self.root / "lock").read_bytes(), b"a line the holder never wrote\n")
+        with self.assertRaises(BlockingIOError):
+            with lock(self.root, "lock", wait=False):
+                pass
+
     def test_the_lock_file_is_created_in_the_folder(self):
         with lock(self.root, "lock"):
             pass
@@ -62,6 +82,35 @@ class Locks(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             with lock(self.root, "lock", exclusive=False, create=False):
                 pass
+
+    def test_a_lock_file_it_makes_is_private_to_this_user(self):
+        from qorqut_system import private_files
+        with lock(self.root, "lock"):
+            pass
+        folder = private_files.open_folder(self.root)
+        try:
+            entry = private_files.stat_entry(folder, "lock")
+            self.assertTrue(private_files.is_private_and_mine(entry))
+            self.assertTrue(private_files.is_owner_only_writable(entry))
+        finally:
+            folder.close()
+
+    def test_an_existing_lock_file_keeps_the_rules_it_has(self):
+        from qorqut_system import private_files
+        path = self.root / "lock"
+        path.write_bytes(b"")
+        if os.name == "nt":
+            import windows_helpers as helpers
+            helpers.set_access(path, "D:P(A;;FA;;;" + helpers.user_sid() + ")(A;;GR;;;" + helpers.EVERYONE_SID + ")")
+        else:
+            os.chmod(path, 0o644)
+        with lock(self.root, "lock"):
+            pass
+        folder = private_files.open_folder(self.root)
+        try:
+            self.assertFalse(private_files.is_private_and_mine(private_files.stat_entry(folder, "lock")))
+        finally:
+            folder.close()
 
 
 class LockHandles(unittest.TestCase):

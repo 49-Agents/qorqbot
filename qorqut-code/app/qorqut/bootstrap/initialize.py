@@ -46,6 +46,7 @@ import stat
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from qorqut_operations.contracts import DomainError, InvocationContext, InvocationOptions, Principal, new_id, utc_now
 
@@ -207,7 +208,7 @@ def _require_wheel_origin(prepared: Path, name: str, wheel) -> None:
     if "vcs_info" in origin or "dir_info" in origin or url.scheme != "file":
         raise InitializationError(f"{name} was installed from an editable, VCS or other origin, not from the receipt wheel file")
     recorded = (origin.get("archive_info") or {}).get("hashes", {}).get("sha256")
-    installed_from = Path(unquote(url.path))
+    installed_from = Path(url2pathname(url.path))      # a file URL spells a path the way this system spells it
     # A self-contained package's environment is installed on the build machine, so its origin is that machine's copy of the
     # receipt wheel: accepted only by the same file name together with pip's recorded SHA-256 of the installed archive.
     if installed_from.resolve() != path.resolve() and (installed_from.name != path.name or recorded != wheel["sha256"]):
@@ -304,7 +305,7 @@ def seed_instance(paths: InstancePaths, workspace: Path, selection, owner_name: 
 def _make_private(root: Path) -> None:
     """Drop every group/other permission under ``root``: the primitives write the packaged instructions as 0644."""
     for path in sorted(root.rglob("*")):
-        info = path.lstat()
+        info = private_files.stat_folder(path)
         if not stat.S_ISLNK(info.st_mode) and not private_files.is_private(info):
             private_files.set_private(path, mode=private_files.mode_of(info, mask=0o7777) & ~0o077)
 

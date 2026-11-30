@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
+from qorqut_system import platform as _platform
 from qorqut_system import private_files
 
 from .errors import AgenticError, ConflictError, StateConflictError, UnsafePathError
@@ -34,9 +35,23 @@ DIGEST_SETTLE_NS = 2_000_000_000
 DIGEST_CACHE_LIMIT = 20000
 
 
-def _identity(info: os.stat_result) -> tuple:
-    """Everything a content change must disturb: a write updates mtime and ctime; a replace changes the inode."""
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+# Windows keeps the change time apart from ``st_ctime`` (the creation time there), so the layer reads it; elsewhere the
+# stat's own ``st_ctime`` is that time, and no second read is made.
+_CHANGE_TIME_APART = _platform.family() == "windows"
+
+
+def _changed(target, name=None) -> int | None:
+    """The change time the layer reads where the stat does not carry it, else ``None`` (the stat's own is used)."""
+    return private_files.changed_at(target, name) if _CHANGE_TIME_APART else None
+
+
+def _identity(info: os.stat_result, changed: int | None = None) -> tuple:
+    """Everything a content change must disturb: a write updates mtime and the change time; a replace changes the inode.
+
+    ``changed`` is the change time the system layer read, for the systems that keep it apart from ``st_ctime`` (which is
+    the creation time there, so a rewrite would not move it); without it the stat's own value is used."""
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns if changed is None else changed)
 
 
 def split_path(rel: object, *, field: str = "path") -> tuple[str, ...]:
@@ -77,26 +92,26 @@ class SafeTree:
         self._digests: dict[str, tuple[tuple, FileEntry]] = {}
 
     # -- directory descriptors -------------------------------------------------
-    def _open_root(self) -> int:
-        return private_files.open_folder(self.root).descriptor
+    def _open_root(self):
+        return private_files.open_folder(self.root)
 
-    def _open_dir(self, parts: tuple[str, ...], *, create: bool = False) -> int | None:
+    def _open_dir(self, parts: tuple[str, ...], *, create: bool = False):
         """Open the directory ``parts`` beneath the root; ``None`` if absent."""
         fd = self._open_root()
         try:
             for index, name in enumerate(parts):
                 try:
-                    child = private_files.open_folder(fd, name).descriptor
+                    child = private_files.open_folder(fd, name)
                 except FileNotFoundError:
                     if not create:
-                        os.close(fd)
+                        fd.close()
                         return None
                     try:
                         private_files.make_folder(fd, name, mode=0o755)
                     except FileExistsError:
                         pass
                     private_files.sync_folder(fd)
-                    child = private_files.open_folder(fd, name).descriptor
+                    child = private_files.open_folder(fd, name)
                 except OSError as exc:
                     if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                         kind = self._lstat_kind(fd, name)
@@ -108,12 +123,12 @@ class SafeTree:
                             details={"conflicts": [{"path": where, "reason": "parent_is_file"}]},
                         ) from exc
                     raise
-                os.close(fd)
+                fd.close()
                 fd = child
             return fd
         except BaseException:
             try:
-                os.close(fd)
+                fd.close()
             except OSError:
                 pass
             raise
@@ -146,7 +161,7 @@ class SafeTree:
         try:
             return self._lstat_kind(parent, parts[-1])
         finally:
-            os.close(parent)
+            parent.close()
 
     def read(self, rel: str, *, max_bytes: int | None = None) -> bytes | None:
         """Return file bytes, ``None`` when absent. Symlinks and non-files are rejected."""
@@ -191,7 +206,7 @@ class SafeTree:
             finally:
                 os.close(fd)
         finally:
-            os.close(parent)
+            parent.close()
 
     def digest(self, rel: str) -> FileEntry | None:
         data = self.read(rel)
@@ -208,7 +223,7 @@ class SafeTree:
             except FileNotFoundError:
                 return None
         finally:
-            os.close(parent)
+            parent.close()
 
     # -- mutation --------------------------------------------------------------
     def write_atomic(self, rel: str, data: bytes, *, mode: int | None = None) -> None:
@@ -253,7 +268,7 @@ class SafeTree:
                 raise
             private_files.sync_folder(parent)
         finally:
-            os.close(parent)
+            parent.close()
 
     def delete(self, rel: str, *, prune: bool = True) -> bool:
         """Remove a regular file; prune emptied directories below the first level."""
@@ -270,7 +285,7 @@ class SafeTree:
             private_files.remove_entry(parent, parts[-1])
             private_files.sync_folder(parent)
         finally:
-            os.close(parent)
+            parent.close()
         if prune:
             for depth in range(len(parts) - 1, 1, -1):
                 grand = self._open_dir(parts[: depth - 1])
@@ -282,7 +297,7 @@ class SafeTree:
                 except OSError:
                     break
                 finally:
-                    os.close(grand)
+                    grand.close()
         return True
 
     def sweep_temp_files(self) -> int:
@@ -291,7 +306,7 @@ class SafeTree:
 
         def visit(fd: int) -> None:
             nonlocal removed
-            with os.scandir(fd) as it:
+            with private_files.scan_folder(fd) as it:
                 entries = list(it)
             for entry in entries:
                 if entry.name.lower() == ".git":
@@ -304,19 +319,19 @@ class SafeTree:
                         pass
                 elif entry.is_dir(follow_symlinks=False):
                     try:
-                        child = private_files.open_folder(fd, entry.name).descriptor
+                        child = private_files.open_folder(fd, entry.name)
                     except OSError:
                         continue
                     try:
                         visit(child)
                     finally:
-                        os.close(child)
+                        child.close()
 
         fd = self._open_root()
         try:
             visit(fd)
         finally:
-            os.close(fd)
+            fd.close()
         return removed
 
     # -- traversal -------------------------------------------------------------
@@ -333,10 +348,10 @@ class SafeTree:
         try:
             yield from self._walk_fd(fd, parts)
         finally:
-            os.close(fd)
+            fd.close()
 
     def _walk_fd(self, fd: int, parts: tuple[str, ...]) -> Iterator[tuple[str, str]]:
-        with os.scandir(fd) as it:
+        with private_files.scan_folder(fd) as it:
             entries = sorted(it, key=lambda entry: entry.name)
         for entry in entries:
             name = entry.name
@@ -347,14 +362,14 @@ class SafeTree:
                 yield rel, "symlink"
             elif entry.is_dir(follow_symlinks=False):
                 try:
-                    child = private_files.open_folder(fd, name).descriptor
+                    child = private_files.open_folder(fd, name)
                 except OSError:
                     yield rel, "other"
                     continue
                 try:
                     yield from self._walk_fd(child, (*parts, name))
                 finally:
-                    os.close(child)
+                    child.close()
             elif entry.is_file(follow_symlinks=False):
                 yield rel, "file"
             else:
@@ -378,14 +393,14 @@ class SafeTree:
         try:
             self._inventory_fd(fd, parts, files, special)
         finally:
-            os.close(fd)
+            fd.close()
         if len(self._digests) > DIGEST_CACHE_LIMIT:
             self._digests.clear()
         return files, special
 
     def _inventory_fd(self, fd: int, parts: tuple[str, ...], files: dict, special: dict) -> None:
         """``_walk_fd`` with the same order, skips and kinds, digesting each regular file through its directory."""
-        with os.scandir(fd) as it:
+        with private_files.scan_folder(fd) as it:
             entries = sorted(it, key=lambda entry: entry.name)
         for entry in entries:
             name = entry.name
@@ -396,14 +411,14 @@ class SafeTree:
                 special[rel] = "symlink"
             elif entry.is_dir(follow_symlinks=False):
                 try:
-                    child = private_files.open_folder(fd, name).descriptor
+                    child = private_files.open_folder(fd, name)
                 except OSError:
                     special[rel] = "other"
                     continue
                 try:
                     self._inventory_fd(child, (*parts, name), files, special)
                 finally:
-                    os.close(child)
+                    child.close()
             elif entry.is_file(follow_symlinks=False):
                 digest = self._digest_at(fd, name, rel)
                 if digest is not None:
@@ -414,7 +429,7 @@ class SafeTree:
     def _digest_at(self, parent: int, name: str, rel: str) -> FileEntry | None:
         """``digest`` for one entry of an already confined directory; ``None`` when the file is gone."""
         try:
-            current = _identity(private_files.stat_entry(parent, name))
+            current = _identity(private_files.stat_entry(parent, name), _changed(parent, name))
         except FileNotFoundError:
             return None
         known = self._digests.get(rel)
@@ -431,6 +446,7 @@ class SafeTree:
             raise
         try:
             before = os.fstat(fd)
+            changed_before = _changed(fd)
             if not stat.S_ISREG(before.st_mode):
                 raise UnsafePathError(f"path is not a regular file: {rel}", details={"path": rel})
             chunks = []
@@ -442,14 +458,15 @@ class SafeTree:
             data = b"".join(chunks)
             hashed_at = time.time_ns()
             after = os.fstat(fd)
+            changed_after = _changed(fd)
         finally:
             os.close(fd)
         entry = FileEntry(sha256_hex(data), len(data))
-        identity = _identity(before)
+        identity = _identity(before, changed_before)
         # Remember only bytes that provably belong to one settled state of the file: unchanged while it was read,
         # exactly as long as its recorded size, and last changed well before the hash was taken.
-        if (identity == _identity(after) and len(data) == before.st_size
-                and hashed_at - max(before.st_mtime_ns, before.st_ctime_ns) >= DIGEST_SETTLE_NS):
+        if (identity == _identity(after, changed_after) and len(data) == before.st_size
+                and hashed_at - max(before.st_mtime_ns, identity[-1]) >= DIGEST_SETTLE_NS):
             self._digests[rel] = (identity, entry)
         else:
             self._digests.pop(rel, None)
@@ -471,12 +488,12 @@ def _legacy_content(tree: SafeTree) -> bool:
             raise StateConflictError("Legacy directory changed during inspection")
         if not stat.S_ISDIR(before.st_mode):
             return True
-        fd = private_files.open_folder(parent, name).descriptor
+        fd = private_files.open_folder(parent, name)
         try:
-            opened = os.fstat(fd)
+            opened = private_files.stat_folder(fd)
             if identity(before) != identity(opened):
                 raise StateConflictError("Legacy directory changed during inspection")
-            with os.scandir(fd) as entries:
+            with private_files.scan_folder(fd) as entries:
                 for entry in entries:
                     count += 1
                     if count > 100000 or len(parts) + 1 > 64:
@@ -485,11 +502,11 @@ def _legacy_content(tree: SafeTree) -> bool:
                     split_path('/'.join(child_parts))
                     if visit(fd, entry.name, child_parts):
                         return True
-            if identity(os.fstat(fd)) != identity(opened) or identity(private_files.stat_entry(parent, name)) != identity(opened):
+            if identity(private_files.stat_folder(fd)) != identity(opened) or identity(private_files.stat_entry(parent, name)) != identity(opened):
                 raise StateConflictError("Legacy directory changed during inspection")
             return False
         finally:
-            os.close(fd)
+            fd.close()
 
     try:
         try:
@@ -503,7 +520,7 @@ def _legacy_content(tree: SafeTree) -> bool:
         except FileNotFoundError as exc:
             raise StateConflictError("Legacy directory changed during inspection") from exc
     finally:
-        os.close(root)
+        root.close()
 
 
 class DiskSource:

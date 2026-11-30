@@ -2,27 +2,30 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 
 from qorqut_operations.contracts import DomainError
 from qorqut.storage import recovery_admin
+from qorqut_system import private_files
 
 
 class PrivateSocketParent(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root)
-        os.chmod(self.root, 0o700)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        private_files.make_private_directory(self.root)
 
     def folder(self):
-        descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, descriptor)
+        descriptor = private_files.open_folder(self.root)
+        self.addCleanup(descriptor.close)
         return descriptor
 
     def test_a_private_folder_is_accepted(self):
         recovery_admin._require_private_parent(self.folder())
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows folder's access list cannot be loosened with a mode")
     def test_a_folder_other_users_can_enter_is_refused(self):
         os.chmod(self.root, 0o755)
         with self.assertRaises(DomainError) as raised:

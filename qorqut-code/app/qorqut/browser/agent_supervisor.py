@@ -53,7 +53,7 @@ def load_meta(state: Path, recorded: Path | None = None) -> dict:
         raise ValueError("state directory")
     if recorded is not None and (not recorded.is_absolute() or recorded.name != state.name):
         raise ValueError("recorded state directory")
-    info = state.lstat()
+    info = _private_files.stat_folder(state)
     if not _private_files.is_private_and_mine(info):
         raise ValueError("state directory is not private")
     meta = json.loads((state / "meta.json").read_bytes()[:16384])
@@ -128,7 +128,10 @@ def profile_flags(managed: dict) -> list[str]:
 
 def socket_fits(temporary: Path) -> bool:
     """Chrome keeps its singleton socket in a fresh folder under TMPDIR and aborts when that path exceeds a Unix socket address
-    (108 bytes on Linux, 104 on macOS)."""
+    (108 bytes on Linux, 104 on macOS). Chrome on Windows makes no such socket (its singleton is a lock file and a window),
+    so there is no address the path has to fit in."""
+    if _platform.family() == "windows":
+        return True
     return len(os.fsencode(temporary / "org.chromium.Chromium.XXXXXX/SingletonSocket")) < SOCKET_PATH_LIMIT
 
 
@@ -139,7 +142,7 @@ def short_temporary(state: Path) -> Path:
     directory must be ours alone: anything else is refused, never adopted."""
     runtime = Path("/run/user") / _private_files.user_key()
     try:
-        private = not runtime.is_symlink() and runtime.is_dir() and _private_files.is_mine(runtime.stat())
+        private = not runtime.is_symlink() and runtime.is_dir() and _private_files.is_mine(_private_files.stat_folder(runtime))
     except OSError:
         private = False
     directory = ((runtime if private else Path(tempfile.gettempdir()))
@@ -148,7 +151,11 @@ def short_temporary(state: Path) -> Path:
         directory.mkdir(mode=0o700)
     except FileExistsError:
         pass
-    info = directory.lstat()
+    else:
+        # 0700 is private by itself on Unix; Windows keeps an access list, and a folder made under the shared temporary
+        # directory inherits that directory's rules, so the rules are set here or the check below refuses our own folder.
+        _private_files.set_private(directory, mode=0o700)
+    info = _private_files.stat_folder(directory)
     if not stat.S_ISDIR(info.st_mode) or not _private_files.is_private_and_mine(info) or not socket_fits(directory):
         raise RuntimeError("temporary_directory_unsafe")
     return directory
@@ -280,7 +287,7 @@ def serve(state: Path, stop: threading.Event, recorded: Path | None = None) -> i
         if path_has_symlink(profile):
             raise RuntimeError("profile_path_unsafe")
         profile.mkdir(mode=0o700, exist_ok=True)
-        info = profile.lstat()
+        info = _private_files.stat_folder(profile)
         if not stat.S_ISDIR(info.st_mode) or not _private_files.is_mine(info):
             raise RuntimeError("profile_not_owned")
         if not port_free(managed["port"]):

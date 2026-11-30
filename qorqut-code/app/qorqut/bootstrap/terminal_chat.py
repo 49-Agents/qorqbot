@@ -20,21 +20,16 @@ CODEX_SUFFIX = r"(?:_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 NATIVE_IDENTITY = ("agent_id", "workspace", "session_id", "runtime", "pid", "started")
 
 
-def process_fields(pid, terminal=False):
-    """Stat fields of ``pid``. ``terminal`` (Terminals mode only) also reads a Mac process's tty and foreground group."""
-    return _processes.fields(pid, terminal=terminal)
-
-
 def native_process(runtime):
     pid = os.getppid()
     for _ in range(20):
-        fields = process_fields(pid)
+        started = _processes.start_token(pid)
         name = _processes.name(pid)
         if name in ({"claude", "claude.exe"} if runtime == "claude-code" else {"codex"}):
-            if _platform.family() == "mac" and _processes.start_token(pid) != fields[19]:
+            if _platform.family() == "mac" and _processes.start_token(pid) != started:
                 raise ProcessLookupError(pid)
-            return {"pid": pid, "started": fields[19]}
-        pid = int(fields[1])
+            return {"pid": pid, "started": started}
+        pid = int(_processes.parent_pid(pid))
         if pid <= 1:
             break
     return None

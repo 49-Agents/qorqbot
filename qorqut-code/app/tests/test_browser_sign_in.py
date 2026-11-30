@@ -13,6 +13,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap.preparation import connector_gate_guard
 from qorqut.browser import setup, sign_in
 from qorqut.browser.agent_browsers import SHARED_ID
+from qorqut_system.programs import rule_path
 
 AGENT = "8fdca155-2f3b-4735-800f-41624c6d26cc"
 META = {"mode": "managed", "managed": {"chrome": "/chrome", "port": 20400, "profile": "/state/profile"}}
@@ -159,9 +160,13 @@ class AgentToolTest(unittest.TestCase):
 
 class GuardTest(unittest.TestCase):
     def test_protects_the_hook_files_from_edit_and_bash(self):
-        rules = connector_gate_guard(Path("/w"))
+        # A rule names an absolute path, so the workspace is one that has a drive on Windows and is "/w" on Unix.
+        workspace = Path(tempfile.gettempdir()) if os.name == "nt" else Path("/w")
+        rules = connector_gate_guard(workspace)
         for name in (".claude/settings.json", ".claude/settings.local.json", ".qorqut/activity-hook.py"):
-            self.assertTrue(any(rule.startswith("Edit(") and name in rule for rule in rules), name)
+            # The rule names the file as a permission rule spells a path, which is the layer's answer here.
+            spelled = rule_path(workspace / name)
+            self.assertTrue(any(rule.startswith("Edit(") and spelled in rule for rule in rules), name)
         self.assertIn("Bash(*.claude/settings*)", rules)
         self.assertIn("Bash(*.qorqut/activity-hook*)", rules)
 

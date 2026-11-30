@@ -10,7 +10,7 @@
     "qorqut-code/app/qorqut/bootstrap/activity_hook.py": {
       "file_lock": 1,
       "link": 3,
-      "permission_bits": 2,
+      "permission_bits": 1,
       "platform_check": 7,
       "safe_file_access": 2,
       "system_module": 1
@@ -44,7 +44,7 @@
     "qorqut-code/app/qorqut/source_snapshot.py": {
       "link": 2,
       "permission_bits": 1,
-      "safe_file_access": 13
+      "safe_file_access": 8
     },
     "qorqut-code/app/scripts/check_browser_tabs.py": {
       "proc_read": 4
@@ -106,9 +106,7 @@
       "platform_check": 1
     },
     "qorqut-code/extensions/whatsapp/qorqut_whatsapp/client.py": {
-      "local_socket": 1,
-      "owner_check": 2,
-      "permission_bits": 1
+      "local_socket": 1
     },
     "qorqut-code/extensions/whatsapp/qorqut_whatsapp/receiver.py": {
       "process_control": 1,
@@ -172,7 +170,7 @@
       "shell_script": 3
     },
     "qorqut-code/tools/distribution/native_extension.py": {
-      "file_lock": 3,
+      "file_lock": 1,
       "owner_check": 4,
       "permission_bits": 3,
       "system_module": 1
@@ -190,7 +188,7 @@
       "system_module": 1
     },
     "qorqut-code/tools/distribution/native_update.py": {
-      "file_lock": 2,
+      "file_lock": 1,
       "permission_bits": 1,
       "system_module": 1
     },
@@ -203,8 +201,7 @@
     },
     "qorqut-code/tools/export-source.py": {
       "link": 1,
-      "permission_bits": 2,
-      "safe_file_access": 1
+      "permission_bits": 2
     },
     "qorqut-code/tools/export-unified.py": {
       "permission_bits": 2

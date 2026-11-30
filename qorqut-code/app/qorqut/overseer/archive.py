@@ -31,7 +31,7 @@ class PrivateArchive:
         if not callable(authorize):
             raise TypeError("Current access validation is required")
         try:
-            info = self.root.stat()
+            info = private_files.stat_folder(self.root)
         except OSError as exc:
             raise DomainError("invalid_configuration", "Private archive root is unavailable") from exc
         if not stat.S_ISDIR(info.st_mode) or not private_files.is_private_and_mine(info):

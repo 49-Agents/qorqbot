@@ -67,7 +67,7 @@ def operations_root(value) -> Path:
     if os.path.realpath(path) != str(path):
         raise _refuse("The operations root and its ancestors must not be symlinks")
     try:
-        info = os.lstat(path)
+        info = private_files.stat_folder(path)
     except OSError as exc:
         raise _refuse("The operations root is missing") from exc
     if not stat.S_ISDIR(info.st_mode) or not private_files.is_private_and_mine(info):
@@ -154,5 +154,5 @@ def _verify(git: _Git, commit: str) -> None:
     if os.path.lexists(git.git_dir / "index") or os.path.lexists(git.git_dir / "hooks"):
         raise _failed("The new repository has an index or hooks")
     for path in (git.git_dir, *git.git_dir.rglob("*")):
-        if not path.is_symlink() and not private_files.is_private(path.lstat()):
+        if not path.is_symlink() and not private_files.is_private(private_files.stat_folder(path)):
             raise _failed("The new repository is not owner-private")

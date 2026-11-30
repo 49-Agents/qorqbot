@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import re
 from urllib.parse import quote
 
+from qorqut_system import platform
+
 from qorqut_operations.contracts import DomainError
 
 VIEWER_PATH = "/files/view"
@@ -37,6 +39,32 @@ def root_parts(root):
     return tuple(part for part in str(root).split("/") if part)
 
 
+_DRIVE_ROOT = re.compile(r"[A-Za-z]:[\\/]")
+
+
+def _starts_with(names, prefix, *, fold_first):
+    """Whether ``names`` starts with ``prefix``; on Windows the drive (or server) is read without regard to case."""
+    if len(names) < len(prefix):
+        return False
+    for index, (part, expected) in enumerate(zip(names, prefix)):
+        if index == 0 and fold_first:
+            if part.casefold() != expected.casefold():
+                return False
+        elif part != expected:
+            return False
+    return True
+
+
+def _spelled_absolute(value):
+    """Whether this system spells the path absolute where Unix writes "/": a drive with a root, or a UNC share.
+
+    A value that starts with "/" is not one of these: it is read the way every system reads it, from the operations
+    root, so its meaning does not change on Windows."""
+    if platform.family() != "windows" or value.startswith("/"):
+        return False
+    return bool(_DRIVE_ROOT.match(value)) or value.startswith("\\\\")
+
+
 def normalize_path(value, roots, *, directory=False):
     """An operations-root-relative POSIX path from an absolute path under ``roots`` or a relative path.
 
@@ -56,14 +84,20 @@ def normalize_path(value, roots, *, directory=False):
         raise invalid("The file path contains a doubly encoded separator, dot or NUL")
     if _URL_SCHEME.match(value):
         raise invalid("Give an absolute path under the operations root or a path relative to it, not a URL")
+    spelled = _spelled_absolute(value)
+    if spelled:
+        # The same path with the separator the parts are compared with, and the roots spelled the same way.
+        value = value.replace("\\", "/")
+        roots = tuple(str(root).replace("\\", "/") for root in roots)
     parts = value.split("/")
     if ".." in parts:
         raise invalid("The file path may not contain '..'")
-    if value.startswith("/"):
+    if value.startswith("/") or spelled:
         names = [part for part in parts if part and part != "."]
+        fold_drive = spelled
         for root in roots:
             prefix = list(root_parts(root))
-            if names[:len(prefix)] == prefix:
+            if _starts_with(names, prefix, fold_first=fold_drive):
                 names = names[len(prefix):]
                 break
         else:

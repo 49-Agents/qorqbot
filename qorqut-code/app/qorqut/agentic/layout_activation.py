@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 
 from qorqut_agentic.changes import normalize_attribution
 from qorqut_agentic.files import split_path
@@ -130,9 +129,9 @@ def _validate_completed_record(paths, record, raw, *, _intents=None, _verified=N
 
 def _probe(parent):
     """Exercise the exact publication primitives in an isolated owned directory."""
-    directory = Path(tempfile.mkdtemp(prefix='.layout-probe-', dir=parent))
+    directory = Path(private_files.make_temporary_folder(folder=parent, prefix='.layout-probe-'))
     private_files.set_private(directory, mode=0o700)
-    fd = private_files.open_folder(directory).descriptor
+    fd = private_files.open_folder(directory)
     try:
         from qorqut import posix_files
         pending = posix_files.anonymous_file(fd, read=True)
@@ -184,7 +183,7 @@ def _probe(parent):
                 except FileNotFoundError:
                     pass
     finally:
-        os.close(fd)
+        fd.close()
         private_files.remove_folder(Path(directory).parent, Path(directory).name)
         fsync_directory(parent)
     if os.path.lexists(directory):
@@ -237,7 +236,7 @@ def _probe_filesystems(paths, plan):
     try:
         _, encoded = layout_files._head_identity(rootfd)
     finally:
-        os.close(rootfd)
+        rootfd.close()
     head = base64.b64decode(encoded, validate=True)
     if head.startswith(b'ref: refs/heads/') and head.endswith(b'\n'):
         ref = os.fsdecode(head[5:-1])

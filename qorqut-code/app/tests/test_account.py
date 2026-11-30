@@ -12,6 +12,7 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut_system import private_files
 from qorqut import account
 
 
@@ -77,7 +78,11 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(first["path"], "/v1/auth/email/start")
         self.assertEqual(first["body"]["email"], "sam@example.com")
         self.assertEqual(first["body"]["install_id"], second["body"]["install_id"])
-        self.assertEqual(stat.S_IMODE(os.stat(account.path(self.runtime)).st_mode), 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(account.path(self.runtime))))
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(account.path(self.runtime)).st_mode), 0o600)
 
     def test_invalid_input_is_refused_before_any_request(self):
         for body in ({"email": "nope"}, {}, {"email": 3}):

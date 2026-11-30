@@ -27,13 +27,35 @@ from qorqut.transport.auth import Authentication
 from qorqut_system import processes
 
 
+def worker_reports(started):
+    """What each started worker wrote to its error stream, for the message of a client that gave up on it."""
+    reports = []
+    for process in started:
+        stream = getattr(process, "stderr", None)
+        ended = process.poll() is not None
+        if stream is None:
+            text = "no error stream was kept"
+        elif not ended:
+            text = "the worker is still running, so its error stream was left alone"
+        else:
+            try:
+                text = stream.read()
+            except (OSError, ValueError) as error:
+                text = f"its error stream could not be read: {error}"
+        reports.append(f"worker {getattr(process, 'pid', '?')} ended={ended} "
+                       f"exit={getattr(process, 'returncode', None)}: {text!r}")
+    return "; ".join(reports) or "no worker was started"
+
+
 class ClaudeDispatchIntegration(unittest.TestCase):
     def test_claim_execute_checkpoint_and_usage_with_real_store(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            state = root / 'state'
-            with mock.patch.dict('os.environ', {'XDG_STATE_HOME': str(state)}):
-                self.exercise(root, state)
+        # The cleanup list runs newest first, so the store closes before the folder it lives in is removed.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        state = root / 'state'
+        with mock.patch.dict('os.environ', {'XDG_STATE_HOME': str(state)}):
+            self.exercise(root, state)
 
     def exercise(self, root, state):
         database = Database(root / 'operations.sqlite3', assembly=host_assembly(ChangeFeed())).initialize_target()
@@ -121,21 +143,53 @@ class ClaudeDispatchIntegration(unittest.TestCase):
                     return operations.dispatch_failed(context, **body)
 
             invoked = []
-            child_code = '''import json,pathlib,sys,urllib.request
-sys.stdin.read()
-registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
-token=pathlib.Path('.qorqut/credential').read_text().strip()
-print(json.dumps({'type':'system','subtype':'init','session_id':sys.argv[1]}),flush=True)
-request=urllib.request.Request(registration['service_url']+'/checkpoint',data=b'{}',
-    headers={'Authorization':'Bearer '+token},method='POST')
-with urllib.request.urlopen(request,timeout=5) as response: assert response.status==200
-print(json.dumps({'type':'result','subtype':'success','is_error':False,
-    'usage':{'input_tokens':4,'cache_read_input_tokens':6,'output_tokens':3}}),flush=True)
+            started = []
+            worker_error = root / 'worker-error.txt'
+            # The worker keeps its own traceback in a file: the client closes the worker's error stream, so the stream
+            # alone cannot say why the worker stopped.
+            child_code = '''import pathlib,sys,traceback
+try:
+    import json,urllib.request
+    def main():
+        sys.stdin.read()
+        registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
+        token=pathlib.Path('.qorqut/credential').read_text().strip()
+        print(json.dumps({'type':'system','subtype':'init','session_id':sys.argv[1]}),flush=True)
+        request=urllib.request.Request(registration['service_url']+'/checkpoint',data=b'{}',
+            headers={'Authorization':'Bearer '+token},method='POST')
+        with urllib.request.urlopen(request,timeout=5) as response: assert response.status==200
+        print(json.dumps({'type':'result','subtype':'success','is_error':False,
+            'usage':{'input_tokens':4,'cache_read_input_tokens':6,'output_tokens':3}}),flush=True)
+    main()
+except BaseException:
+    pathlib.Path(''' + repr(str(worker_error)) + ''').write_text(traceback.format_exc())
+    raise
 '''
+
+            # The child is a file rather than a `-c` argument, which a Windows command line re-quotes. A starter runs
+            # it with its error stream kept in a file: the client closes the stream it is given, so anything the child
+            # says would be lost -- and a failure before the child's own first line writes nothing there either.
+            starter_code = '''import runpy,sys
+stream=open(sys.argv[3],"w",encoding="utf-8",errors="backslashreplace")
+sys.stderr=stream
+sys.argv=sys.argv[1:3]
+try:
+    runpy.run_path(sys.argv[0],run_name="__main__")
+finally:
+    stream.close()
+'''
+            worker_path = root / 'worker.py'
+            worker_path.write_text(child_code)
+            starter_path = root / 'starter.py'
+            starter_path.write_text(starter_code)
+            worker_log = root / 'worker-stderr.txt'
 
             def launch(command, **kwargs):
                 invoked.extend(command)
-                return processes.start_in_background([sys.executable, '-c', child_code, conversation], **kwargs)
+                process = processes.start_in_background(
+                    [sys.executable, str(starter_path), str(worker_path), conversation, str(worker_log)], **kwargs)
+                started.append(process)
+                return process
 
             parent_registration = {'agent_id': parent, 'registration_id': registration,
                 'workspace': str(workspace), 'service_url': endpoint, 'durable_delegation_enabled': True}
@@ -143,7 +197,12 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,
                 runtime='claude-code', executable='claude', client=Client(), popen=launch,
                 state_root=state / 'qorqut' / 'delegated-workers')
             driver._execute(claim)
-            self.assertEqual(failures, [])
+            if failures:
+                # The worker's own error text says why the client gave up on it, which the reason alone does not.
+                self.fail("the client reported " + "; ".join(str(failure) for failure in failures)
+                          + ". " + worker_reports(started)
+                          + (". The worker wrote: " + worker_error.read_text() if worker_error.exists() else "")
+                          + (". Its error stream: " + worker_log.read_text() if worker_log.exists() else ""))
             self.assertEqual(invoked[:2], ['claude', '-p'])
             with database.read() as uow:
                 completed = store.get(uow, saved['id'])

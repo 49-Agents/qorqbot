@@ -728,8 +728,10 @@ class CardsAndEnds(ManagerFixture):
     def record(self, **fields):
         folder = self.paths.runtime / "managed-agents" / AGENT
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "host.json").write_text(json.dumps({"schema_version": layout.SCHEMA_VERSION, "agent_id": AGENT, **fields}))
-        os.chmod(folder / "host.json", 0o600)
+        # The record is written the way the host writes it: a private file, which is what a reader accepts. A plain
+        # write is private by its mode on the other systems and not on Windows, where privacy is in the file's access list.
+        layout.write_private(folder / "host.json", json.dumps(
+            {"schema_version": layout.SCHEMA_VERSION, "agent_id": AGENT, **fields}).encode("utf-8"))
 
     def test_a_host_that_crashed_says_why_in_plain_words_and_one_that_was_closed_says_nothing(self):
         for state, reason, shown in (("failed", "claude_exited", "Claude Code stopped unexpectedly"),
@@ -819,8 +821,8 @@ class FirstMessage(ManagerFixture):
         folder.mkdir(parents=True, exist_ok=True)
         self.assertEqual(self.manager.sent_before_exit(AGENT, "u-1"), "absent" if (folder / "sent.jsonl").exists() else None)
         ledger = folder / "sent.jsonl"
-        ledger.write_text(json.dumps({"uuid": "u-1", "state": "sent"}) + "\n" + json.dumps({"uuid": "u-2", "state": "fenced"}) + "\n")
-        os.chmod(ledger, 0o600)
+        layout.write_private(ledger, (json.dumps({"uuid": "u-1", "state": "sent"}) + "\n"
+                                      + json.dumps({"uuid": "u-2", "state": "fenced"}) + "\n").encode("utf-8"))
         self.assertEqual([self.manager.sent_before_exit(AGENT, uid) for uid in ("u-1", "u-2", "u-3")], ["sent", "fenced", "absent"])
 
 

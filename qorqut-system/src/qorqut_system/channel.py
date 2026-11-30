@@ -16,10 +16,10 @@ import sys
 
 if sys.platform == "win32":
     from .channel_windows import (check_caller, connect, connect_in_directory, listen, listen_here,
-                                  listen_in_directory, new_socket, peer, remove_in_directory, connect_socket)
+                                  listen_in_directory, new_socket, path_fits, peer, remove_in_directory, connect_socket)
 else:
     from .channel_unix import (check_caller, connect, connect_in_directory, connect_socket, listen, listen_here,
-                               listen_in_directory, new_socket, peer, remove_in_directory)
+                               listen_in_directory, new_socket, path_fits, peer, remove_in_directory)
 
 TOKEN_BYTES = 32
 
@@ -37,4 +37,4 @@ def token_matches(expected, given) -> bool:
 
 
 __all__ = ["check_caller", "connect", "connect_in_directory", "connect_socket", "listen", "listen_here", "listen_in_directory", "new_socket",
-           "new_token", "peer", "remove_in_directory", "token_matches"]
+           "new_token", "path_fits", "peer", "remove_in_directory", "token_matches"]

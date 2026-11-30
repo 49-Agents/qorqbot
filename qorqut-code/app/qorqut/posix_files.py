@@ -29,7 +29,8 @@ def _unsupported(error):
 
 
 def require_anonymous_publication() -> None:
-    """Managed updates need exclusive, all-or-nothing publication (Linux and macOS; Windows runs Qorqbot in WSL2)."""
+    """Managed updates need exclusive, all-or-nothing publication (Linux, macOS and Windows: Windows publishes
+    through the staging folder of its own half)."""
     try:
         _publication.require_anonymous_publication()
     except UnsupportedSystem as error:
@@ -54,7 +55,7 @@ def require_same_device(*directories) -> None:
         raise _unsupported(error) from error
 
 
-def anonymous_file(dir_fd: int, *, read: bool = False):
+def anonymous_file(dir_fd, *, read: bool = False):
     """A new file, mode 0600, that will be published into ``dir_fd``."""
     try:
         return _publication.anonymous_file(dir_fd, read=read)
@@ -62,7 +63,7 @@ def anonymous_file(dir_fd: int, *, read: bool = False):
         raise _unsupported(error) from error
 
 
-def publish(pending, dir_fd: int, name: str) -> None:
+def publish(pending, dir_fd, name: str) -> None:
     """Give a fully written and synced file its name in ``dir_fd``; FileExistsError if the name already exists."""
     try:
         _publication.publish(pending, dir_fd, name)

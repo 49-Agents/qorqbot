@@ -14,10 +14,11 @@ import unittest
 from unittest import mock
 
 from qorqut import process_info
-from qorqut_system import processes_unix
+from qorqut_system import processes, processes_unix
 
 ROOT = Path('/fake/qorqbot').resolve()
-UID = os.geteuid()
+UID = processes.effective_user_id()      # the layer's own scan compares with the effective user
+OTHER_UID = 'another-user'               # a value that is not this user's: an account is compared, never computed
 
 
 class FakeTable:
@@ -59,6 +60,8 @@ class FakeTable:
 MARKER = {'QORQUT_FOLDER_ROOT': str(ROOT)}
 
 
+@unittest.skipIf(sys.platform == 'win32', 'these stand in the Unix layer reader (processes_unix) and its darwin flag; '
+                                          'Windows reads processes through a module of its own')
 class DarwinOwnedTests(unittest.TestCase):
     def test_hidden_platform_processes_do_not_abort_the_scan(self):
         table = FakeTable({
@@ -120,11 +123,13 @@ class DarwinOwnedTests(unittest.TestCase):
 
     def test_other_users_are_ignored(self):
         table = FakeTable({
-            80: {'exe': str(ROOT / 'runtime/venv/bin/python'), 'cwd': str(ROOT), 'env': MARKER, 'parent': 1, 'uid': UID + 1},
+            80: {'exe': str(ROOT / 'runtime/venv/bin/python'), 'cwd': str(ROOT), 'env': MARKER, 'parent': 1, 'uid': OTHER_UID},
         })
         self.assertEqual(table.owned(), [])
 
 
+@unittest.skipIf(sys.platform == 'win32', 'these stand in the Unix layer reader (processes_unix) and its darwin flag; '
+                                          'Windows reads processes through a module of its own')
 class LinuxOwnedTests(unittest.TestCase):
     def test_linux_keeps_exe_or_marker_rule(self):
         table = FakeTable({

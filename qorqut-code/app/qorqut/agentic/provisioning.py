@@ -34,7 +34,7 @@ def _unsafe_parent(path: Path, base: Path):
         if current.exists():
             if not current.is_dir():
                 return "unsafe_parent_not_directory"
-            status = current.stat()
+            status = private_files.stat_folder(current)
             if not private_files.is_mine(status):
                 return "unsafe_parent_owner"
             if not private_files.is_private(status):
@@ -54,7 +54,7 @@ def inspect(path: Path, base: Path):
         return "unsafe_symlink"
     if not path.is_dir():
         return "unsafe_not_directory"
-    status = path.stat()
+    status = private_files.stat_folder(path)
     if not private_files.is_mine(status):
         return "unsafe_owner"
     if not private_files.is_private(status):
@@ -84,10 +84,10 @@ def _create_root(paths, name):
     parent = path.parent
     if not parent.is_absolute() or any(p.is_symlink() for p in (parent, *parent.parents)):
         raise DomainError("overseer_storage_unavailable", "Unsafe private provisioning parent")
-    parentfd = private_files.open_folder(parent).descriptor
+    parentfd = private_files.open_folder(parent)
     try:
         private_files.make_folder(parentfd, path.name, mode=MODE)
-        child = private_files.open_child_folder(parentfd, path.name).descriptor
+        child = private_files.open_child_folder(parentfd, path.name)
         try:
             private_files.set_private(child, mode=MODE)
             private_files.sync_folder(child)
@@ -96,9 +96,9 @@ def _create_root(paths, name):
             return {'device': info.st_dev, 'inode': info.st_ino,
                     'mode': private_files.mode_of(info, mask=0o7777), 'uid': private_files.owner_of(info)}
         finally:
-            os.close(child)
+            child.close()
     finally:
-        os.close(parentfd)
+        parentfd.close()
 
 
 def apply(paths) -> dict:

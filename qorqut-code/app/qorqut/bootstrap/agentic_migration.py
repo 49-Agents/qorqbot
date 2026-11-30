@@ -41,7 +41,6 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-import tempfile
 import time
 
 from qorqut_operations.contracts import DomainError, canonical_hash
@@ -469,7 +468,7 @@ def _verify_ownership(ownership: InstanceOwnership) -> None:
 
 def _require_store_file(path: Path) -> None:
     try:
-        info = os.lstat(path)
+        info = private_files.stat_folder(path)
     except OSError as exc:
         raise DomainError("invalid_database", "The existing Operations database is missing") from exc
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -500,7 +499,7 @@ def _readonly_uri(database: Path) -> str:
         return Path(database).resolve().as_uri() + "?mode=ro&immutable=1"
     for sidecar in (wal, shm):
         try:
-            info = os.lstat(sidecar)
+            info = private_files.stat_folder(sidecar)
         except OSError as exc:
             raise DomainError("invalid_database", "A SQLite sidecar of the Operations store is unavailable") from exc
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or not private_files.is_mine(info):
@@ -531,7 +530,7 @@ def _recorded_tables(paths: InstancePaths, *, untouched=False):
             raise DomainError("invalid_database", "The existing Operations database cannot be read") from exc
         finally:
             connection.close()
-    with tempfile.TemporaryDirectory(prefix=".extension-tables-", dir=database.parent) as folder:
+    with private_files.temporary_folder(folder=database.parent, prefix=".extension-tables-") as folder:
         copy = Path(folder) / database.name
         shutil.copyfile(database, copy)
         wal = Path(str(database) + "-wal")
@@ -650,7 +649,7 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
     require_private_directory(destination.parent)
     if os.path.lexists(destination):
         raise DomainError("backup_exists", "The backup destination already exists; a backup is never replaced")
-    descriptor, name = tempfile.mkstemp(prefix=BACKUP_PREFIX, suffix=".sqlite3", dir=str(destination.parent))
+    descriptor, name = private_files.make_temporary_file(folder=str(destination.parent), prefix=BACKUP_PREFIX, suffix=".sqlite3")
     os.close(descriptor)
     temporary = Path(name)
     started = time.monotonic()
@@ -674,7 +673,8 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
             raise DomainError("invalid_backup", "The verified backup could not be written") from exc
         # The engine's own snapshot validation: exact predecessor identity and schema, integrity and references.
         Database(temporary, assembly=transition.predecessor).validate_snapshot(temporary)
-        with temporary.open("rb") as handle:
+        # The flush needs a handle that may write: Windows will not flush one opened for reading only.
+        with temporary.open("r+b") as handle:
             os.fsync(handle.fileno())
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
         written = os.lstat(temporary)
@@ -684,7 +684,7 @@ def _publish_backup(connection, destination, transition: _Transition) -> dict:
         except FileExistsError as exc:
             raise DomainError("backup_exists", "The backup destination already exists; a backup is never replaced") from exc
         fsync_directory(destination.parent)
-        published = os.lstat(destination)
+        published = private_files.stat_folder(destination)
         if (not stat.S_ISREG(published.st_mode) or not private_files.is_private_and_mine(published)
                 or (published.st_dev, published.st_ino) != (written.st_dev, written.st_ino)):
             raise DomainError("invalid_backup", "The published backup is not the private file this transition wrote")

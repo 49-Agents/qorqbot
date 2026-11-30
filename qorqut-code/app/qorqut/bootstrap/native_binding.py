@@ -10,6 +10,7 @@ import sys
 from qorqut_operations.contracts import DomainError
 from .client import load_registration, path_has_symlink, write_json_private
 from qorqut.release_worker.lifetime import local_instance
+from qorqut_system import processes as _processes
 
 # A managed agent's client runs headless as a child of a runtime host the service launched: Claude Code as ``claude -p``, Codex as
 # ``codex app-server --listen stdio://``. The comments below speak of claude; the Codex case is the same rule with the process name
@@ -36,13 +37,20 @@ MARKER_KEYS = ('agent_id', 'registration_id', 'session_id', 'runtime', 'workspac
 
 
 class ProcessTable:
-    """Process facts of this machine, the same ones the hooks read elsewhere: kernel fields (state, parent, start ticks), the
-    short name and the argument vector."""
+    """Process facts of this machine, the same ones the hooks read elsewhere: the start ticks, the parent and whether the
+    process has ended, the short name and the argument vector."""
 
     @staticmethod
-    def fields(pid):
-        from .terminal_chat import process_fields
-        return process_fields(pid)
+    def start_token(pid):
+        return _processes.start_token(pid)
+
+    @staticmethod
+    def parent_pid(pid):
+        return _processes.parent_pid(pid)
+
+    @staticmethod
+    def is_zombie(pid):
+        return _processes.is_zombie(pid)
 
     @staticmethod
     def comm(pid):
@@ -118,26 +126,24 @@ def managed_host(workspace, pid, agent_id=None, *, processes=None, runtime='clau
         if (type(host_pid) is not int or host_pid <= 1 or type(pid) is not int or pid <= 1 or not isinstance(ticks, str)
                 or not TICKS.fullmatch(ticks) or (agent_id is not None and record.get('agent_id', agent_id) != agent_id)):
             return None
-        host = processes.fields(host_pid)
-        if host[0] == 'Z' or host[19] != ticks or not runs_host_module(processes.argv(host_pid)):
+        if processes.is_zombie(host_pid) or processes.start_token(host_pid) != ticks or not runs_host_module(processes.argv(host_pid)):
             return None
         exe = getattr(processes, 'exe', lambda _: None)(host_pid)
         if exe is not None and not EXE_NAME.fullmatch(exe.lower()):
             return None
-        client = processes.fields(pid)
-        if client[0] == 'Z' or processes.comm(pid) not in names:
+        if processes.is_zombie(pid) or processes.comm(pid) not in names:
             return None
         if runtime == 'codex':
             from .codex_session import runs_app_server
             if not runs_app_server(processes.argv(pid)):
                 return None
-        parent = int(client[1])
+        parent = processes.parent_pid(pid)
         for _ in range(MAX_HOPS):
             if parent == host_pid:
                 return {'host_id': host_id_of(record.get('host_id'), host_pid, ticks), 'host_pid': host_pid, 'host_ticks': ticks}
             if parent <= 1 or processes.comm(parent) in names:
                 return None
-            parent = int(processes.fields(parent)[1])
+            parent = processes.parent_pid(parent)
     except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
         return None
     return None

@@ -3,7 +3,6 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import tempfile
 import socket
 
 from qorqut_system import locks as _locks
@@ -18,7 +17,7 @@ def atomic_json(path, value):
     while not directory.exists():
         missing.append(directory);directory=directory.parent
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    fd, temporary = _private_files.make_temporary_file(folder=path.parent, prefix=".write-")
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump(value, stream, sort_keys=True)
@@ -42,7 +41,8 @@ def exclusion(root, *, shared=False, blocking=True):
 
 def identity(pid):
     try:
-        if _platform.family() == "mac":
+        if _platform.family() in ("mac", "windows"):
+            # Neither has the stat line this reads: the layer answers whether the process has ended and which start it was.
             return None if _processes.is_zombie(pid) else _processes.start_token(pid)
         fields = _processes.fields_as_given(pid)
         return fields[19] if fields[0] != "Z" else None
@@ -52,6 +52,8 @@ def identity(pid):
 
 def exited_process(pid):
     try:
+        if _platform.family() == "windows":
+            return _processes.is_zombie(pid)
         return _processes.is_zombie_as_given(pid)
     except (FileNotFoundError, ProcessLookupError):return True
     except (OSError,IndexError):return False

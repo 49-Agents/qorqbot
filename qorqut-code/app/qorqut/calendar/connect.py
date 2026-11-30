@@ -6,7 +6,8 @@ for Google and ``python -m qorqut_fastmail.calendar_connect`` for Fastmail. Core
 import json
 import os
 from pathlib import Path
-import tempfile
+
+from qorqut_system import private_files
 
 
 def save_connection(path, identity, connection):
@@ -14,7 +15,7 @@ def save_connection(path, identity, connection):
     data = json.loads(path.read_text()) if path.exists() else {"connections": {}}
     data.setdefault("connections", {})[identity] = connection
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".calendar-")
+    fd, temporary = private_files.make_temporary_file(folder=path.parent, prefix=".calendar-")
     try:
         with os.fdopen(fd, "w") as output:
             json.dump(data, output, indent=2)

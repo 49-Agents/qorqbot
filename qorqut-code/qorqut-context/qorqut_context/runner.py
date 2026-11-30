@@ -12,7 +12,6 @@ import re
 import select
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Protocol
@@ -137,7 +136,8 @@ class PrivateLog:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private_files.set_private(self.directory, mode=0o700)
         self.path = self.directory / "protocol.jsonl"
-        self.handle = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+        self.handle = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                        | getattr(os, "O_BINARY", 0), 0o600), "wb")
 
     def write(self, value):
         data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode() + b"\n"
@@ -170,7 +170,7 @@ class AppServerRunner:
         log = PrivateLog(directory, self.config.diagnostic_bytes)
         try:
             # Scratch contains no data, runtime logs, repository, or host instructions.
-            with termination_guard(), tempfile.TemporaryDirectory(prefix="qorqut-context-model-") as scratch:
+            with termination_guard(), _private_files.temporary_folder(prefix="qorqut-context-model-") as scratch:
                 return self._run(stage, instructions, payload, definitions, tools, output_schema,
                                  directory, scratch, log, on_identity, on_usage)
         finally:

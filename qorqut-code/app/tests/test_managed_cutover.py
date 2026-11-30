@@ -4,7 +4,7 @@ A fake tmux server (an injected runner) and fake processes (a ``Machine`` stand-
 is a real folder with a small real SQLite store. Nothing here starts a process or touches a real tmux server. The same tool was also
 rehearsed against real tmux, Claude Code and Codex (see the package report).
 """
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import hashlib
 import io
 import json
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -20,6 +21,7 @@ from qorqut.instance_paths import InstancePaths
 from qorqut.managed_runtime import mode as runtime_mode, options as launch_options
 from qorqut.migration import managed_cutover as cutover
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files, processes
 
 CONV_A = '11111111-1111-4111-8111-111111111111'
 CONV_B = '22222222-2222-4222-8222-222222222222'
@@ -30,6 +32,8 @@ AGENTS = (  # id, name, profile runtime, db conversation, db runtime
     ('agent-b', 'dev', 'codex', CONV_B, 'codex'),
     ('agent-c', 'qa', 'codex', CONV_C, 'claude-code'),   # profile says codex, Claude Code really runs
 )
+OTHER_USER = 'another-user'  # a value that is not this user's: the tool compares owners, it never computes one
+KILL = getattr(signal, 'SIGKILL', -9)   # the forced end; a system that has no such signal names it by no number
 
 
 class FakeMachine(cutover.Machine):
@@ -44,7 +48,7 @@ class FakeMachine(cutover.Machine):
     def add(self, pid, ppid, argv, *, comm=None, cwd='/', environ=None, files=(), exe=None, sid=None, uid=None):
         self.procs[pid] = {'ppid': ppid, 'argv': list(argv), 'comm': comm or Path(argv[0]).name, 'cwd': cwd, 'start': str(1000 + pid),
                            'environ': environ or {}, 'files': list(files), 'exe': exe or comm or Path(argv[0]).name,
-                           'sid': pid if sid is None else sid, 'uid': os.getuid() if uid is None else uid}
+                           'sid': pid if sid is None else sid, 'uid': processes.user_id() if uid is None else uid}
         return pid
 
     def session(self, pid):
@@ -105,7 +109,7 @@ class FakeMachine(cutover.Machine):
 
     def kill(self, pid):
         self._proc(pid)
-        self.signals.append((pid, signal.SIGKILL))
+        self.signals.append((pid, KILL))
         self.kill_tree(pid)
 
     def sleep(self, seconds):
@@ -161,7 +165,7 @@ class Installation(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(os.path.realpath(self.directory.name)) / 'instance'
-        (self.root / 'operations/.runtime').mkdir(parents=True)
+        private_files.make_private_directory(self.root / 'operations/.runtime', parents=True)
         self.paths = InstancePaths(self.root, {})
         self.cfg = Path(self.directory.name) / 'claude-home'
         (self.cfg / 'sessions').mkdir(parents=True)
@@ -175,7 +179,7 @@ class Installation(unittest.TestCase):
 
     # -- the installation ----------------------------------------------------------------------------------------------
     def build_database(self):
-        with sqlite3.connect(self.paths.database) as db:
+        with closing(sqlite3.connect(self.paths.database)) as db:
             db.executescript('''
                 CREATE TABLE agent_profiles(agent_id TEXT PRIMARY KEY, name TEXT, status TEXT, profile_json TEXT);
                 CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT, binding_json TEXT, generation INTEGER,
@@ -185,6 +189,7 @@ class Installation(unittest.TestCase):
                            (agent_id, name, 'active', json.dumps({'runtime': runtime})))
                 db.execute('INSERT INTO native_session_owners VALUES(?,?,?,?,?)',
                            (agent_id, conversation, json.dumps({'runtime': bound}), 1, 'running'))
+            db.commit()
 
     def make_workspace(self, agent):
         from qorqut.composition.locations import agent_workspace_of
@@ -371,7 +376,8 @@ class Apply(Installation):
         self.assertEqual(launch_options.read(self.paths, 'agent-b').public(), {'client': 'codex', 'model': 'gpt-5.6-luna', 'effort': 'high'})
         self.assertEqual(launch_options.read(self.paths, 'agent-c').public(), {'client': 'claude', 'model': None, 'effort': None})
         opts = launch_options.options_file(self.paths, 'agent-a')
-        self.assertEqual(opts.stat().st_mode & 0o777, 0o600)
+        if sys.platform != "win32":      # a Windows file keeps its readers in an access list, not in a mode
+            self.assertEqual(opts.stat().st_mode & 0o777, 0o600)
         self.assertEqual([sig for _, sig in self.machine.signals], [signal.SIGTERM] * 3)         # nothing harsher
         self.assertEqual({pid for pid, _ in self.machine.signals}, {501, 511, 521})
         self.assertEqual(list(self.server.sessions), [owner])                                     # the owner's own shell session stays
@@ -487,7 +493,7 @@ class PartialFailureAndRerun(Installation):
         self.assertEqual(failed['error']['code'], 'client_did_not_end')
         self.assertIn('options written', failed['done'])         # what was done before the failure is reported
         self.assertIn(f'SIGTERM to pid {pid_b}', failed['done'])
-        self.assertEqual(self.machine.signals.count((pid_b, signal.SIGKILL)), 0)                   # never harsher without --force
+        self.assertEqual(self.machine.signals.count((pid_b, KILL)), 0)                            # never harsher without --force
         self.assertIn(pid_b, self.machine.procs)
         self.assertIn(self.session_ids['agent-a'], self.server.sessions)                           # its session was not ended
         self.assertIn(self.session_ids['agent-c'], self.server.sessions)                           # the next agent was not touched
@@ -508,7 +514,7 @@ class PartialFailureAndRerun(Installation):
         self.machine.stubborn.add(pid)
         document = self.apply(only='agent-a', force=True, term_wait=5.0)
         self.assertEqual(document['results'][0]['status'], 'done')
-        self.assertEqual([sig for _, sig in self.machine.signals], [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual([sig for _, sig in self.machine.signals], [signal.SIGTERM, KILL])
         self.assertTrue(any('SIGKILL' in item and '--force' in item for item in document['results'][0]['done']))
 
     def test_a_session_that_is_already_gone_is_not_an_error(self):
@@ -681,7 +687,7 @@ class LeftoverProcesses(Installation):
         self.assertIn(bridge, self.machine.procs)
         forced = self.apply(only='agent-a', term_wait=8.0, force=True)
         self.assertNotIn(bridge, self.machine.procs)
-        self.assertIn(signal.SIGKILL, self.signalled(bridge))
+        self.assertIn(KILL, self.signalled(bridge))
         self.assertEqual(forced['results'][0]['status'], 'done')
 
     def daemon(self, parent=1):
@@ -694,7 +700,9 @@ class LeftoverProcesses(Installation):
         self.live('agent-b', 'codex')
         state = self.survey()
         self.assertEqual([(item['pid'], item['role']) for item in state['shared_processes']], [(700, 'server'), (701, 'update-loop')])
-        self.assertEqual(state['shared_processes'][0]['codex_home'], '/home/u/.codex')
+        # The reported folder is the path as this system spells it: Windows writes a rooted path without a drive.
+        self.assertEqual(state['shared_processes'][0]['codex_home'],
+                         '/home/u/.codex' if sys.platform != 'win32' else str(Path('/home/u/.codex')))
         text = cutover.render_inspect(state)
         self.assertIn('Codex background server running: pid 700 (server), pid 701 (update-loop)', text)
         self.assertIn('can be left running', text)
@@ -704,7 +712,7 @@ class LeftoverProcesses(Installation):
         self.assertIn('still running', cutover.render_apply(result))
 
     def test_a_daemon_of_another_user_or_a_codex_that_is_no_daemon_is_not_reported(self):
-        self.machine.add(700, 1, self.DAEMON, comm='codex', uid=os.getuid() + 1)
+        self.machine.add(700, 1, self.DAEMON, comm='codex', uid=OTHER_USER)
         self.machine.add(701, 1, ['/usr/bin/codex', 'app-server', '--listen', 'stdio://'], comm='codex')
         self.assertEqual(self.survey()['shared_processes'], [])
         self.assertNotIn('Codex background server', cutover.render_inspect(self.survey()))
@@ -792,7 +800,7 @@ class ForeignServers(Installation):
     def test_the_folder_comes_from_the_environment_or_the_folder_installation(self):
         self.assertEqual(cutover.tmux_folder(self.root, {'TMUX_TMPDIR': '/x/y'}), '/x/y')
         self.assertIsNone(cutover.tmux_folder(self.root, {}))
-        (self.root.parent / '.run' / f'tmux-{os.getuid()}').mkdir(parents=True)
+        (self.root.parent / '.run' / f'tmux-{processes.user_id()}').mkdir(parents=True)
         self.assertEqual(cutover.tmux_folder(self.root, {}), str(self.root.parent / '.run'))
         self.assertEqual(cutover.tmux_folder(self.root, {}, '/explicit'), '/explicit')
 

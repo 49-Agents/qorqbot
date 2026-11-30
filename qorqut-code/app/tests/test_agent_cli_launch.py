@@ -6,6 +6,7 @@ import isolated_cli_environment
 
 import json
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -19,6 +20,10 @@ from qorqut.bootstrap import delegated_runtime
 from qorqut.bootstrap.preparation import installed_versions
 
 CLAUDE_ENV = {"DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1"}
+
+# The fake client these tests plant is a POSIX shell script; Windows cannot start it, so a test that starts it runs on
+# Linux and macOS only.
+STARTS_A_SCRIPT = "the fake client is a POSIX shell script that this test starts; Windows cannot run it"
 CODEX_ARGS = ["-c", "check_for_update_on_startup=false"]
 
 
@@ -144,6 +149,7 @@ class HelperTests(Fixture):
         self.assertNotIn("DISABLE_AUTOUPDATER", result)
         self.assertNotIn("DISABLE_UPDATES", result)
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_the_owners_plain_shell_gets_a_launcher_for_our_claude_only_and_no_updater_variables(self):
         self.install()
         root = self.base / "folder 'q' $x"
@@ -292,9 +298,20 @@ class OneAnswerTests(unittest.TestCase):
         environ = {"PATH": "/nonexistent", "HOME": str(base), "QORQUT_NATIVE_USER_ENV": json.dumps({"PATH": str(base / "bin")})}
         patch = mock.patch.dict(os.environ, environ, clear=True)
         patch.start()
-        self.addCleanup(patch.stop)
+        self.addCleanup(self.restore_environment, patch)
         return binary
 
+    @staticmethod
+    def restore_environment(patch):
+        """Give the process its own environment back, and forget the machine the standard library read from this test's.
+
+        ``platform` keeps its first ``uname`` answer for the whole process: the one read here, while this test's empty
+        environment was in place, would be every later reader's answer too — including the layer's, which would then
+        refuse to read another process on a machine it can read."""
+        patch.stop()
+        platform._uname_cache = None
+
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_a_system_claude_that_meets_the_minimum_is_ready_started_and_accepted_by_preparation(self):
         from qorqut import agent_cli_install, agent_cli_sign_in
         from qorqut.bootstrap import preparation
@@ -306,6 +323,7 @@ class OneAnswerTests(unittest.TestCase):
         self.assertEqual(versions["claude-code"], "2.1.328 (Claude Code)")
         self.assertTrue(preparation.runtime_compatibility("claude-code", versions["claude-code"])["supported"])
 
+    @unittest.skipIf(os.name == "nt", STARTS_A_SCRIPT)
     def test_one_that_does_not_meet_it_is_not_ready_not_started_and_not_accepted(self):
         from qorqut import agent_cli_install, agent_cli_sign_in
         from qorqut.bootstrap import preparation

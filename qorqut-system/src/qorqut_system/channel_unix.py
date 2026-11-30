@@ -22,6 +22,15 @@ from .retained import require_descriptor_socket_paths
 CHANNEL_MODE = 0o600
 # While the socket is bound, nothing else this process creates may be readable by another user.
 _BIND_UMASK = 0o177
+# The bound this application keeps its channel path under: macOS's socket address is 104 bytes and Linux's 108, so a
+# path under the smaller one fits wherever the application is installed.
+FITTED_PATH_LIMIT = 104
+
+
+def path_fits(path) -> bool:
+    """Whether this application may place a channel at ``path``: the address must be shorter than the bound both
+    systems share, its final NUL included."""
+    return len(os.fsencode(str(path))) < FITTED_PATH_LIMIT
 
 
 def listen(path, *, backlog=16, mode=CHANNEL_MODE, timeout=None):
@@ -98,6 +107,12 @@ def connect(path, *, timeout=None):
     return connection
 
 
+def _descriptor(target):
+    """The open descriptor number: a layer folder object, or the descriptor a caller already holds."""
+    descriptor = getattr(target, "descriptor", None)
+    return target if descriptor is None else descriptor
+
+
 def _address_in(dir_fd, name):
     """The address of ``name`` inside an open private directory descriptor, through this system's descriptor path."""
     return "%s/%d/%s" % ("/proc/self/fd", int(dir_fd), name)
@@ -110,13 +125,16 @@ def _entry(dir_fd, name):
 
 
 def listen_in_directory(dir_fd, name, *, mode=CHANNEL_MODE, backlog=8, timeout=0.2):
-    """Listen on ``name`` inside an open private directory descriptor, without replacing anything already there.
+    """Listen on ``name`` inside an open private directory, without replacing anything already there.
+
+    The directory is the layer folder a caller holds, or its descriptor.
 
     An entry that exists already is refused with ``FileExistsError``. The socket is bound through the descriptor, so the
     caller's checked folder is the one used; its mode is then set and the bound object confirmed to be still the socket
     this call created. Returns ``(listener, identity)``, where ``identity`` is ``(device, inode)`` so the caller can remove
     that socket and nothing else. Only Linux supports descriptor paths that traverse a folder."""
     require_descriptor_socket_paths()
+    dir_fd = _descriptor(dir_fd)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     identity = None
     try:
@@ -145,11 +163,14 @@ def listen_in_directory(dir_fd, name, *, mode=CHANNEL_MODE, backlog=8, timeout=0
 
 
 def connect_in_directory(dir_fd, name, *, mode=CHANNEL_MODE, timeout=None):
-    """Connect to the channel ``name`` inside an open private directory descriptor, after checking it is that socket.
+    """Connect to the channel ``name`` inside an open private directory, after checking it is that socket.
+
+    The directory is the layer folder a caller holds, or its descriptor.
 
     ``UnsafePath`` when nothing is there, or when what is there is not a socket with this mode; ``OSError`` when nobody
     listens. Only Linux supports descriptor paths that traverse a folder."""
     require_descriptor_socket_paths()
+    dir_fd = _descriptor(dir_fd)
     try:
         _identity, info = _entry(dir_fd, name)
     except FileNotFoundError as error:
@@ -160,9 +181,11 @@ def connect_in_directory(dir_fd, name, *, mode=CHANNEL_MODE, timeout=None):
 
 
 def remove_in_directory(dir_fd, name, identity):
-    """Remove ``name`` inside an open directory descriptor, only when it is a socket with exactly ``identity``.
+    """Remove ``name`` inside an open directory, only when it is a socket with exactly ``identity``.
 
-    ``identity`` is what ``listen_in_directory`` returned, so a path that was replaced by anything else is left alone."""
+    The directory is the layer folder a caller holds, or its descriptor. ``identity`` is what
+    ``listen_in_directory`` returned, so a path that was replaced by anything else is left alone."""
+    dir_fd = _descriptor(dir_fd)
     if identity is None:
         return
     try:

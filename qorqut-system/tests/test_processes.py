@@ -12,11 +12,13 @@ import unittest
 from unittest import mock
 
 from qorqut_system import processes, processes_unix
-from qorqut_system.errors import UnsupportedSystem
+from qorqut_system.errors import PipeExchange, UnsupportedSystem
 
 WINDOWS = os.name == "nt"
 PYTHON = sys.executable
 SLEEP = [PYTHON, "-c", "import time; time.sleep(30)"]
+# A process that makes the terminal it was given its own controlling terminal, as a shell started on one does, and stays.
+ON_A_TERMINAL = "import os, sys, time; os.open(sys.argv[1], os.O_RDWR); time.sleep(30)"
 
 
 def ended(pid):
@@ -59,6 +61,22 @@ class Started(unittest.TestCase):
         self.fail(message)
 
 
+class ForkRegistration(unittest.TestCase):
+    """A child after a fork must not inherit the store's file locks; where there is no fork, there is nothing to do."""
+
+    @unittest.skipIf(WINDOWS, "Windows has no fork")
+    def test_the_registration_reaches_the_runtime(self):
+        def callback():
+            return None
+        with mock.patch.object(processes_unix.os, "register_at_fork") as register:
+            processes.register_after_fork(callback)
+        register.assert_called_once_with(after_in_child=callback)
+
+    @unittest.skipUnless(WINDOWS, "only Windows has no fork")
+    def test_where_there_is_no_fork_there_is_nothing_to_register(self):
+        self.assertIsNone(processes.register_after_fork(lambda: None))
+
+
 class BackgroundProcesses(Started):
     def test_a_started_process_is_alive_and_is_stopped(self):
         process = self.start()
@@ -67,13 +85,14 @@ class BackgroundProcesses(Started):
         processes.stop_process_group(process)
         self.assertIsNotNone(process.poll())
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_process_that_already_ended_is_not_an_error(self):
         process = self.start([PYTHON, "-c", "pass"])
         process.wait()
         processes.stop_process_group(process)
         self.assertIsNotNone(process.poll())
 
-    @unittest.skipIf(WINDOWS, "Windows has no process group to signal")
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_the_group_is_signalled_even_when_the_leader_has_ended(self):
         process = self.start([PYTHON, "-c", "pass"])
         process.wait()                                       # a leader that has exited, as a caller's loop may find it
@@ -82,6 +101,7 @@ class BackgroundProcesses(Started):
         self.assertEqual(group.call_args_list[0].args, (process.pid, signal.SIGTERM))
         self.assertIsNotNone(process.poll())
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_the_group_is_not_signalled_when_the_caller_does_not_ask(self):
         process = self.start([PYTHON, "-c", "pass"])
         process.wait()
@@ -99,8 +119,7 @@ class BackgroundProcesses(Started):
         self.assertTrue(processes.boot_id())
         self.assertEqual(processes.boot_id(), processes.boot_id())
         self.assertTrue(processes.machine_id())
-        if not WINDOWS:
-            self.assertTrue(processes.namespace_id())
+        self.assertTrue(processes.namespace_id())
 
     @unittest.skipIf(WINDOWS, "Windows has no /proc stat line")
     def test_a_process_id_that_is_not_a_number_is_read_as_the_old_lines_did(self):
@@ -127,15 +146,18 @@ class BackgroundProcesses(Started):
         with self.assertRaises(ValueError):                 # the old line converted the value into the path
             processes.open_links("abc")
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_the_effective_user_is_the_one_the_process_acts_as(self):
         self.assertEqual(processes.effective_user_id(), os.geteuid() if not WINDOWS else None)
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_live_process_is_not_a_zombie(self):
         process = self.start()
         self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
         self.assertFalse(processes.is_zombie(process.pid))
 
     @unittest.skipIf(WINDOWS, "Windows has no sessions")
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_started_process_leads_its_own_session(self):
         process = self.start()
         self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
@@ -148,6 +170,39 @@ class BackgroundProcesses(Started):
         self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
         self.assertEqual(processes.process_group(process.pid), process.pid)
         self.assertEqual(processes.process_group(os.getpid()), os.getpgrp())
+
+    @unittest.skipIf(WINDOWS, "Windows has no terminal whose foreground group could be read")
+    def test_a_process_without_a_terminal_has_no_foreground_group(self):
+        """A process started in a session of its own, as every background one is, has no terminal in front of it."""
+        process = self.start()
+        self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
+        self.assertEqual(processes.foreground_group(process.pid), -1)
+
+    @unittest.skipIf(WINDOWS, "Windows has no terminal whose foreground group could be read")
+    def test_the_foreground_group_of_a_terminal_is_the_group_that_runs_in_it(self):
+        import pty                            # imported here: the module needs termios, which Windows does not have
+
+        try:
+            master, slave = pty.openpty()
+        except OSError:
+            self.skipTest("this machine offers no pseudo-terminal")
+        self.addCleanup(os.close, master)
+        try:
+            process = self.start([PYTHON, "-c", ON_A_TERMINAL, os.ttyname(slave)])
+        finally:
+            os.close(slave)
+        self.wait_for(lambda: processes.foreground_group(process.pid) >= 0, "the terminal has no foreground group")
+        self.assertEqual(processes.foreground_group(process.pid), processes.process_group(process.pid))
+
+    def test_the_terminal_session_of_a_process_is_read_where_the_system_has_them(self):
+        try:
+            found = processes.session_id(os.getpid())
+        except UnsupportedSystem:
+            self.skipTest("this system keeps no terminal sessions")
+        self.assertEqual(found, os.getsid(os.getpid()))
+        process = self.start()
+        self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
+        self.assertEqual(processes.session_id(process.pid), process.pid)
 
     @unittest.skipIf(WINDOWS, "Windows has no gentle signal for one process")
     def test_one_process_is_asked_to_stop(self):
@@ -261,6 +316,7 @@ class Observations(Started):
 class Signalling(unittest.TestCase):
     """Asking a process to stop, and forcing it: only a group this layer made is signalled as a group."""
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_group_is_signalled_only_when_asked_and_only_when_the_process_leads_it(self):
         process = mock.Mock(pid=123)
         with mock.patch.object(processes_unix.os, "getpgid", return_value=123), \
@@ -277,12 +333,14 @@ class Signalling(unittest.TestCase):
             killpg.assert_not_called()
             process.kill.assert_called_once_with()
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_process_that_has_gone_is_not_an_error(self):
         process = mock.Mock(pid=123)
         with mock.patch.object(processes_unix.os, "getpgid", side_effect=ProcessLookupError):
             processes.terminate_process(process)
         process.terminate.assert_not_called()
 
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_a_whole_group_is_signalled_by_the_id_it_leads(self):
         import signal
         with mock.patch.object(processes_unix.os, "killpg") as killpg:
@@ -297,6 +355,7 @@ class Signalling(unittest.TestCase):
                 processes.kill_process_group(123)
 
     @unittest.skipIf(WINDOWS, "Windows has no signal of its own to give one process")
+    @unittest.skipIf(WINDOWS, "Windows has no process group and no os.killpg to stand in for")
     def test_one_process_is_signalled_by_its_id_and_not_its_group(self):
         import signal
         with mock.patch.object(processes_unix.os, "kill") as kill, \
@@ -390,7 +449,7 @@ class OpenFileTable(Started):
     def test_the_files_this_process_holds_open_are_listed(self):
         root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, root)
-        with (root / "held").open("w") as stream:
+        with (root / "held").open("w"):
             opened = processes.open_files(os.getpid())
         if sys.platform == "darwin":
             self.assertEqual(opened, [])        # macOS shows no descriptor table, so none is found there
@@ -425,18 +484,18 @@ class FolderOwnership(unittest.TestCase):
 class WindowsLimits(unittest.TestCase):
     def test_operations_without_a_first_windows_version_are_refused(self):
         cases = ((processes.fields, (os.getpid(),)),
-                 (processes.cmdline, (os.getpid(),)),
-                 (processes.cwd, (os.getpid(),)),
-                 (processes.environ, (os.getpid(),)),
-                 (processes.uids, (os.getpid(),)),
-                 (processes.namespace_id, ()),
-                 (processes.owns_listener, (os.getpid(), 80, None)),
-                 (processes.owned, (Path(tempfile.gettempdir()),)))
+                 (processes.foreground_group, (os.getpid(),)),
+                 (processes.owns_listener, (os.getpid(), 80, None)),)
         for operation, arguments in cases:
             with self.subTest(operation=operation.__name__):
                 with self.assertRaises(UnsupportedSystem) as raised:
                     operation(*arguments)
                 self.assertTrue(str(raised.exception))
+
+    def test_the_one_namespace_of_this_system_is_named_and_holds_no_other_pids(self):
+        """As on macOS, a system with one process-id namespace names it by its boot and finds no pid read inside another."""
+        self.assertTrue(processes.namespace_id().startswith("windows:"))
+        self.assertEqual(processes.namespace_pids(), {})
 
     def test_a_process_outside_a_job_object_cannot_be_stopped(self):
         process = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(30)"],
@@ -452,8 +511,154 @@ class WindowsLimits(unittest.TestCase):
         process.wait()
 
 
+class BoundedConversation(unittest.TestCase):
+    """A program is talked to over its pipes, bounded in time and in the bytes it may answer.
+
+    The programs here read and write bytes, so a system that translates text lines in its standard streams does not
+    change the answer the conversation compares with."""
+
+    ECHO = [PYTHON, "-c", "import sys\nfor line in sys.stdin.buffer:\n"
+                          "    sys.stdout.buffer.write(b'got ' + line)\n"
+                          "    sys.stdout.buffer.flush()\n"]
+
+    def test_the_caller_sends_and_reads_each_answer_in_turn(self):
+        with processes.converse(self.ECHO, timeout=20) as talk:
+            talk.send(b"hello\n")
+            talk.expect(b"got hello")
+            talk.send(b"again\n")
+            talk.expect(b"got again")
+            talk.finish()
+
+    def test_an_answer_that_is_not_the_one_expected_is_refused(self):
+        with processes.converse(self.ECHO, timeout=20) as talk:
+            talk.send(b"hello\n")
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"other")
+        self.assertEqual(caught.exception.reason, "acknowledgement")
+
+    def test_a_program_that_never_answers_runs_out_of_time(self):
+        quiet = [PYTHON, "-c", "import time; time.sleep(30)"]
+        with processes.converse(quiet, timeout=0.5) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "timeout")
+
+    def test_a_program_that_answers_past_the_bound_is_refused(self):
+        noisy = [PYTHON, "-c", "import sys\nfor _ in range(1000):\n"
+                               "    sys.stdout.buffer.write(b'x' * 1000)\n"
+                               "    sys.stdout.buffer.flush()\n"]
+        with processes.converse(noisy, timeout=20, output_bound=4096) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "bound")
+
+    def test_a_program_that_ends_before_its_answer_is_refused(self):
+        empty = [PYTHON, "-c", "import sys; sys.exit(0)"]
+        with processes.converse(empty, timeout=20) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"never")
+        self.assertEqual(caught.exception.reason, "ended")
+
+    def test_a_program_that_ends_dirty_is_refused(self):
+        failing = [PYTHON, "-c", "import sys; sys.stdout.buffer.write(b'junk\\n'); "
+                                 "sys.stdout.buffer.flush(); sys.exit(3)"]
+        with processes.converse(failing, timeout=20) as talk:
+            with self.assertRaises(PipeExchange) as caught:
+                talk.finish()
+        self.assertEqual(caught.exception.reason, "dirty")
+
+    def test_the_callers_abort_word_reaches_a_program_that_is_still_running(self):
+        abortable = [PYTHON, "-c", "import sys\nfor line in sys.stdin.buffer:\n"
+                                   "    if line.strip() == b'stop':\n"
+                                   "        sys.stdout.buffer.write(b'stopped\\n')\n"
+                                   "        sys.stdout.buffer.flush()\n"
+                                   "        sys.exit(9)\n"]
+        with processes.converse(abortable, timeout=20) as talk:
+            talk.abort(b"stop\n")
+            talk.expect(b"stopped")
+            with self.assertRaises(PipeExchange) as caught:
+                talk.finish()
+        self.assertEqual(caught.exception.reason, "dirty")
+
+    def test_a_send_larger_than_the_pipe_is_drained_while_it_waits(self):
+        script = ("import sys, time\n"
+                  "sys.stdout.buffer.write(b'ready\\n')\n"
+                  "sys.stdout.buffer.flush()\n"
+                  "time.sleep(0.2)\n"
+                  "seen = 0\n"
+                  "for line in sys.stdin.buffer:\n"
+                  "    seen += len(line)\n"
+                  "    if seen >= 262144:\n"
+                  "        break\n"
+                  "sys.stdout.buffer.write(b'got %d\\n' % seen)\n"
+                  "sys.stdout.buffer.flush()\n")
+        with processes.converse([PYTHON, "-c", script], timeout=20) as talk:
+            talk.expect(b"ready")
+            line = b"x" * 1023 + b"\n"
+            talk.send(line * 256)
+            talk.expect(b"got 262144")
+            talk.finish()
+
+    def test_a_program_that_is_given_up_on_gets_time_to_end_by_itself(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        marker = root / "marker"
+        script = ("import sys, time\n"
+                  "rest = sys.stdin.buffer.read()\n"
+                  "time.sleep(0.3)\n"
+                  "open(sys.argv[1], 'wb').write(b'ended')\n")
+        talk = processes.converse([PYTHON, "-c", script, str(marker)], timeout=20)
+        try:
+            talk.abort(b"abort\n")
+        finally:
+            talk.close()
+        self.assertTrue(marker.exists(), "the program was killed before it could end by itself")
+
+    def test_a_line_that_arrives_after_the_deadline_is_refused(self):
+        late = [PYTHON, "-c", "import sys, time\ntime.sleep(0.4)\n"
+                              "sys.stdout.buffer.write(b'late\\n')\n"
+                              "sys.stdout.buffer.flush()\n"]
+        with processes.converse(late, timeout=0.2) as talk:
+            started = time.monotonic()
+            with self.assertRaises(PipeExchange) as caught:
+                talk.expect(b"late")
+            elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(elapsed, 0.35, "the wait did not refuse at the deadline")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class OutputWaiting(unittest.TestCase):
+    """A program's output stream is waited on before it is read, whichever way this system answers that.
+
+    The program writes one byte after a moment, so the first wait has nothing to see and the later ones have; it then
+    ends, which closes its end of the pipe."""
+
+    SLOW = [PYTHON, "-c", "import sys,time\ntime.sleep(0.4)\n"
+                         "sys.stdout.buffer.write(b'x')\nsys.stdout.buffer.flush()\n"]
+
+    def test_a_waiter_says_when_a_read_will_not_block_and_when_the_writer_has_closed(self):
+        process = processes.start_in_background(self.SLOW, stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.end, process)
+        waiter = processes.output_waiter(process.stdout)
+        self.addCleanup(waiter.close)
+        self.addCleanup(process.stdout.close)
+        self.assertFalse(waiter.wait(0.05))
+        self.assertTrue(waiter.wait(20.0))
+        self.assertEqual(os.read(process.stdout.fileno(), 1), b"x")
+        self.assertTrue(waiter.wait(20.0))
+        self.assertEqual(os.read(process.stdout.fileno(), 1), b"")
+        waiter.close()
+
+    @staticmethod
+    def end(process):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
 
 
 class IdentifiedStopping(Started):
@@ -504,3 +709,5 @@ class IdentifiedStopping(Started):
 
 if __name__ == "__main__":
     unittest.main()
+
+

@@ -1,7 +1,8 @@
-"""The mount table and the interface addresses on Windows: both refused in this first version.
+"""The mount table and the interface addresses on Windows: both refused.
 
-Windows keeps its volumes and its addresses in forms this version does not read yet, so it says so instead of
-returning a guess. Nothing here runs in a delivered installation.
+The only caller of both is the release worker's session backup, which selects fixed Unix mounts on the release machines
+and is not part of a server on Windows. Windows keeps its volumes and its addresses in forms of its own, so this says
+what is missing instead of returning a guess.
 """
 
 from __future__ import annotations
@@ -10,8 +11,8 @@ from .errors import UnsupportedSystem
 
 
 def mounts():
-    raise UnsupportedSystem("This first Windows version cannot read the mount table of the machine")
+    raise UnsupportedSystem("The mount table is read only for the release worker's session backup, which runs on the release machines; Windows has no table of that form")
 
 
 def local_addresses():
-    raise UnsupportedSystem("This first Windows version cannot list the addresses of this machine")
+    raise UnsupportedSystem("The addresses of this machine are read only for the release worker's session backup, which runs on the release machines; Windows lists them in a form this layer does not read")

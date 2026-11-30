@@ -21,7 +21,7 @@ from qorqut_agentic.store import Store
 from qorqut_operations.contracts import DomainError
 from qorqut import source_snapshot
 from qorqut.private_files import fsync_directory, read_private_file, require_private_directory
-from qorqut_system import private_files
+from qorqut_system import private_files, programs
 from .layout_inspection import read_legacy_tree
 from .support import canonical, digest
 from .upgrade import (MAX_RECORD, _unique, _write_private_temp, history_directory,
@@ -76,7 +76,8 @@ def _manifest(raw, plan):
 
 
 def _capture_manifest(plan):
-    # source_snapshot does not use the system layer: this is a plain descriptor, not a layer folder.
+    # source_snapshot does not use the system layer: on Linux and Mac this is a plain descriptor, and where the system
+    # has no folder handle it is the folder's path, which is what the layer's open_read takes there.
     directory = source_snapshot._directory(plan['export']['root'])
     try:
         fd = private_files.open_read(directory, 'SOURCE-MANIFEST.json', nonblock=True)
@@ -85,7 +86,8 @@ def _capture_manifest(plan):
                 raise ValueError('export manifest is not a regular file')
             raw = handle.read(source_snapshot.MAX_MANIFEST + 1)
     finally:
-        os.close(directory)
+        if isinstance(directory, int):      # a folder handle that must be closed; a path has nothing to close
+            os.close(directory)
     _manifest(raw, plan)
     return {'sha256': digest(raw), 'content_base64': base64.b64encode(raw).decode('ascii')}
 
@@ -208,7 +210,7 @@ def _read_index(root, expected):
 
 
 def _git(root, args, *, limit=MAX_CAPTURE_BYTES):
-    env = {'PATH': os.defpath, 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
+    env = {'PATH': programs.system_path(), 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_CONFIG_GLOBAL': '/dev/null', 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
     from qorqut.native_paths import environment, executable
     env = environment(env)

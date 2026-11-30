@@ -39,7 +39,6 @@ import uuid
 
 from qorqut_operations.contracts import DomainError
 
-from qorqut.bootstrap.terminal_chat import process_fields
 from qorqut.managed_runtime import launcher, state as layout
 from qorqut.managed_runtime.client import HostClient, HostUnavailable
 from qorqut.managed_runtime.manager import ManagedRuntime
@@ -51,6 +50,7 @@ from qorqut.native_chat.contracts import InputRequest, RESULT_DEFERRED, STATE_SU
 from qorqut.native_chat.probe import SessionProbe
 from qorqut.native_chat.service import NativeBackend
 from qorqut.native_chat.sessions import SessionRegistry
+from qorqut_system import processes
 
 from test_managed_host import wait_for
 
@@ -134,7 +134,7 @@ class Hooks(threading.Thread):
             if time.monotonic() - self.waiting[1] < self.delay:
                 continue
             try:
-                started = process_fields(host.claude_pid)[19]
+                started = processes.start_token(host.claude_pid)
             except (OSError, IndexError):
                 continue
             transcript = host.transcript_path or str(self.stack.workspace / ".fake-transcripts" / (host.session_id + ".jsonl"))

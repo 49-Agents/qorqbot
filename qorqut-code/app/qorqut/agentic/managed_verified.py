@@ -28,7 +28,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
 
 from qorqut.private_files import read_private_file, require_private_directory
@@ -152,7 +151,7 @@ def remember(paths, key, value):
         if len(data) > _MAX_BYTES:
             return False
         _sweep(directory)
-        fd, temporary = tempfile.mkstemp(prefix='.' + _NAME + '.', suffix='.tmp', dir=directory)
+        fd, temporary = private_files.make_temporary_file(folder=directory, prefix='.' + _NAME + '.', suffix='.tmp')
         try:
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(data)

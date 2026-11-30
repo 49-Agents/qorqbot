@@ -551,7 +551,6 @@ def _write_private_temp(directory, raw):
 
 
 def _tempfile(directory):
-    import tempfile
-    descriptor, name = tempfile.mkstemp(prefix=".agentic-layer.", dir=directory)
+    descriptor, name = private_files.make_temporary_file(folder=directory, prefix=".agentic-layer.")
     private_files.set_private(name, mode=0o600)
     return descriptor, name

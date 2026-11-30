@@ -8,7 +8,8 @@ instead of 0. Whoever started the service starts it again on that code: the nati
 as a restart. Qorqbot itself never starts a second copy of the service.
 
 The code is sysexits' ``EX_TEMPFAIL`` (75). The service otherwise exits with 0, 1 (configuration refused) or 3 (never
-started), and the launcher reports a signal as 128 plus its number, so 75 means nothing else to either.
+started), and the launcher reports a signal as 128 plus its number, so 75 means nothing else to either. Windows' os
+module does not define the sysexits constants, so the same number is used there, where the name is missing.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import logging
 import os
 import threading
 
-EXIT_RESTART = os.EX_TEMPFAIL
+EXIT_RESTART = getattr(os, "EX_TEMPFAIL", 75)
 
 _lock = threading.Lock()
 _server = None

@@ -152,6 +152,72 @@ jobs:
           python -I -B -m unittest discover -s qorqut-code/tools/tests
           python -I -B -m unittest discover -s qorqut-code/tools/distribution/tests
 
+  backend-windows:
+    # Reporting only, not required yet: the first Windows runs record where the layer's Windows version stands.
+    # Listed in checks-passed only after ten green runs.
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: windows-latest
+    # The install and the layer tests take a few minutes on a Linux runner; a Windows runner is slower, and each Git
+    # process starts slowly there, so the server's tests that make an installation take several times longer.
+    timeout-minutes: 60
+    defaults:
+      run:
+        # The steps below are written for a shell that reads a backslash as a continuation, as the Linux job does.
+        shell: bash
+    steps:
+      - name: Record when the Windows checks started
+        id: windows-start
+        run: echo "seconds=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            **/pyproject.toml
+            **/*constraints.txt
+      - name: Keep system-specific calls in the system layer
+        # Before anything is installed: an install leaves a build folder in the checkout, and the check reads every
+        # file of the seven areas. The Linux job runs it in its own job, before any install.
+        run: python qorqut-code/tools/ci/system_calls.py
+      - name: Install current source and test dependencies
+        run: |
+          python -m pip install 'setuptools>=77.0.3' wheel 'psutil>=7,<8'
+          python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
+            ./qorqut-agentic ./dependencies/document-history \
+            ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
+            './qorqut-code/app[service]'
+      # Each test step reports whether the one before it was green, so one run lists everything that is red here.
+      - name: Run the system layer's tests
+        if: success() || failure()
+        run: python -I -B -m unittest discover -s qorqut-system/tests
+      - name: Import every module of the server on this system
+        # A server that starts here must load every module the four packages hold; the test names the exceptions.
+        if: success() || failure()
+        run: python -I -B -m unittest discover -s qorqut-code/app/tests -p test_layer_imports.py
+      - name: Run the server's own unit tests
+        # The list this produces is what the Windows step of the work is fixed against, one file at a time.
+        if: success() || failure()
+        env:
+          WINDOWS_CHECKS_STARTED: ${{ steps.windows-start.outputs.seconds }}
+        run: |
+          python -I -B - <<'PY'
+          import faulthandler
+          import os
+          import time
+          import unittest
+
+          faulthandler.dump_traceback_later(max(1, 50 * 60 - (time.time() - int(os.environ["WINDOWS_CHECKS_STARTED"]))),
+                                           exit=True)
+          unittest.main(module=None, argv=["unittest", "discover", "-s", "qorqut-code/app/tests", "-v"])
+          PY
+      - name: Start the server from a copy of the checkout
+        # First start on a real socket: the dashboard, the owner's agent list, a refused origin, and one
+        # prepared agent's tools bridge answering initialize and tools/list over its own pipes.
+        if: success() || failure()
+        run: python -I -B -m unittest discover -s qorqut-code/app/tests -p test_server_first_start.py
+
   dashboard:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true'

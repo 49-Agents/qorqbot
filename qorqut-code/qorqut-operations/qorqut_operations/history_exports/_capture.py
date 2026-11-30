@@ -97,7 +97,7 @@ def _digest(fd, size):
 
 def _verify(parent, name, fd, before):
     """The open file kept its identity and is still what the directory entry names."""
-    if _identity(os.fstat(fd)) != _identity(before):
+    if _identity(private_files.stat_folder(fd)) != _identity(before):
         raise Changed
     try:
         now = private_files.stat_entry(parent, name)
@@ -150,24 +150,24 @@ class Capture:
 
     def scan_area(self, root, parts):
         """Capture one authored area below the operations root descriptor."""
-        fd, walked = os.dup(root), []
+        fd, walked = private_files.duplicate_folder(root), []
         self.areas.append('/'.join(parts))
         try:
             for part in parts:
                 walked.append(part)
                 path = '/'.join(walked)
                 try:
-                    child = private_files.open_child_folder(fd, part).descriptor
+                    child = private_files.open_child_folder(fd, part)
                 except FileNotFoundError:
                     return
                 except OSError:
                     self._open_failure(fd, part, path)
                     return
-                os.close(fd)
+                fd.close()
                 fd = child
             self._walk(fd, path, 0)
         finally:
-            os.close(fd)
+            fd.close()
 
     def _open_failure(self, parent, name, path):
         try:
@@ -236,7 +236,7 @@ class Capture:
 
     def _directory(self, parent, name, path, depth):
         try:
-            fd = private_files.open_child_folder(parent, name).descriptor
+            fd = private_files.open_child_folder(parent, name)
         except FileNotFoundError:
             self._incomplete(path, 'changed_during_capture')
             return
@@ -246,7 +246,7 @@ class Capture:
         try:
             self._walk(fd, path, depth + 1)
         finally:
-            os.close(fd)
+            fd.close()
 
     def _file(self, parent, name, path, listed):
         known = self.base.get(path)
@@ -273,7 +273,7 @@ class Capture:
                 self._incomplete(path, 'unreadable')
             return
         try:
-            before = os.fstat(fd)
+            before = private_files.stat_folder(fd)
             if not stat.S_ISREG(before.st_mode):
                 self._exclude(path, 'special_file')
                 return
@@ -303,7 +303,7 @@ class Capture:
         except OSError as error:
             raise Changed from error
         try:
-            if _identity(os.fstat(fd)) != _identity(before):
+            if _identity(private_files.stat_folder(fd)) != _identity(before):
                 raise Changed
             with os.fdopen(fd, 'rb', buffering=0, closefd=False) as stream:
                 stored = self.git.write_blob(stdin=stream)

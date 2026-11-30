@@ -3,13 +3,14 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import types
 import unittest
 from unittest import mock
 
-from qorqut_system import channel, channel_unix, places
+from qorqut_system import channel, channel_unix, places, private_files
 from qorqut_system.errors import PathChanged, UnsafePath, UnsupportedSystem
 
 
@@ -18,6 +19,19 @@ class Channel(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
         self.path = self.root / "control.sock"
+
+    def test_the_application_places_its_channel_under_the_bound_both_systems_share(self):
+        """A path of 103 bytes fits, one of 104 does not: 104 is macOS's socket address, and Linux allows 108. A Windows
+        pipe name is derived from its path, so no length of path is too long there."""
+        self.assertTrue(channel.path_fits(self.path))
+        if sys.platform == "win32":
+            self.assertTrue(channel.path_fits("/" + "x" * 103))
+            self.assertTrue(channel.path_fits(Path("/" + "y" * 103)))
+            return
+        self.assertTrue(channel.path_fits("/" + "x" * 102))
+        self.assertFalse(channel.path_fits("/" + "x" * 103))
+        self.assertTrue(channel.path_fits(Path("/" + "y" * 102)))      # a folder's own path is read as it is given
+        self.assertFalse(channel.path_fits(Path("/" + "y" * 103)))
 
     def pair(self):
         listener = channel.listen(self.path, timeout=5)
@@ -60,6 +74,22 @@ class Channel(unittest.TestCase):
         self.assertEqual(pid, os.getpid())
         if sys.platform != "win32":
             self.assertEqual(uid, os.geteuid())
+
+    def test_each_end_of_a_connection_names_the_process_it_talks_to(self):
+        """A Windows pipe names one named side of itself, never "the other one": an end that asked for its own side
+        would report itself, and the managed client refuses a host whose pid is not the one it recorded."""
+        child = ("import sys\n"
+                 "from qorqut_system import channel\n"
+                 "connection = channel.connect(sys.argv[1], timeout=20)\n"
+                 "print(channel.peer(connection)[0], flush=True)\n")
+        listener = channel.listen(self.path, timeout=20)
+        self.addCleanup(listener.close)
+        process = subprocess.Popen([sys.executable, "-c", child, str(self.path)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.wait, 20)
+        accepted, _address = listener.accept()
+        self.addCleanup(accepted.close)
+        self.assertEqual(channel.peer(accepted)[0], process.pid, "the listener names the process that connected")
+        self.assertEqual(int(process.stdout.readline().strip()), os.getpid(), "the caller names the listener's process")
 
     def test_the_caller_check_accepts_this_process(self):
         _listener, _connection, accepted = self.pair()
@@ -196,6 +226,34 @@ class DirectoryChannel(unittest.TestCase):
         self.assertFalse((self.root / "wrong-kind.sock").exists())
 
 
+class DirectoryChannelThroughTheFolder(unittest.TestCase):
+    """The same three calls take the layer folder itself, which is the form the recovery administration passes."""
+
+    def setUp(self):
+        if sys.platform == "win32":
+            self.skipTest("a named pipe has no name inside a folder")
+        if not sys.platform.startswith("linux"):
+            self.skipTest("only Linux has the descriptor paths this needs")
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.folder = private_files.open_folder(self.root)
+        self.addCleanup(self.folder.close)
+
+    def test_a_listener_and_a_client_meet_inside_the_open_folder(self):
+        listener, identity = channel.listen_in_directory(self.folder, "control.sock", timeout=5)
+        self.addCleanup(listener.close)
+        connection = channel.connect_in_directory(self.folder, "control.sock", timeout=5)
+        self.addCleanup(connection.close)
+        accepted, _address = listener.accept()
+        self.addCleanup(accepted.close)
+        connection.sendall(b"hello\n")
+        self.assertEqual(accepted.recv(64), b"hello\n")
+        self.assertEqual(stat.S_IMODE((self.root / "control.sock").stat().st_mode), 0o600)
+        listener.close()
+        channel.remove_in_directory(self.folder, "control.sock", identity)
+        self.assertFalse((self.root / "control.sock").exists())
+
+
 @unittest.skipIf(sys.platform.startswith("linux") or sys.platform == "win32",
                  "Linux listens inside a folder, and Windows has no name inside a folder for its channel")
 class DirectoryChannelElsewhere(unittest.TestCase):
@@ -217,7 +275,7 @@ class Loading(unittest.TestCase):
     def test_the_module_names_its_operations(self):
         self.assertEqual(sorted(channel.__all__),
                          ["check_caller", "connect", "connect_in_directory", "connect_socket", "listen", "listen_here",
-                          "listen_in_directory", "new_socket", "new_token", "peer", "remove_in_directory",
+                          "listen_in_directory", "new_socket", "new_token", "path_fits", "peer", "remove_in_directory",
                           "token_matches"])
 
 

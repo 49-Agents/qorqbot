@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 import stat
 import sys
+import tempfile
 
 from .errors import PrivateFileError, UnsupportedSystem
 
@@ -47,6 +48,11 @@ class Folder:
 def _descriptor(folder):
     """The folder's descriptor: a Folder, or one already opened by another helper during the move."""
     return folder.descriptor if isinstance(folder, Folder) else folder
+
+
+def duplicate_folder(folder):
+    """A second handle on the same folder, so whoever walks it can close its own without closing the caller's."""
+    return Folder(os.dup(_descriptor(folder)))
 
 
 def _relative(folder, name):
@@ -86,12 +92,30 @@ def list_entries(folder):
     return os.listdir(folder if isinstance(folder, (str, os.PathLike)) else _descriptor(folder))
 
 
+def scan_folder(folder):
+    """The folder's entries as the system's own directory entries, for a walk that reads each entry's kind."""
+    return os.scandir(folder if isinstance(folder, (str, os.PathLike)) else _descriptor(folder))
+
+
 def walk_entries(folder):
     """The names in the folder one at a time, so a caller that stops at its own bound does not list the rest."""
     scanned = os.scandir(folder if isinstance(folder, (str, os.PathLike)) else _descriptor(folder))
     with scanned:
         for entry in scanned:
             yield entry.name
+
+
+def changed_at(target, name=None):
+    """When the file's own metadata last changed, in nanoseconds since the epoch.
+
+    ``st_ctime`` is that time on this system. ``target`` is an open file descriptor, a path, or a folder; with ``name``
+    it is that entry inside the folder."""
+    if name is not None:
+        path, directory = _relative(target, name)
+        return os.stat(path, dir_fd=directory, follow_symlinks=False).st_ctime_ns
+    if isinstance(target, (str, os.PathLike)):
+        return os.stat(target, follow_symlinks=False).st_ctime_ns
+    return os.fstat(_descriptor(target)).st_ctime_ns
 
 
 def stat_entry(folder, name):
@@ -110,6 +134,35 @@ def open_read(folder, name, *, nonblock=False):
     if nonblock:
         flags |= getattr(os, "O_NONBLOCK", 0)
     return os.open(path, flags, dir_fd=directory)
+
+
+def nonblocking_file_flag():
+    """Open a file without waiting for a peer, as for the callers that inspect it after opening."""
+    return os.O_NONBLOCK
+
+
+def close_on_exec_flag():
+    """Keep an opened file out of a later program."""
+    return os.O_CLOEXEC
+
+
+def read_only_flags():
+    """The flags for opening one regular file to read it: never waiting for the other end, and not inherited.
+
+    The line the file viewer opened its file with, moved here so the same read can be opened on every system."""
+    return os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+
+
+def read_at(descriptor, size, offset):
+    """Up to ``size`` bytes of an opened file at ``offset``, leaving where the caller's next read starts as it was.
+
+    A read that reaches the end of the file is short, and one that starts at or past it is empty."""
+    return os.pread(descriptor, size, offset)
+
+
+def write_at(descriptor, data, offset):
+    """Write ``data`` to an opened file at ``offset``, leaving where the caller's next write starts as it was."""
+    return os.pwrite(descriptor, data, offset)
 
 
 def create_file(folder, name, *, mode=FILE_MODE):
@@ -202,6 +255,11 @@ def sync_folder(folder):
     os.fsync(_descriptor(folder))
 
 
+def sync_tree(path):
+    """Make everything written under a folder durable: this system flushes every file system in one call."""
+    os.sync()
+
+
 def is_mine(info):
     """Whether a stat belongs to the user this process runs as."""
     return info.st_uid == os.geteuid()
@@ -217,6 +275,13 @@ def is_private_and_mine(info):
     return is_private(info) and is_mine(info)
 
 
+def is_owner_only_writable(info):
+    """Whether a file belongs to this user and nobody else may write it.
+
+    Group and other read or execute access stays allowed, as it always was for the instance lifetime lock file."""
+    return is_mine(info) and not info.st_mode & 0o022
+
+
 def ownership_of(info):
     """The user and group numbers that own the file a stat describes, for a record kept about it."""
     return info.st_uid, info.st_gid
@@ -227,17 +292,30 @@ def mode_of(info, *, mask=0o777):
     return stat.S_IMODE(info.st_mode) & mask
 
 
+def is_executable(target, name=None):
+    """Whether this user may run the file: its owner's execute bit.
+
+    A link is followed, as running the file follows it. ``target`` is a path, an open file descriptor, or a folder; with
+    ``name`` it is that entry inside the folder."""
+    if name is not None:
+        path, directory = _relative(target, name)
+        return bool(os.stat(path, dir_fd=directory).st_mode & stat.S_IXUSR)
+    if isinstance(target, (str, os.PathLike)):
+        return bool(os.stat(target).st_mode & stat.S_IXUSR)
+    return bool(os.fstat(_descriptor(target)).st_mode & stat.S_IXUSR)
+
+
 def owner_of(info):
     """The user number that owns a stat, as the system reports it."""
     return info.st_uid
 
 
 def set_private(target, *, mode=FILE_MODE):
-    """Remove group and other access from an open file descriptor or from a path."""
-    if isinstance(target, int):
-        os.fchmod(target, mode)
-    else:
+    """Remove group and other access from an open folder or file, or from a path."""
+    if isinstance(target, (str, bytes, os.PathLike)):
         os.chmod(target, mode)
+    else:
+        os.fchmod(_descriptor(target), mode)
 
 
 @contextmanager
@@ -284,6 +362,25 @@ def read_link(folder, name=None):
 def make_link(target, link, *, target_is_directory=False):
     """Make ``link`` point at ``target``; an existing link is never replaced."""
     os.symlink(target, link, target_is_directory=target_is_directory)
+
+
+def replace_link(target, link):
+    """Point ``link`` at ``target``, replacing a link that is already there in one step.
+
+    A new link is made beside the old one and renamed over it, so a reader sees the old target or the new one, never
+    none: ``make_link`` and ``os.replace``, the calls the callers made themselves before this operation existed."""
+    link = Path(link)
+    temporary = link.with_name(f".{link.name}.{secrets.token_hex(8)}")
+    try:
+        os.unlink(temporary)
+    except FileNotFoundError:
+        pass
+    make_link(target, temporary)
+    try:
+        os.replace(temporary, link)
+    except OSError:
+        os.unlink(temporary)
+        raise
 
 
 def require_private_directory(path, *, create=False):
@@ -466,3 +563,23 @@ def link_entry(folder, source, target, *, target_folder=None, follow_symlinks=Fa
         return
     os.link(source, target, src_dir_fd=_descriptor(folder), dst_dir_fd=_descriptor(target_folder),
             follow_symlinks=follow_symlinks)
+
+
+def make_temporary_file(folder=None, *, prefix=None, suffix=None, text=False):
+    """Create a new file and return its descriptor and its path, as ``tempfile.mkstemp`` does."""
+    return tempfile.mkstemp(suffix, prefix, folder, text)
+
+
+def make_temporary_folder(folder=None, *, prefix=None, suffix=None):
+    """Create a new folder and return its path, as ``tempfile.mkdtemp`` does."""
+    return tempfile.mkdtemp(suffix, prefix, folder)
+
+
+def temporary_folder(folder=None, *, prefix=None, suffix=None, ignore_cleanup_errors=False):
+    """A folder removed when the block ends, as ``tempfile.TemporaryDirectory`` gives; the block's name is its path."""
+    return tempfile.TemporaryDirectory(suffix, prefix, folder, ignore_cleanup_errors)
+
+
+def temporary_file(folder=None, *, mode="w+b", buffering=-1, encoding=None, newline=None, prefix=None, suffix=None):
+    """A file removed when it is closed, as ``tempfile.TemporaryFile`` gives."""
+    return tempfile.TemporaryFile(mode, buffering, encoding, newline, suffix, prefix, folder)

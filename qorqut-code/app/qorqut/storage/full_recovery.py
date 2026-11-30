@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
+from qorqut_system import programs
+
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,7 +23,6 @@ import re
 import shutil
 import stat
 import subprocess
-import tempfile
 from typing import Protocol
 from uuid import UUID
 
@@ -219,11 +220,11 @@ class _Restic:
         if json_output:
             command.append("--json")
         command.extend(arguments)
-        cache = Path(tempfile.mkdtemp(prefix=".restic-cache-"))
+        cache = Path(private_files.make_temporary_folder(prefix=".restic-cache-"))
         try:
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", check=False,
-                                       env={"PATH": os.defpath, "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
+                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired:
             raise DomainError("backup_incomplete", "Encrypted recovery repository command timed out", retryable=True) from None
         except OSError as exc:
@@ -239,7 +240,7 @@ class _Restic:
         try:
             completed = subprocess.run([str(self.binary.executable), "version"], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                                       errors="replace", check=False, env={"PATH": os.defpath}, timeout=self.timeout_seconds)
+                                       errors="replace", check=False, env={"PATH": programs.system_path()}, timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired as exc:
             raise DomainError("invalid_configuration", "Pinned restic version check timed out") from exc
         except OSError as exc:
@@ -583,7 +584,7 @@ class FullRecoveryStore:
         snapshot = self._snapshot(generation_id)
         self.restic.verify()
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        raw = Path(tempfile.mkdtemp(prefix=".full-recovery-", dir=destination.parent))
+        raw = Path(private_files.make_temporary_folder(folder=destination.parent, prefix=".full-recovery-"))
         try:
             self.restic.restore(snapshot["short_id"], raw)
             raw_root = self._raw_path(raw, self.root)

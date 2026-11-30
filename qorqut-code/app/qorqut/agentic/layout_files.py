@@ -33,30 +33,30 @@ def _identity(info):
 def _root_matches(rootfd, root, saved):
     """The open root and the root's name are both still the saved directory (see qorqut.file_identity)."""
     volume = file_identity.fd_parent_volume(rootfd)
-    return (file_identity.matches(saved, _identity(os.fstat(rootfd)), volume)
+    return (file_identity.matches(saved, _identity(private_files.stat_folder(rootfd)), volume)
             and file_identity.matches(saved, _identity(private_files.stat_folder(root)), volume))
 
 
 def _open_root(root):
     _safe_ancestors(root)
-    return private_files.open_folder(root).descriptor
+    return private_files.open_folder(root)
 
 
 def _open_dir(rootfd, path, dirs):
-    fd = os.dup(rootfd)
+    fd = private_files.duplicate_folder(rootfd)
     try:
         current = ''
         for part in path.split('/') if path else ():
             current = current + '/' + part if current else part
-            volume = os.fstat(fd).st_dev
-            child = private_files.open_child_folder(fd, part).descriptor
-            os.close(fd)
-            fd = child
-            if current not in dirs or not file_identity.matches(dirs[current], _identity(os.fstat(fd)), volume):
+            volume = private_files.stat_folder(fd).st_dev
+            child = private_files.open_child_folder(fd, part)
+            previous, fd = fd, child
+            previous.close()
+            if current not in dirs or not file_identity.matches(dirs[current], _identity(private_files.stat_folder(fd)), volume):
                 raise _conflict('Authored directory identity changed: ' + current)
         return fd
     except BaseException:
-        os.close(fd)
+        fd.close()
         raise
 
 
@@ -71,16 +71,16 @@ def _directories(rootfd):
                 if private_files.mode_of(info, mask=0o7777) & ~0o777:
                     raise _conflict('Special directory mode is unsupported: ' + path)
                 relative(path)
-                child = private_files.open_child_folder(fd, name).descriptor
+                child = private_files.open_child_folder(fd, name)
                 try:
-                    if _identity(os.fstat(child)) != _identity(info):
+                    if _identity(private_files.stat_folder(child)) != _identity(info):
                         raise _conflict('Directory changed during inspection: ' + path)
                     result[path] = _identity(info)
                     if len(result) > 100000:
                         raise _conflict('Directory inspection limit exceeded')
                     walk(child, path)
                 finally:
-                    os.close(child)
+                    child.close()
     for area in _AREAS:
         try:
             info = private_files.stat_entry(rootfd, area)
@@ -90,14 +90,14 @@ def _directories(rootfd):
             raise _conflict('Unsafe authored directory: ' + area)
         if private_files.mode_of(info, mask=0o7777) & ~0o777:
             raise _conflict('Special directory mode is unsupported: ' + area)
-        fd = private_files.open_child_folder(rootfd, area).descriptor
+        fd = private_files.open_child_folder(rootfd, area)
         try:
-            if _identity(os.fstat(fd)) != _identity(info):
+            if _identity(private_files.stat_folder(fd)) != _identity(info):
                 raise _conflict('Directory changed during inspection: ' + area)
             result[area] = _identity(info)
             walk(fd, area)
         finally:
-            os.close(fd)
+            fd.close()
     return result
 
 
@@ -160,7 +160,7 @@ def _journal_read(path):
 
 
 def _head_identity(rootfd):
-    gitfd = private_files.open_child_folder(rootfd, '.git').descriptor
+    gitfd = private_files.open_child_folder(rootfd, '.git')
     try:
         fd = private_files.open_read(gitfd, 'HEAD')
         try:
@@ -168,11 +168,11 @@ def _head_identity(rootfd):
             if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
                 raise _conflict('Unsafe Git HEAD')
             body = os.read(fd, 4097)
-            return _identity(os.fstat(gitfd)), base64.b64encode(body).decode('ascii')
+            return _identity(private_files.stat_folder(gitfd)), base64.b64encode(body).decode('ascii')
         finally:
             os.close(fd)
     finally:
-        os.close(gitfd)
+        gitfd.close()
 
 
 def _environment_facts(paths, plan, journal, rootfd):
@@ -186,7 +186,7 @@ def _environment_facts(paths, plan, journal, rootfd):
     if not _root_matches(rootfd, paths.agentic_root, journal['root']):
         raise _conflict('Root directory identity changed')
     gitdir, head = _head_identity(rootfd)
-    if not file_identity.matches(journal['gitdir'], gitdir, os.fstat(rootfd).st_dev):
+    if not file_identity.matches(journal['gitdir'], gitdir, private_files.stat_folder(rootfd).st_dev):
         raise _conflict('Git directory identity changed')
     if digest(read_binding_bytes(paths)) != plan['binding']['record_sha256']:
         raise _conflict('Binding changed')
@@ -262,7 +262,7 @@ def _verify_tree(paths, rootfd, journal, originals, targets):
         path = effects[index]['path']
         if path in actual_dirs and path not in dirs:
             raise _conflict('Ambiguous directory creation without recorded identity: ' + path)
-    if not file_identity.tree_matches(dirs, actual_dirs, os.fstat(rootfd).st_dev):
+    if not file_identity.tree_matches(dirs, actual_dirs, private_files.stat_folder(rootfd).st_dev):
         raise _conflict('Authored directory set or identity changed')
     expected = dict(originals)
     for effect in effects[:index]:
@@ -356,7 +356,7 @@ def _apply_file(rootfd, journal, effect, originals, targets):
                     if _expected_file(target_fd, target_name, targets[target], target) is None:
                         raise _conflict('Mapped destination is missing: ' + target)
                 finally:
-                    os.close(target_fd)
+                    target_fd.close()
             verified = _expected_file(fd, name, originals[path], path, keep_open=True)
             if verified is None:
                 private_files.sync_folder(fd)
@@ -376,7 +376,7 @@ def _apply_file(rootfd, journal, effect, originals, targets):
             finally:
                 os.close(source_fd)
     finally:
-        os.close(fd)
+        fd.close()
 
 
 def relocate(paths, plan, *, attribution):
@@ -413,7 +413,7 @@ def relocate(paths, plan, *, attribution):
                 gitdir, head = _head_identity(rootfd)
                 journal = {'schema_version': 1, 'phase': 'relocating', 'plan_digest': plan['plan_digest'],
                            'intent_sha256': intent['receipt_sha256'], 'attribution': attribution,
-                           'root': _identity(os.fstat(rootfd)), 'gitdir': gitdir, 'head_identity': head,
+                           'root': _identity(private_files.stat_folder(rootfd)), 'gitdir': gitdir, 'head_identity': head,
                            'initial_dirs': initial_dirs, 'created_dirs': {}, 'effects': effects, 'next_effect': 0}
                 _facts(paths, plan, journal, rootfd)
                 _verify_tree(paths, rootfd, journal, originals, targets)
@@ -431,17 +431,17 @@ def relocate(paths, plan, *, attribution):
                     fd = _open_dir(rootfd, parent, {**journal['initial_dirs'], **journal['created_dirs']})
                     try:
                         private_files.make_folder(fd, name, mode=0o755)
-                        child = private_files.open_child_folder(fd, name).descriptor
+                        child = private_files.open_child_folder(fd, name)
                         try:
                             private_files.set_private(child, mode=0o755)
                             private_files.sync_folder(child)
-                            identity = _identity(os.fstat(child))
+                            identity = _identity(private_files.stat_folder(child))
                         finally:
-                            os.close(child)
+                            child.close()
                         private_files.sync_folder(fd)
                         journal['created_dirs'][rel] = identity
                     finally:
-                        os.close(fd)
+                        fd.close()
                 else:
                     _apply_file(rootfd, journal, effect, originals, targets)
                 journal['next_effect'] += 1
@@ -455,4 +455,4 @@ def relocate(paths, plan, *, attribution):
                 _journal_write(path, journal)
             return {'phase': 'files_published', 'plan_digest': plan['plan_digest'], 'result_sha256': digest({p: {'sha256': digest(b), 'mode': mode} for p, (b, mode) in sorted({**{p: v for p, v in originals.items() if not p.startswith('packages/')}, **targets}.items())}), 'worked': True}
         finally:
-            os.close(rootfd)
+            rootfd.close()
