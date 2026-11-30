@@ -20,6 +20,7 @@ from qorqut.extensions import ServiceDeclaration, SetupStart, SetupStatus
 from qorqut.service import stopping
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.quiescence import BoundedWriter
+from qorqut_system import private_files
 
 from test_extension_registry import APPLIER, ORDUBASHY, StoreCase
 
@@ -110,7 +111,11 @@ class ExtensionSetupsTest(KeyedCase):
         self.assertIn(("keyed", "status", (ORDUBASHY,)), [(c.extension, c.what, c.affected) for c in heard])
         # The token is in the private file only: not in the store, the agentic layer or any other file.
         self.assertEqual(self.files_holding(keyed.TEST_TOKEN), ["instance/private/extensions/keyed/setup.json"])
-        self.assertEqual(stat.S_IMODE(os.stat(self.folder.path / "setup.json").st_mode), 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(self.folder.path / "setup.json")))
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(self.folder.path / "setup.json").st_mode), 0o600)
         self.assertEqual(self.setups.cancel("keyed").status, "ready")
         entry = self.setups.disconnect("keyed")
         self.assertEqual(entry.status, "not_set_up")
