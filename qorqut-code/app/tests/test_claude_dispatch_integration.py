@@ -147,30 +147,31 @@ class ClaudeDispatchIntegration(unittest.TestCase):
             worker_error = root / 'worker-error.txt'
             # The worker keeps its own traceback in a file: the client closes the worker's error stream, so the stream
             # alone cannot say why the worker stopped.
-            child_code = '''import io,json,pathlib,sys,traceback,urllib.request
-class Kept(io.TextIOBase):
-    """The client closes the stream it was given, so every line written to it is kept in a file as well."""
-    def __init__(self, stream, path):
-        self.stream, self.path = stream, path
-    def write(self, text):
-        self.stream.write(text)
-        with open(self.path, "a", encoding="utf-8") as kept:
-            kept.write(text)
-        return len(text)
-    def flush(self):
-        self.stream.flush()
-sys.stderr=Kept(sys.stderr,sys.argv[2])
-def main():
-    sys.stdin.read()
-    registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
-    token=pathlib.Path('.qorqut/credential').read_text().strip()
-    print(json.dumps({'type':'system','subtype':'init','session_id':sys.argv[1]}),flush=True)
-    request=urllib.request.Request(registration['service_url']+'/checkpoint',data=b'{}',
-        headers={'Authorization':'Bearer '+token},method='POST')
-    with urllib.request.urlopen(request,timeout=5) as response: assert response.status==200
-    print(json.dumps({'type':'result','subtype':'success','is_error':False,
-        'usage':{'input_tokens':4,'cache_read_input_tokens':6,'output_tokens':3}}),flush=True)
+            child_code = '''import io,pathlib,sys,traceback
 try:
+    import json,urllib.request
+    class Kept(io.TextIOBase):
+        """The client closes the stream it was given, so every line written to it is kept in a file as well."""
+        def __init__(self, stream, path):
+            self.stream, self.path = stream, path
+        def write(self, text):
+            self.stream.write(text)
+            with open(self.path, "a", encoding="utf-8") as kept:
+                kept.write(text)
+            return len(text)
+        def flush(self):
+            self.stream.flush()
+    sys.stderr=Kept(sys.stderr,sys.argv[2])
+    def main():
+        sys.stdin.read()
+        registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
+        token=pathlib.Path('.qorqut/credential').read_text().strip()
+        print(json.dumps({'type':'system','subtype':'init','session_id':sys.argv[1]}),flush=True)
+        request=urllib.request.Request(registration['service_url']+'/checkpoint',data=b'{}',
+            headers={'Authorization':'Bearer '+token},method='POST')
+        with urllib.request.urlopen(request,timeout=5) as response: assert response.status==200
+        print(json.dumps({'type':'result','subtype':'success','is_error':False,
+            'usage':{'input_tokens':4,'cache_read_input_tokens':6,'output_tokens':3}}),flush=True)
     main()
 except BaseException:
     pathlib.Path(''' + repr(str(worker_error)) + ''').write_text(traceback.format_exc())
