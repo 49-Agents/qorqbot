@@ -99,8 +99,9 @@ def host_cwd(pid) -> str:
     return str(process_info.cwd(pid))
 
 
-class SubprocessHostTest(ManagedTestCase):
-    """A real detached host process with the fake driver, started through the launcher. Linux only here."""
+class SubprocessHost(ManagedTestCase):
+    """A real detached host process with the fake driver, started through the launcher: the fixture, with no tests of
+    its own, so a class that needs only the fixture does not run these tests a second time."""
 
     def setUp(self):
         super().setUp()
@@ -136,6 +137,10 @@ class SubprocessHostTest(ManagedTestCase):
         except OSError as problem:
             return "no host log could be read: " + type(problem).__name__
         return "\n".join(written.splitlines()[-lines:]) or "the host wrote nothing"
+
+
+class SubprocessHostTest(SubprocessHost):
+    """A real detached host process with the fake driver, started through the launcher. Linux only here."""
 
     def test_a_host_survives_its_clients_death_and_a_fresh_client_finds_verifies_and_drives_it(self):
         verified = self.start()
@@ -851,6 +856,48 @@ class StaleClaudeTest(SubprocessHostTest):
         if sys.version_info >= (3, 11):
             self.assertIn(b"-P", argv)
         self.assertEqual(verified.client().hello()["status"], "ok")
+
+
+TRACED_ENTRY = """
+import sys, traceback
+from qorqut.managed_runtime import host
+
+original = host.ManagedHost._lifecycle
+def traced(self):
+    try:
+        return original(self)
+    except BaseException:
+        traceback.print_exc()
+        raise
+
+host.ManagedHost._lifecycle = traced
+raise SystemExit(host.main(sys.argv[1:]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "win32", "the host starts on the other systems; this runs its entry to name a failure where it does not")
+class HostEntryTrace(SubprocessHost):
+    """A failed start records the exception's name and nothing else, and the host writes no traceback. This starts a
+    second host at the same state with its lifecycle wrapped, so whatever escapes prints the call that raised it."""
+
+    def test_a_host_that_cannot_start_says_which_call_raised(self):
+        try:
+            self.start()
+        except launcher.LaunchError as error:
+            self.fail("%s\n%s" % (error, self.traced_entry()))
+        # It started: there is nothing to explain.
+
+    def traced_entry(self):
+        """Run the host's own entry the way the launcher does, and return what it printed."""
+        launcher.prepare_launch(self.state, self.spec(driver="test_managed_host:FakeSession", idle_seconds=0,
+                                                      env={"FAKE_SECRET": "SECRET-VALUE-0451"}))
+        command = [sys.executable, "-c", TRACED_ENTRY, "--state", str(self.state)]
+        try:
+            finished = subprocess.run(command, env=launcher.host_environment(), cwd=launcher.NEUTRAL_DIRECTORY,
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return "the traced host started and served: the failure did not reproduce"
+        return "exit %s\n%s%s" % (finished.returncode, finished.stdout, finished.stderr)
 
 
 if __name__ == "__main__":
