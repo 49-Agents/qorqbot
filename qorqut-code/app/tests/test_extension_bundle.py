@@ -368,7 +368,7 @@ class CheckTest(Case):
         name = "weekly-review.exe" if sys.platform == "win32" else source.name
         helper = source.with_name(name)
         if helper != source:
-            source.rename(helper)       # the fixture's own file, under the name this system would run
+            helper.write_bytes(source.read_bytes())    # a file of its own: the fixture's hooks.yaml still names the .md
         helper.chmod(0o755)
         first = self.build("first.tar.gz")["path"]
         self.assertEqual(Path(first).read_bytes(), Path(self.build("second.tar.gz")["path"]).read_bytes())

@@ -127,15 +127,18 @@ class Base(unittest.TestCase):
         records = []
         handler = logging.Handler()
         handler.emit = records.append
-        logger = setup.LOG
-        logger.addHandler(handler)
+        root = logging.getLogger()
+        level = root.level
+        root.setLevel(logging.INFO)      # the retry line is an INFO record, which the default level drops
+        root.addHandler(handler)
         try:
             wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)   # a Windows runner flushes slowly
         except AssertionError:
             self.fail("the setup did not finish: " + json.dumps(self.setup.status())
-                      + ". Retries said: " + " | ".join(record.getMessage() for record in records[-4:]))
+                      + ". Retries said: " + " | ".join(record.getMessage() for record in records[-6:]))
         finally:
-            logger.removeHandler(handler)
+            root.removeHandler(handler)
+            root.setLevel(level)
 
     def make_setup(self):
         service = setup.Setup(self.paths, self.receiver, self.host, popen=self.popen, client_factory=FakeClient)
