@@ -484,8 +484,14 @@ def _verified(folder):
 
 
 def _inside_folder(folder, name, final):
-    """Whether an open handle's final path is exactly that name in the folder that was opened."""
-    return _same(_native(Path(folder._final) / name), final)
+    """Whether an open handle's final path is exactly that name in the folder that was opened.
+
+    The last component must be the name that was asked for, in the case that was asked for: the file system answers with
+    the case it stored, and a name in another case, or an 8.3 short name, is not the name the caller asked for. The
+    folders above it must be the folders that were named, whatever spelling either side is in -- a name may reach
+    through several of them, and the system may answer with a path spelled otherwise."""
+    expected, final = Path(folder._final) / name, Path(final)
+    return final.name == Path(name).name and _same(_native(final.parent), _native(expected.parent))
 
 
 # ---------------------------------------------------------------------------------------------------- access rules
