@@ -135,6 +135,16 @@ def find(name):
     return None
 
 
+def runnable(path):
+    """Whether Windows would run the file: a file whose name ends in ``.exe``, the ending ``find`` looks for.
+
+    Windows keeps no execute bit: ``os.access`` answers whether a file is there, not whether it is a program."""
+    try:
+        return str(path).lower().endswith(".exe") and os.path.isfile(path)
+    except (OSError, ValueError):
+        return False
+
+
 def _program_file(name) -> str:
     """The file name Windows gives a program of that name."""
     name = str(name)

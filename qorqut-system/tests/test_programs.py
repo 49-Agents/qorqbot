@@ -125,9 +125,42 @@ class Loading(unittest.TestCase):
     def test_the_module_names_its_operations(self):
         self.assertEqual(sorted(programs.__all__), sorted([
             "HOOK_CLIENTS", "client_command", "command", "find", "headers_launcher", "helper_command", "hook_command",
-            "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "system_path",
-            "write_launcher"]))
+            "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "runnable",
+            "system_path", "write_launcher"]))
         self.assertEqual(programs.HOOK_CLIENTS, ("claude-code", "codex"))
+
+
+class Runnable(unittest.TestCase):
+    """What this system counts as a program a caller may start: one answer for the client lookup and the tool lookup."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_a_file_this_system_would_run(self):
+        if sys.platform == "win32":
+            program = self.root / "git.exe"
+            program.write_bytes(b"MZ")
+            self.assertTrue(programs.runnable(program))
+            plain = self.root / "git"
+            plain.write_bytes(b"#!/bin/sh\n")
+            self.assertFalse(programs.runnable(plain))          # Windows runs a program only from a .exe file
+        else:
+            program = self.root / "git"
+            program.write_bytes(b"#!/bin/sh\n")
+            program.chmod(0o755)
+            self.assertTrue(programs.runnable(program))
+            program.chmod(0o644)
+            self.assertFalse(programs.runnable(program))
+
+    def test_a_folder_is_not_a_program(self):
+        folder = self.root / ("tools.exe" if sys.platform == "win32" else "tools")
+        folder.mkdir()
+        self.assertFalse(programs.runnable(folder))
+
+    def test_a_file_that_is_not_there_is_not_runnable(self):
+        name = "missing.exe" if sys.platform == "win32" else "missing"
+        self.assertFalse(programs.runnable(self.root / name))
 
 
 class SystemPrograms(unittest.TestCase):

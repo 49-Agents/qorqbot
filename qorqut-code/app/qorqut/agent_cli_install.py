@@ -43,7 +43,7 @@ import threading
 import time
 import urllib.request
 
-from qorqut_system import platform, private_files
+from qorqut_system import platform, private_files, programs
 
 PROVIDERS = ('claude', 'codex')
 VERSIONS = {'claude': '2.1.327', 'codex': '0.170.0'}
@@ -180,10 +180,9 @@ _VERSION = re.compile(r'(\d+)\.(\d+)\.(\d+)')
 
 
 def _runnable(path):
-    try:
-        return Path(path).is_file() and os.access(path, os.X_OK)
-    except (OSError, ValueError):
-        return False
+    """Whether this system would run the file: the layer's one rule for a program (an execute bit on Unix, an ``.exe``
+    ending on Windows, where ``os.access`` says only that the file is there)."""
+    return programs.runnable(path)
 
 
 def _point_current(provider, root):

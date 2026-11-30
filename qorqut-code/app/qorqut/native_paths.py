@@ -90,10 +90,8 @@ def _program_name(name):
 
 
 def _runnable(path):
-    """Whether a shipped program is there and this user may run it; Windows has no bit that says so."""
-    if not Path(path).is_file():
-        return False
-    return True if platform.family() == 'windows' else os.access(path, os.X_OK)
+    """Whether a shipped program is there and this user may run it: the layer's one rule for a program on this system."""
+    return programs.runnable(path)
 
 
 def _system_program(name):

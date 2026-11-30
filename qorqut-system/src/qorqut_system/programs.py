@@ -20,10 +20,10 @@ import sys
 
 if sys.platform == "win32":
     from .programs_windows import (HOOK_QUOTING, client_command, find, headers_launcher, launcher_command, launcher_text,
-                                   mode_launcher, system_path, write_launcher)
+                                   mode_launcher, runnable, system_path, write_launcher)
 else:
     from .programs_unix import (HOOK_QUOTING, client_command, find, headers_launcher, launcher_command, launcher_text,
-                                mode_launcher, system_path, write_launcher)
+                                mode_launcher, runnable, system_path, write_launcher)
 
 HOOK_CLIENTS = ("claude-code", "codex")
 _PLAIN_WORD = re.compile(r"^[A-Za-z0-9_.:/\\+=@%-]+$")
@@ -81,5 +81,5 @@ def _powershell_word(value: str) -> str:
 
 
 __all__ = ["HOOK_CLIENTS", "client_command", "command", "find", "headers_launcher", "helper_command", "hook_command",
-           "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "system_path",
-           "write_launcher"]
+           "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "runnable",
+           "system_path", "write_launcher"]

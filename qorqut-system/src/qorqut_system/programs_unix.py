@@ -104,3 +104,11 @@ def system_path() -> str:
 def find(name):
     """A program of that name in those folders, or None: the ``which`` call every caller makes today."""
     return shutil.which(str(name), path=os.defpath)
+
+
+def runnable(path):
+    """Whether this system would run the file: it is a file and this user may execute it."""
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
