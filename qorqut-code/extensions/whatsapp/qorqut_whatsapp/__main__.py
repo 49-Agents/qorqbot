@@ -31,7 +31,9 @@ def install_reader(instance, agent_id, *, binary=None):
     if not installed.exists():
         # The exclusive create already refuses a name that is taken, which is what an existing link would be; the
         # no-follow flag a system offers is added where it has one.
-        descriptor = os.open(installed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
+        # The bytes must be written as they are: a descriptor without the binary flag translates line breaks.
+        descriptor = os.open(installed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_BINARY", 0), 0o700)
         with os.fdopen(descriptor, "wb") as output:
             output.write(payload)
     require_private_directory(target.parent, create=True)

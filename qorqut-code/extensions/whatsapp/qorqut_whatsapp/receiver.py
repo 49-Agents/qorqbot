@@ -14,7 +14,8 @@ def helper_environment(data: Path, temporary: Path) -> dict:
 
 
 def open_log(path: Path):
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+                         | getattr(os, "O_BINARY", 0), 0o600)
     return os.fdopen(descriptor, "ab", buffering=0)
 
 
