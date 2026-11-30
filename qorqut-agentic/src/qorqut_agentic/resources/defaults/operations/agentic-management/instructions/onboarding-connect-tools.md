@@ -60,6 +60,9 @@ Tell the owner plainly, once, and only for tools they asked about:
 - **Google** (Gmail, Google Calendar): run the Google set-up above. The owner
   approves it once on a card, and signs in to Google themselves in the live
   browser view; never ask for or type their Google password.
+- **Slack**: when the owner's chat tool is Slack, or they ask for Slack, read
+  `agentic-management/set-up-slack` and follow it instead of a plain browser
+  sign-in. You do every step in the agent browser; the owner copies nothing.
 - **Telegram and Fastmail** are optional parts of the installation itself and
   cannot be added from a conversation. Record the request as open.
 

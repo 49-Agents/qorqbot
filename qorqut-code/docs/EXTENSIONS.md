@@ -5,7 +5,8 @@ build for that, is in [EXTENSION-CONTRACT.md](EXTENSION-CONTRACT.md).
 
 The core host starts and serves with no extension. WhatsApp and the Google
 connection (`google`: Gmail under the built-in email engine, and Google Calendar) are built into every download and stay dormant until the owner
-asks Ordubashy to set them up (or uses Settings > Connections); Fastmail and
+asks Ordubashy to set them up (or uses Settings > Connections). Slack is built in the same way and set up by Ordubashy in
+the agent browser; its Settings > Connections card shows the workspace and can disconnect it. Fastmail and
 Telegram are separate optional installations. Paper and content creation remain outside the publication repository.
 Installed distributions are selected once by the trusted installation configuration, for example:
 

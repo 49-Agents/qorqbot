@@ -819,10 +819,11 @@ TREG_FACTORY = 'qorqut_treg.extension:create'
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
 WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
 GOOGLE_FACTORY = 'qorqut_google.extension:create'
+SLACK_FACTORY = 'qorqut_slack.extension:create'
 # Retired: Google Calendar is part of the ``google`` extension. ``select_google`` rewrites a selection that still names it.
 GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'
 # The extensions this app's own bundle carries, which an update keeps and the release's name rules check against.
-BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY})
+BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY, SLACK_FACTORY})
 
 
 def select_bundled(root, name, factory):
@@ -851,6 +852,13 @@ def select_openrouter(root):
     the OpenRouter card and the Chat microphone only; it contacts nothing and stays idle until the owner connects their own
     OpenRouter account in the dashboard."""
     return select_bundled(root, 'openrouter', OPENROUTER_FACTORY)
+
+
+def select_slack(root):
+    """The Slack connector ships in the runtime and belongs to every installation, new or updated, once. It has no helper
+    program and no guidance package of its own, so selecting it needs nothing else. It stays dormant: nothing contacts Slack
+    or starts a listener until the owner asks Ordubashy to connect Slack."""
+    return select_bundled(root, 'slack', SLACK_FACTORY)
 
 
 def select_google(root):
@@ -1104,6 +1112,7 @@ def main(argv=None):
         select_openrouter(root)
         select_whatsapp(root, env)
         select_google(root)
+        select_slack(root)
         # First launch installs the agents' browser tool; later launches find it in place.
         try:
             _, browser_problem = ensure_agent_browser(root)

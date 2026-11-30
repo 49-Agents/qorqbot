@@ -123,6 +123,33 @@ test('the WhatsApp card links a phone: code and steps while linking, refreshed u
   } finally { await browser.close(); }
 });
 
+test('the Slack card has no connect button; when connected it names the workspace and Disconnect posts the disconnect', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
+  const browser = await chromium.launch({headless: true});
+  try {
+    const page = await browser.newPage({viewport: {width: 1120, height: 900}});
+    await page.setContent('<main id="panel"></main>');
+    await page.addStyleTag({path: path.join(__dirname, '../css/connectors.css')});
+    await page.evaluate(() => {
+      window.esc = value => String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+      window.coreData = value => value;
+      window.slack = {id: 'slack', kind: 'extension', status: 'connected', workspace: 'Acme', user: 'Ana'};
+      window.sent = [];
+      window.api = async url => url === '/root/browser-setup' ? {kind: 'built_in', tool_installed: true, chrome_installed: true, ready: true, state: 'healthy', explanation: '', agents: []}
+        : url === '/root/browser-accounts' ? {sites: []} : {platform: 'linux', clients: [], connectors: [window.slack]};
+      window.post = async (url, body) => { window.sent.push({url, body}); window.slack = {id: 'slack', kind: 'extension', status: 'not_set_up'}; return {}; };
+    });
+    await page.addScriptTag({path: path.join(__dirname, '../js/connectors.js')});
+    await page.evaluate(() => connectorsPanel.mount(document.querySelector('#panel'), {rows: true}));
+    const card = page.locator('[data-cx-card="slack"]');
+    await card.getByText('Connected to Acme as Ana.').waitFor();
+    assert.equal(await card.locator('[data-cx-action]').count(), 1);
+    await card.getByRole('button', {name: 'Disconnect'}).click();
+    await card.getByText(/connect my Slack/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.sent), [{url: '/root/extensions/slack/setup', body: {action: 'disconnect'}}]);
+    assert.equal(await card.locator('[data-cx-action]').count(), 0, 'no connect button when not set up');
+  } finally { await browser.close(); }
+});
+
 test('the Google card has no connect button; when connected it names the account and Disconnect posts the disconnect', {skip: !available && 'Playwright Chromium unavailable'}, async () => {
   const browser = await chromium.launch({headless: true});
   try {

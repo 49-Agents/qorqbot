@@ -22,9 +22,10 @@ INSTALLATION = ("qorqut-code/app/qorqut/bootstrap/", "qorqut-code/app/qorqut/com
                 "qorqut-code/qorqut-operations/qorqut_operations/storage/",
                 "qorqut-code/qorqut-operations/qorqut_operations/contracts.py")
 CONNECTORS = ("extensions/", "services/", "qorqut-code/extensions/telegram/")
-# Extensions built into every download: the distribution check builds them (the WhatsApp helper included; the Google connection has none) each time.
+# Extensions built into every download: the distribution check builds them (the WhatsApp helper included; the Google and Slack connections have none) each time.
 BUNDLED = ("qorqut-code/extensions/treg/", "qorqut-code/extensions/openrouter/",
-           "qorqut-code/extensions/whatsapp/", "qorqut-code/extensions/google/")
+           "qorqut-code/extensions/whatsapp/", "qorqut-code/extensions/google/",
+           "qorqut-code/extensions/slack/")
 BACKEND = ("qorqut-code/app/", "qorqut-code/qorqut-operations/", "qorqut-code/qorqut-context/",
            "qorqut-agentic/", "dependencies/", "qorqut-code/tools/")
 

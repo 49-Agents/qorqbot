@@ -37,7 +37,9 @@ compiled helper, the launcher selects it for every installation, and it contacts
 nothing until the owner sets it up. The Google connection is under the host's
 `extensions/google` directory in the same way (Gmail under the built-in email engine, and Google Calendar); the
 launcher selects it for every installation, and it contacts nothing until the owner sets up
-their own Google key. The email engine (`services/email-engine`, run by
+their own Google key. The Slack connector is under `extensions/slack` in the same way, with no helper
+program; the launcher selects it for every installation, and it contacts nothing until Ordubashy connects the owner's
+workspace. The email engine (`services/email-engine`, run by
 the service as a child process) is core content. Fastmail, Telegram, Paper, content
 and Cloudflare components are excluded. Host-owned `extensions/fastmail` and
 `extensions/telegram` directories are also excluded, so an ordinary-directory

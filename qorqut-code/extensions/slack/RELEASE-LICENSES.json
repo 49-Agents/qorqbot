@@ -1,0 +1,12 @@
+{
+  "format": 2,
+  "licensor": "49 Agents LLC",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "commercial_license": {
+    "url": "https://qorqbot.com/commercial-license/",
+    "pricing": "https://qorqbot.com/pricing/",
+    "per": "person",
+    "free_until": "2027-01-01"
+  },
+  "releases": []
+}

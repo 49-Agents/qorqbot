@@ -90,12 +90,13 @@ def binding(row):
 
 
 PRIVATE_OPERATION = "whatsapp_send"
+PRIVATE_OPERATIONS = frozenset({PRIVATE_OPERATION, "slack_send"})
 
 
 def bridgeable(item) -> bool:
-    """Whether a delivery item may be mirrored into Telegram. A personal WhatsApp send carries the exact recipient and
+    """Whether a delivery item may be mirrored into Telegram. A personal WhatsApp or Slack send carries the exact recipient and
     message text in its preview, and its decision stays in the dashboard's Signoffs view."""
-    return item["operation_name"] != PRIVATE_OPERATION
+    return item["operation_name"] not in PRIVATE_OPERATIONS
 
 
 class SignoffBridge:

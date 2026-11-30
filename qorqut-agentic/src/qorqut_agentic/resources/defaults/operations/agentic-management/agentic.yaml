@@ -38,6 +38,11 @@ entries:
     description: Connect the owner's own Google account so Ordubashy can read and send their Gmail (every send needs a Signoff), check it, fix it or disconnect it.
     when_to_use: Ordubashy only. Whenever the owner asks to connect, check, fix or disconnect Google or Gmail, or Google is their mail tool in the connect-tools step of the get-set-up workflow.
     path: skills/set-up-google/SKILL.md
+  - id: set-up-slack
+    kind: skill
+    description: Connect the owner's Slack so Ordubashy can read, search and send as the owner (every send needs a Signoff), check it, fix it or disconnect it.
+    when_to_use: Ordubashy only. Whenever the owner asks to connect, check, fix or disconnect Slack, or Slack is their chat tool in the connect-tools step of the get-set-up workflow.
+    path: skills/set-up-slack/SKILL.md
   - id: get-set-up
     kind: workflow
     description: Ordubashy learns the basics about the owner, connects their tools and offers voice input in one short conversation.

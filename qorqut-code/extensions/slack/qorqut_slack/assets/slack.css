@@ -1,0 +1,5 @@
+.sg-slack .sg-content-row { grid-template-columns: 4.5em minmax(0, 1fr); }
+.sg-slack .sg-content-row { margin: 0 0 8px; }
+.sg-slack .sg-text { padding: 4px 10px; border-left: 2px solid var(--line-2); background: var(--wash); }
+.sg-slack .sg-text { max-height: none; overflow: visible; }
+.sg-inline .sg-slack { margin-bottom: 12px; }

@@ -141,6 +141,13 @@ class OperationAndShape(unittest.TestCase):
 
 
 class Redaction(unittest.TestCase):
+    def test_slack_keys(self):
+        keys = ("xapp-1-A0-made-up-for-tests", "xoxp-made-up-for-tests")
+        found = tc.calls([use("1", "Bash", {"command": "echo " + " ".join(keys)}), result("1", "refused " + keys[0], True)])
+        for key in keys:
+            self.assertNotIn(key, found[0]["arg"])
+            self.assertNotIn(key, found[0]["error"])
+
     def test_google_app_secret_and_one_time_code(self):
         cmd = "open GOCSPX-made-up-for-tests-0001 'http://127.0.0.1:41000/?state=s1&code=made-up-one-time-code&scope=x'"
         arg = tc.calls([use("1", "Bash", {"command": cmd}), result("1", "ok", False)])[0]["arg"]

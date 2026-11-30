@@ -20,7 +20,7 @@ test('unknown statuses fall back safely', () => {
 });
 
 test('every catalog id has copy and an icon', () => {
-  for (const id of ['openrouter', 'treg', 'whatsapp', 'google']) {
+  for (const id of ['openrouter', 'treg', 'whatsapp', 'google', 'slack']) {
     assert.ok(model.COPY[id]?.name && model.COPY[id].does && model.COPY[id].privacy, id);
     assert.ok(model.ICONS[id], id);
   }
@@ -53,7 +53,7 @@ test('openrouter is connected by signing in, with a pasted key as the other way'
 });
 
 test('no Claude connector is described or offered', () => {
-  for (const id of ['gmail', 'google_calendar', 'google_drive', 'notion', 'slack']) {
+  for (const id of ['gmail', 'google_calendar', 'google_drive', 'notion']) {
     assert.strictEqual(model.COPY[id], undefined, id);
     assert.strictEqual(model.ICONS[id], undefined, id);
     assert.deepStrictEqual(model.action(item(id, 'claude', 'not_added')), {kind: 'none'});
@@ -81,6 +81,21 @@ test('whatsapp is linked from its card: Link phone, Cancel while the code shows,
 
 test('browsing is not a connector the owner sees', () => {
   for (const id of ['browser', 'chrome', 'playwright']) assert.strictEqual(model.COPY[id], undefined, id);
+});
+
+test('slack has no connect button: Ordubashy sets it up, the card shows the workspace and disconnects', () => {
+  const slack = (status, extra) => item('slack', 'extension', status, extra);
+  assert.deepStrictEqual(model.action(slack('not_set_up')), {kind: 'none'});
+  assert.deepStrictEqual(model.action(slack('not_installed')), {kind: 'none'});
+  assert.deepStrictEqual(model.action(slack('connected', {workspace: 'Acme', user: 'Ana'})), {kind: 'slack-disconnect', label: 'Disconnect', quiet: true});
+  assert.deepStrictEqual(model.action(slack('needs_attention')), {kind: 'slack-disconnect', label: 'Disconnect', quiet: true});
+  assert.match(model.note(slack('not_set_up')).text, /connect my Slack/);
+  assert.deepStrictEqual(model.note(slack('connected', {workspace: 'Acme', user: 'Ana'})), {text: 'Connected to Acme as Ana.', tone: 'info'});
+  assert.strictEqual(model.note(slack('needs_attention')).tone, 'warn');
+  assert.deepStrictEqual([model.status(slack('not_set_up')).label, model.status(slack('connected')).label, model.status(slack('needs_attention')).label],
+    ['Not set up', 'Connected', 'Needs attention']);
+  assert.strictEqual(model.polls(slack('connected')), false);
+  assert.match(model.COPY.slack.does, /needs your approval/);
 });
 
 test('google has no connect button: Ordubashy sets it up, the card shows the account and disconnects or cancels', () => {

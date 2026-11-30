@@ -22,19 +22,19 @@ def attribution():
 
 
 def public_signoff_notes(uow, request):
-    """Discussion on a personal WhatsApp send quotes its exact recipient or text; it stays in the authoritative Signoff
+    """Discussion on a personal WhatsApp or Slack send quotes its exact recipient or text; it stays in the authoritative Signoff
     notes and is never exported to the operational Git snapshot."""
-    return request.select(uow, "signoff_id NOT IN (SELECT id FROM signoffs WHERE operation_name = ?)", ("whatsapp_send",))
+    return request.select(uow, "signoff_id NOT IN (SELECT id FROM signoffs WHERE operation_name IN (?, ?))", ("whatsapp_send", "slack_send"))
 
 
 def public_message_attributions(uow, request):
     """Export attribution only for the Signoff notes already included in general history.
 
-    Agent DMs, private owner conversations and personal WhatsApp-send notes stay excluded.
+    Agent DMs, private owner conversations and personal WhatsApp-send and Slack-send notes stay excluded.
     """
     return request.select(uow, "message_type = 'signoff' AND message_id IN ("
         "SELECT id FROM signoff_notes WHERE signoff_id NOT IN ("
-        "SELECT id FROM signoffs WHERE operation_name = ?))", ("whatsapp_send",))
+        "SELECT id FROM signoffs WHERE operation_name IN (?, ?)))", ("whatsapp_send", "slack_send"))
 
 
 def failed_routine_runs(uow, request):
