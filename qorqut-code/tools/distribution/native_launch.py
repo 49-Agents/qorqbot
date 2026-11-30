@@ -937,7 +937,7 @@ def require_completed_update(root):
 
 
 # The service's exit code asking to be started again (qorqut/service/restart.py EXIT_RESTART): sysexits' EX_TEMPFAIL.
-RESTART = os.EX_TEMPFAIL
+RESTART = getattr(os, "EX_TEMPFAIL", 75)   # sysexits.h; Windows has no os.EX_TEMPFAIL
 
 
 def run_service(argv, *, env, cwd, log, state, url, show):
