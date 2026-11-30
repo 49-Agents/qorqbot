@@ -68,8 +68,15 @@ class DirectoryTests(unittest.TestCase):
     def test_pages_are_sorted_complete_and_bound_to_folder_and_hidden_setting(self):
         for name in ['Beta', 'alpha']:
             (self.root / name).mkdir()
-        for name in ['z.txt', 'A.md', 'a.md', '.hidden', 'bad\nname']:
+        for name in ['z.txt', 'A.md', 'a.md', '.hidden']:
             (self.root / name).write_text('note')
+        if sys.platform == "win32":
+            # A newline cannot be in a name on Windows at all: the refusal comes when the name is made, so a listing
+            # never meets one.
+            with self.assertRaises(OSError):
+                (self.root / 'bad\nname').write_text('note')
+        else:
+            (self.root / 'bad\nname').write_text('note')
         # A.md and a.md are one file on a case-insensitive filesystem (the macOS default).
         notes = sorted(name for name in os.listdir(self.root) if name.casefold() == 'a.md')
         first = self.read(limit='2')
