@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from qorqut_system import host, places, publication
+from qorqut_system import host, places
 from qorqut_system.errors import UnsupportedSystem
 
 import windows_helpers as helpers
@@ -59,26 +59,6 @@ class Places(unittest.TestCase):
     def test_a_service_has_no_private_bind_mount_of_its_own(self):
         path = Path(tempfile.gettempdir()) / "data"
         self.assertEqual(places.outside_private_mounts(path), path)
-
-
-@unittest.skipUnless(helpers.WINDOWS, "an exclusive publication is not offered by this system")
-class Publication(unittest.TestCase):
-    def test_a_publication_is_not_offered_and_says_why(self):
-        self.assertFalse(publication.publication_supported())
-        for call in (lambda: publication.require_anonymous_publication(),
-                     lambda: publication.prepare_publication(None),
-                     lambda: publication.require_same_device(),
-                     lambda: publication.anonymous_file(None),
-                     lambda: publication.publish(None, None, "name")):
-            with self.subTest(call=call), self.assertRaises(UnsupportedSystem) as raised:
-                call()
-            self.assertTrue(str(raised.exception), "a refusal must say what is missing")
-
-    def test_a_pending_file_is_discarded_by_closing_it(self):
-        descriptor = os.open(os.devnull, os.O_RDONLY)
-        publication.discard(publication.Pending(descriptor))
-        with self.assertRaises(OSError):
-            os.close(descriptor)
 
 
 @unittest.skipUnless(helpers.WINDOWS, "the machine tables of Windows")

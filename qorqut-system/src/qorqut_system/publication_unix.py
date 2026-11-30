@@ -34,7 +34,8 @@ def publication_supported() -> bool:
 
 
 def require_anonymous_publication() -> None:
-    """Managed updates need exclusive, all-or-nothing publication (Linux and macOS; Windows runs Qorqbot in WSL2)."""
+    """Managed updates need exclusive, all-or-nothing publication (Linux, macOS and Windows: Windows publishes
+    through the staging folder of its own half)."""
     if not publication_supported():
         raise UnsupportedSystem("Offline managed instruction/layout upgrades are not yet supported on this operating system")
 

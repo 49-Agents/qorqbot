@@ -29,7 +29,8 @@ def _unsupported(error):
 
 
 def require_anonymous_publication() -> None:
-    """Managed updates need exclusive, all-or-nothing publication (Linux and macOS; Windows runs Qorqbot in WSL2)."""
+    """Managed updates need exclusive, all-or-nothing publication (Linux, macOS and Windows: Windows publishes
+    through the staging folder of its own half)."""
     try:
         _publication.require_anonymous_publication()
     except UnsupportedSystem as error:

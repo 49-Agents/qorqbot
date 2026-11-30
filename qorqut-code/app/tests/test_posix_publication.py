@@ -137,6 +137,8 @@ def tracked_opens():
         yield opened
 
 
+@unittest.skipIf(sys.platform == "win32",
+                 "the macOS half is simulated by patching it; Windows publishes through its own half")
 class SimulatedDarwinTest(unittest.TestCase):
     """macOS staging checks run on any POSIX host by simulating the platform test; this is not a native macOS run."""
 

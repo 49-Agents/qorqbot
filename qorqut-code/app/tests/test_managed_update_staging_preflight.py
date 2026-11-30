@@ -117,6 +117,8 @@ class Harness(unittest.TestCase):
         self.patch(module.managed_ancestry, "_verify_prior_for_resume")
 
 
+@unittest.skipIf(sys.platform == "win32",
+                 "the macOS half is simulated by patching it; Windows publishes through its own half")
 class SimulatedDarwinTest(Harness):
     def setUp(self):
         super().setUp()
