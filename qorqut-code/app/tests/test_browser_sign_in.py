@@ -159,9 +159,12 @@ class AgentToolTest(unittest.TestCase):
 
 class GuardTest(unittest.TestCase):
     def test_protects_the_hook_files_from_edit_and_bash(self):
-        rules = connector_gate_guard(Path("/w"))
+        workspace = Path("/w")
+        rules = connector_gate_guard(workspace)
         for name in (".claude/settings.json", ".claude/settings.local.json", ".qorqut/activity-hook.py"):
-            self.assertTrue(any(rule.startswith("Edit(") and name in rule for rule in rules), name)
+            # The rule names the file, and the spelling of a path is the system's: `/` on Unix, `\` on Windows.
+            spelled = str(workspace / name)
+            self.assertTrue(any(rule.startswith("Edit(") and spelled in rule for rule in rules), name)
         self.assertIn("Bash(*.claude/settings*)", rules)
         self.assertIn("Bash(*.qorqut/activity-hook*)", rules)
 
