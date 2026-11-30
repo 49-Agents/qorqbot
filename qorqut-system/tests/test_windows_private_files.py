@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -299,6 +300,16 @@ class ChangeTime(WindowsTestCase):
         path.write_bytes(b"first")
         before = os.stat(path)
         first = private_files.changed_at(path)
+        # The change time comes from a coarse clock: a rewrite inside one step leaves it equal, so wait until the
+        # clock has stepped past this file's own time before writing.
+        probe = self.parent / "tick"
+        for _ in range(5000):
+            probe.write_bytes(b"")
+            if private_files.changed_at(probe) > first:
+                break
+            time.sleep(0.001)
+        else:
+            self.fail("the file system clock did not advance")
         path.write_bytes(b"other")
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
         self.assertEqual(os.stat(path).st_ctime_ns, before.st_ctime_ns)   # the creation time, unchanged

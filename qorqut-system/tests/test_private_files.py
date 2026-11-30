@@ -77,14 +77,11 @@ class ChangeTime(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             private_files.changed_at(self.root / "missing")
 
+    @unittest.skipIf(os.name == "nt", "the change time is apart from st_ctime here; ChangeTime states it on Windows")
     def test_it_answers_the_stat_where_the_stat_holds_the_change_time(self):
         path = self.root / "file"
         path.write_bytes(b"first")
-        if os.name == "nt":
-            # The creation time, which a rewrite leaves where it was: the operation answers something else.
-            self.assertNotEqual(private_files.changed_at(path), os.stat(path).st_ctime_ns)
-        else:
-            self.assertEqual(private_files.changed_at(path), os.stat(path).st_ctime_ns)
+        self.assertEqual(private_files.changed_at(path), os.stat(path).st_ctime_ns)
 
 
 class PrivateFiles(unittest.TestCase):
