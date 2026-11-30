@@ -184,7 +184,7 @@ class ProfileTests(unittest.TestCase):
             result = store._profile(self.ROW, object())
         self.assertNotIn("execution", result)
         self.assertEqual(result["workspace"], str(Path("/ws")))
-        self.assertEqual(store._profile(self.ROW, None)["workspace"], str(Path("/stored")))
+        self.assertEqual(store._profile(self.ROW, None)["workspace"], "/stored")
 
 
 # ----- annotate_input ------------------------------------------------------------------------------------------------------

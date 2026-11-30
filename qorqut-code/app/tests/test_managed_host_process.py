@@ -127,9 +127,29 @@ class SubprocessHost(ManagedTestCase):
             return launcher.start_host(self.state, self.spec(**changes), launcher=self.launcher, timeout=20)
         except launcher.LaunchError as error:
             # The host's own output is the only place its traceback is: the launcher redirects it into the state directory,
-            # and a start that failed carries nothing else of it.
+            # and a start that failed carries nothing else of it. The record and the events say how far it got.
             error.add_note("the host's log, last lines:\n" + self.host_log())
+            error.add_note("the host's record:\n" + self.host_record())
+            error.add_note("the host's events, last lines:\n" + self.host_events())
+            error.add_note("the launcher's inspection: " + self.inspected().status + ": " + self.inspected().reason)
             raise
+
+    def host_record(self):
+        try:
+            value = layout.read_json(self.state / layout.HOST_FILE)
+        except (OSError, ValueError, TypeError) as problem:
+            return "no record could be read: " + type(problem).__name__
+        return json.dumps(value, indent=1, sort_keys=True) if value else "no record was written"
+
+    def host_events(self, lines=30):
+        try:
+            written = (self.state / layout.EVENTS_FILE).read_text(errors="replace")
+        except OSError as problem:
+            return "no events could be read: " + type(problem).__name__
+        return "\n".join(written.splitlines()[-lines:]) or "the host recorded no event"
+
+    def inspected(self):
+        return launcher.inspect_host(self.state)
 
     def host_log(self, lines=40):
         try:
@@ -793,7 +813,7 @@ class NegativeCacheTest(ManagedTestCase):
                 self.assertEqual(unreachable.call_count, 2)
 
 
-class StaleClaudeTest(SubprocessHostTest):
+class StaleClaudeTest(SubprocessHost):
     """A host killed outright cannot stop its Claude. The next start must stop that exact process, and only that."""
 
     def orphan(self):
