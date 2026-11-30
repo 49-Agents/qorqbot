@@ -145,6 +145,18 @@ class FolderOperations(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.parent / "preferences").stat().st_mode),
                              private_files.DIRECTORY_MODE)
 
+    def test_the_name_no_longer_holds_the_folder_that_was_opened_after_a_swap(self):
+        # What ``history_exports.names_directory`` asks of a folder it keeps: the opened folder keeps answering itself
+        # wherever the name points now, and the name answers whatever was put there -- so the two differ, on every
+        # system, and the caller reads "not the same folder".
+        held = private_files.stat_folder(self.folder)
+        (self.parent / "preferences").rename(self.parent / "moved")
+        (self.parent / "preferences").mkdir()
+        live = private_files.stat_folder(self.parent / "preferences")
+        self.assertEqual((private_files.stat_folder(self.folder).st_dev, private_files.stat_folder(self.folder).st_ino),
+                         (held.st_dev, held.st_ino))
+        self.assertNotEqual((live.st_dev, live.st_ino), (held.st_dev, held.st_ino))
+
     def test_an_open_folder_can_be_made_private(self):
         os.chmod(self.parent / "preferences", 0o755)
         private_files.set_private(self.folder, mode=0o700)   # the feature files pass the opened folder

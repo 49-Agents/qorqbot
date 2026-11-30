@@ -44,17 +44,30 @@ class ParentVolume(unittest.TestCase):
         self.addCleanup(through_link.close)
         self.assertEqual(identity.fd_parent_volume(through_link), os.stat(self.parent).st_dev)
 
-    def test_a_folder_whose_name_now_holds_another_folder_answers_that_place(self):
-        # Where the folder is now is what answers, as ``..`` through an open descriptor does on Unix: another folder
-        # at the same name is another place, and the caller's identity comparison is what notices, not this call.
-        self.folder.path.rename(self.parent / "moved")
+    def test_a_folder_that_moved_answers_the_place_it_moved_to(self):
+        # The folder is reached by its own file number, so a rename only changes where it answers from: its parent is
+        # the folder it was moved into, as ``..`` through an open descriptor answers on Unix.
+        elsewhere = self.parent / "elsewhere"
+        private_files.make_private_directory(elsewhere)
+        self.folder.path.rename(elsewhere / "store")
+        self.assertEqual(identity.fd_parent_volume(self.folder), os.stat(elsewhere).st_dev)
+        self.assertEqual(private_files.stat_folder(self.folder).st_ino, os.stat(elsewhere / "store").st_ino)
+
+    def test_a_name_that_now_holds_another_folder_changes_nothing_for_the_open_folder(self):
+        # The opened folder keeps answering itself wherever it is; the name answers another folder. A caller comparing
+        # the two -- ``names_directory``, ``layout_files._root_matches`` -- hears "not the same folder".
+        moved = self.parent / "moved"
+        self.folder.path.rename(moved)
         (self.parent / "store").mkdir()
-        self.assertEqual(identity.fd_parent_volume(self.folder), os.stat(self.parent).st_dev)
+        self.assertEqual(private_files.stat_folder(self.folder).st_ino, os.stat(moved).st_ino)
+        self.assertNotEqual(private_files.stat_folder(self.folder).st_ino,
+                            private_files.stat_folder(self.parent / "store").st_ino)
 
     def test_a_folder_deleted_after_it_was_opened_is_refused(self):
-        # Unix answers through the descriptor it still holds; Windows has only the path, which is gone: the one
-        # difference this operation has on this system, and it is a refusal, not a wrong answer.
+        # A removed folder is no object to reach; both reads say so with the error a missing name gives.
         self.folder.path.rmdir()
+        with self.assertRaises(FileNotFoundError):
+            private_files.stat_folder(self.folder)
         with self.assertRaises(FileNotFoundError):
             identity.fd_parent_volume(self.folder)
 

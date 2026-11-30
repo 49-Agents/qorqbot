@@ -92,6 +92,9 @@ _FILE_RENAME_INFO_EX = 22
 _FILE_RENAME_FLAG_REPLACE_IF_EXISTS = 0x00000001
 _FILE_RENAME_FLAG_POSIX_SEMANTICS = 0x00000002
 
+# Reaching a folder by its own identity: the file number a handle reported, on the volume it reported.
+_FILE_ID_TYPE_FILE_ID_64 = 0
+
 _SE_FILE_OBJECT = 1
 _OWNER_SECURITY_INFORMATION = 0x00000001
 _DACL_SECURITY_INFORMATION = 0x00000004
@@ -157,6 +160,17 @@ class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
                 ("nFileIndexHigh", wintypes.DWORD), ("nFileIndexLow", wintypes.DWORD)]
 
 
+class _FILE_ID_UNION(ctypes.Union):
+    _fields_ = [("FileId", ctypes.c_longlong), ("ObjectId", ctypes.c_byte * 16), ("ExtendedFileId", ctypes.c_byte * 16)]
+
+
+class _FILE_ID_DESCRIPTOR(ctypes.Structure):
+    """The identity a folder is reached by: the kind, and the file number the volume gave it."""
+
+    _anonymous_ = ("Value",)
+    _fields_ = [("dwSize", wintypes.DWORD), ("Type", ctypes.c_int), ("Value", _FILE_ID_UNION)]
+
+
 class _OVERLAPPED(ctypes.Structure):
     """The offset a single read or write starts at, in place of the moved file position the handle shares."""
 
@@ -181,6 +195,9 @@ def _api():
     kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     kernel32.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION))
     kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.OpenFileById.argtypes = (wintypes.HANDLE, ctypes.POINTER(_FILE_ID_DESCRIPTOR), wintypes.DWORD,
+                                      wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+    kernel32.OpenFileById.restype = wintypes.HANDLE
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     # LocalFree is the memory manager of kernel32; advapi32 does not export it on every Windows version.
     kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
@@ -728,15 +745,45 @@ def open_folder(folder, name=None, *, create=False, mode=DIRECTORY_MODE, follow_
     return Folder(path, final, index, follow_link)
 
 
+def _open_by_id(folder):
+    """Open the folder that was opened, by its own file number, wherever its name is now.
+
+    A ``Folder`` keeps a path, but its identity is the volume and file number its handle reported, and
+    ``OpenFileById`` reaches that object after it was renamed -- which is what a descriptor keeps on Unix. A folder that
+    was removed is no object any more, and the system answers ``FileNotFoundError``."""
+    kernel32, _ = _api()
+    volume, number = folder._index
+    drive = os.path.splitdrive(folder._final)[0] + os.sep
+    if not os.path.isabs(drive):
+        raise _refuse("A private folder that is not on a drive cannot be reached again")
+    volume_handle = kernel32.CreateFileW(_native(drive), 0, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
+                                         _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_BACKUP_SEMANTICS, None)
+    if volume_handle in (None, _INVALID_HANDLE):
+        raise _error(drive)
+    try:
+        descriptor = _FILE_ID_DESCRIPTOR(dwSize=ctypes.sizeof(_FILE_ID_DESCRIPTOR), Type=_FILE_ID_TYPE_FILE_ID_64)
+        descriptor.FileId = number
+        handle = kernel32.OpenFileById(volume_handle, ctypes.byref(descriptor), _FILE_READ_ATTRIBUTES,
+                                       _FILE_SHARE_ALL, None, _FILE_FLAG_BACKUP_SEMANTICS)
+        if handle in (None, _INVALID_HANDLE):
+            raise _error(folder._final)
+    finally:
+        _close(volume_handle)
+    return handle
+
+
 def stat_folder(folder):
-    """The identity of the open folder itself, with its access rules; a descriptor is read as it is held."""
+    """The identity of the folder that was opened, with its access rules; a descriptor is read as it is held.
+
+    A ``Folder`` is reached by its own file number, so what it answers is the folder itself, as a descriptor keeps
+    answering after the folder was renamed -- read-only: anything that writes through a folder that was replaced is
+    refused before it happens."""
     if isinstance(folder, int):
         return _note(os.fstat(folder), handle=_handle_for(folder))
     if isinstance(folder, Folder):
-        handle, final, index = _open_folder(folder, follow_link=folder._follow_link)
+        handle = _open_by_id(folder)
         try:
-            if not _same(final, folder._final) or index != folder._index:
-                raise _refuse("The folder was replaced while it was open")
+            final = _handle_path(handle)
             return _note(os.stat(_native(final)), path=Path(final))
         finally:
             _close(handle)
@@ -745,18 +792,20 @@ def stat_folder(folder):
 
 
 def _folder_parent_volume(folder):
-    """The live volume of the folder's parent, read from the path the folder's own handle reports now.
+    """The live volume of the parent of the folder that was opened.
 
-    The path a ``Folder`` was opened with may be a link's path, or a spelling that no longer matches, so the parent is
-    taken from the final path of a fresh handle, as ``..`` read through an open descriptor is on Unix: where the folder
-    is now is what answers, so a folder that moved gives its new parent and one whose name now holds another folder
-    answers that place's parent. A folder at a root has no other folder above it, so it answers its own volume, which is
-    what ``..`` gives there too. A folder that was deleted after it was opened has no path to open here, while Unix still
-    answers through the descriptor; that refusal is the one difference this operation has on this system."""
+    The folder is reached by its own file number and asked where it is now, so ``..`` read through a descriptor answers
+    the same way as on Unix: a folder that moved gives its new parent, and a name that now holds another folder changes
+    nothing for the folder that was opened. A folder at a root has no other folder above it, so it answers its own
+    volume, which is what ``..`` gives there too. A folder that was removed is no object any more and answers
+    ``FileNotFoundError``, as a descriptor read does not."""
     if not isinstance(folder, Folder):
         raise _refuse("An operation inside a folder needs the folder that was opened")
-    handle, final, _index = _open_folder(folder, follow_link=folder._follow_link)
-    _close(handle)
+    handle = _open_by_id(folder)
+    try:
+        final = _handle_path(handle)
+    finally:
+        _close(handle)
     return os.stat(_native(os.path.dirname(final) or final)).st_dev
 
 
