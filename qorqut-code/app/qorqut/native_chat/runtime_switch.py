@@ -309,8 +309,8 @@ class RuntimeSwitch:
         try:
             folder = mode.mode_file(self.paths).parent
             # The lock file takes its access from this folder, so the folder is made private first, which is also what
-            # the mode file's own write asks of it.
-            private_files.make_private_directory(folder, parents=True)
+            # the mode file's own write asks of it. A folder that already exists is only checked, not changed.
+            private_files.make_folder_path(folder, mode=0o700, parents=True)
             handle = locks.open_lock(folder, LOCK_FILE)
         except (OSError, AttributeError, TypeError) as error:
             raise DomainError("operation_unavailable", "Qorqbot could not start the switch. Try again in a few minutes.") from error
