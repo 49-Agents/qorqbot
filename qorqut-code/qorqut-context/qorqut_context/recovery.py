@@ -498,7 +498,8 @@ def _copy_stable(source, destination, mode):
     before = os.lstat(source)
     digest = hashlib.sha256()
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(source, "rb") as reader, os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as writer:
+    with open(source, "rb") as reader, os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                                          | getattr(os, "O_BINARY", 0), mode), "wb") as writer:
         for block in iter(lambda: reader.read(1 << 20), b""):
             digest.update(block)
             writer.write(block)

@@ -395,7 +395,7 @@ class Git:
                      .decode().strip())
         lock = Path(str(index) + ".lock")
         try:
-            descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
         except FileExistsError as error:
             raise Conflict("Git index is locked; the existing lock was preserved") from error
         lock_identity = os.fstat(descriptor)

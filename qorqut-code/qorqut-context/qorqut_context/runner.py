@@ -137,7 +137,8 @@ class PrivateLog:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         _private_files.set_private(self.directory, mode=0o700)
         self.path = self.directory / "protocol.jsonl"
-        self.handle = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+        self.handle = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                        | getattr(os, "O_BINARY", 0), 0o600), "wb")
 
     def write(self, value):
         data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode() + b"\n"
