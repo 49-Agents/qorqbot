@@ -5,6 +5,7 @@ The store here is a new store made by ``initialize_target``; the start that runs
 ``test_extension_tables_runtime.py``."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -318,8 +319,18 @@ class MakingFaultsTest(PlainStoreCase):
 
     def test_a_copy_that_cannot_be_written_refuses_the_extension_and_leaves_the_store(self):
         folder = self.paths.instance_root / making.BACKUPS
-        folder.mkdir(mode=0o500)
-        self.addCleanup(folder.chmod, 0o700)
+        private_files.make_private_directory(folder)
+        if os.name == "nt":
+            import windows_access
+            self.addCleanup(private_files.make_private_directory, folder)
+            # What 0o500 withholds from a folder: adding a file or a folder to it and removing one from it (0x46). The
+            # refusal comes first, because the system reads the rules in order and stops once everything asked for is
+            # granted; it names the folder alone, so the files in it keep the rules they have.
+            user = windows_access.user_sid()
+            windows_access.set_access(folder, "D:P(D;;0x46;;;" + user + ")(A;OICI;FA;;;" + user + ")")
+        else:
+            folder.chmod(0o500)
+            self.addCleanup(folder.chmod, 0o700)
         before = objects(self.paths.database)
         due = {"tablenote": Loaded(None, (), Path("/nowhere"), ROW)}
         with self.assertLogs("qorqut.bootstrap.extension_tables", "WARNING") as logged:

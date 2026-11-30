@@ -73,14 +73,9 @@ def user_sid():
         kernel32.LocalFree(text)
 
 
-def let_everyone_read(path):
-    """Let every account read ``path``, with this user keeping full control as the owner of a 0755 folder does.
-
-    The list is protected, so the rules above it do not reach the file. It is what a mode of 0644 or 0755 means on
-    Unix, and it is enough to make a private file or folder not private on Windows.
-    """
+def set_access(path, sddl):
+    """Set ``path``'s own access list from ``sddl``, as a mode is set on Unix; the list above it does not reach it."""
     api, kernel32 = _advapi32(), _kernel32()
-    sddl = "D:P(A;;FA;;;" + user_sid() + ")(A;;GR;;;" + EVERYONE_SID + ")"
     descriptor = ctypes.c_void_p()
     if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1,
                                                                     ctypes.byref(descriptor), None):
@@ -90,3 +85,12 @@ def let_everyone_read(path):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel32.LocalFree(descriptor)
+
+
+def let_everyone_read(path):
+    """Let every account read ``path``, with this user keeping full control as the owner of a 0755 folder does.
+
+    The list is protected, so the rules above it do not reach the file. It is what a mode of 0644 or 0755 means on
+    Unix, and it is enough to make a private file or folder not private on Windows.
+    """
+    set_access(path, "D:P(A;;FA;;;" + user_sid() + ")(A;;GR;;;" + EVERYONE_SID + ")")
