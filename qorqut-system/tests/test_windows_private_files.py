@@ -136,13 +136,16 @@ class ReplacingALinkToAFolder(WindowsTestCase):
             self.skipTest("this account may not make a symbolic link on this machine")
         return first, second, link
 
-    def test_the_old_link_is_replaced_and_the_folder_it_named_removed(self):
+    def test_os_replace_refuses_to_replace_a_link_that_names_a_folder(self):
+        """What the operation has to work around: measured here, kept as the statement of the refusal."""
         first, _second, link = self.builds()
-        private_files.make_link("build-2", self.parent / ".current-fresh")
-        os.replace(self.parent / ".current-fresh", link)              # what os.replace refuses is the evidence
-        self.assertEqual(os.readlink(link), "build-2")
-        self.assertEqual((link / "program").read_bytes(), b"2")
-        shutil.rmtree(first)                                          # _prune, without ignore_errors
+        fresh = self.parent / ".current-fresh"
+        private_files.make_link("build-2", fresh)
+        with self.assertRaises(PermissionError):
+            os.replace(fresh, link)
+        self.assertEqual(os.readlink(link), "build-1")
+        os.unlink(fresh)
+        shutil.rmtree(first)                                          # and the folder it named can go
         self.assertFalse(first.exists())
 
     def test_the_rename_through_the_link_handle_replaces_a_link_to_a_folder(self):

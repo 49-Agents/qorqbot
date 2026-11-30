@@ -1246,11 +1246,12 @@ def replace_link(target, link):
             pass
         aside = link.with_name(f".{link.name}.{secrets.token_hex(8)}")
         moved = False
-        try:
-            os.replace(link, aside)
-            moved = True
-        except FileNotFoundError:
-            pass
+        if os.path.islink(link):              # anything else is refused by the rename below, as Unix refuses it
+            try:
+                os.replace(link, aside)
+                moved = True
+            except FileNotFoundError:
+                pass
         try:
             os.replace(temporary, link)
         except OSError:
@@ -1276,7 +1277,8 @@ def _rename_link_over(source, target):
     ``SetFileInformationByHandle`` with ``FileRenameInfoEx`` replaces the destination even while another program holds it
     open (``POSIX_SEMANTICS``), which ``MoveFileExW`` does not do for a link that names a folder."""
     kernel32, _ = _api()
-    handle = _open_handle(source, access=_DELETE, disposition=_OPEN_EXISTING)
+    handle = _open_handle(source, access=_DELETE, disposition=_OPEN_EXISTING,
+                        flags=_FILE_FLAG_BACKUP_SEMANTICS)   # a link that names a folder is opened as a folder
     try:
         name = _nt_name(target).encode("utf-16-le")
         record = struct.pack("<I4xQI", _FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _FILE_RENAME_FLAG_POSIX_SEMANTICS,
