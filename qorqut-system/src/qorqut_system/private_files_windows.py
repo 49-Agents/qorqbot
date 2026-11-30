@@ -1286,15 +1286,24 @@ def read_link(folder, name=None):
 
     Windows keeps an absolute target as a path of its own and hands it back in the extended form (``\\\\?\\C:\\...``),
     while a relative target comes back as it was given. The answer is the plain form, which is the text the caller
-    wrote and the text the Unix half answers; a caller that compares the target with a path it holds needs it."""
+    wrote and the text the Unix half answers; a caller that compares the target with a path it holds needs it.
+
+    A relative target is written into the link with this system's own separator and is answered with ``/`` in place of
+    ``\\``, so the caller reads back the text it wrote; an absolute target is answered as this system keeps it."""
     if isinstance(folder, Folder) and name is not None:
         _verified(folder)
-    return _plain(os.readlink(_native(_folder_path(folder, name))))
+    target = _plain(os.readlink(_native(_folder_path(folder, name))))
+    if not os.path.isabs(target):
+        target = target.replace("\\", "/")
+    return target
 
 
 def make_link(target, link, *, target_is_directory=False):
-    """Make ``link`` point at ``target``; an existing link is never replaced."""
-    os.symlink(str(target), _native(link), target_is_directory=target_is_directory)
+    """Make ``link`` point at ``target``; an existing link is never replaced.
+
+    The target is written with this system's separator. A link is followed with ``\\``, and a ``/`` inside a stored
+    target is not taken as one, so a target that goes through another link would stop the walk at that link."""
+    os.symlink(str(target).replace("/", "\\"), _native(link), target_is_directory=target_is_directory)
 
 
 def replace_link(target, link):
