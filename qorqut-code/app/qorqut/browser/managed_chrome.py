@@ -166,7 +166,8 @@ def _marker(directory, platform):
         info = (directory / program(platform)).stat()
         if (marker["schema_version"] == 1 and marker["platform"] == platform and isinstance(marker["version"], str)
                 and isinstance(marker["archive_sha256"], str) and stat.S_ISREG(info.st_mode)
-                and _private_files.mode_of(info, mask=0o100) and info.st_size == marker["program_size"]):
+                and _private_files.is_executable(directory / program(platform))
+                and info.st_size == marker["program_size"]):
             return marker
     except (OSError, ValueError, KeyError, TypeError):
         pass
