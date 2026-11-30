@@ -60,6 +60,8 @@ class FakeTable:
 MARKER = {'QORQUT_FOLDER_ROOT': str(ROOT)}
 
 
+@unittest.skipIf(sys.platform == 'win32', 'these stand in the Unix layer reader (processes_unix) and its darwin flag; '
+                                          'Windows reads processes through a module of its own')
 class DarwinOwnedTests(unittest.TestCase):
     def test_hidden_platform_processes_do_not_abort_the_scan(self):
         table = FakeTable({
@@ -126,6 +128,8 @@ class DarwinOwnedTests(unittest.TestCase):
         self.assertEqual(table.owned(), [])
 
 
+@unittest.skipIf(sys.platform == 'win32', 'these stand in the Unix layer reader (processes_unix) and its darwin flag; '
+                                          'Windows reads processes through a module of its own')
 class LinuxOwnedTests(unittest.TestCase):
     def test_linux_keeps_exe_or_marker_rule(self):
         table = FakeTable({
