@@ -19,9 +19,9 @@ between two stats taken in the same run can keep comparing ``st_dev`` directly.
 import os
 import sys
 
-from .errors import UnsupportedSystem
-
-if sys.platform != "win32":
+if sys.platform == "win32":
+    from .private_files_windows import _folder_parent_volume
+else:
     from .private_files_unix import _descriptor
 
 __all__ = ["records_match", "matches", "parent_volume", "fd_parent_volume", "tree_matches"]
@@ -50,12 +50,12 @@ def parent_volume(path):
 def fd_parent_volume(folder):
     """Live device number of the parent of the directory open as ``folder``.
 
-    ``folder`` is the open folder of this system layer, as every other folder operation takes it. The Windows version
-    of this operation needs a path rather than an open folder, so it is refused there instead of returning a value that
-    means nothing.
+    ``folder`` is the open folder of this system layer, as every other folder operation takes it. Windows has no call
+    relative to an open folder, so there the parent is taken from the path the folder's own handle reports now, and the
+    answer is the same live device number as ``..`` gives on Unix.
     """
     if sys.platform == "win32":
-        raise UnsupportedSystem("A parent folder cannot be identified through a folder handle on this system")
+        return _folder_parent_volume(folder)
     return os.stat("..", dir_fd=_descriptor(folder), follow_symlinks=False).st_dev
 
 

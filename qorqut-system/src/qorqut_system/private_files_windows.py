@@ -723,6 +723,23 @@ def stat_folder(folder):
     return _note(os.lstat(_native(path)), path=path)
 
 
+def _folder_parent_volume(folder):
+    """The live volume of the folder's parent, read from the path the folder's own handle reports now.
+
+    The path a ``Folder`` was opened with may be a link's path, or a spelling that no longer matches, so the parent is
+    taken from the final path of a fresh handle, as ``..`` read through an open descriptor is on Unix. A folder at a
+    root has no other folder above it, so it answers its own volume, which is what ``..`` gives there too."""
+    if not isinstance(folder, Folder):
+        raise _refuse("An operation inside a folder needs the folder that was opened")
+    handle, final, index = _open_folder(folder, follow_link=folder._follow_link)
+    try:
+        if not _same(final, folder._final) or index != folder._index:
+            raise _refuse("The folder was replaced while it was open")
+    finally:
+        _close(handle)
+    return os.stat(_native(os.path.dirname(final) or final)).st_dev
+
+
 @_takes_a_folder
 def list_entries(folder):
     """The names in the open folder."""
