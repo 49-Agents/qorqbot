@@ -328,12 +328,15 @@ class MakingFaultsTest(PlainStoreCase):
             folder.chmod(0o500)
             self.addCleanup(folder.chmod, 0o700)
         before = objects(self.paths.database)
+        tables_before, why_before = (folder / making.AT_START).exists(), windows_access.why_writing_allowed(folder)
         due = {"tablenote": Loaded(None, (), Path("/nowhere"), ROW)}
         with self.assertLogs("qorqut.bootstrap.extension_tables", "WARNING") as logged:
             refused = making.make(self.paths, NO_EXTENSIONS, due)
         self.assertEqual(refused, {"tablenote": "Its tables were not made, because the copy of the database that is "
                                                 "made first could not be written."},
-                         windows_access.why_writing_allowed(folder) + f"; copies: {self.copies()}")
+                         f"before: tables {tables_before}, {why_before}\n"
+                         f"after: tables {(folder / making.AT_START).exists()}, "
+                         f"{windows_access.why_writing_allowed(folder)}; copies: {self.copies()}")
         self.assertIn("code=os_error error=PermissionError", logged.output[-1])
         self.assertEqual(objects(self.paths.database), before)
 

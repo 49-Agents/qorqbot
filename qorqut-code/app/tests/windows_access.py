@@ -99,7 +99,7 @@ def deny_adding_files(path):
     The refusal comes first, because the system reads the rules in order and stops once everything asked for is granted;
     it names the folder alone, so the files in it keep the rules they have.
     """
-    set_access(path, "D:P(D;;" + ADDING_FILES + ";;;" + user_sid() + ")(A;OICI;FA;;;" + user_sid() + ")")
+    set_access(path, "D:P(D;OICI;" + ADDING_FILES + ";;;" + user_sid() + ")(A;OICI;FA;;;" + user_sid() + ")")
 
 
 def access_text(path):
@@ -113,21 +113,26 @@ def access_text(path):
 
 
 def why_writing_allowed(path):
-    """Why a folder did not keep a test out: the rules it has, and what a file this test made in it did."""
+    """Why a folder did not keep a test out: the rules it has, and what a file and a folder this test made in it did."""
     path = Path(path)
     if not WINDOWS:
         return f"its mode is {stat.S_IMODE(path.stat().st_mode):04o}"
     rules = access_text(path)
-    probe = path / "probe"
-    try:
-        probe.write_bytes(b"")
-    except OSError as error:
-        return f"{rules}; this test could not add a file to it: {error}"
-    try:
-        probe.unlink()
-    except OSError:
-        pass
-    return f"{rules}; this test could add a file to it"
+    answers = []
+    for name, make, undo in (("a file", lambda probe: probe.write_bytes(b""), lambda probe: probe.unlink()),
+                             ("a folder", lambda probe: probe.mkdir(), lambda probe: probe.rmdir())):
+        probe = path / ("probe-" + name.split()[1])
+        try:
+            make(probe)
+        except OSError as error:
+            answers.append(f"this test could not add {name} to it: {error}")
+            continue
+        try:
+            undo(probe)
+        except OSError:
+            pass
+        answers.append(f"this test could add {name} to it")
+    return rules + "; " + "; ".join(answers)
 
 
 def let_everyone_read(path):
