@@ -706,9 +706,10 @@ class Conversation:
                 if not chunk:
                     return
                 with self._condition:
-                    buffer.extend(chunk)
-                    if len(buffer) > self._bound:
-                        self._passed_bound = True
+                    if not self._passed_bound:          # keep draining a program past the bound, but stop keeping it
+                        buffer.extend(chunk)
+                        if len(buffer) > self._bound:
+                            self._passed_bound = True
                     self._condition.notify_all()
         except (OSError, ValueError):
             pass
