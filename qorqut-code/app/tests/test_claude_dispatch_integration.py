@@ -144,16 +144,25 @@ class ClaudeDispatchIntegration(unittest.TestCase):
 
             invoked = []
             started = []
-            child_code = '''import json,pathlib,sys,urllib.request
-sys.stdin.read()
-registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
-token=pathlib.Path('.qorqut/credential').read_text().strip()
-print(json.dumps({'type':'system','subtype':'init','session_id':sys.argv[1]}),flush=True)
-request=urllib.request.Request(registration['service_url']+'/checkpoint',data=b'{}',
-    headers={'Authorization':'Bearer '+token},method='POST')
-with urllib.request.urlopen(request,timeout=5) as response: assert response.status==200
-print(json.dumps({'type':'result','subtype':'success','is_error':False,
-    'usage':{'input_tokens':4,'cache_read_input_tokens':6,'output_tokens':3}}),flush=True)
+            worker_error = root / 'worker-error.txt'
+            # The worker keeps its own traceback in a file: the client closes the worker's error stream, so the stream
+            # alone cannot say why the worker stopped.
+            child_code = '''import json,pathlib,sys,traceback,urllib.request
+def main():
+    sys.stdin.read()
+    registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
+    token=pathlib.Path('.qorqut/credential').read_text().strip()
+    print(json.dumps({'type':'system','subtype':'init','session_id':sys.argv[1]}),flush=True)
+    request=urllib.request.Request(registration['service_url']+'/checkpoint',data=b'{}',
+        headers={'Authorization':'Bearer '+token},method='POST')
+    with urllib.request.urlopen(request,timeout=5) as response: assert response.status==200
+    print(json.dumps({'type':'result','subtype':'success','is_error':False,
+        'usage':{'input_tokens':4,'cache_read_input_tokens':6,'output_tokens':3}}),flush=True)
+try:
+    main()
+except BaseException:
+    pathlib.Path(''' + repr(str(worker_error)) + ''').write_text(traceback.format_exc())
+    raise
 '''
 
             def launch(command, **kwargs):
@@ -171,7 +180,8 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,
             if failures:
                 # The worker's own error text says why the client gave up on it, which the reason alone does not.
                 self.fail("the client reported " + "; ".join(str(failure) for failure in failures)
-                          + ". " + worker_reports(started))
+                          + ". " + worker_reports(started)
+                          + (". The worker wrote: " + worker_error.read_text() if worker_error.exists() else ""))
             self.assertEqual(invoked[:2], ['claude', '-p'])
             with database.read() as uow:
                 completed = store.get(uow, saved['id'])
