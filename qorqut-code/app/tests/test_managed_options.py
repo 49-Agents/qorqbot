@@ -203,6 +203,21 @@ class ClientTable(base.Fixture):
         clients.launch_environment(clients.CLAUDE, own_compaction=True)["DISABLE_AUTO_COMPACT"] = "0"      # a copy each time
         self.assertEqual(clients.TABLE[clients.CLAUDE]["own_compaction"], {"DISABLE_AUTO_COMPACT": "1"})
 
+    def test_codexs_window_is_raised_only_when_qorqbot_compacts_and_claude_code_gets_no_argument_for_it(self):
+        self.assertEqual(clients.own_compaction_arguments(clients.CODEX, True), ["-c", "model_context_window=2000000"])
+        self.assertEqual(clients.own_compaction_arguments(clients.CODEX, False), [])
+        self.assertEqual(clients.own_compaction_arguments(clients.CODEX), [])
+        self.assertEqual(clients.own_compaction_arguments(clients.CLAUDE, True), [])
+        clients.own_compaction_arguments(clients.CODEX, True).append("x")                                    # a copy each time
+        self.assertEqual(clients.TABLE[clients.CODEX]["own_compaction_arguments"], ["-c", "model_context_window=2000000"])
+        self.assertGreater(clients.CODEX_CONTEXT_WINDOW, 1_000_000)
+
+    def test_qorqbot_compacts_the_conversations_of_both_clients_and_of_no_other(self):
+        self.assertTrue(clients.compacted_here(clients.CLAUDE))
+        self.assertTrue(clients.compacted_here(clients.CODEX))
+        for other in ("gemini", None, 3):
+            self.assertFalse(clients.compacted_here(other))
+
     def test_claude_codes_own_memory_is_off_in_every_session_and_codex_gets_nothing(self):
         self.assertEqual(clients.launch_environment(clients.CLAUDE)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
         self.assertEqual(clients.launch_environment(clients.CODEX), {})
@@ -210,11 +225,11 @@ class ClientTable(base.Fixture):
         self.assertEqual(clients.TABLE[clients.CLAUDE]["always"], {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"})
         self.assertEqual(clients.CLAUDE_MEMORY_SETTING, {"autoMemoryEnabled": False})
 
-    def test_codexs_own_memory_is_off_in_every_session_on_its_command_line(self):
-        self.assertEqual(clients.always_arguments(clients.CODEX), ["-c", "features.memories=false"])
+    def test_codexs_own_memory_is_off_and_it_reads_the_whole_instruction_file_in_every_session_on_its_command_line(self):
+        self.assertEqual(clients.always_arguments(clients.CODEX), ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576"])
         self.assertEqual(clients.always_arguments(clients.CLAUDE), [])
         clients.always_arguments(clients.CODEX).append("x")                                                  # a copy each time
-        self.assertEqual(clients.TABLE[clients.CODEX]["always_arguments"], ["-c", "features.memories=false"])
+        self.assertEqual(clients.TABLE[clients.CODEX]["always_arguments"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576"])
 
     def test_permission_mode_fails_closed(self):
         workspace = self.base / "ws"
@@ -334,9 +349,23 @@ class ManagerLaunch(base.ManagerFixture):
         self.assertEqual((spec["client"], spec["driver"], spec["send_role"], spec["model"], spec["effort"]),
                          ("codex", "qorqut.managed_runtime.codex_driver:CodexSession", "$role", "gpt-x", "high"))
         self.assertEqual(spec["permission_mode"], "deny")
-        self.assertEqual(spec["args"], ["-c", "features.memories=false", "--model", "gpt-x", "--effort", "high", "--scoped-permissions"])
+        self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576", "--model", "gpt-x", "--effort", "high", "--scoped-permissions"])
         self.assertEqual(spec["ready_seconds"], 0)
         self.assertEqual(resume.call_args.args[-1], "codex")
+
+    def test_a_codex_session_whose_conversation_qorqbot_compacts_gets_the_raised_window_on_its_command_line(self):
+        options.write(self.paths, AGENT, client="codex", model="gpt-x", effort="high")
+        asked = []
+        self.runtime.compaction = SimpleNamespace(replaces_client=lambda agent_id: asked.append(agent_id) or self.own)
+        for self.own, window in ((True, ["-c", "model_context_window=2000000"]), (False, [])):
+            self.launcher.inspections.pop(AGENT, None)
+            with mock.patch.object(hosts.ManagedRuntime, "_resume_id", return_value=None):
+                self.manager.ensure_open(base.PROFILE, 30)
+            spec = self.launcher.started[-1][1]
+            self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576", *window, "--model", "gpt-x", "--effort", "high",
+                                            "--scoped-permissions"])
+            self.assertNotIn("DISABLE_AUTO_COMPACT", spec["env"])
+        self.assertEqual(asked, [AGENT] * 2)                 # asked once per start
 
     def test_codex_always_gets_model_and_effort_together_from_the_prepared_config(self):
         (self.workspace / ".codex").mkdir()

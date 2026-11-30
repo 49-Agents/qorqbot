@@ -1,7 +1,7 @@
 """Extensions the owner sets up for their agents: what each one is and whether it is ready.
 
-Each entry is a Qorqbot extension written into this screen by hand (OpenRouter, WhatsApp), set up through that
-extension. Extensions that follow the contract follow them, one entry each of kind ``contract``
+Each entry is a Qorqbot extension written into this screen by hand (OpenRouter, WhatsApp, Google, Slack), set up
+through that extension. Extensions that follow the contract follow them, one entry each of kind ``contract``
 (``qorqut.extension_connections``); treg is one of those, drawn from its manifest. Its tools reach the agents through
 Qorqbot, so they work for every agent client. The core never contacts these services and keeps no copy of their data; an
 extension makes its own requests (OpenRouter's are described in ``qorqut_openrouter``).
@@ -20,6 +20,8 @@ SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/
 CATALOG = (
     {"id": "openrouter", "kind": "extension", "clients": ["claude-code", "codex"]},
     {"id": "whatsapp", "kind": "extension", "clients": ["claude-code", "codex"]},
+    {"id": "google", "kind": "extension", "clients": ["claude-code", "codex"]},
+    {"id": "slack", "kind": "extension", "clients": ["claude-code", "codex"]},
 )
 HAND_WRITTEN = frozenset(entry["id"] for entry in CATALOG)
 
@@ -70,6 +72,47 @@ def _whatsapp_status(runtime) -> dict:
     return {"status": view["state"], "note": view["note"], "send_ready": view["send_ready"]}
 
 
+def _google_status(runtime) -> dict:
+    """The Google extension's own set-up state (``qorqut_google.setup``): not_set_up, setting_up (approved or waiting for
+    Google's page), connected or needs_attention, with the address once connected. ``not_installed`` when the extension is
+    not selected. Reads local files only (the email engine's word on the account when it is running); no key, secret or code is
+    ever part of what comes back."""
+    selected = getattr(getattr(runtime, "selection", None), "extensions", ())
+    extension = next((item for item in selected if item.id == "google"), None)
+    setup = getattr(extension, "setup", None)
+    if setup is None:
+        return {"status": "not_installed"}
+    try:
+        view = setup.status()
+    except Exception:  # noqa: BLE001 - one unreadable card never hides the others
+        return {"status": "needs_attention"}
+    state = {"approved": "setting_up", "waiting_for_google": "setting_up"}.get(view.get("state"), view.get("state"))
+    result = {"status": state if state in ("not_set_up", "setting_up", "connected", "needs_attention") else "needs_attention"}
+    if result["status"] in ("connected", "needs_attention") and isinstance(view.get("email"), str):
+        result["email"] = view["email"]
+    return result
+
+
+def _slack_status(runtime) -> dict:
+    """The Slack extension's own set-up state (``qorqut_slack.setup``): not_set_up, connected or needs_attention, with the
+    workspace and user once connected. ``not_installed`` when the extension is not selected. Reads local files only; no
+    token is ever part of what comes back."""
+    selected = getattr(getattr(runtime, "selection", None), "extensions", ())
+    extension = next((item for item in selected if item.id == "slack"), None)
+    setup = getattr(extension, "setup", None)
+    if setup is None:
+        return {"status": "not_installed"}
+    try:
+        view = setup.status()
+    except Exception:  # noqa: BLE001 - one unreadable card never hides the others
+        return {"status": "needs_attention"}
+    state = view.get("state")
+    result = {"status": state if state in ("not_set_up", "connected", "needs_attention") else "needs_attention"}
+    if result["status"] == "connected":
+        result.update({key: view[key] for key in ("workspace", "user") if isinstance(view.get(key), str)})
+    return result
+
+
 def host_platform(proc_version="/proc/version") -> str:
     """"darwin", "wsl" (Windows through WSL2) or "linux"."""
     if os.uname().sysname == "Darwin":
@@ -108,6 +151,13 @@ def view(runtime, *, environ=None) -> dict:
         if entry["id"] in converted:     # a converted extension is shown once, by its contract entry
             continue
         item = dict(entry)
-        item.update(_keyed_status(runtime, entry["id"]) if entry["id"] in KEYED else _whatsapp_status(runtime))
+        if entry["id"] in KEYED:
+            item.update(_keyed_status(runtime, entry["id"]))
+        elif entry["id"] == "google":
+            item.update(_google_status(runtime))
+        elif entry["id"] == "slack":
+            item.update(_slack_status(runtime))
+        else:
+            item.update(_whatsapp_status(runtime))
         items.append(item)
     return {"connectors": items + contract, "platform": platform}

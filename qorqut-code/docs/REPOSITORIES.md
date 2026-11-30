@@ -11,7 +11,7 @@ qorqut-code/                   host application
   extensions/                  Google Calendar, optional Telegram and WhatsApp
 qorqut-agentic/                agentic engine and bundled role resources
 extensions/qorqut-fastmail/    optional Fastmail connector
-services/email-engine/        optional Fastmail transport
+services/email-engine/        built-in email engine (every installation)
 dependencies/                document-history and email-management
 ```
 
@@ -34,7 +34,7 @@ input metadata, not a requirement of the publication layout. Neither exporter pu
 | Repository | Responsibility |
 |---|---|
 | `document-history` | `qorqut-docs-versioning`: shared document revision history and append-only activity, stored in a SQLite connection the host owns. |
-| `email-engine` | Fastmail JMAP mail service: account API, rebuildable cache and durable action ledger. It is the transport of the optional Fastmail provider and is prepared only with `--with-fastmail`; Qorqut core keeps no mailbox model. |
+| `email-engine` | Fastmail JMAP mail service: account API, rebuildable cache and durable action ledger. It is in every installation: the service runs it as a child process (`mail_engine`) and it is also the transport of the optional Fastmail provider when that is configured for an external engine; Qorqut core keeps no mailbox model. |
 | `email-management` | Instruction-only Email Management package (v3: no tools, `owner_input` approval, a native discovery skill and an `instance-template/`), granted by default to the configured Ordubashy. |
 
 The independent `learning-library` repository (`qorqut-learning`) and its Git history are retained separately, but it is
@@ -48,7 +48,6 @@ Historical issue-bridge records describe that retired integration.
 | `qorqut-fastmail` | Optional Fastmail provider: `fastmail_*` account operations, Fastmail CalDAV for the generic calendar operations, a narrow sender-route interface for Paper, and the offline export of legacy mail records. |
 | Host `extensions/telegram` | Separately installed Telegram connector. |
 | Host `extensions/whatsapp` | Separately installed WhatsApp connector and native helper. |
-| Host `extensions/google-calendar` | Bundled Google Calendar provider, inactive until an account is connected. |
 | Host `extensions/treg` | Built-in treg extension under the contract (`extension.yaml`, `plugin/`, `code/`), dormant until it is set up. |
 | Host `extensions/openrouter` | Bundled OpenRouter extension (voice input in Chat), inactive until the owner connects their own OpenRouter account. |
 

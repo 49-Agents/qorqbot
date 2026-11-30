@@ -1,19 +1,32 @@
-// Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, WhatsApp).
+// Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, WhatsApp,
+// Google, Slack).
 // `connectorsModel` is pure (unit tested with `node --test dashboard/tests/*.test.js`); `connectorsPanel` renders the
 // panel shown in Settings. Extension status comes from /root/connectors (qorqut.connectors); WhatsApp is linked through its
-// own owner route, /root/extensions/whatsapp/setup, and shows its code from /root/extensions/whatsapp/qr. An extension that
+// own owner route, /root/extensions/whatsapp/setup, and shows its code from /root/extensions/whatsapp/qr. Google is connected by
+// Ordubashy in Chat; its card only shows the account and disconnects through /root/extensions/google/setup;
+// Slack likewise, showing the workspace, through /root/extensions/slack/setup. An extension that
 // follows the contract (`kind` `contract`) is drawn and set up by js/extension-cards.js.
 const connectorsModel = (() => {
   const icon = path => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
   const ICONS = {
     openrouter: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>'),
     whatsapp: icon('<path d="M20 11.6a8 8 0 0 1-11.8 7L4 20l1.4-4.1A8 8 0 1 1 20 11.6z"/>'),
+    slack: icon('<path d="M9.5 4 8 20M16 4l-1.5 16M4.5 9h15M4 15h15"/>'),
+    google: icon('<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M4 7.5l8 6 8-6"/>'),
   };
   // Owner-facing copy. `does` is what agents can do with it, `why` why it helps, `privacy` what it can see and where it runs.
   const COPY = {
+    // Connected by Ordubashy in Chat (he makes the owner's own Google app in the agent browser); the card only shows the result.
+    google: {name: 'Google', does: 'Ordubashy reads and searches your Gmail, tidies it (labels, archive, bin, drafts) and is told when new mail arrives. Sending an email always needs your approval.',
+      why: 'Catch up on email without opening it, and have replies written for you to approve.',
+      privacy: 'Qorqbot uses your own Google app: Ordubashy makes it in your Google account while connecting, and its keys are kept in a private file on this computer. About every ten minutes Qorqbot checks for new mail and tells Ordubashy the sender and subject, never the message.'},
     whatsapp: {name: 'WhatsApp', does: 'Ordubashy reads your chats to catch you up. Sending a message always needs your approval.',
       why: 'Catch up on chats without scrolling through them.',
       privacy: 'Runs on this computer and links like WhatsApp on a second device. Your messages stay in a private folder of this installation.'},
+    // Connected by Ordubashy in Chat (he works the Slack pages in the agent browser); the card only shows the result.
+    slack: {name: 'Slack', does: 'Ordubashy reads your Slack conversations and searches them, and is told when someone messages you directly or mentions you. Sending a message always needs your approval.',
+      why: 'Catch up on Slack and have messages written for you to approve, without opening the app.',
+      privacy: 'Qorqbot acts in your workspace as you. Ordubashy creates the keys while connecting; they are kept in a private file on this computer. Only direct messages and mentions wake Ordubashy; other messages are read only when he looks for them. Messages that arrive while Qorqbot is not running are not picked up.'},
     // A Qorqbot extension: the owner signs in with their own OpenRouter account (or pastes a key) and Chat gets voice input.
     openrouter: {name: 'OpenRouter', does: 'Speak your Chat messages instead of typing them. Press the microphone in Chat, or Ctrl+Shift+Space, talk, and your words appear in the message box for you to check and send.',
       why: 'Talking is faster than typing for long instructions. One OpenRouter account covers it, with no separate speech service to set up.',
@@ -25,7 +38,8 @@ const connectorsModel = (() => {
     connected: {label: 'Connected', tone: 'ok'}, unknown: {label: 'Unknown', tone: 'idle'},
     not_installed: {label: 'Not installed', tone: 'idle'}, not_set_up: {label: 'Not set up', tone: 'idle'},
     linking: {label: 'Linking', tone: 'warn'}, finishing: {label: 'Finishing', tone: 'warn'},
-    failed: {label: 'Needs attention', tone: 'warn'}, unsupported: {label: 'Not available', tone: 'idle'},
+    failed: {label: 'Needs attention', tone: 'warn'}, needs_attention: {label: 'Needs attention', tone: 'warn'},
+    setting_up: {label: 'Setting up', tone: 'warn'}, unsupported: {label: 'Not available', tone: 'idle'},
   };
   // What the WhatsApp card shows beside its code while linking.
   const LINK_STEPS = ['On your phone, open WhatsApp.', 'Go to Settings, then Linked devices, then Link a device.', 'Point your phone at this code.'];
@@ -42,6 +56,15 @@ const connectorsModel = (() => {
       if (item.status === 'connected' && item.send_ready === false) return {kind: 'wa-link', label: 'Finish setup', quiet: true};
       return {kind: 'none'};
     }
+    if (item.id === 'slack') {
+      // No connect button: Ordubashy sets Slack up. A connection that needs attention can still be removed here.
+      return ['connected', 'needs_attention'].includes(item.status) ? {kind: 'slack-disconnect', label: 'Disconnect', quiet: true} : {kind: 'none'};
+    }
+    if (item.id === 'google') {
+      // No connect button: Ordubashy sets Google up. A connection that needs attention, or a set-up under way, can be ended here.
+      if (item.status === 'setting_up') return {kind: 'google-disconnect', label: 'Cancel set-up', quiet: true};
+      return ['connected', 'needs_attention'].includes(item.status) ? {kind: 'google-disconnect', label: 'Disconnect', quiet: true} : {kind: 'none'};
+    }
     if (item.id === 'openrouter') {
       if (item.status === 'connected') return {kind: 'key', label: 'Change key', quiet: true};
       return item.status === 'not_set_up' ? {kind: 'connect', label: 'Connect', key: 'Paste a key'} : {kind: 'none'};
@@ -52,11 +75,24 @@ const connectorsModel = (() => {
   function note(item) {
     const text = noteText(item);
     if (!text) return null;
-    return {text, tone: ['not_installed', 'unsupported', 'finishing'].includes(item.status) ? 'info' : 'warn'};
+    return {text, tone: ['not_installed', 'unsupported', 'finishing'].includes(item.status) || (['google', 'slack'].includes(item.id) && item.status !== 'needs_attention') ? 'info' : 'warn'};
   }
   function noteText(item) {
+    if (item.id === 'google') {
+      if (item.status === 'not_installed') return 'Comes with the Google extension, which isn’t part of this Qorqbot.';
+      if (item.status === 'not_set_up') return 'Ask Ordubashy in Chat to connect it, for example “connect my Gmail”.';
+      if (item.status === 'setting_up') return 'Ordubashy is setting Google up. Google may ask you to sign in in the live browser view; Ordubashy never types your password.';
+      if (item.status === 'connected') return item.email ? `Connected as ${item.email}.` : 'Connected.';
+      if (item.status === 'needs_attention') return 'Google needs attention. Ask Ordubashy in Chat to connect it again, or disconnect it here.';
+    }
     if (item.id === 'openrouter' && item.status === 'not_installed') return 'Comes with the OpenRouter extension, which isn’t part of this Qorqbot yet.';
     if (item.id === 'openrouter' && item.status === 'not_set_up') return 'Connect your OpenRouter account to turn on voice input.';
+    if (item.id === 'slack') {
+      if (item.status === 'not_installed') return 'Comes with the Slack extension, which isn’t part of this Qorqbot.';
+      if (item.status === 'connected') return item.workspace && item.user ? `Connected to ${item.workspace} as ${item.user}.` : 'Connected.';
+      if (item.status === 'needs_attention') return 'Slack needs attention. Ask Ordubashy in Chat to reconnect it, or disconnect it here.';
+      if (item.status === 'not_set_up') return 'Ask Ordubashy in Chat to connect it, for example “connect my Slack”.';
+    }
     if (item.id === 'whatsapp') {
       if (item.status === 'not_installed') return 'Comes with the WhatsApp extension, which isn’t part of this Qorqbot.';
       if (item.status === 'unsupported') return 'WhatsApp can’t be linked on this computer yet.';
@@ -226,8 +262,9 @@ const connectorsPanel = (() => {
       const retry = root.querySelector('[data-cx-browser-retry]');
       if (!browserView) return;
       const ready = browserView.ready;
-      // Qorqbot downloads its own Chrome. Until it is there (and no Chrome is installed) the card says what the download
-      // is doing; "Chrome needed" is left for a computer where Qorqbot's own Chrome cannot be used.
+      // The agents' browser runs on the installed Google Chrome; without it the card says "Chrome needed" (the server's text
+      // says Qorqbot carries on by itself once it is installed). "Downloading" is only for a browser that already runs on
+      // Qorqbot's own build while that build is fetched again.
       const ownChrome = browserView.managed_chrome || {};
       const downloading = chromeDownloading();
       status.textContent = ready ? 'Ready' : !browserView.tool_installed ? 'Tool missing' :
@@ -236,7 +273,7 @@ const connectorsPanel = (() => {
       const agents = browserView.agents || [];
       detail.textContent = ready ? `Ready for ${agents.map(agent => agent.name).join(', ')}.` :
         !browserView.tool_installed ? 'The tool agents use to control their browser isn’t installed. Quit and reopen Qorqbot to install it again.' :
-        !browserView.chrome_installed ? ownChrome.explanation || 'Agents need Google Chrome to browse, and it isn’t installed on this computer. Install it from google.com/chrome, then press Retry setup.' :
+        !browserView.chrome_installed ? ownChrome.explanation || 'Qorqbot needs Google Chrome so your agents can work on the web, and it isn’t installed on this computer. Install it from google.com/chrome. Qorqbot carries on by itself once it is installed.' :
         browserView.explanation || 'Preparing the agent browser…';
       retry.hidden = ready || !browserView.tool_installed;
       retry.disabled = downloading || (!browserView.chrome_installed && !ownChrome.state);
@@ -253,8 +290,11 @@ const connectorsPanel = (() => {
       } finally {
         if (live()) button.disabled = false;
         clearTimeout(browserTimer);
-        // A download takes minutes on a slow connection, so the card keeps checking for as long as it runs.
-        if (live() && !browserView?.ready && (chromeDownloading() || browserChecks++ < 12))
+        // The card keeps checking while Chrome is awaited (the owner installing Google Chrome, or a download that takes
+        // minutes on a slow connection), and for a minute after it is there, while the browser sets itself up.
+        const awaited = !!browserView && !browserView.chrome_installed;
+        if (awaited) browserChecks = 0;
+        if (live() && !browserView?.ready && (awaited || browserChecks++ < 12))
           browserTimer = setTimeout(() => loadBrowser(), 5000);
       }
     }
@@ -397,8 +437,20 @@ const connectorsPanel = (() => {
       if (!button) return;
       const item = view?.connectors.find(entry => entry.id === button.dataset.cxId);
       if (!item) return;
+      if (button.dataset.cxAction === 'google-disconnect') {
+        button.disabled = true;
+        try { await post('/root/extensions/google/setup', {action: 'disconnect'}); error(''); await load(); }
+        catch (failure) { if (live()) { error(failure.message || 'Google could not be disconnected.'); button.disabled = false; } }
+        return;
+      }
       if (button.dataset.cxAction === 'wa-link') { await whatsapp(button, 'link'); return; }
       if (button.dataset.cxAction === 'wa-cancel') { await whatsapp(button, 'cancel'); return; }
+      if (button.dataset.cxAction === 'slack-disconnect') {
+        button.disabled = true;
+        try { await post('/root/extensions/slack/setup', {action: 'disconnect'}); error(''); await load(); }
+        catch (failure) { if (live()) { error(failure.message || 'Slack could not be disconnected.'); button.disabled = false; } }
+        return;
+      }
       if (button.dataset.cxAction === 'key') {
         const form = root.querySelector(`[data-cx-key="${item.id}"]`);
         form.hidden = !form.hidden;

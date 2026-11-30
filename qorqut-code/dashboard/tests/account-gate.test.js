@@ -15,6 +15,23 @@ test('nothing is announced without a newer release', () => {
   assert.strictEqual(gate.updateMessage(null), null);
 });
 
+test('a newer release is an ordinary pop-up, shown once per page and not again after Later', () => {
+  const notes = [], store = new Map(), opened = [];
+  global.notify = n => notes.push(n);
+  global.sessionStorage = {getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v)};
+  global.window = {open: (...args) => opened.push(args)};
+  try {
+    const release = {update: {version: '9.9.1', url: 'https://qorqbot.com/downloads/'}};
+    gate.paintUpdate(release); gate.paintUpdate(release);
+    assert.strictEqual(notes.length, 1);
+    assert.strictEqual(notes[0].text, 'Qorqbot 9.9.1 is available.');
+    assert.deepStrictEqual(notes[0].actions.map(a => a.label), ['Later', 'Download']);
+    notes[0].actions[1].run();
+    assert.deepStrictEqual(opened, [['https://qorqbot.com/downloads/', '_blank', 'noopener,noreferrer']]);
+    assert.strictEqual(store.get('qorqbot:update-notice-dismissed'), '9.9.1');
+  } finally { delete global.notify; delete global.sessionStorage; delete global.window; }
+});
+
 test('the license and privacy links point at the website pages', () => {
   assert.strictEqual(gate.LICENSE_URL, 'https://qorqbot.com/license/');
   assert.strictEqual(gate.PRIVACY_URL, 'https://qorqbot.com/privacy/');
@@ -60,7 +77,7 @@ test('an older reply without a license object shows nothing', () => {
 
 test('the sign-in screen blocks the page behind it and reports a resent code as a status, not an error', () => {
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../js/account-gate.js'), 'utf8');
-  assert.match(source, /blocked = \[\.\.\.document\.body\.children\]\.filter\(el => el !== root && !el\.inert\)/);
+  assert.match(source, /blocked = \[\.\.\.document\.body\.children\]\.filter\(el => el !== root && !el\.inert && el\.className !== 'setup-notices'\)/);
   assert.match(source, /blocked\.forEach\(el => \{ el\.inert = false; \}\)/);
   assert.match(source, /<p class="account-gate-note" data-account-note role="status">/);
   assert.match(source, /showNote\(section, 'A new code is on its way\.'\)/);

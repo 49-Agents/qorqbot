@@ -78,7 +78,7 @@ jobs:
           python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context \
-            './qorqut-code/app[service]'
+            ./services/email-engine './qorqut-code/app[service]'
       - name: Run application and release-tool unit tests
         run: |
           python -I -B -m unittest discover -s qorqut-code/app/tests --durations 30

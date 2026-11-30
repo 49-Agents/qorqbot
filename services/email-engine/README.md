@@ -7,11 +7,15 @@ plugin. Agent procedures live in the separate email-management and Paper
 (email-outreach) repositories; Qorqut owns assignments and approvals.
 
 
-In Qorqut v1.32 this service is the optional transport and send ledger of the separate `qorqut-fastmail` package. Qorqut
-core neither starts, packages nor configures it. The ordinary owner-account path (`/fastmail`, authenticated with the
-distinct administration token) needs **no project-mailbox registration**: `EMAIL_MAILBOXES_FILE` may be omitted or an
-empty array, in which case the project-folder sync loop is idle and `/mailboxes` lists nothing. Project mailboxes,
-shared senders and managed Outreach routes remain optional engine features.
+Qorqbot installs, starts and stops this service itself in every installation (as a child process on a loopback port,
+under a fresh administration token each start), and it also runs on its own as before: the live installation keeps using an
+external engine for Fastmail through the `qorqut-fastmail` package. **Fastmail is optional.** Without `FASTMAIL_API_TOKEN` the
+engine starts with no Fastmail account and every project-mail feature that needs Fastmail (mailboxes, sends, history,
+Outlook, integrations, `/fastmail`) answers a fixed `fastmail_not_configured` error. Gmail accounts are handed to the engine at
+run time and held in memory only (see [accounts and arrivals](#accounts-and-arrivals)). The ordinary owner-account path
+(`/fastmail`, authenticated with the distinct administration token) needs **no project-mailbox registration**:
+`EMAIL_MAILBOXES_FILE` may be omitted or an empty array, in which case the project-folder sync loop is idle and `/mailboxes`
+lists nothing. Project mailboxes, shared senders and managed Outreach routes remain optional engine features.
 
 ```text
 Claude agents / owner dashboard
@@ -94,16 +98,31 @@ project inbox access. See the [archive format and limits](docs/HISTORY.md).
 
 ## Deliberately Small
 
-One project mail provider, an optional bounded Outlook adapter, one polling
-service, a durable SQLite ledger and its own reconciliation loop.
-No campaign automation, agent waking, forwarding classifier, generic provider
-proxy, webhook infrastructure, account administration API or plugin execution
-framework. Body format is plain text; attachments are limited to ten files and
+One optional Fastmail provider, any number of Gmail accounts, an optional bounded Outlook adapter, one polling
+service, one new-mail loop, a durable SQLite ledger and its own reconciliation loop.
+The engine wakes no agent: it only records new-mail arrivals (sender, subject and ids, never a body) that Qorqbot reads and
+decides what to do with.
+No campaign automation, forwarding classifier, generic provider
+proxy, webhook infrastructure or plugin execution framework; the account routes hand over and forget credentials only. Body format is plain text; attachments are limited to ten files and
 20 MiB combined, and outgoing messages to fifty unique recipients.
 
 Useful later simplifications: remove unused provider wrappers when live testing
 identifies them; centralize the few duplicated wire limits only if they drift.
 Do not weaken approval snapshots or uncertain-send handling to shorten code.
+
+### Accounts and arrivals
+
+The engine serves several mail accounts through one surface. `GET /accounts` lists them (`account_id`, `kind`, `address`,
+`state` of `ready`, `reconnect_required` or `unreachable`). The Fastmail account from the environment appears as
+`fastmail` (kind `fastmail`); a Gmail account is put there by Qorqbot with `PUT /accounts/{account_id}` and is forgotten with
+`DELETE`. Its credentials stay in engine memory: never in SQLite, a log line, an error text or a response, and Qorqbot hands
+them over again after every engine start. `GET|POST /accounts/{account_id}/{path}` is exactly the `/fastmail/{path}` surface bound
+to that account; a receipt in the account ledger is served only through its own account's route.
+
+One loop asks every account for inbox mail that arrived since that account's cursor every `EMAIL_ARRIVAL_SECONDS` (default 600,
+minimum 60) and records sender, subject and ids in the `arrivals` table. `GET /arrivals?after=<seq>&limit=<1..200>` returns
+them oldest first with the highest sequence number issued. A new account's first pass only stores its position. Rows older than
+14 days are pruned. Details and the HTTP contract are in [configuration](docs/CONFIGURATION.md#accounts-and-arrivals).
 
 ### Managed outreach routes
 

@@ -25,9 +25,7 @@ manifest contains no local repository paths: commit/tree IDs identify the input
 history, while recomputed snapshot digests identify the selected runtime bytes.
 
 The default selection contains host, Operations, Context, dashboard, Agentic,
-roles, document history and provider-neutral Email Management. Google Calendar
-remains under the host's `extensions/google-calendar` directory. Selecting its
-source does not configure an account or activate a provider. treg is a built-in
+roles, document history and provider-neutral Email Management. treg is a built-in
 extension folder under the host's `extensions/treg`; the registry finds it at
 every start, and it contacts nothing until the owner types the key on its
 Connections card, or Ordubashy hands it in with `extensions_setup` (action
@@ -37,7 +35,13 @@ every installation, and it contacts nothing until the owner connects their own
 OpenRouter account in the dashboard. The WhatsApp connector is under
 `extensions/whatsapp` without its Go source and build tools; its wheel carries the
 compiled helper, the launcher selects it for every installation, and it contacts
-nothing until the owner sets it up. Fastmail, Telegram, email engine, Paper, content
+nothing until the owner sets it up. The Google connection is under the host's
+`extensions/google` directory in the same way (Gmail under the built-in email engine, and Google Calendar); the
+launcher selects it for every installation, and it contacts nothing until the owner sets up
+their own Google key. The Slack connector is under `extensions/slack` in the same way, with no helper
+program; the launcher selects it for every installation, and it contacts nothing until Ordubashy connects the owner's
+workspace. The email engine (`services/email-engine`, run by
+the service as a child process) is core content. Fastmail, Telegram, Paper, content
 and Cloudflare components are excluded. Host-owned `extensions/fastmail` and
 `extensions/telegram` directories are also excluded, so an ordinary-directory
 source repository can contain optional installation packages.

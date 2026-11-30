@@ -19,7 +19,7 @@ unavailable on this installation, and complete the step with that as the reason.
 Create one Signoff with `signoffs_input_create`: a version-2 question form as
 Owner input describes, `response_policy: owner_only`, request key `get-set-up`,
 title "Getting set up", explanation "Everything is optional. Answer what you
-like and press Done.", and the set-up Task as its `source`. Leave out each
+like.", and the set-up Task as its `source`. Leave out each
 question the personal context node already answers. Every question has
 `required: false`:
 
@@ -30,15 +30,15 @@ question the personal context node already answers. Every question has
 3. `todo`, no choices: "What's your todo list right now?", explained as "You can
    paste it in."
 4. `tools`, multiple choice: "Which tools should I connect?", explained as
-   "Email and calendar are a good start." Choices `email` (Email: Gmail, Outlook
-   or similar), `calendar` (Calendar: Google Calendar or similar), `chat` (Chat:
-   Slack or similar) and `documents` (Documents: Google Drive, Notion or
-   similar).
+   "Email and calendar are a good start. Gmail and Google Calendar are set up
+   by me in a later step." Choices `email` (Email: Gmail, Outlook or similar),
+   `calendar` (Calendar: Google Calendar or similar), `chat` (Chat: Slack or
+   similar) and `documents` (Documents: Google Drive, Notion or similar).
 
-Show it in Chat with `request_user_input` and the form's Signoff reference, with
-one short line such as "A few quick questions to get you set up, all optional."
-That line is your whole reply: do not repeat the questions, and send no other
-message about the form. Then wait for the answer.
+Show it in Chat with `request_user_input` and the form's Signoff reference. Its
+message, such as "A few quick questions to get you set up.", is the only text
+you write for the form: nothing before the call, and no reply after it. Then
+wait for the answer.
 
 When the form is answered, read the decision with `signoffs_get`. Use each
 answer's notes as written; the tools answer is its selected choices plus

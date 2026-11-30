@@ -15,9 +15,9 @@ instead of stored concern links.
 
 `owner_conversation_related` is an independent owner-only read with `offset`/`limit` pagination. It projects stored concerns links in either direction, direct child tasks, action evidence links, signoffs targeting the task, and references attached to the record's Focus cards. Every candidate uses the existing source's read authorization. Repeated links to the same scoped record collapse to one entry; canonical Action IDs also deduplicate bare relationship IDs. Relationships grant no access.
 
-Related records render through the same typed-reference components as main Ordubashy Chat: task chips with an Open action, existing inline signoff cards, and ordinary reference links for other records. These are visual entries, never inserted conversation messages, never included in unread/message counts, and never used to sort the directory. Related pagination is independent of older messages. References on real messages stay attached to those messages; related and message-referenced signoffs deduplicate by scoped identity.
+Related records render through the same typed-reference components as main Ordubashy Chat: task chips with an Open action, Signoff rows that open Focus, and ordinary reference links for other records. These are visual entries, never inserted conversation messages, never included in unread/message counts, and never used to sort the directory. Related pagination is independent of older messages. References on real messages stay attached to those messages; related and message-referenced signoffs deduplicate by scoped identity.
 
-WhatsApp/email signoff cards in native chat expose the existing private comment composer while details remain collapsed. Commenting uses the source conversation route and does not approve, reject, or send the external message.
+A Signoff in native chat or a thread is one row (kind icon, title, state, age); its content, editors, comments and decisions are in Focus, which the row opens.
 
 Focused coverage: `app/tests/test_thread_views.py`, dashboard `tests/test_threads_browser.js`, and `tests/test_chat_references_browser.js`, using synthetic databases and local fixture HTTP servers only.
 
@@ -47,7 +47,7 @@ An open question for the owner is a question Signoff (`signoffs_input_create` wi
 
 ## Shared Chat presentation
 
-Main Chat, Threads and Focus task conversations use the same message/reference/composer components. `sgChatMount` mounts the existing verified signoff view, including full WhatsApp/email content, decisions and private comments. A signoff shown inside its own thread omits its nested conversation so that its channel has one composer. Other related signoffs retain their own correctly scoped comments. The custom thread-preview renderer, its fetching layer and message-style overrides have been removed.
+Main Chat, Threads and Focus task conversations use the same message/reference/composer components. `sgChatMount` mounts one Signoff row that opens the Signoff in Focus; WhatsApp/email content, decisions and comments are read and made there. The custom thread-preview renderer, its fetching layer and message-style overrides have been removed.
 
 Threads and Focus use one title/Details/close header. Details opens the existing record reader over the thread and preserves selection and drafts. Focus-specific context is in a collapsed disclosure; it no longer reserves a fixed share of chat height. The right-side Threads list remains a compact navigation list.
 

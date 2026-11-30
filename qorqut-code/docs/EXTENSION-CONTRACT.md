@@ -559,7 +559,7 @@ files hold, it reports a problem and never fails.
 | Piece | State on `dev` |
 | --- | --- |
 | Code loaded at start through the `Extension` declaration | Exists |
-| Built-in and dormant, set up by asking Ordubashy | Exists: for WhatsApp, written for it alone, and for treg under this contract |
+| Built-in and dormant, set up by asking Ordubashy | Exists: for WhatsApp and Slack, each written for it alone, and for treg under this contract |
 | Installer for a stopped installation (adds code, tables and the plugin text) | Exists; accepts two extensions by name, terminal only |
 | Removing an extension | Exists for a downloadable extension under this contract. Not for today's extensions |
 | App update on an installation with a downloaded extension | Goes ahead for an extension under this contract: one that no longer fits shows as `unsupported` and keeps its folder and data. Still refused for the two of today's extensions that are installed from a bundle file |
@@ -595,6 +595,7 @@ Bringing these under the contract is a separate job.
 | OpenRouter | The key can be set by Ordubashy through Global Settings, where agents can read it. It keeps its own copy of the key-saving code |
 | OpenRouter, Google Calendar | No plugin part: agents learn them from tool descriptions alone |
 | WhatsApp | Its own set-up tool, card code and launcher step. Reading goes through a tool server attached to Ordubashy |
+| Slack | Its own set-up tool (`slack_setup`), card code and launcher step; Ordubashy does the whole set-up in the agent browser. Reading and sending are its own operations on the central tool server; only direct messages and mentions wake Ordubashy |
 | Telegram | Set up from a terminal. Its skill ships, and no default role selects it |
 | Fastmail, Telegram | Installed from a terminal with a bundle file |
 | All public ones but treg | The folders are in the main repository, under `qorqut-code/extensions/<id>` and, for Fastmail, `extensions/qorqut-fastmail`; there is no extensions repository. The code package sits directly in the folder, not under `code/`. Their tests are in `qorqut-code/app/tests/` |

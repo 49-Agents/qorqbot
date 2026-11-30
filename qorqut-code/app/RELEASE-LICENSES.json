@@ -57,6 +57,20 @@
       "first_public_distribution_date": "2026-11-25",
       "date_timezone": "America/La_Paz",
       "commercial_license": "https://qorqbot.com/commercial-license/"
+    },
+    {
+      "version": "1.6.4",
+      "license": "PolyForm-Noncommercial-1.0.0",
+      "first_public_distribution_date": "2026-11-29",
+      "date_timezone": "America/La_Paz",
+      "commercial_license": "https://qorqbot.com/commercial-license/"
+    },
+    {
+      "version": "1.6.5",
+      "license": "PolyForm-Noncommercial-1.0.0",
+      "first_public_distribution_date": "2026-11-29",
+      "date_timezone": "America/La_Paz",
+      "commercial_license": "https://qorqbot.com/commercial-license/"
     }
   ]
 }

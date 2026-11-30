@@ -305,12 +305,18 @@ details[open] summary { color: var(--fg); }
 .reply-toast .toast-actions { flex: 0 0 100%; min-width: 0; }
 .reply-toast .toast-actions .sg { padding: 0; }
 .reply-toast .toast-actions .sg-actions { margin-top: 10px; }
-.reply-toast .reply-name { display: block; font-size: 12px; font-weight: 600; line-height: 18px; color: var(--fg); }
+/* Every pop-up: one line of heading and one grey line under it, each cut with … (the heading's full text is its tooltip). */
+.reply-toast .reply-name { display: block; font-size: 12px; font-weight: 600; line-height: 18px; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .reply-toast .reply-preview { display: block; font-size: 13px; font-weight: 400; line-height: 20px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Reminders and every other note use the same card (core.js notePump): the icon takes the note's colour (an error is red), and a
    note's text may run to three lines, where a reply's preview keeps to one. */
 .toast.reply-toast .reply-icon { align-items: center; justify-content: center; color: var(--c, #eee); }
-.plain-toast .reply-name { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+/* A reminder is the compact card: a smaller bell, tighter padding, its text on one line (the full text is in the
+   card's label and opens on click) and the snooze row close under it. Its close button, like every pop-up's, is centred in its own column on the right. */
+.toasts .toast.reply-toast.reminder-toast { gap: 9px; padding: 9px 40px 9px 12px; border-radius: 12px; }
+.reminder-toast .reply-icon, .reminder-toast .reply-icon svg { width: 18px; height: 18px; }
+.reminder-toast .reply-preview { font-size: 12px; line-height: 17px; }
+.reminder-toast .toast-actions .sg-actions { margin-top: 4px; }
 @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
 
 /* ============================================================ modal */

@@ -46,7 +46,7 @@ from qorqut_operations.storage.files import FileApplier
 # further named writers (``Runtime.extension_writers``) and required while the extension is selected; an absent
 # extension adds no required writer.
 RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "terminal_control", "broadcast_dispatcher", "changes",
-                    "context", "history")
+                    "context", "history", "mail_arrivals")
 RECOVERY_REQUIRED = RECOVERY_WRITERS
 # How often the backend pass looks for workers whose sessions cannot take input.
 UNREACHABLE_PASS_SECONDS = 60.0
@@ -96,6 +96,10 @@ class Runtime:
     activity: object = None
     broadcasts: object = None
     broadcast_dispatcher: object = None
+    # The built-in email engine (a child process) and the writer of its new-mail notes; attached by service composition
+    # (``qorqut.mail_engine.compose``), absent from a narrow test composition.
+    mail_engine: object = None
+    mail_arrivals: object = None
     terminal_control: object = None
     managed_launch: object = None  # Prepares and launches managed sessions; installed once by service composition.
     terminals: object = None  # The assembled TerminalService (every entry point refuses in managed mode); installed once likewise.
@@ -325,6 +329,12 @@ class Runtime:
                  timeout=35, required=True, running=thread_running("thread")),
             step("broadcast_dispatcher", self.broadcast_dispatcher, lambda x: x.start(), stop_with_timeout,
                  "no broadcast dispatcher", running=thread_running("thread")),
+            # The email engine child and the note writer that reads its arrivals. Both start without waiting for anything: the
+            # supervisor's thread starts the child, the writer's thread asks the engine a minute later.
+            step("mail_engine", self.mail_engine, lambda x: x.start(), stop_with_timeout, "the mail engine is not composed",
+                 timeout=15, running=lambda x: x.running()),
+            step("mail_arrivals", self.mail_arrivals, lambda x: x.start(), stop_with_timeout, "the mail arrivals writer is not composed",
+                 running=lambda x: x.running()),
             # Retain the old ordering boundaries for installed extensions. These
             # absent steps neither install nor start a sandbox or preview host.
             step("sandbox", None, absent="project sandbox is not installed"),
@@ -348,7 +358,7 @@ class Runtime:
                  recovery="caller", running=lambda x: bool(x.running)))
         # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
         stop_order = ("recovery_admin", "maintenance_capture", "context", "history", "inbox_nudges",
-                      "native_chat", "terminal_control", "broadcast_dispatcher", "activity", "changes",
+                      "native_chat", "terminal_control", "broadcast_dispatcher", "mail_arrivals", "mail_engine", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
         # recovery writer: it drains and resumes through the same stop adapter and start the lifetime uses.
@@ -583,7 +593,10 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         domains.tasks.record_types = HostRecordTypes(extension_registry)
 
     from qorqut.inbox.service import InboxService
-    inbox = InboxService(application, domains, resolver=resolver, sources=selection.sources).register()
+    # The new-mail notes come from the host's own email engine, so their source is the host's, joined to the selection's.
+    from qorqut.mail_engine.arrivals import source_handler as mail_arrivals_handler
+    inbox = InboxService(application, domains, resolver=resolver,
+                         sources=selection.sources.joined(mail_arrivals_handler())).register()
     delegation_operations.inbox = inbox
     from qorqut.management import ManagementService
     management = ManagementService(application, inbox=inbox).register()
@@ -691,7 +704,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     attach_agentic_inbox(runtime, agentic_layer, inbox)
     inbox.delivery = lambda agent_id: delivery_view(runtime.inbox_nudges, agent_id)
     from qorqut.calendar.operations import CalendarOperations
-    runtime.calendar = CalendarOperations(runtime, providers=selection.calendar_providers).register()
+    runtime.calendar = CalendarOperations(
+        runtime, providers=selection.calendar_providers, connections=selection.calendar_connections).register()
 
     from .local import LocalFiles
     from qorqut.inbox.focus import FocusService

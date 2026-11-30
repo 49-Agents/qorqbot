@@ -26,18 +26,44 @@ class ConnectorsTest(unittest.TestCase):
 
     def test_view_lists_the_extensions_with_their_statuses(self):
         result = connectors.view(self.runtime, environ=self.environ)
-        self.assertEqual([item["id"] for item in result["connectors"]], ["openrouter", "whatsapp"])
+        self.assertEqual([item["id"] for item in result["connectors"]],
+                         ["openrouter", "whatsapp", "google", "slack"])
         status = {item["id"]: item["status"] for item in result["connectors"]}
         self.assertEqual(status["openrouter"], "not_installed")
         self.assertEqual(status["whatsapp"], "not_installed")
+        self.assertEqual(status["google"], "not_installed")
+        self.assertEqual(status["slack"], "not_installed")
         self.assertEqual(set(result), {"connectors", "platform"})
 
     def test_only_qorqbot_extensions_are_listed(self):
         items = connectors.view(self.runtime, environ=self.environ)["connectors"]
         self.assertEqual({item["kind"] for item in items}, {"extension"})
         ids = [item["id"] for item in items]
-        for hidden in ("browser", "chrome", "playwright", "gmail", "google_calendar", "google_drive", "notion", "slack"):
+        for hidden in ("browser", "chrome", "playwright", "gmail", "google_calendar", "google_drive", "notion"):
             self.assertNotIn(hidden, ids)
+
+    def test_google_reports_the_extensions_own_setup_state(self):
+        google = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
+                              if item["id"] == "google")
+        self.assertEqual(google(), {"id": "google", "kind": "extension", "clients": ["claude-code", "codex"], "status": "not_installed"})
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="google", setup=None),))
+        self.assertEqual(google()["status"], "not_installed")
+        views = iter([{"state": "not_set_up"}, {"state": "approved"}, {"state": "waiting_for_google"},
+                      {"state": "connected", "email": "owner@example.com", "connected_at": "2026-11-29T10:00:00Z", "problem": "x"},
+                      {"state": "needs_attention", "email": "owner@example.com"}, {"state": "something_new"}])
+        setup = SimpleNamespace(status=lambda: next(views))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="google", setup=setup),))
+        self.assertEqual(google()["status"], "not_set_up")
+        self.assertEqual([google()["status"], google()["status"]], ["setting_up", "setting_up"])    # approved, then waiting for Google
+        connected = google()
+        self.assertEqual({key: connected.get(key) for key in ("status", "email")}, {"status": "connected", "email": "owner@example.com"})
+        self.assertEqual(set(connected) - {"id", "kind", "clients"}, {"status", "email"})            # nothing else of the set-up leaves
+        attention = google()
+        self.assertEqual((attention["status"], attention["email"]), ("needs_attention", "owner@example.com"))
+        self.assertEqual(google()["status"], "needs_attention")                                      # a state it does not know
+        broken = SimpleNamespace(status=lambda: (_ for _ in ()).throw(OSError("unreadable")))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="google", setup=broken),))
+        self.assertEqual(google()["status"], "needs_attention")
 
     def test_the_view_never_runs_a_program(self):
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("no program may run")), \
@@ -60,6 +86,28 @@ class ConnectorsTest(unittest.TestCase):
                                         "status": "not_set_up"})
         extension.status = lambda: "connected"
         self.assertEqual(openrouter()["status"], "connected")
+
+    def test_slack_reports_the_extensions_own_setup_state(self):
+        slack = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
+                             if item["id"] == "slack")
+        self.assertEqual(slack(), {"id": "slack", "kind": "extension", "clients": ["claude-code", "codex"], "status": "not_installed"})
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=None),))
+        self.assertEqual(slack()["status"], "not_installed")
+        views = iter([{"state": "not_set_up"},
+                      {"state": "connected", "workspace": "Acme", "user": "Ana", "connected_at": "2026-11-29T10:00:00Z",
+                       "listener": {"connected": True, "last_error": None}},
+                      {"state": "needs_attention", "workspace": "Acme", "user": "Ana"}])
+        setup = SimpleNamespace(status=lambda: next(views))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=setup),))
+        self.assertEqual(slack()["status"], "not_set_up")
+        connected = slack()
+        self.assertEqual({key: connected.get(key) for key in ("status", "workspace", "user")}, {"status": "connected", "workspace": "Acme", "user": "Ana"})
+        self.assertNotIn("connected_at", connected)
+        attention = slack()
+        self.assertEqual((attention["status"], "workspace" in attention, "user" in attention), ("needs_attention", False, False))
+        broken = SimpleNamespace(status=lambda: (_ for _ in ()).throw(OSError("unreadable")))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=broken),))
+        self.assertEqual(slack()["status"], "needs_attention")
 
     def test_whatsapp_without_extension_is_not_installed_on_every_platform(self):
         self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "not_installed"})

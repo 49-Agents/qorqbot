@@ -12,13 +12,11 @@ not need Homebrew or Apple's developer tools. Setting `QORQUT_PYTHON` still
 selects another Python 3.12 for the launcher itself.
 Qorqbot downloads Claude Code and Codex itself; you sign in to your own account
 from the dashboard, in your browser.
-Agents' web browsing needs no installed Chrome. Once the app runs, Qorqbot
-downloads its own Chrome (a pinned Chrome for Testing build, about 200 MB) in the
-background, checks it against its pinned checksum, and uses it for new agent
-browsers after it has started once on this Mac. Until then, or if it cannot start
-here, an installed `/Applications/Google Chrome.app` is used. An existing agent
-browser keeps the Chrome it was created with. An explicit
-`QORQUT_CHROME_EXECUTABLE` overrides both, and Qorqbot then downloads no Chrome;
+Agents' web browsing needs Google Chrome in `/Applications/Google Chrome.app`.
+Without it the dashboard says Qorqbot needs Google Chrome, with a Get Chrome
+link, and the agents' browser is set up by itself once it is installed. An
+existing agent browser keeps the Chrome it was created with. An explicit
+`QORQUT_CHROME_EXECUTABLE` overrides this;
 `QORQUT_AGENT_BROWSER_EXECUTABLE` replaces the shipped browser tool. Browser
 sandboxing remains enabled.
 
@@ -34,8 +32,7 @@ cd qorqbot
 Your browser opens the printed localhost address (`--no-open` skips that;
 `--port` picks another port and later starts reuse it). First launch checks the
 shipped programs against the package's checksums and creates your records; it
-builds nothing, and downloads only Qorqbot's own Chrome (above), in the
-background after the app starts. The shipped programs come before your own on the
+builds nothing and downloads no Chrome. The shipped programs come before your own on the
 PATH Qorqbot and its agents use.
 Application files are in `runtime/`; records/work are in `instance/operations/`.
 Keep the initialized folder at the same path. Roughly 50 bytes or fewer is
@@ -133,11 +130,22 @@ and agent-browser, so the app needs nothing installed on the Mac.
   server, open the app and server logs, and reveal the install folder.
   **Help > How Qorqbot Works** explains all of this, including removal.
 - A newer app offers to update the installed folder through its own
-  `./qorqbot update` with the bundled archive and checksum.
+  `./qorqbot update` with the bundled archive and checksum. When the bundled
+  version stores records in a different format (or is built for another Mac
+  type), it offers only **Keep Using** the installed version or **Set Up Fresh**:
+  setting up fresh moves the current folder aside unchanged, and records, agents
+  and settings do not carry over.
 - A failure is shown in the window with its details and Try Again, Copy
   Details and Show Log actions. The log is shown only then.
 - Links to the dashboard's own pages open new app windows; other links open in
   the default browser. **View > Open in Browser** shows the dashboard there.
+- Only the dashboard gets web permissions (notifications, clipboard), and of
+  media only the microphone, for voice input; never the camera or the screen. The
+  signed app carries the `com.apple.security.device.audio-input` entitlement and
+  a microphone purpose string: macOS asks once, and a refusal is changed in
+  **System Settings > Privacy & Security > Microphone**. Without the entitlement
+  a hardened-runtime app gets a silent microphone and no prompt (Qorqbot
+  1.6.0 and 1.6.1, the first signed releases).
 - The app log is `~/Qorqbot/launcher.log`; the server log stays in
   `instance/logs/application.log`.
 

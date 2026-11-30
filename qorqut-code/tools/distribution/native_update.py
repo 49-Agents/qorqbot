@@ -187,9 +187,12 @@ def main(argv=None):
             # The old treg factory is accepted here on purpose: an installation that still selects it is carried over by
             # the new launcher's first start, which takes it out of this list.
             bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
-                       launcher.WHATSAPP_FACTORY}
+                       launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY}
             if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
-                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports core, the bundled calendar provider, the treg extension or the entry an installation made before it, the bundled OpenRouter extension and the bundled WhatsApp connector')
+                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports '
+                                 'core, the bundled calendar provider, the treg extension or the entry an installation '
+                                 'made before it, the bundled OpenRouter extension, the bundled WhatsApp connector, '
+                                 'the bundled Google connection and the bundled Slack connector')
             stage.mkdir(mode=0o700)
             try:
                 unpack(archive_stream, stage)

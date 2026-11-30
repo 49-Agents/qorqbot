@@ -1,24 +1,65 @@
 # Optional email engine configuration
 
-This separately installed service supplies the Fastmail extension's account API and private integration APIs. A core Qorqbot
-installation neither starts nor configures it. The removed Fleet launcher and persona lease module are not required.
+This service supplies the Fastmail extension's account API, the Gmail accounts Qorqbot hands over, the new-mail records and the
+private integration APIs. Qorqbot starts it in every installation as a child process and supplies these settings itself; an
+installation that keeps using an external engine for Fastmail (the live one) configures it by hand as below. The removed Fleet
+launcher and persona lease module are not required.
 
 Run `python -m engine_email` with a private environment containing these settings. No provider credentials belong in source,
 source exports or distributable packages. The administration, read and send tokens must be distinct and at least 32 ASCII characters.
 
 | Setting | Purpose |
 | --- | --- |
-| `FASTMAIL_API_TOKEN` | JMAP account credential held only by the engine. |
+| `FASTMAIL_API_TOKEN` | JMAP account credential held only by the engine. **Optional**: without it the engine starts with no Fastmail account and project-mail routes answer `fastmail_not_configured`. |
 | `FASTMAIL_ACCOUNT_ID` | Optional account selection; otherwise the primary account is selected and pinned. |
 | `EMAIL_DATABASE` | Absolute path of the durable SQLite ledger. |
 | `EMAIL_READ_TOKEN`, `EMAIL_SEND_TOKEN` | Separate trusted client credentials. |
 | `EMAIL_ADMIN_TOKEN` | Required by the optional Fastmail extension's account API; separate from read/send credentials. |
 | `EMAIL_HOST`, `EMAIL_PORT` | Listen address and port; use a private local binding. |
 | `EMAIL_SYNC_SECONDS` | Poll interval, default 120 seconds, minimum 30. |
+| `EMAIL_ARRIVAL_SECONDS` | Interval of the new-mail pass over every connected account, default 600 seconds, minimum 60. |
+
+`EMAIL_READ_TOKEN`, `EMAIL_SEND_TOKEN` and `EMAIL_DATABASE` stay required even without Fastmail (the read and send tokens guard
+the project-mail routes). `EMAIL_ADMIN_TOKEN` is required to use `/accounts`, `/fastmail` and `/arrivals`. Only one engine may
+run per database file: a second start fails on the lock file `<EMAIL_DATABASE>.lock` (`fcntl.flock` on Unix,
+`msvcrt.locking` on Windows). The Outlook transport is Unix-only and is loaded only when `EMAIL_OUTLOOK_WEB_FILE` is set; the
+engine starts on Windows without it.
 
 Leave `EMAIL_MAILBOXES_FILE` unset for account-only use. There are then no registered project mailboxes, the project-folder
 sync loop is idle and `/mailboxes` is empty; `/fastmail` still serves the owner account through the administration credential.
 The Fastmail extension receives the explicit engine URL and the path of its administration token file.
+
+## Accounts and arrivals
+
+All routes below need the administration token as `Authorization: Bearer <token>` (never a query parameter), exactly like
+`/fastmail`. Errors are fixed words, never request data.
+
+| Route | Meaning |
+| --- | --- |
+| `GET /accounts` | `{"accounts": [{"account_id", "kind": "fastmail"\|"gmail", "address", "state": "ready"\|"reconnect_required"\|"unreachable"}]}`. The Fastmail account, when configured, is listed first as `fastmail`. |
+| `PUT /accounts/{account_id}` | Body `{"kind": "gmail", "address", "client_id", "client_secret", "refresh_token"}`; answers the public record. Idempotent: the same values change nothing, different values replace the account. Credentials are kept in memory only. `400 invalid_account` (never quotes the body), `409 account_id_reserved` (`fastmail` and the pinned Fastmail account id), `413`, `501 gmail_not_available` when the Gmail provider module is missing. A new account's starting position is taken at once so mail that arrives before the next pass is still noted. |
+| `DELETE /accounts/{account_id}` | `{"removed": true\|false}`; also forgets that account's arrival cursor. The Fastmail account cannot be removed (`409`). Arrival rows already recorded stay until the 14-day prune. |
+| `GET\|POST /accounts/{account_id}[/{path}]` | Exactly the `/fastmail/{path}` surface (metadata, folders, identities, messages, threads, attachments, `actions`), served by an account service bound to that account. `404 account_not_found` for an unknown id. The Fastmail account answers to `fastmail` and to its pinned JMAP account id. |
+| `GET /arrivals?after=<seq>&limit=<1..200>` | `{"items": [{"seq", "account_id", "kind", "address", "message_id", "thread_id", "sender", "subject", "received_at"}], "latest"}`, oldest first; `latest` is the highest sequence number ever issued (0 if none) and never moves backwards. Defaults `after=0`, `limit=100`; anything else is `400 invalid_request`. |
+| `/fastmail`, `/fastmail/{path}` | Unchanged: the Fastmail account from the environment, or `409 fastmail_not_configured` when there is none. |
+
+**Account ids.** Qorqbot names a Gmail account `g` plus the first 16 hex characters of the SHA-256 of its lower-cased address. The
+engine takes the id as given (letters, digits, `_`, `-`, at most 255) and does not recompute it.
+
+**Receipts.** Every ledger row freezes the account id inside its action. A route serves, reconciles and replays only rows of its
+own account; for another account's request id it answers as if the row did not exist (`404 operation_not_found`) or, when posting,
+`409 account_request_conflict`. The legacy `/fastmail` route likewise cannot see a Gmail account's receipts; rows written before
+accounts carried an id are still served there.
+
+**Arrivals.** One loop, every `EMAIL_ARRIVAL_SECONDS`, calls each account provider's `account_arrivals(cursor)`:
+`{"cursor", "items": [{"message_id", "thread_id", "sender", "subject", "received_at"}]}`. `cursor=None` means start from now and
+returns the position with no items; the engine stores each account's cursor in SQLite (a cursor is not a secret) in the same
+transaction as that pass's items, so a crash neither loses nor repeats a note. Rows are unique per account and message id and
+are pruned after 14 days. A failing account is skipped, its `state` set (`reconnect_required` for a refused credential, HTTP 401,
+otherwise `unreachable`), and it recovers on its own; it never stops the loop or another account. Fastmail's provider uses JMAP
+`Email/changes` from its Email state and reports only newly *created* inbox messages that are not drafts, not filed in Sent and
+not from one of the account's own identities (wildcard identities are ignored); it requests no body or preview. A state the server
+can no longer use restarts from the current state.
 
 ## Optional features
 

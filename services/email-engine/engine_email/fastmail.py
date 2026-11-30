@@ -745,6 +745,90 @@ class Fastmail:
         return {"message_id": identity, "provider": result,
             **({"partial": True} if result.get("notDestroyed") else {})}
 
+    # New inbox mail for the engine's arrival loop (provider protocol, see arrivals.py).
+    #
+    # Method: JMAP ``Email/changes`` from the account's own Email state, which is the cursor. Chosen over an
+    # ``Email/query`` by date because the state is gap-free (no mail is missed or repeated when two messages share a
+    # timestamp or an old message is imported), costs one cheap call when nothing changed, and tells us plainly when the
+    # server can no longer answer from that state (``cannotCalculateChanges``). Only ``created`` messages count: a message
+    # the owner moved into the inbox is an update, not an arrival.
+    ARRIVAL_PAGE = 100
+    ARRIVAL_MAX_PAGES = 20
+    ARRIVAL_FIELDS = ["id", "threadId", "mailboxIds", "keywords", "from", "subject", "receivedAt"]
+
+    def _email_state(self):
+        state = self.get_raw([], metadata=True).get("state")
+        if not isinstance(state, str) or not state:
+            raise ProviderError("invalid_account_arrivals_state")
+        return state
+
+    def _own_addresses(self):
+        found = set()
+        username = self.session().get("username")
+        if isinstance(username, str) and "@" in username:
+            found.add(username.strip().lower())
+        for identity in self.account_identities():
+            email = identity.get("email")
+            # A wildcard identity (``*@example.com``) lets the owner send as anyone there; it is not an address.
+            if isinstance(email, str) and "@" in email and not email.startswith("*"):
+                found.add(email.strip().lower())
+        return found
+
+    def account_arrivals(self, cursor):
+        """``{"cursor", "items"}``: inbox mail that arrived after ``cursor`` (None: only the current position)."""
+        if cursor is None:
+            return {"cursor": self._email_state(), "items": []}
+        if not isinstance(cursor, str) or not cursor:
+            raise ProviderError("invalid_account_arrivals_cursor", status=400)
+        folders = self.account_folders()
+        inbox = next((item["id"] for item in folders if item.get("role") == "inbox"), None)
+        if inbox is None:
+            raise ProviderError("account_inbox_folder_missing", status=503)
+        sent = {item["id"] for item in folders if item.get("role") == "sent"}
+        own, state, found = None, cursor, []
+        for _ in range(self.ARRIVAL_MAX_PAGES):
+            try:
+                changes = self.call("Email/changes", {"sinceState": state, "maxChanges": self.ARRIVAL_PAGE})
+            except ProviderError as exc:
+                if exc.code == "jmap_cannotCalculateChanges":
+                    # Too old for the server: carry on from now, noting nothing it can no longer vouch for.
+                    return {"cursor": self._email_state(), "items": self._arrival_items(found)}
+                raise
+            created, newer, more = changes.get("created"), changes.get("newState"), changes.get("hasMoreChanges")
+            if (changes.get("oldState") != state or not isinstance(newer, str) or not newer or type(more) is not bool
+                    or not isinstance(created, list) or any(not isinstance(item, str) for item in created)):
+                raise ProviderError("invalid_account_arrivals_response")
+            if created:
+                if own is None:
+                    own = self._own_addresses()
+                listed = self.call("Email/get", {"ids": created, "properties": self.ARRIVAL_FIELDS}).get("list")
+                if not isinstance(listed, list):
+                    raise ProviderError("invalid_account_arrivals_response")
+                for raw in listed:
+                    boxes, keywords = raw.get("mailboxIds") or {}, raw.get("keywords") or {}
+                    sender = (raw.get("from") or [{}])[0]
+                    # Inbox only; never a draft, a message filed in Sent, or one the account itself wrote.
+                    if (not boxes.get(inbox) or keywords.get("$draft") or any(boxes.get(item) for item in sent)
+                            or (sender.get("email") or "").strip().lower() in own):
+                        continue
+                    found.append(raw)
+            if not more or newer == state:
+                state = newer
+                break
+            state = newer
+        return {"cursor": state, "items": self._arrival_items(found)}
+
+    @staticmethod
+    def _arrival_items(found):
+        items = []
+        for raw in sorted(found, key=lambda item: (item.get("receivedAt") or "", item["id"])):
+            sender = (raw.get("from") or [{}])[0]
+            name, email = diagnostic_text(sender.get("name"), 200), diagnostic_text(sender.get("email"), 254)
+            items.append({"message_id": raw["id"], "thread_id": raw.get("threadId"),
+                "sender": (f"{name} <{email}>" if name and email else email or name or ""),
+                "subject": diagnostic_text(raw.get("subject"), 998) or "", "received_at": raw.get("receivedAt")})
+        return items
+
     @staticmethod
     def raise_error(data, *, uncertain=False):
         kind = data.get("type", "unknown") if isinstance(data, dict) else "unknown"

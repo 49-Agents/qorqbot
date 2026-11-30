@@ -21,7 +21,7 @@ For a local build:
 4. Build the WhatsApp helper wheel and its corresponding-source archive with
    `python3 qorqut-code/extensions/whatsapp/tools/build.py --work WHATSAPP` (Mac:
    `--target macos-arm64 --sign-identity IDENTITY`), then run
-   `python3 qorqut-code/tools/prepare-local.py --source-root RUNTIME_SOURCE --output PREPARED --with-google-calendar --with-openrouter --with-whatsapp WHATSAPP/WHEEL.whl`.
+   `python3 qorqut-code/tools/prepare-local.py --source-root RUNTIME_SOURCE --output PREPARED --with-google --with-openrouter --with-slack --with-whatsapp WHATSAPP/WHEEL.whl`.
    Unchanged pure-Python first-party wheels reuse the content-checked cache. The
    receipt records source, wheel hashes, reuse and resolved dependencies. No
    native toolchain is built or copied.
@@ -31,8 +31,8 @@ For a local build:
    wheelhouse and archive. Python and Git stay external; Claude Code and Codex are
    downloaded by Qorqbot itself. The
    build downloads the pinned agent-browser tool, checks its checksum and ships it
-   in `runtime/tools`. The installed app downloads its own pinned Chrome for
-   Testing build while it runs.
+   in `runtime/tools`. The installed app's agents' browser runs on the installed
+   Google Chrome; it downloads no Chrome for a new installation.
 6. Run `python3 qorqut-code/tools/distribution/check_native.py --archive BUILD/ARCHIVE.tar.gz --output NEW_ACCEPTANCE_DIRECTORY`.
    The exact archive runs as a nonroot user with networking disabled. Check fresh
    setup, missing-tool messages, restart, supported repeated updates and retained

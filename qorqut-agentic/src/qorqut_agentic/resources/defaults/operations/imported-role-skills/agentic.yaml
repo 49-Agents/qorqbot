@@ -33,11 +33,11 @@ entries:
 - id: asset-cf11f76cb7384beadca4
   kind: skill
   description: Use the owner's native Qorqut Calendar - list calendars, read, create,
-    change or delete events, respond to invitations - and get an owner Signoff before
-    any change that notifies guests.
+    change or delete events, respond to invitations - and send a Google change that
+    notifies guests through calendar_event_invite, which waits for the owner's Signoff.
   when_to_use: Use the owner's native Qorqut Calendar - list calendars, read, create,
-    change or delete events, respond to invitations - and get an owner Signoff before
-    any change that notifies guests.
+    change or delete events, respond to invitations - and send a Google change that
+    notifies guests through calendar_event_invite, which waits for the owner's Signoff.
   path: native/skills/calendar/SKILL.md
 - id: asset-da350cf43d15c553a310
   kind: skill

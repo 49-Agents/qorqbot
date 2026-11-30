@@ -17,6 +17,7 @@ function harness() {
     after(child) { this.retry = child; }
     remove() { this.removed = true; if (this.parent) this.parent.children = this.parent.children.filter(x => x !== this); }
     focus() { this.focused = true; }
+    addEventListener(name, fn) { (this.listeners ||= {})[name] = fn; }
     closest() { return null; }
     querySelectorAll(selector) {
       if (selector === '.mfoot button') return this.footer.children;
@@ -38,6 +39,7 @@ function harness() {
           root.pills = root.cardButtons.filter(b => 'data-calendar-status-choice' in b.attributes);
           root.html = value;
           root.notice = /<p class="sg-notice">([^<]*)<\/p>/.exec(value)?.[1];
+          if (value.includes('calendar-comment')) root.comment = new Element();
         }
         if (value.includes('calendar-form')) {
           const form = root.form = new Element(); form.elements = {};
@@ -60,6 +62,7 @@ function harness() {
     if (selector === '.mfoot .primary') return el.footer.children.find(x => x.className === 'primary');
     if (selector === '.calendar-detail-error') return el.error;
     if (selector === '.calendar-status-note') return el.note;
+    if (selector === '.calendar-comment') return el.comment;
     if (selector === '[data-calendar-status-retry]') return el.note.retry?.removed ? null : el.note.retry;
     if (selector === '[data-meet-option]') return el.meetOption;
     if (selector === '[data-calendar-review]') return el.review;
@@ -411,6 +414,32 @@ test('Got it only discards the chip, Edit event and Delete keep their flows and 
   assert.equal(h.session.isCurrent(), false);
 });
 
+test('a comment on the card is filed into Context as meeting notes with the guests and day, and a failed filing keeps the card open', async () => {
+  const h = harness(); let discarded = 0; const root = await openCard(h, -50, 30, () => { discarded++; });
+  const base = h.context.post; let fail = true;
+  h.context.post = async (url, args) => { if (url !== '/root/context/upload') return base(url, args); h.calls.push({url, args}); if (fail) throw new Error('Offline.'); return {ok:true, id:'up-1'}; };
+  root.comment.value = '  Agreed on the pilot.  ';
+  await card(root, 'It happened').onclick({currentTarget: card(root, 'It happened')}); await h.flush();
+  const first = h.calls.filter(call => call.url === '/root/context/upload');
+  assert.equal(first.length, 1);
+  const {idempotency_key, ...payload} = first[0].args;
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {text:'Agreed on the pilot.', notes:'Meeting notes: Meeting', origin:'meeting', occurred_on:h.run(`calendarDateString(new Date('${h.occurrence.start}'))`), participants:[{name:'guest@example.com'}]});
+  assert.equal(root.error.textContent, 'Comment not saved. Offline.'); assert.equal(discarded, 0); assert.equal(h.session.isCurrent(), true);
+  fail = false;
+  await card(root, 'It happened').onclick({currentTarget: card(root, 'It happened')}); await h.flush();
+  const both = h.calls.filter(call => call.url === '/root/context/upload');
+  assert.equal(both.length, 2); assert.equal(both[1].args.idempotency_key, idempotency_key);
+  assert.equal(h.calls.filter(call => call.url === '/root/calendar-statuses').length, 1);
+  assert.equal(root.comment.value, ''); assert.ok(h.notices.includes('Comment added to the Context queue.'));
+  assert.equal(discarded, 1); assert.equal(h.session.isCurrent(), false);
+});
+
+test('an empty comment files nothing', async () => {
+  const h = harness(); const root = await openCard(h, 5, 30, () => {});
+  await card(root, 'Got it').onclick({currentTarget: card(root, 'Got it')}); await h.flush();
+  assert.equal(h.calls.filter(call => call.url === '/root/context/upload').length, 0); assert.equal(h.session.isCurrent(), false);
+});
+
 test('the card keeps Accept, Maybe and Decline while the owner must respond and an unsaved status leaves it open', async () => {
   const h = harness(); let discarded = 0;
   const root = await openCard(h, 5, 30, () => { discarded++; }, {attendees:[{email:'me@example.com',status:'needsAction'}]});
@@ -418,4 +447,32 @@ test('the card keeps Accept, Maybe and Decline while the owner must respond and 
   h.context.post = async () => { throw Object.assign(new Error('nope'), {httpStatus:400}); };
   await card(root, 'Cancelled').onclick({currentTarget: card(root, 'Cancelled')}); await h.flush();
   assert.match(root.note.textContent, /Not saved/); assert.equal(discarded, 0); assert.equal(h.session.isCurrent(), true);
+});
+
+test('the calendar list says whether a calendar is connected: one start-up check, a failed read keeps the last answer', async () => {
+  const h = harness(), reads = [], seen = []; let reply;
+  h.context.post = async url => { reads.push(url); return reply(); };
+  const state = () => h.run('calendarConnection.state');
+  h.run('calendarConnection').subscribe(value => seen.push(value));
+  assert.equal(state(), 'unknown');
+  reply = () => { throw Object.assign(new Error('offline'), {httpStatus:503}); };
+  assert.equal(await h.run('calendarConnection.check()'), 'unknown');
+  assert.equal(await h.run('calendarConnection.check()'), 'unknown');
+  assert.deepEqual(reads, ['/root/operations/calendar_calendars_list'], 'the start-up check is never repeated');
+  reply = () => ({configured:false, calendars:[], errors:[]});
+  await h.run('calendarDirectoryLoad(true)');
+  assert.equal(state(), 'none');
+  // A configured connection counts even while its provider fails (the Calendar then shows that error, as today).
+  reply = () => ({configured:true, calendars:[], errors:[{connection_id:'fastmail', code:'provider_unavailable', message:'down'}]});
+  await h.run('calendarDirectoryLoad(true)');
+  assert.equal(state(), 'connected');
+  assert.equal(await h.run('calendarConnection.check()'), 'connected');
+  reply = () => { throw new Error('offline'); };
+  await assert.rejects(h.run('calendarDirectoryLoad(true)'));
+  assert.equal(state(), 'connected', 'a failed read keeps the last answer');
+  h.context.accessLost = () => true;
+  await assert.rejects(h.run('calendarDirectoryLoad(true)'));
+  assert.equal(state(), 'unknown', 'losing access forgets it');
+  assert.deepEqual(seen, ['none', 'connected', 'unknown']);
+  assert.equal(reads.length, 5);
 });

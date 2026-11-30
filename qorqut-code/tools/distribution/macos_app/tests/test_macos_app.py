@@ -69,6 +69,22 @@ class BuilderUnitTests(unittest.TestCase):
         for name in build_dmg.ELECTRON_SOURCES:
             self.assertTrue((build_dmg.ELECTRON / name).exists(), name)
 
+    def test_the_signed_app_may_use_the_microphone_and_says_why(self):
+        with open(build_dmg.ENTITLEMENTS, 'rb') as handle:
+            entitlements = plistlib.load(handle)
+        self.assertIs(entitlements['com.apple.security.device.audio-input'], True)
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / 'node_modules/electron').mkdir(parents=True)
+            (project / 'node_modules/electron/package.json').write_text('{"version": "44.10.2"}')
+            for identity in ('-', 'Developer ID Application: Example (ABCDE12345)'):
+                config = build_dmg.builder_config(project, project, '1.7.0', project / 'icon.icns', project / 'bg.png',
+                                                  project / 'payload', identity)
+                self.assertEqual(config['mac']['extendInfo']['NSMicrophoneUsageDescription'], build_dmg.MICROPHONE_USE)
+                self.assertIn('permissions.js', config['files'])
+            self.assertEqual(config['mac']['entitlements'], str(build_dmg.ENTITLEMENTS))
+            self.assertEqual(config['mac']['entitlementsInherit'], str(build_dmg.ENTITLEMENTS))
+
     def test_output_must_be_empty(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = make_archive(directory, '1.0.0')
@@ -107,6 +123,7 @@ class BuilderIntegrationTests(unittest.TestCase):
                 self.assertEqual(info['CFBundleExecutable'], 'Qorqbot')
                 self.assertEqual(info['CFBundleShortVersionString'], '1.3.0')
                 self.assertEqual(info['LSMinimumSystemVersion'], '14.0')
+                self.assertEqual(info['NSMicrophoneUsageDescription'], build_dmg.MICROPHONE_USE)
                 resources = app / 'Contents/Resources'
                 payload = resources / 'qorqbot-payload'
                 self.assertEqual(build_dmg.sha256(payload / archive.name), build_dmg.sha256(archive))
@@ -122,7 +139,7 @@ class BuilderIntegrationTests(unittest.TestCase):
                 asar = APP_TOOLS / 'electron/node_modules/.bin/asar'
                 listing = subprocess.run([asar, 'list', resources / 'app.asar'],
                                          check=True, capture_output=True, text=True).stdout.split()
-                for expected in ('/main.js', '/engine.js', '/placement.js', '/preload.js', '/ui/status.html', '/ui/help.html', '/ui/start.html', '/ui/start.js', '/ui/mark.svg'):
+                for expected in ('/main.js', '/engine.js', '/placement.js', '/permissions.js', '/preload.js', '/ui/status.html', '/ui/help.html', '/ui/start.html', '/ui/start.js', '/ui/mark.svg'):
                     self.assertIn(expected, listing)
                 self.assertIn('/node_modules/semver/LICENSE', listing)
                 self.assertFalse([name for name in listing if name.startswith('/test') or 'electron-builder' in name or name.startswith('/node_modules/electron/')])
