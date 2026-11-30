@@ -689,7 +689,11 @@ class ExtractTest(unittest.TestCase):
                       f"{os.path.realpath(link)}; Current: islink {os.path.islink(current)}, isdir "
                       f"{os.path.isdir(current)}, target {os.readlink(current)}, realpath {os.path.realpath(current)}; "
                       f"Framework holds {sorted(entry.name for entry in (top / 'Framework').iterdir())}, Versions "
-                      f"holds {sorted(entry.name for entry in (top / 'Framework' / 'Versions').iterdir())}")
+                      f"holds {sorted(entry.name for entry in (top / 'Framework' / 'Versions').iterdir())}; 158 holds "
+                      f"{sorted(entry.name for entry in (top / 'Framework' / 'Versions' / '158').iterdir())}, its "
+                      f"resources lexists {os.path.lexists(top / 'Framework' / 'Versions' / '158' / 'resources')}, isdir "
+                      f"{os.path.isdir(top / 'Framework' / 'Versions' / '158' / 'resources')}; enterable "
+                      f"{os.listdir(link) if os.path.isdir(link) else 'no'}")
         self.assertTrue((top / "Framework/Resources").is_dir())
         if os.name == "nt":
             # Windows keeps no mode bits: plain permissions are the private access list naming this user alone, and
