@@ -172,7 +172,7 @@
       "shell_script": 3
     },
     "qorqut-code/tools/distribution/native_extension.py": {
-      "file_lock": 3,
+      "file_lock": 1,
       "owner_check": 4,
       "permission_bits": 3,
       "system_module": 1

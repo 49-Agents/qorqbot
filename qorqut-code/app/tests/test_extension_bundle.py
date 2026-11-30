@@ -19,6 +19,7 @@ import zipfile
 import yaml
 
 from qorqut.bootstrap import extension_bundle as reading
+from qorqut_system import locks
 
 TESTS = Path(__file__).resolve().parent
 EXAMPLE = TESTS / "fixtures" / "extension-contract" / "network"
@@ -454,3 +455,39 @@ class FormatOneTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LockTest(unittest.TestCase):
+    """The installer takes the folder's lock and the instance's lifetime lock; a holder already there stops it with the
+    sentence it has always given."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve() / "root"
+        for directory in (self.root / "runtime", self.root / "instance" / "operations" / ".runtime", self.root / ".run"):
+            directory.mkdir(parents=True)
+        mask = os.umask(0o077)
+        self.addCleanup(os.umask, mask)
+
+    def hold(self, path):
+        handle = path.open("a")
+        locks.acquire(handle, exclusive=True, wait=True)
+        self.addCleanup(handle.close)
+
+    def install(self):
+        with mock.patch.object(installer, "inspect_bundle", return_value={}), \
+                mock.patch.object(installer, "load_launcher", return_value=mock.Mock()):
+            return installer.install(self.root, self.root / "bundle.tar.gz", "network")
+
+    def test_a_held_folder_lock_stops_the_install_with_the_sentence_it_had(self):
+        self.hold(self.root / ".run" / "app.lock")
+        with self.assertRaises(ValueError) as caught:
+            self.install()
+        self.assertEqual(str(caught.exception), "Stop Qorqbot before installing an extension")
+
+    def test_a_held_instance_lock_stops_the_install_with_the_sentence_it_had(self):
+        self.hold(self.root / "instance" / "operations" / ".runtime" / "instance-lifetime.lock")
+        with self.assertRaises(ValueError) as caught:
+            self.install()
+        self.assertEqual(str(caught.exception), "Stop the running instance before installing an extension")
