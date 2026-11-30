@@ -81,7 +81,9 @@ class DirectoryTests(unittest.TestCase):
         notes = sorted(name for name in os.listdir(self.root) if name.casefold() == 'a.md')
         first = self.read(limit='2')
         self.assertEqual([row['name'] for row in first['entries']], ['alpha', 'Beta'])
-        self.assertEqual((first['total'], first['skipped']), (3 + len(notes), 1))
+        # The one name the listing skips is the one it cannot show, the newline name; Windows never makes it (above),
+        # so nothing is skipped there. ``.hidden`` is left out on every system without being counted.
+        self.assertEqual((first['total'], first['skipped']), (3 + len(notes), 0 if os.name == "nt" else 1))
         page, names = first, []
         while True:
             names.extend(row['name'] for row in page['entries'])
