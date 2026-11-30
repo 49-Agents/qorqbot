@@ -388,7 +388,13 @@ class BackupStore:
             if parity["record_counts"] != expected:
                 raise DomainError("invalid_restore", "Restored operational row counts differ from the saved snapshot")
             marker = self.context.mark_incomplete(temporary, generation_id)
-            os.rename(temporary, destination)
+            try:
+                os.rename(temporary, destination)
+            except PermissionError:
+                # Windows cannot rename a folder that still holds an open file: the rehearsal's store is closed and the
+                # rename tried once more. Linux and Mac move the folder with that connection open and never take this.
+                restored.close()
+                os.rename(temporary, destination)
             _fsync_directory(destination.parent)
         finally:
             if temporary.exists():
