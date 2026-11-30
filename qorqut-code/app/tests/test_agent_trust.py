@@ -17,6 +17,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 
 from qorqut import agent_trust as trust
+from qorqut_system import private_files
 
 
 class Base(unittest.TestCase):
@@ -48,7 +49,11 @@ class ConsentTests(Base):
         self.assertTrue(granted["granted"])
         self.assertIsInstance(granted["granted_at"], str)
         self.assertEqual(trust.consent(self.runtime), granted)
-        self.assertEqual(os.stat(trust.marker_path(self.runtime)).st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(trust.marker_path(self.runtime))))
+        else:
+            self.assertEqual(os.stat(trust.marker_path(self.runtime)).st_mode & 0o777, 0o600)
         self.assertFalse(trust.consent(self.runtime, {"granted": False})["granted"])
         self.assertFalse(trust.marker_path(self.runtime).exists())
 
@@ -89,7 +94,11 @@ class ClaudeTests(Base):
         self.assertEqual(data["userID"], "u")
         self.assertEqual(data["projects"]["/other"], {"hasTrustDialogAccepted": False})
         self.assertEqual(data["projects"]["/a"], {"history": [1], "hasTrustDialogAccepted": True})
-        self.assertEqual(os.stat(self.home / ".claude.json").st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: a file with 0600 is one whose access list names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(self.home / ".claude.json")))
+        else:
+            self.assertEqual(os.stat(self.home / ".claude.json").st_mode & 0o777, 0o600)
 
     def test_already_trusted_writes_nothing(self):
         self.claude({"projects": {"/a": {"hasTrustDialogAccepted": True}}})
