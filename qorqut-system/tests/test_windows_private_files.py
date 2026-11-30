@@ -115,6 +115,31 @@ class LinksInPlaceOfFilesAndFolders(WindowsTestCase):
         self.assertEqual(sorted(entry.name for entry in outside.iterdir()), [])
 
 
+class ReplacingALinkToAFolder(WindowsTestCase):
+    """``<client>-current`` names the version folder through a link that a new install replaces with another link.
+
+    What ``agent_cli_install._point_current`` does: make the new link beside the old one, ``os.replace`` the new link
+    over the old one, then remove the folder the old link named. Which of those two calls this system refuses is what
+    the run says; the test fails on the call that Windows does not make."""
+
+    def test_the_old_link_is_replaced_and_the_folder_it_named_removed(self):
+        first, second = self.parent / "build-1", self.parent / "build-2"
+        for folder, body in ((first, b"1"), (second, b"2")):
+            folder.mkdir()
+            (folder / "program").write_bytes(body)
+        link = self.parent / "current"
+        try:
+            private_files.make_link("build-1", link)                 # the link an installed build leaves
+            private_files.make_link("build-2", self.parent / ".current-fresh")
+        except OSError:
+            self.skipTest("this account may not make a symbolic link on this machine")
+        os.replace(self.parent / ".current-fresh", link)              # the replacement _point_current makes
+        self.assertEqual(os.readlink(link), "build-2")
+        self.assertEqual((link / "program").read_bytes(), b"2")
+        shutil.rmtree(first)                                          # _prune, without ignore_errors
+        self.assertFalse(first.exists())
+
+
 class AFileAnotherProgramHolds(WindowsTestCase):
     """Another program may hold a file open for a moment while it is replaced or removed."""
 
