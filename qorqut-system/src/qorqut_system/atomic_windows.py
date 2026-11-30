@@ -11,10 +11,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import tempfile
 import time
 
-from .private_files_windows import set_private
+from .private_files_windows import make_temporary_file, set_private
 
 RETRIES = 10
 FIRST_WAIT = 0.05
@@ -25,7 +24,7 @@ HELD_OPEN = (5, 32, 33, 303)
 def atomic_write(path: Path, content: bytes, *, mode: int) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
+    fd, temporary = make_temporary_file(path.parent, prefix="." + path.name + ".")
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(content)
