@@ -10,7 +10,7 @@
     "qorqut-code/app/qorqut/bootstrap/activity_hook.py": {
       "file_lock": 1,
       "link": 3,
-      "permission_bits": 2,
+      "permission_bits": 1,
       "platform_check": 7,
       "safe_file_access": 2,
       "system_module": 1

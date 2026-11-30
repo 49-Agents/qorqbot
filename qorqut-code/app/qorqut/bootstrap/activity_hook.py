@@ -2,6 +2,8 @@
 
 The installed helper runs this module without importing project preparation.
 Linux uses the standard library; macOS uses the installed process helper and psutil.
+Windows reads a file's privacy and takes its lock through the installed system layer, because a plain stat there says
+nothing about who may read the file.
 The shared service samples these small files once per minute.
 """
 import argparse
@@ -344,7 +346,10 @@ def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeou
             or endpoint.path.rstrip('/') not in {'','/mcp'}):
         raise ValueError('invalid endpoint')
     path = Path(registration['workspace']) / '.qorqut/credential'
-    if not safe_path(path) or path.stat().st_mode & 0o077 or path.stat().st_size > 1024:
+    if not safe_path(path):
+        raise ValueError('invalid credential')
+    size, open_to_others = private_size(path)
+    if open_to_others or size > 1024:
         raise ValueError('invalid credential')
     token = path.read_text().strip()
     if not 32 <= len(token) <= 512 or any(c.isspace() for c in token):
@@ -372,6 +377,20 @@ def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeou
     if not isinstance(result,dict):
         raise ValueError('invalid checkpoint')
     return result
+
+
+def private_size(path):
+    """The file's size, and whether another account may read it, as this system reports it.
+
+    Linux and Mac read the plain stat the hook has always read. Windows keeps no modes and has no ``fcntl`` either, so a
+    plain stat cannot say who may read a file: the installed system layer's private files read its access rules instead,
+    the same layer the lock comes from."""
+    if fcntl is not None:
+        info = path.stat()
+        return info.st_size, bool(info.st_mode & 0o077)
+    from qorqut_system import private_files
+    info = private_files.stat_entry(path.parent, path.name)
+    return info.st_size, not private_files.is_private(info)
 
 
 @contextmanager
@@ -484,7 +503,8 @@ def checkpoint_receipt(path):
         raise ValueError('unsafe checkpoint receipt')
     if not path.exists():
         return {}
-    if path.stat().st_mode & 0o077 or path.stat().st_size > 4096:
+    size, open_to_others = private_size(path)
+    if open_to_others or size > 4096:
         raise ValueError('invalid checkpoint receipt')
     receipt = json.loads(path.read_text())
     if not isinstance(receipt, dict):
