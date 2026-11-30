@@ -172,7 +172,7 @@ test('a failed step never highlights a previously visible target', () => {
   const source = fs.readFileSync(path.join(__dirname, '../js/onboarding.js'), 'utf8');
   const position = source.slice(source.indexOf('  function position()'), source.indexOf('    // Text size zooms the whole page',source.indexOf('  function position()'))) + '\n}';
   let described, queried=0;const ctx={root:{classList:{toggle(){}}},welcome:false,steps:[{target(){queried++;return {};}}],index:0,
-    stepTargetReady:false,appDialog:()=>false,visible:()=>true,describeTarget:value=>{described=value}};
+    stepTargetReady:false,appDialog:()=>false,visible:()=>true,describeTarget:value=>{described=value},hintKey:null,hintChip:()=>null,dispose(){}};
   vm.createContext(ctx);vm.runInContext(position+'\nthis.position=position;',ctx);ctx.position();
   assert.equal(described,null);assert.equal(queried,0);
   ctx.stepTargetReady=true;ctx.position();assert.notEqual(described,null);assert.ok(queried>0);
@@ -187,10 +187,9 @@ const real = [...ctx.allSteps];
 const ids = list => list.map(step => step.id);
 
 test('the tour is one list: no start, consent, terminal or managed-start step', () => {
-  assert.deepEqual(ids(real), ['assistant', 'focus', 'projects', 'signoffs', 'settings', 'privacy',
-    'connect-overview', 'browser-setup', 'chat']);
+  assert.deepEqual(ids(real), ['assistant', 'focus', 'chat']);
   assert.ok(real.every(step => !step.variant && !step.managed && !step.terminal && !step.launch && !step.consent && !step.managedStart));
-  assert.deepEqual(plan.chapters(real).map(c => c.id), ['online', 'workspace', 'projects', 'yours', 'connect']);
+  assert.deepEqual(plan.chapters(real).map(c => c.id), ['online', 'workspace', 'connect']);
   assert.doesNotMatch(JSON.stringify(real.map(({target, run, setup, terminals, ...step}) => step)) + JSON.stringify(real.at(-1).setup.none), /terminal|type <code>|type claude|folder/i);
   for (const gone of ['variantSteps', 'chooseVariant', 'launchPhase', 'managedStartPhase', 'terminalOpenRefusal']) assert.equal(plan[gone], undefined, gone);
 });
@@ -200,11 +199,10 @@ test('progress saved at a retired start step continues at the step after Ordubas
     assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step})], 'focus', step);
   // Every other saved id still resumes at itself, and the older retired ids at theirs.
   for (const step of ids(real)) assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step})], step, step);
-  assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step: 'activity'})], 'projects');
-  assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step: 'calendar'})], 'projects');
-  assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step: 'learning'})], 'settings');
-  assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step: 'connectors'})], 'browser-setup');
-  assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step: 'journal'})], 'projects');
+  // Every retired step between Focus and the hello, and the older ids that resumed at one of them, continue at the hello.
+  for (const step of ['projects', 'signoffs', 'settings', 'privacy', 'connect-overview', 'browser-setup', 'activity', 'calendar',
+    'learning', 'connectors', 'journal'])
+    assert.equal(ids(real)[plan.resumeIndex(real, {status: 'in_progress', step})], 'chat', step);
   // A replay (completed) and anything unreadable start at the beginning, without an error.
   for (const saved of [null, undefined, {status: 'completed', step: 'terminal'}, {status: 'in_progress'}, {status: 'in_progress', step: 'start', launch: 'online'}])
     assert.doesNotThrow(() => plan.resumeIndex(real, saved));
@@ -265,7 +263,7 @@ test('the last step offers Settings > Model/Provider, steps aside, and comes bac
 });
 
 // ---- Terminals mode: the same list with a few honest overrides
-const overridden = ['assistant', 'settings', 'privacy', 'connect-overview', 'chat'];
+const overridden = ['assistant', 'chat'];
 const withTerminals = plan.stepsFor(real, true), by = (list, id) => list.find(step => step.id === id);
 const plain = value => JSON.stringify(value, (key, v) => typeof v === 'function' ? undefined : v);
 
@@ -283,8 +281,6 @@ test('every Terminals override exists and says what is true when agents run in t
   assert.match(assistant.body, /You start him in his own Terminal, and you talk to him in Chat\./);
   assert.doesNotMatch(assistant.body, /Qorqbot runs him/);
   assert.match(assistant.hint, /Walkthrough, Terminal and Settings/);
-  assert.match(by(withTerminals, 'settings').body, /how agents run/);
-  assert.doesNotMatch(plain(by(withTerminals, 'privacy').instructions) + plain(by(withTerminals, 'connect-overview').instructions), /Codex/);
   const chat = by(withTerminals, 'chat');
   assert.doesNotMatch(chat.hint, /starts with your first message/);
   assert.doesNotMatch(chat.body, /^Type /);

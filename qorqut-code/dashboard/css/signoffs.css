@@ -229,43 +229,43 @@
 .sg .sg-actions .sg-approve, .sg .sg-actions .sg-reject { background:var(--wash); border:1px solid var(--line-2); color:var(--fg); }
 .sg textarea.sg-message-editor, .sg textarea.sg-message-editor[data-sg-edit-field="subject"] { padding:1.5px; border:0; border-left:2px solid var(--line-2); background:var(--wash); }
 .sg-email textarea.sg-message-editor, .sg-email textarea.sg-message-editor[data-sg-edit-field="subject"] { padding-left:12px; }
-/* Compact inline email: recipient and subject stay, the body becomes a six-line preview button. */
-.sg-email-peek { display:none; }
-.sg-email-collapsed .sg-email-peek { width:100%; height:auto; min-height:0; margin:6px 0 0; padding:1.5px 12px; border:0; border-left:2px solid var(--line-2); border-radius:0; background:var(--wash); color:var(--fg-2); font:inherit; line-height:1.6; text-align:left; white-space:pre-wrap; overflow-wrap:anywhere; cursor:pointer; display:-webkit-box; -webkit-line-clamp:6; -webkit-box-orient:vertical; overflow:hidden; }
-.sg-email-collapsed .sg-email-peek:focus-visible { outline:2px solid var(--fg-2); outline-offset:2px; }
-.sg-email-collapsed .sg-email [data-sg-field="from"], .sg-email-collapsed .sg-email [data-sg-field="cc"], .sg-email-collapsed .sg-email [data-sg-field="bcc"],
-.sg-email-collapsed .sg-email [data-sg-field="attachments"], .sg-email-collapsed .sg-email .sg-email-body-label, .sg-email-collapsed .sg-email [data-sg-edit-field="body"],
-.sg-email-collapsed .sg-email .sg-email-source { display:none; }
 
 .sg-inline .sg-rowtitle { display:flex; align-items:center; gap:8px; }
 .sg-reference-icon { display:inline-flex; flex:none; }
 .sg-reference-icon svg { width:17px; height:17px; }
 
-/* Chat review cards: shared editors, quiet header and one decision/status row. */
-.sg-chat .sg .sg-row { padding:16px; background:var(--surface); border:1px solid var(--line-2); border-radius:var(--r); }
-.sg-chat .sg .sg-rowhead { flex-wrap:nowrap; align-items:center; gap:10px; }
-.sg-chat .sg .sg-rowtitle { flex:1; order:0; min-width:0; }
-.sg-chat .sg-rowmeta, .sg-chat .sg > section > h2, .sg-chat .sg-message-rationale, .sg-chat .sg-inline-toggle { display:none; }
-.sg-chat .sg-state { flex:none; }
-.sg-chat .sg-state .sg-updated { color:var(--fg-2); font:400 11px/1.5 var(--sans); white-space:nowrap; }
-.sg-chat .sg-detail { padding-top:10px; }
-.sg-chat .sg-email > .sg-content-row:is([data-sg-field="from"],[data-sg-field="to"]) { grid-template-columns:34px minmax(0,1fr); gap:8px; }
-.sg-chat .sg-email > .sg-content-row:is([data-sg-field="from"],[data-sg-field="to"]) .sg-content-value { font-size:12px; color:var(--fg-2); }
-.sg-chat .sg-email > [data-sg-field="subject"] { grid-template-columns:minmax(0,1fr); gap:2px; margin-top:16px; }
-.sg-chat .sg-email > .sg-content-label { margin-top:10px; }
-.sg-chat .sg-content { margin-bottom:0; }
-.sg-chat .sg-actionarea { border-top:1px solid var(--line); padding-top:12px; margin-top:12px; }
-.sg-chat .sg-actionarea > .sg-notice:empty { display:none; }
+
+/* A Signoff in Chat or a record thread: one row that opens it in Focus (signoffs.js sgChatMount). */
+.sg-chat-row { display:flex; align-items:center; gap:10px; width:100%; height:42px; min-width:0; box-sizing:border-box; padding:0 12px; margin:0;
+  background:var(--wash); border:1px solid var(--line); border-radius:var(--r); color:var(--fg-2); font:400 13px/1.4 var(--sans); text-align:left; cursor:pointer; transform:none; }
+.sg-chat-row:hover { background:var(--hover); color:var(--fg); border-color:var(--line-2); transform:none; }
+.sg-chat-row:active { transform:none; }
+.sg-chat-row:focus-visible { outline:2px solid var(--fg-2); outline-offset:2px; }
+.sg-chat-row:disabled { opacity:1; cursor:default; }
+.sg-chat-row[hidden] { display:none; }
+/* Waiting on the owner: a little stronger, with an accent edge, among quieter decided rows. */
+.sg-chat-row.sg-chat-row-waiting { position:relative; background:var(--surface); border-color:var(--line-2); color:var(--fg); }
+.sg-chat-row-waiting::before { content:""; position:absolute; left:-1px; top:10px; bottom:10px; width:2.5px; border-radius:var(--r-full); background:var(--accent); }
+.sg-chat-row.sg-chat-row-waiting:hover { background:color-mix(in srgb,var(--fg) 5%,var(--surface)); border-color:var(--fg-3); }
+.sg-chat-row-icon { flex:none; display:grid; place-items:center; width:18px; height:18px; color:var(--fg-2); }
+.sg-chat-row-icon svg, .sg-chat-row-icon .attention-signoff svg { width:15px; height:15px; }
+.sg-chat-row-icon .attention-signoff { width:18px; height:18px; border:0; border-radius:0; color:inherit; }
+.sg-chat-row-waiting .sg-chat-row-icon { color:var(--fg); }
+.sg-chat-row-title { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sg-chat-row-waiting .sg-chat-row-title { font-weight:500; }
+.sg-chat-row-state { flex:none; display:flex; align-items:baseline; gap:6px; color:var(--fg-2); font-size:12px; white-space:nowrap; }
+.sg-chat-row-state .sg-updated:not(:empty)::before { content:"·"; margin-right:6px; }
+.sg-chat-row-waiting .sg-chat-row-word { color:var(--fg); }
+.sg-chat-row-chevron { flex:none; color:var(--fg-3); font-size:16px; line-height:1; }
+.sg-chat-row:hover .sg-chat-row-chevron { color:var(--fg-2); }
+.sg-chat-ref > .sg-error { padding:6px 0; }
+
+/* Notification toasts' action buttons (core.js toastActionsHTML): small, the quiet one before the filled one. */
 .sg-chat .sg .sg-actions { margin:0; align-items:center; gap:6px; }
-.sg-chat .sg-chat-status { order:0; margin-right:auto; color:var(--fg-2); font-size:11px; line-height:1.5; }
-.sg-chat .sg .sg-actions button { min-width:0; height:auto; min-height:28px; padding:4px 12px; font:500 12px/18px var(--sans); transform:none; }
+.sg-chat .sg .sg-actions button { min-width:0; height:auto; min-height:24px; padding:2px 10px; font:500 11.5px/18px var(--sans); transform:none; }
 .sg-chat .sg .sg-actions .sg-reject { order:1; background:none; border-color:transparent; color:var(--fg-2); }
-.sg-chat .sg .sg-actions .sg-edit { order:2; background:var(--wash); border:1px solid var(--line-2); color:var(--fg); }
 .sg-chat .sg .sg-actions .sg-approve { order:3; background:var(--accent); border-color:var(--accent); color:var(--accent-fg); }
-.sg-chat .sg .sg-edit-actions .sg-approve, .sg-chat .sg .sg-edit-actions .sg-reject { min-width:54px; padding:4px 6px; }
-.sg-chat .sg .sg-edit-actions .sg-reject { background:color-mix(in srgb,var(--fg) 18%,var(--surface)); border-color:color-mix(in srgb,var(--fg) 32%,var(--surface)); color:var(--fg); }
 .sg-chat .sg .sg-actions button:hover { filter:brightness(.92); }
-.sg-chat .sg textarea.sg-message-editor:focus-visible { outline:2px solid var(--fg-2); outline-offset:2px; }
 @media (pointer:coarse) {
   .sg-chat .sg .sg-actions button { min-height:44px; min-width:44px; }
 }
@@ -339,8 +339,6 @@
 .sg-draft-review .sg-draft-field.sg-content-row textarea.sg-message-editor { padding-left: 6px; }
 .sg-draft-field:not(.sg-content-row) { display: block; margin: 6px 0; }
 .sg-draft-review .sg-draft-status:empty { display: none; }
-.sg-email-collapsed .sg-draft-field[data-draft-multiline] > .sg-draft-editor,
-.sg-email-collapsed .sg-draft-field[data-draft-multiline] > .sg-content-label { display: none; }
 .sg .sg-draft-feedback .sg-feedback { min-height: 0; resize: none; overflow: hidden; padding: 6px 12px; }
 .sg-question { min-width: 0; margin: 20px 0 0; padding: 0 0 20px; border: 0; border-bottom: 1px solid var(--line-2); }
 .sg-question legend { max-width: 100%; padding: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
@@ -368,8 +366,6 @@
 .sg .sg-detail-footer .sg-feedback.sg-decision-feedback{box-sizing:border-box;height:36px;min-height:36px;max-height:36px;resize:none;overflow:auto;white-space:pre;padding:7px 10px;line-height:20px}
 .sg .sg-actions .sg-approve.sg-primary-action,.sg .sg-actions .sg-reject.sg-primary-action,
 .sg-chat .sg .sg-actions .sg-approve.sg-primary-action,.sg-chat .sg .sg-actions .sg-reject.sg-primary-action{background:var(--accent);border-color:var(--accent);color:var(--accent-fg)}
-.sg-chat .sg .sg-actions .sg-approve:not(.sg-primary-action)[data-sg="approve"]{background:none;border-color:transparent;color:var(--fg-2)}
-.sg-chat .sg .sg-actions .sg-reject:not(.sg-primary-action)[data-sg="reject"]{background:none;border-color:transparent;color:var(--fg-2)}
 
 /* A selected Focus signoff has one scrolling body and a persistent footer. */
 .sg-focus.sg-single,.sg-focus.sg-single > .sg,.sg-focus.sg-single .sg-rows,
@@ -388,118 +384,49 @@
 .sg-focus.sg-single .sg-toread:not([hidden]){margin-top:0}
 .sg-focus.sg-single .sg > section:not([hidden]) > h2{margin-top:0}
 .sg-focus.sg-single .sg-detail > .sg-detail-footer{margin-top:0}
-/* A chat card has no comment line; a decision that needs written words is made in Focus. */
-.sg-chat .sg .sg-feedbackwrap { display:none; }
-.sg-chat .sg-chat-status:empty { display:none; }
-/* A pending chat card is compact: its title, then its choices with Send on the same row. The rest is one click away in Focus. */
-.sg-chat .sg .sg-row.sg-compact { cursor:pointer; }
-.sg-chat .sg .sg-row.sg-compact:hover { border-color:var(--line-3, var(--fg-3)); }
-.sg-chat .sg .sg-row.sg-compact :is(.sg-detailnotice,.sg-attention-meta,.sg-email-context,.sg-preview,.sg-effects,.sg-savedresponse) { display:none; }
-.sg-chat .sg .sg-row.sg-compact .sg-detail { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
-.sg-chat .sg .sg-row.sg-compact .sg-detail-body { flex:1 1 auto; min-width:0; padding:0; }
-.sg-chat .sg .sg-row.sg-compact .sg-choices { margin:0; }
-.sg-chat .sg .sg-row.sg-compact .sg-detail-footer { flex:none; margin-left:auto; padding:0; cursor:auto; }
-.sg-chat .sg .sg-row.sg-compact .sg-actionarea { border-top:0; padding-top:0; margin-top:0; }
-.sg-chat .sg .sg-actionarea { border-top:0; padding-top:0; }
-
-/* A chat card stays at most 250px tall: its title and buttons stay in view and the content between them scrolls. */
-.sg-chat .sg .sg-row { max-height:250px; display:flex; flex-direction:column; overflow:hidden; box-sizing:border-box; }
-.sg-chat .sg .sg-row > .sg-rowhead { flex:none; }
-.sg-chat .sg .sg-row > .sg-detail { flex:1 1 auto; min-height:0; }
-.sg-chat .sg .sg-row:not(.sg-compact) > .sg-detail { display:flex; flex-direction:column; }
-.sg-chat .sg .sg-row:not(.sg-compact) .sg-detail-body { flex:1 1 auto; min-height:0; overflow-y:auto; }
-.sg-chat .sg .sg-row:not(.sg-compact) .sg-detail-footer { flex:none; }
-/* A compact card scrolls too: its choices scroll beside a pinned Send/Approve, so a long list never hides the buttons. */
-.sg-chat .sg .sg-row.sg-compact > .sg-detail { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-rows:minmax(0,1fr); align-items:end; gap:6px 10px; }
-.sg-chat .sg .sg-row.sg-compact .sg-detail-body { min-height:0; max-height:100%; overflow-y:auto; align-self:stretch; }
-.sg-chat .sg .sg-row.sg-compact .sg-detail-footer { margin-left:0; }
-/* A card with questions is a small form, not a one-line choice: it grows to its content (scrolling only when very long),
-   the questions take the full width and Send sits below them on the right. */
-.sg-chat .sg .sg-row:has(.sg-question) { max-height:min(720px,80vh); }
-.sg-chat .sg .sg-row.sg-compact:has(.sg-question) > .sg-detail { display:flex; flex-flow:column nowrap; align-items:stretch; gap:10px; }
-.sg-chat .sg .sg-row.sg-compact:has(.sg-question) .sg-detail-body { flex:0 1 auto; min-height:0; max-height:none; overflow-y:auto; }
-.sg-chat .sg .sg-row.sg-compact:has(.sg-question) .sg-detail-footer { flex:none; align-self:flex-end; }
-.sg-chat .sg-question { margin:12px 0 0; padding:0 0 12px; }
-.sg-chat .sg-question:first-child { margin-top:2px; }
-.sg-chat .sg-question:last-child { padding-bottom:0; border-bottom:0; }
-.sg-chat .sg-question legend { font-size:12.5px; font-weight:500; }
-.sg-chat .sg-question-choices { margin:8px 0 0; }
-.sg-chat .sg .sg-question .sg-choice { min-height:0; padding:7px 10px; border-radius:8px; text-align:left; }
-.sg-chat .sg .sg-question .sg-question-notes { min-height:32px; margin-top:6px; resize:none; }
-.sg-chat .sg-question-titled > legend { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-.sg-chat .sg-question-titled .sg-question-choices { margin-top:0; }
-
-/* Chat cards sit at a smaller scale than Focus: tighter padding, smaller type and controls. */
-.sg-chat .sg .sg-row { padding:10px 12px; }
-.sg-chat .sg .sg-rowtitle { font-size:13px; line-height:1.4; }
-.sg-chat .sg-detail { padding-top:6px; font-size:12px; }
-.sg-chat .sg .sg-detail-body { scrollbar-width:thin; }
-.sg-chat .sg-content-label { font-size:10.5px; }
-.sg-chat .sg-content-value, .sg-chat .sg-preview, .sg-chat .sg-report { font-size:12px; }
-.sg-chat .sg textarea.sg-message-editor { font-size:12px; line-height:1.55; }
-.sg-chat .sg-email > [data-sg-field="subject"] { margin-top:10px; }
-.sg-chat .sg-email > .sg-content-label { margin-top:6px; }
-.sg-chat .sg .sg-choice { font-size:12px; }
-.sg-chat .sg .sg-choice-name { font-size:12px; line-height:18px; }
-.sg-chat .sg .sg-choice-explanation { font-size:11px; line-height:16px; }
-.sg-chat .sg .sg-actions button { min-height:24px; padding:2px 10px; font-size:11.5px; line-height:18px; }
-.sg-chat .sg-choices > div { gap:4px; }
-.sg-chat .sg .sg-choice { min-height:24px; padding:2px 8px; }
-.sg-chat .sg .sg-choice-name { font-size:11.5px; font-weight:500; }
-@media (pointer:coarse) { .sg-chat .sg .sg-choice { min-height:36px; } }
-/* Browser action: the heading, the tab's line (its page label and Open browser), Chat's own tab card where there is no live view
-   (styled in chat-view.css), or a plain line when the tab is gone. */
+/* Browser action: the heading, the tab's live view, Chat's own tab card where there is no live view (styled in chat-view.css),
+   or a plain line when the tab is gone. */
 .sg-browser-heading { margin:0 0 6px; font-size:14px; font-weight:600; color:var(--fg); }
-.sg-browser-tab { display:flex; align-items:center; gap:10px; margin:0 0 14px; min-width:0; max-width:100%; }
+.sg-browser-tab { margin:0 0 14px; min-width:0; max-width:100%; }
 .sg-browser-tab button.gchat-tab-reference { max-width:100%; padding:7px 10px; font-size:12px; }
 .sg-browser-tab .sg-notice { margin:0; }
-.sg-browser-label { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px; color:var(--fg-2); }
-.sg-browser-tab button.sg-browser-open { flex:none; height:30px; padding:0 14px; font-size:12px; }
-/* The live view's pop-up (signoffs.js openBrowserPopup), on the shared modal: large, the live view filling it, the page label
-   as its title and the note with the two answers at its foot. The picture keeps its shape and fits the space both ways. */
-/* Over everything, notices and toasts included (setup notices sit at 10060). */
-.overlay.sg-browser-overlay { z-index:10100; align-items:center; padding:3vh 3vw; }
-.modal.sg-browser-popup { display:flex; flex-direction:column; width:min(1280px, 94vw); height:88vh; max-height:100%; }
-.sg-browser-popup .mhead { flex:none; padding:12px 16px 10px; }
-.sg-browser-popup .mhead .mt { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.sg-browser-popup .mbody { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; max-height:none; padding:10px 16px; overflow:hidden; }
-.sg-browser-live { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
-.sg-browser-live > .aglive { flex:1 1 auto; min-height:0; padding:0; }
-.sg-browser-live .aglive-stage { flex:1 1 auto; min-height:0; }
-.sg-browser-live .aglive-screen { width:auto; height:auto; max-width:100%; max-height:100%; }
-.sg-browser-foot { flex:none; flex-wrap:wrap; padding:10px 16px 14px; }
-.sg-browser-foot textarea.sg-browser-note { flex:1 1 220px; min-width:0; height:36px; min-height:36px; padding:8px 12px; resize:none; box-sizing:border-box; font-size:13px; }
-.sg-browser-foot .sg-browser-error { flex-basis:100%; margin:0; color:var(--danger); font-size:12px; }
-.sg-browser-foot [hidden] { display:none; }
+.sg-browser-tab .agfocus-desktop-view { min-height:0; padding:0; }
+.sg-browser-tab .aglive-screen { max-width:100%; }
 
-/* Attachments: the files, tables and records a Signoff's text links to, shown under the text. Each has its own capped scroll. */
-.sg-attachments:not([hidden]) { display:flex; flex-direction:column; gap:12px; margin:0 0 16px; }
+/* Attachments: the files, tables and records a Signoff's text links to, as a row of filled pills under the text. A pill opens
+   its attachment as a cover over the right pane. `button.sg-attachment-pill:not(.btn)` outranks Focus's general bordered-button
+   rule (app.css `.agfocus button:not(.btn)`). */
+.sg-attachments:not([hidden]) { display:flex; flex-direction:column; gap:8px; margin:0 0 16px; }
 .sg-attachments-heading { margin:0; font-size:12px; font-weight:600; color:var(--fg-2); }
-.sg-attachment { border:1px solid var(--line); border-radius:8px; outline:none; transition:box-shadow .3s, border-color .3s; scroll-margin-top:12px; }
-.sg-attachment-flash { border-color:var(--fg-2); box-shadow:0 0 0 3px var(--hover); }
-.sg-attachment-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:6px 10px; border-bottom:1px solid var(--line); }
-.sg-attachment-names { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px; min-width:0; overflow-wrap:anywhere; }
-.sg-attachment-title { font-size:13px; font-weight:600; }
-.sg-attachment-kind, .sg-attachment-sub { font-size:11px; color:var(--fg-2); }
-.sg-attachment-open { flex:none; }
-.sg-attachment-head .sg-attachment-full-toggle { flex:none; display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; min-height:30px; padding:0; margin-left:auto; border:0; border-radius:6px; background:none; color:var(--fg-2); }
-.sg-attachment-head .sg-attachment-full-toggle:hover { background:var(--hover); color:var(--fg); }
-/* View in full (js/signoff-attachments.js): the attachment covers its pane; only the body and the minimize button remain. */
-.sg-attachment.sg-attachment-full { position:fixed; z-index:60; display:flex; flex-direction:column; box-sizing:border-box; margin:0; border:0; border-radius:0; background:var(--bg); box-shadow:none; }
-.sg-attachment.sg-attachment-full > .sg-attachment-head { position:absolute; top:8px; right:12px; z-index:1; padding:0; border:0; }
-.sg-attachment.sg-attachment-full > .sg-attachment-head > :not(.sg-attachment-full-toggle) { display:none; }
-.sg-attachment.sg-attachment-full .sg-attachment-full-toggle { background:color-mix(in srgb, var(--fg) 9%, var(--bg)); }
-.sg-attachment.sg-attachment-full > .sg-attachment-body { flex:1; min-height:0; max-height:none; padding:16px 52px 16px 20px; }
-.sg-attachment.sg-attachment-full > .sg-attachment-body-pdf { padding:0; }
-.sg-attachment.sg-attachment-full .sg-attachment-pdf { height:100%; min-height:0; }
-.sg-attachment-body { max-height:480px; overflow:auto; padding:10px 12px; }
+.sg-attachment-pills { display:flex; flex-wrap:wrap; gap:6px; }
+.sg-attachments button.sg-attachment-pill:not(.btn) { display:inline-flex; align-items:center; gap:7px; height:30px; min-height:30px; max-width:100%; margin:0; padding:0 12px 0 10px;
+  border:0; border-radius:999px; background:color-mix(in srgb, var(--fg) 7%, transparent); color:var(--fg); font:500 12.5px/1 var(--sans); cursor:pointer; transform:none; box-sizing:border-box; }
+.sg-attachments button.sg-attachment-pill:not(.btn):hover { background:color-mix(in srgb, var(--fg) 11%, transparent); color:var(--fg); transform:none; }
+.sg-attachment-pill-icon { flex:none; display:inline-flex; color:var(--fg-2); }
+.sg-attachment-pill-icon svg { width:14px; height:14px; }
+.sg-attachment-pill-name { min-width:0; max-width:230px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sg-attachment-pill-kind { flex:none; color:var(--fg-2); font-size:11px; font-weight:400; }
+
+/* The open attachment covers the whole right pane (placed by signoff-attachments.js): its names, Open and minimize on top,
+   its body below with its own scroll. */
+.sg-attachment.sg-attachment-full { position:fixed; z-index:60; display:flex; flex-direction:column; box-sizing:border-box; margin:0; background:var(--bg); outline:none; }
+.sg-attachment-full > .sg-attachment-head { flex:none; display:flex; align-items:center; gap:8px; min-width:0; margin:0; padding:8px 12px 8px 20px; border-bottom:1px solid var(--line); }
+.sg-attachment-names { flex:1; display:flex; align-items:baseline; gap:6px; min-width:0; overflow:hidden; white-space:nowrap; }
+.sg-attachment-title { min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:13px; font-weight:600; }
+.sg-attachment-kind { flex:none; font-size:11px; color:var(--fg-2); }
+.sg-attachment-sub { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:11px; color:var(--fg-2); }
+.sg-attachment-full .sg-attachment-open { flex:none; }
+.sg-attachment-full button.sg-attachment-min:not(.btn) { flex:none; display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; min-height:30px; padding:0;
+  border:0; border-radius:6px; background:color-mix(in srgb, var(--fg) 9%, var(--bg)); color:var(--fg-2); transform:none; }
+.sg-attachment-full button.sg-attachment-min:not(.btn):hover { background:var(--hover); color:var(--fg); transform:none; }
+.sg-attachment-full > .sg-attachment-body { flex:1; min-height:0; overflow:auto; padding:16px 20px; }
+.sg-attachment-full > .sg-attachment-body.sg-attachment-body-pdf { overflow:hidden; padding:0; }
 .sg-attachment-body > .sg-notice { margin:0 0 6px; }
 .sg-attachment-body > :last-child { margin-bottom:0; }
 .sg-attachment-text { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .sg-attachment-image { display:block; max-width:100%; height:auto; }
-/* A PDF in the browser's own viewer: a tall page window with the viewer's own scrolling, zoom and search. */
-.sg-attachment-body.sg-attachment-body-pdf { max-height:none; overflow:hidden; padding:0; }
-.sg-attachment-pdf { display:block; width:100%; height:min(78vh, 900px); min-height:360px; border:0; background:var(--bg); }
+.sg-attachment-video { display:block; width:100%; max-height:70vh; background:#000; border-radius:8px; }
+.sg-attachment-pdf { display:block; width:100%; height:100%; border:0; background:var(--bg); }
 .sg-attachment-table { max-width:100%; overflow-x:auto; margin:0 0 6px; }
 .sg-attachment-table table { border-collapse:collapse; font-size:12px; }
 .sg-attachment-table th, .sg-attachment-table td { padding:3px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; overflow-wrap:anywhere; }

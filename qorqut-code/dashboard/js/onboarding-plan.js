@@ -23,6 +23,8 @@ const onboardingPlan = (() => {
     return current + 1 < list.length ? list[current + 1].start : -1;
   }
   const RETIRED_START = new Set(['start', 'terminal', 'managed-start']);
+  const RETIRED_BEFORE_HELLO = new Set(['projects', 'signoffs', 'settings', 'privacy', 'connect-overview', 'browser-setup', 'attention',
+    'activity', 'calendar', 'learning', 'context', 'connectors', 'connect-more', 'journal']);
   // Where an interrupted walkthrough continues: the first step saved under that id, else the beginning.
   function resumeIndex(steps, saved) {
     if (!saved || saved.status !== 'in_progress') return 0;
@@ -40,6 +42,9 @@ const onboardingPlan = (() => {
     if (index < 0 && ['connectors', 'connect-more'].includes(saved.step)) index = find('browser-setup');
     // The retired Journal step (a Testing mode view) continues at the step that followed it.
     if (index < 0 && saved.step === 'journal') index = find('projects');
+    // Every step between Focus and the hello is retired: progress saved at one of them, or at a step that used to resume
+    // there, continues at the hello.
+    if (index < 0 && RETIRED_BEFORE_HELLO.has(saved.step)) index = find('chat');
     return index < 0 ? 0 : index;
   }
   // Whether the hello on the last step can be answered. `clients` is GET /root/agent-clients ({claude, codex}, each with `installed` and

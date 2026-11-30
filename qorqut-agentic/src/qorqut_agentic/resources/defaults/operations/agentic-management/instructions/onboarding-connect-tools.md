@@ -36,6 +36,13 @@ still names something the owner must do (install Google Chrome, restart the
 computer), tell them exactly that, record the site as not connected with that
 reason and continue.
 
+When the owner's email or calendar is Google (Gmail, Google Calendar), do not
+use the browser path: set up the Google connection instead. Run `google_setup`
+with action `status`, ask for the owner's one approval with `google_setup_start`,
+and follow the instructions the result returns. Gmail and Google Calendar then
+work through that one connection, and sending an email still needs the owner's
+approval in a Signoff.
+
 ## What you cannot set up yourself
 
 Tell the owner plainly, once, and only for tools they asked about:
@@ -50,6 +57,12 @@ Tell the owner plainly, once, and only for tools they asked about:
 - **WhatsApp**: run `whatsapp_setup` with `start`, then ask the owner to scan
   the code in Settings > Connections > WhatsApp with their phone. The code is
   never shown in Chat. Sending always needs their approval in a Signoff.
+- **Google** (Gmail, Google Calendar): run the Google set-up above. The owner
+  approves it once on a card, and signs in to Google themselves in the live
+  browser view; never ask for or type their Google password.
+- **Slack**: when the owner's chat tool is Slack, or they ask for Slack, read
+  `agentic-management/set-up-slack` and follow it instead of a plain browser
+  sign-in. You do every step in the agent browser; the owner copies nothing.
 - **Telegram and Fastmail** are optional parts of the installation itself and
   cannot be added from a conversation. Record the request as open.
 

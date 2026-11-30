@@ -29,6 +29,8 @@ class Database:
         self.connection.executescript('''
             CREATE TABLE native_session_owners (agent_id TEXT PRIMARY KEY, consumer_id TEXT, generation INTEGER);
             CREATE TABLE agent_activity (agent_id TEXT, session_id TEXT, registration_id TEXT);
+            CREATE TABLE inbox_events (id INTEGER PRIMARY KEY, actor_id TEXT, created_at TEXT);
+            CREATE TABLE inbox_deliveries (agent_id TEXT, event_id INTEGER, required INTEGER);
         ''')
 
     @contextmanager

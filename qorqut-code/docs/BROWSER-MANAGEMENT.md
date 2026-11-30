@@ -184,7 +184,7 @@ has the sign-in. `open` and `sign_out` take a `site` (a domain or its https sign
 the sites recorded for the browser.
 
 * `open` opens the sign-in address in a new tab of the Shared browser, on every computer, and answers
-  `{"opened": "slack.com", "where": "live_view", "agent": "Ordubashy", "next": "..."}`. `agent` is the caller, whose **Browser** tab
+  `{"opened": "notion.so", "where": "live_view", "agent": "Ordubashy", "next": "..."}`. `agent` is the caller, whose **Browser** tab
   the owner opens in the dashboard ([the live view](#the-owners-live-view)); the site's page is among that tab's pages, and the
   panel shows the first listed page when it opens. `next` carries the instruction: wait until the owner says they are done, then
   open the site and check; ask for a password or code only if the owner cannot use the live view. It adds that every agent

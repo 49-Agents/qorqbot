@@ -132,6 +132,20 @@ class OpenedFile:
             remaining -= len(chunk)
         return None if remaining <= 0 else digest.hexdigest()
 
+    def chunks_range(self, start, length):
+        """At most ``length`` bytes from ``start`` of the opened descriptor, in CHUNK pieces."""
+        try:
+            self.stream.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = self.stream.read(min(CHUNK, remaining))
+                if not chunk:
+                    return
+                remaining -= len(chunk)
+                yield chunk
+        finally:
+            self.close()
+
     def chunks(self):
         """The file as it was when opened: at most its opened size, read from the opened descriptor."""
         self.stream.seek(0)

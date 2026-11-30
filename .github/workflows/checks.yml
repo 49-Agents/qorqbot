@@ -91,7 +91,7 @@ jobs:
           python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
-            './qorqut-code/app[service]'
+            ./services/email-engine './qorqut-code/app[service]'
       - name: Run application and release-tool unit tests
         run: |
           python -I -B -m unittest discover -s qorqut-system/tests
@@ -140,7 +140,7 @@ jobs:
           python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
-            './qorqut-code/app[service]'
+            ./services/email-engine './qorqut-code/app[service]'
       - name: Run application, release-tool and layer unit tests
         env:
           # The managed host tests start real host processes that import the tests' own fake driver: the host takes
@@ -187,7 +187,7 @@ jobs:
           python -m pip install --no-build-isolation -c qorqut-code/app/service-constraints.txt \
             ./qorqut-agentic ./dependencies/document-history \
             ./qorqut-code/qorqut-operations ./qorqut-code/qorqut-context ./qorqut-system \
-            './qorqut-code/app[service]'
+            ./services/email-engine './qorqut-code/app[service]'
       # Each test step reports whether the one before it was green, so one run lists everything that is red here.
       - name: Run the system layer's tests
         if: success() || failure()

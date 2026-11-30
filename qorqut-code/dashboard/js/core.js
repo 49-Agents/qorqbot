@@ -377,7 +377,7 @@ function notify(n) {
 const NOTE_BELL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9Z"/><path d="M10 21h4"/></svg>';
 const NOTE_INFO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/></svg>';
 function noteCardHTML(icon, heading, line) {
-  return `<span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name">${esc(heading)}</span>${line ? `<span class="reply-preview">${esc(line)}</span>` : ""}</span>`;
+  return `<span class="reply-icon" aria-hidden="true">${icon}</span><span class="reply-copy"><span class="reply-name" title="${esc(heading)}">${esc(heading)}</span>${line ? `<span class="reply-preview">${esc(line)}</span>` : ""}</span>`;
 }
 // A reply: the agent's glyph, its name, and one preview line of the reply.
 const replyToastHTML = n => noteCardHTML(agentGlyph({agent_id:n.replyAgentId}, 28), n.text, n.sub || "");
@@ -396,7 +396,7 @@ function notePump() {
     const n = _notes.queue.shift(); _notes.live++;
     const el = document.createElement("div");
     const actions = Array.isArray(n.actions) ? n.actions.filter(a => a && a.label && typeof a.run === "function") : [];
-    el.className = "toast in has-x reply-toast" + (n.fold ? " fold" : "") + (n.reminder || n.replyAgentId ? "" : " plain-toast") + (actions.length ? " has-actions" : "");
+    el.className = "toast in has-x reply-toast" + (n.fold ? " fold" : "") + (n.reminder ? " reminder-toast" : n.replyAgentId ? "" : " plain-toast") + (actions.length ? " has-actions" : "");
     if (n.color) el.style.setProperty("--c", n.color);
     if (n.reminder) { el.setAttribute("aria-label", `Reminder: ${n.text}`); }
     el.innerHTML = n.reminder ? reminderToastHTML(n) : n.replyAgentId ? replyToastHTML(n) : plainToastHTML(n);
@@ -454,9 +454,8 @@ const SVG_CHECK = `<svg width="12" height="12" viewBox="0 0 12 12" fill="none" s
 
 let _modal = null;
 // beforeClose (optional, async) can refuse a user-initiated close (X, Escape, backdrop); isDirty (optional) marks a dialog whose
-// unsaved work a replacing dialog must not discard, so the new one stacks above it instead. ownsEscape (optional) says an Escape
-// key event belongs to what it was typed into (a live browser view), so it does not close the dialog.
-function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClose, stack = false, beforeClose, isDirty, ownsEscape } = {}) {
+// unsaved work a replacing dialog must not discard, so the new one stacks above it instead.
+function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClose, stack = false, beforeClose, isDirty } = {}) {
   // A replacing dialog stacks (rather than disposing anything) whenever any dialog in the open chain holds unsaved work, so a clean
   // child can never authorize discarding a dirty ancestor.
   const chainDirty = () => { for (let m = _modal; m; m = m.parent) if (m.el?.isConnected && m.isDirty?.()) return true; return false; };
@@ -493,7 +492,7 @@ function modal({ title = "", body = "", actions = [], width = 520, onOpen, onClo
     asking = true;
     try { if (await beforeClose()) close(); } finally { asking = false; }
   };
-  const onKey = e => { if (e.key === "Escape" && !_menu && _modal?.el === el && !ownsEscape?.(e)) { e.stopPropagation(); requestClose(); } };
+  const onKey = e => { if (e.key === "Escape" && !_menu && _modal?.el === el) { e.stopPropagation(); requestClose(); } };
   const foot = el.querySelector(".mfoot");
   actions.forEach(a => {
     const b = document.createElement("button");

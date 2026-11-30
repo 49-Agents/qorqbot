@@ -3,8 +3,8 @@
 Ordubashy and the installation owner can list calendars, list/get events,
 create/update/delete events and accept/decline/tentatively respond to invitations.
 Changes go straight to the connected provider. Core ships no provider adapter: each connection type is supplied by an
-optional extension, Google Calendar by `qorqut-google-calendar` (`extensions/google-calendar/` in this repository) and Fastmail
-CalDAV by `qorqut-fastmail`. A connection whose extension is not selected is reported as `provider_unavailable`. Which account
+extension, Google Calendar by `qorqut-google` (`extensions/google/` in this repository, built into every download) and Fastmail
+CalDAV by the optional `qorqut-fastmail`. A connection whose extension is not selected is reported as `provider_unavailable`. Which account
 an event belongs to is the owner's choice of connection and calendar. Apple Calendar and Qorqut display the same provider
 events. There is no local event database, background sync worker, scheduling policy, conflict checker or additional approval
 workflow.
@@ -26,23 +26,13 @@ Core saves a connection with the provider-neutral `qorqut.calendar.connect.save_
 its own one-time setup helper that calls it. Neither provider is part of the core, and a connection works only while its
 extension is selected.
 
-### Google (optional extension)
+### Google
 
-The optional `qorqut-google-calendar` package (`qorqut_google_calendar.extension:create`, selected through the host's extensions
-setting; prepared with `tools/prepare-local.py --with-google-calendar`) supplies the `google` connection type to these same
-`calendar_*` operations. Enable the Google Calendar API in a Google Cloud project, configure its OAuth consent screen, download
-an OAuth client of type **Desktop app**, then run its helper outside Git:
-
-```sh
-python -m qorqut_google_calendar.connect --name main \
-  --google-client /private/google-desktop-client.json \
-  --config /private/calendar.json
-```
-
-The helper uses the installed-application OAuth flow with PKCE and a loopback callback, requests calendar event editing and
-calendar metadata reading (not Gmail access), and stores the actual primary calendar identity and refresh token without printing
-secrets. The OAuth setup details, the selection entry and the adapter's behavior are in the package's
-[docs/CALENDAR.md](../extensions/google-calendar/docs/CALENDAR.md).
+Google Calendar and Gmail use one Google connection, which the owner's Ordubashy sets up with `google_setup`: the owner approves
+once, then Ordubashy makes the "Personal" Google app in the owner's Google account and connects it, and the owner signs in to
+Google himself. The key carries the Gmail and Calendar scopes, so one connection serves both. The connection shows in **Settings >
+Connections > Google** with the owner's address and **Disconnect**, and it needs no `calendar.json` entry. A `calendar.json` entry
+with its own OAuth client (provider `google`), made with `qorqbot calendar-connect`, keeps working and is read on every tool call.
 
 ### Fastmail (optional extension)
 
@@ -131,7 +121,7 @@ API behavior, not live account authorization or external delivery.
 Focused checks: `app/tests/test_calendar_tools.py` (the provider seam and the private-calendar boundary, with an in-memory
 adapter and no provider package installed), `app/tests/test_calendar_statuses.py` (personal status store and route), the
 companion dashboard's `tests/test_calendar_browser.js` and, for the Google adapter, its connection helper and its selection,
-`extensions/google-calendar/tests`. They use an empty temporary v1.2 instance,
+`app/tests/test_google_calendar.py`, `test_google_calendar_seam.py` and `test_google_calendar_migration.py`. They use an empty temporary v1.2 instance,
 the composed Operations/Context engines and fake calendar providers; no live
 configuration, service workers or agent sessions are started. Set
 `QORQUT_TEST_ROLE_ROOT` to the paired role source for these checks.

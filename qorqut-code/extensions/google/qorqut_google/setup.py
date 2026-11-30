@@ -1,0 +1,539 @@
+"""Setting up the owner's Google from a conversation: the lifecycle, the two tools and what finishing needs from the host.
+
+Nothing here runs until the owner asks Ordubashy to connect Google. ``Setup`` is the lifecycle, with every file in the
+extension's private folder (``store.py``) and only a waiting listener and the last failure held in memory:
+
+* ``google_setup_start`` is the ONE Signoff of the whole set-up: the owner approves a card, and ``apply`` records the
+  approval (``approval.json``) and answers with the instructions Ordubashy follows (``text.INSTRUCTIONS``).
+* ``google_setup connect`` needs that approval. It opens a one-shot loopback listener, stores the pending connect (the app id
+  and secret, the PKCE verifier, the ``state``, the port, the expiry) and returns Google's consent address.
+* The listener, or ``google_setup finish`` with the address the browser ended on, checks the ``state``, exchanges the code,
+  checks both scopes were granted, reads the address from the Gmail profile, SAVES the connection, uses up the approval,
+  hands the account to the email engine, grants the bound Ordubashy the Gmail and Calendar capabilities and restarts his
+  session with a one-line notice. A failure before the save saves nothing; the code, the secret and the key never appear in a
+  result, an error, a note or a log line.
+* ``disconnect`` removes the account from the engine, revokes the key at Google (best effort) and forgets the record.
+
+The owner's Settings card reads ``status`` and calls ``disconnect`` through ``routes.py``; it has no connect button.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hmac
+import json
+import logging
+import secrets
+import threading
+import time
+
+from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.application.plans import PlanBuilder, schema
+from qorqut_operations.contracts import DomainError, FieldChange, PolicyDecision, PreviewResource, StructuredPreview, plain
+
+from . import oauth, store, text
+from .listener import LIFETIME, Listener
+
+LOG = logging.getLogger(__name__)
+
+# What finishing gives the bound Ordubashy: the Gmail tools' own capability and the Calendar capability the calendar tools
+# (Lane F) will use with the same key. An explicit "deny" the owner put on a tool in the agent's settings is never touched.
+GRANTS = ("manage_gmail", "manage_calendar")
+ACTIONS = ("status", "connect", "finish", "disconnect")
+MAX_FIELD = 2048
+
+
+def _now(clock=time.time) -> str:
+    return datetime.fromtimestamp(clock(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _plain_text(value) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() and len(value) <= MAX_FIELD else None
+
+
+class Setup:
+    def __init__(self, folder, host, *, engine, transport=None, clock=time.time, listen=Listener):
+        """``folder``: the extension's ``PrivateFolder``; ``host``: what finishing needs from the installation
+        (``RuntimeHost``); ``engine``: a callable giving the engine client (``put_account``, ``delete_account``,
+        ``accounts``); ``transport``: an ``httpx`` transport for Google's endpoints (tests)."""
+        self.folder, self.host, self.engine = folder, host, engine
+        self.transport, self.clock, self.listen = transport, clock, listen
+        self.lock = threading.RLock()
+        self.busy = threading.Lock()
+        self.listener, self.failure = None, None
+        self.stopping = threading.Event()
+
+    # -- service lifecycle ---------------------------------------------------------------------------------------------------
+    def stop(self, timeout=5):
+        """Close a waiting listener (the process ending does it too: the thread is a daemon)."""
+        self.stopping.set()
+        with self.lock:
+            self._end_listener()
+
+    def _end_listener(self):
+        listener, self.listener = self.listener, None
+        if listener is not None:
+            listener.close()
+
+    # -- what is saved ---------------------------------------------------------------------------------------------------------
+    def connection(self) -> dict | None:
+        """The public connection record plus ``account_id``, or None while Google is not connected (also when the saved
+        file cannot be used: the tools then say not connected, and ``status`` says needs attention)."""
+        try:
+            record = store.load(self.folder)
+        except DomainError:
+            return None
+        return store.public(record) if record is not None else None
+
+    def accounts(self) -> tuple:
+        """The Gmail account for the email engine: asked after every engine start."""
+        try:
+            record = store.load(self.folder)
+        except DomainError:
+            return ()
+        if record is None:
+            return ()
+        return ({"kind": "gmail", "account_id": store.account_id(record["email"]), "address": record["email"],
+                 "client_id": record["client_id"], "client_secret": record["client_secret"],
+                 "refresh_token": record["refresh_token"]},)
+
+    def _live_pending(self):
+        """The pending connect that has not expired, or None; an expired or unusable one is removed."""
+        try:
+            pending = store.load_pending(self.folder)
+        except DomainError:
+            pending = None
+            self._quietly(store.clear_pending)
+        if pending is not None and pending["expires_at"] <= self.clock():
+            self._quietly(store.clear_pending)
+            return None
+        return pending
+
+    def _approval(self):
+        try:
+            return store.load_approval(self.folder)
+        except DomainError:
+            self._quietly(store.clear_approval)
+            return None
+
+    def _quietly(self, call):
+        try:
+            call(self.folder)
+        except DomainError:
+            pass
+
+    # -- the state -----------------------------------------------------------------------------------------------------------------
+    def status(self) -> dict:
+        """``{state, note, email?, connected_at?, problem?}``; state is one of ``not_set_up``, ``approved``,
+        ``waiting_for_google``, ``connected``, ``needs_attention``."""
+        with self.lock:
+            return self._status()
+
+    def _view(self, state, record=None) -> dict:
+        view = {"state": state, "note": text.NOTES[state]}
+        if record is not None:
+            view.update(email=record["email"], connected_at=record["connected_at"])
+        if self.failure and state in {"approved", "waiting_for_google", "needs_attention"}:
+            view["problem"] = self.failure
+        return view
+
+    def _status(self) -> dict:
+        try:
+            record = store.load(self.folder)
+        except DomainError:
+            return self._view("needs_attention")
+        if record is not None:
+            return self._view("needs_attention" if self._engine_state(record) == "reconnect_required" else "connected", record)
+        if self._live_pending() is not None:
+            return self._view("waiting_for_google")
+        return self._view("approved" if self._approval() is not None else "not_set_up")
+
+    def _engine_state(self, record):
+        """The engine's own word for the account (``ready``, ``reconnect_required``, ``unreachable``); None when the engine
+        cannot say (not running): a connection is then simply connected."""
+        try:
+            wanted = store.account_id(record["email"])
+            return next((item.get("state") for item in self.engine().accounts() if item.get("account_id") == wanted), None)
+        except Exception:  # noqa: BLE001 - status never fails because the engine does
+            return None
+
+    def next_step(self, view) -> str | None:
+        """What Ordubashy does next, while set-up is open."""
+        return {"approved": text.INSTRUCTIONS, "waiting_for_google": text.WAITING,
+                "needs_attention": text.NEEDS_ATTENTION}.get(view["state"])
+
+    # -- the approval ------------------------------------------------------------------------------------------------------------
+    def require_startable(self):
+        """Raise unless a new approval makes sense: nothing connected and no unused approval."""
+        with self.lock:
+            try:
+                connected = store.load(self.folder) is not None
+            except DomainError:
+                connected = True
+            if connected:
+                raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+            if self._approval() is not None:
+                raise DomainError("invalid_transition", text.ALREADY_APPROVED)
+
+    def approve(self, agent_id, plan_hash):
+        """Record the owner's approval of the set-up (from the Signoff's ``apply``)."""
+        with self.lock:
+            self.require_startable()
+            store.save_approval(self.folder, {"approved_at": _now(self.clock), "agent_id": agent_id, "plan": plan_hash})
+            self.failure = None
+
+    # -- connect -------------------------------------------------------------------------------------------------------------------
+    def connect(self, agent_id, client_id, client_secret) -> dict:
+        client_id, client_secret = _plain_text(client_id), _plain_text(client_secret)
+        if client_id is None or client_secret is None:
+            raise DomainError("validation_error", "Give the client id and the client secret of the Desktop client")
+        with self.lock:
+            if self.stopping.is_set():
+                raise DomainError("operation_unavailable", "Qorqbot is stopping. Try again in a moment.", retryable=True)
+            try:
+                connected = store.load(self.folder) is not None
+            except DomainError:
+                connected = True
+            if connected:
+                raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+            approval = self._approval()
+            if approval is None or approval["agent_id"] != agent_id:
+                raise DomainError("forbidden", text.NOT_APPROVED)
+            verifier, state = oauth.new_verifier(), secrets.token_urlsafe(32)
+            listener = self.listen(self.handle_return)
+            try:
+                store.save_pending(self.folder, {
+                    "client_id": client_id, "client_secret": client_secret, "verifier": verifier, "state": state,
+                    "port": listener.port, "expires_at": self.clock() + LIFETIME, "agent_id": agent_id})
+            except BaseException:
+                listener.close()
+                raise
+            self._end_listener()
+            self.listener, self.failure = listener, None
+            return {"state": "waiting_for_google", "consent_url": oauth.consent_url(client_id, listener.port, state, verifier),
+                    "expires_in_minutes": LIFETIME // 60, "next": text.WAITING}
+
+    # -- coming back from Google ---------------------------------------------------------------------------------------------------
+    def handle_return(self, query) -> str:
+        """The listener's call: ``"ok"``, ``"failed"`` or ``"refused"`` (no waiting connect, or a ``state`` that is not its)."""
+        with self.lock:
+            pending = self._live_pending()
+            if pending is None or not hmac.compare_digest(str(query.get("state", "")).encode(), pending["state"].encode()):
+                return "refused"
+        try:
+            self._come_back(pending, query)
+        except DomainError as problem:
+            self._failed(problem)
+            return "failed"
+        except Exception:  # noqa: BLE001 - only the fixed sentence is kept; never the reason, which may hold a value
+            self._failed(DomainError("operation_failed", oauth.UNKNOWN))
+            return "failed"
+        return "ok"
+
+    def finish(self, agent_id, address) -> dict:
+        """The fallback when the browser could not reach the listener: ``address`` is the full address it ended on."""
+        with self.lock:
+            pending = self._live_pending()
+            if pending is None:
+                raise DomainError("invalid_transition", text.NOTHING_WAITING)
+            if pending["agent_id"] != agent_id:
+                raise DomainError("forbidden", text.ONLY_ORDUBASHY)
+        query = oauth.parse_return(address, pending["port"])
+        if not hmac.compare_digest(str(query.get("state", "")).encode(), pending["state"].encode()):
+            raise DomainError("validation_error", oauth.WRONG_STATE)
+        try:
+            return self._come_back(pending, query)
+        except DomainError as problem:
+            self._failed(problem)
+            raise
+
+    def _come_back(self, pending, query) -> dict:
+        if "code" not in query or "error" in query:
+            raise DomainError("operation_failed", oauth.REFUSALS["access_denied"])
+        return self._complete(pending, query["code"])
+
+    def _failed(self, problem):
+        """A retryable failure (Google unreachable) keeps the pending connect, so ``finish`` can try again; every other one
+        ends it, because the one-time code is used up."""
+        with self.lock:
+            self.failure = problem.message
+            if not getattr(problem, "retryable", False):
+                self._quietly(store.clear_pending)
+        LOG.info("The Google set-up did not finish (%s)", problem.code)
+
+    def _complete(self, pending, code) -> dict:
+        if not self.busy.acquire(blocking=False):
+            raise DomainError("invalid_transition", "Google is already being connected. Check status in a moment.", retryable=True)
+        try:
+            with oauth.http_client(self.transport) as client:
+                got = oauth.exchange(client, client_id=pending["client_id"], client_secret=pending["client_secret"], code=code,
+                                     verifier=pending["verifier"], port=pending["port"])
+                address = oauth.profile_address(client, got["access_token"])
+            record = {"email": address, "client_id": pending["client_id"], "client_secret": pending["client_secret"],
+                      "refresh_token": got["refresh_token"], "scopes": got["scopes"], "agent_id": pending["agent_id"],
+                      "connected_at": _now(self.clock)}
+            with self.lock:
+                if store.load(self.folder) is not None:
+                    raise DomainError("invalid_transition", text.ALREADY_CONNECTED)
+                store.save(self.folder, record)       # nothing was saved before this line; the key is saved first, then used
+                self._quietly(store.clear_approval)
+                self._quietly(store.clear_pending)
+                self.failure = None
+                self._end_listener()
+            return self._after_save(record)
+        finally:
+            self.busy.release()
+
+    def _after_save(self, record) -> dict:
+        """Every step after the key is saved is idempotent and best effort: a failed one is named in the answer and retried by
+        the next ``status`` (the grant) or the next engine start (the account hand-over)."""
+        note, account = text.CONNECTED_NOTE, store.account_id(record["email"])
+        try:
+            self.engine().put_account({"kind": "gmail", "account_id": account, "address": record["email"],
+                                       "client_id": record["client_id"], "client_secret": record["client_secret"],
+                                       "refresh_token": record["refresh_token"]})
+        except DomainError as problem:
+            LOG.info("The Google account was not handed to the mail engine yet (%s)", problem.code)
+            note += text.ENGINE_LATER
+        agent_id = record["agent_id"]
+        try:
+            self.host.register_worker()
+            self.host.grant(agent_id, GRANTS)
+        except Exception as problem:  # noqa: BLE001 - retried by status; the reason's code only, never data
+            LOG.info("The Google access grant was not made yet (%s)", getattr(problem, "code", type(problem).__name__))
+        try:
+            self.host.restart(agent_id, text.CONNECTED_NOTICE, "google-connected:" + account)
+        except Exception as problem:  # noqa: BLE001 - the session picks Gmail up whenever it next opens
+            LOG.info("Ordubashy's session was not restarted after Google was connected (%s)",
+                     getattr(problem, "code", type(problem).__name__))
+        LOG.info("The Google set-up finished")
+        return {"state": "connected", "email": record["email"], "connected_at": record["connected_at"], "note": note}
+
+    def repair(self, agent_id):
+        """Run by ``status`` for the bound Ordubashy: give the capabilities again if a failed grant left them out. Quiet."""
+        try:
+            record = store.load(self.folder)
+            if record is not None and record["agent_id"] == agent_id:
+                self.host.grant(agent_id, GRANTS)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- disconnect ----------------------------------------------------------------------------------------------------------------
+    def disconnect(self) -> dict:
+        with self.lock:
+            self._end_listener()
+            record = store.load(self.folder)
+            if record is not None:
+                try:
+                    self.engine().delete_account(store.account_id(record["email"]))
+                except DomainError as problem:
+                    if problem.code != "operation_unavailable":     # the engine is not running: it holds nothing to remove
+                        raise DomainError("operation_failed", "The mail engine did not remove the account. Try again.") from None
+                with oauth.http_client(self.transport) as client:
+                    oauth.revoke(client, record["refresh_token"])
+                store.forget(self.folder)
+            store.clear_pending(self.folder)
+            store.clear_approval(self.folder)
+            self.failure = None
+            return self._status()
+
+
+class RuntimeHost:
+    """What finishing needs from the running installation, by the same means as the documented manual steps."""
+
+    def __init__(self, runtime, gmail=None):
+        self.runtime, self.gmail = runtime, gmail
+
+    def coordinator(self):
+        from qorqut.management.identity import configured_ordubashy
+        with self.runtime.database.read() as uow:
+            return configured_ordubashy(uow)
+
+    def register_worker(self):
+        """The maintenance step the Gmail tools' durable program needs (missing system workers are created)."""
+        if self.gmail is not None:
+            self.gmail.register_worker()
+
+    def grant(self, agent_id, capabilities) -> bool:
+        """The owner's grant of ``capabilities`` on the profile of ``agent_id``: ``agents_update`` of the profile's scope,
+        made as the installation owner. Capabilities already there are left as they are; whether anything was written."""
+        from qorqut.agents.models import GLOBAL_CAPABILITIES
+        from qorqut.management.identity import installation_owner
+        from qorqut_operations.contracts import InvocationContext, InvocationOptions, Principal
+        extension = frozenset(getattr(self.runtime.registry, "extension_global_capabilities", ()))
+        allowed = GLOBAL_CAPABILITIES | extension
+        with self.runtime.database.read() as uow:
+            owner = installation_owner(uow)
+            row = uow.connection.execute("SELECT revision, profile_json FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone()
+        if row is None:
+            raise DomainError("not_found", "Ordubashy's profile was not found")
+        held = [name for name in json.loads(row["profile_json"]).get("scope", {}).get("global_capabilities", ()) if name in allowed]
+        missing = [name for name in capabilities if name in allowed and name not in held]
+        if not missing:
+            return False
+        revision = row["revision"]
+        result = self.runtime.application.invoke(
+            InvocationContext(Principal(owner, "human"), global_capabilities=allowed, source="dashboard"),
+            "agents_update", {"agent_id": agent_id, "changes": {"scope": {"kind": "ecosystem",
+                                                                          "global_capabilities": sorted({*held, *missing})}}},
+            InvocationOptions(expected_revision=revision, idempotency_key=f"google-setup-grant-{agent_id}-{revision}"))
+        if result.status != "ok":
+            raise DomainError("operation_unavailable", "The Google access grant was not saved")
+        return True
+
+    def restart(self, agent_id, notice, key):
+        """Ordubashy's managed session closed and opened again (``SessionOpener.restart``), so its preparation adds the new
+        tools; ``notice`` is its first message. An agent that is off, or an installation in terminals, is left alone."""
+        from qorqut.native_chat import store as chat_store
+        chat = getattr(self.runtime, "native_chat", None)
+        opener = getattr(chat, "opener", None)
+        if opener is None:
+            return False
+        with self.runtime.database.read() as uow:
+            profile = chat_store.active_profile(uow.connection, agent_id, self.runtime.paths)
+        if profile is None:
+            return False
+        opener.restart(profile, notice, key)
+        return True
+
+
+# -- the tools --------------------------------------------------------------------------------------------------------------------
+
+SETUP_ARGUMENTS = schema({
+    "action": {"enum": list(ACTIONS), "description": "status, connect, finish or disconnect"},
+    # No limits in the schema: a validation message would quote the value, and these may be secrets. Setup checks sizes with
+    # fixed messages.
+    "client_id": {"type": "string", "description": "connect: the Desktop client's id"},
+    "client_secret": {"type": "string", "description": "connect: the Desktop client's secret"},
+    "address": {"type": "string", "description": "finish: the full address the browser ended on"},
+}, ("action",))
+START_ARGUMENTS = schema({}, ())
+
+
+class _Caller:
+    """Who may use the tools: the configured coordinator in person, at Global; resolved from the installation record, never
+    from a caller field. A role grant or a policy override cannot widen this."""
+
+    def __init__(self, application):
+        self.app = application
+
+    def caller(self, ctx, uow) -> str:
+        from dataclasses import replace
+        from qorqut.management.identity import configured_ordubashy
+        ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
+        coordinator = configured_ordubashy(uow)
+        if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None or ctx.project_id is not None
+                or not coordinator or ctx.principal_id != coordinator):
+            raise DomainError("forbidden", text.ONLY_ORDUBASHY)
+        return ctx.principal_id
+
+
+class StartTool(_Caller):
+    """``google_setup_start``: the ONE Signoff of the set-up. The card carries no argument from the agent."""
+
+    def __init__(self, application, setup):
+        super().__init__(application)
+        self.setup = setup
+
+    def register(self, registry):
+        registry.register(OperationDescriptor(text.START_TOOL, START_ARGUMENTS, effect_kind="records", supports_signoff=True,
+            signoff_category="internal_change", scope_kinds=frozenset({"global"}), exposure=frozenset({"mcp"}),
+            resolve_namespace=lambda ctx, args: "global", global_capability="read_global_context",
+            description=text.START_DESCRIPTION, prepare=self.prepare, apply=self.apply, validate_targets=self.validate_targets))
+        return self
+
+    def prepare(self, ctx, args, options, uow):
+        self.caller(ctx, uow)
+        self.setup.require_startable()
+        builder = PlanBuilder(ctx, text.START_TOOL, plain(args), text.CARD_TITLE, namespace="global",
+                              affected_scope={"kind": "global"})
+        resource = PreviewResource("google_setup", "google", text.CARD_RESOURCE)
+        builder.resources.append(resource)
+        builder.previews.append(StructuredPreview(resource, tuple(FieldChange(path, None, value) for path, value in text.CARD_FIELDS)))
+        builder.effects.append(text.CARD_EFFECT)
+        return builder.build()
+
+    def validate_targets(self, ctx, plan, uow):
+        self.caller(ctx, uow)
+        self.setup.require_startable()
+
+    def apply(self, ctx, plan, uow):
+        agent_id = self.caller(ctx, uow)
+        self.setup.approve(agent_id, plan.payload_hash)
+        return plain({"state": "approved", "next": text.INSTRUCTIONS})
+
+
+class SetupTool(_Caller):
+    """``google_setup`` for the configured Global Ordubashy in person. No Signoff: the one approval was given up front. The
+    work runs in ``external`` (outside any transaction); ``apply`` hands the outcome back. The typed arguments stay only in
+    the in-memory plan: the operation record keeps their hash and the result, which holds none of them."""
+
+    def __init__(self, application, setup):
+        super().__init__(application)
+        self.setup = setup
+        self.outcomes, self.guard = {}, threading.Lock()
+
+    def register(self, registry):
+        registry.register(OperationDescriptor(text.SETUP_TOOL, SETUP_ARGUMENTS, effect_kind="records", supports_signoff=False,
+            scope_kinds=frozenset({"global"}), exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global",
+            global_capability="read_global_context", description=text.SETUP_DESCRIPTION,
+            prepare=self.prepare, external=self.external, apply=self.apply))
+        return self
+
+    @staticmethod
+    def _check(args):
+        """The arguments each action takes, and no others; fixed messages that never repeat a value."""
+        wanted = {"status": set(), "disconnect": set(), "connect": {"client_id", "client_secret"}, "finish": {"address"}}
+        action = args["action"]
+        given = set(args) - {"action"}
+        if given != wanted[action]:
+            raise DomainError("validation_error", "google_setup " + action + " takes " + (
+                ", ".join(sorted(wanted[action])) if wanted[action] else "no other argument"))
+
+    def prepare(self, ctx, args, options, uow):
+        self.caller(ctx, uow)
+        self._check(args)
+        return PlanBuilder(ctx, text.SETUP_TOOL, args, "Google setup").build()
+
+    def external(self, ctx, plan):
+        with self.app.database.read() as uow:
+            agent_id = self.caller(ctx, uow)
+        args, action = plan.arguments, plan.arguments["action"]
+        if action == "connect":
+            outcome = self.setup.connect(agent_id, args["client_id"], args["client_secret"])
+        elif action == "finish":
+            outcome = self.setup.finish(agent_id, args["address"])
+        elif action == "disconnect":
+            self.setup.disconnect()
+            outcome = self.setup.status()
+        else:
+            self.setup.repair(agent_id)
+            outcome = self.setup.status()
+            step = self.setup.next_step(outcome)
+            if step:
+                outcome = {**outcome, "next": step}
+        with self.guard:
+            self.outcomes[plan.payload_hash] = outcome
+            while len(self.outcomes) > 64:
+                self.outcomes.pop(next(iter(self.outcomes)))
+
+    def apply(self, ctx, plan, uow):
+        self.caller(ctx, uow)
+        with self.guard:
+            if plan.payload_hash not in self.outcomes:
+                raise DomainError("operation_failed", "Google setup did not run. Try again.", retryable=True)
+            outcome = self.outcomes.pop(plan.payload_hash)
+        return plain(outcome)
+
+
+def start_policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """``google_setup_start`` is always held for the owner's approval and exists for Ordubashy alone; an owner "deny" on it
+    in the agent's settings still wins. The handler proves the configured coordinator in person."""
+    denied = role_id != "ordubashy" or scope != "global" or overrides.get(name, defaults.get(name)) == "deny"
+    return PolicyDecision("deny" if denied else "signoff", "google_setup_owner_approval")
+
+
+def setup_policy(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """Before any override: the tool exists for Ordubashy only; for Ordubashy the ordinary policy decides (allowed, unless the
+    owner denies it in the agent's settings)."""
+    return None if role_id == "ordubashy" else PolicyDecision("deny", "google_setup_ordubashy_only")

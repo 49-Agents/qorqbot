@@ -26,6 +26,16 @@
       "platform_check": 18,
       "proc_read": 16
     },
+    "qorqut-code/app/qorqut/mail_engine/files.py": {
+      "owner_check": 4,
+      "permission_bits": 4,
+      "safe_file_access": 3
+    },
+    "qorqut-code/app/qorqut/mail_engine/supervisor.py": {
+      "platform_check": 1,
+      "proc_read": 1,
+      "process_control": 1
+    },
     "qorqut-code/app/qorqut/managed_runtime/claude_driver.py": {
       "process_control": 2
     },

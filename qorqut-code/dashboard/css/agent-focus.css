@@ -169,6 +169,16 @@
 .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip svg{width:18px;height:18px}
 .agfocus-surfaces .agfocus-surface-chip[aria-disabled="true"]{opacity:.45;cursor:not-allowed}
 .agfocus-surface-board{display:flex;align-items:center;gap:6px;flex:1;min-width:0;padding:3px 1px;overflow-x:auto;scrollbar-width:thin}
+/* A 3px scroll bar whose room is always kept (bottom padding gives it up), so the row does not jump when chips overflow.
+   The app-wide scrollbar-width and scrollbar-color are reset here, since Chrome ignores ::-webkit-scrollbar while either is set.
+   Browsers without ::-webkit-scrollbar keep the thin bar above. */
+@supports selector(::-webkit-scrollbar){
+  .agfocus-surface-board{padding-bottom:0;overflow-x:scroll;scrollbar-width:auto;scrollbar-color:auto}
+  .agfocus-surface-board::-webkit-scrollbar{height:3px}
+  .agfocus-surface-board::-webkit-scrollbar-track{background:transparent}
+  .agfocus-surface-board::-webkit-scrollbar-thumb{background:var(--line-2);border-radius:var(--r-full)}
+  .agfocus-surface-board::-webkit-scrollbar-button{display:none}
+}
 .agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip::after{display:none}
 .agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip[data-attention="true"]::after{display:block}
 .agfocus-surface-chip[data-attention="true"]{border-color:var(--fg)}

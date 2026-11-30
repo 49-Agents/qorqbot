@@ -244,6 +244,9 @@ class ManagedHost:
         self.last_turn: dict | None = None
         self.usage: dict | None = None      # what the session's context holds, as the driver last reported it (see ``_usage``)
         self.last_error = None
+        # How often the client compacted this conversation by itself, and when last: ``{"count", "at"}`` (Codex only, see
+        # ``_event_compacted``); None while it has not.
+        self.client_compacted: dict | None = None
         self.last_activity_mono = time.monotonic()
         self.last_activity_at = layout.now_iso()
         self.events: EventLog | None = None
@@ -476,7 +479,7 @@ class ManagedHost:
         pending = [dict(item) for item in self.pending.values()]
         status = {**self._identity(), "phase": self._phase(), "activity": self.activity, "turn_started_at": self.turn_started_at,
                   "pending": pending, "last_turn_status": (self.last_turn or {}).get("status"), "last_turn": self.last_turn,
-                  "usage": self.usage,
+                  "usage": self.usage, "client_compacted": self.client_compacted,
                   "inflight": list(self.inflight)[:20], "seq": self.events.seq, "last_activity_at": self.last_activity_at,
                   "idle_seconds": self.launch["idle_seconds"], "last_error": self.last_error}
         if len(json.dumps(status, ensure_ascii=False, default=str)) > MAX_STATUS_BYTES:
@@ -869,6 +872,13 @@ class ManagedHost:
             if found["window"] is None and self.usage:
                 found["window"] = self.usage["window"]
             self.usage = found
+
+    def _event_compacted(self, event):
+        """The client compacted the conversation. One it was asked for (``/compact``) is only in the event log; one it did by
+        itself is counted for the service, which reports it (``native_chat/compaction.py``)."""
+        if event.get("requested") is not True:
+            count = (self.client_compacted or {}).get("count", 0) + 1
+            self.client_compacted = {"count": count, "at": layout.now_iso()}
 
     def _event_turn_finished(self, event):
         status = event.get("status")

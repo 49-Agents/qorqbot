@@ -275,7 +275,7 @@ function renderTools() {
 
 function textShown() {
   const payload = state.payload;
-  if (!payload || ["binary", "image", "pdf"].includes(payload.kind)) return false;
+  if (!payload || ["binary", "image", "pdf", "video"].includes(payload.kind)) return false;
   if (payload.kind === "text") return true;
   return state.mode === "source" || (payload.kind === "markdown" && payload.html == null);
 }
@@ -297,6 +297,10 @@ function renderBody() {
   else if (payload.kind === "image") {
     node = h("img", {class: "fv-image", src: state.meta.urls.image, alt: state.meta.name,
       onerror: () => parts.body.replaceChildren(h("p", {class: "fv-error", role: "alert"}, "This image could not be displayed."), downloadButton(state.meta.urls.download))});
+  }
+  else if (payload.kind === "video") {
+    node = h("video", {class: "fv-video", src: state.meta.urls.video, controls: "", preload: "metadata", playsinline: "",
+      onerror: () => parts.body.replaceChildren(h("p", {class: "fv-error", role: "alert"}, "This video could not be played."), downloadButton(state.meta.urls.download))});
   }
   else if (textShown()) node = textNode(payload.text);
   else if (payload.kind === "markdown") node = markdownNode(payload.html);
@@ -402,7 +406,7 @@ async function main() {
   root.replaceChildren(parts.head, parts.notices, parts.tools, parts.panel, parts.body);
   renderHead(); renderNotices(); renderTools(); renderBody();
   if (meta.managed && meta.managed.history_available && !isVersion()) loadHistory(null).catch(() => {});
-  if (meta.binary || meta.preview_kind === "image") { state.payload = { kind: ["image", "pdf"].includes(meta.preview_kind) ? meta.preview_kind : "binary", size: meta.size, preview_bytes: 0, truncated: false }; renderNotices(); renderTools(); renderBody(); return; }
+  if (meta.binary || meta.preview_kind === "image") { state.payload = { kind: ["image", "pdf", "video"].includes(meta.preview_kind) ? meta.preview_kind : "binary", size: meta.size, preview_bytes: 0, truncated: false }; renderNotices(); renderTools(); renderBody(); return; }
   try { state.payload = await call("content", search); }
   catch (error) { showError(error, main); return; }
   if (state.payload.truncated && state.payload.kind === "html") state.mode = "source";

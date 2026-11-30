@@ -1,8 +1,7 @@
 // A small owner-only walkthrough. Navigation is real; the only message the tour ever sends is the hello its last step types for the
 // owner, when the owner presses done. Progress belongs to the installation, not a browser.
 const onboarding = (() => {
-  const chapterTitles = {online: 'get started', workspace: 'your workspace', projects: 'projects and decisions', yours: 'make it yours',
-    connect: 'connect your tools'};
+  const chapterTitles = {online: 'get started', workspace: 'your workspace', connect: 'connect your tools'};
   const pane = () => document.querySelector('#agpad');
   // One tour for everyone: Qorqbot runs every agent, and the owner only uses Chat. Ordubashy starts with the first Chat message.
   const allSteps = [
@@ -22,46 +21,6 @@ const onboarding = (() => {
       body: 'The right side is Ordubashy’s workspace. Focus keeps what needs you in one place: signoffs waiting for your answer, with your own notes below. The feather beside Browser brings you back to them.',
       hint: 'Only you see these notes; agents never read them.',
       target: pane},
-    {id: 'projects', chapter: 'projects', title: 'start a project',
-      body: 'Projects keep the work, records and context for one client or company apart. You create them by asking.',
-      instructions: ['In Chat, ask Ordubashy: “Create a project for …” with a name and what it is for.', 'He prepares it and asks for your signoff before anything is created.'],
-      hint: 'Opening a project from a link or record switches the whole workspace to it.',
-      target: () => document.querySelector('#global-agent-chat .gchat-composer')},
-    {id: 'signoffs', chapter: 'projects', view: 'focus', title: 'signoffs',
-      body: 'When an agent needs your approval, such as for creating a project, it waits as a Signoff at the top of Focus. Nothing happens until you approve it. Due reminders show up there too.',
-      example: {agent: 'Ordubashy', title: 'Create the project “Acme Bakery”', detail: 'A project for the bakery’s orders, suppliers and weekly menu.'},
-      target: pane, action: 'open signoffs',
-      run: () => { sgAttentionNavigate(null); return 'Close the list, or press Esc, to continue the walkthrough.'; }},
-    {id: 'settings', chapter: 'yours', title: 'settings', menu: true,
-      body: 'Settings holds your connections, the client and model each agent uses, the theme and text size, and values such as API keys.',
-      hint: 'Walkthrough, in this same menu, takes this tour again, or one chapter of it.',
-      target: () => document.querySelector('[data-global-settings]'),
-      // terminals-begin
-      terminals: {body: 'Settings holds your connections, how agents run, the client and model each agent uses, the theme and text size, and values such as API keys.'},
-      // terminals-end
-    },
-    // No target: the whole screen dims and the promise stands on its own.
-    {id: 'privacy', chapter: 'connect', title: 'your data stays yours', wide: true, standalone: true,
-      body: '<b class="onboarding-promise">Your work stays on this computer.</b> Qorqbot’s servers know only your sign-in email and that Qorqbot is in use. Never your conversations, files or what your agents do.',
-      instructions: ['What you ask your agents goes to Claude or Codex under your own account, the same as when you use them directly.'],
-      target: () => null,
-      // terminals-begin
-      terminals: {instructions: ['What you ask your agents goes to Claude Code under your own account, the same as when you use it directly.']},
-      // terminals-end
-    },
-    {id: 'connect-overview', chapter: 'connect', title: 'two ways to reach your tools', wide: true, standalone: true,
-      body: 'Both are optional.',
-      instructions: ['<b>Agent browser:</b> built into Qorqbot and the default way agents use websites. Works with both Claude Code and Codex. To connect a site, ask Ordubashy, for example “connect my Slack”. It opens the sign-in page in the agent browser and you sign in yourself, so your password goes only to that website.',
-        '<b>Extensions:</b> extra tools that run inside Qorqbot and work with both Claude Code and Codex. Start with treg: one key gives your agents thousands of live data lookups, such as search results and company details. Add your key in Settings under Extensions.'],
-      target: () => null,
-      // terminals-begin
-      terminals: {instructions: ['<b>Agent browser:</b> built into Qorqbot and the default way agents use websites. Works with Claude Code. To connect a site, ask Ordubashy, for example “connect my Slack”. It opens the sign-in page in the agent browser and you sign in yourself, so your password goes only to that website.',
-        '<b>Extensions:</b> extra tools that run inside Qorqbot and work with Claude Code. Start with treg: one key gives your agents thousands of live data lookups, such as search results and company details. Add your key in Settings under Extensions.']},
-      // terminals-end
-    },
-    {id: 'browser-setup', chapter: 'connect', tab: 'settings', title: 'agent browser',
-      body: 'It sets itself up, and Ordubashy fixes it if something goes wrong. This card shows when it’s ready. Websites Ordubashy connects for you are listed with it.',
-      target: () => document.querySelector('[data-cx-browser-area]')},
     // The tour ends where the first conversation starts, so his questions never arrive behind the tour.
     {id: 'chat', chapter: 'connect', title: 'say hello', hello: true,
       body: 'Type “hi, help me get set up” and press send. Ordubashy asks a few quick questions about you, then connects the tools you want him to use.',
@@ -95,7 +54,10 @@ const onboarding = (() => {
   let replay = false;
   // The agent the first message goes to when a first walkthrough finishes on the hello step; null when the owner types it.
   let greet = null, unanswered = false;
+  // The pointer at the first Signoff (see signoffHint): the saved state ('armed' or 'shown') and the Signoff it points at.
+  let hint = null, hintKey = null;
   const HELLO = 'hi, help me get set up';
+  const SIGNOFF_HINT = 'Ordubashy is asking for your answer. Click the highlighted signoff to open it. Nothing he asks for happens until you answer.';
   const holdMenu = hold => { if (typeof globalAgentNavHold === 'function') globalAgentNavHold(hold); };
   const visible = el => !!el?.isConnected && !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
   const findAgent = role => globalAgentProfiles.find(a => globalRosterAgent(a) && (a.role?.id || a.role_id) === role);
@@ -115,7 +77,8 @@ const onboarding = (() => {
   function persist(status, step = onboardingPlan.saveId(steps[index])) {
     if (replay) return Promise.resolve();
     saved = {status, step};
-    writes = writes.catch(() => {}).then(() => post('/root/onboarding', {status, step})).then(coreData);
+    writes = writes.catch(() => {}).then(() => post('/root/onboarding', {status, step})).then(coreData)
+      .then(data => { if (data?.signoff_hint) hint = data.signoff_hint; return data; });
     writes.catch(() => { if (root) notice('Progress couldn’t be saved. You can still continue or skip.'); });
     return writes;
   }
@@ -166,6 +129,7 @@ const onboarding = (() => {
     document.removeEventListener('keydown', keydown, true); document.removeEventListener('focusin', focusin, true);
     const app = document.querySelector('.app'); if (app) app.inert = savedInert;
     holdMenu(false);
+    document.removeEventListener('click', hintClick, true); hintKey = null;
     root?.remove(); root = card = null; busy = false;
     if (visible(previousFocus)) previousFocus.focus({preventScroll: true});
   }
@@ -223,13 +187,14 @@ const onboarding = (() => {
         return;
       }
     }
-    onboardingPlan.handleKey(event, {target, active: document.activeElement, focusables, exit: pause});
+    onboardingPlan.handleKey(event, {target, active: document.activeElement, focusables, exit: hintKey ? dispose : pause});
   }
   function schedule() { if (root && !frame) frame = requestAnimationFrame(() => { frame = 0; position(); }); }
   function position() {
     if (!root) return;
     root.classList.toggle('is-paused', appDialog());
-    if (!welcome) describeTarget(stepTargetReady && visible(steps[index].target()) ? steps[index].target() : null);
+    if (hintKey && !hintChip()) { dispose(); return; }          // the Signoff was answered or left the strip
+    if (!welcome) describeTarget(hintKey ? hintChip() : stepTargetReady && visible(steps[index].target()) ? steps[index].target() : null);
     // Text size zooms the whole page (appearance.js). Everything is measured on screen, then placed in the page's own zoomed
     // pixels: `scale` is the ratio between the two, read from the tour's full-window layer.
     const frameBox = root.getBoundingClientRect(), scale = root.offsetWidth ? frameBox.width / root.offsetWidth : 1;
@@ -334,10 +299,7 @@ const onboarding = (() => {
     }
     // A standalone step dims the whole screen. Every other step opens its agent view first, because its target (Chat's
     // composer, for example) may not exist until then.
-    if (step.standalone) {
-      if (step.id === 'privacy' && (state.scope !== 'global' || state.globalTab !== 'settings')) await selectGlobal('settings');
-      return;
-    }
+    if (step.standalone) return;
     if (state.scope !== 'global' || state.globalTab !== 'agents' || !document.querySelector('.global-agents')) await selectGlobal('agents');
     if (!isCurrent(token)) return;
     await waitFor(() => document.querySelector('.global-agents')?.openAgent);
@@ -460,12 +422,34 @@ const onboarding = (() => {
       }
     }
   }
+  // The first Signoff after a first walkthrough: the tour's card and dimming, pointing at that Signoff's icon in Focus. The server
+  // arms it when a first walkthrough ends (installations that finished one earlier never see it); the attention queue calls this
+  // whenever it paints Signoffs. Shown once: clicking the Signoff, the close button or Esc ends it.
+  const hintChip = () => hintKey ? [...document.querySelectorAll(`.focus-signoff-chip[data-signoff-key="${CSS.escape(hintKey)}"]`)].find(visible) || null : null;
+  function hintClick(event) { if (!card?.contains(event.target) && event.target.closest?.('.focus-signoff-chip[data-signoff-key]')) dispose(); }
+  function signoffHint() {
+    if (hint !== 'armed' || root || _modal || document.hidden || agentWorkspaceEmbedded()) return;
+    const chip = [...document.querySelectorAll('.focus-signoff-chip[data-signoff-key]')].find(visible);
+    if (!chip) return;
+    hint = 'shown';
+    post('/root/onboarding', {signoff_hint: 'shown'}).catch(() => {});
+    create(); setWelcome(false); stepTargetReady = false; card.classList.remove('is-wide');
+    hintKey = chip.dataset.signoffKey;
+    card.innerHTML = `<button class="onboarding-close" type="button" aria-label="close">×</button>
+      <h2 id="onboarding-title" class="onboarding-signoff-title">your first signoff</h2>
+      <p id="onboarding-description">${SIGNOFF_HINT}</p>`;
+    card.querySelector('.onboarding-close').onclick = dispose;
+    document.addEventListener('click', hintClick, true);
+    position(); card.querySelector('.onboarding-close').focus({preventScroll: true});
+  }
   return {
+    signoffHint,
     async boot() {
       if (booted || agentWorkspaceEmbedded()) return; booted = true;
       try {
         saved = coreData(await api('/root/onboarding'));
-        if (!['new','in_progress'].includes(saved.status) || root) return;
+        hint = saved.signoff_hint || null;
+        if (!['new','in_progress'].includes(saved.status) || root) { signoffHint(); return; }
         await waitFor(() => document.querySelector('.global-agents,.settingspane'));
         if (root || _modal) return;
         if (!root && !_modal) invitation(onboardingPlan.resumeIndex(steps, saved));
