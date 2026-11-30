@@ -75,8 +75,7 @@ class HookTest(unittest.TestCase):
         workspace = self.registration.parent.resolve()
         private_files.make_private_directory(workspace / ".qorqut", parents=True)     # so the credential is private
         credential = workspace / ".qorqut/credential"
-        credential.write_text("t" * 40)
-        credential.chmod(0o600)
+        private_files.replace_entry(credential.parent, credential.name, b"t" * 40)   # the hook reads only a private one
         self.registration.write_text(json.dumps({"registration_id": "reg", "service_url": "http://127.0.0.1:1050/mcp",
                                                  "workspace": str(workspace)}))
         reply = mock.MagicMock()

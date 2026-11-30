@@ -137,13 +137,13 @@ class TerminalProjection(Fixture):
         self.assertNotIn(b"claude()", projection.files[SHELL_FILES[1]])
 
     @unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+    @unittest.skipIf(sys.platform == "win32", "the bash here is not the Git Bash the package ships; it reads no such path")
     def test_the_generated_bash_shell_parses_and_defines_only_the_claude_wrapper(self):
         path = self.root / "agent-shell.bash"
         path.write_bytes(self.build(True).files[SHELL_FILES[0]])
-        # The shell the package ships reads the name it is given in the folder it is run from, whatever the system.
-        process = subprocess.run(["bash", "-n", path.name], cwd=str(path.parent), capture_output=True, text=True)
+        process = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
-        process = subprocess.run(["bash", "-c", '. "$1"; declare -F', "bash", path.name], cwd=str(path.parent),
+        process = subprocess.run(["bash", "-c", '. "$1"; declare -F', "bash", str(path)],
                                  capture_output=True, text=True, env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"})
         functions = [line.split()[-1] for line in process.stdout.splitlines()]
         self.assertIn("claude", functions)

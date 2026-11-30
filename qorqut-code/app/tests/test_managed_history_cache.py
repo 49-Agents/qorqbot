@@ -236,7 +236,11 @@ class RememberedProofTests(Chain):
             self.full.reset_mock()
             self.verify()
             self.assertEqual(self.full.call_count, 2)
-        os.chmod(self.cache_file(), 0o644)
+        if sys.platform == "win32":
+            from windows_access import let_everyone_read
+            let_everyone_read(self.cache_file())        # what a mode of 0644 means there
+        else:
+            os.chmod(self.cache_file(), 0o644)
         self.full.reset_mock()
         self.verify()
         self.assertEqual(self.full.call_count, 2)

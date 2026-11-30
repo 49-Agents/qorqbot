@@ -247,7 +247,8 @@ class SubprocessHostTest(SubprocessHost):
             launcher.start_host(self.state, self.spec(), launcher=self.launcher, timeout=2)
         self.assertEqual(caught.exception.reason, "host_unverified")
         self.assertTrue(layout.process_alive(verified.host_pid, verified.host_identity))     # nothing was killed
-        self.assertTrue((self.state / layout.SOCKET_FILE).exists())                           # nothing was cleaned
+        if sys.platform != "win32":      # a Windows channel is a pipe, so no socket file is left to look at
+            self.assertTrue((self.state / layout.SOCKET_FILE).exists())                       # nothing was cleaned
         layout.write_json_private(self.state / layout.HOST_FILE, {**record, "host_command": 1})
         self.assertEqual(launcher.inspect_host(self.state).status, "running")
 
@@ -871,7 +872,8 @@ class StaleClaudeTest(SubprocessHost):
         (self.state / "qorqut_planted.py").write_text("")
         verified = self.start()
         self.assertFalse(marker.exists(), "a module in the state directory was imported by the host")
-        self.assertEqual(host_cwd(verified.host_pid), "/")
+        # The neutral folder is "/", which this system reads as the root of the drive the start ran on.
+        self.assertEqual(host_cwd(verified.host_pid), os.path.abspath("/"))
         argv = host_cmdline(verified.host_pid).split(b"\0")
         if sys.version_info >= (3, 11):
             self.assertIn(b"-P", argv)
