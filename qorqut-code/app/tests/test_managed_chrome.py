@@ -17,6 +17,7 @@ import zipfile
 from qorqut_operations.contracts import DomainError
 from qorqut import native_paths
 from qorqut.browser import managed_chrome as mc
+from qorqut_system import private_files
 from tests.test_browser_shared_profile import SharedProfileTest
 
 TOP = "chrome-linux64"
@@ -54,9 +55,15 @@ class Download:
 
 
 def program_file(path):
-    """An executable file standing in for an installed Chrome."""
-    Path(path).write_text("#!/bin/sh\n")
-    Path(path).chmod(0o755)
+    """An executable file standing in for an installed Chrome.
+
+    A program is found on PATH by its extension on Windows, so the file written there carries the one this system's
+    lookup uses; the answer is the file that was written, whichever system wrote it."""
+    path = Path(path)
+    if os.name == "nt":
+        path = path.with_name(path.name + ".cmd")
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
     return str(path)
 
 
@@ -121,8 +128,14 @@ class InstallTest(ManagedChromeTest):
         self.assertEqual(self.download.urls, [f"https://storage.googleapis.com/chrome-for-testing-public/{mc.VERSION}"
                                               "/linux64/chrome-linux64.zip"])
         self.assertEqual(self.checked, [str(self.root / build / TOP / "chrome")])
-        self.assertTrue(os.access(selected, os.X_OK))
-        self.assertFalse(os.access(self.root / build / TOP / "resources.pak", os.X_OK))
+        if os.name == "nt":
+            # Windows keeps no mode bits, so a program and a data file are both private files owned by this user; the
+            # mode the installer asks for is still applied, and the layer's own tests say what it means there.
+            for path in (selected, self.root / build / TOP / "resources.pak"):
+                self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)), path)
+        else:
+            self.assertTrue(os.access(selected, os.X_OK))
+            self.assertFalse(os.access(self.root / build / TOP / "resources.pak", os.X_OK))
         self.assertEqual(mc.preferred(self.runtime), str(selected))
         self.assertTrue(mc.settled(self.runtime))
         self.assertEqual(mc.view(self.runtime)["state"], "ready")
@@ -611,9 +624,16 @@ class ExtractTest(unittest.TestCase):
                             TOP + "/chrome_sandbox": ("helper", 0o104755), TOP + "/deb.deps": ("deps", 0o100600)})
         self.assertEqual(os.readlink(top / "Framework/Versions/Current"), "158")
         self.assertTrue((top / "Framework/Resources").is_dir())
-        self.assertEqual(stat.S_IMODE((top / "Framework/Versions/158/lib").stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE((top / "chrome_sandbox").stat().st_mode), 0o755, "no set-user-ID bit survives")
-        self.assertEqual(stat.S_IMODE((top / "deb.deps").stat().st_mode), 0o644)
+        if os.name == "nt":
+            # Windows keeps no mode bits: plain permissions are the private access list naming this user alone, and
+            # there is no set-user-ID bit to survive. Every file the unpacker writes is such a file, whichever mode the
+            # archive asked for.
+            for name in ("Framework/Versions/158/lib", "chrome_sandbox", "deb.deps"):
+                self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(top / name)), name)
+        else:
+            self.assertEqual(stat.S_IMODE((top / "Framework/Versions/158/lib").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((top / "chrome_sandbox").stat().st_mode), 0o755, "no set-user-ID bit survives")
+            self.assertEqual(stat.S_IMODE((top / "deb.deps").stat().st_mode), 0o644)
 
     def test_anything_that_would_leave_the_build_is_refused(self):
         outside = self.folder / "outside"
@@ -655,11 +675,15 @@ class ExtractTest(unittest.TestCase):
 
     def test_size_and_entry_limits_hold(self):
         for limits in ({"unpacked": 10}, {"members": 1}, {"link": 2}):
-            with self.subTest(limits=limits), tempfile.TemporaryDirectory(dir=self.folder) as work, \
-                    mock.patch.dict(mc.LIMITS, limits), self.assertRaises(DomainError) as raised:
-                Path(work, "chrome.zip").write_bytes(archive({TOP + "/chrome": "x" * 64, TOP + "/link": ("chrome", 0o120777)}))
-                mc.extract(Path(work, "chrome.zip"), Path(work, "build"), TOP)
-            self.assertEqual(raised.exception.code, "chrome_archive_unsafe")
+            # The answer is read inside the sub-test: a failure that is not the refusal asked for must reach the
+            # sub-test, not leave this loop reading a refusal that never happened.
+            with self.subTest(limits=limits):
+                with tempfile.TemporaryDirectory(dir=self.folder) as work, mock.patch.dict(mc.LIMITS, limits), \
+                        self.assertRaises(DomainError) as raised:
+                    Path(work, "chrome.zip").write_bytes(archive({TOP + "/chrome": "x" * 64,
+                                                                 TOP + "/link": ("chrome", 0o120777)}))
+                    mc.extract(Path(work, "chrome.zip"), Path(work, "build"), TOP)
+                self.assertEqual(raised.exception.code, "chrome_archive_unsafe")
 
     def test_a_file_that_is_not_an_archive_is_refused(self):
         (self.folder / "chrome.zip").write_bytes(b"<html>proxy sign-in page</html>")
