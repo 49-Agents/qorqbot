@@ -576,7 +576,11 @@ def _recorded_names(root):
 
 def _prune(root, keep):
     """Remove superseded builds that no process runs from. A browser started before the new pin keeps its files until it
-    stops; where the running build cannot be told apart (the path goes through ``current``), every old build stays."""
+    stops; where the running build cannot be told apart (the path goes through ``current``), every old build stays.
+
+    A path is compared the way this system matches its own names: ``normcase`` folds the separators and the case where the
+    system does, and the prefix ends in this system's separator -- on Windows a listing spelled with ``/`` or in another
+    case still names the folder inside the build."""
     from .agent_browsers import outside_private_mounts
     old = [entry for entry in root.iterdir() if entry.name != keep and not entry.name.startswith(".")
            and not entry.is_symlink() and entry.is_dir()]
@@ -587,11 +591,13 @@ def _prune(root, keep):
     programs = _running_programs() if old else []
     if programs is None:
         return
-    through_link = [str(path) + "/" for path in {root / CURRENT, outside_private_mounts(root) / CURRENT}]
+    programs = [os.path.normcase(path) for path in programs]
+    through_link = [os.path.normcase(str(path)) + os.sep for path in {root / CURRENT, outside_private_mounts(root) / CURRENT}]
     if any(path.startswith(prefix) for path in programs for prefix in through_link):
         return
     for entry in old:
-        prefixes = {str(path) + "/" for path in (entry, Path(os.path.realpath(entry)), outside_private_mounts(entry))}
+        prefixes = {os.path.normcase(str(path)) + os.sep
+                    for path in (entry, Path(os.path.realpath(entry)), outside_private_mounts(entry))}
         if not any(path.startswith(prefix) for path in programs for prefix in prefixes):
             shutil.rmtree(entry, ignore_errors=True)
 
