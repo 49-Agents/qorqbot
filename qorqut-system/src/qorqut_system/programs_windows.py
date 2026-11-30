@@ -173,9 +173,15 @@ def _own_folder(call) -> str:
 
 
 def _machine_path() -> str:
-    """The machine's own ``Path``: the registry's value, not this process's PATH."""
+    """The machine's own ``Path``: the registry's value, not this process's PATH.
+
+    A machine that records no ``Path``, or no environment key at all, has no machine entries: the two folders above are
+    still the system's own, and the caller is told the same thing either way."""
     import winreg
-    value, kind = _registry("Path")
+    try:
+        value, kind = _registry("Path")
+    except FileNotFoundError:
+        return ""
     return _expanded(value) if kind == winreg.REG_EXPAND_SZ else value
 
 

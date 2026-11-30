@@ -195,6 +195,17 @@ class WindowsSystemPrograms(unittest.TestCase):
         self.assertEqual([str(self.system), str(self.windows), str(other)], programs.system_path().split(os.pathsep))
         self.assertEqual(str(other / "git.exe"), programs.find("git"))
 
+    def test_a_machine_that_records_no_path_keeps_the_system_folders(self):
+        from qorqut_system import programs_windows
+
+        def registry(name):
+            raise FileNotFoundError(name)
+
+        self.enterContext(mock.patch.object(programs_windows, "_system_folder", return_value=str(self.system)))
+        self.enterContext(mock.patch.object(programs_windows, "_windows_folder", return_value=str(self.windows)))
+        self.enterContext(mock.patch.object(programs_windows, "_registry", side_effect=registry))
+        self.assertEqual([str(self.system), str(self.windows)], programs.system_path().split(os.pathsep))
+
     def test_only_a_windows_program_file_is_accepted(self):
         self.folders()
         self.program(self.system, "git.cmd")
