@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import types
@@ -73,6 +74,22 @@ class Channel(unittest.TestCase):
         self.assertEqual(pid, os.getpid())
         if sys.platform != "win32":
             self.assertEqual(uid, os.geteuid())
+
+    def test_each_end_of_a_connection_names_the_process_it_talks_to(self):
+        """A Windows pipe names one named side of itself, never "the other one": an end that asked for its own side
+        would report itself, and the managed client refuses a host whose pid is not the one it recorded."""
+        child = ("import sys\n"
+                 "from qorqut_system import channel\n"
+                 "connection = channel.connect(sys.argv[1], timeout=20)\n"
+                 "print(channel.peer(connection)[0], flush=True)\n")
+        listener = channel.listen(self.path, timeout=20)
+        self.addCleanup(listener.close)
+        process = subprocess.Popen([sys.executable, "-c", child, str(self.path)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(process.wait, 20)
+        accepted, _address = listener.accept()
+        self.addCleanup(accepted.close)
+        self.assertEqual(channel.peer(accepted)[0], process.pid, "the listener names the process that connected")
+        self.assertEqual(int(process.stdout.readline().strip()), os.getpid(), "the caller names the listener's process")
 
     def test_the_caller_check_accepts_this_process(self):
         _listener, _connection, accepted = self.pair()

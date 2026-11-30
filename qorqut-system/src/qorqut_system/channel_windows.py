@@ -110,6 +110,8 @@ def _api():
     kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.GetNamedPipeClientProcessId.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
     kernel32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
+    kernel32.GetNamedPipeServerProcessId.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
+    kernel32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
@@ -202,10 +204,13 @@ def _wait(handle, overlapped, event, timeout):
 
 
 class _Connection:
-    """One end of a connection: ``sendall``, ``recv``, ``settimeout`` and ``close`` as a socket has them."""
+    """One end of a connection: ``sendall``, ``recv``, ``settimeout`` and ``close`` as a socket has them.
 
-    def __init__(self, handle=None, path=None):
-        self._handle, self.path, self._timeout = handle, path, None
+    ``caller`` records that this is the end the caller opened, so the process on the far side is the pipe's server; the
+    end a listener accepted has the caller on the far side instead."""
+
+    def __init__(self, handle=None, path=None, *, caller=False):
+        self._handle, self.path, self._timeout, self._caller = handle, path, None, caller
 
     def __enter__(self):
         return self
@@ -426,18 +431,18 @@ def listen_here(path, *, backlog=16, mode=CHANNEL_MODE, timeout=None):
 
 def new_socket():
     """A connection this caller connects itself, as the form the managed client uses: no handle until it connects."""
-    return _Connection()
+    return _Connection(caller=True)
 
 
 def connect_socket(connection, path, *, timeout=None):
     """Connect that connection to the channel at ``path``; ``socket.timeout`` or ``OSError`` as a socket reports them."""
     handle = _open_pipe(path, timeout=timeout)
-    connection._handle, connection.path = handle, path
+    connection._handle, connection.path, connection._caller = handle, path, True
 
 
 def connect(path, *, timeout=None):
     """Connect to the channel at ``path``; ``OSError`` when nobody is listening there."""
-    return _Connection(_open_pipe(path, timeout=timeout), path)
+    return _Connection(_open_pipe(path, timeout=timeout), path, caller=True)
 
 
 def _open_pipe(path, *, timeout=None):
@@ -483,13 +488,18 @@ def remove_in_directory(dir_fd, name, identity):
 
 
 def peer(connection):
-    """``(pid, account)`` of the other end: the process the pipe reports and the account of its token."""
+    """``(pid, account)`` of the other end: the process the pipe reports and the account of its token.
+
+    The pipe reports the process on one named side of it, never "the other one": from an accepted end that is its
+    client, and from the end a caller opened it is the server, which is the process the caller is talking to."""
     kernel32, _ = _api()
     handle = getattr(connection, "_handle", None)
     if handle is None:
         return None, None
     value = wintypes.ULONG(0)
-    if not kernel32.GetNamedPipeClientProcessId(handle, ctypes.byref(value)):
+    lookup = kernel32.GetNamedPipeServerProcessId if getattr(connection, "_caller", False) \
+        else kernel32.GetNamedPipeClientProcessId
+    if not lookup(handle, ctypes.byref(value)):
         return None, None
     pid = int(value.value) or None
     if pid is None:
