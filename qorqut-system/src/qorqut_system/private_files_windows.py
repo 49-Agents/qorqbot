@@ -30,6 +30,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import errno
+import io
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -37,6 +38,7 @@ import secrets
 import shutil
 import stat
 import struct
+import tempfile
 import time
 
 from .errors import PrivateFileError
@@ -1665,3 +1667,105 @@ def _retry_rename(source, target, *, replace):
                 raise
             time.sleep(wait)
             wait = min(wait * 1.5, 0.5)
+
+
+# --- temporary names, files and folders ----------------------------------------------------------------------------
+# ``tempfile`` treats a refusal as "a folder of that name is there" whenever the folder looks writable, and on this
+# system a folder's writability is its read-only attribute, not its access rules: in a folder whose rules refuse this
+# user it tries every name it can make, which is 2**31-1 of them, instead of refusing. The layer makes temporary names
+# instead, and answers a refusal at once where the name it tried is free.
+
+_TEMPORARY_CHARACTERS = "abcdefghijklmnopqrstuvwxyz0123456789_"   # the characters tempfile draws its names from
+_TEMPORARY_NAMES = 238328                                        # TMP_MAX where this system has one
+
+
+def _temporary_name(prefix, suffix):
+    """A name as this system's temporary names are made: the prefix, eight characters, the suffix."""
+    return (("tmp" if prefix is None else prefix) + "".join(secrets.choice(_TEMPORARY_CHARACTERS) for _ in range(8))
+            + ("" if suffix is None else suffix))
+
+
+def _made_temporarily(folder, prefix, suffix, make):
+    """The first name ``make`` accepts in ``folder``, and what it made there.
+
+    A name that is already taken is passed over. A name refused where nothing is there means the folder's own rules
+    refuse this user, and no other name would help, so that refusal is answered at once."""
+    folder = Path(os.path.abspath(folder if folder is not None else tempfile.gettempdir()))
+    for _ in range(_TEMPORARY_NAMES):
+        path = folder / _temporary_name(prefix, suffix)
+        try:
+            return path, make(path)
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if not os.path.lexists(path):
+                raise
+    raise FileExistsError(errno.EEXIST, "no usable temporary name", str(folder))
+
+
+_TEMPORARY_FLAGS = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOINHERIT", 0)
+
+
+def _open_temporary(folder, prefix, suffix, flags):
+    """A new file opened with ``flags`` under the first free name, and its path."""
+    def make(path):
+        return os.open(_native(path), flags, 0o600)
+
+    path, descriptor = _made_temporarily(folder, prefix, suffix, make)
+    return descriptor, str(path)
+
+
+def make_temporary_file(folder=None, *, prefix=None, suffix=None, text=False):
+    """Create a new file and return its descriptor and its path, as ``tempfile.mkstemp`` does."""
+    return _open_temporary(folder, prefix, suffix, _TEMPORARY_FLAGS | getattr(os, "O_TEXT" if text else "O_BINARY", 0))
+
+
+def make_temporary_folder(folder=None, *, prefix=None, suffix=None):
+    """Create a new folder and return its path, as ``tempfile.mkdtemp`` does."""
+    def make(path):
+        os.mkdir(_native(path))
+
+    path, _made = _made_temporarily(folder, prefix, suffix, make)
+    return str(path)
+
+
+def _forget_read_only(path):
+    """Clear the read-only attribute of everything inside, which keeps this system from removing it."""
+    for directory, folders, files in os.walk(_native(Path(path))):
+        for entry in folders + files:
+            try:
+                os.chmod(os.path.join(directory, entry), stat.S_IWRITE)
+            except OSError:
+                pass
+
+
+def _remove_temporary_folder(path, *, ignore_errors):
+    """Remove a temporary folder and what it holds, clearing the read-only attribute that stops this system."""
+    try:
+        shutil.rmtree(_native(Path(path)))
+    except OSError:
+        _forget_read_only(path)
+        shutil.rmtree(_native(Path(path)), ignore_errors=ignore_errors)
+
+
+@contextmanager
+def temporary_folder(folder=None, *, prefix=None, suffix=None, ignore_cleanup_errors=False):
+    """A folder removed when the block ends, as ``tempfile.TemporaryDirectory`` gives; the block's name is its path."""
+    path = make_temporary_folder(folder, prefix=prefix, suffix=suffix)
+    try:
+        yield path
+    finally:
+        _remove_temporary_folder(path, ignore_errors=ignore_cleanup_errors)
+
+
+def temporary_file(folder=None, *, mode="w+b", buffering=-1, encoding=None, newline=None, prefix=None, suffix=None):
+    """A file removed when it is closed, as ``tempfile.TemporaryFile`` gives on this system: it is opened to be deleted
+    when its last handle closes, so the system removes it even when this process ends without closing it."""
+    flags = _TEMPORARY_FLAGS | getattr(os, "O_BINARY", 0) | getattr(os, "O_TEMPORARY", 0)
+    descriptor, path = _open_temporary(folder, prefix, suffix, flags)
+    try:
+        return io.open(path, mode, buffering=buffering, encoding=encoding, newline=newline,
+                       opener=lambda _path, _flags: descriptor)
+    except BaseException:
+        os.close(descriptor)
+        raise

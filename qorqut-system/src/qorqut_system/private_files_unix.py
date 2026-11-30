@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 import stat
 import sys
+import tempfile
 
 from .errors import PrivateFileError, UnsupportedSystem
 
@@ -562,3 +563,23 @@ def link_entry(folder, source, target, *, target_folder=None, follow_symlinks=Fa
         return
     os.link(source, target, src_dir_fd=_descriptor(folder), dst_dir_fd=_descriptor(target_folder),
             follow_symlinks=follow_symlinks)
+
+
+def make_temporary_file(folder=None, *, prefix=None, suffix=None, text=False):
+    """Create a new file and return its descriptor and its path, as ``tempfile.mkstemp`` does."""
+    return tempfile.mkstemp(suffix, prefix, folder, text)
+
+
+def make_temporary_folder(folder=None, *, prefix=None, suffix=None):
+    """Create a new folder and return its path, as ``tempfile.mkdtemp`` does."""
+    return tempfile.mkdtemp(suffix, prefix, folder)
+
+
+def temporary_folder(folder=None, *, prefix=None, suffix=None, ignore_cleanup_errors=False):
+    """A folder removed when the block ends, as ``tempfile.TemporaryDirectory`` gives; the block's name is its path."""
+    return tempfile.TemporaryDirectory(suffix, prefix, folder, ignore_cleanup_errors)
+
+
+def temporary_file(folder=None, *, mode="w+b", buffering=-1, encoding=None, newline=None, prefix=None, suffix=None):
+    """A file removed when it is closed, as ``tempfile.TemporaryFile`` gives."""
+    return tempfile.TemporaryFile(mode, buffering, encoding, newline, suffix, prefix, folder)
