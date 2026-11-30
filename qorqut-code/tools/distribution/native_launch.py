@@ -892,8 +892,9 @@ def migrate_treg(root, env):
     if not old and not os.path.lexists(instance / 'config/treg-key'):
         return False
     try:
-        finished = subprocess.run([root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.treg_carry_over',
-                                   '--instance-root', instance], env=env, cwd=root)
+        finished = subprocess.run(
+            [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.treg_carry_over',
+             '--instance-root', instance], env=env, cwd=root)
     except OSError:
         print(TREG_CARRY_FAILED, file=sys.stderr)
         return True
