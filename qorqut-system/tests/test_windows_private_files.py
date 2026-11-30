@@ -11,6 +11,7 @@ rules that let another account read a file; rules inherited from the parent fold
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -65,6 +66,10 @@ class LinksInPlaceOfFilesAndFolders(WindowsTestCase):
             private_files.read_private_file(self.path / "token")
         with self.assertRaises(REFUSED):
             private_files.open_private_file(self.folder, "token")
+        with self.assertRaises(OSError) as caught:                       # the error Unix's no-follow open gives
+            private_files.open_read(self.folder, "token")
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertNotIsInstance(caught.exception, PrivateFileError)
         self.assertFalse(private_files.is_private(private_files.stat_entry(self.folder, "token")))
 
     def test_a_link_in_place_of_a_file_is_not_written_over(self):

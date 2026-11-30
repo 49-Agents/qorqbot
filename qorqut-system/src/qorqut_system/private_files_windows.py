@@ -800,10 +800,13 @@ def _folder_parent_volume(folder):
     """The live volume of the parent of the folder that was opened.
 
     The folder is reached by its own file number and asked where it is now, so ``..`` read through a descriptor answers
-    the same way as on Unix: a folder that moved gives its new parent, and a name that now holds another folder changes
-    nothing for the folder that was opened. A folder at a root has no other folder above it, so it answers its own
-    volume, which is what ``..`` gives there too. A folder that was removed is no object any more and answers
-    ``FileNotFoundError``, as a descriptor read does not."""
+    the same way as on Unix: a folder that moved gives the folder it moved into, and a name that now holds another
+    folder changes nothing for the folder that was opened. A folder at a root has no other folder above it, so it
+    answers its own volume, which is what ``..`` gives there too.
+
+    Removing the folder is the one case where the answers differ: Unix still reads ``..`` through the descriptor it holds
+    and names the parent, while a removed folder has no file number left to reach here, so this answers
+    ``FileNotFoundError`` -- a refusal instead of a wrong answer."""
     if not isinstance(folder, Folder):
         raise _refuse("An operation inside a folder needs the folder that was opened")
     handle = _open_by_id(folder)

@@ -1,4 +1,5 @@
 """Private files: a folder and a file that only this user can use."""
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -91,6 +92,20 @@ class PrivateFiles(unittest.TestCase):
         self.assertEqual(private_files.read_private_file(self.root / "Framework" / "Versions" / "lib"), b"code")
         self.assertEqual(private_files.stat_entry(self.root, "Framework/Versions/lib").st_size, 4)
         self.assertEqual(private_files.list_entries(self.root / "Framework" / "Versions"), ["lib"])
+
+    def test_a_link_where_a_file_belongs_is_the_systems_own_error(self):
+        """A caller that reads a file through a folder catches ``OSError``; the no-follow open answers that on Unix, and
+        this system's half answers the same error, so one handler serves both."""
+        private_files.write_private_file(self.root, "token", b"secret")
+        outside = Path(tempfile.mkdtemp()) / "outside"
+        outside.write_bytes(b"not ours")
+        self.addCleanup(shutil.rmtree, outside.parent, True)
+        (self.root / "token").unlink()
+        os.symlink(outside, self.root / "token")
+        with self.assertRaises(OSError) as caught:
+            private_files.open_read(self.root, "token")
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertNotIsInstance(caught.exception, PrivateFileError)
 
     def test_the_folder_is_synced(self):
         private_files.write_private_file(self.root, "token", b"secret")
