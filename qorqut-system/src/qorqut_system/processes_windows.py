@@ -8,8 +8,8 @@ as on the other systems, so a reused process id is never mistaken for the proces
 A process keeps its command line, its current folder, its environment and its owner in a structure of its own, which
 this reads through the system's own process interface. Only the 64-bit layout is read (the releases of this step are
 x86-64); anything else refuses instead of guessing. What Windows does not have stays refused with a message: the stat
-fields of ``/proc``, a process group a signal reaches, a namespace, another process's open files and listening sockets,
-and a gentle signal. Those refusals are listed with the callers that would need them.
+fields of ``/proc``, a process group a signal reaches, another process's open files and listening sockets, and a
+gentle signal. Those refusals are listed with the callers that would need them.
 """
 
 from __future__ import annotations
@@ -243,11 +243,20 @@ kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
 kernel32.LocalFree.restype = ctypes.c_void_p
 
 
+def _machine():
+    """The kind of machine this is, from the value Windows keeps for it.
+
+    ``platform.machine()`` answers once and keeps that answer for the rest of the process, so this asks the value the
+    standard library itself reads on this system, and keeps its answer only as the fallback."""
+    return (os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE")
+            or platform.machine())
+
+
 def _supported_layout():
     """Whether this machine keeps a process in the layout this module reads."""
     if ctypes.sizeof(ctypes.c_void_p) != 8:
         raise UnsupportedSystem("Reading another process needs the 64-bit layout of this system")
-    if platform.machine().lower() not in ("amd64", "x86_64"):
+    if _machine().lower() not in ("amd64", "x86_64"):
         raise UnsupportedSystem("Reading another process is supported on x86-64 only")
 
 
@@ -481,11 +490,14 @@ def uids(pid):
 
 
 def namespace_id(pid=None):
-    raise UnsupportedSystem("Windows has no process identifier namespace")
+    """Windows has one local process-id namespace, as macOS does: a process id is unique on this machine, so the
+    identity of this boot is what tells its ids from another system's."""
+    return 'windows:' + boot_id()
 
 
 def namespace_pids():
-    raise UnsupportedSystem("Windows has no process identifier namespace")
+    """Windows has one local namespace, so a pid read inside another namespace is found nowhere here."""
+    return {}
 
 
 def owns_listener(pid, port, address=None):
@@ -639,6 +651,12 @@ def process_group(pid):
     """A process group in the sense a Unix signal reaches does not exist on Windows; the job object is what a stop
     reaches, so this first version says so instead of guessing."""
     raise UnsupportedSystem("This first Windows version cannot read the process group of a process")
+
+
+def foreground_group(pid):
+    """A terminal keeping one process group in front of the others is a Unix terminal form, and Windows has no such
+    terminal to read here; this first version says so instead of guessing."""
+    raise UnsupportedSystem("This first Windows version cannot read a terminal's foreground process group")
 
 
 def session_id(pid):
@@ -967,7 +985,9 @@ def stop_identified_process(pid, expected_identity, *, term_wait=3.0, kill_wait=
 
 
 def ignore_hangup():
-    raise UnsupportedSystem("Windows has no hang-up signal to ignore")
+    """Nothing to ignore: Windows has no hang-up signal, so a process started from a console is not ended with it.
+    The Unix call sets a signal handler here; this answers by the platform having nothing to hang up on."""
+    return None
 
 
 def stop_process_group(process, *, grace=2.0, even_when_ended=False):

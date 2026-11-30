@@ -316,6 +316,13 @@ def process_group(pid):
     return int(fields(pid)[2])
 
 
+def foreground_group(pid):
+    """The process group the process's terminal keeps in the foreground, read with the terminal form of the stat fields:
+    the kernel's own field on Linux, and on macOS the foreground group of the tty device, which that form opens. -1
+    when the process has no terminal."""
+    return int(fields(pid, terminal=True)[5])
+
+
 def session_id(pid):
     """The terminal session ``pid`` belongs to: a child whose parent ended keeps it, and a daemon that made its own
     session has another."""

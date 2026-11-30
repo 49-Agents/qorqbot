@@ -1,6 +1,7 @@
 """Processes: start in the background, observe, identify and stop, with everything a process started."""
 import os
 from pathlib import Path
+import pty
 import shutil
 import signal
 import socket
@@ -17,6 +18,8 @@ from qorqut_system.errors import PipeExchange, UnsupportedSystem
 WINDOWS = os.name == "nt"
 PYTHON = sys.executable
 SLEEP = [PYTHON, "-c", "import time; time.sleep(30)"]
+# A process that makes the terminal it was given its own controlling terminal, as a shell started on one does, and stays.
+ON_A_TERMINAL = "import os, sys, time; os.open(sys.argv[1], os.O_RDWR); time.sleep(30)"
 
 
 def ended(pid):
@@ -117,8 +120,7 @@ class BackgroundProcesses(Started):
         self.assertTrue(processes.boot_id())
         self.assertEqual(processes.boot_id(), processes.boot_id())
         self.assertTrue(processes.machine_id())
-        if not WINDOWS:
-            self.assertTrue(processes.namespace_id())
+        self.assertTrue(processes.namespace_id())
 
     @unittest.skipIf(WINDOWS, "Windows has no /proc stat line")
     def test_a_process_id_that_is_not_a_number_is_read_as_the_old_lines_did(self):
@@ -169,6 +171,27 @@ class BackgroundProcesses(Started):
         self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
         self.assertEqual(processes.process_group(process.pid), process.pid)
         self.assertEqual(processes.process_group(os.getpid()), os.getpgrp())
+
+    @unittest.skipIf(WINDOWS, "Windows has no terminal whose foreground group could be read")
+    def test_a_process_without_a_terminal_has_no_foreground_group(self):
+        """A process started in a session of its own, as every background one is, has no terminal in front of it."""
+        process = self.start()
+        self.wait_for(lambda: processes.start_token(process.pid), "the process did not start")
+        self.assertEqual(processes.foreground_group(process.pid), -1)
+
+    @unittest.skipIf(WINDOWS, "Windows has no terminal whose foreground group could be read")
+    def test_the_foreground_group_of_a_terminal_is_the_group_that_runs_in_it(self):
+        try:
+            master, slave = pty.openpty()
+        except OSError:
+            self.skipTest("this machine offers no pseudo-terminal")
+        self.addCleanup(os.close, master)
+        try:
+            process = self.start([PYTHON, "-c", ON_A_TERMINAL, os.ttyname(slave)])
+        finally:
+            os.close(slave)
+        self.wait_for(lambda: processes.foreground_group(process.pid) >= 0, "the terminal has no foreground group")
+        self.assertEqual(processes.foreground_group(process.pid), processes.process_group(process.pid))
 
     def test_the_terminal_session_of_a_process_is_read_where_the_system_has_them(self):
         try:
@@ -460,13 +483,18 @@ class FolderOwnership(unittest.TestCase):
 class WindowsLimits(unittest.TestCase):
     def test_operations_without_a_first_windows_version_are_refused(self):
         cases = ((processes.fields, (os.getpid(),)),
-                 (processes.namespace_id, ()),
+                 (processes.foreground_group, (os.getpid(),)),
                  (processes.owns_listener, (os.getpid(), 80, None)),)
         for operation, arguments in cases:
             with self.subTest(operation=operation.__name__):
                 with self.assertRaises(UnsupportedSystem) as raised:
                     operation(*arguments)
                 self.assertTrue(str(raised.exception))
+
+    def test_the_one_namespace_of_this_system_is_named_and_holds_no_other_pids(self):
+        """As on macOS, a system with one process-id namespace names it by its boot and finds no pid read inside another."""
+        self.assertTrue(processes.namespace_id().startswith("windows:"))
+        self.assertEqual(processes.namespace_pids(), {})
 
     def test_a_process_outside_a_job_object_cannot_be_stopped(self):
         process = subprocess.Popen([PYTHON, "-c", "import time; time.sleep(30)"],

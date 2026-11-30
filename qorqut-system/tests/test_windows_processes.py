@@ -222,8 +222,10 @@ class Stopping(Started):
     def test_there_is_no_gentle_signal_on_windows(self):
         with self.assertRaises(UnsupportedSystem):
             processes.terminate_pid(os.getpid())
-        with self.assertRaises(UnsupportedSystem):
-            processes.ignore_hangup()
+
+    def test_there_is_no_hang_up_to_ignore(self):
+        """A console closing ends no process here, so the Unix call has nothing to set and says so by doing nothing."""
+        self.assertIsNone(processes.ignore_hangup())
 
 
 @unittest.skipUnless(helpers.WINDOWS, "job objects and the process of Windows")
