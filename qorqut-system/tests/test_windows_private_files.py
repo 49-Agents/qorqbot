@@ -216,6 +216,52 @@ class ReplacingALinkToAFolder(WindowsTestCase):
         lines.append(f"old link aside: {aside}; new link in: {into}; left {self.describe(parent)}")
         self.fail(" | ".join(lines))
 
+    def builds_in(self, parent):
+        """Two builds and the current link, in the folder given."""
+        for folder in ("build-1", "build-2"):
+            (parent / folder).mkdir()
+        try:
+            private_files.make_link("build-1", parent / "current")
+        except OSError:
+            self.skipTest("this account may not make a symbolic link on this machine")
+        return parent / "current"
+
+    def test_what_replace_link_itself_does(self):
+        """Kept for the run's log: what ``replace_link`` calls, and what the folder holds before and after.
+
+        Run 25: every way of moving a link worked when this test called it, and ``replace_link`` still left the old
+        link. This records the state it starts from, each handle rename it makes, and both listings, in the two folder
+        shapes involved: a folder of its own, and the test's own folder (which is the shape ``builds`` uses)."""
+        from qorqut_system import private_files_windows
+        lines = []
+        for label, parent in (("a folder of its own", Path(tempfile.mkdtemp(dir=self.parent))),
+                              ("the test's own folder", self.parent)):
+            link = self.builds_in(parent)
+            state = (os.path.lexists(link), os.path.islink(link), os.path.isdir(link), os.readlink(link))
+            before = self.describe(parent)
+            calls = []
+            real = private_files_windows._rename_link_over
+
+            def recorder(source, target, parent=parent, calls=calls, real=real):
+                entry = self.describe(parent)
+                try:
+                    real(source, target)
+                except BaseException as error:
+                    calls.append(f"{Path(source).name} -> {Path(target).name} raised {type(error).__name__}; "
+                                 f"at entry {entry}; now {self.describe(parent)}")
+                    raise
+                calls.append(f"{Path(source).name} -> {Path(target).name} returned; "
+                             f"at entry {entry}; now {self.describe(parent)}")
+            with mock.patch.object(private_files_windows, "_rename_link_over", recorder):
+                try:
+                    private_files.replace_link("build-2", link)
+                    outcome = "returned"
+                except BaseException as error:
+                    outcome = f"raised {type(error).__name__}: {error}"
+            lines.append(f"{label}: replace_link {outcome}; link was (lexists, islink, isdir, target) {state}; "
+                         f"before {before}; calls {calls}; after {self.describe(parent)}")
+        self.fail(" | ".join(lines))
+
     def test_the_rename_through_the_link_handle_replaces_a_link_to_a_folder(self):
         """The atomic form ``replace_link`` tries first; the run's log says whether this system allows it."""
         _first, _second, link = self.builds()
