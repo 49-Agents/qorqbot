@@ -29,7 +29,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 
 from qorqut_operations.contracts import DomainError
-from qorqut_system import locks
+from qorqut_system import locks, private_files
 
 from qorqut import terminal_support
 from qorqut.management.identity import installation_owner
@@ -308,7 +308,9 @@ class RuntimeSwitch:
         """The cross-process lock. ``switch_running`` when another process holds it; ``operation_unavailable`` when it cannot be made."""
         try:
             folder = mode.mode_file(self.paths).parent
-            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # The lock file takes its access from this folder, so the folder is made private first, which is also what
+            # the mode file's own write asks of it.
+            private_files.make_private_directory(folder, parents=True)
             handle = locks.open_lock(folder, LOCK_FILE)
         except (OSError, AttributeError, TypeError) as error:
             raise DomainError("operation_unavailable", "Qorqbot could not start the switch. Try again in a few minutes.") from error

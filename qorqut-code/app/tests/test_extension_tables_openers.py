@@ -25,6 +25,7 @@ from qorqut.service.changes import ChangeFeed
 from qorqut.service.ownership import InstanceOwnership
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.database import Database
+from qorqut_system import private_files
 
 from test_extension_tables import ATTACHED, attaching, contributions, edit_row, store_with_record
 from test_migration_upgrade import SyntheticExtension
@@ -40,7 +41,7 @@ class OpenerCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name).resolve()
         root = self.folder / "instance"
-        (root / "operations" / ".runtime").mkdir(parents=True, mode=0o700)
+        private_files.make_private_directory(root / "operations" / ".runtime", parents=True)
         self.app, self.dashboard, self.workspace = (self.folder / name for name in ("app", "dashboard", "workspace"))
         for folder in (self.app, self.dashboard, self.workspace):
             folder.mkdir()

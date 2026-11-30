@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from qorqut_operations.contracts import DomainError
 from qorqut.extensions import ExtensionSet
+from qorqut_system import private_files
 
 # The extension is bundled source beside the host (qorqut-code/extensions/openrouter); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "openrouter"))
@@ -63,8 +64,8 @@ class Base(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve() / "instance"
-        (self.root / "config").mkdir(parents=True, mode=0o700)
-        os.chmod(self.root, 0o700)
+        private_files.make_private_directory(self.root / "config", parents=True)
+        private_files.make_private_directory(self.root)
         self.client, self.now = FakeClient(), [1000.0]
         self.extension = create(None, client=self.client, clock=lambda: self.now[0])
         self.registry = Registry()
@@ -222,6 +223,9 @@ class KeyTest(Base):
             self.refused("validation_error", self.extension.change_key, wrong)
         self.assertIsNone(self.saved())
 
+    @unittest.skipIf(sys.platform == "win32",
+                     "Windows has no chmod: a file's access rules are not widened by its mode; the layer's own Windows "
+                     "tests hold a file others may read")
     def test_a_key_file_others_can_read_is_refused(self):
         settings.save_key(self.root, KEY)
         os.chmod(settings.key_path(self.root), 0o644)

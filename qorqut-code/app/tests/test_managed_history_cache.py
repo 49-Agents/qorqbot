@@ -22,6 +22,7 @@ from qorqut.agentic import managed_feed, managed_journal, managed_verified
 from qorqut.agentic.layout_intent import _conflict
 from qorqut.agentic.support import canonical, digest
 from qorqut.agentic.upgrade import history_directory, history_snapshot
+from qorqut_system import private_files
 from qorqut_operations.contracts import DomainError
 
 INSTANCE = 'inst_' + '1' * 32
@@ -60,8 +61,7 @@ class Chain(unittest.TestCase):
         for directory in (self.paths.agentic_root, self.paths.agentic_runtime):
             directory.mkdir(parents=True)
         self.history = history_directory(self.paths)
-        self.history.mkdir(parents=True, mode=0o700)
-        os.chmod(self.history, 0o700)
+        private_files.make_private_directory(self.history, parents=True)
         common = {'instance_id': INSTANCE, 'root': str(self.paths.agentic_root), 'state': str(self.paths.agentic_runtime),
                   'initial_commit': 'c' * 40, 'selected_extensions': []}
         self.records, self.raws = [], []

@@ -862,7 +862,7 @@ class Database:
             source.backup(target, pages=128, progress=progress, sleep=0.05)
             target.close()
             metadata = self.validate_snapshot(temporary)
-            with temporary.open("rb") as handle:
+            with temporary.open("rb+") as handle:      # Windows flushes a file through a writable handle, not a read-only one
                 os.fsync(handle.fileno())
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
             private_files.link_entry(temporary.parent, temporary.name, destination.name, follow_symlinks=True)

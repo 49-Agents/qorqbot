@@ -19,6 +19,7 @@ from qorqut.extensions import NO_EXTENSIONS
 from qorqut.extension_registry import Loaded
 from qorqut.instance_paths import InstancePaths
 from qorqut.service.changes import ChangeFeed
+from qorqut_system import private_files
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.database import Database
@@ -185,7 +186,7 @@ class PlainStoreCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         folder = Path(directory.name).resolve()
         root = folder / "instance"
-        (root / "operations" / ".runtime").mkdir(parents=True, mode=0o700)
+        private_files.make_private_directory(root / "operations" / ".runtime", parents=True)
         components = {name: folder / name for name in ("app", "dashboard")}
         for path in components.values():
             path.mkdir()
