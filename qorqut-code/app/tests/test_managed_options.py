@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import json
 import os
 import stat
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
 
 try:
     from starlette.applications import Starlette
@@ -54,8 +56,10 @@ class OptionsFile(base.Fixture):
         self.assertEqual(path, options.options_file(self.paths, AGENT))
         self.assertEqual(json.loads(path.read_text()),
                          {"schema_version": 1, "client": "codex", "model": "claude-haiku-4-5", "effort": "low"})
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+        self.assertTrue(private_files.is_private(private_files.stat_entry(path.parent, path.name)))
+        if sys.platform != "win32":      # a Windows file says private in its access list, not in a mode
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
         self.assertEqual(options.read(self.paths, AGENT), written)
         self.assertEqual(options.read(self.paths, OTHER), options.Options(), "options are per agent")
         self.assertEqual([item.name for item in path.parent.iterdir()], ["options.json"], "no temporary file is left")
@@ -97,17 +101,18 @@ class OptionsFile(base.Fixture):
         self.assertEqual(options.read(self.paths, AGENT).model, "opus")
 
     def test_a_broken_or_foreign_file_is_no_options(self):
-        folder = self.paths.runtime / "managed-agents" / AGENT
-        folder.mkdir(parents=True, mode=0o700)
+        folder = private_files.make_private_directory(self.paths.runtime / "managed-agents" / AGENT, parents=True)
         path = folder / "options.json"
+        # Written the way the options writer writes one: the reader accepts a private file and nothing else.
         for text in ("not json", "[]", json.dumps({"schema_version": 2, "client": "codex"}), "x" * 5000):
-            path.write_text(text)
-            path.chmod(0o600)
+            private_files.replace_entry(folder, path.name, text.encode("utf-8"))
             self.assertEqual(options.read(self.paths, AGENT), options.Options(), text[:20])
-        path.write_text(json.dumps({"schema_version": 1, "client": "codex", "model": "-bad", "effort": "low"}))
+        private_files.replace_entry(folder, path.name, json.dumps(
+            {"schema_version": 1, "client": "codex", "model": "-bad", "effort": "low"}).encode("utf-8"))
         self.assertEqual(options.read(self.paths, AGENT), options.Options("codex", None, "low"), "a bad field is dropped, not the rest")
-        path.chmod(0o644)
-        self.assertEqual(options.read(self.paths, AGENT), options.Options(), "a file others can read is not ours")
+        if sys.platform != "win32":      # a Windows file's readers are its access list, which a mode cannot loosen
+            path.chmod(0o644)
+            self.assertEqual(options.read(self.paths, AGENT), options.Options(), "a file others can read is not ours")
 
 
 class EffectiveClient(base.Fixture):
@@ -293,7 +298,8 @@ class ManagerLaunch(base.ManagerFixture):
         with mock.patch.object(hosts.agent_cli_launch, "search_environment", lambda env=None: {"PATH": "/owner/node/bin:/usr/bin"}), \
                 mock.patch.dict(os.environ, {"QORQUT_FOLDER_ROOT": str(self.base / "folder")}):
             self.open()
-        self.assertEqual(self.spec()["env"]["PATH"], f"{shipped}:/owner/node/bin:/usr/bin", "the computer's own git comes after")
+        self.assertEqual(self.spec()["env"]["PATH"], f"{shipped}{os.pathsep}/owner/node/bin:/usr/bin",
+                         "the computer's own git comes after")
 
     def test_the_hosts_permission_mode_comes_from_the_prepared_settings(self):
         (self.workspace / ".qorqut" / "claude-launch-settings.json").write_text(
@@ -370,8 +376,9 @@ class ManagerLaunch(base.ManagerFixture):
         # A folder or Mac installation: the service has its own HOME and an explicit CLAUDE_CONFIG_DIR, and the launcher
         # recorded what the owner's own command line had. The client gets the owner's: on a Mac an explicit CLAUDE_CONFIG_DIR
         # would make Claude Code read another Keychain item than the one the setup screen reads and the sign-in writes.
+        owner_bin = "/Users/owner/bin" if sys.platform != "win32" else "C:/Users/owner/bin"   # a PATH entry needs a drive there
         native = {"HOME": "/Users/owner", "CLAUDE_CONFIG_DIR": None, "CODEX_HOME": None, "XDG_CONFIG_HOME": None,
-                  "TMPDIR": "/var/owner-tmp", "PATH": "/Users/owner/bin", "GIT_CONFIG_GLOBAL": None, "bad": 7}
+                  "TMPDIR": "/var/owner-tmp", "PATH": owner_bin, "GIT_CONFIG_GLOBAL": None, "bad": 7}
         service = {"HOME": "/app/instance/home", "CLAUDE_CONFIG_DIR": "/Users/owner/.claude", "CODEX_HOME": "/Users/owner/.codex",
                    "XDG_CONFIG_HOME": "/app/instance/home/config", "GIT_CONFIG_GLOBAL": os.devnull,
                    "QORQUT_NATIVE_USER_ENV": json.dumps(native)}
@@ -384,7 +391,7 @@ class ManagerLaunch(base.ManagerFixture):
             self.assertIsNone(env[name], name + " is removed in the client, as the owner had it unset")
         self.assertNotIn("bad", env)
         self.assertIsInstance(env["PATH"], str)
-        self.assertIn("/Users/owner/bin", env["PATH"].split(os.pathsep), "the owner's PATH is searched, after the session's own")
+        self.assertIn(owner_bin, env["PATH"].split(os.pathsep), "the owner's PATH is searched, after the session's own")
 
     def test_a_folder_the_owner_set_themselves_is_kept_and_settings_win(self):
         native = {"HOME": "/Users/owner", "CLAUDE_CONFIG_DIR": "/Volumes/work/claude", "TMPDIR": "/var/owner-tmp"}

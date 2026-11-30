@@ -821,8 +821,8 @@ class FirstMessage(ManagerFixture):
         folder.mkdir(parents=True, exist_ok=True)
         self.assertEqual(self.manager.sent_before_exit(AGENT, "u-1"), "absent" if (folder / "sent.jsonl").exists() else None)
         ledger = folder / "sent.jsonl"
-        ledger.write_text(json.dumps({"uuid": "u-1", "state": "sent"}) + "\n" + json.dumps({"uuid": "u-2", "state": "fenced"}) + "\n")
-        os.chmod(ledger, 0o600)
+        layout.write_private(ledger, (json.dumps({"uuid": "u-1", "state": "sent"}) + "\n"
+                                      + json.dumps({"uuid": "u-2", "state": "fenced"}) + "\n").encode("utf-8"))
         self.assertEqual([self.manager.sent_before_exit(AGENT, uid) for uid in ("u-1", "u-2", "u-3")], ["sent", "fenced", "absent"])
 
 

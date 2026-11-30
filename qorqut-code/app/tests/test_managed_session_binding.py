@@ -183,8 +183,8 @@ class ProfileTests(unittest.TestCase):
         with mock.patch("qorqut.composition.locations.agent_workspace_of", return_value=Path("/ws")):
             result = store._profile(self.ROW, object())
         self.assertNotIn("execution", result)
-        self.assertEqual(result["workspace"], "/ws")
-        self.assertEqual(store._profile(self.ROW, None)["workspace"], "/stored")
+        self.assertEqual(result["workspace"], str(Path("/ws")))
+        self.assertEqual(store._profile(self.ROW, None)["workspace"], str(Path("/stored")))
 
 
 # ----- annotate_input ------------------------------------------------------------------------------------------------------

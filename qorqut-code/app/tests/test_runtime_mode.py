@@ -5,6 +5,7 @@ import isolated_cli_environment  # before any Qorqbot import
 
 import json
 import os
+import sys
 import subprocess
 import tempfile
 from pathlib import Path
@@ -90,6 +91,7 @@ class ModeTests(unittest.TestCase):
         self.assertEqual((after["last"]["to"], after["last"]["ok"]), (mode.TERMINAL, False))
         self.assertEqual(len(after["last"]["message"]), mode.MESSAGE_LIMIT)
 
+    @unittest.skipIf(sys.platform == "win32", "a Windows folder cannot be made unwritable with a mode")
     def test_the_gate_opens_even_when_the_final_write_fails(self):
         mode.begin(self.paths, mode.TERMINAL)
         os.chmod(self.file.parent, 0o500)

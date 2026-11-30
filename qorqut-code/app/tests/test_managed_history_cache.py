@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import types
 import unittest
@@ -58,8 +59,9 @@ class Chain(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.base)
         self.paths = types.SimpleNamespace(instance_root=self.base / 'instance', agentic_root=self.base / 'agentic',
                                            agentic_runtime=self.base / 'runtime' / 'agentic', runtime=self.base / 'runtime')
+        private_files.make_private_directory(self.paths.runtime, parents=True)
         for directory in (self.paths.agentic_root, self.paths.agentic_runtime):
-            directory.mkdir(parents=True)
+            directory.mkdir(parents=True, exist_ok=True)
         self.history = history_directory(self.paths)
         private_files.make_private_directory(self.history, parents=True)
         common = {'instance_id': INSTANCE, 'root': str(self.paths.agentic_root), 'state': str(self.paths.agentic_runtime),
@@ -142,8 +144,9 @@ class RememberedProofTests(Chain):
         self.assertEqual(self.verify(), set(self.digests))
         self.assertEqual(self.full.call_count, 2)
         self.assertEqual(len(managed_verified.load(self.paths)), 2)
-        self.assertEqual(oct(os.stat(self.cache_file()).st_mode & 0o777), '0o600')
-        self.assertEqual(oct(os.stat(self.cache_file().parent).st_mode & 0o777), '0o700')
+        if sys.platform != 'win32':      # a Windows file and folder say private in their access list, not in a mode
+            self.assertEqual(oct(os.stat(self.cache_file()).st_mode & 0o777), '0o600')
+            self.assertEqual(oct(os.stat(self.cache_file().parent).st_mode & 0o777), '0o700')
 
     def test_repeat_check_skips_rederivation_but_repeats_every_current_state_check(self):
         self.verify()

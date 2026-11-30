@@ -100,6 +100,7 @@ class CompositionTest(Fixture):
             broker.tmux_available()
         self.assertEqual(raised.exception.code, "operation_unavailable")
 
+    @unittest.skipIf(sys.platform == "win32", "the dashboard broker is the tmux one, and Terminals mode is refused here")
     def test_the_real_broker_imports_on_a_computer_without_tmux_and_runs_nothing(self):
         self.forbid_processes()
         sys.modules.pop("qorqut_dashboard_pty_broker", None)

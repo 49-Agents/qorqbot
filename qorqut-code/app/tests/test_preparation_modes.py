@@ -140,9 +140,10 @@ class TerminalProjection(Fixture):
     def test_the_generated_bash_shell_parses_and_defines_only_the_claude_wrapper(self):
         path = self.root / "agent-shell.bash"
         path.write_bytes(self.build(True).files[SHELL_FILES[0]])
-        process = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
+        spelled = str(path).replace("\\", "/")         # the shell the package ships reads a path in its own spelling
+        process = subprocess.run(["bash", "-n", spelled], capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stderr)
-        process = subprocess.run(["bash", "-c", '. "$1"; declare -F', "bash", str(path)],
+        process = subprocess.run(["bash", "-c", '. "$1"; declare -F', "bash", spelled],
                                  capture_output=True, text=True, env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"})
         functions = [line.split()[-1] for line in process.stdout.splitlines()]
         self.assertIn("claude", functions)
