@@ -118,6 +118,7 @@ class StaleFilesTest(ShutdownTestCase):
         self.socket_file = short / layout.SOCKET_FILE
         return agent, state
 
+    @unittest.skipIf(sys.platform == "win32", "the fallback socket lives under /tmp and is a unix socket")
     def test_stale_files_are_cleaned_and_a_second_run_finds_nothing(self):
         agent, state = self.stale_state()
         first = shutdown.shutdown(self.instance, 1)

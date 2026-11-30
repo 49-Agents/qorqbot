@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,6 +11,7 @@ from unittest import mock
 
 from qorqut.bootstrap import browser
 from qorqut.browser import idle_tabs
+from qorqut_system import private_files
 
 TAB, OTHER = "C3016B049B49B2E2FBC864793BBCF652", "0C1ACCC1097C47AA9794654248616B5C"
 LIMIT = idle_tabs.IDLE_LIMIT
@@ -126,9 +128,9 @@ class SupervisorSessions(unittest.TestCase):
             directory = Path(folder, "8fdca155-2f3b-4735-800f-41624c6d26cc")
             directory.mkdir()
             with mock.patch.object(idle_tabs, "session_directories", return_value=self.APPLICATION), \
-                    mock.patch.object(native_launcher.subprocess, "Popen") as popen:
+                    mock.patch.object(native_launcher._processes, "start_in_background") as started:
                 self.assertTrue(native_launcher.NativeLauncher(folder).start(unit_name(Path(folder), directory.name), directory))
-        self.assertEqual(popen.call_args.kwargs["env"][idle_tabs.SESSIONS],
+        self.assertEqual(started.call_args.kwargs["env"][idle_tabs.SESSIONS],
                          f"/run/app/agent-browser{os.pathsep}/home/app/.agent-browser")
 
 
@@ -242,7 +244,9 @@ class WatchedTabs(unittest.TestCase):
         idle_tabs.note_watch(self.marks, TAB)
         idle_tabs.note_watch(self.marks, TAB)
         self.assertEqual([path.name for path in self.marks.iterdir()], [TAB])
-        self.assertEqual((self.marks.stat().st_mode & 0o777, (self.marks / TAB).stat().st_mode & 0o777), (0o700, 0o600))
+        self.assertTrue(private_files.is_private(private_files.stat_entry(self.marks, TAB)))
+        if sys.platform != "win32":      # a Windows file and folder say private in their access list, not in a mode
+            self.assertEqual((self.marks.stat().st_mode & 0o777, (self.marks / TAB).stat().st_mode & 0o777), (0o700, 0o600))
 
     def test_a_tab_the_owner_watches_is_not_unloaded_however_long_no_agent_used_it(self):
         self.after(0)

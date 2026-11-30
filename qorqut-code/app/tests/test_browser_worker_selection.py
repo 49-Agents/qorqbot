@@ -157,8 +157,7 @@ class WorkerBrowserSelectionTest(unittest.TestCase):
     def test_the_list_names_a_workers_tabs_in_the_shared_browser(self):
         record = agent_browsers.agent_state(self.access.runtime.paths, ATLAS) / agent_browsers.MEMBERSHIP_FILE
         record.parent.mkdir(parents=True, mode=0o700)
-        record.touch(mode=0o600)                                   # browser records are read only when private to their owner
-        record.write_text('{"agent_id":"%s","browser":"shared","schema_version":1}' % ATLAS)
+        agent_browsers.write_json_private(record, {"agent_id": ATLAS, "browser": "shared", "schema_version": 1})
         with mock.patch.object(self.access.targets, "catalog", return_value=[]):
             listed = self.access.tool(actor(ORDUBASHY), "list", {"action": "list"})["browsers"]
         self.assertEqual(listed, [{"id": ATLAS, "label": "Shared browser, Atlas's tabs"},

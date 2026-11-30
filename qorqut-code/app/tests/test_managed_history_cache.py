@@ -100,7 +100,7 @@ class Chain(unittest.TestCase):
 
     def write(self, path, data):
         path.write_bytes(data)
-        os.chmod(path, 0o600)
+        private_files.set_private(path, mode=0o600)       # the proof reader accepts a private file on every system
 
     def journal(self, metadata, changes):
         value = {'schema_version': 1, 'phase': 'complete', 'plan_digest': metadata['plan_digest'],
