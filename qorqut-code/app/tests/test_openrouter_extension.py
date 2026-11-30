@@ -170,7 +170,11 @@ class SignInTest(Base):
         self.assertEqual((code, query["code_challenge"]), (CODE, [challenge(verifier)]))
         self.assertNotIn(verifier, url.query)
         self.assertEqual((self.saved(), self.client.checked), (KEY, [KEY]))
-        self.assertEqual(settings.key_path(self.root).stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(settings.key_path(self.root))))
+        else:
+            self.assertEqual(settings.key_path(self.root).stat().st_mode & 0o777, 0o600)
 
     def test_a_code_is_used_once_and_only_by_the_sign_in_that_asked_for_it(self):
         self.refused("openrouter_key_refused", self.extension.connect, LOCAL, {"action": "finish", "code": CODE})

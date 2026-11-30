@@ -241,7 +241,12 @@ class KeyTest(Base):
         self.assertEqual(self.extension.change_key({"key": f"  {KEY}\n"}), {"status": "connected"})
         self.assertEqual(self.client.accounts, [KEY])
         path = settings.key_path(self.root)
-        self.assertEqual((path.stat().st_mode & 0o777, path.read_text()), (0o600, KEY + "\n"))
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)))
+        else:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.read_text(), KEY + "\n")
         self.assertEqual(settings.read_key(self.root), KEY)
         self.assertEqual(self.extension.change_key({"key": KEY + "2"}), {"status": "connected"})     # replaced, not appended
         self.assertEqual(settings.read_key(self.root), KEY + "2")

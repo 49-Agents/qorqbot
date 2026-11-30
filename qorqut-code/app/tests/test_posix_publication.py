@@ -43,7 +43,11 @@ class PublicationTest(unittest.TestCase):
             self.assertEqual((self.target / "file").read_bytes(), b"content")
             # The recorded identity of the written file is the published file's (git index journal relies on it).
             self.assertEqual(os.stat(self.target / "file").st_ino, identity)
-            self.assertEqual(stat.S_IMODE(os.stat(self.target / "file").st_mode), 0o600)
+            if os.name == "nt":
+                # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+                self.assertTrue(private_files.is_private_and_mine(private_files.stat_entry(self.fd, "file")))
+            else:
+                self.assertEqual(stat.S_IMODE(os.stat(self.target / "file").st_mode), 0o600)
         finally:
             posix_files.discard(pending)
         self.assertEqual(os.listdir(self.target), ["file"])
