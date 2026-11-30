@@ -54,6 +54,15 @@ class PrivateFiles(unittest.TestCase):
         with self.assertRaises(PrivateFileError):
             private_files.write_private_file(self.root, os.sep + "escape", b"x")
 
+    def test_a_name_may_be_a_path_of_more_than_one_folder(self):
+        """A caller that unpacks a tree names each file by its place in it, and the name reaches through the folders."""
+        for name in ("Framework", "Framework/Versions"):
+            private_files.open_child_folder(self.root, name, create=True).close()
+        private_files.create_entry(self.root, "Framework/Versions/lib", b"code")
+        self.assertEqual(private_files.read_private_file(self.root / "Framework" / "Versions" / "lib"), b"code")
+        self.assertEqual(private_files.stat_entry(self.root, "Framework/Versions/lib").st_size, 4)
+        self.assertEqual(private_files.list_entries(self.root / "Framework" / "Versions"), ["lib"])
+
     def test_the_folder_is_synced(self):
         private_files.write_private_file(self.root, "token", b"secret")
         private_files.fsync_directory(self.root)

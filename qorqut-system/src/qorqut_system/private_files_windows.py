@@ -337,20 +337,24 @@ def _close(handle):
 def _checked_name(name):
     """A name inside a folder, refused when Windows would read it as something other than that name.
 
-    A name is one component. A separator is refused, because what lies below a folder is reached by opening that
-    folder and naming the entry in it, which is how the Unix call sites do it as well; the Unix half lets the system
-    resolve such a name, and this one does not."""
-    if not isinstance(name, str) or name in ("", ".", ".."):
+    A name is a relative path of one or more components, as the Unix half lets the system resolve it: a caller that
+    unpacks a build names each file by its place in it. The components are joined onto the folder's own opened path, and
+    every one is checked on its own: a leading separator or a parent component would name something outside the folder,
+    an empty or single-dot component names the same thing twice, and a stream, a trailing dot or space, or a device name
+    is never what the caller meant."""
+    if not isinstance(name, str) or not name or name[0] in ("/", "\\"):
         raise _refuse("Invalid private file name")
-    if os.sep in name or (os.altsep and os.altsep in name):
+    parts = [part for part in name.replace("/", "\\").split("\\") if part not in ("", ".")]
+    if not parts or ".." in parts:
         raise _refuse("Invalid private file name")
-    if ":" in name:
-        raise _refuse("A private file name may not name a stream")
-    if name != name.rstrip(" ."):
-        raise _refuse("A private file name may not end with a dot or a space")
-    if name.split(".")[0].upper() in _RESERVED_NAMES:
-        raise _refuse("A private file name may not be a device name")
-    return name
+    for part in parts:
+        if ":" in part:
+            raise _refuse("A private file name may not name a stream")
+        if part != part.rstrip(" ."):
+            raise _refuse("A private file name may not end with a dot or a space")
+        if part.split(".")[0].upper() in _RESERVED_NAMES:
+            raise _refuse("A private file name may not be a device name")
+    return "\\".join(parts)
 
 
 class Folder:
@@ -481,8 +485,7 @@ def _verified(folder):
 
 def _inside_folder(folder, name, final):
     """Whether an open handle's final path is exactly that name in the folder that was opened."""
-    parent, last = os.path.split(final)
-    return last == name and _same(parent, folder._final)
+    return _same(_native(Path(folder._final) / name), final)
 
 
 # ---------------------------------------------------------------------------------------------------- access rules
@@ -887,8 +890,8 @@ def create_file(folder, name, *, mode=FILE_MODE):
 def create_entry(folder, name, data, *, mode=FILE_MODE, sync=True):
     """Create a new file in the folder exclusively; an existing file is never replaced.
 
-    ``name`` is one component of a name inside the folder: a name holding a separator is refused here, where the Unix
-    half lets the system resolve it."""
+    ``name`` may be a relative path of more than one component, as on Unix, for a caller that unpacks a tree; the
+    folders on the way must exist already and are never created here."""
     handle, final = _open_entry(folder, name, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
     try:
         _adopt_security(final)
@@ -1213,9 +1216,13 @@ def open_private_file(folder, name, *, append=False):
 
 
 def write_private_file(directory, name, data):
-    """Create a new file exclusively, flush it and its folder. Existing files are never replaced."""
+    """Create a new file exclusively, flush it and its folder. Existing files are never replaced.
+
+    ``name`` is one component here, as it is on Unix: this operation is one file with one folder of its own."""
     directory = require_private_directory(directory)
     name = _checked_name(name)
+    if os.sep in name or (os.altsep and os.altsep in name):
+        raise _refuse("Invalid private file name")
     target = directory / name
     handle = _open_handle(target, access=_GENERIC_WRITE, disposition=_CREATE_NEW)
     try:

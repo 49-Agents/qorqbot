@@ -307,5 +307,28 @@ class Flushing(WindowsTestCase):
         self.assertEqual(out.strip(), "b'flushed'")
 
 
+class ReachingThroughAFolder(WindowsTestCase):
+    """A name may be a relative path of more than one component, as the Unix half lets the system resolve it."""
+
+    def test_a_name_that_reaches_through_folders_is_that_file(self):
+        for name in ("Framework", "Framework/Versions"):
+            private_files.open_child_folder(self.folder, name, create=True).close()
+        private_files.create_entry(self.folder, "Framework/Versions/lib", b"code")
+        self.assertEqual(self.read("Framework/Versions/lib"), b"code")
+        self.assertEqual(private_files.list_entries(self.folder), ["Framework"])
+        self.assertEqual(private_files.list_entries(self.path / "Framework" / "Versions"), ["lib"])
+
+    def test_a_name_that_would_leave_the_folder_is_refused(self):
+        for name in ("../escape", "one/../../escape", "/escape", "\\escape", "one/..\\escape", "one/./../../escape"):
+            with self.subTest(name=name), self.assertRaises(REFUSED):
+                private_files.create_entry(self.folder, name, b"x")
+        self.assertEqual(private_files.list_entries(self.folder), [])
+
+    def test_a_folder_on_the_way_is_not_created_here(self):
+        with self.assertRaises(FileNotFoundError):
+            private_files.create_entry(self.folder, "missing/lib", b"x")
+        self.assertEqual(private_files.list_entries(self.folder), [])
+
+
 if __name__ == "__main__":
     unittest.main()
