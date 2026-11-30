@@ -134,7 +134,7 @@ class ActionEvidenceTests(unittest.TestCase):
         self.registry.freeze()
         self.path = self.root / "sources/context/evidence.md"
         self.path.parent.mkdir(parents=True)
-        self.path.write_text("The request concerns Example. Evidence: https://example.test/evidence\n")
+        self.path.write_bytes(b"The request concerns Example. Evidence: https://example.test/evidence\n")
         with self.db.transaction() as uow:
             uow.repository("documents", project_id=self.project).insert({
                 "id": self.document, "namespace": "project:" + self.project, "kind": "context_note",
@@ -214,10 +214,10 @@ class ActionEvidenceTests(unittest.TestCase):
         self.assertEqual("unavailable", private["status"])
 
     def test_changed_bytes_are_unavailable_and_excerpts_have_utf8_byte_bounds(self):
-        self.path.write_text("Unregistered changed bytes")
+        self.path.write_bytes(b"Unregistered changed bytes")
         self.assertEqual("unavailable", self.metadata(self.record())["evidence"][1]["status"])
         body = "é" * 6000
-        self.path.write_text(body)
+        self.path.write_bytes(body.encode())
         with self.db.transaction() as uow:
             uow.connection.execute("UPDATE documents SET content_hash=?,revision=2 WHERE id=?",
                                    (hashlib.sha256(self.path.read_bytes()).hexdigest(), self.document))
@@ -269,7 +269,7 @@ class ActionEvidenceTests(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.composed.pipeline.submit_action(*args, **changed)
         # Neither a retry nor publication can observe a later document/task mutation.
-        self.path.write_text("Later contents that must never reach this filing")
+        self.path.write_bytes(b"Later contents that must never reach this filing")
         with self.db.transaction() as uow:
             uow.connection.execute("UPDATE tasks SET title='Later task',revision=2 WHERE id=?", ("evidence-task",))
         receipt = self.composed.pipeline.retry("ev001")
@@ -333,7 +333,7 @@ class ActionEvidenceTests(unittest.TestCase):
 
     def test_document_evidence_is_read_without_loading_the_library_or_parsing_the_document(self):
         body = ("## Section\n\nA paragraph with *emphasis*, a [link](https://example.test) and `code`.\n\n" * 20000)[:1_900_000]
-        self.path.write_text(body)
+        self.path.write_bytes(body.encode())
         with self.db.transaction() as uow:
             uow.connection.execute("UPDATE documents SET content_hash=?,revision=2 WHERE id=?",
                                    (hashlib.sha256(self.path.read_bytes()).hexdigest(), self.document))
