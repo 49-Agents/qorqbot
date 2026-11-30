@@ -243,20 +243,11 @@ kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
 kernel32.LocalFree.restype = ctypes.c_void_p
 
 
-def _machine():
-    """The kind of machine this is, from the value Windows keeps for it.
-
-    ``platform.machine()`` answers once and keeps that answer for the rest of the process, so this asks the value the
-    standard library itself reads on this system, and keeps its answer only as the fallback."""
-    return (os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE")
-            or platform.machine())
-
-
 def _supported_layout():
     """Whether this machine keeps a process in the layout this module reads."""
     if ctypes.sizeof(ctypes.c_void_p) != 8:
         raise UnsupportedSystem("Reading another process needs the 64-bit layout of this system")
-    if _machine().lower() not in ("amd64", "x86_64"):
+    if platform.machine().lower() not in ("amd64", "x86_64"):
         raise UnsupportedSystem("Reading another process is supported on x86-64 only")
 
 

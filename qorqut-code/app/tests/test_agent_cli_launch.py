@@ -6,6 +6,7 @@ import isolated_cli_environment
 
 import json
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -292,8 +293,18 @@ class OneAnswerTests(unittest.TestCase):
         environ = {"PATH": "/nonexistent", "HOME": str(base), "QORQUT_NATIVE_USER_ENV": json.dumps({"PATH": str(base / "bin")})}
         patch = mock.patch.dict(os.environ, environ, clear=True)
         patch.start()
-        self.addCleanup(patch.stop)
+        self.addCleanup(self.restore_environment, patch)
         return binary
+
+    @staticmethod
+    def restore_environment(patch):
+        """Give the process its own environment back, and forget the machine the standard library read from this test's.
+
+        ``platform` keeps its first ``uname`` answer for the whole process: the one read here, while this test's empty
+        environment was in place, would be every later reader's answer too — including the layer's, which would then
+        refuse to read another process on a machine it can read."""
+        patch.stop()
+        platform._uname_cache = None
 
     def test_a_system_claude_that_meets_the_minimum_is_ready_started_and_accepted_by_preparation(self):
         from qorqut import agent_cli_install, agent_cli_sign_in
