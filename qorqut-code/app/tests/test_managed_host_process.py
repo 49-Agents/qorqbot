@@ -151,6 +151,19 @@ class SubprocessHost(ManagedTestCase):
     def inspected(self):
         return launcher.inspect_host(self.state)
 
+    def read_while_running(self, path, tries=40):
+        """A file's bytes, read while the host may be rewriting it.
+
+        The host publishes its record by writing a new file and renaming it over the old one, on every state change. On
+        Windows a name is refused for an instant while it is replaced, which is the same refusal the product's own
+        readers retry (the event log's compact does)."""
+        for _attempt in range(tries):
+            try:
+                return path.read_bytes()
+            except PermissionError:
+                time.sleep(0.05)
+        return path.read_bytes()
+
     def host_log(self, lines=40):
         try:
             written = (self.state / layout.LOG_FILE).read_text(errors="replace")
@@ -175,7 +188,7 @@ class SubprocessHostTest(SubprocessHost):
         self.assertFalse((self.state / layout.LAUNCH_FILE).exists())
         for path in self.state.iterdir():
             if path.is_file():
-                self.assertNotIn(b"SECRET-VALUE-0451", path.read_bytes(), path.name)
+                self.assertNotIn(b"SECRET-VALUE-0451", self.read_while_running(path), path.name)
 
         # a client process starts a long turn and is killed
         slow = new_uuid()
