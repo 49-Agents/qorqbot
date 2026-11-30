@@ -391,7 +391,7 @@ def activity_lock(path):
     lock = path.with_suffix('.lock')
     if not safe_path(lock):
         raise ValueError('unsafe activity lock')
-    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
         with _locked(fd):
             yield
