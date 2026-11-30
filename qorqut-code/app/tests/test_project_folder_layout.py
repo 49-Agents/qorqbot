@@ -175,10 +175,10 @@ class CreatedProject(unittest.TestCase):
         self.assertEqual(list((root / "code").iterdir()), [])
 
     def test_the_project_row_has_no_second_location(self):
-        root = Path("/instance/operations/projects")
+        root = INSTANCE / "operations/projects"
         operations = SimpleNamespace(project_root=lambda row: root / row["slug"], projects_directory="projects",
-                                     relative_path=lambda path: Path(path).relative_to("/instance/operations").as_posix(),
-                                     operations_root=Path("/instance/operations"), staging_root=Path("/instance/staging"))
+                                     relative_path=lambda path: Path(path).relative_to(INSTANCE / "operations").as_posix(),
+                                     operations_root=INSTANCE / "operations", staging_root=INSTANCE / "staging")
         rows = {"installation": {"owner_principal_id": "h"}, "principals": {"kind": "human", "active": 1, "id": "h"}}
         uow = SimpleNamespace(repository=lambda name: SimpleNamespace(get=lambda *a, **k: rows[name]),
                               connection=SimpleNamespace(execute=lambda *a: SimpleNamespace(fetchone=lambda: None)))
@@ -246,10 +246,15 @@ class CodeIsOptionalInFullRecovery(unittest.TestCase):
         self.assertEqual((target / "projects/alpha/code/main.py").read_text(), "print()")
 
 
+# An instance root that is absolute on this system: the tests below only spell paths, but the product refuses a root
+# that is not absolute, and `/instance` has no drive on Windows.
+INSTANCE = Path("C:/instance") if os.name == "nt" else Path("/instance")
+
+
 class BackupScope(unittest.TestCase):
     def test_the_manifest_names_the_project_folder_only(self):
-        paths = SimpleNamespace(operations=Path("/instance/operations"))
-        instance = InstancePaths(Path("/instance"), {})
+        paths = SimpleNamespace(operations=INSTANCE / "operations")
+        instance = InstancePaths(INSTANCE, {})
         connection = sqlite3.connect(":memory:")
         connection.row_factory = sqlite3.Row
         connection.execute("CREATE TABLE projects (id TEXT, slug TEXT)")
