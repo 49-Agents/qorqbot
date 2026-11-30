@@ -275,6 +275,35 @@ def _member_parts(name, top):
     return parts
 
 
+def _inside_the_archive(name, targets, limit=64):
+    """The archive's own name of what a member's path holds, following any link on the way.
+
+    A link's target is spelled from the link's own folder, and a target may itself name a link; the archive's member
+    list is the only thing that says which names are folders and which are links, so the path is walked here the way it
+    will be walked when it is read."""
+    pending = name.split("/")
+    resolved = []
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        candidate = "/".join(resolved + [part])
+        target = targets.get(candidate)
+        if target is not None:
+            hops += 1
+            if hops > limit:
+                return None
+            pending = target.split("/") + pending
+            continue
+        resolved.append(part)
+    return "/".join(resolved)
+
+
 def _link_is_safe(name, target, top):
     """Only leading ``..`` steps then plain names, resolving inside the top folder (no ``link/..`` tricks)."""
     if not target or "\0" in target or "\\" in target or target.startswith("/"):
@@ -323,6 +352,13 @@ def extract(archive, destination, top):
             members = package.infolist()
             if len(members) > LIMITS["members"]:
                 raise _unsafe("too many entries")
+            # A link is made where it stands, and whether it points at a folder is only in the archive's own list: the
+            # folder members and every link's target are read first, so a link to a link can be followed before the loop
+            # reaches either. On Unix the answer is ignored; on Windows a link to a folder must be made as one.
+            folders = {member.filename.rstrip("/") for member in members if member.is_dir()}
+            links = {member.filename: package.read(member).decode()
+                     for member in members
+                     if stat.S_ISLNK(member.external_attr >> 16) and member.file_size <= LIMITS["link"]}
             for member in members:
                 parts = _member_parts(member.filename, top)
                 mode = member.external_attr >> 16
@@ -336,7 +372,8 @@ def extract(archive, destination, top):
                     link = package.read(member).decode()
                     if not _link_is_safe("/".join(parts), link, top):
                         raise _unsafe(f"link {member.filename} -> {link}")
-                    _private_files.make_link(link, target)
+                    holds_a_folder = _inside_the_archive("/".join(parts), links) in folders
+                    _private_files.make_link(link, target, target_is_directory=holds_a_folder)
                 elif stat.S_ISREG(mode) or not stat.S_IFMT(mode):
                     descriptor = _private_files.create_file(destination, os.path.relpath(target, destination))
                     with package.open(member) as source, os.fdopen(descriptor, "wb") as output:
