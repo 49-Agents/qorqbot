@@ -1337,8 +1337,12 @@ def _rename_link_over(source, target):
                         flags=_FILE_FLAG_BACKUP_SEMANTICS)   # a link that names a folder is opened as a folder
     try:
         name = _nt_name(target).encode("utf-16-le")
+        # The system reads the name up to a terminating NUL as well as by its length, so the record carries one, in a
+        # buffer of the record's full size (24 bytes on this system before the name). Without the NUL it read past the
+        # name into whatever followed: run 28 left the link as `current5553` beside the old `current`.
         record = struct.pack("<I4xQI", _FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _FILE_RENAME_FLAG_POSIX_SEMANTICS,
-                             0, len(name)) + name
+                             0, len(name)) + name + b"\0\0"
+        record += b"\0" * max(0, 24 + len(name) - len(record))
         buffer = ctypes.create_string_buffer(record, len(record))
         if not kernel32.SetFileInformationByHandle(handle, _FILE_RENAME_INFO_EX, buffer, len(record)):
             raise _error(target)
