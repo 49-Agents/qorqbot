@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
@@ -15,6 +16,8 @@ META = {"mode": "managed", "managed": {"chrome": "/chrome", "port": 20400, "prof
 LINUX = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
 
 
+@unittest.skipIf(sys.platform == "win32", "the Chrome that answers here is a shell script, and a Windows process "
+                                          "cannot be asked signal 0 without ending it")
 class Folder(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
