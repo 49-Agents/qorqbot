@@ -27,6 +27,7 @@ from qorqut_operations.contracts import DomainError, PolicyDecision
 from .outcome import email_outcome
 
 from . import operations, program
+from .arrivals import ArrivalSource
 from .calendar import FastmailCalendar
 from .client import EngineClient
 from .config import from_config
@@ -53,6 +54,7 @@ class Fastmail(Extension):
     def __init__(self, config, *, client_factory=httpx.Client):
         self.config, self.client_factory = config, client_factory
         self._client = None
+        self._arrivals = None
         self.runtime = self.operations = self.program = None
 
     # -- declarations ----------------------------------------------------------------------------------------------
@@ -61,6 +63,12 @@ class Fastmail(Extension):
 
     def calendar_providers(self):
         return (CalendarProvider("fastmail", FastmailCalendar),)
+
+    def mail_arrival_sources(self):
+        """New inbox mail of the engine this extension is configured for, for the host's new-mail note."""
+        if self._arrivals is None:
+            self._arrivals = ArrivalSource(self.client)
+        return (self._arrivals,)
 
     def global_capabilities(self):
         return (operations.CAPABILITY,)

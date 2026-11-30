@@ -503,8 +503,14 @@ class Attention:
                     tasks.append(task)
             except DomainError as error:
                 if error.code not in UNREADABLE: raise
-        states = {task['status'] for task in self.app.signoffs.sources.project_tasks(ctx, tasks, uow)}
-        return 'normal' if states & {'open', 'working'} else 'reassess' if states & {'blocked','waiting','needs_input'} else 'empty'
+        projected = self.app.signoffs.sources.project_tasks(ctx, tasks, uow)
+        if any(task['status'] in ('open', 'working') for task in projected):
+            return 'normal'
+        # A parked Task snoozed to a later time was deferred on purpose and its snooze ending reaches the agent through
+        # the inbox, so it asks for no reassessment until then. A board holding only such Tasks is quiet.
+        now = timestamp(self.clock)
+        return 'reassess' if any(task['status'] in ('blocked', 'waiting', 'needs_input')
+                                 and not (task.get('snoozed_until') or '') > now for task in projected) else 'empty'
 
     def reminder_eligible(self, uow, agent_id, *, consumer_id, binding_generation, focus_generation, kind):
         """Recheck current identity, binding and source authority before delivery."""

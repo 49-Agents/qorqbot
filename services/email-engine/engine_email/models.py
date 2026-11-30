@@ -23,7 +23,10 @@ def address(value):
     if not isinstance(value, str) or not value.isascii() or any(c in value for c in "\r\n\x00"):
         raise ValueError("An ASCII email address is required")
     value = value.strip()
-    parsed = Address(addr_spec=value)
+    try:
+        parsed = Address(addr_spec=value)
+    except Exception:
+        raise ValueError("Use a complete address without a display name") from None
     if not parsed.username or not parsed.domain or parsed.addr_spec != value or len(value) > 254:
         raise ValueError("Use a complete address without a display name")
     return value.lower()
@@ -392,6 +395,13 @@ class Settings:
     admin_token: str = ""
     integrations: tuple[IntegrationClient, ...] = ()
     outlook_health_file: Path | None = None
+    # Seconds between new-mail passes over every connected account (see arrivals.py).
+    arrival_seconds: int = 600
+
+    @property
+    def fastmail_configured(self):
+        """False when the engine runs without a Fastmail credential (Gmail-only or idle)."""
+        return bool(self.api_token)
 
     def __post_init__(self):
         if self.admin_token and (len(self.admin_token) < 32 or not self.admin_token.isascii()
@@ -470,10 +480,14 @@ class Settings:
             refs.add(mailbox.ref)
             folders.add(mailbox.folder_id)
             addresses.update(owned)
+        # FASTMAIL_API_TOKEN is optional: without it the engine starts with no Fastmail account (Gmail accounts can still be
+        # added at run time) and every project-mail feature that needs Fastmail answers ``fastmail_not_configured``.
+        api_token = os.environ.get("FASTMAIL_API_TOKEN", "")
         return cls(database=Path(required("EMAIL_DATABASE")).expanduser().resolve(),
-            read_token=read, send_token=send, api_token=required("FASTMAIL_API_TOKEN"),
+            read_token=read, send_token=send, api_token=api_token,
             mailboxes=mailboxes, admin_token=os.environ.get("EMAIL_ADMIN_TOKEN", ""), account_id=os.environ.get("FASTMAIL_ACCOUNT_ID", ""),
             sync_seconds=max(30, int(os.environ.get("EMAIL_SYNC_SECONDS", "120"))),
+            arrival_seconds=max(60, int(os.environ.get("EMAIL_ARRIVAL_SECONDS", "600"))),
             shared_senders=tuple(SharedSender.model_validate(item) for item in
                 json.loads(Path(os.environ["EMAIL_SHARED_SENDERS_FILE"]).read_text()))
                 if os.environ.get("EMAIL_SHARED_SENDERS_FILE") else (),

@@ -2,6 +2,7 @@
 fakes: the real probe, registry, arbiter and opener, and a fake managed runtime. Nothing starts a real session or CLI."""
 import isolated_cli_environment  # noqa: F401 - before any Qorqbot import
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -269,9 +270,11 @@ class AccountProblemTests(ChatCase):
         self.assertEqual(problem["other_provider"], {"id": "codex", "ready": False})
 
     def test_the_product_wide_reset_time_is_the_one_shown(self):
-        account_state.observe_turn("claude", "usage_limit", "2026-11-30T00:00:00Z", "Nov 29", "2026-11-24T10:00:00Z", "error")
+        # The product-wide reset must still be ahead when the test runs, so it is two days from now.
+        later = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z")
+        account_state.observe_turn("claude", "usage_limit", later, "Nov 29", "2026-11-24T10:00:00Z", "error")
         problem = self.summary(turn_error_kind="usage_limit", provider="claude", turn_error_resets_at="2026-11-29T00:00:00Z")["account_problem"]
-        self.assertEqual(problem["resets_at"], "2026-11-30T00:00:00Z")
+        self.assertEqual(problem["resets_at"], later)
 
     def test_no_problem_no_notice(self):
         summary = self.summary(turn_error=None, turn_error_kind=None, provider="claude")

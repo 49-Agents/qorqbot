@@ -1,26 +1,20 @@
 # Google Calendar connection
 
-The extension supplies the `google` connection type to the host's generic `calendar_*` operations (`calendar_calendars_list`,
+The `google` extension supplies the `google` connection type to the host's generic `calendar_*` operations (`calendar_calendars_list`,
 `calendar_events_list`, `calendar_event_get`, `calendar_event_create`, `calendar_event_update`, `calendar_event_delete`,
 `calendar_event_respond`). The host keeps the operations, their permissions, the validation and the native screen; it asks this
 package only for the `google` adapter, through the host's calendar-provider seam. Without the extension selected, a `google`
-connection is reported as `provider_unavailable`.
+connection is reported as `provider_unavailable`; the extension is selected in every installation.
 
-## Install and select
+## The shared Google key
 
-Prepare the host with the extension's wheel (`tools/prepare-local.py --with-google-calendar`, see the host's installation
-guide). That installs the package into the host environment and nothing else: no account is connected, no service is configured
-and no credential is created. Then name the factory in the trusted installation configuration (the `extensions` list that is
-passed to the initializer as `--extensions-config`):
+The extension is bundled and selected in every installation; it contacts nothing until Google is connected. When Ordubashy has
+connected Google (`google_setup`), the one key that Gmail uses also covers Calendar (scope
+`https://www.googleapis.com/auth/calendar`), and the calendar connection `google` exists by itself: it has no `calendar.json`
+entry, takes its access token from that key, and goes away when Google is disconnected. An older installation that selected
+`qorqut_google_calendar.extension:create` has that entry replaced by `qorqut_google.extension:create` when it starts.
 
-```json
-{"extensions": [{"factory": "qorqut_google_calendar.extension:create", "config": {}}]}
-```
-
-The configuration is empty: connections belong to the private calendar configuration below, never to the extension setting, and
-credentials placed in the extension configuration are refused.
-
-## Connect once
+## Connect once with your own client
 
 Enable the Google Calendar API in a Google Cloud project, configure its OAuth consent screen, and download an OAuth client of
 type **Desktop app**. Allow the Google account you want to connect to authorize that application. The helper uses the normal
@@ -30,7 +24,7 @@ callback. It requests calendar event editing and calendar metadata reading, not 
 Run it outside Git, on the owner's machine, only as part of an authorized installation configuration:
 
 ```sh
-python -m qorqut_google_calendar.connect --name main \
+python -m qorqut_google.calendar_connect --name main \
   --google-client /private/google-desktop-client.json \
   --config /private/calendar.json
 ```

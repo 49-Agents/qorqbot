@@ -144,9 +144,13 @@ const attentionQueue=(()=>{
     approval:'M9 5H5v16h14V5h-4M9 3h6v4H9zM8 14l3 3 5-6',
     read:'M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12ZM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
     request:'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
+    // A Delta proposal of the Learning Applier (a proposed change to the agents, learned from experience): a graduation cap.
+    learning:'M2 9l10-5 10 5-10 5L2 9ZM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5M22 9v6',
     // A rule an agent filed from the owner's words, for the owner to approve: the brain of Context's Learning section.
     rule:'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18ZM12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18ZM15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.6 6.5a3 3 0 0 0 .4-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
   };
+  // A Delta proposal's approval request is filed under a request key of its own (experience/operations.py REQUEST_PREFIX).
+  const isDeltaProposal=s=>typeof s?.request_key==='string' && s.request_key.startsWith('agentic-delta-proposal:');
   // Something to read and acknowledge: a queue row says so itself, a listed Signoff by its form.
   const toRead=s=>!!s.to_read || s.input?.kind==='acknowledge';
   // A question for the owner (an input request asking or requesting something): a queue row says so itself, a listed Signoff by its form.
@@ -161,7 +165,7 @@ const attentionQueue=(()=>{
   const signoffIcon=s=>{
     if(s.operation_name==='timeline_file' && timelineIcon())return `<span class="attention-signoff" data-signoff-kind="filing" aria-hidden="true">${timelineIcon()}</span>`;
     if(!toRead(s) && askKind(s)==='browser_action' && browserIcon())return `<span class="attention-signoff" data-signoff-kind="browser" aria-hidden="true">${browserIcon()}</span>`;
-    const kind=toRead(s) ? 'read' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
+    const kind=toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
       || ['email.send','email.batch'].includes(s.platform?.submission?.tool) ? 'email'
       : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message' : 'approval';
     // A question is the font's own bold "?"; every other kind is a drawn icon.

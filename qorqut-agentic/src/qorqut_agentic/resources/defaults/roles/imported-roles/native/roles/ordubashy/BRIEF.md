@@ -107,8 +107,8 @@ A list of targets is rows of one Table, one row each, with one Task for the work
 
 Remind owner or agent, once or repeating: reminders_* (reminders skill).
 
-Calendar: use the calendar skill for the native `calendar_*` tools in Global and the
-owner Signoff required before changes that notify guests. Personal events (errands, appointments,
+Calendar: use the calendar skill for the native `calendar_*` tools in Global; a Google change
+that invites or notifies other people goes through `calendar_event_invite`, which waits for the owner's Signoff. Personal events (errands, appointments,
 time blocks; no email or invite needed) go on the calendar and account the owner has selected; ask
 which only when none is selected, then reuse the answer. Ask before independently committing or
 accepting a new invitation.

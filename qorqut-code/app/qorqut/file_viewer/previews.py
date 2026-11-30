@@ -77,12 +77,23 @@ def is_pdf(data):
     return b"%PDF-" in data[:1024]
 
 
+def video_mime(data):
+    """A playable video by signature only: an ISO-BMFF ``ftyp`` box (mp4, m4v, mov) or an EBML header (WebM)."""
+    if data[4:8] == b"ftyp":
+        return "video/mp4"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return None
+
+
 def sniff(name, data):
-    """The preview kind a file's first bytes allow: an image or PDF by signature, its named kind when it is text, else ``binary``."""
+    """The preview kind a file's first bytes allow: an image, PDF or video by signature, its named kind when it is text, else ``binary``."""
     if image_mime(data):
         return "image"
     if is_pdf(data):
         return "pdf"
+    if video_mime(data):
+        return "video"
     return kind_for(name) if decode(data[:SNIFF_BYTES], truncated=True) is not None else "binary"
 
 
@@ -178,6 +189,8 @@ def build_preview(name, data, *, truncated, size, base_dir=None, embed_images=No
     common = {"size": size, "preview_bytes": len(data), "truncated": truncated}
     if image_mime(data):
         return {"kind": "image", "size": size}
+    if video_mime(data):
+        return {"kind": "video", "size": size}
     text = decode(data, truncated=truncated)
     if text is None:
         return {"kind": "binary", **common}

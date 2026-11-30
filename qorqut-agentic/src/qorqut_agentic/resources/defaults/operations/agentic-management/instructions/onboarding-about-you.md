@@ -30,10 +30,10 @@ question the personal context node already answers. Every question has
 3. `todo`, no choices: "What's your todo list right now?", explained as "You can
    paste it in."
 4. `tools`, multiple choice: "Which tools should I connect?", explained as
-   "Email and calendar are a good start." Choices `email` (Email: Gmail, Outlook
-   or similar), `calendar` (Calendar: Google Calendar or similar), `chat` (Chat:
-   Slack or similar) and `documents` (Documents: Google Drive, Notion or
-   similar).
+   "Email and calendar are a good start. Gmail and Google Calendar are set up
+   by me in a later step." Choices `email` (Email: Gmail, Outlook or similar),
+   `calendar` (Calendar: Google Calendar or similar), `chat` (Chat: Slack or
+   similar) and `documents` (Documents: Google Drive, Notion or similar).
 
 Show it in Chat with `request_user_input` and the form's Signoff reference. Its
 message, such as "A few quick questions to get you set up.", is the only text

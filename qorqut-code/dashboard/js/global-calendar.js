@@ -1,6 +1,6 @@
 // One time grid over provider calendars; events stay in the provider.
 // The developer notes on connecting Google Calendar; linked from the empty Calendar only in Testing mode.
-const CALENDAR_GUIDE_URL = 'https://github.com/49-Agents/qorqbot/blob/main/qorqut-code/extensions/google-calendar/docs/CALENDAR.md';
+const CALENDAR_GUIDE_URL = 'https://github.com/49-Agents/qorqbot/blob/main/qorqut-code/extensions/google/docs/CALENDAR.md';
 const calendarZone = () => SJ_ZONE;
 // Navigation and all-day events use literal dates; only timed events are converted to the app zone.
 const calendarDateString = date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : sjDate(date);
@@ -342,7 +342,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     const last = calendarAddDays(first,count), dates = Array.from({length:count},(_,i) => calendarAddDays(first,i));
     const views = [[1,'Day'],[7,'Week']];
     host.innerHTML = `<section class="pane calendar-page${embedded ? ' calendar-embedded' : ''}" aria-label="Calendar" style="--calendar-columns:${count}">
-      <header class="calendar-toolbar"><div class="calendar-title"><h1 class="calendar-range"></h1><time class="calendar-clock" aria-label="Current time"></time></div>
+      <header class="calendar-toolbar"><div class="calendar-title"><button type="button" class="calendar-icon calendar-rail-toggle" data-calendar-rail-toggle aria-label="Hide the month and calendars" title="Hide the month and calendars" aria-expanded="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button><h1 class="calendar-range"></h1><time class="calendar-clock" aria-label="Current time"></time></div>
         <div class="calendar-controls">
           <div class="calendar-nav"><button type="button" class="calendar-icon" data-calendar-prev aria-label="Previous days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button><button type="button" class="calendar-icon" data-calendar-next aria-label="Next days"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button></div>
           <div class="calendar-view" role="group" aria-label="Calendar view">${views.map(([days,label]) => `<button type="button" data-calendar-view="${days}" aria-pressed="${days === calendarViewDays}">${label}</button>`).join('')}</div>
@@ -362,6 +362,16 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
     };
     sizePage();
     calendarRailSplit(page);
+    // The month and calendars column hides with its button, or on choosing Week, and the days take its room.
+    const railToggle = $('[data-calendar-rail-toggle]',page);
+    const paintRail = () => {
+      const hidden = calendarRailHidden.get();
+      page.classList.toggle('calendar-rail-hidden',hidden);
+      const label = hidden ? 'Show the month and calendars' : 'Hide the month and calendars';
+      railToggle.setAttribute('aria-expanded',String(!hidden)); railToggle.setAttribute('aria-label',label); railToggle.title = label;
+    };
+    railToggle.onclick = () => { calendarRailHidden.set(!calendarRailHidden.get()); paintRail(); };
+    paintRail();
     const current = () => active && page.isConnected && generation === calendarGeneration && isCurrent();
     const reviewButton = $('[data-calendar-unconfirmed]',page);
     let recoveryGeneration = 0;
@@ -394,7 +404,7 @@ function calendarMount(host, {isCurrent = () => true, embedded = false} = {}) {
       // A day chosen here opens that day on its own.
       month.querySelectorAll('button').forEach(button => button.onclick = () => { calendarViewDays = 1; chooseDate(button.dataset.calendarDate); });
     };
-    page.querySelectorAll('[data-calendar-view]').forEach(button => button.onclick = () => { calendarViewDays = Number(button.dataset.calendarView); reload(); });
+    page.querySelectorAll('[data-calendar-view]').forEach(button => button.onclick = () => { calendarViewDays = Number(button.dataset.calendarView); if (calendarViewDays === 7) calendarRailHidden.set(true); reload(); });
     $('[data-calendar-prev]',page).onclick = () => chooseDate(calendarAddDays(first,-count));
     $('[data-calendar-next]',page).onclick = () => chooseDate(last);
     for (const [selector,offset] of [['[data-month-prev]',-1],['[data-month-next]',1]]) $(selector,page).onclick = () => {
@@ -495,6 +505,13 @@ function calendarEventButton(event, calendars, refresh, allDay = false) {
   button.onclick = () => calendarOpen(event,calendars,refresh,event,button); return button;
 }
 
+// Whether the month and calendars column is hidden, kept in this browser.
+const calendarRailHidden = (() => {
+  const key = 'qorqbot.calendarRailHidden';
+  let hidden = false;
+  try { hidden = localStorage.getItem(key) === '1'; } catch (_) { /* shown */ }
+  return {get: () => hidden, set: value => { hidden = !!value; try { localStorage.setItem(key, hidden ? '1' : '0'); } catch (_) { /* memory only */ } }};
+})();
 // The border between the sidebar and the days: drag (or arrow keys) to resize, double-click to reset; kept in this browser.
 const CALENDAR_RAIL = {key: 'qorqbot.calendarRail', base: 208, min: 180, max: 480};
 function calendarRailSplit(page) {
@@ -796,8 +813,21 @@ function calendarCardBody(event, calendar, attendee, now = Date.now()) {
       <div class="sg-attention-meta"><p class="sg-notice">${esc(calendarCardNotice(event, calendar, now))}</p></div>
       ${body ? `<div class="sg-preview"><div class="sg-report">${body}</div></div>` : ''}
       <p class="sg-notice calendar-status-note" role="status"></p><p class="ferr calendar-detail-error" role="alert"></p>
-      <div class="sg-actions">${actions.join('')}</div>
-    </div></div></article></div></section></div></div>`;
+    </div><div class="sg-detail-footer"><div class="sg-feedbackwrap"><textarea class="sg-feedback calendar-comment" rows="1" spellcheck="true" aria-label="Comment (optional)" placeholder="Add a comment…"></textarea></div>
+      <div class="sg-actionarea"><div class="sg-actions">${actions.join('')}</div></div></div></div></article></div></section></div></div>`;
+}
+
+// The card's comment is filed into Context as notes on this meeting, the way an Uploads "Meeting" is: the guests other
+// than the owner go as participants (at most 20, the route's limit) and the event's day as when it happened.
+function calendarCommentPayload(event, calendar, text) {
+  const own = new Set((calendar?.organizers || []).map(address => address.toLowerCase())), seen = new Set(), participants = [];
+  for (const a of event.attendees || []) {
+    const name = calendarDisplayAddress(a.email).trim(), key = name.toLowerCase();
+    if (!name || own.has(key) || seen.has(key) || participants.length >= 20) continue;
+    seen.add(key); participants.push({name});
+  }
+  return {text:text.trim(), notes:`Meeting notes: ${event.title || 'Event'}`, origin:'meeting',
+    occurred_on:event.start.length === 10 ? event.start : calendarDateString(new Date(event.start)), ...(participants.length ? {participants} : {})};
 }
 
 // `opts.card` (from the Focus strip) shows the Signoff card; `opts.onDone` runs after a status is saved or "Got it" is pressed.
@@ -822,11 +852,25 @@ async function calendarOpen(event, calendars, refresh, clicked = event, origin =
             catch (error) { $('.calendar-detail-error',el).textContent = error.message; el.querySelectorAll('.mfoot button').forEach(button => button.disabled = false); }
           }}); }) : [];
         if (opts.card) {
+          // Files a typed comment before the card closes; false (with the reason shown) keeps the card open to try again.
+          let commentRequest = null;
+          const fileComment = async el => {
+            const field = $('.calendar-comment',el), text = field?.value.trim() || '';
+            if (!text) return true;
+            const payload = calendarCommentPayload(event,calendar,text), signature = JSON.stringify(payload);
+            if (commentRequest?.signature !== signature) commentRequest = {signature, key:newRequestId()};
+            try {
+              const result = await post('/root/context/upload', {...payload, idempotency_key:commentRequest.key});
+              if (!result || result.error) throw new Error(result?.error || '');
+            } catch (error) { $('.calendar-detail-error',el).textContent = `Comment not saved. ${error.message || 'Try again.'}`; return false; }
+            commentRequest = null; field.value = ''; toast('Comment added to the Context queue.');
+            return true;
+          };
           const respond = (response, el) => {
             const key = newRequestId(), attempt = calendarAttempt('calendar_event_respond',{...calendarTarget(event),attendee:attendee.email,response},key,clicked,calendar);
             return (async () => {
               el.querySelectorAll('.sg-actions button').forEach(button => button.disabled = true);
-              try { if (await calendarSubmitAttempt(attempt,refresh,surface)) { await surface.close(); return; } }
+              try { if (await calendarSubmitAttempt(attempt,refresh,surface)) { if (await fileComment(el)) await surface.close(); else el.querySelectorAll('.sg-actions button').forEach(button => button.disabled = false); return; } }
               catch (error) { $('.calendar-detail-error',el).textContent = error.message; }
               el.querySelectorAll('.sg-actions button').forEach(button => button.disabled = false);
             })();
@@ -834,7 +878,11 @@ async function calendarOpen(event, calendars, refresh, clicked = event, origin =
           await surface.show({title:event.title || 'Event', body:calendarCardBody(event,calendar,attendee), actions:[], onBack:() => surface.close(), onOpen:el => {
             const area = el.closest('.agfocus-surface');
             area?.classList.add('agfocus-review-open');
-            const finish = async () => { try { await opts.onDone?.(); } catch (error) { toast(error.message); } await surface.close(); };
+            const comment = $('.calendar-comment',el);
+            // Grows with the text, like the other Signoffs' comment fields.
+            const fit = () => { comment.style.height = ''; if (comment.offsetParent && comment.scrollHeight > comment.clientHeight) comment.style.height = comment.scrollHeight + comment.offsetHeight - comment.clientHeight + 'px'; };
+            comment.addEventListener('input', fit);
+            const finish = async () => { if (!await fileComment(el)) return; try { await opts.onDone?.(); } catch (error) { toast(error.message); } await surface.close(); };
             const unsubscribe = calendarStatusEditor(el,statusTarget,surface,clicked,calendar,finish);
             const on = (attr, handler) => el.querySelectorAll(`[${attr}]`).forEach(button => { button.onclick = handler; });
             on('data-card-ack', finish);

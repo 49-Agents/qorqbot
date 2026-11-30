@@ -30,8 +30,10 @@ CORE = {
     "qorqut-agentic": "qorqut-agentic",
     "document-history": "dependencies/document-history",
     "email-management": "dependencies/email-management",
+    # The email engine every installation runs as a child of the service (it carries its own Fastmail provider module).
+    "email-engine": "services/email-engine",
 }
-FASTMAIL = {"qorqut-fastmail": "extensions/qorqut-fastmail", "email-engine": "services/email-engine"}
+FASTMAIL = {"qorqut-fastmail": "extensions/qorqut-fastmail"}
 
 
 def selection(repository, commit, *, with_fastmail=False):
@@ -102,7 +104,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True, help="absolute root of the single publication repository")
     parser.add_argument("--commit", required=True, help="exact committed source revision (40 hex characters)")
-    parser.add_argument("--with-fastmail", action="store_true", help="also export optional Fastmail and email-engine source")
+    parser.add_argument("--with-fastmail", action="store_true", help="also export optional Fastmail source (the email engine is always exported)")
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--output", help="new or empty export directory outside the repository")
     modes.add_argument("--check-only", action="store_true", help="validate the commit and ordinary component layout without writing")

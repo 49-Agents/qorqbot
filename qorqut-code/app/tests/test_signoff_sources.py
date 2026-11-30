@@ -313,6 +313,12 @@ class SignoffSourceTests(unittest.TestCase):
         self.assertEqual(result.status, 'ok', result.error)
         with self.db.read() as uow:
             self.assertEqual(board.board_mode(uow, worker), 'reassess')
+        # Parked work snoozed to a later time asks for no reassessment; once the time has passed it does again.
+        for until, mode in (('2999-01-01T00:00:00.000000Z', 'empty'), ('2000-01-01T00:00:00.000000Z', 'reassess')):
+            with self.db.transaction() as uow:
+                uow.connection.execute("UPDATE tasks SET snoozed_until=? WHERE project_id IS NULL AND id='work'", (until,))
+            with self.db.read() as uow:
+                self.assertEqual(board.board_mode(uow, worker), mode)
         self.answer(result.data['signoff'])
         with self.db.read() as uow:
             self.assertEqual(board.board_mode(uow, worker), 'normal')

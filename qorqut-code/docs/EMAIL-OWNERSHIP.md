@@ -21,8 +21,8 @@ the retired per-Project mailbox model (still readable in Git history).
   cannot execute, retry or cancel.
 - **Calendar keeps its API.** The `calendar_*` operations, the native screen, the permissions and validation, the provider-neutral
   `save_connection` and the common provider helpers remain in core; no provider adapter does. The host asks a `CalendarProvider`
-  registered by an extension for each connection type (`google` from the optional `qorqut-google-calendar` package, whose OAuth
-  helper is `python -m qorqut_google_calendar.connect`; `fastmail` from `qorqut-fastmail`), and reports `provider_unavailable`
+  registered by an extension for each connection type (`google` from the `qorqut-google` package, whose own-client OAuth
+  helper is `python -m qorqut_google.calendar_connect`; `fastmail` from `qorqut-fastmail`), and reports `provider_unavailable`
   for one when its extension is not selected.
 
 ## Where mail went
@@ -31,8 +31,10 @@ The optional `qorqut-fastmail` package (`qorqut_fastmail.extension:create`, sele
 `qorqut.extensions` mechanism) provides the `fastmail_*` account operations, the Fastmail CalDAV adapter and a narrow route
 client for Paper. Its contract is in that repository's `docs/OPERATIONS.md`; configuration is `engine_url`, `admin_token_file`
 and an optional `account_id`, with no project mailbox, folder or alias ownership. The separate email engine's account API
-(`services/email-engine`) is what it talks to. A standard source export, preparation and installed-host check need neither;
-`prepare-local.py --with-fastmail` adds both (the bridge to the host environment, the engine to its own). Paper loads without
+(`services/email-engine`) is what it talks to. Every installation carries the engine itself and the service runs it as a child
+process (`mail_engine`, see [Installation](INSTALLATION.md)); the Fastmail package is separate: a standard source export,
+preparation and installed-host check do not need it, and `prepare-local.py --with-fastmail` adds it (the bridge to the host
+environment and a separate environment for the engine it is configured to use). Paper loads without
 the provider and keeps its sender routes only through the provider's explicit interface (see `qorqut-paper/README.md`).
 
 ## Retired from core

@@ -425,6 +425,7 @@
 .sg-attachment-body > :last-child { margin-bottom:0; }
 .sg-attachment-text { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .sg-attachment-image { display:block; max-width:100%; height:auto; }
+.sg-attachment-video { display:block; width:100%; max-height:70vh; background:#000; border-radius:8px; }
 .sg-attachment-pdf { display:block; width:100%; height:100%; border:0; background:var(--bg); }
 .sg-attachment-table { max-width:100%; overflow-x:auto; margin:0 0 6px; }
 .sg-attachment-table table { border-collapse:collapse; font-size:12px; }

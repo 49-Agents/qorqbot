@@ -217,7 +217,7 @@ class FileViewer:
             kind = previews.sniff(name, head)
             return {**base, "current": True, "version": None, "size": opened.size, "modified_at": opened.modified_at,
                     # A PDF has no text preview: it stays ``binary`` for readers of `content` and is shown from `pdf`.
-                    "preview_kind": kind, "binary": kind in {"binary", "pdf"}, "preview_limit": previews.PREVIEW_BYTES,
+                    "preview_kind": kind, "binary": kind in {"binary", "pdf", "video"}, "preview_limit": previews.PREVIEW_BYTES,
                     "urls": self._urls(selector, managed, name)}
         finally:
             opened.close()
@@ -236,7 +236,8 @@ class FileViewer:
     def _urls(self, selector, managed, name):
         query = urlsplit(selector.url()).query
         result = {"view": selector.url(), "content": f"{API}/content?{query}", "download": f"{API}/download?{query}",
-                  "copy": selector.url(), "image": f"{API}/image?{query}", "pdf": f"{API}/pdf?{query}"}
+                  "copy": selector.url(), "image": f"{API}/image?{query}", "pdf": f"{API}/pdf?{query}",
+                  "video": f"{API}/video?{query}"}
         if managed and managed["history_available"] and not selector.is_document:
             result["copy"] = managed["stable_url"]
         if selector.version is not None:
@@ -289,6 +290,20 @@ class FileViewer:
             mime = previews.image_mime(head)
             if mime is None:
                 raise DomainError("validation_error", "This file is not a supported image")
+            return mime, size, body
+        except BaseException:
+            if not isinstance(body, bytes):
+                body.close()
+            raise
+
+    def video(self, selector):
+        """``(mime, size, body)`` for a file whose own signature says video; never decided by its name."""
+        name, size, body = self.download(selector)
+        try:
+            head = body[:previews.SNIFF_BYTES] if isinstance(body, bytes) else body.read_preview(previews.SNIFF_BYTES)[0]
+            mime = previews.video_mime(head)
+            if mime is None:
+                raise DomainError("validation_error", "This file is not a supported video")
             return mime, size, body
         except BaseException:
             if not isinstance(body, bytes):

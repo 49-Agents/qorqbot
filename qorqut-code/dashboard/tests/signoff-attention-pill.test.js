@@ -43,7 +43,7 @@ test('an individual approval capsule opens its exact signoff and mutates nothing
 });
 
 test('a capsule names what is wanted: an approval, something to read, or a browser action', () => {
-  const heading = kind => /class="reply-name">([^<]*)</.exec(setup([{id: 'd9', kind: 'individual',
+  const heading = kind => /class="reply-name"[^>]*>([^<]*)</.exec(setup([{id: 'd9', kind: 'individual',
     items: [{...item('s1', 'p', 'Project'), ...(kind ? {input: {kind}} : {})}]}]).host.innerHTML)[1];
   assert.equal(heading(null), 'Approval needed');
   assert.equal(heading('question'), 'Approval needed');

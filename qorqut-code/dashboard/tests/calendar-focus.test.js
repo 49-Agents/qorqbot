@@ -17,6 +17,7 @@ function harness() {
     after(child) { this.retry = child; }
     remove() { this.removed = true; if (this.parent) this.parent.children = this.parent.children.filter(x => x !== this); }
     focus() { this.focused = true; }
+    addEventListener(name, fn) { (this.listeners ||= {})[name] = fn; }
     closest() { return null; }
     querySelectorAll(selector) {
       if (selector === '.mfoot button') return this.footer.children;
@@ -38,6 +39,7 @@ function harness() {
           root.pills = root.cardButtons.filter(b => 'data-calendar-status-choice' in b.attributes);
           root.html = value;
           root.notice = /<p class="sg-notice">([^<]*)<\/p>/.exec(value)?.[1];
+          if (value.includes('calendar-comment')) root.comment = new Element();
         }
         if (value.includes('calendar-form')) {
           const form = root.form = new Element(); form.elements = {};
@@ -60,6 +62,7 @@ function harness() {
     if (selector === '.mfoot .primary') return el.footer.children.find(x => x.className === 'primary');
     if (selector === '.calendar-detail-error') return el.error;
     if (selector === '.calendar-status-note') return el.note;
+    if (selector === '.calendar-comment') return el.comment;
     if (selector === '[data-calendar-status-retry]') return el.note.retry?.removed ? null : el.note.retry;
     if (selector === '[data-meet-option]') return el.meetOption;
     if (selector === '[data-calendar-review]') return el.review;
@@ -409,6 +412,32 @@ test('Got it only discards the chip, Edit event and Delete keep their flows and 
   await card(back, 'Got it').onclick({currentTarget: card(back, 'Got it')}); await h.flush();
   assert.equal(discarded, 1); assert.equal(h.calls.filter(call => call.url === '/root/calendar-statuses').length, 0); assert.equal(h.calls.length, before);
   assert.equal(h.session.isCurrent(), false);
+});
+
+test('a comment on the card is filed into Context as meeting notes with the guests and day, and a failed filing keeps the card open', async () => {
+  const h = harness(); let discarded = 0; const root = await openCard(h, -50, 30, () => { discarded++; });
+  const base = h.context.post; let fail = true;
+  h.context.post = async (url, args) => { if (url !== '/root/context/upload') return base(url, args); h.calls.push({url, args}); if (fail) throw new Error('Offline.'); return {ok:true, id:'up-1'}; };
+  root.comment.value = '  Agreed on the pilot.  ';
+  await card(root, 'It happened').onclick({currentTarget: card(root, 'It happened')}); await h.flush();
+  const first = h.calls.filter(call => call.url === '/root/context/upload');
+  assert.equal(first.length, 1);
+  const {idempotency_key, ...payload} = first[0].args;
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {text:'Agreed on the pilot.', notes:'Meeting notes: Meeting', origin:'meeting', occurred_on:h.run(`calendarDateString(new Date('${h.occurrence.start}'))`), participants:[{name:'guest@example.com'}]});
+  assert.equal(root.error.textContent, 'Comment not saved. Offline.'); assert.equal(discarded, 0); assert.equal(h.session.isCurrent(), true);
+  fail = false;
+  await card(root, 'It happened').onclick({currentTarget: card(root, 'It happened')}); await h.flush();
+  const both = h.calls.filter(call => call.url === '/root/context/upload');
+  assert.equal(both.length, 2); assert.equal(both[1].args.idempotency_key, idempotency_key);
+  assert.equal(h.calls.filter(call => call.url === '/root/calendar-statuses').length, 1);
+  assert.equal(root.comment.value, ''); assert.ok(h.notices.includes('Comment added to the Context queue.'));
+  assert.equal(discarded, 1); assert.equal(h.session.isCurrent(), false);
+});
+
+test('an empty comment files nothing', async () => {
+  const h = harness(); const root = await openCard(h, 5, 30, () => {});
+  await card(root, 'Got it').onclick({currentTarget: card(root, 'Got it')}); await h.flush();
+  assert.equal(h.calls.filter(call => call.url === '/root/context/upload').length, 0); assert.equal(h.session.isCurrent(), false);
 });
 
 test('the card keeps Accept, Maybe and Decline while the owner must respond and an unsaved status leaves it open', async () => {

@@ -73,20 +73,17 @@ def _blocked_episode(uow, agent_id, state):
     return (focus['id'], row['blocked_since']) if row and row['blocked_since'] else None
 
 
-# The coordinator's own short reply to a reminder is not work: activity this soon after one changes nothing.
+# An agent's own short reply to a reminder is not work: activity this soon after one changes nothing.
 REMINDER_REPLY = timedelta(minutes=3)
 
 
 def _backoff(uow, agent_id, state, event, at):
-    """What the coordinator's reminder back-off needs, or None for every other board.
+    """What the reminder back-off needs, for the coordinator's board and every worker's alike.
 
     ``previous_delivery_at`` is the last reminder delivered before this event. ``changed_at`` is the latest of an
-    owner message, the start of the current focus, an inbox event addressed to him that someone else caused (a
-    result, a blocker, a message; not a Task edit he merely follows), and the coordinator's own
-    activity when it came later than a short reply to that reminder would."""
-    from qorqut.management.identity import configured_ordubashy
-    if agent_id != configured_ordubashy(uow):
-        return None
+    owner message, the start of the current focus, an inbox event addressed to the agent that someone else caused
+    (a result, a blocker, a message; not a Task edit it merely follows), and the agent's own activity when it
+    came later than a short reply to that reminder would."""
     row = uow.connection.execute("SELECT max(delivered_at) FROM attention_reminders WHERE agent_id=? "
         "AND state='submitted' AND kind IN ('focus','board_normal','board_reassess') AND delivered_at<?",
         (agent_id, at)).fetchone()

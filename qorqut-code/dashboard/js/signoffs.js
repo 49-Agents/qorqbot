@@ -516,8 +516,32 @@ function sgCreateView(options) {
     && s.state === 'pending' && !s.superseded_by_id && owner() && !sg.error && !sg.detailErrors.has(s.id)
     && sg.verified.get(s.id) === s.status_revision && !sg.busy.has(busyKey(sg.slug,s));
   // Inline feedback starts one line tall and grows with its text; a hidden field has no measurable height.
-  const fitFeedback = field => { field.style.height = ''; if (field.offsetParent && field.scrollHeight > field.clientHeight) field.style.height = field.scrollHeight + field.offsetHeight - field.clientHeight + 'px'; };
-  const fitMessage = field => { field.style.height='auto'; field.style.height=field.scrollHeight+'px'; };
+  // A fitted field is fitted again whenever its width changes (the pane narrows or widens, a scroll bar comes or goes, a font loads):
+  // its text then wraps onto more or fewer lines, and a field fitted only on paint, typing and window resize cut off its last lines.
+  const fittedWidths = new WeakMap();
+  const widthObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const field = entry.target, width = entry.contentRect.width;
+      if (fittedWidths.get(field) === width) continue;
+      fittedWidths.set(field, width);
+      if (!field.isConnected || !width) continue;
+      if (field.classList.contains('sg-message-editor')) fitMessage(field); else fitFeedback(field);
+    }
+  }) : null;
+  // A font that finishes loading rewraps the text at the same width.
+  const refitAll = () => sg.mount?.querySelectorAll('.sg-message-editor, .sg-feedback, .sg-question-notes').forEach(field => { if (fittedWidths.has(field) && field.offsetParent) (field.classList.contains('sg-message-editor') ? fitMessage : fitFeedback)(field); });
+  document.fonts?.addEventListener?.('loadingdone', refitAll);
+  const watchWidth = field => { if (widthObserver && !fittedWidths.has(field)) { fittedWidths.set(field, field.getBoundingClientRect().width ? null : 0); widthObserver.observe(field); } };
+  // Measuring a field collapses it for a moment, which shortens every scroll area around it; the browser then pulls their
+  // scroll position up and does not put it back, so typing a letter anywhere in a Signoff jumped its body towards the top.
+  const keepScroll = (field, fit) => {
+    const kept = [];
+    for (let node = field.parentElement; node; node = node.parentElement) if (node.scrollTop) kept.push([node, node.scrollTop]);
+    fit();
+    for (const [node, top] of kept) if (node.scrollTop !== top) node.scrollTop = top;
+  };
+  const fitFeedback = field => { watchWidth(field); keepScroll(field, () => { field.style.height = ''; if (field.offsetParent && field.scrollHeight > field.clientHeight) field.style.height = field.scrollHeight + field.offsetHeight - field.clientHeight + 'px'; }); };
+  const fitMessage = field => { watchWidth(field); keepScroll(field, () => { field.style.height='auto'; field.style.height=field.scrollHeight+'px'; }); };
   function questionDraft(s) {
     const key = questionKey(s);
     if (!key) return {answers:sgQuestionAnswers(s, []), errors:{}, conflict:''};
@@ -644,7 +668,7 @@ function sgCreateView(options) {
       if (field.value !== values[spec.id]) field.value = values[spec.id];
       field.readOnly = !canReview || s.state !== 'pending' || !!busy || !!edit?.saving || !!edit?.receipt;
       field.setAttribute('aria-required', String(!!spec.required));
-      if (field.offsetParent) fitMessage(field);
+      if (field.offsetParent) fitMessage(field); else watchWidth(field);
     }
     const status = host.querySelector('.sg-draft-status');
     status.textContent = edit?.error || (stale ? 'This draft changed elsewhere. Discard your edits to load the latest version, or choose Keep my edits.' : '');
@@ -1586,7 +1610,7 @@ function sgCreateView(options) {
       if (selected && draftKey(selected) === key && textarea && textarea.value !== value) { textarea.value = value; if (selected.input && (options.inline || sgIsDraftReview(selected) || sgIsAsk(selected) || sgIsBrowserAction(selected))) fitFeedback(textarea); }
     },
     suspend() { readObserver?.disconnect();readTarget=null;readVisible=false;sg.generation++; sg.mount = null; sg.loading = false; sg.detailLoading = null; },
-    dispose() { this.suspend();window.removeEventListener('focus',markSelectedRead);document.removeEventListener('visibilitychange',markSelectedRead);window.removeEventListener('resize',resizeMessages); sgViews.delete(view); document.removeEventListener('click', outsideClick); },
+    dispose() { this.suspend();window.removeEventListener('focus',markSelectedRead);document.removeEventListener('visibilitychange',markSelectedRead);window.removeEventListener('resize',resizeMessages); widthObserver?.disconnect(); document.fonts?.removeEventListener?.('loadingdone', refitAll); sgViews.delete(view); document.removeEventListener('click', outsideClick); },
     livePaint(slug, live) {
       if (slug !== workspace() || slug !== sg.slug || active() || !live || !Number.isInteger(live.signoffs_pending)) return;
       sg.counts = { ...(sg.counts || {}), pending: live.signoffs_pending };

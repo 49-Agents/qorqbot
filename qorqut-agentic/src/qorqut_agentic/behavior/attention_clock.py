@@ -42,12 +42,14 @@ Timing rules:
   marker survives an unfocused gap so the same unresolved episode is never nudged twice; clearing the
   episode while Focused, or replacing it with a new start, resets it.
 
-- Coordinator back-off (``backoff`` given): the coordinator oversees rather than executes, so a reminder that
-  finds nothing new is not repeated at the working pace. A delivered focus or board reminder rearms 60 minutes
-  later, and 180 minutes later when the previous reminder was itself delivered at least 55 minutes before with
-  no change since. A change after the last delivery (``changed_at``: an owner message, a new focus, an inbox
-  event from someone else, or the coordinator's own work beyond the short reply to a reminder) brings the next
-  reminder forward to the ordinary interval after that change. The owner-message buffer still applies.
+- Back-off (``backoff`` given, for every board): a reminder that finds nothing new is not repeated at the
+  working pace. The first reminder after a change comes at the ordinary interval. A delivered focus or board
+  reminder then rearms 30 minutes later, and 240 minutes later when the previous reminder was itself delivered
+  at least 25 minutes before with no change since. A board whose ordinary interval is already 30 minutes
+  (``reassess``) has no separate 30-minute step: its delivered reminder rearms 240 minutes later at once. A
+  change after the last delivery (``changed_at``: an owner message, a new focus, an inbox event addressed to
+  the agent that someone else caused, or the agent's own work beyond the short reply to a reminder) brings the
+  next reminder forward to the ordinary interval after that change. The owner-message buffer still applies.
 
 Unfocusing or changing focus invalidates the old focus deadline and rebuilds the board deadline from the
 current moment, so accumulated deadlines are never replayed. Older duplicate activity is inert. The
@@ -67,9 +69,9 @@ BOARD_KINDS = frozenset(BOARD_KIND.values())
 OCCURRENCE_KINDS = BOARD_KINDS | {'focus', 'workflow_detach'}
 OWNER_MESSAGE_BUFFER = timedelta(minutes=15)
 FOCUS_INTERVAL = timedelta(minutes=5)
-BACKOFF_INTERVALS = (timedelta(minutes=60), timedelta(minutes=180))
+BACKOFF_INTERVALS = (timedelta(minutes=30), timedelta(minutes=240))
 # A reminder that follows the previous one sooner than this was brought forward by a change, so it starts over.
-BACKOFF_SETTLED = timedelta(minutes=55)
+BACKOFF_SETTLED = timedelta(minutes=25)
 FOCUS_CHAT_GRACE = timedelta(minutes=3)
 WORKFLOW_DETACH_GRACE = timedelta(minutes=30)
 _STORED_TIMESTAMPS = ('board_due_at', 'focus_due_at', 'last_agent_activity_at', 'last_owner_message_at',
@@ -139,7 +141,7 @@ def advance(state, *, now, mode, focused, focus_generation, focus_started_at=Non
     the board mode derived from unfinished board work, ``focused`` the current attention state and
     ``focus_generation`` the caller's focus generation. ``focus_started_at`` is the start of the current
     focus episode and ``blocked_since`` the start of the focused workflow's unresolved blocking episode.
-    ``backoff`` is given for the coordinator only: a mapping with ``previous_delivery_at`` (the last reminder
+    ``backoff`` is given for every board (``None`` keeps the ordinary intervals): a mapping with ``previous_delivery_at`` (the last reminder
     delivered before this event, or ``None``) and ``changed_at`` (the latest change, or ``None``).
     """
     if mode not in BOARD_MODES:
@@ -171,6 +173,7 @@ def advance(state, *, now, mode, focused, focus_generation, focus_started_at=Non
         owner_at = moment
     sequence = previous['reminder_sequence'] + (1 if event == 'delivered' else 0)
     rearm = fresh = None
+    settled = False
     if backoff is not None:
         if not isinstance(backoff, Mapping):
             raise TypeError('backoff must be a mapping')
@@ -213,7 +216,9 @@ def advance(state, *, now, mode, focused, focus_generation, focus_started_at=Non
             if delivered in BOARD_KINDS:
                 board_due = _arm(mode, moment, owner_at)
                 if rearm is not None:
-                    board_due = max(board_due, moment + rearm)
+                    # An ordinary interval as long as the first step is that step already, so the long one follows.
+                    step = BACKOFF_INTERVALS[1] if settled or BOARD_INTERVAL[mode] >= BACKOFF_INTERVALS[0] else rearm
+                    board_due = max(board_due, moment + step)
             elif fresh is not None:
                 board_due = min(board_due, _arm(mode, fresh, owner_at))
 
