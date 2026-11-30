@@ -350,11 +350,11 @@ def extract(archive, destination, top):
                     raise _unsafe("unsupported entry type in " + member.filename)
     except (zipfile.BadZipFile, zlib.error, EOFError, UnicodeDecodeError, NotImplementedError, RuntimeError, OSError) as error:
         raise _unsafe(str(error)) from None
-    real = os.path.realpath(destination / top)
+    real = os.path.realpath(destination / top) + os.sep
     for directory, names, files in os.walk(destination):
         for name in names + files:
             path = os.path.join(directory, name)
-            if os.path.islink(path) and not (os.path.realpath(path) + "/").startswith(real + "/"):
+            if os.path.islink(path) and not (os.path.realpath(path) + os.sep).startswith(real):
                 raise _unsafe("a link leaves the build: " + os.path.relpath(path, destination))
 
 
