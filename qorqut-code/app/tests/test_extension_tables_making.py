@@ -186,7 +186,8 @@ class PlainStoreCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         folder = Path(directory.name).resolve()
         root = folder / "instance"
-        private_files.make_private_directory(root / "operations" / ".runtime", parents=True)
+        private_files.make_private_directory(root, parents=True)
+        (root / "operations" / ".runtime").mkdir(parents=True, mode=0o700)
         components = {name: folder / name for name in ("app", "dashboard")}
         for path in components.values():
             path.mkdir()

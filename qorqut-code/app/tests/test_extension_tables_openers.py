@@ -41,7 +41,8 @@ class OpenerCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name).resolve()
         root = self.folder / "instance"
-        private_files.make_private_directory(root / "operations" / ".runtime", parents=True)
+        private_files.make_private_directory(root, parents=True)
+        (root / "operations" / ".runtime").mkdir(parents=True, mode=0o700)
         self.app, self.dashboard, self.workspace = (self.folder / name for name in ("app", "dashboard", "workspace"))
         for folder in (self.app, self.dashboard, self.workspace):
             folder.mkdir()
