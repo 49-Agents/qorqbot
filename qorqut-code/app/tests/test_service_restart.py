@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 import os
 import signal
+import sys
 import unittest
 from unittest import mock
 
@@ -93,7 +94,9 @@ class RealServerTest(unittest.TestCase):
 
     def test_a_real_stop_signal_still_ends_it_by_that_signal(self):
         done = self.child("signal")
-        self.assertEqual(done.returncode, -signal.SIGTERM, done.stderr)
+        # Windows has no death by a signal: a process ended by one carries its number as an ordinary exit code.
+        expected = signal.SIGTERM if sys.platform == "win32" else -signal.SIGTERM
+        self.assertEqual(done.returncode, expected, done.stderr)
 
 
 class ServiceExitTest(unittest.TestCase):

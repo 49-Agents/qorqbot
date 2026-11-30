@@ -121,6 +121,13 @@ class Base(unittest.TestCase):
         self.setup = self.make_setup()
         self.addCleanup(self.setup.stop, 1)
 
+    def wait_finished(self):
+        """Wait for the setup's marker to be gone, and say what the setup was doing when it did not go."""
+        try:
+            wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)   # a Windows runner flushes slowly
+        except AssertionError:
+            self.fail("the setup did not finish: " + json.dumps(self.setup.status()))
+
     def make_setup(self):
         service = setup.Setup(self.paths, self.receiver, self.host, popen=self.popen, client_factory=FakeClient)
         service.RETRY_SECONDS, service.ACCOUNT_SECONDS = 0.01, 2.0
@@ -309,7 +316,7 @@ class FinishingTest(Base):
         self.setup.begin(AGENT)
         self.link_phone()
         self.pairings()[0].exit(0)
-        wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)      # a Windows runner flushes slowly
+        self.wait_finished()
 
     def assert_finished(self):
         value = self.binding_value()
@@ -373,7 +380,7 @@ class FinishingTest(Base):
         self.assertEqual(self.setup.status()["note"], setup.NOTES["finish_failed"])
         FakeClient.failures = 0
         self.assertEqual(self.setup.begin(AGENT)["state"], "finishing")
-        wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)      # a Windows runner flushes slowly
+        self.wait_finished()
         self.assert_finished()
         self.assertEqual(len(self.pairings()), 1)
 

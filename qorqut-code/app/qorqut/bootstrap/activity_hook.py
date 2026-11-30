@@ -384,6 +384,15 @@ def checkpoint_post(registration, body, *, route='/api/agent/checkpoint', timeou
     return result
 
 
+def private_folder(path):
+    """Create a folder the hook keeps its own state in; Windows has to have a private access list written for it."""
+    if fcntl is not None:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return
+    from qorqut_system import private_files
+    private_files.make_private_directory(path, parents=True)
+
+
 def private_size(path):
     """The file's size, and whether another account may read it, as this system reports it.
 
@@ -607,7 +616,7 @@ def record(hook, registration_path, runtime, *, now=None):
     cwd_matches = Path(hook.get('cwd','')).resolve() == workspace.resolve()
     directory=workspace/'.qorqut/activity'
     if not safe_path(directory): raise ValueError('unsafe directory')
-    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    private_folder(directory)
     path=directory/(session_id+'.json')
     with activity_lock(path):
         previous=read_activity(path)
@@ -774,7 +783,7 @@ def skill_gate_record(path):
     directory = path.parent
     if not safe_path(directory):
         raise ValueError('unsafe directory')
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_folder(directory)
     with activity_lock(path):
         yield skill_gate_load(path)
 
