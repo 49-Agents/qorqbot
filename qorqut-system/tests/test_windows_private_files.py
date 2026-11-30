@@ -174,14 +174,14 @@ class ReplacingALinkToAFolder(WindowsTestCase):
         self.assertEqual(os.readlink(link), "build-2")
         self.assertEqual((link / "program").read_bytes(), b"2")
         # The name it was given is gone, and no name beside it was made instead (a rename once read past its name).
-        self.assertEqual(sorted(entry.name for entry in self.parent.iterdir()), ["build-1", "build-2", "current"])
+        self.assertEqual(sorted(entry.name for entry in self.parent.iterdir()), ["build-1", "build-2", "current", "store"])
 
     def test_the_operation_replaces_the_link_and_the_old_folder_can_go(self):
         first, _second, link = self.builds()
         private_files.replace_link("build-2", link)
         self.assertEqual(os.readlink(link), "build-2")
         self.assertEqual((link / "program").read_bytes(), b"2")
-        self.assertEqual(sorted(path.name for path in self.parent.iterdir()), ["build-1", "build-2", "current"])
+        self.assertEqual(sorted(path.name for path in self.parent.iterdir()), ["build-1", "build-2", "current", "store"])
         shutil.rmtree(first)                                          # _prune, without ignore_errors
         self.assertFalse(first.exists())
 
