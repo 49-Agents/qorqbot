@@ -100,14 +100,15 @@ class StartedProcesses(Started):
         self.wait_for(lambda: self.gone(grandchild), "a process the child started outlived the job it was in")
 
     def test_a_stop_by_process_id_ends_the_child_as_well(self):
-        """The id form finds the job by the process identity, so what a Unix group stop reaches goes here too."""
+        """The program's first act is to start a child, and a started program is suspended until its job holds it, so
+        nothing it starts can escape: the id form ends the program and that child."""
         process = self.start([PYTHON, "-c", A_CHILD_OF_MINE], stdout=subprocess.PIPE, text=True)
         child = int(process.stdout.readline())
         self.wait_for(lambda: processes.identity(child), "the second process did not start")
         self.assertIsNotNone(processes.identity(process.pid))
         processes.kill_process_group(process.pid)
         self.wait_for(lambda: self.gone(process.pid), "the process itself was not ended")
-        self.wait_for(lambda: self.gone(child), "the child of the process outlived the stop by its id")
+        self.wait_for(lambda: self.gone(child), "the child started at once outlived the stop by its id")
 
     def test_a_process_without_a_job_is_ended_alone(self):
         """A program started to outlive its caller has no job, so the id form ends that one process and nothing else."""
@@ -131,11 +132,11 @@ class StartedProcesses(Started):
         self.assertEqual(processes._job_name(first.pid), "Local\\qorqut-" + one)
         self.assertNotEqual(processes._job_name(first.pid), processes._job_name(second.pid))
 
-    def test_a_program_that_ended_before_its_job_is_assigned_is_reported_without_a_job(self):
-        """A start whose program has already ended is still a start: it reports no job instead of failing."""
-        process = self.start([PYTHON, "-c", "pass"])
-        process.wait(timeout=30)
-        self.assertIsNone(processes._assign_job(process.pid))
+    def test_a_started_program_is_let_run(self):
+        """A start returns a program that runs, not one left suspended where it was created."""
+        process = self.start([PYTHON, "-c", "print('up', flush=True); import time; time.sleep(120)"],
+                             stdout=subprocess.PIPE, text=True)
+        self.assertEqual(process.stdout.readline().strip(), "up")
 
     def test_the_started_process_gets_no_console_window(self):
         process = self.start([PYTHON, "-c", NO_CONSOLE], stdout=subprocess.PIPE, text=True)

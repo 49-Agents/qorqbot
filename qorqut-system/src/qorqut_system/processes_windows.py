@@ -2,9 +2,10 @@
 
 A process is started detached and without a console window, inside a job object the layer keeps for it, so stopping the
 job stops everything the process started; the job is named after the process's identity, so a stop that has only the
-process id can find it again. A process asked to outlive its caller is started without that job, which is how a session
-host lives on after the server that started it. Identity is the creation time joined with the boot time, as on the
-other systems, so a reused process id is never mistaken for the process that held it.
+process id can find it again. A program is created suspended, placed in its job, and only then let run, so nothing it
+starts at once is outside the job. A process asked to outlive its caller is started without that job, which is how a
+session host lives on after the server that started it. Identity is the creation time joined with the boot time, as on
+the other systems, so a reused process id is never mistaken for the process that held it.
 
 A process keeps its command line, its current folder, its environment and its owner in a structure of its own, which
 this reads through the system's own process interface. Only the 64-bit layout is read (the releases of this step are
@@ -40,11 +41,14 @@ PROCESS_SET_QUOTA = 0x0100
 PROCESS_TERMINATE = 0x0001
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
+CREATE_SUSPENDED = 0x00000004
+THREAD_SUSPEND_RESUME = 0x0002
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 JOB_OBJECT_QUERY = 0x0004
 JOB_OBJECT_TERMINATE = 0x0008
 TH32CS_SNAPPROCESS = 0x00000002
+TH32CS_SNAPTHREAD = 0x00000004
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_PARAMETER = 87
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
@@ -100,6 +104,18 @@ class _PROCESSENTRY32W(ctypes.Structure):
     ]
 
 
+class _THREADENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ThreadID", wintypes.DWORD),
+        ("th32OwnerProcessID", wintypes.DWORD),
+        ("tpBasePri", wintypes.LONG),
+        ("tpDeltaPri", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
 class _SYSTEM_TIMEOFDAY_INFORMATION(ctypes.Structure):
     _fields_ = [
         ("BootTime", ctypes.c_longlong),
@@ -146,6 +162,14 @@ kernel32.Process32FirstW.restype = wintypes.BOOL
 kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
 kernel32.Process32NextW.restype = wintypes.BOOL
 kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W))
+kernel32.Thread32First.restype = wintypes.BOOL
+kernel32.Thread32First.argtypes = (wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32))
+kernel32.Thread32Next.restype = wintypes.BOOL
+kernel32.Thread32Next.argtypes = (wintypes.HANDLE, ctypes.POINTER(_THREADENTRY32))
+kernel32.OpenThread.restype = wintypes.HANDLE
+kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.ResumeThread.restype = wintypes.DWORD
+kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
 ntdll.NtQuerySystemInformation.restype = ctypes.c_long
 ntdll.NtQuerySystemInformation.argtypes = (wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
                                            ctypes.POINTER(wintypes.ULONG))
@@ -216,34 +240,52 @@ def _create_job(name):
     return job
 
 
-def _assign_job(pid):
-    """Put a new program in the job named after its identity; None when it ended before that could be done.
-
-    A program that ends before its job exists is a start whose program has ended, as on Unix: the caller sees a start
-    and then finds it ended, so this reports no job instead of failing the start.
-    """
+def _assign_job(process):
+    """Put a started program in the job named after its identity; raise when that cannot be done."""
+    job = _create_job(_job_name(process.pid))
     try:
-        job = _create_job(_job_name(pid))
-    except ProcessLookupError:
-        return None
-    access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
-    handle = kernel32.OpenProcess(access, False, int(pid))
-    if not handle:
-        number = ctypes.get_last_error()
-        kernel32.CloseHandle(job)
-        if number == ERROR_INVALID_PARAMETER:
-            return None
-        raise _last_error("The new process cannot be opened for its job object")
-    try:
-        if not kernel32.AssignProcessToJobObject(job, handle):
-            number = ctypes.get_last_error()
-            kernel32.CloseHandle(job)
-            if number == ERROR_INVALID_PARAMETER:
-                return None
+        # The handle the start made for the program carries every right a job assignment needs.
+        if not kernel32.AssignProcessToJobObject(job, process._handle):
             raise _last_error("The new process cannot be placed in its job object")
+    except BaseException:
+        kernel32.CloseHandle(job)
+        raise
+    return job
+
+
+def _resume(pid):
+    """Let the one suspended thread of a new program run; raise when that cannot be done.
+
+    A program created suspended has exactly one thread, the one the start suspended, and it is the only thread a
+    program has before it runs anything, so finding the thread of that process is finding that one.
+    """
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if not snapshot or snapshot in (INVALID_HANDLE_VALUE, -1):
+        raise _last_error("Cannot list the threads of this computer")
+    try:
+        entry = _THREADENTRY32()
+        entry.dwSize = ctypes.sizeof(_THREADENTRY32)
+        thread = None
+        found = kernel32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if int(entry.th32OwnerProcessID) == int(pid):
+                thread = int(entry.th32ThreadID)
+                break
+            entry = _THREADENTRY32()
+            entry.dwSize = ctypes.sizeof(_THREADENTRY32)
+            found = kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    if thread is None:
+        raise OSError("The one thread of the new process cannot be found")
+    handle = kernel32.OpenThread(THREAD_SUSPEND_RESUME, False, thread)
+    if not handle:
+        raise _last_error("The one thread of the new process cannot be opened")
+    try:
+        if kernel32.ResumeThread(handle) == 0xFFFFFFFF:
+            raise _last_error("The new process cannot be resumed")
     finally:
         kernel32.CloseHandle(handle)
-    return job
 
 
 class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
@@ -696,16 +738,20 @@ def register_after_fork(callback):
 def start_in_background(argv, **options):
     """Start a program detached inside a job object, so stopping the job stops everything it starts.
 
-    The job ends every process it holds when it is closed, so the handle travels with the process object.
+    The program is created suspended, placed in its job, and only then let run, so a child it starts at once cannot
+    escape the job. The job ends every process it holds when it is closed, so the handle travels with the process
+    object. A program that cannot be placed in its job or let run is ended, so a start either runs inside its job or
+    it failed.
     """
     outlive = bool(options.pop("outlive_caller", False))
     options.pop('start_new_session', None)  # the job object carries the detachment on Windows
     options['creationflags'] = options.get('creationflags', 0) | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    options['creationflags'] |= CREATE_SUSPENDED
     process = subprocess.Popen(argv, **options)
-    if outlive:
-        return process                      # no job object: closing it would end the process with its caller
     try:
-        process._qorqut_job = _assign_job(process.pid)
+        if not outlive:                     # a process asked to outlive its caller is started without a job
+            process._qorqut_job = _assign_job(process)
+        _resume(process.pid)
     except BaseException:
         process.kill()
         process.wait()
