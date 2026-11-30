@@ -9,6 +9,7 @@ import isolated_cli_environment
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -18,8 +19,13 @@ from qorqut.bootstrap.preparation import agent_shell, agent_zshrc
 
 # Arguments the owner might type: spaces, an empty value, shell metacharacters and an option Qorqbot also sets.
 USER_ARGUMENTS = ["--resume", "two words", "", "$HOME", "*", "x;y", "--settings", "mine.json"]
-# A folder name that would run a command if it were ever left unquoted.
-HOSTILE = "agent $(echo hacked >&2) `echo hacked >&2` ;&*?'q\" end"
+# A folder name that would run a command if it were ever left unquoted. Windows refuses `>`, `*`, `?` and `"` in a
+# name (WinError 123), so there the name keeps the metacharacters it allows.
+HOSTILE = ("agent $(echo hacked) `echo hacked` ;&'q end" if sys.platform == "win32"
+           else "agent $(echo hacked >&2) `echo hacked >&2` ;&*?'q\" end")
+# A sibling whose name is the workspace's plus one more character, so a comparison that ignores the end matches it.
+# Windows cannot name a folder with a newline in it, so there it is given a suffix instead.
+LOOKALIKE = HOSTILE + ("-other" if sys.platform == "win32" else "\n")
 
 
 class Scope:
@@ -40,10 +46,10 @@ class Scope:
         for name in ("claude",):
             path = bin_dir / name
             path.write_text('#!/bin/sh\n{ for a in "$@"; do printf \'%s\\0\' "$a"; done; } > "$QORQBOT_TEST_RECORDS/'
-                            + name + '.$$"\n')
+                            + name + '.$$"\n', newline="\n")
             path.chmod(0o755)
         # Layout: an operations repository holding the agent folder, an unrelated project with its own repository, and a
-        # sibling whose name is the workspace's plus a newline.
+        # sibling whose name is the workspace's plus one more character.
         self.operations = self.base / "instance" / "operations"
         (self.operations / ".git").mkdir(parents=True)
         self.workspace = self.operations / "agents" / HOSTILE
@@ -52,7 +58,7 @@ class Scope:
         self.project = self.base / "other project"
         (self.project / ".git").mkdir(parents=True)
         (self.project / "src").mkdir()
-        self.lookalike = self.workspace.parent / (HOSTILE + "\n")
+        self.lookalike = self.workspace.parent / LOOKALIKE
         self.lookalike.mkdir()
         self.link = self.base / "link to agent"
         self.link.symlink_to(self.workspace)
@@ -64,9 +70,11 @@ class Scope:
 
     def write_shell(self, workspace, name="agent-shell"):
         path = self.base / name
+        # A shell script's line breaks are exact: text mode would write two bytes per break on Windows, and the shell
+        # would read the second one as part of the command.
         path.write_text(self.generate(shlex.quote(str(self.launch_settings)), shlex.quote(str(agent_trust.marker_path(self.runtime))),
                                       shlex.quote(str(workspace)),
-                                      "touch " + shlex.quote(str(self.records / "trust.flag"))))
+                                      "touch " + shlex.quote(str(self.records / "trust.flag"))), newline="\n")
         return path
 
     def consent(self, granted):
@@ -153,7 +161,7 @@ class Scope:
                 "an agent subfolder": self.subdirectory, "an agent subfolder through a symlink": self.subdirectory_link,
                 "a link out of the workspace": self.workspace / "out",
                 "the workspace's parent": self.workspace.parent, "the operations repository": self.operations,
-                "a folder named like the workspace plus a newline": self.lookalike, "the filesystem root": Path("/"),
+                "a folder named like the workspace plus one more character": self.lookalike, "the filesystem root": Path("/"),
                 "the workspace's work folder": self.workspace / "work"}
 
     def test_other_folders_run_the_cli_with_only_the_owners_arguments(self):
@@ -182,7 +190,7 @@ class Scope:
 
     def test_the_exit_status_of_the_cli_is_kept_outside_the_root(self):
         failing = self.base / "bin" / "claude"
-        failing.write_text("#!/bin/sh\nexit 7\n")
+        failing.write_text("#!/bin/sh\nexit 7\n", newline="\n")
         _, process = self.run_in(self.project, "claude hi; echo \"status=$?\"")
         self.assertIn("status=7", process.stdout)
 
