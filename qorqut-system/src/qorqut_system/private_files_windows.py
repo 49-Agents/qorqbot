@@ -1056,7 +1056,11 @@ def remove_entry(folder, name, *, missing_ok=False):
 
 @_takes_a_folder
 def sync_folder(folder):
-    """Windows does not flush a folder; a created file is flushed through its own handle."""
+    """Make written bytes durable. Windows does not flush a folder, so a folder is only verified; a file's own
+    descriptor, which the Unix half hands to ``fsync``, is flushed through the handle it stands for."""
+    if isinstance(folder, int):
+        _flush(_handle_for(folder))
+        return
     _verified(folder)
 
 
