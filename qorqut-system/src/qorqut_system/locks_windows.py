@@ -142,7 +142,9 @@ def _open_shared(path, *, write, create, mode=0o600):
 
     The system's own open shares the file with readers and writers only; a rename over it, or its removal, then fails
     while this handle is open. The lock file is therefore opened by handle with delete sharing and turned into a
-    descriptor, so the descriptor's owner can still replace what it locked."""
+    descriptor, so the descriptor's owner can still replace what it locked. A file this call makes takes the private
+    access list, as the layer's other created files do, so a lock file is this user's alone whatever folder holds it;
+    an existing file keeps the rules it has, as its mode would on Unix, where only the creation sets one."""
     import ctypes
     from ctypes import wintypes
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -150,15 +152,31 @@ def _open_shared(path, *, write, create, mode=0o600):
                                      wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p)
     kernel32.CreateFileW.restype = wintypes.HANDLE
     import msvcrt
+    from .private_files import set_private
     access = 0x80000000 | 0x40000000 if write else 0x80000000
-    disposition = 4 if create else 3                     # OPEN_ALWAYS : OPEN_EXISTING
-    handle = kernel32.CreateFileW(str(path), access, 0x00000007, None, disposition, 0x00000080, None)
+    made = bool(create)
+    while True:
+        handle = kernel32.CreateFileW(str(path), access, 0x00000007, None, 1 if create else 3, 0x00000080, None)
+        if handle in (None, ctypes.c_void_p(-1).value) and create and ctypes.get_last_error() == 80:
+            # ERROR_FILE_EXISTS: another program made it first, so this call opens that file as it is.
+            handle = kernel32.CreateFileW(str(path), access, 0x00000007, None, 3, 0x00000080, None)
+            if handle in (None, ctypes.c_void_p(-1).value) and ctypes.get_last_error() == 2:
+                continue                                   # and removed it again: make it here, as O_CREAT would
+            made = False
+        break
     if handle in (None, ctypes.c_void_p(-1).value):
         number = ctypes.get_last_error()
         if number in (2, 3):
             raise FileNotFoundError(number, ctypes.FormatError(number), str(path))
         raise OSError(number, ctypes.FormatError(number), str(path))
-    return msvcrt.open_osfhandle(handle, (os.O_RDWR if write else os.O_RDONLY) | _NOINHERIT | getattr(os, "O_BINARY", 0))
+    descriptor = msvcrt.open_osfhandle(handle, (os.O_RDWR if write else os.O_RDONLY) | _NOINHERIT
+                                       | getattr(os, "O_BINARY", 0))
+    if made:
+        try:
+            set_private(path)
+        except OSError:
+            pass                                           # best effort, as the layer's other created files are
+    return descriptor
 
 
 def open_descriptor(target, name, *, write=True):

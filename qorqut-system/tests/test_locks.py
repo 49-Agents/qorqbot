@@ -1,4 +1,5 @@
 """Locks: one holder at a time, shared readers, waiting or failing at once."""
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -62,6 +63,35 @@ class Locks(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             with lock(self.root, "lock", exclusive=False, create=False):
                 pass
+
+    def test_a_lock_file_it_makes_is_private_to_this_user(self):
+        from qorqut_system import private_files
+        with lock(self.root, "lock"):
+            pass
+        folder = private_files.open_folder(self.root)
+        try:
+            entry = private_files.stat_entry(folder, "lock")
+            self.assertTrue(private_files.is_private_and_mine(entry))
+            self.assertTrue(private_files.is_owner_only_writable(entry))
+        finally:
+            folder.close()
+
+    def test_an_existing_lock_file_keeps_the_rules_it_has(self):
+        from qorqut_system import private_files
+        path = self.root / "lock"
+        path.write_bytes(b"")
+        if os.name == "nt":
+            import windows_helpers as helpers
+            helpers.allow_everyone_read(path)
+        else:
+            os.chmod(path, 0o644)
+        with lock(self.root, "lock"):
+            pass
+        folder = private_files.open_folder(self.root)
+        try:
+            self.assertFalse(private_files.is_private_and_mine(private_files.stat_entry(folder, "lock")))
+        finally:
+            folder.close()
 
 
 class LockHandles(unittest.TestCase):
