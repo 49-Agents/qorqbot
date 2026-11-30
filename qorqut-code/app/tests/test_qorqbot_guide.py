@@ -44,7 +44,7 @@ class QorqbotGuideTest(unittest.TestCase):
 
     def test_it_says_google_is_connected_by_ordubashy_and_not_from_settings(self):
         flat = " ".join(qorqbot_guide.SKILL.split())
-        self.assertIn("each with its status: OpenRouter, treg, WhatsApp and Google", flat)
+        self.assertIn("each with its status: OpenRouter, treg, WhatsApp, Google and Slack", flat)
         self.assertIn("**Google** connects the owner's Gmail and Google Calendar to Qorqbot", flat)
         self.assertIn("`google_setup` (`status`, then the owner's one approval with `google_setup_start`)", flat)
         self.assertIn("no Connect button, because set-up is Ordubashy's job", flat)
