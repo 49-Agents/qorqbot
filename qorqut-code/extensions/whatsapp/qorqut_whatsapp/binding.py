@@ -67,9 +67,23 @@ def supported() -> bool:
     return helper.is_file() and os.access(helper, os.X_OK)
 
 
+PLATFORM = sys.platform
+
+
 def socket_limit() -> int:
     """sockaddr_un.sun_path: 108 bytes on Linux, 104 on macOS (both include the final NUL)."""
-    return 104 if sys.platform == "darwin" else 108
+    return 104 if PLATFORM == "darwin" else 108
+
+
+def private_binding(binding: Path) -> bool:
+    """Whether nobody but this user may read the binding file.
+
+    Unix reads the mode from the plain stat, exactly as before. Windows keeps no mode on an ordinary file and reports
+    0o666 for it, so the installed system layer's private files read the file's access rules instead."""
+    if PLATFORM != "win32":
+        return not binding.stat().st_mode & 0o077
+    from qorqut_system import private_files
+    return private_files.is_private(private_files.stat_entry(binding.parent, binding.name))
 
 
 def socket_fits(path) -> bool:
@@ -147,7 +161,7 @@ def load_binding(instance: Path) -> dict | None:
     if not binding.exists():
         return None
     try:
-        if binding.stat().st_mode & 0o077:
+        if not private_binding(binding):
             raise ValueError()
         return validate_binding(json.loads(binding.read_text()), instance)
     except (OSError, ValueError, TypeError):

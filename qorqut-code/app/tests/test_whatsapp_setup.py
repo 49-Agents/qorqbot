@@ -3,7 +3,6 @@ the owner routes. A fake helper process and a fake connector client stand in for
 import asyncio
 from contextlib import closing
 import json
-import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -17,6 +16,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
 
 # The extension is bundled source beside the host (qorqut-code/extensions/whatsapp); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "whatsapp"))
@@ -102,7 +102,7 @@ class Base(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve() / "instance"
-        self.root.mkdir(mode=0o700)
+        private_files.make_private_directory(self.root)
         helper = Path(folder.name).resolve() / "helper" / binding.NAME
         helper.parent.mkdir()
         helper.write_bytes(b"#!/bin/sh\nexit 0\n")
@@ -140,7 +140,7 @@ class Base(unittest.TestCase):
 
     def data(self):
         for folder in (self.root / "private", binding.data_path(self.root)):
-            folder.mkdir(exist_ok=True, mode=0o700)
+            private_files.make_private_directory(folder, parents=True)
         return binding.data_path(self.root)
 
     def link_phone(self):
@@ -214,11 +214,11 @@ class DormantTest(Base):
     def test_the_socket_limit_is_the_platforms(self):
         mock.patch.stopall()
         try:
-            with mock.patch.object(sys, "platform", "darwin"):
+            with mock.patch.object(binding, "PLATFORM", "darwin"):
                 self.assertEqual(binding.socket_limit(), 104)
                 self.assertFalse(binding.socket_fits("/" + "a" * 103))
                 self.assertTrue(binding.socket_fits("/" + "a" * 102))
-            with mock.patch.object(sys, "platform", "linux"):
+            with mock.patch.object(binding, "PLATFORM", "linux"):
                 self.assertEqual(binding.socket_limit(), 108)
                 self.assertTrue(binding.socket_fits("/" + "a" * 106))
         finally:
