@@ -1,5 +1,6 @@
-"""An installation made before treg came under the extension contract is carried over by its launcher, and the new
-runtime carries no ``qorqut_treg`` package beside the folder's code.
+"""An installation made before treg came under the extension contract is handed to the app's carry-over by its launcher
+(the work itself is tested with the app: ``app/tests/test_treg_carry_over.py``), and the new runtime carries no
+``qorqut_treg`` package beside the folder's code.
 
     python3.12 -m unittest discover -s tools/distribution/tests -v
 """
@@ -7,19 +8,17 @@ from contextlib import redirect_stderr
 import importlib.util
 import io
 import json
-import os
 from pathlib import Path
-import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import native_launch  # noqa: E402
 from native_launch import TREG_CARRY_FAILED, TREG_FACTORY, migrate_treg  # noqa: E402
 
 CALENDAR = {'factory': 'qorqut_google_calendar.extension:create', 'config': {}}
-# A made-up value in the shape of a key. It is assembled from words so a secret scanner does not read it as a real one.
-KEY = '-'.join(('made', 'up', 'treg', 'key', 'for', 'tests'))
 PREPARE_LOCAL = Path(__file__).resolve().parents[2] / 'prepare-local.py'
 
 
@@ -30,150 +29,110 @@ def load_prepare_local():
     return module
 
 
-class TregCarryOverTests(unittest.TestCase):
+class TregLauncherTests(unittest.TestCase):
+    """The launcher keeps the cheap part only: it finds out whether there is anything to carry and, if so, runs the
+    app's carry-over with the installation's own Python. ``subprocess.run`` is a fake here: nothing is started."""
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-        (self.root / 'runtime').mkdir()
         self.instance = self.root / 'instance'
-        (self.instance / 'config').mkdir(parents=True, mode=0o700)
-        os.chmod(self.instance, 0o700)
-        os.chmod(self.instance / 'config', 0o700)
+        (self.instance / 'config').mkdir(parents=True)
         self.config = self.instance / 'config/extensions.json'
         self.key_file = self.instance / 'config/treg-key'
-        self.folder = self.instance / 'private/extensions/treg'
-        self.setup = self.folder / 'setup.json'
-        self.settings = self.folder / 'settings.json'
+        self.env = {'PATH': '/usr/bin', 'QORQUT_TIMEZONE': 'UTC'}
+        self.command = [self.root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.treg_carry_over',
+                        '--instance-root', self.instance]
 
-    def old_installation(self, key=None, ceiling=None):
-        entry = {'factory': TREG_FACTORY, 'config': {} if ceiling is None else {'lookup_ceiling_usd': ceiling}}
-        self.config.write_text(json.dumps({'extensions': [CALENDAR, entry]}))
-        if key is not None:
-            self.key_file.write_bytes((key + '\n').encode())
-            os.chmod(self.key_file, 0o600)
+    def selection(self, *entries):
+        self.config.write_text(json.dumps({'extensions': list(entries)}))
 
-    def selected(self):
-        return json.loads(self.config.read_text())['extensions']
-
-    def assert_carried(self, key=None, ceiling=None):
-        self.assertTrue(migrate_treg(self.root))
-        self.assertEqual(self.selected(), [CALENDAR])
-        self.assertFalse(self.key_file.exists())
-        self.assertEqual(self.setup.exists(), key is not None)
-        if key is not None:
-            self.assertEqual(json.loads(self.setup.read_bytes()), {'key': key})
-            self.assertEqual(stat.S_IMODE(self.setup.stat().st_mode), 0o600)
-        self.assertEqual(self.settings.exists(), ceiling is not None)
-        if ceiling is not None:
-            self.assertEqual(json.loads(self.settings.read_bytes()), {'lookup_ceiling_usd': ceiling})
-            self.assertEqual(stat.S_IMODE(self.settings.stat().st_mode), 0o600)
-        if self.folder.exists():
-            for directory in (self.instance / 'private', self.instance / 'private/extensions', self.folder):
-                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-        # The key is in the set-up's saved value only, never in another file, a log or an error.
-        in_files = [path.relative_to(self.instance).as_posix() for path in self.instance.rglob('*')
-                    if path.is_file() and KEY.encode() in path.read_bytes()]
-        self.assertEqual(in_files, (['private/extensions/treg/setup.json'] if key == KEY else []))
-        # A second start finds nothing to move and leaves a newer set-up alone.
-        self.assertFalse(migrate_treg(self.root))
-        self.assertEqual(self.selected(), [CALENDAR])
-
-    def test_a_kept_key_and_an_own_ceiling_are_carried_over(self):
-        self.old_installation(KEY, 0.5)
-        self.assert_carried(KEY, 0.5)
-
-    def test_a_kept_key_without_an_own_ceiling_is_carried_over(self):
-        self.old_installation(KEY)
-        self.assert_carried(KEY)
-
-    def test_an_own_ceiling_without_a_key_is_carried_over(self):
-        self.old_installation(ceiling=0.5)
-        self.assert_carried(None, 0.5)
-
-    def test_an_entry_without_a_key_or_a_ceiling_is_removed(self):
-        self.old_installation()
-        self.assert_carried()
-        self.assertFalse(self.folder.exists())
-
-    def test_the_installation_that_never_had_treg_is_left_alone(self):
-        self.config.write_text(json.dumps({'extensions': [CALENDAR]}))
-        self.assertFalse(migrate_treg(self.root))
-        self.assertEqual(self.selected(), [CALENDAR])
-        self.assertFalse((self.instance / 'private').exists())
-
-    def test_a_key_file_that_is_not_private_is_neither_carried_nor_removed(self):
-        self.old_installation(KEY)
-        os.chmod(self.key_file, 0o644)
-        line = self.carried()
-        self.assertIn(TREG_CARRY_FAILED, line)
-        self.assertTrue(self.key_file.exists())
-        self.assertEqual(stat.S_IMODE(self.key_file.stat().st_mode), 0o644)
-        self.assertFalse(self.setup.exists())
-        self.assertEqual(self.selected(), [CALENDAR])
-
-    def carried(self):
+    def migrate(self, **options):
+        """(the answer, the fake ``subprocess.run``, what went to standard error)."""
         errors = io.StringIO()
-        with redirect_stderr(errors):
-            self.assertTrue(migrate_treg(self.root))
-        return errors.getvalue()
+        options.setdefault('return_value', mock.Mock(returncode=0))
+        with mock.patch.object(native_launch.subprocess, 'run', **options) as fake, redirect_stderr(errors):
+            answer = migrate_treg(self.root, self.env)
+        return answer, fake, errors.getvalue()
 
-    def test_a_private_folder_with_group_access_stops_the_writes_and_leaves_the_key_file(self):
-        self.old_installation(KEY, 0.5)
-        (self.instance / 'private').mkdir(mode=0o700)
-        os.chmod(self.instance / 'private', 0o700)
-        (self.instance / 'private/extensions').mkdir(mode=0o700)
-        os.chmod(self.instance / 'private/extensions', 0o700)
-        self.folder.mkdir(mode=0o755)
-        os.chmod(self.folder, 0o755)
-        line = self.carried()
-        self.assertIn(TREG_CARRY_FAILED, line)
-        self.assertTrue(self.key_file.exists())
-        self.assertFalse(self.setup.exists())
-        self.assertFalse(self.settings.exists())
-        self.assertEqual(self.selected(), [CALENDAR])
+    def test_nothing_to_carry_starts_nothing(self):
+        no_selection = self.migrate()
+        self.selection(CALENDAR)
+        no_old_entry_and_no_key_file = self.migrate()
+        for answer, fake, said in (no_selection, no_old_entry_and_no_key_file):
+            self.assertFalse(answer)
+            fake.assert_not_called()
+            self.assertEqual(said, '')
 
-    def test_a_set_up_file_that_cannot_be_read_leaves_the_old_key_file(self):
-        self.old_installation(KEY)
-        self.folder.mkdir(parents=True, mode=0o700)
-        for directory in (self.instance / 'private', self.instance / 'private/extensions', self.folder):
-            os.chmod(directory, 0o700)
-        self.setup.write_bytes(b'not a set-up')
-        os.chmod(self.setup, 0o600)
-        line = self.carried()
-        self.assertIn(TREG_CARRY_FAILED, line)
-        self.assertTrue(self.key_file.exists())
-        self.assertEqual(self.setup.read_bytes(), b'not a set-up')
-        self.assertEqual(self.selected(), [CALENDAR])
+    def test_an_old_entry_runs_exactly_the_carry_over_with_the_installations_own_python(self):
+        self.selection(CALENDAR, {'factory': TREG_FACTORY, 'config': {}})
+        answer, fake, said = self.migrate()
+        self.assertTrue(answer)
+        fake.assert_called_once_with(self.command, env=self.env, cwd=self.root)
+        self.assertEqual(said, '')
 
-    def test_a_selection_that_cannot_be_read_is_said_and_raises_nothing(self):
-        self.config.write_text("not json")
-        errors = io.StringIO()
-        with redirect_stderr(errors):
-            self.assertFalse(migrate_treg(self.root))
-        self.assertEqual(errors.getvalue().strip(), TREG_CARRY_FAILED)
-        self.assertEqual(self.config.read_text(), "not json")
+    def test_a_key_file_alone_runs_it_too(self):
+        self.selection(CALENDAR)
+        self.key_file.write_bytes(b'whatever\n')
+        answer, fake, said = self.migrate()
+        self.assertTrue(answer)
+        fake.assert_called_once_with(self.command, env=self.env, cwd=self.root)
+        self.assertEqual(said, '')
 
-    def test_every_entry_that_names_treg_leaves(self):
-        entry = {'factory': TREG_FACTORY, 'config': {'lookup_ceiling_usd': 0.5}}
-        self.config.write_text(json.dumps({'extensions': [CALENDAR, entry, dict(entry)]}))
-        self.assertTrue(migrate_treg(self.root))
-        self.assertEqual(self.selected(), [CALENDAR])
-        self.assertEqual(json.loads(self.settings.read_bytes()), {'lookup_ceiling_usd': 0.5})
+    def test_a_non_zero_exit_says_the_fixed_line_and_the_start_goes_on(self):
+        self.selection(CALENDAR, {'factory': TREG_FACTORY, 'config': {}})
+        answer, fake, said = self.migrate(return_value=mock.Mock(returncode=1))
+        self.assertTrue(answer)
+        fake.assert_called_once()
+        self.assertEqual(said, TREG_CARRY_FAILED + '\n')
 
-    def test_a_new_set_up_already_in_the_folder_is_not_replaced(self):
-        self.old_installation(KEY, 0.5)
-        self.folder.mkdir(parents=True, mode=0o700)
-        os.chmod(self.instance / 'private', 0o700)
-        os.chmod(self.instance / 'private/extensions', 0o700)
-        os.chmod(self.folder, 0o700)
-        for path, data in ((self.setup, b'{"key": "a-newer-key"}'), (self.settings, b'{"lookup_ceiling_usd": 0.3}')):
-            path.write_bytes(data)
-            os.chmod(path, 0o600)
-        self.assertTrue(migrate_treg(self.root))
-        self.assertEqual(self.setup.read_bytes(), b'{"key": "a-newer-key"}')
-        self.assertEqual(self.settings.read_bytes(), b'{"lookup_ceiling_usd": 0.3}')
-        self.assertFalse(self.key_file.exists())
+    def test_a_program_that_cannot_be_started_says_the_fixed_line_and_the_start_goes_on(self):
+        self.selection(CALENDAR, {'factory': TREG_FACTORY, 'config': {}})
+        answer, fake, said = self.migrate(side_effect=FileNotFoundError(2, 'No such file or directory'))
+        self.assertTrue(answer)
+        fake.assert_called_once()
+        self.assertEqual(said, TREG_CARRY_FAILED + '\n')
+
+    def test_a_selection_that_cannot_be_read_is_said_and_starts_nothing(self):
+        for text in ('not json', '[]', '{"extensions": 5}'):
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                answer, fake, said = self.migrate()
+                self.assertFalse(answer)
+                fake.assert_not_called()
+                self.assertEqual(said.strip(), TREG_CARRY_FAILED)
+                self.assertEqual(self.config.read_text(), text)
+
+    def fresh_root(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return Path(temporary.name).resolve()
+
+    def test_an_installation_that_is_already_initialized_is_carried_over_with_the_environment(self):
+        root = self.fresh_root()
+        instance = root / 'instance'
+        (instance / 'operations/context-graph').mkdir(parents=True)
+        record = {'state': 'initialized', 'instance_root': str(instance), 'components': {}}
+        (instance / 'config').mkdir()
+        (instance / 'config/initialization-receipt.json').write_text(json.dumps(record))
+        with mock.patch.object(native_launch, 'migrate_treg') as migrate:
+            self.assertEqual(native_launch.initialize(root, self.env), record)
+        migrate.assert_called_once_with(root, self.env)
+
+    def test_a_new_installation_is_carried_over_with_the_environment(self):
+        root = self.fresh_root()
+        instance = root / 'instance'
+        record = {'state': 'initialized', 'instance_root': str(instance), 'components': {}}
+
+        def bootstrap(argv, *, env, cwd, log=None):
+            (instance / 'config').mkdir(parents=True)
+            (instance / 'config/initialization-receipt.json').write_text(json.dumps(record))
+
+        with mock.patch.object(native_launch, 'run', side_effect=bootstrap), \
+                mock.patch.object(native_launch, 'migrate_treg') as migrate:
+            self.assertEqual(native_launch.initialize(root, self.env), record)
+        migrate.assert_called_once_with(root, self.env)
 
 
 class NoTregWheelTests(unittest.TestCase):
