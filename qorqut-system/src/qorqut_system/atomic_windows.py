@@ -1,9 +1,11 @@
 """Atomic replacement of one small file on Windows.
 
 The new content is written beside the old file, flushed to the disk, and then renamed over it, so a reader sees either
-the old file or the new one. Windows does not change permission bits the way Unix does, so the requested mode is applied
-on a best-effort basis. Another program may hold the target open for a moment, and a file that is being deleted is still
-in the way until the system finishes; a replacement therefore retries a few times before it gives up.
+the old file or the new one. A mode that names no group or other permission cannot be kept as bits here: it is kept as
+the private access list, set on the new file before the rename, so the file is never at its name without it. Any other
+mode cannot be expressed and is applied on a best-effort basis. Another program may hold the target open for a moment,
+and a file that is being deleted is still in the way until the system finishes; a replacement therefore retries a few
+times before it gives up.
 """
 from __future__ import annotations
 
@@ -11,6 +13,8 @@ import os
 from pathlib import Path
 import tempfile
 import time
+
+from .private_files_windows import set_private
 
 RETRIES = 10
 FIRST_WAIT = 0.05
@@ -31,6 +35,8 @@ def atomic_write(path: Path, content: bytes, *, mode: int) -> None:
             os.chmod(temporary, mode)
         except OSError:
             pass
+        if not mode & 0o077:                  # owner-only: the private list, set before the file is given its name
+            set_private(temporary)
         for attempt in range(RETRIES):
             try:
                 os.replace(temporary, path)

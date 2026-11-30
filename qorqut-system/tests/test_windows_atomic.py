@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import unittest
 
-from qorqut_system import atomic
+from qorqut_system import atomic, private_files
 
 import windows_helpers as helpers
 
@@ -27,6 +27,13 @@ class AtomicWrite(unittest.TestCase):
         path.write_bytes(b"old")
         atomic.atomic_write(path, b'{"new": true}', mode=0o600)
         self.assertEqual(path.read_bytes(), b'{"new": true}')
+
+    def test_an_owner_only_mode_makes_the_file_private(self):
+        """0600 cannot be bits here: it is the private access list, set before the file is given its name."""
+        path = self.root / "preferences.json"
+        path.write_bytes(b"old")
+        atomic.atomic_write(path, b"new", mode=0o600)
+        self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)))
 
     def test_a_missing_folder_is_created(self):
         path = self.root / "a" / "b" / "preferences.json"
