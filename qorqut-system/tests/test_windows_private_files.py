@@ -195,6 +195,26 @@ class ReplacingALinkToAFolder(WindowsTestCase):
         self.assertEqual([path.name for path in self.parent.iterdir() if path.name.startswith(".")], [])
 
 
+class ALinkThroughAnotherLink(WindowsTestCase):
+    """A relative target that goes through another link is followed only where it is written with this system's ``\\``."""
+
+    def builds(self):
+        """``resources -> versions/current/resources`` and ``versions/current -> 158``, the shape the archive has."""
+        (self.parent / "versions" / "158" / "resources").mkdir(parents=True)
+        try:
+            private_files.make_link("158", self.parent / "versions" / "current")
+            private_files.make_link("versions/current/resources", self.parent / "resources")
+        except OSError:
+            self.skipTest("this account may not make a symbolic link on this machine")
+        return self.parent / "resources"
+
+    def test_the_target_reads_as_it_was_written_and_names_a_folder(self):
+        link = self.builds()
+        self.assertEqual(private_files.read_link(link), "versions/current/resources")
+        self.assertTrue(link.is_dir())
+        self.assertEqual(os.listdir(link), [])
+
+
 class ChangeTime(WindowsTestCase):
     """``st_ctime`` is the creation time here, so the change time is read through the file's own handle."""
 
