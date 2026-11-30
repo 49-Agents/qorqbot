@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+from qorqut_system import private_files
 import zipfile
 
 import yaml
@@ -361,18 +362,23 @@ class CheckTest(Case):
             reading.unpack(built, target)
 
     def test_an_executable_file_stays_executable(self):
-        helper = self.folder / "plugin" / "instructions" / "weekly-review.md"
+        # Windows keeps no execute bit in a file's mode; its stat gives one to a name the system would run, so the
+        # executable file there is a .exe in the same place. Both assertions read the bits the bundle's rule reads.
+        suffix = ".exe" if sys.platform == "win32" else ".md"
+        name = "weekly-review" + suffix
+        helper = self.folder / "plugin" / "instructions" / name
         helper.chmod(0o755)
         first = self.build("first.tar.gz")["path"]
         self.assertEqual(Path(first).read_bytes(), Path(self.build("second.tar.gz")["path"]).read_bytes())
         with tarfile.open(first, "r:gz") as tar:
             modes = {member.name: member.mode for member in tar.getmembers()}
-        self.assertEqual(modes.pop("network/plugin/instructions/weekly-review.md"), 0o755)
+        self.assertEqual(modes.pop("network/plugin/instructions/" + name), 0o755)
         self.assertEqual(set(modes.values()), {0o644})
         target = self.root / "target"
         reading.unpack(first, target)
-        self.assertTrue(os.access(target / "network/plugin/instructions/weekly-review.md", os.X_OK))
-        self.assertFalse(os.access(target / "network/README.md", os.X_OK))
+        unpacked = target / "network/plugin/instructions" / name
+        self.assertTrue(private_files.mode_of(unpacked.stat(), mask=0o111))
+        self.assertFalse(private_files.mode_of((target / "network/README.md").stat(), mask=0o111))
 
     def test_unpack_writes_only_the_listed_files(self):
         built = self.build()["path"]
