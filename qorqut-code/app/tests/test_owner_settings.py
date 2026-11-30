@@ -86,7 +86,8 @@ class AgentClientsTest(unittest.TestCase):
         patch.start(); self.addCleanup(patch.stop)
 
     def cli(self, name):
-        path = self.bin / name
+        # Nothing starts this client (the version probe is faked); Windows only finds a program in a ``.exe`` file.
+        path = self.bin / (name + ".exe" if os.name == "nt" else name)
         path.write_text("#!/bin/sh\n")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
