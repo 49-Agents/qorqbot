@@ -13,6 +13,7 @@ from uuid import uuid4
 from qorqut.agents import checkpoints
 from qorqut.bootstrap import activity_hook as hook
 from qorqut.managed_runtime import clients
+from qorqut_system import private_files
 from qorqut.native_chat import contracts, projection
 
 from test_preparation_modes import Fixture as PreparationFixture
@@ -31,7 +32,7 @@ class UsedTools(unittest.TestCase):
             'checkpoint_protocol': {'claude-code': 1, 'codex': 1}, 'read_operations': [],
             'extension_watched_tools': WATCHED}
         self.path = self.workspace / '.qorqut/registration.json'
-        self.path.parent.mkdir()
+        private_files.make_private_directory(self.path.parent)     # the folder preparation makes, on every system
         self.write_registration()
         self.session = str(uuid4())
         self.activity = self.workspace / '.qorqut/activity' / (self.session + '.json')

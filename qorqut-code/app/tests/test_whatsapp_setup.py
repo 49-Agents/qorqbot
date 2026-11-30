@@ -233,7 +233,11 @@ class LinkingTest(Base):
         self.assertEqual(view["state"], "linking")
         value = self.binding_value()
         self.assertEqual((value["version"], value["agent_id"]), (1, AGENT))
-        self.assertEqual(stat.S_IMODE(binding.root_binding(self.root).stat().st_mode), 0o600)
+        record = binding.root_binding(self.root)
+        if sys.platform == "win32":
+            self.assertTrue(private_files.is_private(private_files.stat_entry(record.parent, record.name)))
+        else:
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
         self.assertTrue(binding.setup_marker_path(self.root).is_file())
         [pairing] = self.pairings()
         self.assertEqual(pairing.args[1:], ["serve", "--data-dir", str(binding.data_path(self.root)), "--socket",
@@ -305,14 +309,18 @@ class FinishingTest(Base):
         self.setup.begin(AGENT)
         self.link_phone()
         self.pairings()[0].exit(0)
-        wait_until(lambda: not binding.setup_marker_path(self.root).exists())
+        wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)      # a Windows runner flushes slowly
 
     def assert_finished(self):
         value = self.binding_value()
         binding.validate_binding(value, self.root)
         self.assertEqual((value["version"], value["agent_id"], value["managed_send"]["account_ref"]), (2, AGENT, REF))
         secret = binding.send_secret_path(self.root)
-        self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
+        if sys.platform == "win32":
+            info = private_files.stat_entry(secret.parent, secret.name)
+            self.assertTrue(private_files.is_private(info), "the sending secret must be private to this user")
+        else:
+            self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
         self.assertEqual(len(secret.read_bytes()), 64)
         receiver = self.receivers()[-1]
         self.assertEqual(receiver.args[receiver.args.index("--managed-send-socket") + 1], value["managed_send"]["socket"])
@@ -365,7 +373,7 @@ class FinishingTest(Base):
         self.assertEqual(self.setup.status()["note"], setup.NOTES["finish_failed"])
         FakeClient.failures = 0
         self.assertEqual(self.setup.begin(AGENT)["state"], "finishing")
-        wait_until(lambda: not binding.setup_marker_path(self.root).exists())
+        wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)      # a Windows runner flushes slowly
         self.assert_finished()
         self.assertEqual(len(self.pairings()), 1)
 

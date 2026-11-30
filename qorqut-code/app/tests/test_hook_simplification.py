@@ -12,7 +12,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from qorqut.bootstrap import activity_hook as hook
-from qorqut_system import locks
+from qorqut_system import locks, private_files
 
 
 class HookTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class HookTests(unittest.TestCase):
             'registration_id': str(uuid4()), 'agent_id': str(uuid4()),
             'service_url': 'http://127.0.0.1:1', 'credential_file': '.qorqut/credential'}
         self.path = self.workspace / '.qorqut/registration.json'
-        self.path.parent.mkdir()
+        private_files.make_private_directory(self.path.parent)
         self.path.write_text(json.dumps(self.registration))
         self.session = str(uuid4())
         self.event = {'hook_event_name': 'PostToolUse', 'session_id': self.session,
@@ -118,7 +118,7 @@ class HookTests(unittest.TestCase):
         event = {**self.event, 'hook_event_name': 'Stop', 'turn_id': turn, 'stop_hook_active': False}
         value = {'sequence': 1, 'checkpoint': {'protocol': 1, 'turn_id': turn, 'root_turn_id': turn}}
         path = self.workspace / '.qorqut/activity' / (self.session + '.json')
-        path.parent.mkdir()
+        private_files.make_private_directory(path.parent)
         hook.write_state(path, value)
         return event, value, path
 

@@ -11,6 +11,7 @@ from unittest import mock
 
 from qorqut import connector_gate as gate
 from qorqut.bootstrap import activity_hook as hook
+from qorqut_system import private_files
 
 NOW = datetime(2026, 11, 8, 12, 0, tzinfo=timezone.utc)
 TOOL = "mcp__claude_ai_Gmail__create_draft"
@@ -72,7 +73,7 @@ class HookTest(unittest.TestCase):
 
     def test_the_real_post_reaches_the_gate_route(self):
         workspace = self.registration.parent.resolve()
-        (workspace / ".qorqut").mkdir()
+        private_files.make_private_directory(workspace / ".qorqut", parents=True)     # so the credential is private
         credential = workspace / ".qorqut/credential"
         credential.write_text("t" * 40)
         credential.chmod(0o600)
