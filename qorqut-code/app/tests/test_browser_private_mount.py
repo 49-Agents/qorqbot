@@ -11,6 +11,7 @@ from unittest import mock
 
 from qorqut.browser import agent_browsers, agent_supervisor as supervisor
 from qorqut.browser.agent_browsers import UserUnitLauncher, outside_private_mounts
+from qorqut_system import private_files
 from qorqut_system.places import SYSTEMD_RUN
 
 AGENT = "8fdca155-2f3b-4735-800f-41624c6d26cc"
@@ -93,6 +94,8 @@ class SupervisorRecordTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.state = Path(os.path.realpath(temporary.name)) / AGENT
         self.state.mkdir(mode=0o700)
+        # 0700 is private by itself on Unix; the layer sets the rules where the system keeps an access list instead.
+        private_files.set_private(self.state, mode=0o700)
         # The manager's view of the same agent's directory, which is a bind mount on Linux and another absolute path here.
         self.recorded = Path(tempfile.gettempdir()).resolve() / "recorded-elsewhere" / AGENT
 
