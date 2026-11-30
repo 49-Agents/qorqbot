@@ -72,6 +72,65 @@ class Executable(unittest.TestCase):
         self.assertFalse(private_files.is_executable(self.root, "link"))
 
 
+class TemporaryNames(unittest.TestCase):
+    """The layer's temporary names, files and folders, where ``tempfile`` would leave them or never refuse."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_a_temporary_file_is_made_in_the_folder_with_the_prefix_and_suffix(self):
+        descriptor, path = private_files.make_temporary_file(self.root, prefix="before-", suffix=".after")
+        try:
+            os.write(descriptor, b"text")
+        finally:
+            os.close(descriptor)
+        self.assertEqual(Path(path).parent, self.root)
+        self.assertTrue(Path(path).name.startswith("before-"), path)
+        self.assertTrue(Path(path).name.endswith(".after"), path)
+        self.assertEqual(Path(path).read_bytes(), b"text")
+
+    def test_a_temporary_folder_is_made_in_the_folder_with_the_prefix_and_suffix(self):
+        path = Path(private_files.make_temporary_folder(self.root, prefix="before-", suffix=".after"))
+        self.assertEqual(path.parent, self.root)
+        self.assertTrue(path.name.startswith("before-"), path)
+        self.assertTrue(path.name.endswith(".after"), path)
+        self.assertTrue(path.is_dir())
+
+    def test_a_temporary_folder_goes_when_the_block_ends(self):
+        with private_files.temporary_folder(self.root, prefix="while-") as path:
+            self.assertIsInstance(path, str)
+            self.assertTrue(Path(path).is_dir())
+            self.assertEqual(Path(path).parent, self.root)
+        self.assertFalse(Path(path).exists())
+
+    def test_a_temporary_file_can_be_written_and_read_again(self):
+        with private_files.temporary_file(self.root) as stream:
+            stream.write(b"text")
+            stream.seek(0)
+            self.assertEqual(stream.read(), b"text")
+
+    def test_a_folder_that_refuses_new_names_refuses_at_once(self):
+        refusing = self.root / "refusing"
+        refusing.mkdir()
+        refusing.chmod(0o500)
+        self.addCleanup(refusing.chmod, 0o700)
+
+        def enter_temporary_folder():
+            with private_files.temporary_folder(refusing):
+                pass
+
+        makes = (("a file", lambda: private_files.make_temporary_file(refusing)),
+                 ("a folder", lambda: private_files.make_temporary_folder(refusing)),
+                 ("a closing file", lambda: private_files.temporary_file(refusing)),
+                 ("a folder block", enter_temporary_folder))
+        started = time.monotonic()
+        for name, make in makes:
+            with self.subTest(name):
+                with self.assertRaises(PermissionError):
+                    make()
+        self.assertLess(time.monotonic() - started, 10.0, "a refusal must not be tried name after name")
+
 class ChangeTime(unittest.TestCase):
     """The fact a cache uses to tell the old bytes from the new ones."""
 
