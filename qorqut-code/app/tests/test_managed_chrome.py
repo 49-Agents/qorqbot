@@ -676,25 +676,10 @@ class ExtractTest(unittest.TestCase):
                             TOP + "/Framework/Resources": ("Versions/Current/Resources", 0o120755),
                             TOP + "/chrome_sandbox": ("helper", 0o104755), TOP + "/deb.deps": ("deps", 0o100600)})
         self.assertEqual(os.readlink(top / "Framework/Versions/Current"), "158")
-        if os.name == "nt":
-            # Run 32: the archive's folder link is not a folder here. Record what it is, and what the link inside it is,
-            # so the fix can be decided from facts.
-            link = top / "Framework" / "Resources"
-            current = top / "Framework" / "Versions" / "Current"
-            mode = os.lstat(link).st_mode if os.path.lexists(link) else 0
-            self.fail(f"Resources: lexists {os.path.lexists(link)}, islink {os.path.islink(link)}, isdir "
-                      f"{os.path.isdir(link)}, lstat mode {oct(stat.S_IMODE(mode))} link {stat.S_ISLNK(mode)} dir "
-                      f"{stat.S_ISDIR(mode)}, target "
-                      f"{os.readlink(link) if os.path.islink(link) else 'none'}, realpath "
-                      f"{os.path.realpath(link)}; Current: islink {os.path.islink(current)}, isdir "
-                      f"{os.path.isdir(current)}, target {os.readlink(current)}, realpath {os.path.realpath(current)}; "
-                      f"Framework holds {sorted(entry.name for entry in (top / 'Framework').iterdir())}, Versions "
-                      f"holds {sorted(entry.name for entry in (top / 'Framework' / 'Versions').iterdir())}; 158 holds "
-                      f"{sorted(entry.name for entry in (top / 'Framework' / 'Versions' / '158').iterdir())}, its "
-                      f"resources lexists {os.path.lexists(top / 'Framework' / 'Versions' / '158' / 'resources')}, isdir "
-                      f"{os.path.isdir(top / 'Framework' / 'Versions' / '158' / 'resources')}; enterable "
-                      f"{os.listdir(link) if os.path.isdir(link) else 'no'}")
+        # A link that names a folder through another link of the archive: the walk goes through `Current` to `158`.
         self.assertTrue((top / "Framework/Resources").is_dir())
+        self.assertEqual(private_files.read_link(top / "Framework/Resources"), "Versions/Current/Resources")
+        self.assertEqual(os.listdir(top / "Framework/Resources"), [])
         if os.name == "nt":
             # Windows keeps no mode bits: plain permissions are the private access list naming this user alone, and
             # there is no set-user-ID bit to survive. Every file the unpacker writes is such a file, whichever mode the
