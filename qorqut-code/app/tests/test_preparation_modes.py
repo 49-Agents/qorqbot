@@ -6,6 +6,7 @@ a real user's CLI files (isolated_cli_environment)."""
 import isolated_cli_environment
 
 import json
+import os
 import shlex
 import shutil
 import sqlite3
@@ -27,17 +28,30 @@ SHELL_FILES = (".qorqut/agent-shell.bash", ".qorqut/zsh/.zshenv", ".qorqut/zsh/.
 def git_bash():
     """The shell that runs a generated bash script here.
 
-    On Windows that is the Git Bash beside the git this system uses, because the `bash` found first is often a launcher
-    for another system's shell, which reads no path of this form. Elsewhere it is the bash on the PATH."""
+    On Windows that is the Git Bash of the git this system uses, because the `bash` found first is often a launcher for
+    another system's shell, which reads no path of this form. Elsewhere it is the bash on the PATH."""
     if sys.platform != "win32":
         return shutil.which("bash")
-    git = shutil.which("git")
-    if not git:
-        return None
-    for candidate in (Path(git).parent.parent / "bin/bash.exe", Path(git).parent / "bash.exe"):
+    for candidate in bash_candidates():
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def bash_candidates():
+    """Where a Git for Windows install keeps its bash, from the git this system finds and from where installs put it."""
+    git = shutil.which("git")
+    if git:
+        folder = Path(git).parent
+        for ancestor in (folder, folder.parent, folder.parent.parent):
+            yield ancestor / "bash.exe"
+            yield ancestor / "bin" / "bash.exe"
+    for variable in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(variable)
+        if not base:
+            continue
+        for tail in (("Git", "bin", "bash.exe"), ("Programs", "Git", "bin", "bash.exe")):
+            yield Path(base).joinpath(*tail)
 
 
 class Fixture(unittest.TestCase):
@@ -152,7 +166,8 @@ class TerminalProjection(Fixture):
             self.assertNotIn("$role", text)
         self.assertNotIn(b"claude()", projection.files[SHELL_FILES[1]])
 
-    @unittest.skipUnless(git_bash(), "the shell that runs a generated bash script is not installed")
+    @unittest.skipUnless(git_bash(), "the Git Bash that runs a generated bash script is not installed (git: %s)"
+                         % shutil.which("git"))
     def test_the_generated_bash_shell_parses_and_defines_only_the_claude_wrapper(self):
         path = self.root / "agent-shell.bash"
         path.write_bytes(self.build(True).files[SHELL_FILES[0]])
