@@ -202,7 +202,7 @@ class AgenticMigrationOpenerTest(OpenerCase):
             return agentic_migration._transition_for(selection, tables=tables).predecessor
 
         backups = self.folder / "backups"
-        backups.mkdir(mode=0o700)
+        private_files.make_private_directory(backups)
         for name, expected in self.stores(compose=predecessor):
             with self.subTest(name):
                 if expected is None:
@@ -220,7 +220,7 @@ class AgenticMigrationOpenerTest(OpenerCase):
     def test_the_extension_addition_keeps_the_record_on_both_sides(self):
         previous, selected = NO_EXTENSIONS, ExtensionSet((SyntheticExtension(),))
         backups = self.folder / "backups"
-        backups.mkdir(mode=0o700)
+        private_files.make_private_directory(backups)
         for name, expected in self.stores(previous):
             with self.subTest(name):
                 if expected is None:
@@ -266,7 +266,7 @@ class AgenticMigrationOpenerTest(OpenerCase):
         put()
         plan = agentic_migration.prepare_migration(self.paths)
         backups = self.folder / "backups"
-        backups.mkdir(mode=0o700)
+        private_files.make_private_directory(backups)
         previous, selected = NO_EXTENSIONS, ExtensionSet((SyntheticExtension(),))
         for dropped in (None, *sidecars):
             with self.subTest(dropped=dropped and dropped.name):
