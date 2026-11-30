@@ -310,5 +310,27 @@ class ASessionHostOutlivesTheServer(unittest.TestCase):
         return pid, identity
 
 
+class ExplicitEnvironment(unittest.TestCase):
+    """A child given an environment of only PATH.
+
+    Windows cannot load its socket layer in a process started without ``SYSTEMROOT``: a Python child fails at once with
+    ``WinError 10106``, in the import that opens a socket. The layer gives an explicit environment the folder Windows
+    keeps its own programs in, so the same start works here as on the other systems."""
+
+    ENVIRONMENT = {"PATH": os.defpath}
+    IMPORTS_A_SOCKET = [PYTHON, "-c", "import socket"]
+
+    def test_a_child_started_in_the_background_can_import_a_socket(self):
+        process = processes.start_in_background(self.IMPORTS_A_SOCKET, env=dict(self.ENVIRONMENT),
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _, errors = process.communicate(timeout=60)
+        self.assertEqual((process.returncode, errors.decode(errors="replace").strip()), (0, ""))
+
+    def test_a_child_talked_to_over_its_pipes_can_import_a_socket(self):
+        with processes.converse(self.IMPORTS_A_SOCKET, env=dict(self.ENVIRONMENT), timeout=60) as talk:
+            talk.finish()                       # requires the program to end cleanly
+
+
+
 if __name__ == "__main__":
     unittest.main()

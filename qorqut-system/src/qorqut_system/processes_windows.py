@@ -735,6 +735,38 @@ def register_after_fork(callback):
     return None
 
 
+def _windows_folder():
+    """The Windows folder, as Windows names it rather than this process's environment."""
+    function = kernel32.GetSystemWindowsDirectoryW
+    function.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+    function.restype = wintypes.UINT
+    size = function(None, 0)
+    if not size:
+        raise OSError(ctypes.get_last_error(), "The system cannot name its own folder")
+    buffer = ctypes.create_unicode_buffer(size)
+    if not function(buffer, size):
+        raise OSError(ctypes.get_last_error(), "The system cannot name its own folder")
+    return buffer.value
+
+
+def _with_windows_folder(environment):
+    """An explicit environment for a child, carrying the folder Windows keeps its own programs in.
+
+    A program started without ``SYSTEMROOT`` cannot load its socket layer, and Windows answers ``WinError 10106``: a
+    Python child fails at once, in the import that opens a socket. The folder is Windows's own answer and never this
+    process's environment, which a caller may leave out or a user may change. An environment a caller gave is copied,
+    never changed, and a child that inherits this process's environment is given nothing. Unix names no such folder
+    and adds nothing."""
+    if environment is None:
+        return None
+    merged = dict(environment)
+    present = {str(name).upper() for name in merged}      # Windows reads environment names in any case
+    for name in ("SYSTEMROOT", "WINDIR"):
+        if name not in present:
+            merged[name] = _windows_folder()
+    return merged
+
+
 def start_in_background(argv, **options):
     """Start a program detached inside a job object, so stopping the job stops everything it starts.
 
@@ -747,6 +779,7 @@ def start_in_background(argv, **options):
     options.pop('start_new_session', None)  # the job object carries the detachment on Windows
     options['creationflags'] = options.get('creationflags', 0) | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
     options['creationflags'] |= CREATE_SUSPENDED
+    options['env'] = _with_windows_folder(options.get('env'))
     process = subprocess.Popen(argv, **options)
     try:
         if not outlive:                     # a process asked to outlive its caller is started without a job
@@ -770,7 +803,7 @@ class Conversation:
 
     def __init__(self, command, *, env=None, timeout=30, output_bound=65536):
         self._process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, env=env, bufsize=0)
+                                         stderr=subprocess.PIPE, env=_with_windows_folder(env), bufsize=0)
         self._deadline = time.monotonic() + timeout
         self._bound = output_bound
         self._output, self._errors = bytearray(), bytearray()
