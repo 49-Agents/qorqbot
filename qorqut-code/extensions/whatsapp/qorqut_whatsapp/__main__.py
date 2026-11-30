@@ -29,7 +29,9 @@ def install_reader(instance, agent_id, *, binary=None):
     if installed.exists() and installed.read_bytes() != payload:
         raise ValueError("Installed helper identity does not match its payload")
     if not installed.exists():
-        descriptor = os.open(installed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+        # The exclusive create already refuses a name that is taken, which is what an existing link would be; the
+        # no-follow flag a system offers is added where it has one.
+        descriptor = os.open(installed, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
         with os.fdopen(descriptor, "wb") as output:
             output.write(payload)
     require_private_directory(target.parent, create=True)
