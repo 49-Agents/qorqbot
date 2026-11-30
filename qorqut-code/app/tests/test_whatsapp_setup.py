@@ -3,6 +3,7 @@ the owner routes. A fake helper process and a fake connector client stand in for
 import asyncio
 from contextlib import closing
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import stat
@@ -122,11 +123,19 @@ class Base(unittest.TestCase):
         self.addCleanup(self.setup.stop, 1)
 
     def wait_finished(self):
-        """Wait for the setup's marker to be gone, and say what the setup was doing when it did not go."""
+        """Wait for the setup's marker to be gone, and say which step failed when it does not go."""
+        records = []
+        handler = logging.Handler()
+        handler.emit = records.append
+        logger = setup.LOG
+        logger.addHandler(handler)
         try:
             wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)   # a Windows runner flushes slowly
         except AssertionError:
-            self.fail("the setup did not finish: " + json.dumps(self.setup.status()))
+            self.fail("the setup did not finish: " + json.dumps(self.setup.status())
+                      + ". Retries said: " + " | ".join(record.getMessage() for record in records[-4:]))
+        finally:
+            logger.removeHandler(handler)
 
     def make_setup(self):
         service = setup.Setup(self.paths, self.receiver, self.host, popen=self.popen, client_factory=FakeClient)

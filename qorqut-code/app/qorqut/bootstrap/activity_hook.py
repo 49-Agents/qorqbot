@@ -181,6 +181,17 @@ def session_owner(runtime, session_id):
 
 def write_state(path, value, *, durable=False):
     if not safe_path(path): raise ValueError('unsafe path')
+    if fcntl is None:
+        # Windows: the installed layer writes the new file beside this one and swaps it in, retrying while another
+        # program holds the target open, which a plain os.replace refuses there.
+        from qorqut_system import private_files
+        from qorqut_system.errors import LayerError
+        try:
+            private_files.replace_entry(path.parent, path.name,
+                json.dumps(value, separators=(',', ':')).encode(), sync=durable)
+        except LayerError as problem:
+            raise OSError(str(problem)) from None
+        return
     fd,temporary=tempfile.mkstemp(prefix='.activity-',dir=path.parent)
     try:
         with os.fdopen(fd,'w') as stream:
