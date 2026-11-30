@@ -20,6 +20,11 @@ LAUNCHER_MODE = 0o755
 HOOK_QUOTING = {"claude-code": "posix", "codex": "posix"}
 
 
+def rule_path(path) -> str:
+    """A path spelled for an absolute Claude Code permission rule: ``//`` and the path, as today's rules write it."""
+    return "/" + str(path)
+
+
 def launcher_text(parts, *, forward_arguments=False, header="", quoted=False) -> str:
     """The generated launcher: an ``exec`` of one command, optionally passing the arguments it is called with on.
 

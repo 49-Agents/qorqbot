@@ -26,6 +26,7 @@ from qorqut_operations.projects.creation import creation as project_creation
 from qorqut_operations.storage.directories import DirectoryEffects
 from qorqut_operations.storage.directory_layout import checked_values, directory_values
 from qorqut_system import private_files
+from qorqut_system.programs import rule_path
 
 from test_preparation_modes import Fixture as PreparationFixture
 
@@ -79,7 +80,7 @@ class Permissions(PreparationFixture):
     def test_a_missing_code_folder_grants_nothing(self):
         projection, claude, codex = self.prepared()
         allowed, filesystem = self.project_rules(claude, codex)
-        self.assertEqual(allowed, [f"Read(/{self.folder}/{name}/**)" for name in ("context", "analytics", "assets")])
+        self.assertEqual(allowed, [f"Read({rule_path(self.folder / name)}/**)" for name in ("context", "analytics", "assets")])
         self.assertNotIn("additionalDirectories", claude)
         self.assertNotIn("write", filesystem.values())
         self.assertEqual(projection.metadata["project_code_roots"], [])
@@ -89,8 +90,9 @@ class Permissions(PreparationFixture):
         (self.folder / "code").mkdir(parents=True)
         projection, claude, codex = self.prepared()
         allowed, filesystem = self.project_rules(claude, codex)
-        self.assertIn(f"Edit(/{self.folder}/code/**)", allowed)
-        self.assertEqual([rule for rule in allowed if rule.startswith("Edit(")], [f"Edit(/{self.folder}/code/**)"])
+        self.assertIn(f"Edit({rule_path(self.folder / 'code')}/**)", allowed)
+        self.assertEqual([rule for rule in allowed if rule.startswith("Edit(")],
+                         [f"Edit({rule_path(self.folder / 'code')}/**)"])
         self.assertEqual(claude["additionalDirectories"], [str(self.folder / "code")])
         self.assertEqual({path for path, mode in filesystem.items() if mode == "write"}, {str(self.folder / "code")})
         self.assertEqual(projection.metadata["project_code_roots"], [str(self.folder / "code")])

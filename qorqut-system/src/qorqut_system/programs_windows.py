@@ -26,6 +26,19 @@ SHELL = "/bin/sh"
 HOOK_QUOTING = {"claude-code": "posix", "codex": "powershell"}
 
 
+def rule_path(path) -> str:
+    """A path spelled for an absolute Claude Code permission rule on this system.
+
+    Claude Code normalizes a path to POSIX form before it matches a rule, and reads a single leading ``/`` as relative to
+    the settings file: ``C:\\Users\\alice`` is ``//c/Users/alice`` there, so an absolute rule starts with ``//`` and a
+    lower-case drive letter. A path with no drive letter (a UNC share) has no spelling the page describes, so it is
+    refused rather than guessed."""
+    drive, rest = os.path.splitdrive(str(path))
+    if not drive or len(drive) != 2 or drive[1] != ":":
+        raise ValueError("a permission rule needs a path on a drive: " + str(path))
+    return "//" + drive[0].lower() + rest.replace("\\", "/")
+
+
 def launcher_text(parts, *, forward_arguments=False, header="", quoted=False) -> str:
     """The generated launcher: an ``exec`` of one command, optionally passing the arguments it is called with on.
 

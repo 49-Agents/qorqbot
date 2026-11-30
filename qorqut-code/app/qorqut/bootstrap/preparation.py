@@ -201,7 +201,9 @@ def _bytes(value: Any) -> bytes:
 
 
 def _absolute_rule(path: Path) -> str:
-    return "/" + str(path)
+    """The path as Claude Code spells an absolute rule on this system: ``//`` and a POSIX form, which Windows reads with
+    a lower-case drive letter (``//c/Users/alice``). Unix writes what it wrote before."""
+    return _programs.rule_path(path)
 
 
 @dataclass(frozen=True)

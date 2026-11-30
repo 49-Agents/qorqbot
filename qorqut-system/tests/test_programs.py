@@ -36,6 +36,25 @@ class Quoting(unittest.TestCase):
         self.assertEqual(programs.helper_command("/w with space/.qorqut/agentic"), "'/w with space/.qorqut/agentic'")
 
 
+class RulePaths(unittest.TestCase):
+    """A Claude Code permission rule with an absolute path: ``//`` and a POSIX form (its own permissions page)."""
+
+    def test_the_path_is_spelled_the_way_claude_code_matches_it_on_this_system(self):
+        if sys.platform == "win32":
+            # Windows normalizes a path to POSIX form before matching, and a single leading "/" is relative to the
+            # settings file: an absolute rule is "//" and a lower-case drive letter.
+            self.assertEqual(programs.rule_path(r"C:\Users\alice"), "//c/Users/alice")
+            self.assertEqual(programs.rule_path(Path("D:/ops/projects/alpha")), "//d/ops/projects/alpha")
+        else:
+            self.assertEqual(programs.rule_path("/home/alice"), "//home/alice")
+            self.assertEqual(programs.rule_path(Path("/srv/ops")), "//srv/ops")
+
+    @unittest.skipUnless(sys.platform == "win32", "only this system has drives, and a share it cannot spell")
+    def test_a_path_without_a_drive_is_refused(self):
+        with self.assertRaises(ValueError):
+            programs.rule_path(Path(r"\\server\share\file"))
+
+
 class PowerShellQuoting(unittest.TestCase):
     def test_a_plain_program_is_written_as_it_is(self):
         self.assertEqual(programs.powershell_command(["C:\\x\\python.exe", "-m", "mod"]),
@@ -125,7 +144,7 @@ class Loading(unittest.TestCase):
     def test_the_module_names_its_operations(self):
         self.assertEqual(sorted(programs.__all__), sorted([
             "HOOK_CLIENTS", "client_command", "command", "find", "headers_launcher", "helper_command", "hook_command",
-            "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "runnable",
+            "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "rule_path", "runnable",
             "system_path", "write_launcher"]))
         self.assertEqual(programs.HOOK_CLIENTS, ("claude-code", "codex"))
 
