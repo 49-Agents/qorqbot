@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ import zipfile
 from qorqut_operations.contracts import DomainError
 from qorqut import native_paths
 from qorqut.browser import managed_chrome as mc
-from qorqut_system import private_files
+from qorqut_system import private_files, processes
 from tests.test_browser_shared_profile import SharedProfileTest
 
 TOP = "chrome-linux64"
@@ -65,6 +66,11 @@ def program_file(path):
     path.write_text("#!/bin/sh\n")
     path.chmod(0o755)
     return str(path)
+
+
+def script(*lines):
+    """A stand-in program's Python source, one line per argument."""
+    return "\n".join(lines) + "\n"
 
 
 class ManagedChromeTest(unittest.TestCase):
@@ -551,54 +557,100 @@ class GoogleChromeLookupTest(unittest.TestCase):
 
 
 class StartCheckTest(unittest.TestCase):
-    """The real check against stand-in programs that behave like a Chrome that starts, lacks a library, or has no sandbox."""
+    """The real check against stand-in programs that behave like a Chrome that starts, lacks a library, or has no sandbox.
+
+    A stand-in is written once in Python and run through a wrapper this system can execute: a shell script on Unix, a
+    batch file on Windows. On Unix the wrapper hands its own process to the interpreter, so the program the check starts
+    and the process that does the work are the same one; a batch file cannot do that, and the two are then one process
+    apart."""
 
     def setUp(self):
         # Chrome's singleton socket path must fit a Unix socket address (104 bytes on macOS), and macOS's own temporary
-        # directory is too long for that, so the stand-in programs run from a short real path.
-        folder = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"))
+        # directory is too long for that, so the stand-in programs run from a short real path where that matters.
+        folder = tempfile.TemporaryDirectory(**({} if os.name == "nt" else {"dir": os.path.realpath("/tmp")}))
         self.addCleanup(folder.cleanup)
         self.folder = Path(os.path.realpath(folder.name))
 
-    def run_check(self, script):
-        program = self.folder / "chrome"
-        program.write_text("#!/bin/sh\n" + script + "\n")
-        program.chmod(0o755)
-        mc.start_check(program, self.folder / ".check")
+    def program(self, body):
+        """A stand-in program that does ``body`` (Python source), wrapped so that this system can run it."""
+        script = self.folder / "chrome.py"
+        script.write_text(body, newline="\n")
+        if os.name == "nt":
+            program = self.folder / "chrome.cmd"
+            program.write_bytes(("@echo off\r\n" + '"' + sys.executable + '" "' + str(script) + '" %*\r\n').encode())
+        else:
+            program = self.folder / "chrome"
+            program.write_text('#!/bin/sh\nexec "' + sys.executable + '" "' + str(script) + '" "$@"\n', newline="\n")
+            program.chmod(0o755)
+        return program
 
-    def code(self, script):
+    def run_check(self, body):
+        mc.start_check(self.program(body), self.folder / ".check")
+
+    def code(self, body):
         with self.assertRaises(DomainError) as raised:
-            self.run_check(script)
+            self.run_check(body)
         self.assertFalse((self.folder / ".check").exists())
         return raised.exception
 
     def test_a_chrome_that_prints_the_blank_page_passes_and_leaves_no_profile_behind(self):
-        self.run_check('case "$*" in *--headless=new*--user-data-dir=*--dump-dom*) echo "<html><head></head></html>";; *) exit 3;; esac')
+        self.run_check(script("import sys",
+                              "flags = sys.argv[1:]",
+                              "wanted = ('--headless=new' in flags and '--dump-dom' in flags",
+                              "          and any(flag.startswith('--user-data-dir=') for flag in flags))",
+                              "if wanted:",
+                              "    print('<html><head></head></html>')",
+                              "else:",
+                              "    sys.exit(3)"))
         self.assertFalse((self.folder / ".check").exists())
 
     def test_a_missing_system_library_is_named(self):
-        error = self.code('echo "chrome: error while loading shared libraries: libnss3.so: cannot open shared object file" >&2; exit 127')
+        error = self.code(script("import sys",
+                                 "sys.stderr.write('chrome: error while loading shared libraries: libnss3.so: "
+                                 "cannot open shared object file\\n')",
+                                 "sys.exit(127)"))
         self.assertEqual((error.code, error.message), ("chrome_libraries_missing", "Chrome needs the system library libnss3.so"))
 
     def test_a_denied_sandbox_is_reported_as_one(self):
-        error = self.code('echo "[1:1:FATAL:zygote_host_impl_linux.cc:144] No usable sandbox! If you are running on Ubuntu 23.10+" >&2; kill -ABRT $$')
+        error = self.code(script("import os, sys",
+                                 "sys.stderr.write('[1:1:FATAL:zygote_host_impl_linux.cc:144] No usable sandbox! "
+                                 "If you are running on Ubuntu 23.10+\\n')",
+                                 "sys.stderr.flush()",
+                                 "os.abort()"))
         self.assertEqual(error.code, "chrome_sandbox_unavailable")
 
     def test_any_other_failure_carries_its_first_line(self):
-        error = self.code('echo "something else broke" >&2; exit 1')
+        error = self.code(script("import sys", "sys.stderr.write('something else broke\\n')", "sys.exit(1)"))
         self.assertEqual(error.code, "chrome_not_starting")
         self.assertIn("something else broke", error.message)
 
     def test_a_page_without_success_is_not_a_start(self):
-        self.assertEqual(self.code('echo "<html></html>"; exit 1').code, "chrome_not_starting")
+        self.assertEqual(self.code(script("import sys", "print('<html></html>')", "sys.exit(1)")).code,
+                         "chrome_not_starting")
 
     def test_a_chrome_that_hangs_is_stopped_and_reported(self):
+        recorded = self.folder / "pid"
+        body = script("import os, time",
+                      "worker = os.getpid()",
+                      "leader = worker if os.name != 'nt' else os.getppid()",
+                      "open(" + repr(str(recorded)) + ", 'w').write(str(leader) + ' ' + str(worker))",
+                      "time.sleep(60)")
         with mock.patch.object(mc, "CHECK_TIMEOUT", 1):
-            error = self.code('echo $$ > "$PWD/../pid"; sleep 60')
+            error = self.code(body)
         self.assertEqual(error.code, "chrome_not_starting")
         self.assertIn("within 1 seconds", error.message)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int((self.folder / "pid").read_text()), 0)
+        leader, worker = (int(value) for value in recorded.read_text().split())
+        # A gone process is a missing one, and the layer answers that shape on Unix and Windows alike.
+        gone = (ProcessLookupError, FileNotFoundError)
+        with self.assertRaises(gone):
+            processes.identity(leader)
+        if os.name != "nt":
+            # Windows ends the one program the check started, and the job that program was started in holds whatever it
+            # started itself; ending that job is the process work's, so on Windows this test does not claim the helper
+            # that did the work is gone. Everywhere else the wrapper hands its process over, and one program is one
+            # process.
+            with self.assertRaises(gone):
+                processes.identity(worker)
 
     def test_a_program_that_cannot_be_run_is_reported(self):
         with self.assertRaises(DomainError) as raised:
