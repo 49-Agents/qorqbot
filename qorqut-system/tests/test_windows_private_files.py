@@ -163,6 +163,35 @@ class ReplacingALinkToAFolder(WindowsTestCase):
         self.assertTrue(link.is_dir())
         self.assertEqual([entry.name for entry in self.parent.iterdir() if entry.name.startswith(".")], [])
 
+    def describe(self, parent):
+        """Every name in the folder with what it is: a link's target, a folder or a file."""
+        return sorted((entry.name, os.readlink(entry.path) if os.path.islink(entry.path)
+                       else "folder" if entry.is_dir() else "file") for entry in parent.iterdir())
+
+    def test_what_the_handle_rename_leaves_in_the_folder(self):
+        """Kept so the run's log says it: whether ``_rename_link_over`` returns or raises, and what it leaves.
+
+        Run 21: ``replace_link`` left the old link in place and raised nothing, while the test below (whose source is
+        a plain name) passed, so the two source shapes are both reported here."""
+        from qorqut_system import private_files_windows
+        lines = []
+        for label, name in (("a plain name", "fresh"), ("the name replace_link uses", ".current-0123456789abcdef")):
+            parent = Path(tempfile.mkdtemp(dir=self.parent))
+            self.addCleanup(shutil.rmtree, parent, True)
+            for folder in ("build-1", "build-2"):
+                (parent / folder).mkdir()
+            link = parent / "current"
+            private_files.make_link("build-1", link)
+            source = parent / name
+            private_files.make_link("build-2", source)
+            try:
+                private_files_windows._rename_link_over(source, link)
+                outcome = "returned"
+            except OSError as error:
+                outcome = f"raised {type(error).__name__} winerror={getattr(error, 'winerror', None)}: {error}"
+            lines.append(f"{label}: {outcome}; left {self.describe(parent)}")
+        self.fail(" | ".join(lines))
+
     def test_the_rename_through_the_link_handle_replaces_a_link_to_a_folder(self):
         """The atomic form ``replace_link`` tries first; the run's log says whether this system allows it."""
         _first, _second, link = self.builds()
