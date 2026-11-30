@@ -27,8 +27,10 @@ class IndexRuntimeTest(RuntimeCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        # Nothing installed: the example is only the source of the index entry.
+        # Nothing installed: the example is only the source of the index entry. Nothing is built in either: the
+        # built-in treg is an extension in use, which would make the five tools every agent's with no index.
         shutil.rmtree(cls.paths.installed_extensions / EXAMPLE.name)
+        shutil.rmtree(cls.paths.component("app").parent / "extensions" / "treg")
         cls.index = cls.paths.instance_root.parent / "index.json"
         out = cls.paths.instance_root.parent / "release"
         out.mkdir()

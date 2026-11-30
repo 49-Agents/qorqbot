@@ -49,6 +49,10 @@ def shared():
     if not SHARED:
         _Seeded.setUpClass()
         atexit.register(_Seeded.doClassCleanups)
+        # The built-in treg declares a table of its own, so a start would make that table too. These tests are about
+        # the tables of ``tablenote`` alone (what is due, the record's rows, the copies), so the export they start
+        # from has no treg folder; treg's own table is covered by ``test_treg_extension``.
+        shutil.rmtree(_Seeded.paths.component("app").parent / "extensions" / "treg")
         pristine = _Seeded.paths.instance_root.parent / "pristine"
         shutil.copytree(_Seeded.paths.instance_root, pristine, symlinks=True)
         SHARED.update(export=_Seeded.export, paths=_Seeded.paths, created=_Seeded.created, pristine=pristine)
