@@ -147,21 +147,9 @@ class ClaudeDispatchIntegration(unittest.TestCase):
             worker_error = root / 'worker-error.txt'
             # The worker keeps its own traceback in a file: the client closes the worker's error stream, so the stream
             # alone cannot say why the worker stopped.
-            child_code = '''import io,pathlib,sys,traceback
+            child_code = '''import pathlib,sys,traceback
 try:
     import json,urllib.request
-    class Kept(io.TextIOBase):
-        """The client closes the stream it was given, so every line written to it is kept in a file as well."""
-        def __init__(self, stream, path):
-            self.stream, self.path = stream, path
-        def write(self, text):
-            self.stream.write(text)
-            with open(self.path, "a", encoding="utf-8") as kept:
-                kept.write(text)
-            return len(text)
-        def flush(self):
-            self.stream.flush()
-    sys.stderr=Kept(sys.stderr,sys.argv[2])
     def main():
         sys.stdin.read()
         registration=json.loads(pathlib.Path('.qorqut/registration.json').read_text())
@@ -178,17 +166,28 @@ except BaseException:
     raise
 '''
 
-            # The child is a file rather than a `-c` argument: a multi-line -c is re-quoted by a Windows command
-            # line. The stream it writes its errors to stays the pipe its client reads, and the child keeps a copy in a
-            # file of its own, so the reason it stopped survives the client closing the stream.
+            # The child is a file rather than a `-c` argument, which a Windows command line re-quotes. A starter runs
+            # it with its error stream kept in a file: the client closes the stream it is given, so anything the child
+            # says would be lost -- and a failure before the child's own first line writes nothing there either.
+            starter_code = '''import runpy,sys
+stream=open(sys.argv[3],"w",encoding="utf-8",errors="backslashreplace")
+sys.stderr=stream
+sys.argv=sys.argv[1:3]
+try:
+    runpy.run_path(sys.argv[0],run_name="__main__")
+finally:
+    stream.close()
+'''
             worker_path = root / 'worker.py'
             worker_path.write_text(child_code)
+            starter_path = root / 'starter.py'
+            starter_path.write_text(starter_code)
             worker_log = root / 'worker-stderr.txt'
 
             def launch(command, **kwargs):
                 invoked.extend(command)
                 process = processes.start_in_background(
-                    [sys.executable, str(worker_path), conversation, str(worker_log)], **kwargs)
+                    [sys.executable, str(starter_path), str(worker_path), conversation, str(worker_log)], **kwargs)
                 started.append(process)
                 return process
 

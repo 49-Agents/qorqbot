@@ -364,9 +364,11 @@ class CheckTest(Case):
     def test_an_executable_file_stays_executable(self):
         # Windows keeps no execute bit in a file's mode; its stat gives one to a name the system would run, so the
         # executable file there is a .exe in the same place. Both assertions read the bits the bundle's rule reads.
-        suffix = ".exe" if sys.platform == "win32" else ".md"
-        name = "weekly-review" + suffix
-        helper = self.folder / "plugin" / "instructions" / name
+        source = self.folder / "plugin" / "instructions" / "weekly-review.md"
+        name = "weekly-review.exe" if sys.platform == "win32" else source.name
+        helper = source.with_name(name)
+        if helper != source:
+            source.rename(helper)       # the fixture's own file, under the name this system would run
         helper.chmod(0o755)
         first = self.build("first.tar.gz")["path"]
         self.assertEqual(Path(first).read_bytes(), Path(self.build("second.tar.gz")["path"]).read_bytes())
