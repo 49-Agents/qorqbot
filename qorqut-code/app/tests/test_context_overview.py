@@ -184,7 +184,8 @@ class OwnerOnlyTests(unittest.TestCase):
                 self.assertNotEqual(decision.mode, "allow", (agent, scope))
 
     def test_the_handler_refuses_anyone_but_a_human(self):
-        operations = reading_operations.SharedContextOperations(SharedContextReader(Path("/nonexistent/c"), Path("/nonexistent/r")))
+        absent = Path(tempfile.gettempdir()) / "nonexistent"
+        operations = reading_operations.SharedContextOperations(SharedContextReader(absent / "c", absent / "r"))
         with self.assertRaises(DomainError) as refused:
             operations._overview(SimpleNamespace(principal_kind="agent"), {})
         self.assertEqual(refused.exception.code, "forbidden")
