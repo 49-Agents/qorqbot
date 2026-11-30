@@ -141,6 +141,7 @@ def carry_over(instance):
                                       if not (isinstance(item, dict) and item.get('factory') == TREG_FACTORY)]
             # The bytes the launcher's ``save_json`` writes: two-space indent and a closing newline.
             atomic_write(config, (json.dumps(selected, indent=2) + '\n').encode(), mode=mode)
+            private_files.sync_folder(config.parent)
         except (OSError, ValueError, LayerError):
             failed = True
     if os.path.lexists(key_path):
