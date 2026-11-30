@@ -4,10 +4,10 @@ The file goes into the calling agent's own folder, ``<workspace>/exports/<extens
 file viewer already serves it. The answer carries the viewer link, which the agent gives the owner in chat; the owner
 previews and downloads the file there. A file is never replaced: a name that exists is a conflict.
 
-The folder is reached and the file written as ``native_chat.uploads`` writes an owner's upload: one descriptor walk
-from the operations root, every part opened with ``O_NOFOLLOW`` (a symbolic link anywhere on the way is refused), a
-missing folder made with mode 0700, and the file written under a temporary name and linked to its own, so an existing
-file is never overwritten. Constructing an ``ExportFolder`` creates and reads nothing.
+The folder is reached and the file written as ``native_chat.uploads`` writes an owner's upload, through the system
+layer (``qorqut_system.private_files``): one walk from the operations root, a symbolic link anywhere on the way
+refused, a missing folder made with mode 0700, and the file written under a temporary name and linked to its own, so
+an existing file is never overwritten. Constructing an ``ExportFolder`` creates and reads nothing.
 
 Nothing here logs, and no error names a path, an agent or a value: an error raised here carries a fixed message and no
 chained cause, so a traceback cannot show a path either.
@@ -15,13 +15,14 @@ chained cause, so a traceback cannot show a path either.
 
 from __future__ import annotations
 
-import contextlib
 import os
 from pathlib import Path
 import re
 import uuid
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
+from qorqut_system.errors import LayerError
 
 from .composition import locations
 from .extensions import EXTENSION_ID
@@ -31,8 +32,6 @@ from .file_viewer.paths import markdown_link, viewer_url
 # separator, space, ``%``, ``<`` or ``>``.
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}")
 EXPORTS = "exports"
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_TEMPORARY = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
 def _name_refused():
@@ -48,42 +47,37 @@ def _unavailable():
 
 
 def _walk(operations, parts):
-    """Open ``operations`` and then each of ``parts`` below it, one descriptor at a time, making a missing folder with
-    mode 0700. The descriptor of the last folder is returned; a descriptor is never left open on a failure."""
-    descriptor = os.open(operations, _DIRECTORY)
+    """Open ``operations`` and then each of ``parts`` below it, one folder at a time, making a missing folder with
+    mode 0700. The last ``Folder`` is returned; a folder is never left open on a failure."""
+    folder = private_files.open_folder(operations)
     try:
         for part in parts:
-            try:
-                os.mkdir(part, mode=0o700, dir_fd=descriptor)
-            except FileExistsError:
-                pass
-            child = os.open(part, _DIRECTORY, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = child
+            child = private_files.open_child_folder(folder, part, create=True, sync=False)
+            folder.close()
+            folder = child
     except BaseException:
-        os.close(descriptor)
+        folder.close()
         raise
-    return descriptor
+    return folder
 
 
-def _create(descriptor, name, data):
+def _create(folder, name, data):
     """Write ``data`` under a temporary name, sync it and link it to ``name``: an existing file is never overwritten.
     The temporary name is removed in every case."""
     temporary = ".incoming-" + uuid.uuid4().hex
-    fd = os.open(temporary, _TEMPORARY, 0o600, dir_fd=descriptor)
+    fd = private_files.open_entry(folder, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode=0o600)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temporary, name, src_dir_fd=descriptor, dst_dir_fd=descriptor, follow_symlinks=False)
+            private_files.link_entry(folder, temporary, name)
         except FileExistsError:
             raise DomainError("conflict", "An export file of that name already exists") from None
-        os.fsync(descriptor)
+        private_files.sync_folder(folder)
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=descriptor)
+        private_files.remove_entry(folder, temporary, missing_ok=True)
 
 
 class ExportFolder:
@@ -116,13 +110,13 @@ class ExportFolder:
             raise DomainError("forbidden", "Invalid agent workspace")
         path = locations.relative_to_operations(self.paths, Path(workspace, EXPORTS, self.extension_id, name))
         url = viewer_url(path=path)
-        descriptor = None
+        folder = None
         try:
-            descriptor = _walk(operations, (*parts, EXPORTS, self.extension_id))
-            _create(descriptor, name, data)
-        except OSError:
+            folder = _walk(operations, (*parts, EXPORTS, self.extension_id))
+            _create(folder, name, data)
+        except (OSError, LayerError):
             raise _unavailable() from None
         finally:
-            if descriptor is not None:
-                os.close(descriptor)
+            if folder is not None:
+                folder.close()
         return {"name": name, "size": len(data), "path": path, "url": url, "markdown": markdown_link(name, url)}
