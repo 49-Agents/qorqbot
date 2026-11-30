@@ -15,6 +15,7 @@ from unittest import mock
 import yaml
 
 from qorqut import extension_index
+from qorqut_system import private_files
 
 from test_extension_change import Interrupted, builder, generator
 from test_extension_runtime import remove_tree
@@ -98,7 +99,8 @@ class ChangeTablesCase(TablesRuntimeCase):
         saved = SHARED["pristine"].parent / "installed"
         if saved.is_dir():
             remove_tree(self.paths.instance_root)
-            shutil.copytree(saved, self.paths.instance_root, symlinks=True)
+            private_files.make_private_directory(self.paths.instance_root, parents=True)
+            shutil.copytree(saved, self.paths.instance_root, symlinks=True, dirs_exist_ok=True)
             return
         self.stage(self.version("1.0.0"))
         self.assertEqual(self.apply(), {"state": "done", "note": None})
