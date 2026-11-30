@@ -72,8 +72,9 @@ class Permissions(PreparationFixture):
         return projection, claude, codex
 
     def project_rules(self, claude, codex):
-        mine = [rule for rule in claude["allow"] if "/projects/" in rule]
-        return mine, {path: mode for path, mode in codex.items() if "/projects/" in path}
+        below_projects = os.sep + "projects" + os.sep          # a path is spelled with this system's separator
+        mine = [rule for rule in claude["allow"] if below_projects in rule]
+        return mine, {path: mode for path, mode in codex.items() if below_projects in path}
 
     def test_a_missing_code_folder_grants_nothing(self):
         projection, claude, codex = self.prepared()
@@ -99,7 +100,8 @@ class Permissions(PreparationFixture):
             if code:
                 (self.folder / "code").mkdir(parents=True)
             _, _, codex = self.prepared()
-            self.assertEqual({path: mode for path, mode in codex.items() if mode == "read" and "/projects/" in path},
+            below_projects = os.sep + "projects" + os.sep
+            self.assertEqual({path: mode for path, mode in codex.items() if mode == "read" and below_projects in path},
                              {str(self.folder / name): "read" for name in ("CLAUDE.md", "context", "tasks", "log")})
             self.assertNotIn(str(self.folder), codex)
 
