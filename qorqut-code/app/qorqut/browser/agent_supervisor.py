@@ -148,6 +148,10 @@ def short_temporary(state: Path) -> Path:
         directory.mkdir(mode=0o700)
     except FileExistsError:
         pass
+    else:
+        # 0700 is private by itself on Unix; Windows keeps an access list, and a folder made under the shared temporary
+        # directory inherits that directory's rules, so the rules are set here or the check below refuses our own folder.
+        _private_files.set_private(directory, mode=0o700)
     info = _private_files.stat_folder(directory)
     if not stat.S_ISDIR(info.st_mode) or not _private_files.is_private_and_mine(info) or not socket_fits(directory):
         raise RuntimeError("temporary_directory_unsafe")
