@@ -4,6 +4,7 @@ import asyncio
 from contextlib import closing
 import json
 import logging
+import traceback
 from pathlib import Path
 import sqlite3
 import stat
@@ -123,20 +124,35 @@ class Base(unittest.TestCase):
         self.addCleanup(self.setup.stop, 1)
 
     def wait_finished(self):
-        """Wait for the setup's marker to be gone, and say which step failed when it does not go."""
-        records = []
+        """Wait for the setup's marker to be gone, and say which step failed when it does not go.
+
+        The retry line keeps only the failure's code, and an ``AttributeError`` has none, so the finishing step is
+        wrapped for the wait and the last traceback is put in the message."""
+        records, problems = [], []
         handler = logging.Handler()
         handler.emit = records.append
         root = logging.getLogger()
         level = root.level
         root.setLevel(logging.INFO)      # the retry line is an INFO record, which the default level drops
         root.addHandler(handler)
+        original = type(self.setup).finish
+
+        def finish(inner):
+            try:
+                return original(inner)
+            except Exception:
+                problems.append(traceback.format_exc())
+                raise
+
+        type(self.setup).finish = finish
         try:
             wait_until(lambda: not binding.setup_marker_path(self.root).exists(), 30.0)   # a Windows runner flushes slowly
         except AssertionError:
             self.fail("the setup did not finish: " + json.dumps(self.setup.status())
-                      + ". Retries said: " + " | ".join(record.getMessage() for record in records[-6:]))
+                      + ". Retries said: " + " | ".join(record.getMessage() for record in records[-6:])
+                      + ". Last failure: " + (problems[-1] if problems else "none recorded"))
         finally:
+            type(self.setup).finish = original
             root.removeHandler(handler)
             root.setLevel(level)
 
