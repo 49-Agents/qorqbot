@@ -50,6 +50,7 @@ class Executable(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, True)
+        private_files.make_private_directory(self.root)   # a private file is written in a private folder
 
     def test_a_file_the_layer_made_runnable_is_one(self):
         path = private_files.write_private_file(self.root, "program", b"#!/bin/sh\n")
