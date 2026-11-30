@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -20,7 +21,7 @@ from qorqut.instance_paths import InstancePaths
 from qorqut.managed_runtime import mode as runtime_mode, options as launch_options
 from qorqut.migration import managed_cutover as cutover
 from qorqut_operations.contracts import DomainError
-from qorqut_system import processes
+from qorqut_system import private_files, processes
 
 CONV_A = '11111111-1111-4111-8111-111111111111'
 CONV_B = '22222222-2222-4222-8222-222222222222'
@@ -164,7 +165,7 @@ class Installation(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(os.path.realpath(self.directory.name)) / 'instance'
-        (self.root / 'operations/.runtime').mkdir(parents=True)
+        private_files.make_private_directory(self.root / 'operations/.runtime', parents=True)
         self.paths = InstancePaths(self.root, {})
         self.cfg = Path(self.directory.name) / 'claude-home'
         (self.cfg / 'sessions').mkdir(parents=True)
@@ -375,7 +376,8 @@ class Apply(Installation):
         self.assertEqual(launch_options.read(self.paths, 'agent-b').public(), {'client': 'codex', 'model': 'gpt-5.6-luna', 'effort': 'high'})
         self.assertEqual(launch_options.read(self.paths, 'agent-c').public(), {'client': 'claude', 'model': None, 'effort': None})
         opts = launch_options.options_file(self.paths, 'agent-a')
-        self.assertEqual(opts.stat().st_mode & 0o777, 0o600)
+        if sys.platform != "win32":      # a Windows file keeps its readers in an access list, not in a mode
+            self.assertEqual(opts.stat().st_mode & 0o777, 0o600)
         self.assertEqual([sig for _, sig in self.machine.signals], [signal.SIGTERM] * 3)         # nothing harsher
         self.assertEqual({pid for pid, _ in self.machine.signals}, {501, 511, 521})
         self.assertEqual(list(self.server.sessions), [owner])                                     # the owner's own shell session stays
@@ -698,7 +700,9 @@ class LeftoverProcesses(Installation):
         self.live('agent-b', 'codex')
         state = self.survey()
         self.assertEqual([(item['pid'], item['role']) for item in state['shared_processes']], [(700, 'server'), (701, 'update-loop')])
-        self.assertEqual(state['shared_processes'][0]['codex_home'], '/home/u/.codex')
+        # The reported folder is the path as this system spells it: Windows writes a rooted path without a drive.
+        self.assertEqual(state['shared_processes'][0]['codex_home'],
+                         '/home/u/.codex' if sys.platform != 'win32' else str(Path('/home/u/.codex')))
         text = cutover.render_inspect(state)
         self.assertIn('Codex background server running: pid 700 (server), pid 701 (update-loop)', text)
         self.assertIn('can be left running', text)
