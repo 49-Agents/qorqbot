@@ -1,9 +1,10 @@
 """Process observations and control on Windows.
 
 A process is started detached and without a console window, inside a job object the layer keeps for it, so stopping the
-job stops everything the process started; a process asked to outlive its caller is started without that job, which is
-how a session host lives on after the server that started it. Identity is the creation time joined with the boot time,
-as on the other systems, so a reused process id is never mistaken for the process that held it.
+job stops everything the process started; the job is named after the process's identity, so a stop that has only the
+process id can find it again. A process asked to outlive its caller is started without that job, which is how a session
+host lives on after the server that started it. Identity is the creation time joined with the boot time, as on the
+other systems, so a reused process id is never mistaken for the process that held it.
 
 A process keeps its command line, its current folder, its environment and its owner in a structure of its own, which
 this reads through the system's own process interface. Only the 64-bit layout is read (the releases of this step are
@@ -41,6 +42,8 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+JOB_OBJECT_QUERY = 0x0004
+JOB_OBJECT_TERMINATE = 0x0008
 TH32CS_SNAPPROCESS = 0x00000002
 ERROR_ACCESS_DENIED = 5
 ERROR_INVALID_PARAMETER = 87
@@ -131,6 +134,10 @@ kernel32.SetInformationJobObject.restype = wintypes.BOOL
 kernel32.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
 kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
 kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+kernel32.OpenJobObjectW.restype = wintypes.HANDLE
+kernel32.OpenJobObjectW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+kernel32.IsProcessInJob.restype = wintypes.BOOL
+kernel32.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
 kernel32.TerminateJobObject.restype = wintypes.BOOL
 kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
 kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
@@ -184,8 +191,19 @@ def _process_table():
         kernel32.CloseHandle(snapshot)
 
 
-def _create_job():
-    job = kernel32.CreateJobObjectW(None, None)
+def _job_name(pid):
+    """The name of the job of one process: its identity, so a reused process id can never name another process's job.
+
+    The name is in the ``Local`` namespace, this login session's own. Every program the layer starts is started by a
+    process that is itself in that session -- the server starts the host, the host starts the agent's programs -- so
+    the whole family of a server is in one session and one namespace.
+    """
+    return "Local\\qorqut-" + identity(int(pid))
+
+
+def _create_job(name):
+    """Create the job of that name, with the limit that ends everything it holds when its last handle closes."""
+    job = kernel32.CreateJobObjectW(None, name)
     if not job:
         raise _last_error("A job object for the new process cannot be created")
     limits = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
@@ -199,15 +217,29 @@ def _create_job():
 
 
 def _assign_job(pid):
-    job = _create_job()
+    """Put a new program in the job named after its identity; None when it ended before that could be done.
+
+    A program that ends before its job exists is a start whose program has ended, as on Unix: the caller sees a start
+    and then finds it ended, so this reports no job instead of failing the start.
+    """
+    try:
+        job = _create_job(_job_name(pid))
+    except ProcessLookupError:
+        return None
     access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
     handle = kernel32.OpenProcess(access, False, int(pid))
     if not handle:
-        error = _last_error("The new process cannot be opened for its job object")
+        number = ctypes.get_last_error()
         kernel32.CloseHandle(job)
-        raise error
+        if number == ERROR_INVALID_PARAMETER:
+            return None
+        raise _last_error("The new process cannot be opened for its job object")
     try:
         if not kernel32.AssignProcessToJobObject(job, handle):
+            number = ctypes.get_last_error()
+            kernel32.CloseHandle(job)
+            if number == ERROR_INVALID_PARAMETER:
+                return None
             raise _last_error("The new process cannot be placed in its job object")
     finally:
         kernel32.CloseHandle(handle)
@@ -917,9 +949,46 @@ def kill_process(process, *, group=True):
         pass
 
 
+def _end_named_job(pid):
+    """End the job named after this process, when one exists and holds it; False when there is none to end.
+
+    The process's identity is read first, so the name is the one a live process of that identity has, and a reused
+    process id names nothing: its job would carry a different identity. The job is then opened by that name, and the
+    process is checked to be in it before anything ends, so a name that exists for another reason ends nothing.
+    """
+    try:
+        name = _job_name(pid)
+        handle = _open_process(int(pid))
+    except OSError:
+        return False
+    job = kernel32.OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, False, name)
+    if not job:
+        kernel32.CloseHandle(handle)
+        return False
+    try:
+        member = wintypes.BOOL()
+        if not kernel32.IsProcessInJob(handle, job, ctypes.byref(member)):
+            raise _last_error("Whether the process is in its job object cannot be read")
+        if not member:
+            return False
+        if not kernel32.TerminateJobObject(job, 1):
+            raise _last_error("The job object of the process cannot be ended")
+        return True
+    finally:
+        kernel32.CloseHandle(job)
+        kernel32.CloseHandle(handle)
+
+
 def terminate_process_group(pid):
-    """End the process ``pid`` stands for. Windows has no gentle signal and no group signal, so this first version
-    ends that one process; a process this layer started is stopped through its job object instead."""
+    """End the process ``pid`` stands for, and everything in its job when this layer gave it one.
+
+    Windows has no gentle signal and no signal that reaches a group: what a Unix process group is here is the job
+    object the layer starts a program in, named after that program's identity, so a caller that has only the process
+    id reads its identity through this layer, opens the job of that name and ends it once it has checked that the
+    process is in it. Where no such job exists -- a process this layer did not start -- this ends that one process.
+    """
+    if _end_named_job(pid):
+        return
     try:
         os.kill(int(pid), signal.SIGTERM)
     except OSError:
