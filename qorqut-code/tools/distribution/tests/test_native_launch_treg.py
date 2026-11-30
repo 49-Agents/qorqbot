@@ -182,7 +182,7 @@ class NoTregWheelTests(unittest.TestCase):
 
     def test_a_preparation_builds_no_treg_wheel_and_carries_the_folder(self):
         preparer = load_prepare_local().Preparer(Path('/no-such-export'), Path('/no-such-output'), False, False,
-                                                 google_calendar=True, openrouter=True)
+                                                 google=True, openrouter=True)
         names = {name for name, _ in preparer.wheel_sources()}
         self.assertNotIn('qorqut-treg', names)
         repository = Path(__file__).resolve().parents[4]

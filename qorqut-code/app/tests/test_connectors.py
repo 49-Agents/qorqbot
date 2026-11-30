@@ -74,7 +74,7 @@ class ConnectorsTest(unittest.TestCase):
         # Its card comes from its manifest (``qorqut.extension_connections``); the selection names no treg any more.
         ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
         self.assertNotIn("treg", ids)
-        self.assertEqual(connectors.HAND_WRITTEN, {"openrouter", "whatsapp"})
+        self.assertEqual(connectors.HAND_WRITTEN, {"openrouter", "whatsapp", "google", "slack"})
 
     def test_openrouter_follows_its_extension(self):
         openrouter = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
