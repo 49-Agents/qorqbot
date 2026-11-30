@@ -60,6 +60,10 @@ _GENERIC_ALL = 0x10000000
 _MAXIMUM_ALLOWED = 0x02000000
 _READ_CONTROL = 0x00020000
 _FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_BASIC_INFO = 0                      # the information class of FILE_BASIC_INFO
+_FILE_BASIC_INFO_RECORD = 36              # four 64-bit times and the attributes
+_FILE_BASIC_INFO_LENGTH = 40              # ... laid out with the attributes padded to eight bytes
+_FILETIME_EPOCH = 116444736000000000      # 1601-01-01 in the 100-nanosecond steps a file time counts in
 _FILE_WRITE_DATA = 0x00000002
 _FILE_APPEND_DATA = 0x00000004
 _FILE_WRITE_EA = 0x00000010
@@ -196,6 +200,9 @@ def _api():
     kernel32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
     kernel32.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION))
     kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.GetFileInformationByHandleEx.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                      wintypes.DWORD)
+    kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
     kernel32.OpenFileById.argtypes = (wintypes.HANDLE, ctypes.POINTER(_FILE_ID_DESCRIPTOR), wintypes.DWORD,
                                       wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
     kernel32.OpenFileById.restype = wintypes.HANDLE
@@ -841,6 +848,40 @@ def walk_entries(folder):
 
 
 @_takes_a_folder
+def changed_at(target, name=None):
+    """When the file's own metadata last changed, in nanoseconds since the epoch.
+
+    ``st_ctime`` is the creation time on this system; the change time is in the file's own record, which is read through
+    the file's handle. ``target`` is an open file descriptor, a path, or a folder; with ``name`` it is that entry inside
+    the folder."""
+    if name is not None:
+        path = _folder_path(target, name)
+        handle = _open_handle(path, access=_FILE_READ_ATTRIBUTES, disposition=_OPEN_EXISTING)
+        try:
+            return _change_time(handle, path)
+        finally:
+            _close(handle)
+    if isinstance(target, int):
+        return _change_time(_handle_for(target), "a file")
+    path = _folder_path(target)
+    handle = _open_handle(path, access=_FILE_READ_ATTRIBUTES, disposition=_OPEN_EXISTING)
+    try:
+        return _change_time(handle, path)
+    finally:
+        _close(handle)
+
+
+def _change_time(handle, path):
+    """The change time of the file behind a handle, in nanoseconds since the epoch."""
+    kernel32, _ = _api()
+    record = ctypes.create_string_buffer(_FILE_BASIC_INFO_LENGTH)
+    if not kernel32.GetFileInformationByHandleEx(handle, _FILE_BASIC_INFO, record, _FILE_BASIC_INFO_LENGTH):
+        raise _error(path)
+    _creation, _access, _write, changed, _attributes = struct.unpack(
+        "<4qI", record.raw[:_FILE_BASIC_INFO_RECORD])
+    return (changed - _FILETIME_EPOCH) * 100
+
+
 def stat_entry(folder, name):
     """The identity of ``name`` inside the open folder, without following a final link."""
     name = _checked_name(name)

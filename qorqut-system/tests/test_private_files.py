@@ -43,6 +43,41 @@ class SyncTree(unittest.TestCase):
             private_files.sync_tree(self.root / "missing")
 
 
+class ChangeTime(unittest.TestCase):
+    """The fact a cache uses to tell the old bytes from the new ones."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_it_moves_when_a_file_is_rewritten_with_its_old_time_put_back(self):
+        path = self.root / "file"
+        path.write_bytes(b"first")
+        before = os.stat(path)
+        first = private_files.changed_at(path)
+        self.assertIsInstance(first, int)
+        path.write_bytes(b"other")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = os.stat(path)
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        if after.st_ctime_ns == before.st_ctime_ns and os.name != "nt":
+            self.skipTest("this file system does not record a change time")     # the Windows half states its own
+        self.assertNotEqual(private_files.changed_at(path), first)
+
+    def test_a_missing_file_is_refused(self):
+        with self.assertRaises(FileNotFoundError):
+            private_files.changed_at(self.root / "missing")
+
+    def test_it_answers_the_stat_where_the_stat_holds_the_change_time(self):
+        path = self.root / "file"
+        path.write_bytes(b"first")
+        if os.name == "nt":
+            # The creation time, which a rewrite leaves where it was: the operation answers something else.
+            self.assertNotEqual(private_files.changed_at(path), os.stat(path).st_ctime_ns)
+        else:
+            self.assertEqual(private_files.changed_at(path), os.stat(path).st_ctime_ns)
+
+
 class PrivateFiles(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())

@@ -221,6 +221,29 @@ class ReplacingALinkToAFolder(WindowsTestCase):
         self.assertEqual([path.name for path in self.parent.iterdir() if path.name.startswith(".")], [])
 
 
+class ChangeTime(WindowsTestCase):
+    """``st_ctime`` is the creation time here, so the change time is read through the file's own handle."""
+
+    def test_the_creation_time_stays_and_the_change_time_moves(self):
+        path = self.parent / "file"
+        path.write_bytes(b"first")
+        before = os.stat(path)
+        first = private_files.changed_at(path)
+        path.write_bytes(b"other")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(os.stat(path).st_ctime_ns, before.st_ctime_ns)   # the creation time, unchanged
+        self.assertNotEqual(private_files.changed_at(path), first)        # the change time, moved
+
+    def test_the_change_time_of_an_entry_and_of_an_open_file_agree(self):
+        path = self.parent / "file"
+        path.write_bytes(b"first")
+        descriptor = private_files.open_read(self.parent, "file")
+        try:
+            self.assertEqual(private_files.changed_at(self.parent, "file"), private_files.changed_at(descriptor))
+        finally:
+            os.close(descriptor)
+
+
 class AFileAnotherProgramHolds(WindowsTestCase):
     """Another program may hold a file open for a moment while it is replaced or removed."""
 

@@ -104,6 +104,19 @@ def walk_entries(folder):
             yield entry.name
 
 
+def changed_at(target, name=None):
+    """When the file's own metadata last changed, in nanoseconds since the epoch.
+
+    ``st_ctime`` is that time on this system. ``target`` is an open file descriptor, a path, or a folder; with ``name``
+    it is that entry inside the folder."""
+    if name is not None:
+        path, directory = _relative(target, name)
+        return os.stat(path, dir_fd=directory, follow_symlinks=False).st_ctime_ns
+    if isinstance(target, (str, os.PathLike)):
+        return os.stat(target, follow_symlinks=False).st_ctime_ns
+    return os.fstat(_descriptor(target)).st_ctime_ns
+
+
 def stat_entry(folder, name):
     """The identity of ``name`` inside the open folder, without following a final link."""
     path, directory = _relative(folder, name)
