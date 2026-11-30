@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +24,11 @@ import tarfile
 import time
 import urllib.request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import fcntl
+except ImportError:             # Windows has no fcntl; the launcher's locking stays a Unix operation in this step
+    fcntl = None
 
 
 def read_json(path):
