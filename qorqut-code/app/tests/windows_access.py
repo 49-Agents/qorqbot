@@ -1,0 +1,92 @@
+"""A file's access list for the Windows tests: one other account named on it, and this user still in control.
+
+A test that breaks a file's privacy on Unix does it with a mode (`chmod`). Windows keeps no mode bits, and the same
+statement is a line in the file's access list, which is what this writes. Only the tests use it: the product writes
+access lists through the system layer alone.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import sys
+
+WINDOWS = sys.platform == "win32"
+
+DACL_SECURITY_INFORMATION = 0x00000004
+SDDL_REVISION_1 = 1
+EVERYONE_SID = "S-1-1-0"
+TOKEN_QUERY = 0x0008
+TOKEN_USER_CLASS = 1
+MAX_TOKEN_USER_BYTES = 1024
+
+
+def _advapi32():
+    api = ctypes.WinDLL("advapi32", use_last_error=True)
+    api.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG))
+    api.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    api.SetFileSecurityW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p)
+    api.SetFileSecurityW.restype = wintypes.BOOL
+    api.ConvertSidToStringSidW.argtypes = (ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR))
+    api.ConvertSidToStringSidW.restype = wintypes.BOOL
+    api.OpenProcessToken.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE))
+    api.OpenProcessToken.restype = wintypes.BOOL
+    api.GetTokenInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.DWORD))
+    api.GetTokenInformation.restype = wintypes.BOOL
+    return api
+
+
+def _kernel32():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    return kernel32
+
+
+def user_sid():
+    """The security identifier of the account this process runs as."""
+    api, kernel32 = _advapi32(), _kernel32()
+    token = wintypes.HANDLE()
+    if not api.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD(0)
+        api.GetTokenInformation(token, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(max(needed.value, MAX_TOKEN_USER_BYTES))
+        if not api.GetTokenInformation(token, TOKEN_USER_CLASS, buffer, len(buffer), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # The token's user is a SID and its length, and the SID is the first thing in the answer.
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p)).value
+    finally:
+        kernel32.CloseHandle(token)
+    text = wintypes.LPWSTR()
+    if not api.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return text.value
+    finally:
+        kernel32.LocalFree(text)
+
+
+def let_everyone_read(path):
+    """Let every account read ``path``, with this user keeping full control as the owner of a 0755 folder does.
+
+    The list is protected, so the rules above it do not reach the file. It is what a mode of 0644 or 0755 means on
+    Unix, and it is enough to make a private file or folder not private on Windows.
+    """
+    api, kernel32 = _advapi32(), _kernel32()
+    sddl = "D:P(A;;FA;;;" + user_sid() + ")(A;;GR;;;" + EVERYONE_SID + ")"
+    descriptor = ctypes.c_void_p()
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1,
+                                                                    ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not api.SetFileSecurityW(str(path), DACL_SECURITY_INFORMATION, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel32.LocalFree(descriptor)

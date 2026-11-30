@@ -1,5 +1,9 @@
 """One private folder per extension: nothing on disk until the first write, owner-only modes, an atomic replace that
-keeps one file, plain names only, symlinks refused, and no path or value in an error."""
+keeps one file, plain names only, symlinks refused, and no path or value in an error.
+
+"Owner-only" is a mode on Unix and a protected access list naming only this user on Windows, so the tests that ask
+for it give it the answer of the system they run on.
+"""
 import os
 from pathlib import Path
 import stat
@@ -11,6 +15,9 @@ from unittest import mock
 
 from qorqut.extension_private import MAX_BYTES, PrivateFolder
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
+
+import windows_access
 
 SECRET = b"canary-secret-7f3a9c"
 
@@ -39,11 +46,32 @@ class PrivateFolderTest(unittest.TestCase):
         self.folder.remove("setup.json")
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def owner_only(self, path):
+        """Whether ``path`` is this user's alone, in the way this system keeps that.
+
+        A mode of 0700 or 0600 on Unix; on Windows, where no mode is kept, the protected access list naming only this
+        user, the system account and the administrators, which the layer reads for a folder it opens.
+        """
+        path = Path(path)
+        if os.name != "nt":
+            return mode(path) == (0o700 if path.is_dir() else 0o600)
+        parent = private_files.open_folder(path.parent)
+        try:
+            if not path.is_dir():
+                return private_files.is_private_and_mine(private_files.stat_entry(parent, path.name))
+            child = private_files.open_child_folder(parent, path.name)
+            try:
+                return private_files.is_private_and_mine(private_files.stat_folder(child))
+            finally:
+                child.close()
+        finally:
+            parent.close()
+
     def test_write_makes_owner_only_folders_and_file(self):
         self.folder.write("setup.json", SECRET)
-        for directory in (self.root / "private", self.root / "private" / "extensions", self.folder.path):
-            self.assertEqual(mode(directory), 0o700)
-        self.assertEqual(mode(self.folder.path / "setup.json"), 0o600)
+        for path in (self.root / "private", self.root / "private" / "extensions", self.folder.path,
+                     self.folder.path / "setup.json"):
+            self.assertTrue(self.owner_only(path), path)
         self.assertTrue(self.folder.exists("setup.json"))
         self.assertEqual(self.folder.read("setup.json"), SECRET)
 
@@ -52,7 +80,7 @@ class PrivateFolderTest(unittest.TestCase):
         self.folder.write("setup.json", b"second")
         self.assertEqual(self.folder.read("setup.json"), b"second")
         self.assertEqual(os.listdir(self.folder.path), ["setup.json"])
-        self.assertEqual(mode(self.folder.path / "setup.json"), 0o600)
+        self.assertTrue(self.owner_only(self.folder.path / "setup.json"))
 
     def test_failed_replace_leaves_no_temporary_file_and_no_path(self):
         self.folder.write("setup.json", b"first")
@@ -146,12 +174,20 @@ class PrivateFolderTest(unittest.TestCase):
 
     def test_open_folder_or_file_is_refused(self):
         self.folder.write("setup.json", SECRET)
-        os.chmod(self.folder.path / "setup.json", 0o644)
+        # A mode a Unix user can read, and its Windows meaning: an access list naming every account.
+        if os.name == "nt":
+            windows_access.let_everyone_read(self.folder.path / "setup.json")
+        else:
+            os.chmod(self.folder.path / "setup.json", 0o644)
         with self.assertRaises(DomainError) as caught:
             self.folder.read("setup.json")
         self.assertQuiet(caught.exception)
-        os.chmod(self.folder.path / "setup.json", 0o600)
-        os.chmod(self.folder.path, 0o755)
+        if os.name == "nt":
+            private_files.set_private(self.folder.path / "setup.json")
+            windows_access.let_everyone_read(self.folder.path)
+        else:
+            os.chmod(self.folder.path / "setup.json", 0o600)
+            os.chmod(self.folder.path, 0o755)
         with self.assertRaises(DomainError):
             self.folder.read("setup.json")
 
@@ -161,7 +197,7 @@ class PrivateFolderTest(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [])
         data = self.folder.folder("data", create=True)
         self.assertEqual(data, self.folder.path / "data")
-        self.assertEqual(mode(data), 0o700)
+        self.assertTrue(self.owner_only(data))
         self.assertEqual(self.folder.folder("data"), data)
         with self.assertRaises(DomainError):
             self.folder.remove("data")
