@@ -21,7 +21,7 @@ from qorqut_agentic.store import Store
 from qorqut_operations.contracts import DomainError
 from qorqut import source_snapshot
 from qorqut.private_files import fsync_directory, read_private_file, require_private_directory
-from qorqut_system import private_files
+from qorqut_system import private_files, programs
 from .layout_inspection import read_legacy_tree
 from .support import canonical, digest
 from .upgrade import (MAX_RECORD, _unique, _write_private_temp, history_directory,
@@ -210,7 +210,7 @@ def _read_index(root, expected):
 
 
 def _git(root, args, *, limit=MAX_CAPTURE_BYTES):
-    env = {'PATH': os.defpath, 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
+    env = {'PATH': programs.system_path(), 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_CONFIG_GLOBAL': '/dev/null', 'LC_ALL': 'C', 'GIT_NO_REPLACE_OBJECTS': '1'}
     from qorqut.native_paths import environment, executable
     env = environment(env)

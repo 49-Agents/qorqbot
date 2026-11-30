@@ -10,10 +10,8 @@ from contextlib import contextmanager
 import base64
 from importlib import metadata, resources
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 
 from qorqut_agentic import AgenticLayer
 from qorqut_operations.contracts import DomainError
@@ -134,8 +132,9 @@ def prepare_installation(export_root, selected_extensions):
         if not {"agentic.yaml", "SKILL.md"} <= preferences.keys():
             raise _failure("Missing required user preferences defaults")
         from qorqut import native_paths
+        from qorqut_system import programs
         git = (native_paths.executable("git") if native_paths.root()
-               else native_paths.shipped("git") or shutil.which("git", path=os.defpath))
+               else native_paths.shipped("git") or programs.find("git"))
         if git is None:
             raise _failure("Git is required for agentic initialization")
         return {"inventory": inventory, "plan": plan, "seed": seed, "overseer_seed": overseer, "git": git,

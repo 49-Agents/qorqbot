@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
+from qorqut_system import programs
+
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -223,7 +225,7 @@ class _Restic:
         try:
             completed = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        text=True, encoding="utf-8", errors="replace", check=False,
-                                       env={"PATH": os.defpath, "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
+                                       env={"PATH": programs.system_path(), "RESTIC_CACHE_DIR": str(cache)}, timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired:
             raise DomainError("backup_incomplete", "Encrypted recovery repository command timed out", retryable=True) from None
         except OSError as exc:
@@ -239,7 +241,7 @@ class _Restic:
         try:
             completed = subprocess.run([str(self.binary.executable), "version"], stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
-                                       errors="replace", check=False, env={"PATH": os.defpath}, timeout=self.timeout_seconds)
+                                       errors="replace", check=False, env={"PATH": programs.system_path()}, timeout=self.timeout_seconds)
         except subprocess.TimeoutExpired as exc:
             raise DomainError("invalid_configuration", "Pinned restic version check timed out") from exc
         except OSError as exc:

@@ -1,4 +1,5 @@
-"""Launchers for our programs on Linux and macOS: today's generated ``#!/bin/sh`` scripts and POSIX quoting.
+"""Launchers for our programs on Linux and macOS, the folders this system keeps its own programs in, and today's
+generated ``#!/bin/sh`` scripts and POSIX quoting.
 
 The lines are today's: ``'#!/bin/sh\\nexec ' + shlex.join(parts) + '\\n'`` for a prepared helper, the same with
 ``' "$@"'`` for one that passes an agent's arguments on, the comment line and pre-quoted words of the launchers in a
@@ -11,6 +12,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shlex
+import shutil
 
 SHELL = "/bin/sh"
 LAUNCHER_MODE = 0o755
@@ -93,3 +95,12 @@ def client_command(program, arguments=(), *, launcher=None) -> list:
     if launcher is None:
         raise ValueError("A client on this system is given a launcher file")
     return launcher_command(launcher)
+
+def system_path() -> str:
+    """The folders this system keeps its own programs in: the value every caller passes today."""
+    return os.defpath
+
+
+def find(name):
+    """A program of that name in those folders, or None: the ``which`` call every caller makes today."""
+    return shutil.which(str(name), path=os.defpath)

@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from qorqut_system import programs
 
@@ -123,9 +124,83 @@ class ClientCommand(unittest.TestCase):
 class Loading(unittest.TestCase):
     def test_the_module_names_its_operations(self):
         self.assertEqual(sorted(programs.__all__), sorted([
-            "HOOK_CLIENTS", "client_command", "command", "headers_launcher", "helper_command", "hook_command",
-            "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "write_launcher"]))
+            "HOOK_CLIENTS", "client_command", "command", "find", "headers_launcher", "helper_command", "hook_command",
+            "launcher_command", "launcher_text", "mode_launcher", "powershell_command", "quote", "system_path",
+            "write_launcher"]))
         self.assertEqual(programs.HOOK_CLIENTS, ("claude-code", "codex"))
+
+
+class SystemPrograms(unittest.TestCase):
+    def test_the_system_folders_are_the_systems_own(self):
+        if sys.platform == "win32":
+            self.assertNotEqual(programs.system_path(), os.defpath)
+            self.assertIn("\\System32", programs.system_path())
+        else:
+            self.assertEqual(programs.system_path(), os.defpath)
+
+    def test_a_program_in_those_folders_is_found(self):
+        if sys.platform == "win32":
+            self.skipTest("this test names a program of the Unix systems")
+        found = programs.find("git")
+        self.assertTrue(found.startswith("/"), found)
+        self.assertEqual(Path(found).name, "git")
+        self.assertIsNone(programs.find("no-program-has-this-name"))
+
+
+@unittest.skipUnless(sys.platform == "win32", "the system folders of Windows")
+class WindowsSystemPrograms(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.system, self.windows = self.base / "system", self.base / "windows"
+        self.system.mkdir()
+        self.windows.mkdir()
+
+    def program(self, folder, name):
+        path = Path(folder) / name
+        path.write_bytes(b"MZ")
+        return path
+
+    def folders(self, machine_path=""):
+        """This test's folders in the place of the system's own, and that machine ``Path``."""
+        from qorqut_system import programs_windows
+        self.enterContext(mock.patch.object(programs_windows, "_system_folder", return_value=str(self.system)))
+        self.enterContext(mock.patch.object(programs_windows, "_windows_folder", return_value=str(self.windows)))
+        self.enterContext(mock.patch.object(programs_windows, "_machine_path", return_value=machine_path))
+
+    def test_a_planted_program_in_the_current_folder_is_not_the_one_found(self):
+        planted = self.program(self.base, "git.exe")
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(self.base)
+        self.assertNotEqual(str(planted), programs.find("git"))
+        self.folders()
+        self.assertIsNone(programs.find("git"))
+
+    def test_a_relative_machine_path_entry_is_dropped(self):
+        import winreg
+        other = self.base / "own"
+        other.mkdir()
+        self.program(other, "git.exe")
+        from qorqut_system import programs_windows
+
+        def registry(name):
+            if name == "Path":
+                return ("relative\\bin" + os.pathsep + str(other), winreg.REG_SZ)
+            raise OSError("the machine records no such value")
+
+        self.enterContext(mock.patch.object(programs_windows, "_system_folder", return_value=str(self.system)))
+        self.enterContext(mock.patch.object(programs_windows, "_windows_folder", return_value=str(self.windows)))
+        self.enterContext(mock.patch.object(programs_windows, "_registry", side_effect=registry))
+        self.assertEqual([str(self.system), str(self.windows), str(other)], programs.system_path().split(os.pathsep))
+        self.assertEqual(str(other / "git.exe"), programs.find("git"))
+
+    def test_only_a_windows_program_file_is_accepted(self):
+        self.folders()
+        self.program(self.system, "git.cmd")
+        self.assertIsNone(programs.find("git"))
+        self.program(self.system, "git.exe")
+        self.assertEqual(str(self.system / "git.exe"), programs.find("git"))
 
 
 if __name__ == "__main__":

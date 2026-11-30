@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from qorqut.posix_files import immutable_database_uri
-from qorqut_system import private_files
+from qorqut_system import private_files, programs
 
 import sqlite3
 
@@ -461,7 +461,7 @@ def inspect_git(root, *, entire_worktree=False):
                 hasher.update(chunk)
             result['index_sha256'] = hasher.hexdigest()
             before = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            env = {'PATH': os.defpath, 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
+            env = {'PATH': programs.system_path(), 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
                    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null',
                    'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0',
                    'GIT_ATTR_NOSYSTEM': '1', 'LC_ALL': 'C'}

@@ -1,4 +1,5 @@
-"""Launchers for our programs on Windows, and the command a client is given instead of a launcher file.
+"""Launchers for our programs on Windows, the folders this system keeps its own programs in, and the command a client
+is given instead of a launcher file.
 
 A first version, not shipped and not hardened. The launcher file keeps the same name and the same ``#!/bin/sh`` text as
 on Linux and macOS, because the package ships Git Bash and a Claude Code session there runs with the PowerShell tool
@@ -10,8 +11,11 @@ PowerShell tool turned on, where a command that starts with a quoted path is a s
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
+import re
 import shlex
 
 from . import private_files
@@ -98,3 +102,103 @@ def client_command(program, arguments=(), *, launcher=None) -> list:
     ``launcher`` is accepted and unused: a client on Windows is registered with the package's own Python and a module, so
     no launcher file stands between the client and the program."""
     return [str(program), *[str(argument) for argument in arguments]]
+
+# The machine's own environment key: the values an installer writes, which only an administrator may change.
+_SESSION_MANAGER = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+_VARIABLE = re.compile(r"%([^%]+)%")
+
+
+def system_path() -> str:
+    """The folders this system keeps its own programs in, without this process's PATH.
+
+    The system folder and the Windows folder come from Windows itself (``GetSystemDirectoryW``,
+    ``GetSystemWindowsDirectoryW``), not from ``%SystemRoot%`` in this process's environment, which a user can set. The
+    machine's ``Path`` follows: the value an installer writes under ``HKLM`` and only an administrator may change, and
+    an entry of the expandable kind is expanded with that key's own values and the Windows folder, never with this
+    process's environment. An entry that is not an absolute path is dropped: a relative one is the current folder in
+    disguise, and this rule never looks there."""
+    folders = [_system_folder(), _windows_folder()]
+    folders += [entry for entry in _machine_path().split(os.pathsep) if _absolute(entry)]
+    return os.pathsep.join(dict.fromkeys(folders))
+
+
+def find(name):
+    """A program of that name in those folders, as a Windows program file, or None.
+
+    Only ``<folder>\\<name>.exe`` is accepted, in the order of ``system_path()``: a ``.bat`` or ``.cmd`` starts through
+    ``cmd.exe`` and its own argument rules, which is not the program the caller asked for, and the current folder is
+    never searched, where these systems would look first."""
+    for folder in system_path().split(os.pathsep):
+        path = Path(folder) / _program_file(name)
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _program_file(name) -> str:
+    """The file name Windows gives a program of that name."""
+    name = str(name)
+    return name if name.lower().endswith(".exe") else name + ".exe"
+
+
+def _absolute(entry) -> bool:
+    """Whether an entry names a place of its own: a drive or share, and a root."""
+    entry = str(entry)
+    return bool(os.path.splitdrive(entry)[0]) and os.path.isabs(entry)
+
+
+def _system_folder() -> str:
+    """``System32``, as Windows names it rather than this process's environment."""
+    return _own_folder("GetSystemDirectoryW")
+
+
+def _windows_folder() -> str:
+    """The Windows folder, as Windows names it rather than this process's environment."""
+    return _own_folder("GetSystemWindowsDirectoryW")
+
+
+def _own_folder(call) -> str:
+    """One folder Windows reports about itself, in the buffer it asks for."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    function = getattr(kernel32, call)
+    function.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+    function.restype = wintypes.UINT
+    size = function(None, 0)
+    if not size:
+        raise OSError(ctypes.get_last_error(), "The system cannot name its own program folder")
+    buffer = ctypes.create_unicode_buffer(size)
+    if not function(buffer, size):
+        raise OSError(ctypes.get_last_error(), "The system cannot name its own program folder")
+    return buffer.value
+
+
+def _machine_path() -> str:
+    """The machine's own ``Path``: the registry's value, not this process's PATH."""
+    import winreg
+    value, kind = _registry("Path")
+    return _expanded(value) if kind == winreg.REG_EXPAND_SZ else value
+
+
+def _expanded(value: str) -> str:
+    """An expandable value, expanded with what the machine records and nothing of this process."""
+    windows = _windows_folder()
+
+    def replace(match):
+        name = match.group(1)
+        if name.lower() in ("systemroot", "windir"):
+            return windows
+        try:
+            found, _kind = _registry(name)
+        except OSError:
+            return match.group(0)
+        return found
+    return _VARIABLE.sub(replace, value)
+
+
+def _registry(name):
+    """One value of the machine's environment key: what the machine records, not this process's environment."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _SESSION_MANAGER, 0,
+                        winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        value, kind = winreg.QueryValueEx(key, name)
+    return str(value), kind
