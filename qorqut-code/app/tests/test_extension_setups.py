@@ -67,8 +67,11 @@ class KeyedCase(StoreCase):
         return folder
 
     def files_holding(self, value):
-        """Every file holding ``value``, leaving out the extension folders (the example's code names its test token)."""
-        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*")
+        """Every file holding ``value``, leaving out the extension folders (the example's code names its test token).
+
+        The names are written with forward slashes on every system, so an expectation does not depend on the folder
+        separator this machine uses."""
+        return sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*")
                       if path.is_file() and not path.is_symlink() and not path.is_relative_to(self.downloaded)
                       and value.encode() in path.read_bytes())
 
