@@ -195,6 +195,15 @@ class StoreCase(unittest.TestCase):
             folder.mkdir()
         self.paths = InstancePaths(self.instance, self.components)
         self.db = self.paths.database
+        self.open_writers = []
+
+    def remove_stores(self):
+        """Delete the store files, closing what this test still holds open: Windows cannot remove an open file."""
+        for writer in self.open_writers:
+            writer.close()
+        self.open_writers.clear()
+        for path in self.db.parent.glob("operations.sqlite3*"):
+            path.unlink()
 
     def core_store(self):
         Database(self.db, assembly=host_assembly(ChangeFeed())).initialize_target().close()
@@ -220,8 +229,7 @@ class UpdateStoreTests(StoreCase):
         }
         made = self.folder / "made"
         for name, make in shapes.items():
-            for path in self.db.parent.glob("operations.sqlite3*"):
-                path.unlink()
+            self.remove_stores()
             make()
             shutil.rmtree(made, ignore_errors=True)
             made.mkdir()
@@ -231,8 +239,7 @@ class UpdateStoreTests(StoreCase):
                 with self.subTest(name, target=target[2][:6]):
                     copies = {}
                     for judge, call in (("before", judged_before), ("now", updater.require_supported_store)):
-                        for path in self.db.parent.glob("operations.sqlite3*"):
-                            path.unlink()
+                        self.remove_stores()
                         for path in made.iterdir():
                             shutil.copy2(path, self.db.parent / path.name)
                         copies[judge] = outcome(lambda: call(self.db, target)), files(self.db.parent)
@@ -258,7 +265,9 @@ class UpdateStoreTests(StoreCase):
         writer.execute("PRAGMA wal_autocheckpoint = 0")
         writer.execute("UPDATE target_identity SET created_at = created_at || ' '")
         writer.commit()
-        # Copied while the writer is open, so the pending WAL content is part of the shape.
+        # Copied while the writer is open, so the pending WAL content is part of the shape; remove_stores closes it
+        # before anything is deleted, which Windows requires.
+        self.open_writers.append(writer)
         self.addCleanup(writer.close)
 
     def test_a_store_with_a_valid_record_opens_in_the_new_composition(self):
@@ -286,8 +295,7 @@ class UpdateStoreTests(StoreCase):
                 "a row that is not what this version writes": None}
         for name, contribution in rows.items():
             with self.subTest(name):
-                for path in self.db.parent.glob("operations.sqlite3*"):
-                    path.unlink()
+                self.remove_stores()
                 self.recorded_store()
                 if contribution is None:
                     with closing(sqlite3.connect(self.db)) as connection:
@@ -365,6 +373,7 @@ def initialize(root, env): pass
 """
 
 
+@unittest.skipIf(sys.platform == "win32", "the updater starts the new runtime's venv/bin/python, a POSIX runtime")
 class UpdaterTests(StoreCase):
     """The whole update with stand-ins for the launcher and the new runtime's interpreter; the check itself is real."""
 
