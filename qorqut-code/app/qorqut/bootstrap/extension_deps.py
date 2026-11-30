@@ -55,8 +55,9 @@ MACHINES = {("linux", "arm64"): "aarch64"}
 LINUX_NAMES = ("linux", "manylinux1", "manylinux2010", "manylinux2014")
 LINUX_NUMBERED = re.compile(r"(?:manylinux|musllinux)_[0-9]+_[0-9]+")
 MACOSX = re.compile(r"macosx_[0-9]+_[0-9]+_([a-z0-9_]+)")
+# The Mac kinds the ``packaging`` tag library gives each processor; version 26 added ``fat3`` for x86_64.
 MAC_KINDS = {"arm64": ("arm64", "universal2"),
-             "x86_64": ("x86_64", "universal2", "intel", "fat64", "fat32", "universal")}
+             "x86_64": ("x86_64", "universal2", "intel", "fat64", "fat32", "fat3", "universal")}
 
 
 class DepsError(ValueError):
