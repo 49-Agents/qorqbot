@@ -2,9 +2,19 @@
 
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from qorqut import account_state
 from qorqut.managed_runtime import account_errors as errors
+
+
+def _clock_at(moment):
+    """The module's ``datetime`` with ``now`` fixed at ``moment``, so the year a sentence's date lands in does not move with today."""
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+    return Clock
 
 
 class ClaudeLabelTest(unittest.TestCase):
@@ -24,8 +34,9 @@ class ClaudeLabelTest(unittest.TestCase):
         self.assertEqual(found, {"kind": "usage_limit", "resets_at": "2026-11-29T00:00:00Z", "resets_text": "Nov 28, 7pm (America/New_York)"})
 
     def test_text_is_only_a_fallback_anchored_on_the_known_sentence(self):
-        self.assertEqual(errors.classify_text("claude", "You've hit your limit · resets Nov 28, 7pm (America/New_York)")["resets_at"],
-                         "2026-11-29T00:00:00Z")
+        with mock.patch.object(errors, "datetime", _clock_at(datetime(2026, 11, 24, 10, tzinfo=timezone.utc))):
+            self.assertEqual(errors.classify_text("claude", "You've hit your limit · resets Nov 28, 7pm (America/New_York)")["resets_at"],
+                             "2026-11-29T00:00:00Z")
         self.assertEqual(errors.classify_text("claude", "Please run /login")["kind"], "sign_in")
         self.assertIsNone(errors.classify_text("claude", "Our docs say: You've hit your limit"))
         self.assertIsNone(errors.classify_text("claude", None))
