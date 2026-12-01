@@ -105,3 +105,31 @@ test('a video attachment opens as a player from the video route', {skip: (!chrom
     assert.equal(await page.evaluate(() => reads.filter(u => u.includes('/content')).length), 0, 'the video is never read as text');
   } finally { await browser.close(); }
 });
+
+test('the cover lines up with its pane under the text-size and pane zoom', {skip: (!chromium || !fs.existsSync(executable)) && 'Local Playwright Chromium is unavailable'}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const page = await browser.newPage({viewport: {width: 1400, height: 900}});
+    await page.route('http://qorqbot.test/**', route => route.fulfill({contentType: 'text/html', body: '<!doctype html><body></body>'}));
+    await page.goto('http://qorqbot.test/');
+    // The Large text size zooms the page by 1.1 and the right pane has its own zoom, as in the dashboard.
+    await page.setContent('<div style="display:flex;height:800px"><div style="width:500px"></div><div class="agpad" style="flex:1;zoom:.99"><section class="agfocus" style="height:700px;margin-top:30px"><div class="sg sg-focus"><div class="sg-detail"><div class="sg-attachments" id="host"></div></div></div></section></div></div>');
+    await page.evaluate(() => { document.documentElement.style.zoom = '1.1'; });
+    for (const file of ['app.css', 'css/signoffs.css']) await page.addStyleTag({path: path.join(root, file)});
+    await page.evaluate(() => {
+      window.esc = v => String(v ?? ''); window.coreData = x => x; window.toast = () => {};
+      const meta = {preview_kind: 'pdf', binary: true, name: 'contract.pdf', urls: {pdf: '/api/root/files/pdf?path=files%2Fcontract.pdf'}};
+      window.fetch = async () => new Response(JSON.stringify({status: 'ok', data: meta}), {headers: {'Content-Type': 'application/json'}});
+    });
+    for (const file of ['js/safe-links.js', 'js/chat-view.js', 'js/signoff-attachments.js']) await page.addScriptTag({path: path.join(root, file)});
+    await page.evaluate(() => {
+      const source = document.createElement('div');
+      source.innerHTML = '<div class="sg-rationale"><a class="safe-link" href="/files/view?path=files/contract.pdf">Contract</a></div>';
+      sgAttachmentsMount(document.querySelector('#host'), source);
+    });
+    await page.click('button.sg-attachment-pill');
+    await page.waitForSelector('.sg-attachment-full');
+    const rect = sel => page.$eval(sel, el => { const r = el.getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round); });
+    assert.deepEqual(await rect('.sg-attachment-full'), await rect('.agfocus'), 'the cover sits exactly over the pane');
+  } finally { await browser.close(); }
+});
