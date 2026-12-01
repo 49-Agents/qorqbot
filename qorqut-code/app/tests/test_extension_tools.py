@@ -697,6 +697,23 @@ class ToolSchemaTest(ToolsCase):
             self.assertEqual((set(properties) - {"idempotency_key", "project_id", "review_project_id", "supersedes_signoff_id",
                                                  "expected_superseded_status_revision"}), {"extension"}, name)
 
+    def test_the_set_up_tool_takes_values_for_give_only_and_no_signoff(self):
+        from qorqut.extension_operations import register as register_step_three
+        from qorqut.transport.mcp import tool_schema
+        rules = self.rt.application.registry
+        register_step_three(rules, self.found)
+        properties = tool_schema(rules, "extensions_setup")["properties"]
+        self.assertEqual(properties["action"]["enum"], ["status", "start", "give", "cancel"])
+        # No type: a refusal by the schema would quote the refused value.
+        self.assertEqual(set(properties["values"]), {"description"})
+        descriptor = rules.get("extensions_setup")
+        self.assertFalse(descriptor.supports_signoff)
+        self.assertNotIn("Never ask the owner for a key", descriptor.description)
+        # The description tells the new rule: follow the guide, hand in the values, or the owner types them himself.
+        for sentence in ("Follow the guide", "hand in the values with give", "type them himself on the extension's card",
+                         "Signing in and scanning a code are the owner's"):
+            self.assertIn(sentence, descriptor.description)
+
 
 class NothingNewTest(ToolsCase):
     """With nothing found and an index that offers nothing, none of the five tools that manage extensions is any agent's,

@@ -194,5 +194,22 @@ class CompactionProvenanceTests(unittest.TestCase):
                 self.assertEqual(store.counters(conn, "agent")["work_sequence"], int(real_input))
 
 
+class SetUpArgDigest(unittest.TestCase):
+    """A value handed in for an extension's set-up never reaches the Learning Applier's digest."""
+
+    VALUES = {"key": "key-value-1a2b3c", "token": "token-value-4d5e6f"}
+
+    def test_the_field_ids_are_named_and_no_value_is(self):
+        text = analysis.arg_digest("mcp__qorqut__extensions_setup",
+                                   {"action": "give", "extension": "keyed", "values": dict(self.VALUES)}, None)
+        for name in ("give", "keyed", "key", "token"):
+            self.assertIn(name, text)
+        for value in self.VALUES.values():
+            self.assertNotIn(value, text)
+
+    def test_an_input_that_is_not_an_object_shows_nothing(self):
+        self.assertEqual(analysis.arg_digest("mcp__qorqut__extensions_setup", "key-value-1a2b3c", None), "not shown")
+
+
 if __name__ == "__main__":
     unittest.main()

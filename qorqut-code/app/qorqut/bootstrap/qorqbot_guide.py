@@ -135,10 +135,12 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
   - **treg** is the recommended toolkit for outside data: one key that reaches thousands of lookup tools (search
     results, keywords and backlinks, companies and contacts, social profiles, web pages). It is a Qorqbot extension, so
     its tools arrive through Qorqbot's own tools and work in Claude Code and Codex alike, for Ordubashy and general
-    workers. The owner creates a key at treg.to, pastes it into the treg card (**Add key**) and pays treg per lookup
-    from a balance there. `treg_search` finds a tool and `treg_tool_get` shows its inputs and price; both are free and
-    need no key. `treg_lookup` runs one lookup without approval, and Qorqbot caps what treg may charge for it ($0.10 by
-    default). treg tools that change something (post, send, buy) are not available through Qorqbot.
+    workers. The owner creates a key at treg.to and pays treg per lookup from a balance there. They type the key on the
+    treg card in Settings, Connections, or give it to Ordubashy, who hands it in with `extensions_setup`; Qorqbot checks
+    it with treg. Until that is done the card says **Not set up** and none of treg's tools reaches an agent.
+    `treg_search` finds a tool and `treg_tool_get` shows its inputs and price; `treg_lookup` runs one lookup without
+    approval, and Qorqbot caps what treg may charge for it (1.00 US dollars by default). treg tools that change
+    something (post, send, buy) are not available through Qorqbot.
   - **WhatsApp** lets Ordubashy read the owner's chats; sending always needs the owner's approval in a Signoff. It is
     linked to the owner's phone like WhatsApp on a second device. When the owner asks for it, Ordubashy runs
     `whatsapp_setup` (`start`, then `status`) and asks the owner to open **Settings > Connections > WhatsApp** and scan

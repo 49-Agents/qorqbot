@@ -1,9 +1,9 @@
 """Keyed: the test extension for set-up kind ``key`` (docs/EXTENSION-CONTRACT.md).
 
-The owner types a token on the Keyed card; ``KeySetup`` keeps it in the extension's private folder. ``keyed_status``
-answers whether a token is saved, never the token. ``Ticker`` is its background service: it counts while it runs, which
-Qorqbot allows only while Keyed is ready and on for at least one agent. The factory and ``install`` read no key, start
-nothing and contact nothing.
+Ordubashy hands in a token, or the owner types it on the Keyed card; ``KeySetup`` keeps it in the extension's private
+folder. ``keyed_status`` answers whether a token is saved, never the token. ``Ticker`` is its background service: it
+counts while it runs, which Qorqbot allows only while Keyed is ready and on for at least one agent. The factory and
+``install`` read no key, start nothing and contact nothing.
 """
 
 from __future__ import annotations

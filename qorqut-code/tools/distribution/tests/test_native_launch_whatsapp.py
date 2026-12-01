@@ -15,12 +15,12 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_launch  # noqa: E402
-from native_launch import OPENROUTER_FACTORY, TREG_FACTORY, WHATSAPP_FACTORY, select_whatsapp  # noqa: E402
+from native_launch import OPENROUTER_FACTORY, WHATSAPP_FACTORY, select_whatsapp  # noqa: E402
 
 WHEEL = {'key': 'qorqut-whatsapp', 'name': 'qorqut-whatsapp', 'version': '0.1.0', 'sha256': 'a' * 64,
          'file': 'wheels/qorqut_whatsapp-0.1.0-py3-none-linux_x86_64.whl'}
 WHATSAPP = {'factory': WHATSAPP_FACTORY, 'config': {}}
-TREG = {'factory': TREG_FACTORY, 'config': {}}
+OTHER = {'factory': 'qorqut_keyed.extension:create', 'config': {}}
 OPENROUTER = {'factory': OPENROUTER_FACTORY, 'config': {}}
 
 
@@ -56,7 +56,7 @@ class WhatsAppSelectionTests(unittest.TestCase):
 
     def install(self, extensions, selection=None, wheels=(WHEEL,)):
         (self.root / 'runtime/PREPARATION-RECEIPT.json').write_text(json.dumps(
-            {'selection': {'treg': True, 'openrouter': True, 'whatsapp': True} if selection is None else selection,
+            {'selection': {'keyed': True, 'openrouter': True, 'whatsapp': True} if selection is None else selection,
              'wheels': list(wheels)}))
         if extensions is not None:  # None: a new installation, its instance folder not yet created
             self.config.mkdir(parents=True)
@@ -81,7 +81,7 @@ class WhatsAppSelectionTests(unittest.TestCase):
         self.assertEqual(initial.parent, self.root / '.run')
 
     def test_a_runtime_without_the_helper_initializes_and_selects_nothing(self):
-        self.install(None, selection={'treg': True, 'openrouter': True}, wheels=())
+        self.install(None, selection={'keyed': True, 'openrouter': True}, wheels=())
         commands = []
         with mock.patch.object(native_launch, 'run', lambda argv, **kwargs: commands.append(argv)):
             with self.assertRaises(FileNotFoundError):
@@ -94,13 +94,13 @@ class WhatsAppSelectionTests(unittest.TestCase):
         self.assertEqual((installer.calls, self.selected()), ([], []))
 
     def test_an_installation_that_has_it_is_left_alone(self):
-        self.install([WHATSAPP, TREG, OPENROUTER])
+        self.install([WHATSAPP, OTHER, OPENROUTER])
         installer = FakeInstaller(self.config)
         self.assertFalse(self.select(installer))
-        self.assertEqual((installer.calls, self.selected()), ([], [WHATSAPP, TREG, OPENROUTER]))
+        self.assertEqual((installer.calls, self.selected()), ([], [WHATSAPP, OTHER, OPENROUTER]))
 
     def test_an_updated_installation_adopts_it_once_through_the_extension_installer(self):
-        self.install([TREG, OPENROUTER])
+        self.install([OTHER, OPENROUTER])
         installer = FakeInstaller(self.config)
         self.assertTrue(self.select(installer))
         argv = [str(part) for part in installer.calls[0]]
@@ -109,26 +109,26 @@ class WhatsAppSelectionTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--bundle-sha256') + 1], WHEEL['sha256'])
         self.assertEqual(argv[argv.index('--prepared-root') + 1], str(self.root / 'runtime'))
         self.assertNotIn('--resume', argv)
-        self.assertEqual(self.selected(), [TREG, OPENROUTER, WHATSAPP])
+        self.assertEqual(self.selected(), [OTHER, OPENROUTER, WHATSAPP])
         self.assertFalse(self.select(installer))
         self.assertEqual(len(installer.calls), 1)
 
     def test_a_refusal_changes_nothing_and_the_installation_still_starts(self):
-        self.install([TREG])
+        self.install([OTHER])
         self.assertFalse(self.select(FakeInstaller(self.config, 'refused')))
-        self.assertEqual(self.selected(), [TREG])
+        self.assertEqual(self.selected(), [OTHER])
 
     def test_an_interrupted_adoption_stops_the_start_and_is_resumed_next_time(self):
-        self.install([TREG])
+        self.install([OTHER])
         with self.assertRaisesRegex(RuntimeError, 'start Qorqbot again'):
             self.select(FakeInstaller(self.config, 'interrupted'))
         installer = FakeInstaller(self.config)
         self.assertTrue(self.select(installer))
         self.assertIn('--resume', [str(part) for part in installer.calls[0]])
-        self.assertEqual(self.selected(), [TREG, WHATSAPP])
+        self.assertEqual(self.selected(), [OTHER, WHATSAPP])
 
     def test_another_connectors_unfinished_installation_is_not_touched(self):
-        self.install([TREG])
+        self.install([OTHER])
         (self.config / 'extension-install.json').write_text(json.dumps(
             {'phase': 'prepared', 'request': {'entry': {'factory': 'qorqut_telegram.extension:create', 'config': {}}}}))
         installer = FakeInstaller(self.config)

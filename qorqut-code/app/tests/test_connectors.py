@@ -26,9 +26,9 @@ class ConnectorsTest(unittest.TestCase):
 
     def test_view_lists_the_extensions_with_their_statuses(self):
         result = connectors.view(self.runtime, environ=self.environ)
-        self.assertEqual([item["id"] for item in result["connectors"]], ["openrouter", "treg", "whatsapp", "google", "slack"])
+        self.assertEqual([item["id"] for item in result["connectors"]],
+                         ["openrouter", "whatsapp", "google", "slack"])
         status = {item["id"]: item["status"] for item in result["connectors"]}
-        self.assertEqual(status["treg"], "not_installed")
         self.assertEqual(status["openrouter"], "not_installed")
         self.assertEqual(status["whatsapp"], "not_installed")
         self.assertEqual(status["google"], "not_installed")
@@ -70,23 +70,18 @@ class ConnectorsTest(unittest.TestCase):
                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError("no program may run")):
             connectors.view(self.runtime, environ=self.environ)
 
-    def test_treg_follows_its_extension(self):
-        treg = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
-                            if item["id"] == "treg")
-        self.assertEqual(treg()["status"], "not_installed")
-        extension = SimpleNamespace(id="treg", status=lambda: "not_set_up")
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="other"), extension))
-        self.assertEqual(treg(), {"id": "treg", "kind": "extension", "clients": ["claude-code", "codex"],
-                                  "status": "not_set_up"})
-        extension.status = lambda: "connected"
-        self.assertEqual(treg()["status"], "connected")
+    def test_treg_is_a_contract_extension_with_no_hand_written_card(self):
+        # Its card comes from its manifest (``qorqut.extension_connections``); the selection names no treg any more.
+        ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
+        self.assertNotIn("treg", ids)
+        self.assertEqual(connectors.HAND_WRITTEN, {"openrouter", "whatsapp", "google", "slack"})
 
     def test_openrouter_follows_its_extension(self):
         openrouter = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
                                   if item["id"] == "openrouter")
         self.assertEqual(openrouter()["status"], "not_installed")
         extension = SimpleNamespace(id="openrouter", status=lambda: "not_set_up")
-        self.runtime.selection = SimpleNamespace(extensions=(extension, SimpleNamespace(id="treg", status=lambda: "connected")))
+        self.runtime.selection = SimpleNamespace(extensions=(extension, SimpleNamespace(id="other", status=lambda: "connected")))
         self.assertEqual(openrouter(), {"id": "openrouter", "kind": "extension", "clients": ["claude-code", "codex"],
                                         "status": "not_set_up"})
         extension.status = lambda: "connected"

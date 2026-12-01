@@ -27,7 +27,7 @@ identity, so the same checks and refusals apply:
 
 | Setting | Owner route it mirrors |
 | --- | --- |
-| `extension_key` | `/root/extensions/<id>/key` (OpenRouter, treg) |
+| `extension_key` | `/root/extensions/<id>/key` (OpenRouter) |
 | `agent_options` | `/root/agents/<id>/chat/options` |
 | `agent_client` | `/root/agent-clients` |
 | `agent_run_mode` | `/root/agents/runtime` |
@@ -38,6 +38,9 @@ identity, so the same checks and refusals apply:
 | `timezone` | `/root/operational-timezone` |
 | `appearance`, `notifications` | the browser's own choice (see below) |
 | `account` | `/root/account/{start,verify,logout}` |
+
+treg's key is not set through `extension_key`: it is an extension under the contract, so the owner types the key on its
+Connections card or Ordubashy hands it in with `extensions_setup`.
 
 The change runs as the operation's external step, outside the write transaction, because several of these functions take
 their own locks or ask a provider; the receipt is written afterwards. A replay with the same idempotency key returns the

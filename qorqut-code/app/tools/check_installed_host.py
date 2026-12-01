@@ -9,8 +9,9 @@ environments (every interpreter runs ``-I -B``), and contacts no service or prov
 
 * the manifest components equal the receipt's ``source_components`` and own each wheel's source directory, commit and tree;
 * the receipt carries the wheels and environments of the extensions it selected (``content``, ``paper``, ``fastmail``,
-  ``google``) and none of an extension it did not: a standard preparation has the host environment only
-  (with the email engine every installation carries), with no Fastmail package or Google package;
+  ``google``, ``openrouter``) and none of an extension it did not: a standard preparation has the host environment
+  only (with the email engine every installation carries), with no Fastmail package or Google package. treg is one
+  built-in extension folder now, so a preparation carries it in its ``src`` copy and no wheel;
 * every receipt wheel exists under ``wheels/`` with the recorded SHA-256, name and version;
 * in each environment the receipt lists (its owned ``bin/python``), every first-party distribution is one of the receipt's
   wheels, was installed from that exact local wheel file (a missing wheel, another file, a VCS/directory/URL origin or an
@@ -48,7 +49,7 @@ BASE_WHEELS = ("qorqut-agentic", "qorqut-operations", "qorqut-context", "qorqut-
                "host")
 SELECTED_WHEELS = {"paper": ("paper-service", "qorqut-paper"), "content": ("content-library", "qorqut-content"),
                    "fastmail": ("qorqut-fastmail",), "google": ("qorqut-google",),
-                   "treg": ("qorqut-treg",), "openrouter": ("qorqut-openrouter",), "slack": ("qorqut-slack",)}
+                   "openrouter": ("qorqut-openrouter",), "slack": ("qorqut-slack",)}
 BASE_ENVIRONMENTS = ("venv",)
 # The environments a selected extension adds (the host environment always holds the extension bridges).
 SELECTED_ENVIRONMENTS = {"paper": "paper-service-venv", "fastmail": "email-engine-venv"}

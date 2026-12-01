@@ -42,8 +42,9 @@ GET_DESCRIPTION = (
 SET_DESCRIPTION = (
     "Coordinator write. Changes one of the owner's settings through the same checks as the owner's own Settings page. "
     "How to use it: the qorqut-role-owner-settings skill. setting and the fields of value:\n"
-    "- extension_key: {extension: openrouter or treg, environment_key: a Global Settings variable holding the key} or "
-    "{extension, remove: true}. Never a key itself.\n"
+    "- extension_key: {extension: openrouter, environment_key: a Global Settings variable holding the key} or "
+    "{extension, remove: true}. Never a key itself. treg's key is not set here: the owner types it on the treg card in "
+    "Settings, Connections, or Ordubashy hands it in with extensions_setup.\n"
     "- agent_options: {agent_id, client?: claude or codex, model?, effort?}; null clears a field.\n"
     "- agent_client: {provider: claude or codex, action: download, cancel_download, connect or cancel_connect}.\n"
     "- agent_run_mode: {mode: managed or terminal, force?, trust?}. Ends every session, yours too; needs force true.\n"

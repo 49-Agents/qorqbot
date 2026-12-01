@@ -292,5 +292,33 @@ class Patterns(unittest.TestCase):
         self.assertEqual({p["projection"] for p in first}, {"tool", "shape"})
 
 
+class SetUpDigest(unittest.TestCase):
+    """A value handed in for an extension's set-up never reaches a transcript digest: a call shows the action, the
+    extension and the field ids only, whatever the field is called."""
+
+    VALUES = {"key": "key-value-1a2b3c", "token": "token-value-4d5e6f"}
+
+    def assertNamesOnlyFieldIds(self, arg):
+        for text in ("give", "keyed", "key", "token"):
+            self.assertIn(text, arg)
+        for value in self.VALUES.values():
+            self.assertNotIn(value, arg)
+
+    def test_the_claude_tool_call(self):
+        found = tc.calls([use("1", "mcp__qorqut__extensions_setup",
+                              {"action": "give", "extension": "keyed", "values": dict(self.VALUES)})])
+        self.assertNamesOnlyFieldIds(found[0]["arg"])
+
+    def test_the_codex_tool_call(self):
+        def item(arguments):
+            return {"timestamp": "t", "type": "response_item", "payload": {
+                "type": "function_call", "name": "mcp__qorqut__extensions_setup", "arguments": arguments,
+                "call_id": "c1"}}
+        text = json.dumps({"action": "give", "extension": "keyed", "values": dict(self.VALUES)})
+        self.assertNamesOnlyFieldIds(tc.calls([item(text)], provider="codex")[0]["arg"])
+        # An input that is not JSON text at all shows nothing.
+        self.assertEqual(tc.calls([item("key-value-1a2b3c")], provider="codex")[0]["arg"], "not shown")
+
+
 if __name__ == "__main__":
     unittest.main()

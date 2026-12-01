@@ -789,6 +789,9 @@ def initialize(root, env):
         if record.get('state') != 'initialized' or record.get('instance_root') != str(instance):
             raise RuntimeError('The existing instance is incomplete or belongs to a different folder')
         ensure_context_repository(root, env, record)
+        # An installation made before treg came under the extension contract is carried over before anything starts, and
+        # before an update's admission check reads the extension selection (an update runs this ``initialize`` too).
+        migrate_treg(root, env)
         return record
     if instance.exists() and any(instance.iterdir()):
         raise RuntimeError('The instance folder is not empty and has no successful initialization receipt; nothing was replaced')
@@ -805,6 +808,7 @@ def initialize(root, env):
     (instance / 'config/operational-timezone').write_text(env['QORQUT_TIMEZONE'] + '\n')
     # A new installation keeps Claude Code and Codex in folders of its own from its first start (``client_homes``).
     (root / OWN_CLIENT_HOMES).write_text('1\n')
+    migrate_treg(root, env)
     return read_json(receipt)
 
 
@@ -819,6 +823,12 @@ def ensure_context_repository(root, env, record):
     run(command, env=env, cwd=root, log=setup_log(root))
 
 
+# treg came under the extension contract after it first shipped, so an installation made before that names its factory
+# in config/extensions.json, keeps its key in config/treg-key and perhaps its own ceiling in the entry's config. Nothing
+# selects treg any more: the built-in folder is found at start. ``migrate_treg`` has the installation's own Python move
+# the old key and ceiling into treg's private folder once and remove the old entry and file
+# (``qorqut.bootstrap.treg_carry_over``). The update step accepts the old factory for the same reason: an installation
+# that has it must update, not be refused.
 TREG_FACTORY = 'qorqut_treg.extension:create'
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
 WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
@@ -845,17 +855,52 @@ def select_bundled(root, name, factory):
     return True
 
 
-def select_treg(root):
-    """The treg toolkit ships in the runtime and belongs to every installation, new or updated. Selecting it adds its
-    tools only; it contacts nothing and stays idle until the owner adds a treg key in the dashboard."""
-    return select_bundled(root, 'treg', TREG_FACTORY)
-
-
 def select_openrouter(root):
     """The OpenRouter extension ships in the runtime and belongs to every installation, new or updated. Selecting it adds
     the OpenRouter card and the Chat microphone only; it contacts nothing and stays idle until the owner connects their own
     OpenRouter account in the dashboard."""
     return select_bundled(root, 'openrouter', OPENROUTER_FACTORY)
+
+
+# -- carrying over an installation made before treg came under the extension contract ---------------------------------
+TREG_CARRY_FAILED = ("treg's old settings could not be fully carried over; what was left in place is tried again at "
+                     "the next start.")
+
+
+def migrate_treg(root, env):
+    """Have an installation made before treg came under the extension contract carried over to it; True when there was
+    something to carry.
+
+    This launcher runs under the system Python, which cannot import the app's system layer, so it keeps only the cheap
+    part: a selection that names no old treg entry and a missing ``config/treg-key`` start nothing. Otherwise the
+    installation's own Python runs ``qorqut.bootstrap.treg_carry_over``, which does the work and says so in one fixed
+    line when something could not be carried. Nothing here raises: a selection that cannot be read, a program that
+    cannot be started and a non-zero exit each print that line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(TREG_CARRY_FAILED, file=sys.stderr)
+        return False
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == TREG_FACTORY]
+    if not old and not os.path.lexists(instance / 'config/treg-key'):
+        return False
+    try:
+        finished = subprocess.run(
+            [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.treg_carry_over',
+             '--instance-root', instance], env=env, cwd=root)
+    except OSError:
+        print(TREG_CARRY_FAILED, file=sys.stderr)
+        return True
+    if finished.returncode != 0:
+        print(TREG_CARRY_FAILED, file=sys.stderr)
+    return True
 
 
 def select_slack(root):
@@ -1112,7 +1157,6 @@ def main(argv=None):
             print('Setting up Qorqbot for the first time. This takes about half a minute.', flush=True)
         prepare(root, env)
         record = initialize(root, env)
-        select_treg(root)
         select_openrouter(root)
         select_whatsapp(root, env)
         select_google(root)
