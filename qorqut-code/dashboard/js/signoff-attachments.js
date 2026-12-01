@@ -252,10 +252,14 @@ function sgAttachShow(ref, pill, kind) {
   if (!pill._sgCover || pill._sgCover.failed) pill._sgCover = sgAttachCover(ref, kind);
   const {section, min} = pill._sgCover, host = pill.closest('.sg-attachments') || pill.parentNode;
   const pane = () => pill.closest('.agfocus') || pill.closest('.tbody') || document.documentElement;
+  // The pane is measured in screen pixels, but the cover's own lengths are scaled by the CSS zoom it sits under (the page's
+  // text size times the pane's own zoom), so they are divided by that zoom; otherwise the cover sat off to one side and
+  // overflowed at any zoom other than 1.
   const place = () => {
-    const box = pane().getBoundingClientRect();
-    Object.assign(section.style, {top: `${Math.max(0, box.top)}px`, left: `${Math.max(0, box.left)}px`,
-      width: `${Math.min(box.width, innerWidth)}px`, height: `${Math.min(box.height, innerHeight - Math.max(0, box.top))}px`});
+    const box = pane().getBoundingClientRect(), zoom = section.currentCSSZoom || 1;
+    const top = Math.max(0, box.top), left = Math.max(0, box.left);
+    Object.assign(section.style, {top: `${top / zoom}px`, left: `${left / zoom}px`,
+      width: `${Math.min(box.width, innerWidth - left) / zoom}px`, height: `${Math.min(box.height, innerHeight - top) / zoom}px`});
   };
   const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cover.close(true); } };
   const resize = new ResizeObserver(place);
