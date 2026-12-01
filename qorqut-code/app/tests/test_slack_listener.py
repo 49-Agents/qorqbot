@@ -11,6 +11,8 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 
+import windows_access
+
 # The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
 
@@ -122,7 +124,7 @@ class Dormant(unittest.TestCase):
 
     def test_refused_store_is_a_fixed_word_and_contacts_nobody(self):
         rig = Rig(self)
-        os.chmod(rig.root / "private" / "slack" / "connection.json", 0o644)
+        windows_access.open_to_others(rig.root / "private" / "slack" / "connection.json", 0o644)
         rig.listener.start()
         self.assertFalse(rig.listener.running())
         self.assertEqual(rig.listener.state()["last_error"], "store_refused")
