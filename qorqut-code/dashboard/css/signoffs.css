@@ -392,6 +392,26 @@
 .sg-browser-tab .sg-notice { margin:0; }
 .sg-browser-tab .agfocus-desktop-view { min-height:0; padding:0; }
 .sg-browser-tab .aglive-screen { max-width:100%; }
+/* The live view is drawn as large as the room allows, limited by whichever of the width and the height runs out first, so a sign-in
+   page does not push the answer buttons off the screen. The picture keeps the page's shape (a pointer position maps straight back
+   to the page), so the height limit, --sg-live-max-height (measured by signoff-live.js), is put on the stage's width: the limit ×
+   the page's width/height, which agent-browser-live.js writes as --aglive-ratio. The picture fills the stage, larger than the page's
+   own size if the room is, and the stage asks the server for a picture no wider than that. */
+.sg-browser-tab, .sg-live-full-body { --sg-live-max-height: 520px; }   /* until the first measure */
+.sg-browser-tab .aglive-stage, .sg-live-full-body .aglive-stage { width:100%; max-width:min(100%, calc(var(--sg-live-max-height) * var(--aglive-ratio, 1.6))); }
+.sg-browser-tab .aglive-screen, .sg-live-full-body .aglive-screen { width:100%; height:auto; }
+/* Full screen (signoff-live.js): the whole window, a header with the page's label and the way out, the live view under it. */
+.overlay.sg-live-full { z-index:10100; display:flex; flex-direction:column; align-items:stretch; padding:0; overflow:hidden; background:var(--bg);
+  backdrop-filter:none; -webkit-backdrop-filter:none; animation:none; outline:none; }
+.sg-live-full-head { flex:none; display:flex; align-items:center; gap:10px; padding:10px 14px; }
+.sg-live-full-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; font-weight:600; color:var(--fg); }
+.sg-live-full-min { flex:none; display:inline-flex; align-items:center; justify-content:center; width:34px; height:34px; min-height:34px; margin:0; padding:0;
+  border:1px solid var(--line-2); border-radius:8px; background:transparent; color:var(--fg-2); cursor:pointer; }
+.sg-live-full-min:hover { background:var(--hover); color:var(--fg); }
+.sg-live-full-min:focus-visible { outline:2px solid var(--fg-2); outline-offset:-2px; }
+.sg-live-full-body { flex:1; min-height:0; box-sizing:border-box; padding:0 14px; overflow:hidden; }
+.sg-live-full-body .agfocus-desktop-view { min-height:0; padding:0; }
+.sg-live-full-body .aglive-stage { align-self:center; }
 
 /* Attachments: the files, tables and records a Signoff's text links to, as a row of filled pills under the text. A pill opens
    its attachment as a cover over the right pane. `button.sg-attachment-pill:not(.btn)` outranks Focus's general bordered-button
