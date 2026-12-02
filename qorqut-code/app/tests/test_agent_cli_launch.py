@@ -254,9 +254,11 @@ class StartSites(Fixture):
             service.compose_context(None, None, ContextSettings(config=RunnerConfig(executable="/usr/local/bin/claude")))
             service.compose_context(None, None, ContextSettings(config=RunnerConfig(executable="codex")))
             service.compose_context(None, None, ContextSettings())
+        from qorqut.shared_context.filing_client import FollowingRunner
         self.assertIsNone(chosen[0])
         self.assertIsInstance(chosen[1], service.ManagedCodexRunner)
-        self.assertIsInstance(chosen[2], service.ManagedCodexRunner)
+        # Without an explicit configuration, filing follows the owner's choice (Automatic: the agents' client).
+        self.assertIsInstance(chosen[2], FollowingRunner)
 
 
 class ManagedSessions(Fixture):

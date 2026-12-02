@@ -152,9 +152,36 @@ class PrivateLog:
         self.handle.close()
 
 
+def launch_overrides(environment=None, arguments=()):
+    """The validated launch overrides of a runner: ``environment`` maps a variable to its value, or to ``None`` to leave it out
+    of the client's environment (a host starts the client as the owner's own command line would); ``arguments`` go right after
+    the executable, before the runner's own. Neither can name the model, the tools or anything else of the turn."""
+    environment = dict(environment or {})
+    if not all(isinstance(key, str) and key and "=" not in key and (value is None or isinstance(value, str))
+               for key, value in environment.items()):
+        raise RunnerError("Runner environment overrides are names with text or null values")
+    arguments = tuple(arguments or ())
+    if not all(isinstance(item, str) for item in arguments):
+        raise RunnerError("Runner launch arguments are text")
+    return environment, arguments
+
+
+def client_environment(environment, dropped=(), dropped_prefixes=("ACLA_",)):
+    """This process's environment with the overrides applied, without ``dropped`` names and ``dropped_prefixes``."""
+    result = dict(os.environ)
+    for key, value in environment.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = value
+    return {key: value for key, value in result.items()
+            if key not in dropped and not any(key.startswith(prefix) for prefix in dropped_prefixes)}
+
+
 class AppServerRunner:
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, environment=None, arguments=()):
         self.config = config or RunnerConfig()
+        self.environment, self.arguments = launch_overrides(environment, arguments)
 
     def run(self, *, stage, instructions, payload, directory, tools=None,
             output_schema=None, on_identity=None, on_usage=None):
@@ -180,12 +207,11 @@ class AppServerRunner:
              directory, scratch, log, on_identity, on_usage):
         config = self.config
         overrides = restricted_config(config)
-        command = [config.executable, "app-server", "--listen", "stdio://"]
+        command = [config.executable, *self.arguments, "app-server", "--listen", "stdio://"]
         for key, value in overrides.items():
             command.extend(("-c", key + "=" + json.dumps(value)))
         # Retain authentication environment; do not copy credentials or inherit an actor identity.
-        environment = {k: v for k, v in os.environ.items()
-                       if k not in ("CODEX_THREAD_ID", "CODEX_TURN_ID") and not k.startswith("ACLA_")}
+        environment = client_environment(self.environment, dropped=("CODEX_THREAD_ID", "CODEX_TURN_ID"))
         process = _processes.start_in_background(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                  stderr=subprocess.PIPE, cwd=scratch, env=environment)
         events = queue.Queue(maxsize=256)

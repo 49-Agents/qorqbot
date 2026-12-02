@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -24,7 +25,7 @@ import time
 
 from qorqut_system import channel, private_files, processes
 
-from .runner import PrivateLog, RunResult, RunnerError, termination_guard
+from .runner import PrivateLog, RunResult, RunnerError, client_environment, launch_overrides, termination_guard
 from .engine import atomic_write
 from .schema import digest, encode
 from .usage import Usage
@@ -37,19 +38,36 @@ DROPPED_ENVIRONMENT = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_
 # Claude Code's own memory stays off in a filing run, as in every Claude that Qorqbot starts.
 MEMORY_OFF = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 USAGE_SOURCE = "claude-stream-json/result"
+# Claude Code's own model aliases, which it resolves to a full model ID that its start record then names.
+_ALIAS = re.compile(r"^(opus|sonnet|haiku|fable)(\[[0-9a-z]+\])?$")
 
 
 def is_claude(config):
-    return Path(config.executable).name == "claude"
+    return Path(config.executable).name in ("claude", "claude.exe")
+
+
+def served_model(requested, observed):
+    """The model a turn reports as served: the one requested when the CLI's start record names it, or names the full model an
+    alias of it resolves to (``sonnet`` -> ``claude-sonnet-...``), else whatever the CLI observed. The pipeline accepts a turn
+    only on the requested model, so an alias the CLI resolved as asked is the requested model, and anything else is not."""
+    if not isinstance(observed, str) or not observed:
+        return requested
+    if observed == requested:
+        return requested
+    alias = _ALIAS.fullmatch(requested or "")
+    if alias and observed.startswith("claude-" + alias.group(1) + "-") and observed.endswith(alias.group(2) or ""):
+        return requested
+    return observed
 
 
 class ClaudeRunner:
-    def __init__(self, config):
+    def __init__(self, config, *, environment=None, arguments=()):
         if not is_claude(config):
             raise RunnerError("The Claude runner needs the claude executable")
         if config.service_tier != "default":
             raise RunnerError("The Claude runner has no service tiers")
         self.config = config
+        self.environment, self.arguments = launch_overrides(environment, arguments)
 
     def run(self, *, stage, instructions, payload, directory, tools=None,
             output_schema=None, on_identity=None, on_usage=None):
@@ -87,7 +105,7 @@ class ClaudeRunner:
         # -- the application tools, served to the relay over a private socket ---------------------------------
         server = None
         allowed = [PREFIX + spec["name"] for spec in definitions]
-        command = [config.executable, "-p", "--model", config.model, "--effort", EFFORTS[config.effort],
+        command = [config.executable, *self.arguments, "-p", "--model", config.model, "--effort", EFFORTS[config.effort],
                    "--output-format", "stream-json", "--verbose", "--tools", "", "--setting-sources", "",
                    "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk",
                    "--system-prompt", instructions + "\n\nUse only the supplied event-bound context tools. "
@@ -153,8 +171,7 @@ class ClaudeRunner:
             threading.Thread(target=serve, daemon=True).start()
 
         # -- the CLI ------------------------------------------------------------------------------------------
-        environment = {key: value for key, value in os.environ.items()
-                       if key not in DROPPED_ENVIRONMENT and not key.startswith("ACLA_")}
+        environment = client_environment(self.environment, dropped=DROPPED_ENVIRONMENT)
         environment.update(MEMORY_OFF)
         process = processes.start_in_background(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE, cwd=scratch, env=environment)
@@ -253,7 +270,7 @@ class ClaudeRunner:
             output = (json.dumps(structured, ensure_ascii=False) if output_schema is not None and structured is not None
                       else final.get("result") or "")
             identity(status="completed", application_tool_calls=calls["count"])
-            return RunResult("completed", output, session or "", session or "", observed or config.model, usage)
+            return RunResult("completed", output, session or "", session or "", served_model(config.model, observed), usage)
         finally:
             stopped.set()
             for stop in (processes.terminate_process_group, processes.kill_process_group):

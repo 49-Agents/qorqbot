@@ -276,9 +276,19 @@ The callable equivalent is `Pipeline(context).submit(...)` or
 `Pipeline(context).retry(event_id)`. `EventTools(context, event_id)` exposes
 transport-independent schemas and dispatch. `Pipeline` accepts an injected
 runner for focused deterministic checks; production uses `AppServerRunner`.
+A runner may also choose its client and model at each attempt: when it offers
+`for_attempt()`, the pipeline calls it before anything of the attempt is written
+and runs the attempt on the runner it returns (with that runner's `config` as the
+attempt's model identity, and the pipeline's own limits). A choice that cannot run
+raises there and fails the attempt in its own words. `AppServerRunner` and
+`ClaudeRunner` take optional `environment` overrides (a value of `None` leaves a
+variable out) and leading `arguments`, so a host can start the CLI as its own
+agent sessions start it.
 
-The default model is `gpt-6-astra`, effort `max`, standard service tier, with
-existing Codex authentication. Submit/retry accepts explicit `--model`,
+The library's default model is `gpt-6-astra`, effort `max`, standard service tier, with
+existing Codex authentication. (The Qorqbot host files with the client and model the
+owner chooses in Settings > Model/Provider, Automatic by default; see the host's
+`shared_context/filing_client.py`.) Submit/retry accepts explicit `--model`,
 `--effort`, `--service-tier` (`default`, `priority`, or `ultrafast`), and `--codex`;
 there is no automatic provider/model fallback. Host installations can select the same
 fields through their explicit `--context-config` JSON file. For example:

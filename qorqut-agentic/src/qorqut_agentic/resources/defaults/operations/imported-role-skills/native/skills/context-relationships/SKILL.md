@@ -127,6 +127,9 @@ As Ordubashy, when the notice arrives or you find the queue blocked:
 3. If it published, nothing more is needed. If it is blocked again, or the error is one a
    retry cannot fix (the model command is not signed in or not installed, a refused
    edit, a missing source), stop retrying and raise it to the owner as a blocking Signoff.
+   A sign-in or install error names the client Context filing uses (Claude Code or Codex):
+   the owner signs it in, or picks the other client for Context filing, under
+   Settings > Model/Provider; say which, in those words.
 
 The blocking Signoff is one `signoffs_input_create` in the input's scope (`scope: global`
 for a Global input): request key `context-blocked-<input id>`, `response_policy:

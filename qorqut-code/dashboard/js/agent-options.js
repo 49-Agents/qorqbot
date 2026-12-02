@@ -109,10 +109,11 @@ const agentOptions = (() => {
       </div>`;
   }
 
-  // Draws the rows into `container`. Returns {root, load}; `load()` reads every agent again.
+  // Draws the rows into `container`. Returns {root, load}; `load()` reads every agent again. `options.foot: false` leaves the closing
+  // note out and the list open at its end, for a caller that puts another row under the agents' rows and the note after it.
   function mount(container, agents, options = {}) {
     const root = document.createElement('div');
-    root.className = 'ao-list';
+    root.className = 'ao-list' + (options.foot === false ? ' ao-open-end' : '');
     container.replaceChildren(root);
     const ctl = controller({agents, read: options.read, write: options.write, onChange: paint});
     let seen = '';
@@ -126,7 +127,7 @@ const agentOptions = (() => {
       seen = signature;
       const active = document.activeElement, keep = active && root.contains(active) ? {row: active.closest('[data-ao-row]')?.dataset.aoRow, field: active.dataset.aoField} : null;
       root.innerHTML = state.rows.map((row, i) => `<div class="ao-row" data-ao-row="${esc(row.id)}" data-search="${esc(`${row.name} client model effort claude codex agent`.toLowerCase())}">${rowHtml(row, i)}</div>`).join('')
-        + `<p class="ao-foot">${esc(NOTE)}</p>`;
+        + (options.foot === false ? '' : `<p class="ao-foot">${esc(NOTE)}</p>`);
       if (keep && keep.field) root.querySelector(`[data-ao-row="${CSS.escape(keep.row)}"] [data-ao-field="${keep.field}"]:not(:disabled)`)?.focus({preventScroll: true});
       root.dispatchEvent(new CustomEvent('agent-options-painted', {bubbles: true}));
     }

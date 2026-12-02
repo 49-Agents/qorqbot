@@ -104,6 +104,22 @@ class Pipeline:
             raise ContextError("Runner and pipeline configuration must match")
         self.rng, self.on_event = rng, on_event
 
+    def _attempt_runner(self):
+        """The runner and configuration of one model attempt.
+
+        A runner may choose its client and model at each attempt (a host that follows the owner's choice of client does):
+        it then offers ``for_attempt()``, which returns the runner for this attempt, with its own ``config``, or raises when
+        no client can run now (that is the attempt's failure, in its words). Every other runner is used as it is. The
+        pipeline's own configuration keeps its limits; the attempt's model identity is the chosen runner's."""
+        select = getattr(self.runner, "for_attempt", None)
+        if not callable(select):
+            return self.runner, self.config
+        runner = select()
+        config = getattr(runner, "config", None)
+        if not isinstance(config, RunnerConfig) or not callable(getattr(runner, "run", None)):
+            raise ContextError("The runner chosen for this attempt does not provide the library's runner contract")
+        return runner, config
+
     @contextmanager
     def _lock(self):
         coordination = self.context.git.common_directory() / "qorqut-context"
@@ -397,6 +413,9 @@ class Pipeline:
                 return self._receipt(event_id, directory=directory, recovered=True)
 
             phase = "preparation"
+            # The client and model of this attempt are chosen before anything of it is written: a client that cannot run now
+            # fails the attempt in its own words and leaves no run behind.
+            runner, config = self._attempt_runner()
             self.context.reset_questions(event_id)
             source_change = self._source_change(draft)
             runs = private_directory(self.context.runtime / "runs")
@@ -408,11 +427,11 @@ class Pipeline:
                        "propagation": hashlib.sha256(instructions.encode()).hexdigest()}
             bootstrap_key = digest({"base": draft["base_revision"], "submission": draft["submission_digest"],
                                     "input": draft["input_digest"], "prompt": prompts["bootstrap"],
-                                    "configuration": asdict(self.config)})
+                                    "configuration": asdict(config)})
             attempt = {"attempt_id": attempt_id, "event_id": event_id, "base_revision": draft["base_revision"],
                        "submission_digest": draft["submission_digest"], "input_digest": draft["input_digest"],
                        "input_mode": draft["input_mode"],
-                       "prompt_digests": prompts, "model": self.config.identity(), "configuration": asdict(self.config),
+                       "prompt_digests": prompts, "model": config.identity(), "configuration": asdict(config),
                        "sequence": len(previous) + 1, "stage": phase, "error": None,
                        "bootstrap_key": bootstrap_key, "identities": {}, "completion": None,
                        "bootstrap_call_id": None}
@@ -426,9 +445,9 @@ class Pipeline:
 
             save()
             # Each actual runner call is reserved durably before it is launched and settled after.
-            calls = usage.AttemptCalls(self.runner, directory, attempt, self.config.identity())
+            calls = usage.AttemptCalls(runner, directory, attempt, config.identity())
             atomic_write(directory / "source-change.json", encode(source_change))
-            tools = EventTools(self.context, event_id, max_response_bytes=self.config.tool_response_bytes)
+            tools = EventTools(self.context, event_id, max_response_bytes=config.tool_response_bytes)
             phase = attempt["stage"] = "bootstrap"
             save()
             sample = None
@@ -441,7 +460,7 @@ class Pipeline:
                     break
             if sample is None:
                 sample = bootstrap.prepare(tools.base, source_change, calls,
-                    directory=directory / "bootstrap", max_payload_bytes=self.config.payload_bytes,
+                    directory=directory / "bootstrap", max_payload_bytes=config.payload_bytes,
                     rng=self.rng, on_identity=identity)
             attempt["bootstrap_call_id"] = calls.bootstrap_call_id
             atomic_write(directory / "bootstrap.json", encode(sample))
@@ -462,7 +481,7 @@ class Pipeline:
             attempt["completion"] = tools.completion
             attempt["turn_status"] = result.status
             save()
-            if result.status != "completed" or result.model != self.config.model:
+            if result.status != "completed" or result.model != config.model:
                 raise ContextError("The requested propagation model turn did not complete successfully")
             if tools.completion is None or tools.completion["status"] != "complete":
                 reason = tools.completion["summary"] if tools.completion else "Missing finish_propagation"
