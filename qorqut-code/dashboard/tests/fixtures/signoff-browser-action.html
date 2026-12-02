@@ -10,6 +10,7 @@
 <div class="agpad"><div class="tbody"><div class="agfocus agfocus-surface-open" style="height:500px;width:560px;display:flex;flex-direction:column"><section class="agfocus-surface"><div class="agfocus-surface-bar"><button class="agfocus-close" aria-label="Close">× Close</button><span class="agfocus-surface-title">Signoffs</span></div><div class="agfocus-surface-body"><div class="agfocus-expansion-content"></div></div></section></div></div></div>
 <pre id="out" hidden></pre>
 <script src="../../js/safe-links.js"></script>
+<script src="../../js/signoff-live.js"></script>
 <script>
 // Stubs for the dashboard globals the real Signoff renderer expects; signoffs.js and fastmail.js are the real files.
 const state = {agents: [], project: 'demo', projects: [{id: 'b1', slug: 'demo', name: 'Demo'}], session: null};
@@ -41,7 +42,7 @@ const tabs = {available: {id: `${AGENT}:${TAB}`, agent_id: AGENT, tab_id: TAB, a
   closed: {id: `${AGENT}:${TAB}`, agent_id: AGENT, tab_id: TAB, available: false, label: null, agent_label: null}, none: undefined};
 const liveMounts = [];
 async function agliveMount(agentId, body, o) {
-  const rec = {agentId, tab: o.tab, disposed: false, body, current: o.current}; liveMounts.push(rec);
+  const rec = {agentId, tab: o.tab, disposed: false, body, current: o.current, expand: o.expand}; liveMounts.push(rec);
   o.onDispose(() => { rec.disposed = true; });
   body.innerHTML = '<section class="agfocus-desktop-view aglive"><img class="aglive-screen" alt=""></section>';
 }

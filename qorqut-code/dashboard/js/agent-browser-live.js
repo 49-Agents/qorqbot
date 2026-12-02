@@ -91,9 +91,11 @@ function agliveTabLabel(tab) {
 }
 
 // Mounts the view in `body`. `current()` says whether this mount is still the one on screen; `onDispose(fn)`
-// registers its teardown; `bar` is the caller's own controls, wired by `wire(host)`. Returns nothing: every state, including failure, is drawn in `body`.
+// registers its teardown; `bar` is the caller's own controls, wired by `wire(host)`; `expand()`, when given, adds a button at the bar's
+// right end that the caller answers (a full-screen view). Returns nothing: every state, including failure, is drawn in `body`.
+const AGLIVE_ICON_EXPAND = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
 async function agliveMount(agentId, body, options) {
-  const {current, onDispose, tab = null, bar = '', wire = () => {}} = options;
+  const {current, onDispose, tab = null, bar = '', wire = () => {}, expand = null} = options;
   let source = null, sender = null, disposed = false, resized = null, resizeTimer = 0;
   const dispose = () => { disposed = true; source?.close(); source = null; sender?.stop(); sender = null; resized?.disconnect(); resized = null; clearTimeout(resizeTimer); };
   onDispose(dispose);
@@ -116,7 +118,8 @@ async function agliveMount(agentId, body, options) {
   const watched = tabs.find(item => item.id === tab) || tabs[0];
   body.innerHTML = `<section class="agfocus-desktop-view agbrowser aglive"><div class="agbrowser-bar">${bar}` +
     `<select class="aglive-tabs" data-live-tabs aria-label="Browser tab"></select>` +
-    `<span class="agbrowser-actions"><button type="button" class="quiet agbrowser-reconnect" data-live-reconnect aria-label="Reconnect">${typeof AGBROWSER_ICON_RECONNECT === 'string' ? AGBROWSER_ICON_RECONNECT : 'Reconnect'}</button></span></div>` +
+    `<span class="agbrowser-actions">${typeof expand === 'function' ? `<button type="button" class="quiet agbrowser-expand" data-live-expand aria-label="View full screen" title="View full screen">${AGLIVE_ICON_EXPAND}</button>` : ''}` +
+    `<button type="button" class="quiet agbrowser-reconnect" data-live-reconnect aria-label="Reconnect">${typeof AGBROWSER_ICON_RECONNECT === 'string' ? AGBROWSER_ICON_RECONNECT : 'Reconnect'}</button></span></div>` +
     `<div class="agbrowser-stage aglive-stage"><img class="aglive-screen" data-live-screen tabindex="0" alt="${esc(agliveTabLabel(watched))}" draggable="false"></div></section>`;
   const screen = body.querySelector('[data-live-screen]'), picker = body.querySelector('[data-live-tabs]'), stage = body.querySelector('.aglive-stage');
   const remount = next => { dispose(); agliveMount(agentId, body, {...options, tab: next}); };
@@ -128,6 +131,8 @@ async function agliveMount(agentId, body, options) {
   paintTabs(tabs);
   picker.onchange = () => remount(picker.value);
   body.querySelector('[data-live-reconnect]').onclick = () => remount(watched.id);
+  const expander = body.querySelector('[data-live-expand]');
+  if (expander) expander.onclick = () => expand(watched.id);
 
   const size = {width: 0, height: 0};
   let view = null;
@@ -146,6 +151,8 @@ async function agliveMount(agentId, body, options) {
     size.width = picture.width; size.height = picture.height;
     // Laid out at the page's size, whatever size the picture was sent at (the stylesheet still fits it to the stage).
     if (picture.width > 0 && picture.height > 0 && screen.getAttribute('width') !== String(picture.width)) { screen.width = picture.width; screen.height = picture.height; }
+    // The page's shape, width over height, for a host that holds the picture to a height (a Signoff's card does, in signoffs.css).
+    if (picture.width > 0 && picture.height > 0) { const shape = String(picture.width / picture.height); if (stage.dataset.shape !== shape) { stage.dataset.shape = shape; stage.style.setProperty('--aglive-ratio', shape); } }
     screen.src = 'data:image/jpeg;base64,' + picture.data;
     if (Number.isInteger(picture.n)) { newest = picture.n; received(); }
   });
