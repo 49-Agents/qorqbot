@@ -11,13 +11,14 @@ import sqlite3
 import subprocess
 import tempfile
 
-from qorqut.agentic.upgrade import prepare_upgrade
+from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
 from qorqut.bootstrap import native_update_check
 from qorqut.bootstrap.initialize import InitializationError, load_prepared
 from qorqut.extensions import installed_selection
 from qorqut.installation import extensions_configuration
 from qorqut.instance_paths import InstancePaths
 from qorqut.migration import upgrade
+from qorqut.service.ownership import InstanceOwnership
 from qorqut_operations.contracts import DomainError
 
 
@@ -126,10 +127,10 @@ def _instructions(paths, export):
     dirty = _dirty_paths(paths) if any(item.get('code') == 'dirty_git_worktree' for item in conflicts) else []
     unobserved = [item.get('path') for item in conflicts if item.get('code') == 'unobserved_inventory_divergence'
                   and isinstance(item.get('path'), str)]
-    commit = sorted(set(dirty) | set(unobserved))
+    commit = sorted(set(dirty))
     from qorqut_agentic.layout import require_editable
     rejected = []
-    for path in commit:
+    for path in sorted(set(dirty) | set(unobserved)):
         try:
             require_editable([path])
         except Exception:
@@ -169,20 +170,141 @@ def plan(prepared, instance):
             'instructions': instructions, 'backup': list(BACKUP_PATHS)}
 
 
+def _step(name):
+    print(json.dumps({'step': name}), flush=True)
+
+
+def _checkpoint(paths):
+    database = paths.agentic_runtime / 'state.sqlite3'
+    wal = database.with_name(database.name + '-wal')
+    if wal.is_symlink():
+        raise Refused('instructions_unsupported', 'The instruction files could not be checked.')
+    if not wal.exists() or not wal.stat().st_size:
+        return False
+    with closing(sqlite3.connect(database.as_uri() + '?mode=rw', uri=True, timeout=20)) as connection:
+        busy, _, _ = connection.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+        check = connection.execute('PRAGMA quick_check').fetchone()[0]
+    if busy or (wal.exists() and wal.stat().st_size) or check != 'ok':
+        raise Refused('instructions_unsupported', 'The instruction files could not be saved for the update.')
+    return True
+
+
+def _owner_id(paths):
+    with closing(sqlite3.connect(paths.database.as_uri() + '?mode=ro', uri=True)) as connection:
+        row = connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
+    if not row or not isinstance(row[0], str) or not row[0]:
+        raise Refused('store_refused', 'The owner of this installation could not be found.')
+    return row[0]
+
+
+def _adopt(paths, workspace, selection, owner):
+    from qorqut.bootstrap.initialize import owner_context
+    from qorqut.composition.assembly import host_assembly, open_database
+    from qorqut.composition.extension_tables import recorded
+    from qorqut.migration import package_adoption
+    from qorqut.service.changes import ChangeFeed
+    from qorqut.service.runtime import build_runtime
+
+    database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
+    runtime = None
+    closed = False
+    try:
+        runtime = build_runtime(workspace, paths=paths, database=database, extensions=selection, extension_code=False)
+        runtime.ownership = owner
+        with runtime.owned_preparation():
+            try:
+                wanted = package_adoption.plan(runtime, workspace, paths)
+                if wanted['conflicts']:
+                    raise Refused('adoption_conflict', 'Some agents could not be updated.')
+                result = package_adoption.apply(runtime, owner_context(_owner_id(paths)), wanted)
+            finally:
+                try:
+                    runtime.domains.shared_context.close()
+                finally:
+                    try:
+                        database.close()
+                    finally:
+                        closed = True
+        try:
+            owner.acquire()
+        except DomainError as exc:
+            raise Refused('instance_in_use', "Another program is using Qorqbot's data.") from exc
+        return result
+    finally:
+        if not closed:
+            try:
+                if runtime is not None:
+                    runtime.domains.shared_context.close()
+            finally:
+                database.close()
+
+
+def apply(prepared, instance):
+    prepared, instance = Path(prepared), Path(instance)
+    first = plan(prepared, instance)
+    if not first['needed']:
+        return {'needed': False}
+    _, _, components = load_prepared(prepared)
+    paths = InstancePaths(instance, components)
+    selection = _selection(paths)
+    owner = InstanceOwnership(paths).acquire()
+    try:
+        _step('database')
+        database = _database(paths, selection)
+        if database['pending']:
+            with closing(sqlite3.connect(paths.database, isolation_level=None, timeout=30)) as connection:
+                upgrade.apply(connection, selection)
+
+        _step('instructions')
+        checkpointed = _checkpoint(paths)
+        if checkpointed and not first['database']['pending'] and not plan(prepared, instance)['needed']:
+            return {'needed': True}
+        instruction_plan, instructions = _instructions(paths, prepared / 'src')
+        if instructions['scan_first'] or instructions['commit_first']:
+            from qorqut_agentic import AgenticLayer
+            layer = AgenticLayer.open(paths.agentic_root, paths.agentic_runtime, attribution_source='host_installer')
+            if instructions['scan_first']:
+                layer.changes.scan()
+            if instructions['commit_first']:
+                layer.history.commit(f"Keep instruction edits made before the update to {first['version']}",
+                                     paths=instructions['commit_first'],
+                                     author={'name': 'Qorqbot update', 'email': 'qorqbot@localhost'})
+            instruction_plan, _ = _instructions(paths, prepared / 'src')
+        if not instruction_plan.get('complete') or instruction_plan.get('conflicts'):
+            raise Refused('instructions_unsupported', 'The instruction files could not be updated.')
+        apply_upgrade(paths, public_plan(instruction_plan), attribution={
+            'actor_kind': 'human', 'actor_id': _owner_id(paths), 'reason': f"Update to Qorqbot {first['version']}"})
+
+        _step('agents')
+        _adopt(paths, prepared / 'src', selection, owner)
+
+        _step('verify')
+        from qorqut.agentic.installation import open_installation
+        native_update_check.check_store(paths)
+        open_installation(paths, selection.ids)
+        checked = _database(paths, selection)
+        if checked['pending'] or checked['digest'] != checked['target_digest']:
+            raise Refused('store_refused', 'The updated database could not be opened.')
+        native_update_check.check(prepared, instance, recorded_store=True)
+        return {'needed': True}
+    finally:
+        owner.release()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('plan',))
+    parser.add_argument('command', choices=('plan', 'apply'))
     parser.add_argument('--prepared-root', required=True, type=Path)
     parser.add_argument('--instance-root', required=True, type=Path)
     args = parser.parse_args(argv)
     try:
-        result = plan(args.prepared_root, args.instance_root)
+        result = (plan if args.command == 'plan' else apply)(args.prepared_root, args.instance_root)
         response, status = {'ok': True, 'result': result}, 0
     except Refused as exc:
         response, status = {'ok': False, 'error': {'code': exc.code, 'message': exc.message, 'details': exc.details}}, 1
-    except (InitializationError, DomainError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+    except Exception:
         response, status = {'ok': False, 'error': {'code': 'instructions_unsupported',
-                            'message': 'The update could not be checked.', 'details': {}}}, 1
+                            'message': 'The update could not be completed.', 'details': {}}}, 1
     print(json.dumps(response), flush=True)
     return status
 
