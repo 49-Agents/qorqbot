@@ -48,6 +48,9 @@ const appUpdate = (() => {
       } catch (_) {
         if (stopped || mine !== seq) return state.view;
         state.loading = false;
+        if (state.updating && now() - changedAt >= STALLED_MS) state.stalled = true;
+        emit(); settle();
+        return null;
       }
       if (state.updating && now() - changedAt >= STALLED_MS) state.stalled = true;
       emit(); settle();
