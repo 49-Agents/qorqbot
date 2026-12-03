@@ -489,6 +489,27 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            if parts == ["root", "app-update"] and request.method in {"GET", "POST"}:
+                if request.headers.get("authorization") is not None:
+                    raise DomainError("forbidden", "Updates are for the owner's dashboard")
+                context, _ = self.context(actor)
+                with self.runtime.database.read() as uow:
+                    owner = uow.repository("installation").get("service")
+                if context.principal_kind != "human" or not owner or owner["owner_principal_id"] != context.principal_id:
+                    raise DomainError("forbidden", "Only the installation owner can update Qorqbot")
+                from qorqut import app_update
+                runtime_directory = self.runtime.paths.runtime
+                call = partial(app_update.view, runtime_directory)
+                if request.method == "POST":
+                    body = await read_json(request, limit=1024)
+                    checked_fields(body, {"action"}, {"action"})
+                    if not isinstance(body["action"], str) or body["action"] not in {"download", "cancel", "restart", "dismiss"}:
+                        raise DomainError("validation_error", "Choose a valid update action.")
+                    call = partial(app_update.act, runtime_directory, body["action"])
+                data = await anyio.to_thread.run_sync(call)
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
             if parts == ["root", "agent-trust"] and request.method in {"GET", "POST"}:
                 if request.headers.get("authorization") is not None:
                     raise DomainError("forbidden", "Agent trust consent is for the owner's dashboard")
