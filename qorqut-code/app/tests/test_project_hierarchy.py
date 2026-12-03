@@ -12,12 +12,13 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.application import Application
-from qorqut_operations.contracts import (DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal,
+from qorqut_operations.contracts import (DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal, ResourceRef,
                                          new_id, plain)
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.projects import hierarchy
 from qorqut_operations.projects.archive import ProjectArchive
 from qorqut_operations.projects.creation import ProjectCreationOperations
+from qorqut_operations.projects.creation.creation import DIRECTORIES
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.executor import PreparedFileExecutor
 from qorqut_operations.storage.files import FileApplier
@@ -144,6 +145,79 @@ class CreationAndMoves(Fixture):
         self.assertEqual(self.folder(child['id']), expected)
         self.assertEqual(child['workspace_path'], str(expected))
         self.assertTrue((expected / 'code').is_dir())
+
+    def test_registered_legacy_names_in_deeper_folders_are_accepted(self):
+        _, agency = self.legacy_parent()
+        projects = self.paths.operations / 'projects'
+        folder = '49IDE/subprojects/Agency_49.v1'
+        self.folder(agency['id']).rename(projects / folder)
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE projects SET slug=?, folder=?, workspace=? WHERE id=?',
+                                   ('Agency_49.v1', folder, str(projects / folder), agency['id']))
+        child = self.create('Client', agency['id'])
+        self.assertEqual(self.folder(child['id']), projects / folder / 'subprojects/client')
+
+    def test_a_prepared_legacy_folder_can_still_be_validated(self):
+        top, _ = self.legacy_parent()
+        with self.db.read() as uow:
+            plan = self.creation.prepare(self.coordinator, {'name': 'Child', 'parent_project_id': top['id']},
+                                         InvocationOptions(), uow)
+            self.creation.creation.directory_target(plan.changes[1].resource)
+            self.creation.validate(self.coordinator, plan, uow)
+
+    def test_the_new_slug_rule_applies_at_the_top_level_and_under_a_legacy_parent(self):
+        top, _ = self.legacy_parent()
+        for parent in (None, top['id']):
+            for slug in ('49IDE', 'Upper', '-leading', 'bad/name', 'bad\\name', 'a' * 65):
+                with self.subTest(parent=parent, slug=slug):
+                    args = {'name': 'New project', 'slug': slug, **({'parent_project_id': parent} if parent else {})}
+                    with self.assertRaises(DomainError) as refusal:
+                        self.invoke('project_create', args)
+                    self.assertEqual(refusal.exception.code, 'validation_error')
+
+    def test_malformed_or_unsafe_creation_folders_are_invalid_plans(self):
+        for folder in ('top/subprojects', 'top/children/child', '/subprojects/child',
+                       'top/subprojects//subprojects/child', 'top/subprojects/./subprojects/child',
+                       'top/subprojects/../subprojects/child', 'top/subprojects/a\\b/subprojects/child',
+                       'top/subprojects/a\0b/subprojects/child', 'top/subprojects/Child',
+                       'top/subprojects/child/'):
+            with self.subTest(folder=folder):
+                resource = ResourceRef(DIRECTORIES, folder, None, 'global')
+                with self.assertRaises(DomainError) as refusal:
+                    self.creation.creation.directory_target(resource)
+                self.assertEqual(refusal.exception.code, 'invalid_plan')
+
+    def test_a_well_formed_folder_different_from_the_registered_parent_is_refused(self):
+        top, _ = self.legacy_parent()
+        with self.db.read() as uow:
+            plan = self.creation.prepare(self.coordinator, {'name': 'Child', 'parent_project_id': top['id']},
+                                         InvocationOptions(), uow)
+            values = plain(plan.changes[0].values)
+            values['project']['folder'] = 'elsewhere/subprojects/child'
+            altered = replace(plan, changes=(replace(plan.changes[0], values=values), plan.changes[1]))
+            with self.assertRaises(DomainError) as refusal:
+                self.creation.creation.check_frozen(altered, uow)
+            self.assertEqual(refusal.exception.code, 'revision_conflict')
+
+    def test_case_collisions_still_refuse_creation_under_a_legacy_parent(self):
+        top, agency = self.legacy_parent()
+        (self.paths.operations / 'projects' / 'CLIENT').mkdir()
+        for slug in ('client', 'agency-49agents'):
+            with self.subTest(slug=slug):
+                with self.assertRaises(DomainError) as refusal:
+                    self.invoke('project_create', {'name': 'New project', 'slug': slug, 'parent_project_id': top['id']})
+                self.assertEqual(refusal.exception.code, 'revision_conflict')
+        self.assertTrue(self.folder(agency['id']).is_dir())
+
+    def test_repeating_creation_under_a_legacy_parent_with_the_same_key_returns_the_same_project(self):
+        top, _ = self.legacy_parent()
+        args = {'name': 'Child', 'parent_project_id': top['id']}
+        options = InvocationOptions(idempotency_key=new_id())
+        first = plain(self.app.invoke(self.coordinator, 'project_create', args, options))
+        second = plain(self.app.invoke(self.coordinator, 'project_create', args, options))
+        self.assertEqual((first['status'], second['status']), ('ok', 'ok'))
+        self.assertEqual(first['data'], second['data'])
+        self.assertTrue((self.folder(first['data']['project_id']) / 'code').is_dir())
 
     def test_a_subproject_is_a_project_whose_folder_sits_inside_its_parent_s_at_any_depth(self):
         top = self.create('Forty-nine')

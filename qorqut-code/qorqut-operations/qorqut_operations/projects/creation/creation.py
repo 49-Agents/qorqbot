@@ -78,7 +78,8 @@ class Creation:
 
         A top-level project's folder is its slug; a subproject's is ``<parent folder>/subprojects/<slug>``."""
         parts = folder.split("/") if isinstance(folder, str) else []
-        if (not parts or len(parts) % 2 == 0 or any(SLUG.fullmatch(part) is None for part in parts[::2])
+        if (not parts or len(parts) % 2 == 0 or SLUG.fullmatch(parts[-1]) is None
+                or any(part in {"", ".", ".."} or "\\" in part or "\0" in part for part in parts)
                 or any(part != hierarchy.SUBPROJECTS for part in parts[1::2])):
             return None
         return {"slug": parts[-1], "folder": folder if len(parts) > 1 else None}
