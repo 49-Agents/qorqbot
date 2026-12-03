@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Update a native folder from a checked local archive."""
+"""Update a native folder using the updater in its installed runtime.
+
+The caller supplies an archive and its SHA-256, or the launcher passes a request.
+The updater replaces runtime/ and the qorqbot launcher. It asks update_carry.py
+to back up and update instance data when needed, and asks the new runtime to
+perform setup and the final admission check. The journal moves from prepared
+to switched, optionally carrying, then complete; recovery uses restoring and
+restored-before-start.
+
+It never downloads a package or starts Qorqbot in manual mode. It does not roll
+back an update after the new version has started.
+"""
 import argparse
 from contextlib import closing
 from datetime import datetime, timezone
@@ -394,7 +405,7 @@ def apply_request(root, launcher):
 
 
 def main(argv=None, *, progress=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description='Update Qorqbot from a checked local archive.')
     parser.add_argument('archive', type=Path, nargs='?')
     parser.add_argument('--sha256')
     parser.add_argument('--recover', action='store_true')

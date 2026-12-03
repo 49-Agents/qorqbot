@@ -64,6 +64,24 @@ class RootCase(unittest.TestCase):
         (self.run / 'update-request.json').write_text(json.dumps(self.request if request is None else request))
 
 
+class DescriptionTests(unittest.TestCase):
+    def test_maintainer_description_and_plain_command_help(self):
+        description = ' '.join(native_update.__doc__.split())
+        for phrase in ('installed runtime', 'archive and its SHA-256', 'launcher passes a request',
+                       'update_carry.py', 'new runtime', 'final admission check', 'prepared', 'switched',
+                       'carrying', 'complete', 'restoring', 'restored-before-start',
+                       'never downloads', 'manual mode', 'after the new version has started'):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, description)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_code:
+            native_update.main(['--help'])
+        self.assertEqual(exit_code.exception.code, 0)
+        self.assertIn('--sha256', output.getvalue())
+        self.assertIn('--apply-request', output.getvalue())
+        self.assertNotIn('journal', output.getvalue())
+
+
 class RequestValidationTests(RootCase):
     def test_valid_requests_accept_boundaries_and_prerelease(self):
         for changes in ({}, {'port': 1024}, {'port': 65535}, {'version': '1.8.0-rc.1'}):
