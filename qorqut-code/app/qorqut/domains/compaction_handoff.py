@@ -33,7 +33,7 @@ from qorqut.composition.compactions import TABLE
 from qorqut.management.identity import configured_ordubashy
 
 NAME = "compaction_handoff_file"
-STATUSES = ("done", "partly", "remaining")
+STATUSES = ("done", "partly", "remaining", "on_tasks")
 OPEN = ("partly", "remaining")
 STOPPED = (("doing", "Step in progress"), ("last_action", "Last action and its result"), ("next_action", "Next action"),
            ("waiting_on", "Waiting on"))
@@ -53,7 +53,9 @@ GET_SCHEMA = schema({"scope": {"const": "global"}})
 FILE_SCHEMA = schema({
     "scope": {"const": "global"},
     "messages": {"type": "array", "maxItems": 4 * MAX_MESSAGES, "items": schema(
-        {"id": HANDLE, "status": {"enum": list(STATUSES)}, "note": NOTE, "task_id": TASK, "next_step": STEP},
+        {"id": HANDLE, "status": {"enum": list(STATUSES)}, "note": NOTE, "task_id": TASK, "next_step": STEP,
+         "parts": {"type": "array", "maxItems": 8, "items": schema(
+             {"task_id": TASK, "part": LINE, "next_step": STEP}, ("task_id", "part"))}},
         ("id", "status", "note"))},
     "tasks": {"type": "array", "maxItems": 20, "items": schema({"task_id": TASK, "note": NOTE, "next_step": STEP},
                                                                ("task_id", "note"))},
@@ -230,6 +232,19 @@ class CompactionHandoff:
                 if entry["status"] in OPEN and not entry.get("task_id") and coordinator:
                     problems.append(f"{entry['id']} is {entry['status']} and names no Task: give task_id, and create the Task "
                                     "first if none holds this work.")
+                if entry["status"] == "on_tasks":
+                    if not entry.get("parts"):
+                        problems.append(f"{entry['id']} is on_tasks and names no parts: give parts with an open Task for each part.")
+                    if "task_id" in entry or "next_step" in entry:
+                        problems.append(f"{entry['id']} is on_tasks: give parts instead of task_id and next_step.")
+                    seen = set()
+                    for part in entry.get("parts", ()):
+                        identity = part["task_id"].strip().lower()
+                        if identity in seen:
+                            problems.append(f"{entry['id']} names Task {part['task_id'].strip()} twice.")
+                        seen.add(identity)
+                elif "parts" in entry:
+                    problems.append(f"{entry['id']} is {entry['status']} but gives parts: use parts only for on_tasks.")
         answered = [message for message in listed if message["handle"] in given]
         # A handoff that was asked for answers its whole fixed list. One filed unasked answers up to the newest message it
         # gives a status; anything the owner wrote after that reaches the next conversation as a new message.
@@ -241,15 +256,30 @@ class CompactionHandoff:
 
         builder = PlanBuilder(ctx, NAME, args, "File the compaction handoff", clock=self.clock, namespace="global",
                               affected_scope={"kind": "global"})
+        part_handles = {}
+        for message in answered:
+            entry = given[message["handle"]]
+            if entry["status"] == "on_tasks":
+                for part in entry.get("parts", ()):
+                    part_handles.setdefault(part["task_id"].strip(), set()).add(entry["id"])
         writes = self.writes(args, [(message, given[message["handle"]]) for message in answered])
         tasks = {}
         for key, write in writes.items():
+            handles = part_handles.get(key, ())
             try:
-                tasks[key] = self.compose(ctx, builder, key, write, options, uow, guard=not coordinator)
+                tasks[key] = self.compose(ctx, builder, key, write, options, uow, guard=not coordinator or bool(handles),
+                                          require_open=bool(handles))
             except DomainError as error:
                 if error.code not in {"not_found", "validation_error", "record_moved", "forbidden"}:
                     raise
-                problems.append(f"Task {key}: {error.message}")
+                if handles:
+                    for handle in sorted(handles):
+                        if error.details and error.details.get("closed_on_tasks"):
+                            problems.append(f"{handle} is on_tasks but {error.message}")
+                        else:
+                            problems.append(f"{handle}: Task {key}: {error.message}")
+                else:
+                    problems.append(f"Task {key}: {error.message}")
         if problems:
             raise DomainError("validation_error", "The handoff was not filed. " + " ".join(problems), details={"problems": problems})
 
@@ -298,6 +328,10 @@ class CompactionHandoff:
                 # The owner's words stay where they were written: a Task note is read by the Task's workers.
                 add(entry["task_id"], f"Handoff: the owner's message of {when(message['at'])} is {entry['status']}. {entry['note']}",
                     entry.get("next_step", ""))
+            if entry["status"] == "on_tasks":
+                for part in entry.get("parts", ()):
+                    add(part["task_id"], f"Handoff: the owner's message of {when(message['at'])} is on_tasks. {entry['note']}",
+                        part.get("next_step", ""))
         for item in args.get("tasks", ()):
             add(item["task_id"], "Handoff: " + item["note"], item.get("next_step", ""))
         stopped = args["stopped"]
@@ -308,7 +342,7 @@ class CompactionHandoff:
             add(item["task_id"], "Handoff: started and not finished: " + item["pending"])
         return found
 
-    def compose(self, ctx, builder, task_id, write, options, uow, *, guard=False):
+    def compose(self, ctx, builder, task_id, write, options, uow, *, guard=False, require_open=False):
         """Prepare one Task's note and next step with the Task service's own validation and adopt its effects into the
         filing's plan. The Task is found by its id in whatever scope it is. A closed Task gets the note only. With ``guard``,
         a write the caller's policy denies is a reason the filing is refused for, not a bare denial of the whole call."""
@@ -319,6 +353,9 @@ class CompactionHandoff:
         project = None if namespace == "global" else namespace.removeprefix("project:")
         identity, scope = located["task_id"], ({} if project else {"scope": "global"})
         row = uow.repository("tasks", project_id=project).get(identity, required=True)
+        if require_open and (row["status"] in CLOSED_STATES or row["archived"]):
+            raise DomainError("validation_error", f"Task {task_id} is closed: mark the message done if nothing of it is open, "
+                              "or name the open Task that holds the rest.", details={"closed_on_tasks": True})
         note = "\n".join(write["notes"])
         if write["next_step"] and row["status"] not in CLOSED_STATES:
             operation, arguments = "tasks_update", {"task_id": identity, "changes": {"next_step": write["next_step"]}, "note": note, **scope}
