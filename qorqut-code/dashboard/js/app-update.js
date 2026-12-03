@@ -76,10 +76,62 @@ const appUpdate = (() => {
     return {state, refresh, run, stop};
   }
 
-  let shared = null;
-  const sharedController = () => shared || (shared = controller());
-  const view = () => sharedController().state.view;
+  function rowState(view, {pending = null, error = ''} = {}) {
+    if (!view?.supported) return null;
+    const version = view.available?.version || '', row = {text: '', action: null, label: '', notes: '', progress: null, error};
+    if (view.last) {
+      row.text = view.last.ok ? `Qorqbot was updated to ${view.last.version}.`
+        : `The update to ${view.last.version} was not installed. ${view.last.message || ''}`.trim();
+      row.action = 'dismiss'; row.label = 'OK';
+    } else if (view.phase === 'downloading') {
+      row.text = `Downloading Qorqbot ${version}…`; row.action = 'cancel'; row.label = 'Cancel';
+      row.progress = typeof view.progress === 'number' && Number.isFinite(view.progress)
+        ? Math.max(0, Math.min(100, Math.round(view.progress))) : null;
+    } else if (view.phase === 'verifying') {
+      row.text = 'Checking the download…';
+    } else if (view.phase === 'ready') {
+      row.text = `Qorqbot ${version} is ready to install. Qorqbot restarts and is away for a few minutes. Agents stop and start again when you next message them.`;
+      row.action = 'restart'; row.label = 'Restart and update';
+    } else if (view.phase === 'failed') {
+      row.text = view.message || ''; row.action = 'download'; row.label = 'Try again';
+    } else if (view.available && view.phase === 'idle') {
+      row.text = `Qorqbot ${version} is available.`; row.action = 'download'; row.label = 'Download update';
+      row.notes = view.available.notes_url || '';
+    } else {
+      row.text = 'Qorqbot is up to date.';
+    }
+    row.phase = view.phase; row.pending = pending;
+    return row;
+  }
+  function rowHtml(row) {
+    if (!row) return '';
+    const safeNotes = row.notes && typeof safeLinkUrl === 'function' ? safeLinkUrl(row.notes) : '';
+    const notes = safeNotes ? ` <a href="${esc(safeNotes)}" target="_blank" rel="noopener noreferrer">What's new</a>` : '';
+    const bar = row.phase === 'downloading' || row.phase === 'verifying'
+      ? `<div class="ac-progress${row.progress === null ? ' is-indeterminate' : ''}" role="progressbar" aria-label="Qorqbot download" aria-valuemin="0" aria-valuemax="100"${row.progress === null ? '' : ` aria-valuenow="${row.progress}"`}><i${row.progress === null ? '' : ` style="width:${row.progress}%"`}></i></div>${row.progress === null ? '' : `<p class="ac-percent">${row.progress}%</p>`}` : '';
+    const button = row.action ? `<button type="button" data-update-action="${esc(row.action)}"${row.pending ? ' disabled' : ''}>${esc(row.label)}</button>` : '';
+    return `<div class="st-row" data-search="update version download release"><div class="st-row-text"><div class="st-label">Update</div><div class="st-help">${esc(row.text)}${notes}</div>${bar}${row.error ? `<p class="ac-error" role="alert">${esc(row.error)}</p>` : ''}</div><div class="st-control">${button}</div></div>`;
+  }
 
-  return {read, act, needsPoll, controller, view};
+  let shared = null, rowHost = null, rowPainted = () => {};
+  function paintRow(state) {
+    if (!rowHost) return;
+    if (!rowHost.isConnected) { rowHost = null; return; }
+    rowHost.innerHTML = rowHtml(rowState(state.view, state));
+    rowPainted();
+  }
+  const sharedController = () => shared || (shared = controller({onChange: paintRow}));
+  const view = () => sharedController().state.view;
+  const refresh = () => sharedController().refresh();
+  function mount(host, {onPaint = () => {}} = {}) {
+    rowHost = host; rowPainted = onPaint;
+    host.addEventListener('click', event => {
+      const button = event.target.closest('[data-update-action]');
+      if (button && !button.disabled) void sharedController().run(button.dataset.updateAction);
+    });
+    paintRow(sharedController().state);
+  }
+
+  return {read, act, needsPoll, controller, rowState, rowHtml, view, refresh, mount};
 })();
 if (typeof module !== 'undefined') module.exports = appUpdate;
