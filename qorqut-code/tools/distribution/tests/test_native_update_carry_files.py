@@ -57,6 +57,9 @@ if mode in ('fail', 'lockfail'):
     sys.exit(1)
 for step in ('instructions', 'agents', 'verify'):
     print(json.dumps({'step': step}), flush=True)
+    if mode == 'verifyfail' and step == 'verify':
+        print(json.dumps({'ok': False, 'error': {'code': 'test', 'message': 'The test update failed.', 'details': {}}}), flush=True)
+        sys.exit(1)
 print(json.dumps({'ok': True, 'result': {}}), flush=True)
 '''
 
@@ -249,8 +252,19 @@ class CarryFilesTests(unittest.TestCase):
         self.assertTrue(run())
         self.assertEqual(record['phase'], 'carrying')
         self.assertEqual([entry['phase'] for entry in saved], ['carrying'])
-        self.assertEqual(progress, [(step, state) for step in ('backup', 'database', 'instructions', 'agents', 'verify')
-                                    for state in ('running', 'done')])
+        self.assertEqual(progress, [(step, state) for step in ('backup', 'database', 'instructions', 'agents')
+                                    for state in ('running', 'done')] + [('verify', 'running')])
+
+    def test_failed_verification_marks_the_step_failed(self):
+        (self.root / 'mode').write_text('verifyfail')
+        before = self.snapshot()
+        record, _, progress, run = self.run_update()
+        with self.assertRaisesRegex(ValueError, 'The test update failed'):
+            run()
+        self.assertEqual(progress, [(step, state) for step in ('backup', 'database', 'instructions', 'agents')
+                                    for state in ('running', 'done')] + [('verify', 'running'), ('verify', 'failed')])
+        self.assertEqual(record['phase'], 'switched')
+        self.assertEqual(self.snapshot(), before)
 
     def test_no_work_skips_four_steps(self):
         (self.root / 'mode').write_text('none')

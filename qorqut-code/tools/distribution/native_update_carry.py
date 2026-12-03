@@ -449,7 +449,7 @@ def _apply(root, env, progress):
             if current is not None:
                 progress(current, 'failed')
             raise ValueError(_message(last or {}))
-        if current is not None:
+        if current is not None and current != 'verify':
             progress(current, 'done')
 
 
