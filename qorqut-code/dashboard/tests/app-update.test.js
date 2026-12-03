@@ -251,6 +251,15 @@ test('startup in restarting shows the card and a failed result returns to the ro
   assert.match(host.innerHTML, /The update to 1\.8\.0 was not installed\. The update could not finish\./);
 });
 
+test('the card title gains the version as soon as it is known', async () => {
+  const page = freshPage([view('restarting', {available: null}), install([{id: 'stop', state: 'running'}])]);
+  await page.app.start();
+  const section = page.doc.body.children[1].querySelector('section');
+  assert.match(section.innerHTML, /<h2 id="app-update-title">Updating Qorqbot<\/h2>/);
+  await page.timer.tick();
+  assert.match(section.innerHTML, /<h2 id="app-update-title">Updating Qorqbot to 1\.8\.0<\/h2>/);
+});
+
 test('About retains the version link only when in-app update is unsupported', async () => {
   const settings = source('js/settings.js'), start = settings.indexOf('async function paintAbout(pane)');
   const code = settings.slice(start, settings.indexOf('\nfunction envError', start));

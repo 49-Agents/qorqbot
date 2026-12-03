@@ -135,7 +135,8 @@ const appUpdate = (() => {
   }
   function cardHtml(state) {
     const list = steps(state.view).map(step => `<li data-update-step="${step.id}" data-state="${step.state}"><span class="app-update-mark" aria-hidden="true">${MARKS[step.state][0]}</span><span>${esc(step.label)}</span><span class="ac-sr">${MARKS[step.state][1]}</span></li>`).join('');
-    return `<h2 id="app-update-title">Updating Qorqbot to ${esc(state.version)}</h2>
+    const title = state.version ? `Updating Qorqbot to ${esc(state.version)}` : 'Updating Qorqbot';
+    return `<h2 id="app-update-title">${title}</h2>
       <p>Keep this page open. Qorqbot comes back by itself.</p>
       ${state.view?.phase === 'installing' ? '' : '<p class="app-update-restarting" role="status">Restarting…</p>'}
       <ol class="app-update-steps">${list}</ol>
