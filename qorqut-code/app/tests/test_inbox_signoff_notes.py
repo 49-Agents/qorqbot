@@ -9,7 +9,7 @@ from qorqut.inbox.service import InboxService
 from qorqut.transport.mcp_presentation import present, serialize
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import new_id, plain
-from qorqut_operations.inbox.service import ENTRY_LIMIT, ENTRY_TEXT
+from qorqut_operations.inbox.service import ENTRY_TEXT
 from qorqut_operations.records.resources import READ_OPERATIONS, RelatedResources
 
 import test_signoff_acknowledge as acknowledge
@@ -80,6 +80,7 @@ class SignoffInboxNotesTests(unittest.TestCase):
         self.assertEqual(result.status, 'ok', result.error)
         item = self.item(signoff['id'])
         self.assertNotIn('entries', item)
+        self.assertNotIn('entries_more', item)
         self.assertNotIn('note_ids', json.loads(self.stored(item['id'])['visibility_json']))
 
     def test_another_agent_comment_without_a_decision_reaches_the_proposer(self):
@@ -127,10 +128,11 @@ class SignoffInboxNotesTests(unittest.TestCase):
         items = {item['id']: item for item in plain(self.inbox_result().data)['items']}
         self.assertEqual(items[mixed_id]['entries'], [{'kind': 'note', 'text': 'Owner note.', 'by': 'Synthetic owner'}])
         self.assertNotIn('entries', items[own_only_id])
+        self.assertNotIn('entries_more', items[own_only_id])
 
-    def test_grouped_response_keeps_capture_order_and_limits_entries(self):
+    def test_ten_grouped_response_notes_are_all_shown_in_capture_order(self):
         questions = [{'id': 'q' + str(index), 'prompt': 'Question ' + str(index), 'selection_mode': 'none'}
-                     for index in range(ENTRY_LIMIT)]
+                     for index in range(10)]
         form = {'schema_version': 2, 'kind': 'question', 'title': 'Several questions',
                 'explanation': 'Please answer.', 'questions': questions}
         created = self.app.invoke(self.worker, 'signoffs_input_create',
@@ -139,16 +141,40 @@ class SignoffInboxNotesTests(unittest.TestCase):
         signoff = plain(created.data)['signoff']
         answers = [{'question_id': question['id'], 'selected_choices': [], 'notes': 'Answer ' + str(index)}
                    for index, question in enumerate(questions)]
-        result = self.respond(signoff, answers=answers, notes='One more note.')
+        result = self.respond(signoff, answers=answers)
         self.assertEqual(result.status, 'ok', result.error)
         item = self.item(signoff['id'])
         with self.db.read() as uow:
             notes = [dict(row) for row in uow.connection.execute(
                 'SELECT id,body FROM signoff_notes WHERE signoff_id=? ORDER BY sequence', (signoff['id'],))]
-        self.assertEqual(len(notes), ENTRY_LIMIT + 1)
+        self.assertEqual(len(notes), 10)
         self.assertEqual(json.loads(self.stored(item['id'])['visibility_json'])['note_ids'], [note['id'] for note in notes])
         self.assertEqual(item['entries'], [{'kind': 'note', 'text': note['body'], 'by': 'Synthetic owner'}
-                                           for note in notes[:ENTRY_LIMIT]])
+                                           for note in notes])
+        self.assertNotIn('entries_more', item)
+
+    def test_fourteen_notes_report_the_remaining_count_in_text(self):
+        other = self.posted(self.worker, key='other-report', form={'title': 'Other report'})
+        other_answer = self.respond(other, notes='A different card.')
+        self.assertEqual(other_answer.status, 'ok', other_answer.error)
+        other_id = plain(other_answer.data)['signoff']['decision']['message_id']
+        signoff = self.posted(self.worker)
+        peer = self.agent('global-worker')
+        with self.db.transaction() as uow:
+            row = self.signoffs._row(peer, signoff['id'], uow)
+            own = self.signoffs.notes.append(self.worker, row, 'My own note.', uow)
+            notes = [self.signoffs.notes.append(peer, row, 'Note ' + str(index), uow) for index in range(14)]
+        item = self.item(signoff['id'], 'note_added')
+        expected = [{'kind': 'note', 'text': note['body'], 'by': 'global-worker'} for note in notes[:12]]
+        self.assertEqual(item['entries'], expected)
+        self.assertEqual(item['entries_more'], 2)
+        mixed_id = self.insert_event(signoff, [own['id'], other_id, *(note['id'] for note in notes)])
+        mixed = next(row for row in plain(self.inbox_result().data)['items'] if row['id'] == mixed_id)
+        self.assertEqual((mixed['entries'], mixed['entries_more']), (expected, 2))
+        rendered = serialize(present('inbox_list', self.inbox_result().to_dict(), 'text'))
+        shown = yaml.safe_load(rendered)
+        shown_item = next(row for row in shown['data']['items'] if row['id'] == item['id'])
+        self.assertEqual(shown_item['entries_more'], 2)
 
     def test_presentation_capture_keeps_its_own_event_without_note_ids(self):
         signoff = self.posted(self.worker)
@@ -173,7 +199,8 @@ class SignoffInboxNotesTests(unittest.TestCase):
 
     def test_inbox_tool_descriptions_explain_signoff_notes_and_handling(self):
         self.assertIn("A Signoff event's entries list notes written with it in the author's own words, often a new request; "
-                      'truncated means the rest is on the Signoff.', self.registry.get('inbox_list').description)
+                      'truncated means the rest is on the Signoff, and entries_more is the number of further notes to read '
+                      'on the Signoff.', self.registry.get('inbox_list').description)
         self.assertIn('An event with a note in entries is handled only after every request in the note is acted on or recorded.',
                       self.registry.get('inbox_acknowledge').description)
 
