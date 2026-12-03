@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""Offline, same-schema updates of the native core folder; never replaces instance data.
-
-The caller supplies a local archive and its separately verified SHA-256. There
-is no feed or automatic download. Schema-changing and extension-bearing updates
-require a qualified migration and are refused by this first updater.
-"""
+"""Update a native folder from a checked local archive."""
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import os
@@ -39,6 +35,52 @@ def load_launcher(runtime):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load_carry():
+    spec = importlib.util.spec_from_file_location('qorqbot_update_carry', Path(__file__).resolve().parent / 'update_carry.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+STEP_LABELS = {
+    'stop': 'Closing agent sessions', 'unpack': 'Unpacking the new version', 'check': 'Checking the package',
+    'switch': 'Switching to the new version', 'setup': 'Setting up', 'backup': 'Backing up your data',
+    'database': 'Updating the database', 'instructions': 'Updating agent instructions', 'agents': 'Updating agents',
+    'verify': 'Checking that everything opens', 'start': 'Starting Qorqbot',
+}
+
+
+def now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+class Progress:
+    def __init__(self, launcher=None, path=None, before=None, version=None):
+        self.launcher, self.path = launcher, path
+        self.value = {'format': 1, 'from': before, 'version': version, 'state': 'running', 'message': None,
+                      'started_at': now(), 'finished_at': None,
+                      'steps': [{'id': name, 'state': 'pending'} for name in STEP_LABELS]}
+        self.printed = set()
+        self.reason = None
+        self.current = None
+
+    def write(self):
+        if self.path:
+            self.launcher.save_json(self.path, self.value)
+
+    def __call__(self, step, state):
+        row = next(row for row in self.value['steps'] if row['id'] == step)
+        row['state'] = state
+        if state == 'running':
+            self.current = step
+        elif self.current == step:
+            self.current = None
+        if not self.path and step not in self.printed and state in ('running', 'skipped'):
+            print(STEP_LABELS[step] + (' (not needed)' if state == 'skipped' else ''), flush=True)
+            self.printed.add(step)
+        self.write()
 
 
 def runtime_processes(runtime):
@@ -86,6 +128,24 @@ def retain_completed(root, launcher):
     journal.rename(archive / 'update.json')
 
 
+def prune_completed(root, launcher):
+    folder = root / '.updates'
+    if not folder.exists():
+        return
+    records = []
+    for path in folder.iterdir():
+        if not path.is_dir() or len(path.name) != 32 or any(char not in '0123456789abcdef' for char in path.name):
+            continue
+        try:
+            record = launcher.read_json(path / 'update.json')
+            if record.get('phase') in {'complete', 'restored-before-start'}:
+                records.append(path)
+        except (OSError, ValueError, AttributeError):
+            continue
+    for path in sorted(records, key=lambda item: item.stat().st_mtime_ns, reverse=True)[2:]:
+        shutil.rmtree(path)
+
+
 # The store's record of the tables extensions made (``qorqut.composition.extension_tables.RECORD_TABLE``). This file
 # runs from the installed runtime with the system Python, so it names the table instead of importing it.
 RECORD_TABLE = 'extensiontables'
@@ -94,12 +154,10 @@ RECORD_TABLE = 'extensiontables'
 def require_supported_store(db, schema_target):
     """Judge the instance's store before the switch; True when it holds the record of extension tables.
 
-    A store without the record must carry exactly the update's core-only identity, as before the record existed. A
+    A store without the record must carry exactly the installed core-only identity, as before the record existed. A
     store with the record carries an identity that also covers its recorded tables, so the raw comparison cannot judge
     it: the new runtime's admission check (``native_update_check --recorded-store``) opens it read-only with the
-    instance's selection and the record, and its refusal restores the previous runtime. A new runtime whose check does
-    not know that option refuses it, so a record is never admitted by a runtime that cannot read it. The payload
-    ``schema_target`` equality, checked before this, still holds the core schema fixed."""
+    instance's selection and the record, and its refusal restores the previous runtime."""
     with closing(sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True)) as connection:
         observed = connection.execute("SELECT name, version, digest FROM target_identity WHERE id='target'").fetchone()
         recorded = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -136,7 +194,7 @@ def restore_runtime(root, launcher, record):
     launcher.save_json(root / '.run/update.json', record)
 
 
-def recover(root, launcher):
+def recover(root, launcher, carry):
     """Restore only a runtime whose replacement has never been admitted to start."""
     journal = root / '.run/update.json'
     if not journal.exists():
@@ -146,14 +204,16 @@ def recover(root, launcher):
         retain_completed(root, launcher)
         print('Completed update records retained in .updates. Qorqbot can start normally.')
         return
-    if record.get('phase') not in {'prepared', 'switched', 'restoring'}:
+    if record.get('phase') not in {'prepared', 'switched', 'carrying', 'restoring'}:
         raise ValueError('Unrecognized update recovery state; no files were changed')
+    if record.get('phase') == 'carrying':
+        carry.restore(root, record)
     restore_runtime(root, launcher, record)
     retain_completed(root, launcher)
     print('Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
 
 
-def main(argv=None):
+def main(argv=None, *, progress=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive', type=Path, nargs='?')
     parser.add_argument('--sha256')
@@ -162,6 +222,8 @@ def main(argv=None):
     root = Path(__file__).resolve().parent.parent
     runtime, instance = root / 'runtime', root / 'instance'
     launcher = load_launcher(runtime if runtime.exists() else root / '.previous-runtime')
+    carry = load_carry()
+    progress = progress or Progress()
     os.umask(0o077)
     if args.recover:
         if args.archive or args.sha256:
@@ -173,6 +235,9 @@ def main(argv=None):
         actual = hashlib.file_digest(archive_stream, 'sha256').hexdigest()
         archive_stream.seek(0)
         if actual != args.sha256.lower():
+            archive_stream.close()
+            progress('check', 'running')
+            progress.reason = 'The download did not pass its check.'
             raise ValueError('Update archive checksum mismatch')
     stage, previous = root / '.update-staging', root / '.previous-runtime'
     journal = root / '.run/update.json'
@@ -185,51 +250,68 @@ def main(argv=None):
             if args.recover:
                 if runtime_processes(runtime) or runtime_processes(previous):
                     raise ValueError('Stop this installation’s remaining processes before recovery')
-                recover(root, launcher)
+                recover(root, launcher, carry)
                 return 0
+            progress('stop', 'running')
             retain_completed(root, launcher)
             if stage.exists() or previous.exists():
                 raise ValueError('Unrecorded update files remain; inspect them before another update')
             launcher.require_completed_extension_installs(runtime)
             env = launcher.environment(root, instance / 'home')
+            progress.reason = 'Close the agents running in terminals, then try again.'
             launcher.require_no_terminal_agents(root, env)
+            progress.reason = None
             launcher.stop_managed_hosts(root, env)
             launcher.stop_agent_browsers(root)
+            progress.reason = 'Close the remaining Qorqbot processes, then try again.'
             if runtime_processes(runtime):
                 raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before updating')
+            progress.reason = None
             config = launcher.read_json(instance / 'config/extensions.json')
             # The old treg factory is accepted here on purpose: an installation that still selects it is carried over by
             # the new launcher's first start, which takes it out of this list.
             bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
                        launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY}
+            progress.reason = 'The selected extensions cannot be updated with this package.'
             if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
                 raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports '
                                  'core, the bundled calendar provider, the treg extension or the entry an installation '
                                  'made before it, the bundled OpenRouter extension, the bundled WhatsApp connector, '
                                  'the bundled Google connection and the bundled Slack connector')
+            progress.reason = None
+            progress('stop', 'done')
             stage.mkdir(mode=0o700)
             try:
+                progress('unpack', 'running')
                 unpack(archive_stream, stage)
                 archive_stream.close()
+                progress('unpack', 'done')
+                progress('check', 'running')
                 new_runtime = stage / 'qorqbot/runtime'
                 new = launcher.verify(new_runtime)
                 old = launcher.read_json(runtime / 'PAYLOAD.json')
+                progress.reason = 'This update is for a different operating system or computer.'
                 if new.get('platform', 'ubuntu24-x86_64') != old.get('platform', 'ubuntu24-x86_64'):
                     raise ValueError('The update targets a different operating system or CPU')
-                if not new.get('schema_target') or new['schema_target'] != old.get('schema_target'):
-                    raise ValueError('This update changes the database schema; a qualified migration is required')
-                recorded = require_supported_store(instance / 'operations/.runtime/operations.sqlite3', new['schema_target'])
+                progress.reason = 'The existing data does not match this version of Qorqbot.'
+                recorded = require_supported_store(instance / 'operations/.runtime/operations.sqlite3', old.get('schema_target'))
+                progress.reason = None
+                progress('check', 'done')
                 shutil.copy2(root / 'qorqbot', stage / 'previous-launcher')
                 record = {'format': 1, 'phase': 'prepared', 'archive_sha256': actual,
                           'before': old.get('version'), 'after': new.get('version'),
                           'old_payload_sha256': file_sha(runtime / 'PAYLOAD.json'),
                           'old_launcher_sha256': file_sha(stage / 'previous-launcher')}
                 launcher.save_json(journal, record)
+                progress('switch', 'running')
                 runtime.rename(previous)
                 try:
                     new_runtime.rename(runtime)
                     record['phase'] = 'switched'
                     launcher.save_json(journal, record)
+                    progress('switch', 'done')
+                    progress('setup', 'running')
+                    progress.reason = 'The new version could not be set up.'
                     # The environment must be created at its final absolute path.
                     setup = ('import importlib.util,pathlib,sys;'
                              'root=pathlib.Path(sys.argv[1]);'
@@ -239,17 +321,40 @@ def main(argv=None):
                              'm.prepare(root,env);m.initialize(root,env)')
                     subprocess.run([sys.executable, '-I', '-B', '-c', setup, root],
                                    env=env, cwd=root, check=True)
+                    progress('setup', 'done')
+                    progress.reason = None
+                    try:
+                        carried = carry.run(root, env, record, lambda value: launcher.save_json(journal, value),
+                                            progress, instance_lock)
+                    except ValueError as error:
+                        progress.reason = str(error)
+                        if progress.current is None:
+                            progress.current = 'backup'
+                        raise
+                    if not carried:
+                        for step in ('backup', 'database', 'instructions', 'agents'):
+                            progress(step, 'skipped')
+                    progress('verify', 'running')
+                    progress.reason = 'The final checks did not pass.'
                     subprocess.run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.native_update_check',
                                     '--prepared-root', runtime, '--instance-root', instance,
                                     *(['--recorded-store'] if recorded else [])], env=env, cwd=root, check=True)
-                except BaseException:
-                    # No new application was admitted and no data migration ran. Keep failed bytes for inspection.
+                    progress('verify', 'done')
+                    progress.reason = None
+                    shutil.copy2(stage / 'qorqbot/qorqbot', root / '.qorqbot-new')
+                    (root / '.qorqbot-new').replace(root / 'qorqbot')
+                    record['phase'] = 'complete'
+                    launcher.save_json(journal, record)
+                except BaseException as error:
+                    if isinstance(error, carry.RestoreFailed):
+                        raise
+                    if record.get('phase') == 'carrying':
+                        carry.restore(root, record)
                     restore_runtime(root, launcher, record)
                     raise
-                shutil.copy2(stage / 'qorqbot/qorqbot', root / '.qorqbot-new')
-                (root / '.qorqbot-new').replace(root / 'qorqbot')
-                record['phase'] = 'complete'
-                launcher.save_json(journal, record)
+                prune_completed(root, launcher)
+                progress('start', 'running')
+                progress('start', 'done')
                 print('Update installed. Your instance data was preserved. Start Qorqbot normally.')
                 print('Previous runtime and update record are retained for inspection.')
             except BaseException:
