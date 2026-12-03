@@ -32,6 +32,68 @@ test('a newer release is an ordinary pop-up, shown once per page and not again a
   } finally { delete global.notify; delete global.sessionStorage; delete global.window; }
 });
 
+test('a supported update opens About and keeps the session dismissal', async () => {
+  const notes = [], store = new Map(), navigation = [];
+  global.notify = note => notes.push(note);
+  global.sessionStorage = {getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value)};
+  global.appUpdate = {view: () => ({supported: true, available: {version: '9.9.2'}})};
+  global.selectGlobal = async section => navigation.push(section);
+  global.settingsShowSection = section => navigation.push(section);
+  try {
+    gate.paintUpdate({update: {version: '9.9.2'}});
+    assert.strictEqual(notes[0].text, 'Qorqbot 9.9.2 is available.');
+    assert.deepStrictEqual(notes[0].actions.map(action => action.label), ['Later', 'Update']);
+    await notes[0].actions[1].run();
+    assert.deepStrictEqual(navigation, ['settings', 'about']);
+    assert.strictEqual(store.get('qorqbot:update-notice-dismissed'), '9.9.2');
+  } finally {
+    delete global.notify; delete global.sessionStorage; delete global.appUpdate; delete global.selectGlobal; delete global.settingsShowSection;
+  }
+});
+
+test('the release recheck refreshes update support before painting the notice', async () => {
+  const notes = [], timers = [], calls = [], release = {version: '9.9.3', url: 'https://example.test/download'};
+  let reads = 0;
+  global.notify = note => notes.push(note);
+  global.sessionStorage = {getItem: () => null, setItem: () => {}};
+  global.coreData = response => response.data;
+  global.api = async () => ({data: {required: false, update: reads++ ? release : null}});
+  global.appUpdate = {start: async () => calls.push('start'), view: () => ({supported: true, available: null}),
+    refresh: async () => { calls.push('refresh'); return {supported: true, available: release}; }};
+  const oldTimeout = global.setTimeout, oldInterval = global.setInterval;
+  global.setTimeout = (fn, ms) => { timers.push([fn, ms]); }; global.setInterval = () => {};
+  try {
+    await gate.boot(); assert.strictEqual(notes.length, 0);
+    assert.strictEqual(timers[0][1], 15000); await timers[0][0]();
+    assert.deepStrictEqual(calls, ['start', 'refresh']);
+    assert.strictEqual(notes[0].text, 'Qorqbot 9.9.3 is available.');
+    assert.deepStrictEqual(notes[0].actions.map(action => action.label), ['Later', 'Update']);
+  } finally {
+    global.setTimeout = oldTimeout; global.setInterval = oldInterval;
+    delete global.notify; delete global.sessionStorage; delete global.coreData; delete global.api; delete global.appUpdate;
+  }
+});
+
+test('a failed update read during a release recheck uses the download notice', async () => {
+  const notes = [], timers = [], release = {version: '9.9.4', url: 'https://example.test/download'};
+  let reads = 0;
+  global.notify = note => notes.push(note);
+  global.sessionStorage = {getItem: () => null, setItem: () => {}};
+  global.coreData = response => response.data;
+  global.api = async () => ({data: {required: false, update: reads++ ? release : null}});
+  global.appUpdate = {start: async () => {}, view: () => ({supported: true, available: null}),
+    refresh: async () => { throw new Error('unavailable'); }};
+  const oldTimeout = global.setTimeout, oldInterval = global.setInterval;
+  global.setTimeout = fn => { timers.push(fn); }; global.setInterval = () => {};
+  try {
+    await gate.boot(); await timers[0]();
+    assert.deepStrictEqual(notes[0].actions.map(action => action.label), ['Later', 'Download']);
+  } finally {
+    global.setTimeout = oldTimeout; global.setInterval = oldInterval;
+    delete global.notify; delete global.sessionStorage; delete global.coreData; delete global.api; delete global.appUpdate;
+  }
+});
+
 test('the license and privacy links point at the website pages', () => {
   assert.strictEqual(gate.LICENSE_URL, 'https://qorqbot.com/license/');
   assert.strictEqual(gate.PRIVACY_URL, 'https://qorqbot.com/privacy/');
