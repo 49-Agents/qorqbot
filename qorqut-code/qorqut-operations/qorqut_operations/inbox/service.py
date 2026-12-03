@@ -240,7 +240,7 @@ class InboxService:
                 cursor = row['id']
                 if self.event_visible(ctx, row, uow):
                     item = self.event_item(ctx, row, uow)
-                    entries = self.task_entries(row, uow)
+                    entries = self.task_entries(row, uow) or self.signoff_entries(ctx, row, uow)
                     if entries:
                         item['entries'] = entries
                     found.append(item)
@@ -267,6 +267,22 @@ class InboxService:
             if message['kind'] == 'comment':
                 author = uow.repository('principals').get(message['author_id'] or message['recorder_id'])
                 entry['by'] = author['display_name'] if author else 'Unknown'
+            found.append(entry)
+        return found
+
+    def signoff_entries(self, ctx, row, uow):
+        if row['source_type'] != 'signoffs':
+            return []
+        found = []
+        for note in uow.connection.execute(
+                "SELECT n.body,n.created_by FROM json_each(?,'$.note_ids') ids JOIN signoff_notes n ON n.id=ids.value "
+                "WHERE n.signoff_id=? AND n.created_by<>? ORDER BY CAST(ids.key AS INTEGER) LIMIT ?",
+                (row['visibility_json'], row['source_id'], ctx.principal_id, ENTRY_LIMIT)):
+            entry = {'kind': 'note', 'text': note['body'][:ENTRY_TEXT]}
+            if len(note['body']) > ENTRY_TEXT:
+                entry['truncated'] = True
+            author = uow.repository('principals').get(note['created_by'])
+            entry['by'] = author['display_name'] if author else 'Unknown'
             found.append(entry)
         return found
 
