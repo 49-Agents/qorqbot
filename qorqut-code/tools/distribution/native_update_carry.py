@@ -215,7 +215,9 @@ def _backup(root, values):
     _plain_directory(stage)
     free = shutil.disk_usage(stage).free
     if free < needed:
-        raise ValueError(f'The update needs {needed} bytes of free space for your data, but only {free} bytes are free.')
+        gigabytes = max(1, (needed + 999_999_999) // 1_000_000_000)
+        raise ValueError('There is not enough free disk space to back up your data. '
+                         f'The update needs about {gigabytes} GB free.')
     backup = stage / 'carry-backup'
     backup.mkdir(mode=0o700)
     for entry in entries:

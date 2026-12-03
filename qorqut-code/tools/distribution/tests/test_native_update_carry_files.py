@@ -184,8 +184,21 @@ class CarryFilesTests(unittest.TestCase):
     def test_low_disk_space_refuses_before_copy(self):
         usage = shutil._ntuple_diskusage(100, 99, 1)
         with mock.patch.object(carry.shutil, 'disk_usage', return_value=usage):
-            with self.assertRaisesRegex(ValueError, 'bytes'):
+            with self.assertRaises(ValueError) as failure:
                 carry._backup(self.root, PATHS)
+        self.assertEqual(str(failure.exception), 'There is not enough free disk space to back up your data. '
+                         'The update needs about 1 GB free.')
+        self.assertFalse((self.root / carry.BACKUP).exists())
+
+    def test_disk_space_requirement_rounds_up(self):
+        usage = shutil._ntuple_diskusage(100, 99, 1)
+        entries = [{'type': 'file', 'size': 1_000_000_000}]
+        with mock.patch.object(carry.shutil, 'disk_usage', return_value=usage), \
+                mock.patch.object(carry, '_snapshot', return_value=entries):
+            with self.assertRaises(ValueError) as failure:
+                carry._backup(self.root, PATHS)
+        self.assertEqual(str(failure.exception), 'There is not enough free disk space to back up your data. '
+                         'The update needs about 3 GB free.')
         self.assertFalse((self.root / carry.BACKUP).exists())
 
     def test_changed_backup_is_refused_without_touching_data(self):
