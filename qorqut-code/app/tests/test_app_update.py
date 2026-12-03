@@ -349,13 +349,41 @@ class UpdateTests(unittest.TestCase):
 
     def test_restart_writes_exact_request_and_asks_once(self):
         path, digest = self.ready_file()
+        progress = self.root / ".run" / "update-progress.json"
+        progress.write_text(json.dumps({"format": 1, "from": "1.6.0", "version": "1.7.0", "state": "done",
+                                       "message": None, "started_at": "2026-12-03T10:00:00Z",
+                                       "finished_at": "2026-12-03T10:04:00Z",
+                                       "steps": [{"id": step, "state": "done"} for step in STEPS]}))
+        self.assertEqual(self.view()["last"]["version"], "1.7.0")
         with mock.patch("qorqut.service.restart.request_restart", return_value=True) as restart:
-            self.assertEqual(self.act("restart")["phase"], "restarting")
+            result = self.act("restart")
+        self.assertEqual(result["phase"], "restarting")
+        self.assertIsNone(result["last"])
+        self.assertFalse(progress.exists())
         restart.assert_called_once_with("app update")
         request = self.root / ".run" / "update-request.json"
         self.assertEqual(json.loads(request.read_text()), {"format": 1, "version": VERSION, "archive": str(path.resolve()),
                                                           "sha256": digest, "port": 24000})
         self.assertEqual(stat.S_IMODE(request.stat().st_mode), 0o600)
+
+    def test_restart_refuses_when_previous_result_cannot_be_removed(self):
+        path, _ = self.ready_file()
+        progress = self.root / ".run" / "update-progress.json"
+        progress.write_text("{}")
+        unlink = Path.unlink
+
+        def refuse(path_to_remove, *args, **kwargs):
+            if path_to_remove == progress:
+                raise OSError("Cannot remove result")
+            return unlink(path_to_remove, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", refuse), mock.patch("qorqut.service.restart.request_restart") as restart:
+            self.assert_validation("restart", "Qorqbot cannot restart itself here.")
+        restart.assert_not_called()
+        self.assertTrue(path.exists())
+        self.assertTrue(progress.exists())
+        self.assertFalse((self.root / ".run" / "update-request.json").exists())
+        self.assertEqual(self.view()["phase"], "ready")
 
     def test_restart_refused_in_other_phases_and_if_server_cannot_restart(self):
         request = self.root / ".run" / "update-request.json"

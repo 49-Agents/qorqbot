@@ -432,6 +432,11 @@ def _restart(root, available, platform):
         raise DomainError("validation_error", message)
 
     try:
+        (root / ".run" / "update-progress.json").unlink(missing_ok=True)
+    except OSError:
+        raise DomainError("validation_error", "Qorqbot cannot restart itself here.") from None
+
+    try:
         directory = private_files.require_private_directory(root / ".run")
         request = {"format": 1, "version": record["version"], "archive": str(archive.resolve(strict=True)),
                    "sha256": record["sha256"], "port": port}
