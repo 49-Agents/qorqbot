@@ -272,6 +272,14 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse(allowed("https://github.com/a", base))
         self.assertFalse(allowed("http://example.invalid/a", "http://example.invalid/releases"))
 
+    def test_proxies_are_used_except_for_local_test_overrides(self):
+        proxies = {"https": "http://proxy.example.invalid:8080"}
+        with mock.patch.object(app_update.urllib.request, "getproxies", return_value=proxies):
+            self.assertEqual(app_update._proxy_handler(None).proxies, proxies)
+            self.assertEqual(app_update._proxy_handler("https://example.invalid/releases").proxies, proxies)
+            self.assertEqual(app_update._proxy_handler("http://127.0.0.1:45000/releases").proxies, {})
+            self.assertEqual(app_update._proxy_handler("http://localhost:45000/releases").proxies, {})
+
     def test_cancel_stops_download_and_removes_part(self):
         self.release.set_package(package({"format": 1, "version": VERSION, "platform": PLATFORM}), pause=True)
         self.act("download")

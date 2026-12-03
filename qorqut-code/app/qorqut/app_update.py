@@ -213,13 +213,19 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+def _proxy_handler(override):
+    if override and urllib.parse.urlsplit(override).hostname in {"127.0.0.1", "localhost"}:
+        return urllib.request.ProxyHandler({})
+    return urllib.request.ProxyHandler()
+
+
 @contextmanager
 def _response(url, override, job):
     if job["cancel"].is_set():
         raise _Cancelled()
     if not _redirect_allowed(url, override):
         raise urllib.error.URLError("Update address refused")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirects(override, job["cancel"]))
+    opener = urllib.request.build_opener(_proxy_handler(override), _Redirects(override, job["cancel"]))
     request = urllib.request.Request(url, headers={"User-Agent": "Qorqbot", "Accept-Encoding": "identity"})
     with opener.open(request, timeout=30) as response:
         with _lock:
