@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import socket
+import tarfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from qorqut_operations.contracts import DomainError
 from qorqut_system import private_files
@@ -20,6 +28,12 @@ _PLATFORM = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _STEPS = ("stop", "unpack", "check", "switch", "setup", "backup", "database", "instructions", "agents", "verify", "start")
 _STEP_STATES = {"pending", "running", "done", "failed", "skipped"}
+_BASE = "https://github.com/49-Agents/qorqbot/releases/download"
+_NETWORK_ERROR = "The download did not finish. Check the internet connection and try again."
+_MAX_ARCHIVE = 2 * 1024 ** 3
+_MAX_SUMS = 64 * 1024
+_MAX_PAYLOAD = 32 * 1024 ** 2
+_CHUNK = 256 * 1024
 _lock = threading.RLock()
 _swept: set[Path] = set()
 _job = None
@@ -141,6 +155,272 @@ def view(runtime_directory, environ=None):
         return result
     _sweep(root, installed, platform)
     result["last"] = _last(root)
-    if _ready(root, available, platform):
+    with _lock:
+        job = _job if _job is not None and _job["root"] == root else None
+        snapshot = dict(job) if job is not None else None
+    if snapshot and snapshot["phase"] in {"downloading", "verifying"}:
+        result.update(phase=snapshot["phase"], progress=snapshot["progress"], received=snapshot["received"],
+                      size=snapshot["size"])
+    elif _ready(root, available, platform):
         result["phase"] = "ready"
+    elif snapshot and snapshot["phase"] == "failed":
+        result.update(phase="failed", message=snapshot["message"])
     return result
+
+
+class _Cancelled(Exception):
+    pass
+
+
+class _Problem(Exception):
+    pass
+
+
+def _redirect_allowed(url, override=None):
+    """Whether an address is permitted for this download, including a redirect target."""
+    try:
+        target = urllib.parse.urlsplit(url)
+        host = target.hostname
+        if not host or target.username is not None or target.password is not None or target.port is not None and not 1 <= target.port <= 65535:
+            return False
+        if override is not None:
+            base = urllib.parse.urlsplit(override)
+            if not base.hostname or base.username is not None or base.password is not None or host != base.hostname:
+                return False
+            return target.scheme == "https" or (target.scheme == "http" and host in {"127.0.0.1", "localhost"})
+        return target.scheme == "https" and (host == "github.com" or host.endswith(".githubusercontent.com"))
+    except ValueError:
+        return False
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    def __init__(self, override, cancel):
+        super().__init__()
+        self.override = override
+        self.cancel = cancel
+
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        if self.cancel.is_set():
+            raise _Cancelled()
+        count = getattr(request, "_update_redirects", 0)
+        if count >= 5 or not _redirect_allowed(newurl, self.override):
+            raise urllib.error.URLError("Update redirect refused")
+        redirected = super().redirect_request(request, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            redirected._update_redirects = count + 1
+        return redirected
+
+
+@contextmanager
+def _response(url, override, job):
+    if job["cancel"].is_set():
+        raise _Cancelled()
+    if not _redirect_allowed(url, override):
+        raise urllib.error.URLError("Update address refused")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _Redirects(override, job["cancel"]))
+    request = urllib.request.Request(url, headers={"User-Agent": "Qorqbot", "Accept-Encoding": "identity"})
+    with opener.open(request, timeout=30) as response:
+        with _lock:
+            job["response"] = response
+        try:
+            if job["cancel"].is_set():
+                raise _Cancelled()
+            yield response
+        finally:
+            with _lock:
+                job["response"] = None
+
+
+def _read(response, size, job):
+    if job["cancel"].is_set():
+        raise _Cancelled()
+    chunk = response.read1(size) if hasattr(response, "read1") else response.read(size)
+    if job["cancel"].is_set():
+        raise _Cancelled()
+    return chunk
+
+
+def _expected_sum(url, name, override, job):
+    data = bytearray()
+    with _response(url, override, job) as response:
+        while True:
+            chunk = _read(response, _MAX_SUMS + 1 - len(data), job)
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > _MAX_SUMS:
+                raise _Problem("The release details could not be checked.")
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeError:
+        raise _Problem("The release details could not be checked.") from None
+    for line in lines:
+        match = re.fullmatch(r"([0-9A-Fa-f]{64})[ \t]+\*?(.+)", line)
+        if match and match.group(2) == name:
+            return match.group(1).lower()
+    raise _Problem("This release has no package for this computer.")
+
+
+def _check_space(directory, size):
+    needed = max(2 * 1024 ** 3, 6 * size)
+    free = shutil.disk_usage(directory).free
+    if free < needed:
+        gb = (needed + 1024 ** 3 - 1) // (1024 ** 3)
+        raise _Problem(f"There is not enough free disk space for this update. It needs about {gb} GB free.")
+
+
+def _save_download(url, part, override, job):
+    with _response(url, override, job) as response:
+        raw_size = response.headers.get("Content-Length")
+        if raw_size is None or not raw_size.isdecimal() or int(raw_size) < 1:
+            raise _Problem("The download size could not be checked.")
+        size = int(raw_size)
+        if size > _MAX_ARCHIVE:
+            raise _Problem("The download is too large.")
+        _check_space(part.parent, size)
+        with _lock:
+            job["size"] = size
+        try:
+            part.unlink(missing_ok=True)
+            descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.fchmod(descriptor, 0o600)
+            output = os.fdopen(descriptor, "wb")
+        except OSError:
+            raise _Problem("The download could not be saved.") from None
+        with output:
+            received = 0
+            while True:
+                chunk = _read(response, _CHUNK, job)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > size or received > _MAX_ARCHIVE:
+                    raise _Problem("The download is larger than expected.")
+                try:
+                    output.write(chunk)
+                except OSError:
+                    raise _Problem("The download could not be saved.") from None
+                with _lock:
+                    job["received"] = received
+                    job["progress"] = min(99, received * 100 // size)
+            if received != size:
+                raise _Problem(_NETWORK_ERROR)
+            try:
+                output.flush()
+                os.fsync(output.fileno())
+            except OSError:
+                raise _Problem("The download could not be saved.") from None
+
+
+def _verify(part, expected, version, platform):
+    try:
+        with part.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != expected:
+            raise _Problem("The download did not match its expected checksum.")
+        with tarfile.open(part, "r:gz") as package:
+            try:
+                member = package.getmember("qorqbot/runtime/PAYLOAD.json")
+            except KeyError:
+                raise _Problem("The download is missing its version details.") from None
+            if not member.isfile() or member.size > _MAX_PAYLOAD:
+                raise _Problem("The download's version details could not be checked.")
+            with package.extractfile(member) as stream:
+                payload = json.loads(stream.read(_MAX_PAYLOAD + 1))
+        if not isinstance(payload, dict) or type(payload.get("format")) is not int or payload["format"] != 1:
+            raise _Problem("The download's version details could not be checked.")
+        if payload.get("version") != version:
+            raise _Problem("The download has a different version.")
+        if payload.get("platform") != platform:
+            raise _Problem("The download is for a different computer.")
+    except _Problem:
+        raise
+    except (OSError, ValueError, TypeError, UnicodeError, tarfile.TarError, EOFError):
+        raise _Problem("The download could not be checked.") from None
+
+
+def _run_download(root, version, platform, override, job):
+    directory = part = archive = None
+    placed = False
+    outcome, message = "ready", None
+    try:
+        directory = _downloads(root, create=True)
+        name = _archive_name(version, platform)
+        if name is None:
+            raise _Problem("This release has no package for this computer.")
+        part, archive = directory / (name + ".part"), directory / name
+        base = (override or _BASE).rstrip("/") + "/v" + version
+        expected = _expected_sum(base + "/SHA256SUMS", name, override, job)
+        _check_space(directory, 0)
+        _save_download(base + "/" + name, part, override, job)
+        with _lock:
+            if job["cancel"].is_set():
+                raise _Cancelled()
+            job.update(phase="verifying", progress=None)
+        _verify(part, expected, version, platform)
+        os.replace(part, archive)
+        placed = True
+        record = {"format": 1, "version": version, "platform": platform, "sha256": expected}
+        private_files.replace_entry(directory, name + ".json", json.dumps(record).encode(), mode=0o600)
+    except _Cancelled:
+        outcome = "idle"
+    except _Problem as error:
+        outcome, message = "failed", str(error)
+    except (OSError, urllib.error.URLError, TimeoutError, PrivateFileError):
+        outcome, message = ("idle", None) if job["cancel"].is_set() else ("failed", _NETWORK_ERROR)
+    except Exception:
+        outcome, message = "failed", "The download could not be checked."
+    finally:
+        if part is not None:
+            try:
+                part.unlink(missing_ok=True)
+                if placed and outcome != "ready":
+                    archive.unlink(missing_ok=True)
+                    (directory / (archive.name + ".json")).unlink(missing_ok=True)
+            except OSError:
+                pass
+        with _lock:
+            if job["cancel"].is_set() and job["phase"] == "downloading":
+                outcome, message = "idle", None
+            job.update(phase=outcome, message=message)
+
+
+def _interrupt(response):
+    try:
+        response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+    except (AttributeError, OSError):
+        pass
+
+
+def act(runtime_directory, action, environ=None):
+    """Start or stop the owner's download and return its new state."""
+    global _job
+    root, _, platform, supported = _installation(environ)
+    with _lock:
+        current = view(runtime_directory, environ)
+        if not supported:
+            raise DomainError("validation_error", "Qorqbot cannot update itself here.")
+        if action == "download":
+            if current["phase"] not in {"idle", "failed"} or not current["available"]:
+                raise DomainError("validation_error", "There is no update to download now.")
+            env = os.environ if environ is None else environ
+            job = {"root": root, "phase": "downloading", "progress": 0, "received": 0, "size": None,
+                   "message": None, "cancel": threading.Event(), "response": None}
+            job["thread"] = threading.Thread(target=_run_download, daemon=True, name="qorqbot-update-download",
+                                             args=(root, current["available"]["version"], platform,
+                                                   env.get("QORQBOT_UPDATE_BASE"), job))
+            _job = job
+            job["thread"].start()
+        elif action == "cancel":
+            if current["phase"] != "downloading":
+                raise DomainError("validation_error", "There is no download to cancel now.")
+            job = _job
+            job["cancel"].set()
+            response = job["response"]
+        else:
+            raise DomainError("validation_error", "Choose a valid update action.")
+    if action == "cancel":
+        if response is not None:
+            _interrupt(response)
+        job["thread"].join()
+    return view(runtime_directory, environ)
