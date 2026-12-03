@@ -124,7 +124,7 @@ def environment(root, home):
                 'QORQUT_APP_MANIFEST', 'QORQUT_TELEGRAM_CONFIG_FILE', 'QORQUT_DASH_TOKEN',
                 'QORQUT_MCP_URL', 'BAZARLYK_MCP_URL', 'QORQUT_TERMINAL_WORKSPACE', 'PIP_TARGET',
                 'PIP_PREFIX', 'PIP_ROOT', 'PIP_USER', 'PYTHONUSERBASE',
-                'QORQUT_NATIVE_ROOT'):
+                'QORQUT_NATIVE_ROOT', 'QORQBOT_IN_APP_UPDATE'):
         env.pop(key, None)
     paths = {
         'HOME': home, 'XDG_CONFIG_HOME': home / 'config', 'XDG_CACHE_HOME': home / 'cache',

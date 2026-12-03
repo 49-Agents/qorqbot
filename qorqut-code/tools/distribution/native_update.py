@@ -402,6 +402,7 @@ def main(argv=None, *, progress=None):
         if args.archive or args.sha256 or args.recover:
             parser.error('--apply-request takes no other arguments')
         return apply_request(root, launcher)
+    archive_stream = None
     if args.recover:
         if args.archive or args.sha256:
             parser.error('--recover takes no archive or checksum')
@@ -416,131 +417,152 @@ def main(argv=None, *, progress=None):
             progress('check', 'running')
             progress.reason = 'The download did not pass its check.'
             raise ValueError('Update archive checksum mismatch')
-    stage, previous = root / '.update-staging', root / '.previous-runtime'
-    journal = root / '.run/update.json'
-    root.joinpath('.run').mkdir(mode=0o700, exist_ok=True)
-    with (root / '.run/app.lock').open('a') as app_lock:
-        take_lock(app_lock)
-        lifetime = instance / 'operations/.runtime/instance-lifetime.lock'
-        with lifetime.open('a') as instance_lock:
-            take_lock(instance_lock)
-            if args.recover:
-                if runtime_processes(runtime) or runtime_processes(previous):
-                    raise ValueError('Stop this installation’s remaining processes before recovery')
-                recover(root, launcher, carry)
-                return 0
-            progress('stop', 'running')
-            retain_completed(root, launcher)
-            if stage.exists() or previous.exists():
-                raise ValueError('Unrecorded update files remain; inspect them before another update')
-            launcher.require_completed_extension_installs(runtime)
-            env = launcher.environment(root, instance / 'home')
-            progress.reason = 'Close the agents running in terminals, then try again.'
-            launcher.require_no_terminal_agents(root, env)
-            progress.reason = None
-            launcher.stop_managed_hosts(root, env)
-            launcher.stop_agent_browsers(root)
-            progress.reason = 'Close the remaining Qorqbot processes, then try again.'
-            if runtime_processes(runtime):
-                raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before updating')
-            progress.reason = None
-            config = launcher.read_json(instance / 'config/extensions.json')
-            # The old treg factory is accepted here on purpose: an installation that still selects it is carried over by
-            # the new launcher's first start, which takes it out of this list.
-            bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
-                       launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY}
-            progress.reason = 'The selected extensions cannot be updated with this package.'
-            if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
-                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports '
-                                 'core, the bundled calendar provider, the treg extension or the entry an installation '
-                                 'made before it, the bundled OpenRouter extension, the bundled WhatsApp connector, '
-                                 'the bundled Google connection and the bundled Slack connector')
-            progress.reason = None
-            progress('stop', 'done')
-            stage.mkdir(mode=0o700)
-            try:
-                progress('unpack', 'running')
-                unpack(archive_stream, stage)
-                archive_stream.close()
-                progress('unpack', 'done')
-                progress('check', 'running')
-                new_runtime = stage / 'qorqbot/runtime'
-                new = launcher.verify(new_runtime)
-                old = launcher.read_json(runtime / 'PAYLOAD.json')
-                progress.reason = 'This update is for a different operating system or computer.'
-                if new.get('platform', 'ubuntu24-x86_64') != old.get('platform', 'ubuntu24-x86_64'):
-                    raise ValueError('The update targets a different operating system or CPU')
-                progress.reason = 'The existing data does not match this version of Qorqbot.'
-                recorded = require_supported_store(instance / 'operations/.runtime/operations.sqlite3', old.get('schema_target'))
-                progress.reason = None
-                progress('check', 'done')
-                shutil.copy2(root / 'qorqbot', stage / 'previous-launcher')
-                record = {'format': 1, 'phase': 'prepared', 'archive_sha256': actual,
-                          'before': old.get('version'), 'after': new.get('version'),
-                          'old_payload_sha256': file_sha(runtime / 'PAYLOAD.json'),
-                          'old_launcher_sha256': file_sha(stage / 'previous-launcher')}
-                launcher.save_json(journal, record)
-                progress('switch', 'running')
-                runtime.rename(previous)
+    try:
+        stage, previous = root / '.update-staging', root / '.previous-runtime'
+        journal = root / '.run/update.json'
+        root.joinpath('.run').mkdir(mode=0o700, exist_ok=True)
+        with (root / '.run/app.lock').open('a') as app_lock:
+            take_lock(app_lock)
+            lifetime = instance / 'operations/.runtime/instance-lifetime.lock'
+            with lifetime.open('a') as instance_lock:
+                take_lock(instance_lock)
+                if args.recover:
+                    if runtime_processes(runtime) or runtime_processes(previous):
+                        raise ValueError('Stop this installation’s remaining processes before recovery')
+                    recover(root, launcher, carry)
+                    return 0
+                progress('stop', 'running')
+                retain_completed(root, launcher)
+                if stage.exists() or previous.exists():
+                    raise ValueError('Unrecorded update files remain; inspect them before another update')
+                launcher.require_completed_extension_installs(runtime)
+                env = launcher.environment(root, instance / 'home')
                 try:
-                    new_runtime.rename(runtime)
-                    record['phase'] = 'switched'
-                    launcher.save_json(journal, record)
-                    progress('switch', 'done')
-                    progress('setup', 'running')
-                    progress.reason = 'The new version could not be set up.'
-                    # The environment must be created at its final absolute path.
-                    setup = ('import importlib.util,pathlib,sys;'
-                             'root=pathlib.Path(sys.argv[1]);'
-                             'spec=importlib.util.spec_from_file_location("setup",root/"runtime/launch.py");'
-                             'm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);'
-                             'env=m.environment(root,root/"runtime/setup-state");'
-                             'm.prepare(root,env);m.initialize(root,env)')
-                    subprocess.run([sys.executable, '-I', '-B', '-c', setup, root],
-                                   env=env, cwd=root, check=True)
-                    progress('setup', 'done')
-                    progress.reason = None
-                    try:
-                        carried = carry.run(root, env, record, lambda value: launcher.save_json(journal, value),
-                                            progress, instance_lock)
-                    except ValueError as error:
-                        progress.reason = str(error)
-                        if progress.current is None:
-                            progress.current = 'backup'
-                        raise
-                    if not carried:
-                        for step in ('backup', 'database', 'instructions', 'agents'):
-                            progress(step, 'skipped')
-                    progress('verify', 'running')
-                    progress.reason = 'The final checks did not pass.'
-                    subprocess.run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.native_update_check',
-                                    '--prepared-root', runtime, '--instance-root', instance,
-                                    *(['--recorded-store'] if recorded else [])], env=env, cwd=root, check=True)
-                    progress('verify', 'done')
-                    progress.reason = None
-                    prune_completed(root, launcher)
-                    shutil.copy2(stage / 'qorqbot/qorqbot', root / '.qorqbot-new')
-                    (root / '.qorqbot-new').replace(root / 'qorqbot')
-                    completed = {**record, 'phase': 'complete'}
-                    launcher.save_json(journal, completed)
-                except BaseException as error:
-                    if isinstance(error, carry.RestoreFailed):
-                        raise
-                    if record.get('phase') == 'carrying':
-                        carry.restore(root, record)
-                    restore_runtime(root, launcher, record)
+                    launcher.require_no_terminal_agents(root, env)
+                except ValueError:
+                    progress.reason = 'Close the agents running in terminals, then try again.'
                     raise
-                if not progress.path:
-                    progress('start', 'running')
-                    progress('start', 'done')
-                    print('Update installed. Your instance data was preserved. Start Qorqbot normally.')
-                    print('Previous runtime and update record are retained for inspection.')
-            except BaseException:
-                # Before a switch, discard only the newly extracted staging tree.
-                if not journal.exists():
-                    shutil.rmtree(stage)
-                raise
-    return 0
+                try:
+                    launcher.stop_managed_hosts(root, env)
+                except ValueError:
+                    progress.reason = 'The running agents could not be closed.'
+                    raise
+                launcher.stop_agent_browsers(root)
+                if runtime_processes(runtime):
+                    progress.reason = 'Close the remaining Qorqbot processes, then try again.'
+                    raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before updating')
+                config = launcher.read_json(instance / 'config/extensions.json')
+                # The old treg factory is accepted here on purpose: an installation that still selects it is carried over by
+                # the new launcher's first start, which takes it out of this list.
+                bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
+                           launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY}
+                if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
+                    progress.reason = 'The selected extensions cannot be updated with this package.'
+                    raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports '
+                                     'core, the bundled calendar provider, the treg extension or the entry an installation '
+                                     'made before it, the bundled OpenRouter extension, the bundled WhatsApp connector, '
+                                     'the bundled Google connection and the bundled Slack connector')
+                progress('stop', 'done')
+                stage.mkdir(mode=0o700)
+                try:
+                    progress('unpack', 'running')
+                    unpack(archive_stream, stage)
+                    archive_stream.close()
+                    progress('unpack', 'done')
+                    progress('check', 'running')
+                    new_runtime = stage / 'qorqbot/runtime'
+                    try:
+                        new = launcher.verify(new_runtime)
+                    except RuntimeError as error:
+                        if str(error).startswith(('Package checksum failed:', 'Missing package file:')):
+                            progress.reason = 'The download did not pass its check.'
+                        raise
+                    old = launcher.read_json(runtime / 'PAYLOAD.json')
+                    if new.get('platform', 'ubuntu24-x86_64') != old.get('platform', 'ubuntu24-x86_64'):
+                        progress.reason = 'This update is for a different operating system or computer.'
+                        raise ValueError('The update targets a different operating system or CPU')
+                    try:
+                        recorded = require_supported_store(instance / 'operations/.runtime/operations.sqlite3', old.get('schema_target'))
+                    except (ValueError, sqlite3.DatabaseError):
+                        progress.reason = 'The existing data does not match this version of Qorqbot.'
+                        raise
+                    progress('check', 'done')
+                    shutil.copy2(root / 'qorqbot', stage / 'previous-launcher')
+                    record = {'format': 1, 'phase': 'prepared', 'archive_sha256': actual,
+                              'before': old.get('version'), 'after': new.get('version'),
+                              'old_payload_sha256': file_sha(runtime / 'PAYLOAD.json'),
+                              'old_launcher_sha256': file_sha(stage / 'previous-launcher')}
+                    launcher.save_json(journal, record)
+                    progress('switch', 'running')
+                    runtime.rename(previous)
+                    try:
+                        new_runtime.rename(runtime)
+                        record['phase'] = 'switched'
+                        launcher.save_json(journal, record)
+                        progress('switch', 'done')
+                        progress('setup', 'running')
+                        # The environment must be created at its final absolute path.
+                        setup = ('import importlib.util,pathlib,sys;'
+                                 'root=pathlib.Path(sys.argv[1]);'
+                                 'spec=importlib.util.spec_from_file_location("setup",root/"runtime/launch.py");'
+                                 'm=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);'
+                                 'env=m.environment(root,root/"runtime/setup-state");'
+                                 'm.prepare(root,env);m.initialize(root,env)')
+                        try:
+                            subprocess.run([sys.executable, '-I', '-B', '-c', setup, root],
+                                           env=env, cwd=root, check=True)
+                        except (OSError, subprocess.SubprocessError):
+                            progress.reason = 'The new version could not be set up.'
+                            raise
+                        progress('setup', 'done')
+                        progress.reason = None
+                        try:
+                            carried = carry.run(root, env, record, lambda value: launcher.save_json(journal, value),
+                                                progress, instance_lock)
+                        except ValueError as error:
+                            progress.reason = str(error)
+                            if progress.current is None:
+                                progress.current = 'backup'
+                            raise
+                        if not carried:
+                            for step in ('backup', 'database', 'instructions', 'agents'):
+                                progress(step, 'skipped')
+                        progress('verify', 'running')
+                        try:
+                            subprocess.run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.native_update_check',
+                                            '--prepared-root', runtime, '--instance-root', instance,
+                                            *(['--recorded-store'] if recorded else [])], env=env, cwd=root, check=True)
+                        except (OSError, subprocess.SubprocessError):
+                            progress.reason = 'The final checks did not pass.'
+                            raise
+                        progress('verify', 'done')
+                        progress.reason = None
+                        prune_completed(root, launcher)
+                        shutil.copy2(stage / 'qorqbot/qorqbot', root / '.qorqbot-new')
+                        (root / '.qorqbot-new').replace(root / 'qorqbot')
+                        completed = {**record, 'phase': 'complete'}
+                        launcher.save_json(journal, completed)
+                    except BaseException as error:
+                        if isinstance(error, carry.RestoreFailed):
+                            raise
+                        if record.get('phase') == 'carrying':
+                            carry.restore(root, record)
+                        restore_runtime(root, launcher, record)
+                        raise
+                    if not progress.path:
+                        progress('start', 'running')
+                        progress('start', 'done')
+                        print('Update installed. Your instance data was preserved. Start Qorqbot normally.')
+                        print('Previous runtime and update record are retained for inspection.')
+                except BaseException:
+                    # Before a switch, discard only the newly extracted staging tree.
+                    if not journal.exists():
+                        shutil.rmtree(stage)
+                    raise
+        return 0
+    finally:
+        if archive_stream is not None:
+            archive_stream.close()
 
 
 if __name__ == '__main__':
