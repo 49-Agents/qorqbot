@@ -116,6 +116,35 @@ class Fixture(unittest.TestCase):
 
 
 class CreationAndMoves(Fixture):
+    def legacy_parent(self):
+        top = self.create('Legacy')
+        agency = self.create('Agency 49agents', top['id'])
+        projects = self.paths.operations / 'projects'
+        (projects / 'legacy').rename(projects / '49IDE')
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE projects SET slug=?, workspace=? WHERE id=?',
+                                   ('49IDE', str(projects / '49IDE'), top['id']))
+            folder = '49IDE/subprojects/agency-49agents'
+            uow.connection.execute('UPDATE projects SET folder=?, workspace=? WHERE id=?',
+                                   (folder, str(projects / folder), agency['id']))
+        return top, agency
+
+    def test_a_subproject_can_be_created_under_a_legacy_top_level_folder(self):
+        top, _ = self.legacy_parent()
+        child = self.create('Client Acquisition', top['id'])
+        expected = self.paths.operations / 'projects/49IDE/subprojects/client-acquisition'
+        self.assertEqual(self.folder(child['id']), expected)
+        self.assertEqual(child['workspace_path'], str(expected))
+        self.assertTrue((expected / 'code').is_dir())
+
+    def test_a_subproject_can_be_created_deeper_under_a_legacy_folder(self):
+        _, agency = self.legacy_parent()
+        child = self.create('Client Acquisition', agency['id'])
+        expected = self.paths.operations / 'projects/49IDE/subprojects/agency-49agents/subprojects/client-acquisition'
+        self.assertEqual(self.folder(child['id']), expected)
+        self.assertEqual(child['workspace_path'], str(expected))
+        self.assertTrue((expected / 'code').is_dir())
+
     def test_a_subproject_is_a_project_whose_folder_sits_inside_its_parent_s_at_any_depth(self):
         top = self.create('Forty-nine')
         z = self.create('Z', top['id'])
