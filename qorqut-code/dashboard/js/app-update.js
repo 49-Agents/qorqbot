@@ -113,6 +113,53 @@ const appUpdate = (() => {
     return `<div class="st-row" data-search="update version download release"><div class="st-row-text"><div class="st-label">Update</div><div class="st-help">${esc(row.text)}${notes}</div>${bar}${row.error ? `<p class="ac-error" role="alert">${esc(row.error)}</p>` : ''}</div><div class="st-control">${button}</div></div>`;
   }
 
+  const STEPS = [
+    ['stop', 'Closing agent sessions'], ['unpack', 'Unpacking the new version'], ['check', 'Checking the package'],
+    ['switch', 'Switching to the new version'], ['setup', 'Setting up'], ['backup', 'Backing up your data'],
+    ['database', 'Updating the database'], ['instructions', 'Updating agent instructions'], ['agents', 'Updating agents'],
+    ['verify', 'Checking that everything opens'], ['start', 'Starting Qorqbot'],
+  ];
+  const MARKS = {pending: ['○', 'Pending'], running: ['◌', 'In progress'], done: ['✓', 'Done'],
+    failed: ['×', 'Failed'], skipped: ['–', 'Skipped']};
+  function steps(view) {
+    const incoming = view?.phase === 'installing' && Array.isArray(view.install?.steps) ? view.install.steps : [];
+    const states = new Map(incoming.map(step => [step.id, step.state]));
+    return STEPS.map(([id, label]) => ({id, label, state: Object.hasOwn(MARKS, states.get(id)) ? states.get(id) : 'pending'}));
+  }
+  function cardHtml(state) {
+    const list = steps(state.view).map(step => `<li data-update-step="${step.id}" data-state="${step.state}"><span class="app-update-mark" aria-hidden="true">${MARKS[step.state][0]}</span><span>${esc(step.label)}</span><span class="ac-sr">${MARKS[step.state][1]}</span></li>`).join('');
+    return `<h2 id="app-update-title">Updating Qorqbot to ${esc(state.version)}</h2>
+      <p>Keep this page open. Qorqbot comes back by itself.</p>
+      ${state.view?.phase === 'installing' ? '' : '<p class="app-update-restarting" role="status">Restarting…</p>'}
+      <ol class="app-update-steps">${list}</ol>
+      ${state.stalled ? '<p class="app-update-delay" role="status">This is taking longer than expected. Look at the Qorqbot window, or start Qorqbot again.</p>' : ''}`;
+  }
+  let cardRoot = null, blocked = [], previousFocus = null;
+  function paintCard(state) {
+    if (!state.updating) {
+      if (cardRoot) {
+        cardRoot.remove(); cardRoot = null;
+        blocked.forEach(element => { element.inert = false; }); blocked = [];
+        if (previousFocus?.isConnected) previousFocus.focus({preventScroll: true});
+        previousFocus = null;
+      }
+      return;
+    }
+    let created = false;
+    if (!cardRoot) {
+      previousFocus = document.activeElement;
+      cardRoot = document.createElement('div'); cardRoot.className = 'app-update-gate';
+      cardRoot.innerHTML = '<section class="onboarding-card app-update-card" role="dialog" aria-modal="true" aria-labelledby="app-update-title" tabindex="-1"></section>';
+      document.body.append(cardRoot);
+      blocked = [...document.body.children].filter(element => element !== cardRoot && !element.inert);
+      blocked.forEach(element => { element.inert = true; });
+      created = true;
+    }
+    const section = cardRoot.querySelector('section');
+    section.innerHTML = cardHtml(state);
+    if (created) section.focus({preventScroll: true});
+  }
+
   let shared = null, rowHost = null, rowPainted = () => {};
   function paintRow(state) {
     if (!rowHost) return;
@@ -120,7 +167,7 @@ const appUpdate = (() => {
     rowHost.innerHTML = rowHtml(rowState(state.view, state));
     rowPainted();
   }
-  const sharedController = () => shared || (shared = controller({onChange: paintRow}));
+  const sharedController = () => shared || (shared = controller({onChange: state => { paintRow(state); paintCard(state); }}));
   const view = () => sharedController().state.view;
   const refresh = () => sharedController().refresh();
   function mount(host, {onPaint = () => {}} = {}) {
@@ -132,6 +179,6 @@ const appUpdate = (() => {
     paintRow(sharedController().state);
   }
 
-  return {read, act, needsPoll, controller, rowState, rowHtml, view, refresh, mount};
+  return {read, act, needsPoll, controller, rowState, rowHtml, steps, cardHtml, view, refresh, mount};
 })();
 if (typeof module !== 'undefined') module.exports = appUpdate;
