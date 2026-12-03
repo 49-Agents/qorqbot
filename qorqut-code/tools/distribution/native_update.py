@@ -537,7 +537,6 @@ def main(argv=None, *, progress=None):
                             raise
                         progress('verify', 'done')
                         progress.reason = None
-                        prune_completed(root, launcher)
                         shutil.copy2(stage / 'qorqbot/qorqbot', root / '.qorqbot-new')
                         (root / '.qorqbot-new').replace(root / 'qorqbot')
                         completed = {**record, 'phase': 'complete'}
@@ -549,6 +548,10 @@ def main(argv=None, *, progress=None):
                             carry.restore(root, record)
                         restore_runtime(root, launcher, record)
                         raise
+                    try:
+                        prune_completed(root, launcher)
+                    except OSError:
+                        pass
                     if not progress.path:
                         progress('start', 'running')
                         progress('start', 'done')

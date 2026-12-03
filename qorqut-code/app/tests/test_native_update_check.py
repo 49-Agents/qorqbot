@@ -575,6 +575,22 @@ class UpdaterTests(StoreCase):
         self.assertTrue((updates / f'{2:032x}').exists())
         self.assertEqual((downloads / 'keep').read_text(), 'download')
 
+    def test_prune_failure_keeps_the_completed_update(self):
+        self.core_store()
+        updater = load_updater(self.root / 'runtime/update.py')
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        def fail_prune(root, launcher):
+            self.assertEqual(self.state(), ('complete', 'new', 'new launcher\n'))
+            raise OSError('Cannot delete an old record')
+        with mock.patch.dict(os.environ, {**self.environment, 'CARRY_MODE': 'apply'}), \
+                mock.patch.object(updater, 'prune_completed', side_effect=fail_prune) as prune, \
+                mock.patch.object(updater, 'restore_runtime') as restore:
+            self.assertEqual(updater.main([str(self.archive), '--sha256', digest]), 0)
+        prune.assert_called_once()
+        restore.assert_not_called()
+        self.assertEqual(self.state(), ('complete', 'new', 'new launcher\n'))
+        self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new'])
+
 
 
 class UpdateLockTests(StoreCase):
