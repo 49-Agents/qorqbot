@@ -161,6 +161,8 @@ def view(runtime_directory, environ=None):
     if snapshot and snapshot["phase"] in {"downloading", "verifying"}:
         result.update(phase=snapshot["phase"], progress=snapshot["progress"], received=snapshot["received"],
                       size=snapshot["size"])
+    elif snapshot and snapshot["phase"] == "restarting":
+        result["phase"] = "restarting"
     elif _ready(root, available, platform):
         result["phase"] = "ready"
     elif snapshot and snapshot["phase"] == "failed":
@@ -392,8 +394,53 @@ def _interrupt(response):
         pass
 
 
+def _restart(root, available, platform):
+    global _job
+    from qorqut.service import restart
+
+    request_file = root / ".run" / "update-request.json"
+    try:
+        port_text = (root / ".run" / "port").read_text().strip()
+        if re.fullmatch(r"[0-9]+", port_text) is None:
+            raise ValueError()
+        port = int(port_text)
+        if not 1024 <= port <= 65535:
+            raise ValueError()
+    except (OSError, ValueError, UnicodeError):
+        raise DomainError("validation_error", "Qorqbot cannot restart itself here.") from None
+
+    ready = _ready(root, available, platform)
+    if ready is None:
+        raise DomainError("validation_error", "There is no update to install now.")
+    archive, record = ready
+    try:
+        with archive.open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        actual = None
+    if actual != record["sha256"]:
+        archive.unlink(missing_ok=True)
+        (archive.parent / (archive.name + ".json")).unlink(missing_ok=True)
+        message = "The downloaded update is damaged. Download it again."
+        _job = {"root": root, "phase": "failed", "message": message}
+        raise DomainError("validation_error", message)
+
+    try:
+        directory = private_files.require_private_directory(root / ".run")
+        request = {"format": 1, "version": record["version"], "archive": str(archive.resolve(strict=True)),
+                   "sha256": record["sha256"], "port": port}
+        private_files.replace_entry(directory, request_file.name, json.dumps(request).encode(), mode=0o600)
+    except (OSError, PrivateFileError):
+        raise DomainError("validation_error", "Qorqbot cannot restart itself here.") from None
+    _job = {"root": root, "phase": "restarting"}
+    if not restart.request_restart("app update"):
+        request_file.unlink(missing_ok=True)
+        _job = {"root": root, "phase": "ready"}
+        raise DomainError("validation_error", "Qorqbot cannot restart itself here.")
+
+
 def act(runtime_directory, action, environ=None):
-    """Start or stop the owner's download and return its new state."""
+    """Apply an owner's update action and return its new state."""
     global _job
     root, _, platform, supported = _installation(environ)
     with _lock:
@@ -417,6 +464,15 @@ def act(runtime_directory, action, environ=None):
             job = _job
             job["cancel"].set()
             response = job["response"]
+        elif action == "restart":
+            if current["phase"] != "ready":
+                raise DomainError("validation_error", "There is no update to install now.")
+            _restart(root, current["available"], platform)
+        elif action == "dismiss":
+            try:
+                (root / ".run" / "update-progress.json").unlink(missing_ok=True)
+            except OSError:
+                raise DomainError("validation_error", "The update result could not be removed.") from None
         else:
             raise DomainError("validation_error", "Choose a valid update action.")
     if action == "cancel":
