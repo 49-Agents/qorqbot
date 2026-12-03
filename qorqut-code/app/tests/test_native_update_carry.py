@@ -241,6 +241,9 @@ class RealCarryTests(unittest.TestCase):
         self.assertEqual(status, 1, lines)
         self.assertEqual(lines[-1]['error']['code'], 'instruction_conflict')
         self.assertIn(MANAGED, lines[-1]['error']['details']['paths'])
+        self.assertEqual(lines[-1]['error']['message'],
+                         f'These instruction files were changed both by you and in the update: {MANAGED}. '
+                         'The update was not installed.')
         self.assertEqual(path.read_bytes(), before)
 
     def test_observed_uncommitted_edit_is_committed(self):

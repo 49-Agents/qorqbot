@@ -106,7 +106,8 @@ def _conflict(paths, *, external=True):
     names = sorted(set(paths))
     display = ', '.join(names[:5])
     message = (f'Some instruction files were changed outside Qorqbot: {display}. The update was not installed.'
-               if external else f'These instruction files were changed both by you and in the update: {display}.')
+               if external else f'These instruction files were changed both by you and in the update: {display}. '
+                                'The update was not installed.')
     raise Refused('instruction_conflict',
                   message,
                   {'paths': names})
