@@ -12,7 +12,6 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import subprocess
-import tempfile
 import time
 
 BACKUP = '.update-staging/carry-backup'
@@ -374,8 +373,30 @@ def _message(response):
     return message if isinstance(message, str) and message else 'The update could not be completed.'
 
 
+def _open_log(root, name):
+    try:
+        stage = root / '.update-staging'
+        _plain_directory(root)
+        _plain_directory(stage)
+        descriptor = os.open(stage / name, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError('unsafe log file')
+            os.fchmod(descriptor, 0o600)
+            os.ftruncate(descriptor, 0)
+            return os.fdopen(descriptor, 'w', encoding='utf-8')
+        except BaseException:
+            os.close(descriptor)
+            raise
+    except (OSError, ValueError) as exc:
+        raise ValueError('The update could not be completed.') from exc
+
+
 def _plan(root, env):
-    process = subprocess.run(_command(root, 'plan'), cwd=root, env=env, capture_output=True, text=True)
+    with _open_log(root, 'carry-plan.log') as errors:
+        process = subprocess.run(_command(root, 'plan'), cwd=root, env=env, stdout=subprocess.PIPE,
+                                 stderr=errors, text=True)
     lines = process.stdout.splitlines()
     response = _response(lines[-1] if lines else '')
     if process.returncode or not response['ok']:
@@ -391,7 +412,7 @@ def _apply(root, env, progress):
     last = None
     steps = ('database', 'instructions', 'agents', 'verify')
     previous = -1
-    with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', dir='/tmp') as errors:
+    with _open_log(root, 'carry-apply.log') as errors:
         process = subprocess.Popen(_command(root, 'apply'), cwd=root, env=env, stdout=subprocess.PIPE,
                                    stderr=errors, text=True, encoding='utf-8', errors='replace')
         try:

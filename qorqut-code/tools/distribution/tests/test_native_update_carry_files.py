@@ -31,6 +31,7 @@ mode = (root / 'mode').read_text()
 command = sys.argv[5]
 paths = json.loads((root / 'paths.json').read_text())
 if command == 'plan':
+    print('Test plan diagnostic.', file=sys.stderr, flush=True)
     result = {'needed': mode != 'none'}
     if result['needed']:
         result['backup'] = paths
@@ -51,6 +52,7 @@ if mode.startswith('lock'):
         time.sleep(0.8)
         os._exit(0)
 if mode in ('fail', 'lockfail'):
+    print('Test apply diagnostic.', file=sys.stderr, flush=True)
     print(json.dumps({'ok': False, 'error': {'code': 'test', 'message': 'The test update failed.', 'details': {}}}), flush=True)
     sys.exit(1)
 for step in ('instructions', 'agents', 'verify'):
@@ -208,8 +210,13 @@ class CarryFilesTests(unittest.TestCase):
     def test_failed_apply_restores_and_resets_phase(self):
         before = self.snapshot()
         record, saved, progress, run = self.run_update()
-        with self.assertRaisesRegex(ValueError, 'The test update failed'):
+        with self.assertRaisesRegex(ValueError, 'The test update failed') as failure:
             run()
+        self.assertNotIn('Test apply diagnostic.', str(failure.exception))
+        for name, message in (('carry-plan.log', 'Test plan diagnostic.'), ('carry-apply.log', 'Test apply diagnostic.')):
+            path = self.root / '.update-staging' / name
+            self.assertIn(message, path.read_text())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(record, {'phase': 'switched'})
         self.assertEqual([entry['phase'] for entry in saved], ['carrying', 'switched'])
@@ -241,6 +248,26 @@ class CarryFilesTests(unittest.TestCase):
         self.assertEqual(record, {'phase': 'switched'})
         self.assertEqual(saved, [])
         self.assertEqual(progress, [(name, 'skipped') for name in ('backup', 'database', 'instructions', 'agents')])
+
+    def test_log_paths_do_not_follow_links(self):
+        outside = self.root / 'outside.txt'
+        outside.write_text('unchanged')
+        for name in ('carry-plan.log', 'carry-apply.log'):
+            with self.subTest(name=name):
+                path = self.root / '.update-staging' / name
+                path.unlink(missing_ok=True)
+                path.symlink_to(outside)
+                before = self.snapshot()
+                record, _, _, run = self.run_update()
+                with self.assertRaises(ValueError):
+                    run()
+                self.assertEqual(outside.read_text(), 'unchanged')
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(record['phase'], 'switched')
+                path.unlink()
+                backup = self.root / carry.BACKUP
+                if backup.exists():
+                    shutil.rmtree(backup)
 
     def test_lock_taken_after_success_or_failure_leaves_data_for_recovery(self):
         for mode in ('lockfail', 'lockok'):

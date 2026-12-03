@@ -1,5 +1,5 @@
 """Offline native update against an installed instruction layer and store."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import gc
 import hashlib
 import importlib.util
@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from qorqut.agentic.installation import initialize_installation, open_installation, prepare_installation
 from qorqut.agentic.provisioning import apply as provision
@@ -55,6 +56,34 @@ def refresh_manifest(export):
     for component in manifest['components']:
         component['snapshot_sha256'] = component_digest(export, component, manifest['components'])
     path.write_text(json.dumps(manifest, indent=2) + '\n')
+
+
+class ProtocolTests(unittest.TestCase):
+    def run_plan(self, failure):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, 'plan', side_effect=failure), redirect_stdout(stdout), redirect_stderr(stderr):
+            status = module.main(['plan', '--prepared-root', '/tmp/prepared', '--instance-root', '/tmp/instance'])
+        return status, json.loads(stdout.getvalue().splitlines()[-1]), stderr.getvalue()
+
+    def test_unexpected_error_keeps_details_on_stderr(self):
+        status, result, stderr = self.run_plan(RuntimeError('diagnostic for test'))
+        self.assertEqual(status, 1)
+        self.assertEqual(result['error']['code'], 'update_failed')
+        self.assertNotIn('diagnostic for test', result['error']['message'])
+        self.assertIn('Traceback', stderr)
+        self.assertIn('RuntimeError: diagnostic for test', stderr)
+
+    def test_refusal_with_a_cause_keeps_the_cause_on_stderr(self):
+        def refused(*_args):
+            try:
+                raise ValueError('test cause')
+            except ValueError as exc:
+                raise module.Refused('store_refused', 'The database could not be opened.') from exc
+        status, result, stderr = self.run_plan(refused)
+        self.assertEqual(status, 1)
+        self.assertEqual(result['error']['code'], 'store_refused')
+        self.assertIn('ValueError: test cause', stderr)
+        self.assertNotIn('test cause', result['error']['message'])
 
 
 class RealCarryTests(unittest.TestCase):

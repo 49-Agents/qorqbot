@@ -9,7 +9,9 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import traceback
 
 from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
 from qorqut.bootstrap import native_update_check
@@ -301,9 +303,12 @@ def main(argv=None):
         result = (plan if args.command == 'plan' else apply)(args.prepared_root, args.instance_root)
         response, status = {'ok': True, 'result': result}, 0
     except Refused as exc:
+        if exc.__cause__ is not None:
+            traceback.print_exception(exc.__cause__, file=sys.stderr)
         response, status = {'ok': False, 'error': {'code': exc.code, 'message': exc.message, 'details': exc.details}}, 1
     except Exception:
-        response, status = {'ok': False, 'error': {'code': 'instructions_unsupported',
+        traceback.print_exc(file=sys.stderr)
+        response, status = {'ok': False, 'error': {'code': 'update_failed',
                             'message': 'The update could not be completed.', 'details': {}}}, 1
     print(json.dumps(response), flush=True)
     return status
