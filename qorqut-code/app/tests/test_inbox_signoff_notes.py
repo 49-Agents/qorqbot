@@ -171,6 +171,12 @@ class SignoffInboxNotesTests(unittest.TestCase):
         self.assertNotIn('note_ids', json.loads(self.stored(presentation['id'])['visibility_json']))
         self.assertNotIn('entries', presentation)
 
+    def test_inbox_tool_descriptions_explain_signoff_notes_and_handling(self):
+        self.assertIn("A Signoff event's entries list notes written with it in the author's own words, often a new request; "
+                      'truncated means the rest is on the Signoff.', self.registry.get('inbox_list').description)
+        self.assertIn('An event with a note in entries is handled only after every request in the note is acted on or recorded.',
+                      self.registry.get('inbox_acknowledge').description)
+
 
 if __name__ == '__main__':
     unittest.main()
