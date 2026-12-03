@@ -170,6 +170,19 @@ const appUpdate = (() => {
   const sharedController = () => shared || (shared = controller({onChange: state => { paintRow(state); paintCard(state); }}));
   const view = () => sharedController().state.view;
   const refresh = () => sharedController().refresh();
+  let startPromise = null;
+  function start() {
+    if (!startPromise) startPromise = (async () => {
+      const first = await refresh();
+      if (first?.supported && first.last) {
+        const text = first.last.ok ? `Qorqbot was updated to ${first.last.version}.`
+          : `The update to ${first.last.version} was not installed. ${first.last.message || ''}`.trim();
+        notify({text, sub: 'Update', actions: [{label: 'OK', run: () => sharedController().run('dismiss')}]});
+      }
+      return first;
+    })();
+    return startPromise;
+  }
   function mount(host, {onPaint = () => {}} = {}) {
     rowHost = host; rowPainted = onPaint;
     host.addEventListener('click', event => {
@@ -179,6 +192,6 @@ const appUpdate = (() => {
     paintRow(sharedController().state);
   }
 
-  return {read, act, needsPoll, controller, rowState, rowHtml, steps, cardHtml, view, refresh, mount};
+  return {read, act, needsPoll, controller, rowState, rowHtml, steps, cardHtml, view, refresh, start, mount};
 })();
 if (typeof module !== 'undefined') module.exports = appUpdate;

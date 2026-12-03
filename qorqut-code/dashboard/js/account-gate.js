@@ -184,6 +184,7 @@ const accountGate = (() => {
   // Resolves once the owner may use the dashboard: already signed in, signed in now, sign-in not required, or not
   // the owner (agents' embedded views never reach here).
   async function boot() {
+    if (typeof appUpdate !== 'undefined') await appUpdate.start();
     let view;
     try { view = await read(); } catch (_) { return null; }
     paintUpdate(view);
