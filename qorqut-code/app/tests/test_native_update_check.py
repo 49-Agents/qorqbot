@@ -4,7 +4,7 @@ The app update and the record of extension tables: the updater (``tools/distribu
 installed runtime) judges a store without the record exactly as before; a store with the record is opened by the new
 runtime's check with the instance's selection and the record, and a refusal there restores the previous runtime."""
 import base64
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -334,6 +334,8 @@ arguments = sys.argv[1:]
 with open(os.environ["CHECK_ARGUMENTS"], "a") as stream:
     stream.write(json.dumps(arguments) + "\\n")
 assert arguments[:4] == ["-I", "-B", "-m", "qorqut.bootstrap.native_update_check"], arguments
+if os.environ.get("CHECK_FAIL"):
+    sys.exit(1)
 if os.environ.get("CHECK_BEFORE_RECORD"):
     # A new runtime from before the record: its check takes only the two roots.
     import argparse
@@ -372,6 +374,38 @@ def prepare(root, env): pass
 def initialize(root, env): pass
 """
 
+CARRY = """
+import json, os
+from pathlib import Path
+class RestoreFailed(RuntimeError): pass
+def log(event, root):
+    with open(os.environ['CARRY_LOG'], 'a') as stream:
+        stream.write(event + ' ' + json.loads((root / 'runtime/PAYLOAD.json').read_text())['version'] + '\\n')
+def run(root, env, record, save, progress, instance_lock):
+    mode = os.environ.get('CARRY_MODE', 'none')
+    log('run', root)
+    if mode == 'refuse':
+        raise ValueError('The instructions need attention.')
+    if mode == 'none':
+        return False
+    progress('backup', 'running')
+    progress('backup', 'done')
+    record['phase'] = 'carrying'
+    record['carry'] = {'backup': '.update-staging/carry-backup', 'paths': []}
+    save(record)
+    log('carrying', root)
+    if mode == 'restore-failed':
+        raise RestoreFailed('Restore failed')
+    for step in ('database', 'instructions', 'agents', 'verify'):
+        progress(step, 'running')
+        progress(step, 'done')
+    return True
+def restore(root, record):
+    log('restore', root)
+    if os.environ.get('CARRY_RESTORE_FAIL'):
+        raise RestoreFailed('Restore failed')
+"""
+
 
 @unittest.skipIf(sys.platform == "win32", "the updater starts the new runtime's venv/bin/python, a POSIX runtime")
 class UpdaterTests(StoreCase):
@@ -384,6 +418,7 @@ class UpdaterTests(StoreCase):
         runtime.mkdir()
         shutil.copy2(UPDATER, runtime / "update.py")
         (runtime / "launch.py").write_text(LAUNCHER)
+        (runtime / "update_carry.py").write_text(CARRY)
         (runtime / "PAYLOAD.json").write_text(json.dumps({"version": "old", "schema_target": CORE_TARGET}))
         (self.root / "qorqbot").write_text("old launcher\n")
         (self.instance / "home").mkdir()
@@ -391,24 +426,31 @@ class UpdaterTests(StoreCase):
         runner = self.folder / "runner.py"
         runner.write_text(RUNNER)
         self.archive = self.folder / "update.tar.gz"
+        self.carry_log = self.folder / "carry.log"
+        self.make_archive()
+        self.environment = {"CHECK_PATH": json.dumps(sys.path), "CHECK_ARGUMENTS": str(self.arguments),
+                            "CARRY_LOG": str(self.carry_log),
+                            "CHECK_COMPONENTS": json.dumps({key: str(value) for key, value in self.components.items()})}
+
+    def make_archive(self, schema=CORE_TARGET):
+        runner = self.folder / "runner.py"
         python = "#!/bin/sh\nexec " + json.dumps(sys.executable) + " " + json.dumps(str(runner)) + ' "$@"\n'
         with tarfile.open(self.archive, "w:gz") as tar:
-            for name, text, mode in (("qorqbot/runtime/PAYLOAD.json", json.dumps({"version": "new", "schema_target": CORE_TARGET}), 0o600),
+            for name, text, mode in (("qorqbot/runtime/PAYLOAD.json", json.dumps({"version": "new", "schema_target": schema}), 0o600),
                                      ("qorqbot/runtime/launch.py", LAUNCHER, 0o600),
+                                     ("qorqbot/runtime/update.py", UPDATER.read_text(), 0o600),
+                                     ("qorqbot/runtime/update_carry.py", CARRY, 0o600),
                                      ("qorqbot/runtime/venv/bin/python", python, 0o700),
                                      ("qorqbot/qorqbot", "new launcher\n", 0o700)):
                 data = text.encode()
                 info = tarfile.TarInfo(name)
                 info.size, info.mode = len(data), mode
                 tar.addfile(info, io.BytesIO(data))
-        self.environment = {"CHECK_PATH": json.dumps(sys.path), "CHECK_ARGUMENTS": str(self.arguments),
-                            "CHECK_COMPONENTS": json.dumps({key: str(value) for key, value in self.components.items()})}
-
-    def update(self, **environment):
+    def update(self, progress=None, **environment):
         updater = load_updater(self.root / "runtime" / "update.py")
         digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
         with mock.patch.dict(os.environ, {**self.environment, **environment}):
-            return updater.main([str(self.archive), "--sha256", digest])
+            return updater.main([str(self.archive), "--sha256", digest], progress=progress)
 
     def state(self):
         journal = json.loads((self.root / ".run" / "update.json").read_text())
@@ -448,6 +490,125 @@ class UpdaterTests(StoreCase):
             self.update(CHECK_BEFORE_RECORD="1")
         self.assertEqual(self.state(), ("restored-before-start", "old", "old launcher\n"))
 
+    def test_no_carry_skips_its_four_steps(self):
+        self.core_store()
+        updater = load_updater(self.root / "runtime/update.py")
+        progress = updater.Progress()
+        self.assertEqual(self.update(progress), 0)
+        states = {row['id']: row['state'] for row in progress.value['steps']}
+        self.assertEqual([states[name] for name in ('backup', 'database', 'instructions', 'agents')], ['skipped'] * 4)
+        self.assertTrue(self.passed())
+
+    def test_new_store_target_is_carried_and_final_gate_runs(self):
+        self.core_store()
+        self.make_archive(schema=[*CORE_TARGET[:2], 'b' * 64])
+        self.assertEqual(self.update(CARRY_MODE='apply'), 0)
+        self.assertEqual(self.state(), ("complete", "new", "new launcher\n"))
+        self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new'])
+        self.assertTrue(self.passed())
+
+    def test_carry_refusal_restores_the_runtime_and_keeps_its_message(self):
+        self.core_store()
+        with self.assertRaisesRegex(ValueError, 'The instructions need attention'):
+            self.update(CARRY_MODE='refuse')
+        self.assertEqual(self.state(), ("restored-before-start", "old", "old launcher\n"))
+
+    def test_final_gate_failure_restores_data_before_runtime(self):
+        self.core_store()
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.update(CARRY_MODE='apply', CHECK_FAIL='1')
+        self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new', 'restore new'])
+        self.assertEqual(self.state(), ("restored-before-start", "old", "old launcher\n"))
+
+    def test_recover_restores_carry_before_runtime(self):
+        self.core_store()
+        with self.assertRaises(RuntimeError):
+            self.update(CARRY_MODE='restore-failed')
+        updater = load_updater(self.root / 'runtime/update.py')
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
+            self.assertEqual(updater.main(['--recover']), 0)
+        self.assertEqual(output.getvalue().strip(), 'The old version and your data are back as they were before the update. '
+                         'Start Qorqbot normally.')
+        self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new', 'restore new'])
+        self.assertEqual(json.loads((self.root / 'runtime/PAYLOAD.json').read_text())['version'], 'old')
+        self.assertEqual((self.root / 'qorqbot').read_text(), 'old launcher\n')
+
+    def test_recover_before_carry_keeps_the_existing_message(self):
+        self.core_store()
+        with self.assertRaises(RuntimeError):
+            self.update(CARRY_MODE='restore-failed')
+        journal = self.root / '.run/update.json'
+        record = json.loads(journal.read_text())
+        record['phase'] = 'switched'
+        journal.write_text(json.dumps(record))
+        updater = load_updater(self.root / 'runtime/update.py')
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
+            self.assertEqual(updater.main(['--recover']), 0)
+        self.assertEqual(output.getvalue().strip(),
+                         'Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
+
+    def test_failed_restore_keeps_carrying_and_refuses_start(self):
+        self.core_store()
+        with self.assertRaises(RuntimeError):
+            self.update(CARRY_MODE='restore-failed')
+        self.assertEqual(self.state()[0], 'carrying')
+        spec = importlib.util.spec_from_file_location('real_native_launcher', UPDATER.with_name('native_launch.py'))
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            launcher.require_completed_update(self.root)
+
+    def test_restore_failure_after_final_gate_leaves_the_carry_in_place(self):
+        self.core_store()
+        with self.assertRaisesRegex(RuntimeError, 'Restore failed'):
+            self.update(CARRY_MODE='apply', CHECK_FAIL='1', CARRY_RESTORE_FAIL='1')
+        self.assertEqual(self.state()[0:2], ('carrying', 'new'))
+        self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new', 'restore new'])
+
+    def test_store_must_match_the_installed_target_before_switch(self):
+        self.core_store()
+        installed = self.root / 'runtime/PAYLOAD.json'
+        installed.write_text(json.dumps({'version': 'old', 'schema_target': [*CORE_TARGET[:2], '0' * 64]}))
+        with self.assertRaisesRegex(ValueError, 'existing database'):
+            self.update()
+        self.assertEqual(json.loads(installed.read_text())['version'], 'old')
+        self.assertFalse((self.root / '.previous-runtime').exists())
+
+    def test_completed_update_keeps_two_records_and_downloads(self):
+        self.core_store()
+        updates = self.root / '.updates'
+        downloads = updates / 'downloads'
+        downloads.mkdir(parents=True)
+        (downloads / 'keep').write_text('download')
+        for index in range(3):
+            directory = updates / f'{index:032x}'
+            directory.mkdir()
+            (directory / 'update.json').write_text(json.dumps({'phase': 'complete'}))
+            os.utime(directory, (index + 1, index + 1))
+        self.assertEqual(self.update(), 0)
+        self.assertFalse((updates / f'{0:032x}').exists())
+        self.assertTrue((updates / f'{1:032x}').exists())
+        self.assertTrue((updates / f'{2:032x}').exists())
+        self.assertEqual((downloads / 'keep').read_text(), 'download')
+
+    def test_prune_failure_keeps_the_completed_update(self):
+        self.core_store()
+        updater = load_updater(self.root / 'runtime/update.py')
+        digest = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        def fail_prune(root, launcher):
+            self.assertEqual(self.state(), ('complete', 'new', 'new launcher\n'))
+            raise OSError('Cannot delete an old record')
+        with mock.patch.dict(os.environ, {**self.environment, 'CARRY_MODE': 'apply'}), \
+                mock.patch.object(updater, 'prune_completed', side_effect=fail_prune) as prune, \
+                mock.patch.object(updater, 'restore_runtime') as restore:
+            self.assertEqual(updater.main([str(self.archive), '--sha256', digest]), 0)
+        prune.assert_called_once()
+        restore.assert_not_called()
+        self.assertEqual(self.state(), ('complete', 'new', 'new launcher\n'))
+        self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new'])
+
 
 
 class UpdateLockTests(StoreCase):
@@ -460,6 +621,7 @@ class UpdateLockTests(StoreCase):
         runtime.mkdir()
         shutil.copy2(UPDATER, runtime / "update.py")
         (runtime / "launch.py").write_text(LAUNCHER)
+        (runtime / "update_carry.py").write_text(CARRY)
         (self.root / ".run").mkdir()
         self.archive = self.root / "update.tar.gz"
         self.archive.write_bytes(b"archive")
