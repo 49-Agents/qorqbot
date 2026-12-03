@@ -88,8 +88,7 @@ async function renderSettings(c) {
   };
   const icon = path => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
   pane.innerHTML = `
-    <header class="agfiles-head"><div><strong>${global ? 'Settings' : 'Project settings'}</strong>
-      ${global ? '<span>Private by design: your work stays on this computer. <button type="button" class="cx-link" data-show-section="about">Details</button></span>' : ''}</div>
+    <header class="agfiles-head"><div><strong>${global ? 'Settings' : 'Project settings'}</strong></div>
       ${global ? `${searchField({placeholder: "Search settings", attrs: {"data-settings-search": true}})}` : ''}</header>
     <div class="agfiles-layout">
       ${global ? `<nav class="agfiles agfiles-tree" aria-label="Settings sections">${sections.map(section =>
