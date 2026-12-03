@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import signal
 import shutil
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
@@ -1018,6 +1020,35 @@ def require_completed_update(root):
         raise RuntimeError('An update was interrupted. Run ./qorqbot update --recover before starting Qorqbot.')
 
 
+def read_update_request(root):
+    """Read a request once it is valid, or put an invalid request aside."""
+    path = root / '.run/update-request.json'
+    try:
+        request = read_json(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeError):
+        request = None
+    valid = isinstance(request, dict) and set(request) == {'format', 'version', 'archive', 'sha256', 'port'}
+    if valid:
+        version, archive, digest, port = (request[key] for key in ('version', 'archive', 'sha256', 'port'))
+        valid = (type(request['format']) is int and request['format'] == 1
+                 and isinstance(version, str) and re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', version)
+                 and isinstance(archive, str) and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
+                 and type(port) is int and 1024 <= port <= 65535)
+        if valid:
+            try:
+                candidate = Path(archive)
+                valid = (candidate.is_absolute() and not candidate.is_symlink() and candidate.is_file()
+                         and candidate.resolve(strict=True).parent == (root / '.updates/downloads').resolve(strict=True))
+            except (OSError, ValueError, RuntimeError):
+                valid = False
+    if not valid:
+        path.rename(path.with_name('update-request.refused-' + uuid.uuid4().hex + '.json'))
+        return None
+    return request
+
+
 # The service's exit code asking to be started again (qorqut/service/restart.py EXIT_RESTART): sysexits' EX_TEMPFAIL.
 RESTART = getattr(os, "EX_TEMPFAIL", 75)   # sysexits.h; Windows has no os.EX_TEMPFAIL
 
@@ -1029,7 +1060,8 @@ def run_service(argv, *, env, cwd, log, state, url, show):
     restarts. Every restart uses the same arguments and the same readiness wait. Any other exit ends the run as before.
     """
     def start():
-        return subprocess.Popen(list(map(str, argv)), env=env, cwd=cwd, stdout=log, stderr=log)
+        return subprocess.Popen(list(map(str, argv)), env={**env, 'QORQBOT_IN_APP_UPDATE': '1'},
+                                cwd=cwd, stdout=log, stderr=log)
     child = start()
     stop_requested = False
     def stop(signum, frame):
@@ -1072,6 +1104,16 @@ def run_service(argv, *, env, cwd, log, state, url, show):
                     print('Open the address above in your browser.', flush=True)
             code = child.wait()
             if code == RESTART and not stop_requested:
+                request = read_update_request(cwd)
+                if stop_requested:
+                    (cwd / '.run/update-request.json').unlink(missing_ok=True)
+                    return 0
+                if request:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    log.flush()
+                    command = str(cwd / 'qorqbot')
+                    os.execv(command, [command, 'update', '--apply-request'])
                 child, restarted = start(), True
                 # A stop that arrived while the old child was being replaced still reaches the new one.
                 if stop_requested:
@@ -1081,6 +1123,7 @@ def run_service(argv, *, env, cwd, log, state, url, show):
             # signal. An owner-requested stop is a successful launcher exit,
             # also when the service had just asked to be started again.
             if stop_requested and code in (0, -signal.SIGTERM, -signal.SIGINT, RESTART):
+                (cwd / '.run/update-request.json').unlink(missing_ok=True)
                 return 0
             return code if code >= 0 else 128 - code
     finally:
