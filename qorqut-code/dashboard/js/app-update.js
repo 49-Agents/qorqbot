@@ -68,8 +68,12 @@ const appUpdate = (() => {
         if (!stopped) update(next);
       } catch (error) {
         if (!stopped) {
-          state.error = error?.serverMessage || error?.message || 'That did not work. Try again.';
-          if (action === 'restart') { state.updating = false; state.stalled = false; }
+          const refusal = error?.httpStatus >= 400 && error.httpStatus < 500 && typeof error.serverMessage === 'string'
+            && !['network_unavailable', 'invalid_response', 'updating'].includes(error.code);
+          if (action !== 'restart' || refusal) {
+            state.error = error?.serverMessage || error?.message || 'That did not work. Try again.';
+            if (action === 'restart') { state.updating = false; state.stalled = false; }
+          }
         }
       } finally { state.pending = null; }
       emit(); settle();

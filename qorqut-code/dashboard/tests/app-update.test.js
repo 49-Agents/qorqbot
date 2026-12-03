@@ -101,6 +101,49 @@ test('a refused action puts the server message in the row', async () => {
   ctl.stop();
 });
 
+test('a lost restart answer keeps polling until the update succeeds', async () => {
+  const timer = clock(), seen = [], reloads = [], replies = [view('ready'),
+    install([{id: 'stop', state: 'running'}]), view('idle', {last: result(true)})];
+  const ctl = update.controller({read: async () => replies.shift(), act: async () => { throw offline(); },
+    now: timer.now, schedule: timer.schedule, cancel: timer.cancel, reload: () => reloads.push('reload'),
+    onChange: state => seen.push({error: state.error, updating: state.updating})});
+  await ctl.refresh(); await ctl.run('restart');
+  assert.equal(ctl.state.updating, true); assert.equal(ctl.state.error, '');
+  assert.equal(timer.pending()[0].delay, 1000);
+  await timer.tick(); assert.equal(ctl.state.view.phase, 'installing');
+  await timer.tick();
+  assert.deepEqual(reloads, ['reload']); assert.ok(seen.every(state => !state.error));
+  assert.equal(timer.pending().length, 0); ctl.stop();
+});
+
+test('a confirmed restart refusal closes the card and shows the server message', async () => {
+  const timer = clock(), ctl = update.controller({read: async () => view('ready'),
+    act: async () => { throw Object.assign(new Error('Refused.'), {code: 'validation_error', httpStatus: 409, serverMessage: 'Please try again later.'}); },
+    now: timer.now, schedule: timer.schedule, cancel: timer.cancel});
+  await ctl.refresh(); await ctl.run('restart');
+  assert.equal(ctl.state.updating, false); assert.equal(ctl.state.error, 'Please try again later.');
+  assert.match(update.rowHtml(update.rowState(ctl.state.view, ctl.state)), /Please try again later\./);
+  assert.equal(timer.pending().length, 0); ctl.stop();
+});
+
+test('unreadable and unavailable restart answers keep the card and its delay timer', async () => {
+  const errors = [new Error('unavailable'), offline(),
+    Object.assign(new Error('unreadable'), {code: 'invalid_response', httpStatus: 400, serverMessage: ''}),
+    Object.assign(new Error('server unavailable'), {code: 'server_error', httpStatus: 503, serverMessage: ''}),
+    Object.assign(new Error('updating'), {code: 'updating', httpStatus: 400, serverMessage: ''})];
+  for (const error of errors) {
+    const timer = clock();
+    let first = true;
+    const ctl = update.controller({read: async () => { if (first) { first = false; return view('ready'); } throw offline(); },
+      act: async () => { throw error; }, now: timer.now, schedule: timer.schedule, cancel: timer.cancel});
+    await ctl.refresh(); await ctl.run('restart');
+    assert.equal(ctl.state.updating, true); assert.equal(ctl.state.error, '');
+    await timer.tick(15 * 60 * 1000);
+    assert.equal(ctl.state.stalled, true); assert.equal(ctl.state.error, '');
+    assert.equal(timer.pending()[0].delay, 1000); ctl.stop();
+  }
+});
+
 test('the step list keeps every known label, state and mark', () => {
   const labels = ['Closing agent sessions', 'Unpacking the new version', 'Checking the package', 'Switching to the new version',
     'Setting up', 'Backing up your data', 'Updating the database', 'Updating agent instructions', 'Updating agents',
