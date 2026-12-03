@@ -81,11 +81,7 @@ class ReleaseServer:
             def log_message(self, *args):
                 pass
 
-        while True:
-            self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            if not 1049 <= self.server.server_address[1] <= 1096:
-                break
-            self.server.server_close()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"

@@ -26,12 +26,9 @@ class Handover(Exception):
 
 
 def free_port():
-    while True:
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', 0))
-            port = probe.getsockname()[1]
-        if not 1049 <= port <= 1096:
-            return port
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
 
 
 def get(port, path, method='GET', host=None):
