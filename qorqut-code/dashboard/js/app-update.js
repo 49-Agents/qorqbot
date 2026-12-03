@@ -76,6 +76,10 @@ const appUpdate = (() => {
     return {state, refresh, run, stop};
   }
 
-  return {read, act, needsPoll, controller};
+  let shared = null;
+  const sharedController = () => shared || (shared = controller());
+  const view = () => sharedController().state.view;
+
+  return {read, act, needsPoll, controller, view};
 })();
 if (typeof module !== 'undefined') module.exports = appUpdate;
