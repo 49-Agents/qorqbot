@@ -4,16 +4,21 @@ import argparse
 from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
+import http.server
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 try:
     import fcntl
@@ -213,11 +218,179 @@ def recover(root, launcher, carry):
     print('Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
 
 
+STATUS_PAGE = '''<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Qorqbot is updating</title><style>body{font:16px system-ui;margin:3em auto;max-width:38em;padding:0 1em;
+color:#222}li{padding:.35em 0}li[data-state=done],li[data-state=skipped]{color:#41734b}</style>
+<h1>Qorqbot is updating</h1><p>Please keep this page open.</p><ol id="steps"></ol>
+<script>
+const labels = LABELS;
+let failures = 0;
+async function refresh() {
+  try {
+    const response = await fetch('/api/root/app-update', {cache:'no-store'});
+    if (!response.ok) throw new Error('unavailable');
+    const result = await response.json();
+    if (result.data?.phase !== 'installing') { location.assign('/'); return; }
+    failures = 0;
+    const list = document.getElementById('steps');
+    list.replaceChildren(...result.data.install.steps.map(step => {
+      const row = document.createElement('li'); row.dataset.state = step.state;
+      row.textContent = (labels[step.id] || '') + (step.state === 'done' ? ' ✓' :
+        step.state === 'skipped' ? ' (not needed)' : step.state === 'failed' ? ' — stopped' : '');
+      return row;
+    }));
+  } catch (_) { if (++failures >= 3) { location.assign('/'); return; } }
+  setTimeout(refresh, 1000);
+}
+refresh();
+</script></html>'''.replace('LABELS', json.dumps(STEP_LABELS))
+
+
+def status_server(port, progress):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def answer(self, status, body=b'', content_type='text/plain; charset=utf-8', no_store=False):
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            if no_store:
+                self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(body)
+
+        def host_allowed(self):
+            if self.headers.get('Host') not in (f'127.0.0.1:{port}', f'localhost:{port}'):
+                self.answer(403)
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.host_allowed():
+                return
+            path = urlsplit(self.path).path
+            if path == '/api/root/app-update':
+                body = json.dumps({'status': 'ok', 'data': {'supported': True, 'phase': 'installing',
+                                                          'install': progress.value}}).encode()
+                self.answer(200, body, 'application/json', True)
+            elif path in ('/health/live', '/health/ready'):
+                self.answer(503)
+            elif path.startswith('/api/'):
+                body = json.dumps({'status': 'error', 'error': {'code': 'updating',
+                         'message': 'Qorqbot is updating.', 'retryable': True}}).encode()
+                self.answer(503, body, 'application/json')
+            else:
+                self.answer(200, STATUS_PAGE.encode(), 'text/html; charset=utf-8')
+
+        def other_method(self):
+            if self.host_allowed():
+                self.answer(503)
+
+        def __getattr__(self, name):
+            if name.startswith('do_'):
+                return self.other_method
+            raise AttributeError(name)
+
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.1)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .1}, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def handover_start(root, port=None):
+    if port is None:
+        try:
+            saved = (root / '.run/port').read_text().strip()
+            if saved.isdigit() and 1024 <= int(saved) <= 65535:
+                port = int(saved)
+        except OSError:
+            pass
+    command = str(root / 'qorqbot')
+    argv = [command, 'start', *(['--port', str(port)] if port is not None else []), '--no-open']
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(command, argv)
+
+
+def apply_request(root, launcher):
+    run_dir = root / '.run'
+    request = launcher.read_update_request(root)
+    if request is None:
+        print('Qorqbot update: No valid update request was found.', file=sys.stderr)
+        handover_start(root)
+        return 0
+    (run_dir / 'update-request.json').replace(run_dir / 'update-request.taken.json')
+    state = run_dir / 'app.json'
+    launcher.save_json(state, {'pid': os.getpid(), 'identity': launcher.identity(os.getpid()),
+                               'url': f"http://127.0.0.1:{request['port']}", 'terminal': sys.stdin.isatty()})
+    stopped = False
+    def stop(signum, frame):
+        nonlocal stopped
+        stopped = True
+    previous_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+    before = launcher.read_json(root / 'runtime/PAYLOAD.json').get('version')
+    progress = Progress(launcher, run_dir / 'update-progress.json', before, request['version'])
+    server = thread = None
+    interrupted = False
+    try:
+        try:
+            server, thread = status_server(request['port'], progress)
+            progress.write()
+            main([request['archive'], '--sha256', request['sha256']], progress=progress)
+        except Exception:
+            journal = run_dir / 'update.json'
+            if journal.exists():
+                try:
+                    interrupted = launcher.read_json(journal).get('phase') not in ('complete', 'restored-before-start')
+                except (OSError, ValueError, AttributeError):
+                    interrupted = True
+            progress(progress.current or 'stop', 'failed')
+            if interrupted:
+                message = ('The update was interrupted. Qorqbot cannot start until it is repaired. '
+                           'Run ./qorqbot update --recover in the Qorqbot folder.')
+            else:
+                message = (progress.reason or 'The update stopped unexpectedly.') + f' Qorqbot {before} is running unchanged.'
+            progress.value.update(state='failed', message=message, finished_at=now())
+        else:
+            progress.value.update(state='done', finished_at=now())
+        if stopped or interrupted:
+            progress('start', 'skipped')
+        else:
+            progress('start', 'done')
+        progress.write()
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        state.unlink(missing_ok=True)
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+    if interrupted:
+        return 1
+    if stopped:
+        return 0
+    handover_start(root, request['port'])
+    return 0
+
+
 def main(argv=None, *, progress=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive', type=Path, nargs='?')
     parser.add_argument('--sha256')
     parser.add_argument('--recover', action='store_true')
+    parser.add_argument('--apply-request', action='store_true')
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     runtime, instance = root / 'runtime', root / 'instance'
@@ -225,6 +398,10 @@ def main(argv=None, *, progress=None):
     carry = load_carry()
     progress = progress or Progress()
     os.umask(0o077)
+    if args.apply_request:
+        if args.archive or args.sha256 or args.recover:
+            parser.error('--apply-request takes no other arguments')
+        return apply_request(root, launcher)
     if args.recover:
         if args.archive or args.sha256:
             parser.error('--recover takes no archive or checksum')
@@ -341,10 +518,11 @@ def main(argv=None, *, progress=None):
                                     *(['--recorded-store'] if recorded else [])], env=env, cwd=root, check=True)
                     progress('verify', 'done')
                     progress.reason = None
+                    prune_completed(root, launcher)
                     shutil.copy2(stage / 'qorqbot/qorqbot', root / '.qorqbot-new')
                     (root / '.qorqbot-new').replace(root / 'qorqbot')
-                    record['phase'] = 'complete'
-                    launcher.save_json(journal, record)
+                    completed = {**record, 'phase': 'complete'}
+                    launcher.save_json(journal, completed)
                 except BaseException as error:
                     if isinstance(error, carry.RestoreFailed):
                         raise
@@ -352,11 +530,11 @@ def main(argv=None, *, progress=None):
                         carry.restore(root, record)
                     restore_runtime(root, launcher, record)
                     raise
-                prune_completed(root, launcher)
-                progress('start', 'running')
-                progress('start', 'done')
-                print('Update installed. Your instance data was preserved. Start Qorqbot normally.')
-                print('Previous runtime and update record are retained for inspection.')
+                if not progress.path:
+                    progress('start', 'running')
+                    progress('start', 'done')
+                    print('Update installed. Your instance data was preserved. Start Qorqbot normally.')
+                    print('Previous runtime and update record are retained for inspection.')
             except BaseException:
                 # Before a switch, discard only the newly extracted staging tree.
                 if not journal.exists():
