@@ -355,7 +355,11 @@ def apply_request(root, launcher):
                     interrupted = launcher.read_json(journal).get('phase') not in ('complete', 'restored-before-start')
                 except (OSError, ValueError, AttributeError):
                     interrupted = True
-            progress(progress.current or 'stop', 'failed')
+            running = next((step for step in progress.value['steps']
+                            if step['id'] == progress.current and step['state'] == 'running'), None)
+            failed = running or next((step for step in progress.value['steps'] if step['state'] == 'pending'), None)
+            if failed is not None:
+                progress(failed['id'], 'failed')
             if interrupted:
                 message = ('The update was interrupted. Qorqbot cannot start until it is repaired. '
                            'Run ./qorqbot update --recover in the Qorqbot folder.')

@@ -296,6 +296,16 @@ class RequestModeTests(RootCase):
         self.assertEqual(len(self.exec_calls), 1)
         self.assertFalse((self.run / 'app.json').exists())
 
+    def test_failure_between_steps_marks_first_pending_step(self):
+        with mock.patch.object(native_update.shutil, 'copy2', side_effect=OSError('Copy failed')):
+            self.assertEqual(self.perform(), 0)
+        progress = json.loads((self.run / 'update-progress.json').read_text())
+        states = {step['id']: step['state'] for step in progress['steps']}
+        self.assertEqual(progress['state'], 'failed')
+        self.assertEqual([states[name] for name in ('stop', 'unpack', 'check')], ['done', 'done', 'done'])
+        self.assertEqual(states['switch'], 'failed')
+        self.assertEqual(states['setup'], 'pending')
+
     def test_stop_is_remembered_until_the_update_finishes(self):
         self.assertEqual(self.perform(stop=True), 0)
         progress = json.loads((self.run / 'update-progress.json').read_text())
