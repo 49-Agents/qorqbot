@@ -346,15 +346,18 @@ async function paintAbout(pane) {
   let view, account = null;
   try { view = coreData(await api('/root/about')); } catch (error) { host.innerHTML = `<p class="st-help">${esc(error.message || 'Could not read version details.')}</p>`; return; }
   try { account = await accountGate.read(); } catch (_) { /* Shown without the account row. */ }
+  const appView = typeof appUpdate === 'undefined' ? null : await appUpdate.refresh();
   if (!host.isConnected) return;
   const copy = value => value ? `<button type="button" class="quiet" data-copy="${esc(value)}">Copy path</button>` : '';
-  const update = account && account.update
+  const update = !appView?.supported && account && account.update
     ? ` · <a href="${esc(account.update.url)}" target="_blank" rel="noopener noreferrer">Qorqbot ${esc(account.update.version)} is available</a>` : '';
   host.innerHTML = settingsRow({label: 'Version', keywords: 'version update release', help: esc(view.version || 'Development server') + update}) +
+    '<div data-app-update></div>' +
     (account ? settingsAccountRow(account) : '') +
     (view.install_folder ? settingsRow({label: 'Program folder', keywords: 'install folder path', help: `<code>${esc(view.install_folder)}</code>`, control: copy(view.install_folder)}) : '') +
     (view.data_folder ? settingsRow({label: 'Your data', keywords: 'data folder records backup path', help: `<code>${esc(view.data_folder)}</code> All records, chats and history. Back up this folder to keep them.`, control: copy(view.data_folder)}) : '') +
     (view.logs_folder ? settingsRow({label: 'Logs', keywords: 'logs debug troubleshoot path', help: `<code>${esc(view.logs_folder)}</code>`, control: copy(view.logs_folder)}) : '');
+  if (typeof appUpdate !== 'undefined') appUpdate.mount(host.querySelector('[data-app-update]'), {onPaint: () => pane.dispatchEvent(new Event('settings-painted'))});
   pane.dispatchEvent(new Event('settings-painted'));
   host.querySelector('[data-account-signout]')?.addEventListener('click', async event => {
     event.target.disabled = true;
