@@ -44,13 +44,13 @@ class QorqbotGuideTest(unittest.TestCase):
 
     def test_it_says_google_is_connected_by_ordubashy_and_not_from_settings(self):
         flat = " ".join(qorqbot_guide.SKILL.split())
-        self.assertIn("each with its status: OpenRouter, treg, WhatsApp and Google", flat)
+        self.assertIn("each with its status: OpenRouter, treg, WhatsApp, Google and Slack", flat)
         self.assertIn("**Google** connects the owner's Gmail and Google Calendar to Qorqbot", flat)
         self.assertIn("`google_setup` (`status`, then the owner's one approval with `google_setup_start`)", flat)
         self.assertIn("no Connect button, because set-up is Ordubashy's job", flat)
         self.assertIn("Ask Ordubashy to set it up: he asks the owner once for approval", flat)
         # Drive is not part of the Google connection yet: it stays on the browser path.
-        self.assertIn("Google Drive, Notion and Slack are used through the agent browser", flat)
+        self.assertIn("Google Drive and Notion are used through the agent browser", flat)
         for stale in ("It cannot be connected from Settings",
                       "`qorqbot calendar-connect` with the owner's own Google Cloud OAuth desktop client",
                       "It shows events only once Google Calendar is connected"):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -16,6 +15,21 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+
+try:
+    import fcntl
+except ImportError:             # Windows has no fcntl; take_lock uses the installed layer's lock there
+    fcntl = None
+
+
+def take_lock(stream):
+    """Hold the file's exclusive lock without waiting; a holder already there raises ``BlockingIOError``."""
+    if fcntl is None:
+        from qorqut_system import locks
+        locks.acquire(stream, exclusive=True, wait=False)
+    else:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
 
 # WhatsApp is built in (selected by the launcher, see native_launch.select_whatsapp), so no bundle installs it.
 FACTORIES = {name: 'qorqut_' + name + '.extension:create' for name in ('fastmail', 'telegram')}
@@ -247,7 +261,7 @@ def install(root, archive, expected, *, config=None, resume=False):
     run_dir.mkdir(mode=0o700, exist_ok=True)
     with plain(run_dir / 'app.lock').open('a') as app_lock:
         try:
-            fcntl.flock(app_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            take_lock(app_lock)
         except BlockingIOError:
             raise ValueError('Stop Qorqbot before installing an extension') from None
         launcher.require_completed_update(root)
@@ -257,7 +271,7 @@ def install(root, archive, expected, *, config=None, resume=False):
             if lifetime.parent.is_dir():
                 instance_lock = lifetime.open('a')
                 try:
-                    fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    take_lock(instance_lock)
                 except BlockingIOError:
                     raise ValueError('Stop the running instance before installing an extension') from None
             env = launcher.environment(root, runtime / 'setup-state')
@@ -275,7 +289,7 @@ def install(root, archive, expected, *, config=None, resume=False):
             launcher.initialize(root, env)
             if instance_lock is None:
                 instance_lock = lifetime.open('a')
-                fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                take_lock(instance_lock)
             base = plain(runtime / 'optional-install')
             base.mkdir(mode=0o700, exist_ok=True)
             for pending in base.glob('*/install.json'):

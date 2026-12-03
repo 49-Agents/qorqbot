@@ -22,7 +22,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import tempfile
 import threading
 import weakref
 
@@ -31,6 +30,7 @@ from qorqut_context.git_store import config_version, published_ref_signature
 from qorqut_context.schema import ContextError, attributes as normalize_attributes
 from qorqut_context.search import SQLiteIndex, project
 from qorqut_operations.contracts import DomainError, plain
+from qorqut_system import private_files
 
 from . import cursor as cursors
 from .graph import KINDS, OBJECT_RELATIONSHIPS, PublishedGraph, ref as make_ref
@@ -482,7 +482,7 @@ class SharedContextReader:
                 self._indexes.move_to_end(graph.revision)
                 return index
             if self._scratch is None:
-                self._scratch = Path(tempfile.mkdtemp(prefix="qorqut-shared-context-"))
+                self._scratch = Path(private_files.make_temporary_folder(prefix="qorqut-shared-context-"))
                 weakref.finalize(self, shutil.rmtree, str(self._scratch), True)
             index = SQLiteIndex(self._scratch / f"{graph.revision}.sqlite3")
             try:

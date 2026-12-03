@@ -1,6 +1,6 @@
 ---
 name: qorqut-role-owner-settings
-description: Read or change the owner's Qorqbot settings yourself with settings_get and settings_set whenever the owner asks to see or change one, such as extension keys (OpenRouter voice input, treg), an agent's client, model or effort, Claude Code and Codex, managed sessions or terminals, folder trust, Testing mode, the agent browser, theme, text size, desktop alerts or the Qorqbot account. Do it yourself instead of sending the owner to Settings.
+description: Read or change the owner's Qorqbot settings yourself with settings_get and settings_set whenever the owner asks to see or change one, such as the OpenRouter key for voice input, an agent's client, model or effort, Claude Code and Codex, managed sessions or terminals, folder trust, Testing mode, the agent browser, theme, text size, desktop alerts or the Qorqbot account. Do it yourself instead of sending the owner to Settings.
 read_for: The owner's Qorqbot settings, reading or changing one (`settings_get`, `settings_set`)
 ---
 
@@ -22,7 +22,7 @@ Environment variables are read with `environment_list` and `environment_get`.
 owner's own Settings page. Its description lists every setting and the values
 it takes:
 
-- `extension_key`: OpenRouter (voice input) and treg keys
+- `extension_key`: the OpenRouter key for voice input. treg's key is set up on its card in Settings, Connections, or handed in with `extensions_setup` (action `give`)
 - `agent_options`: an agent's client, model and effort
 - `agent_client`: downloading Claude Code or Codex, and starting their sign-in
 - `agent_run_mode`: managed sessions or terminals
@@ -39,13 +39,18 @@ another way around the refusal.
 
 ## Keys
 
-An extension's key goes in through Environment, never through
-`settings_set`:
+OpenRouter's key goes in through Environment, never through `settings_set`:
 
 1. If Global Settings already holds the key (`environment_list` shows a name
    such as `OPENROUTER_API_KEY`), name that variable as `environment_key`.
 2. If the owner gives you a key, save it with `environment_set` first, then name
    that variable.
+
+treg's key does not go through Environment. The owner types it on the treg card
+in Settings, Connections, or gives it to you and you hand it in with
+`extensions_setup` (action `give`). An installation made before treg's card
+keeps its key in a private file; the first start moves it there, so do not ask
+for it again.
 
 Never ask for a key, password or code in Chat, and never repeat one.
 

@@ -16,8 +16,9 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import plain
+from qorqut_system import private_files
 
-from test_extension_runtime import EXAMPLE, RuntimeCase
+from test_extension_runtime import EXAMPLE, RuntimeCase, remove_tree, stop_runtime
 
 TABLENOTE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "tablenote"
 
@@ -49,6 +50,10 @@ def shared():
     if not SHARED:
         _Seeded.setUpClass()
         atexit.register(_Seeded.doClassCleanups)
+        # The built-in treg declares a table of its own, so a start would make that table too. These tests are about
+        # the tables of ``tablenote`` alone (what is due, the record's rows, the copies), so the export they start
+        # from has no treg folder; treg's own table is covered by ``test_treg_extension``.
+        shutil.rmtree(_Seeded.paths.component("app").parent / "extensions" / "treg")
         pristine = _Seeded.paths.instance_root.parent / "pristine"
         shutil.copytree(_Seeded.paths.instance_root, pristine, symlinks=True)
         SHARED.update(export=_Seeded.export, paths=_Seeded.paths, created=_Seeded.created, pristine=pristine)
@@ -66,8 +71,11 @@ class TablesRuntimeCase(RuntimeCase):
 
     def setUp(self):
         super().setUp()
-        shutil.rmtree(self.paths.instance_root)
-        shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True)
+        remove_tree(self.paths.instance_root)
+        # The copy is made inside a private folder: Windows gives a copied folder and file only what the folder above
+        # hands down, so the root the seed made private would otherwise come back open.
+        private_files.make_private_directory(self.paths.instance_root, parents=True)
+        shutil.copytree(self.pristine, self.paths.instance_root, symlinks=True, dirs_exist_ok=True)
         path, modules = list(sys.path), set(sys.modules)
 
         def restore():
@@ -85,7 +93,7 @@ class TablesRuntimeCase(RuntimeCase):
         if before is not None:
             before(runtime)
         runtime.start()
-        self.addCleanup(runtime.stop)
+        self.addCleanup(stop_runtime, runtime)
         return runtime
 
     def place(self, folder=TABLENOTE):

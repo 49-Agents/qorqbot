@@ -15,6 +15,7 @@ from dataclasses import fields, replace
 from pathlib import Path
 import stat
 
+from qorqut_system import private_files
 from qorqut_context.integration import service as integration
 from qorqut_context.integration.service import ContextLocations, ContextSettings
 from qorqut_context.runner import AppServerRunner, RunnerConfig
@@ -43,7 +44,7 @@ def runner_config_from_file(path) -> RunnerConfig:
     if not path.is_absolute() or ".." in path.parts:
         raise DomainError("invalid_configuration", "The Context runner configuration needs an absolute path")
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = private_files.open_read(path.parent, path.name)
     except OSError as error:
         raise DomainError("invalid_configuration", "The Context runner configuration cannot be read") from error
     try:
@@ -109,12 +110,18 @@ class ManagedCodexRunner(AppServerRunner):
 
 
 def compose_context(application, paths, settings: ContextSettings | None = None) -> integration.ContextComposition:
-    """The Context composition of one instance, bound to the host's locations, eligible roles and coordinator lookup."""
+    """The Context composition of one instance, bound to the host's locations, eligible roles and coordinator lookup.
+
+    Without an explicit runner or ``--context-config``, filing follows the owner's choice in Settings > Model/Provider
+    (``filing_client``): Automatic by default, which files with the client Ordubashy uses, chosen again at every attempt. An
+    explicit configuration is the operator's and is kept exactly: one naming the claude executable keeps the library's own
+    Claude runner (the app-server runner would start claude with Codex arguments), any other runs Codex."""
     settings = settings or ContextSettings()
-    # A configuration that names the claude executable keeps the library's own runner selection (the Claude CLI runner):
-    # the app-server runner would start claude with Codex arguments and every input would fail.
-    if settings.runner is None and not is_claude(settings.config or RunnerConfig()):
-        settings = replace(settings, runner=ManagedCodexRunner(settings.config or RunnerConfig()))
+    if settings.runner is None and settings.config is None:
+        from qorqut.shared_context import filing_client
+        settings = replace(settings, runner=filing_client.following_runner(getattr(application, "database", None), paths))
+    elif settings.runner is None and not is_claude(settings.config):
+        settings = replace(settings, runner=ManagedCodexRunner(settings.config))
     return integration.compose_context(application, context_locations(paths), settings, instruct_roles=INSTRUCT_ROLES,
                                        coordinator=coordinator_of, agent_names=agent_names_of)
 

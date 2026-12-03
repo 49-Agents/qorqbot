@@ -20,6 +20,15 @@ from qorqut.composition.policy import EXTENSION_DOWNLOADS, resolve_operation_pol
 from qorqut.domains import extension_tools as tools
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+
+def local_path(url):
+    """The file a ``file://`` address names, in this system's spelling of a path."""
+    return Path(url2pathname(urlsplit(url).path))
+
+
 from private_thread_runtime import Policy, build_runtime  # noqa: E402
 from test_extension_change import ChangeCase  # noqa: E402
 
@@ -300,7 +309,7 @@ class InstallTest(ToolsCase):
     def test_a_failure_before_the_restart_is_reported_and_changes_nothing(self):
         row = self.held(tools.INSTALL_TOOL)
         job = self.approve(row)
-        bundle = Path(self.index.entry("network").bundles[0].url.removeprefix("file://"))
+        bundle = local_path(self.index.entry("network").bundles[0].url)
         bundle.write_bytes(bundle.read_bytes()[:-1] + b"x")
         with self.assertRaises(DomainError) as failed:
             self.run_job(job)
@@ -546,7 +555,7 @@ class OwnerCardTest(ToolsCase):
         return entry["result"]
 
     def test_a_failure_before_the_restart_is_said_and_changes_nothing(self):
-        bundle = Path(self.index.entry("network").bundles[0].url.removeprefix("file://"))
+        bundle = local_path(self.index.entry("network").bundles[0].url)
         bundle.write_bytes(bundle.read_bytes()[:-1] + b"x")
         self.assertEqual(self.refused("checksum", action="install", version="1.0.0"),
                          "Network was not installed. The downloaded bundle does not have the checksum the index gives.")
@@ -687,6 +696,23 @@ class ToolSchemaTest(ToolsCase):
             properties = tool_schema(self.rt.application.registry, name)["properties"]
             self.assertEqual((set(properties) - {"idempotency_key", "project_id", "review_project_id", "supersedes_signoff_id",
                                                  "expected_superseded_status_revision"}), {"extension"}, name)
+
+    def test_the_set_up_tool_takes_values_for_give_only_and_no_signoff(self):
+        from qorqut.extension_operations import register as register_step_three
+        from qorqut.transport.mcp import tool_schema
+        rules = self.rt.application.registry
+        register_step_three(rules, self.found)
+        properties = tool_schema(rules, "extensions_setup")["properties"]
+        self.assertEqual(properties["action"]["enum"], ["status", "start", "give", "cancel"])
+        # No type: a refusal by the schema would quote the refused value.
+        self.assertEqual(set(properties["values"]), {"description"})
+        descriptor = rules.get("extensions_setup")
+        self.assertFalse(descriptor.supports_signoff)
+        self.assertNotIn("Never ask the owner for a key", descriptor.description)
+        # The description tells the new rule: follow the guide, hand in the values, or the owner types them himself.
+        for sentence in ("Follow the guide", "hand in the values with give", "type them himself on the extension's card",
+                         "Signing in and scanning a code are the owner's"):
+            self.assertIn(sentence, descriptor.description)
 
 
 class NothingNewTest(ToolsCase):

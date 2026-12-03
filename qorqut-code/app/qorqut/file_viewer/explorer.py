@@ -9,9 +9,9 @@ from __future__ import annotations
 import base64
 import heapq
 import json
-import os
 import stat
 
+from qorqut_system import private_files
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.projects.hierarchy import SUBPROJECTS, folder_of
 from qorqut_operations.signoffs import ABSENT
@@ -62,9 +62,9 @@ def order(entry):
 def listing(root, path, limit, hidden, after):
     total = skipped = scanned = 0
 
-    def entries(descriptor):
+    def entries(folder):
         nonlocal total, skipped, scanned
-        with os.scandir(descriptor) as children:
+        with private_files.scan_folder(folder) as children:
             for child in children:
                 scanned += 1
                 if scanned > MAX_ENTRIES:

@@ -119,7 +119,7 @@ test('the default routes are the per-agent chat options routes', () => {
 test('Settings mounts the control from the agents menu list and has no start or trust rows', () => {
   const settings = fs.readFileSync(path.join(__dirname, '../js/settings.js'), 'utf8');
   assert.match(settings, /loadGlobalAgentProfiles\(\)\)\.filter\(globalRosterAgent\)/);
-  assert.match(settings, /agentOptions\.mount\(host, agents\)/);
+  assert.match(settings, /agentOptions\.mount\(host, agents, \{foot: false\}\)/);
   assert.match(settings, /data-agent-options/);
   assert.doesNotMatch(settings, /Starting an agent|Trusted agent folders|agent-trust/);
 });

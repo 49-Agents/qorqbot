@@ -43,6 +43,7 @@ from qorqut_operations.global_agents import SUPPORTED_GLOBAL_ROLES
 from qorqut_operations.tasks.models import FIELD_TYPES, definition_problem, field_name_accepted
 from qorqut_operations.tasks.record_types import TYPE_ID
 from qorqut_operations.tasks.types import TYPES
+from qorqut_system import private_files
 
 MANIFEST = "extension.yaml"
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -63,9 +64,9 @@ RECORD_FIELD_KEYS = frozenset({"id", "label", "type", "values"})
 RECORD_BASES = tuple(name for name in TYPES if name != "email")  # contract section 15: not on `email`
 MANIFEST_KEYS = frozenset({"contract", "id", "name", "summary", "version", "delivery", "platforms", "requires", "code",
                            "setup", "agents"})
-CHECKED = ("1, 2, 3, 4, 6, 7, the README and plugin-part layout, the hook text files, the workflow files, the skill "
-           "files, symbolic links, skill names taken by packages that ship with Qorqbot and that the plugin part loads "
-           "in the agentic layer")
+CHECKED = ("1, 2, 3, 4, 6, 7, the README and plugin-part layout, the hook text files, the set-up guide, the workflow "
+           "files, the skill files, symbolic links, skill names taken by packages that ship with Qorqbot and that the "
+           "plugin part loads in the agentic layer")
 NOT_CHECKED = "5, 8, 9, 10, 11, 12, 13"
 APP = Path(__file__).resolve().parents[1]
 
@@ -99,6 +100,8 @@ class Manifest:
     setup_fields: tuple[SetupField, ...]
     agents_allowed: tuple[str, ...]
     agents_on_after_setup: tuple[str, ...]
+    # ``setup.guide``: the path of the set-up guide in the plugin part (``instructions/...``), or None.
+    setup_guide: str | None = None
 
 
 def _text(value: Any) -> bool:
@@ -247,7 +250,7 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
 
     setup = _mapping(data, "setup", "`setup`", found)
     if setup is not None:
-        found.extend(_unknown("`setup`", setup, ("kind", "fields")))
+        found.extend(_unknown("`setup`", setup, ("kind", "fields", "guide")))
         kind = setup.get("kind")
         if "kind" not in setup:
             found.append("`setup` is missing `kind`.")
@@ -259,6 +262,11 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
             found.append("`setup.fields` is allowed only when the setup kind is key.")
         if "fields" in setup:
             found.extend(_setup_fields(setup["fields"]))
+        if "guide" in setup:
+            if kind == "none":
+                found.append("`setup.guide` is allowed only when the setup kind is key, sign-in or pairing.")
+            if not _text(setup["guide"]):
+                found.append("`setup.guide` must be the path of a text file under instructions/.")
 
     agents = _mapping(data, "agents", "`agents`", found)
     if agents is not None:
@@ -324,7 +332,8 @@ def load_manifest(folder: Path) -> Manifest:
         setup_fields=tuple(SetupField(item["id"], item["label"], item.get("secret", False))
                            for item in data["setup"].get("fields", ())),
         agents_allowed=tuple(data["agents"]["allowed"]),
-        agents_on_after_setup=tuple(data["agents"].get("on_after_setup", ())))
+        agents_on_after_setup=tuple(data["agents"].get("on_after_setup", ())),
+        setup_guide=data["setup"].get("guide"))
 
 
 def _code_findings(folder: Path, ext_id: str) -> list[str]:
@@ -376,7 +385,7 @@ def _skill_file_findings(plugin: Path, folder: Path) -> list[str]:
     found = []
     for path in _files(folder):
         name = path.relative_to(plugin).as_posix()
-        if path.stat().st_mode & 0o111:
+        if private_files.mode_of(path.stat(), mask=0o111):
             found.append(f"The skill file {name} is executable.")
         try:
             problem = skill_file_problem(name, artifact_file(root, name))
@@ -566,13 +575,31 @@ def _hook_text(read: Reader, entry: dict, label: str) -> tuple[str | None, list[
         return None, [f"{label} needs `text`."]
     if not _text(text):
         return None, [f"{label} must have `text` as a path."]
+    return _instruction_text(read, text, label, "`text` path")
+
+
+def read_guide(read: Reader, path: Any) -> tuple[str | None, list[str]]:
+    """The set-up guide that ``setup.guide`` names, read through ``read`` (as for ``read_hooks``), held to the rules of
+    the hook texts, or the findings about it. Never raises."""
+    label = "`setup.guide`"
+    if not _text(path):
+        return None, [f"{label} must be the path of a text file under instructions/."]
+    try:
+        return _instruction_text(read, path, label, "path")
+    except Exception as exc:
+        return None, [f"{label} cannot be read: {exc.__class__.__name__}."]
+
+
+def _instruction_text(read: Reader, text: str, label: str, what: str) -> tuple[str | None, list[str]]:
+    """A text file of ``instructions/`` named by ``text``: its content, or the findings about it."""
     if text.startswith(("/", "\\")) or PurePosixPath(text).is_absolute() or Path(text).is_absolute():
-        return None, [f"{label} has an absolute `text` path."]
+        return None, [f"{label} has an absolute {what}."]
     relative = posixpath.normpath(text)
     if relative == ".." or relative.startswith("../"):
-        return None, [f"{label} has a `text` path that leaves the plugin directory."]
+        return None, [f"{label} has a {what} that leaves the plugin directory."]
     if not relative.startswith("instructions/"):
-        # Contract section 7: an extension's texts are in instructions/ and reach an agent only through an entry.
+        # Contract section 7: an extension's texts are in instructions/ and reach an agent only through an entry of
+        # hooks.yaml or as the set-up guide.
         return None, [f"{label} names the text file {text!r}, which is not in instructions/."]
     try:
         data = read(relative)
@@ -755,6 +782,7 @@ def check_folder(folder: Path, *, shipped: frozenset[str] | None = None) -> list
     if not plugin.is_dir() and not (folder / "code").is_dir():
         found.append("The extension has neither a `plugin/` directory nor a `code/` directory.")
     found.extend(_code_findings(folder, ext_id))
+    found.extend(_guide_findings(folder, plugin))
     if plugin.is_dir():
         found.extend(_skill_findings(plugin, ext_id, shipped_skill_names() if shipped is None else shipped))
         found.extend(read_hooks(_folder_reader(plugin), extension_id=ext_id)[1])
@@ -764,6 +792,17 @@ def check_folder(folder: Path, *, shipped: frozenset[str] | None = None) -> list
         # Only for an otherwise clean folder, so the layer does not repeat what the rules above already say.
         found.extend(_package_findings(folder))
     return found
+
+
+def _guide_findings(folder: Path, plugin: Path) -> list[str]:
+    """The set-up guide that a readable manifest names, read from the folder's plugin part."""
+    data, problem = _read(folder / MANIFEST) if (folder / MANIFEST).is_file() else (None, None)
+    setup = data.get("setup") if isinstance(data, dict) and not problem else None
+    if not isinstance(setup, dict) or not _text(setup.get("guide")):
+        return []  # Absent, or a finding of the manifest's own already.
+    if not plugin.is_dir():
+        return ["`setup.guide` names a text of the plugin part, but the folder has no `plugin/` directory."]
+    return read_guide(_folder_reader(plugin), setup["guide"])[1]
 
 
 def _record_ids(folder: Path, ext_id: str) -> set[str]:

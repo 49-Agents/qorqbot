@@ -131,7 +131,7 @@ def build_folder(folder, platform, output, wheels=()):
 
     The folder must pass the checker, with its code part loaded (``--load``). Its ``tests`` parts are left out.
     ``wheels`` are the code's third-party dependency wheels, each pinned in ``code/constraints.txt``; they go to
-    ``<id>/deps/``.
+    ``<id>/deps/``. A wheel must be built for ``platform``, by the platform tag in its file name, or for any platform.
     """
     from qorqut.bootstrap import extension_bundle as reading
     from qorqut.extension_contract import check_folder, load_findings, load_manifest
@@ -172,6 +172,10 @@ def build_folder(folder, platform, output, wheels=()):
         raise ValueError('A wheel is built for one platform, so the bundle needs that platform, not any.')
     if platform != 'any' and not specific:
         raise ValueError('No wheel is built for one platform, so the bundle is for any platform.')
+    if platform != 'any':
+        wrong = next((path for path in wheels if not extension_deps.built_for(path.name, platform)), None)
+        if wrong is not None:
+            raise ValueError(f'The wheel {wrong.name} is built for another platform than {platform}.')
     # Its code part is loaded as a start loads it, in a process of its own (``extension_contract --load``), with its
     # wheels unpacked after its code/ as a start has its deps/site/.
     with tempfile.TemporaryDirectory() as unpacked:

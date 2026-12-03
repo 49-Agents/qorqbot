@@ -10,10 +10,8 @@ from contextlib import contextmanager
 import base64
 from importlib import metadata, resources
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 
 from qorqut_agentic import AgenticLayer
 from qorqut_operations.contracts import DomainError
@@ -21,6 +19,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut.source_snapshot import unique_object, validate_export
 from qorqut.private_files import (fsync_directory, read_private_file, require_private_directory,
                                     write_private_file)
+from qorqut_system import private_files
 from .inventory import inventory_sources
 from .plans import apply_import_plan, build_import_plan, _validate_manifest
 from .support import canonical, digest, relative
@@ -133,8 +132,9 @@ def prepare_installation(export_root, selected_extensions):
         if not {"agentic.yaml", "SKILL.md"} <= preferences.keys():
             raise _failure("Missing required user preferences defaults")
         from qorqut import native_paths
+        from qorqut_system import programs
         git = (native_paths.executable("git") if native_paths.root()
-               else native_paths.shipped("git") or shutil.which("git", path=os.defpath))
+               else native_paths.shipped("git") or programs.find("git"))
         if git is None:
             raise _failure("Git is required for agentic initialization")
         return {"inventory": inventory, "plan": plan, "seed": seed, "overseer_seed": overseer, "git": git,
@@ -214,8 +214,8 @@ def initialize_installation(paths, prepared):
     # The existing private writer supplies ownership, exclusive create and fsync.
     # Publish only its complete bytes under the final name; never replace a binding.
     temp = write_private_file(directory, ".agentic-layer.pending", raw)
-    os.link(temp, directory / RECORD, follow_symlinks=False)
-    os.unlink(temp)
+    private_files.link_entry(directory, temp.name, RECORD)
+    private_files.remove_entry(directory, temp.name)
     fsync_directory(directory)
     return {"path": str(directory / RECORD), "sha256": digest(raw), "instance_id": layer.instance_id, "initial_commit": commit}
 

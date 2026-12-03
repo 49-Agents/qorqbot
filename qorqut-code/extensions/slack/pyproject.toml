@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE", "LICENSES/Apache-2.0.txt", "RELEASE-LICENSES.json"]
+name = "qorqut-slack"
+version = "0.1.0"
+description = "Slack connection for a Qorqbot host: reads, a Signoff-held send, and a Socket Mode listener that wakes Ordubashy"
+readme = "README.md"
+requires-python = ">=3.12"
+# The host (import package ``qorqut``) supplies the extension API, the private-file helpers and the Operations engine.
+# ``httpx`` and ``websockets`` (>=16) come with the host's ``service`` extra; this package imports them but does not pin them.
+dependencies = ["qorqut-core==1.3.0.dev0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qorqut_slack*"]
+
+[tool.setuptools.package-data]
+qorqut_slack = ["assets/*"]

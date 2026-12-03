@@ -1,16 +1,18 @@
-// Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, treg, WhatsApp, Google).
+// Connections: the agent browser, the websites agents use as the owner, and Qorqbot's extensions (OpenRouter, WhatsApp,
+// Google, Slack).
 // `connectorsModel` is pure (unit tested with `node --test dashboard/tests/*.test.js`); `connectorsPanel` renders the
 // panel shown in Settings. Extension status comes from /root/connectors (qorqut.connectors); WhatsApp is linked through its
 // own owner route, /root/extensions/whatsapp/setup, and shows its code from /root/extensions/whatsapp/qr. Google is connected by
-// Ordubashy in Chat; its card only shows the account and disconnects through /root/extensions/google/setup. An extension that
+// Ordubashy in Chat; its card only shows the account and disconnects through /root/extensions/google/setup;
+// Slack likewise, showing the workspace, through /root/extensions/slack/setup. An extension that
 // follows the contract (`kind` `contract`) is drawn and set up by js/extension-cards.js.
 const connectorsModel = (() => {
   const icon = path => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
   const ICONS = {
     openrouter: icon('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/>'),
     whatsapp: icon('<path d="M20 11.6a8 8 0 0 1-11.8 7L4 20l1.4-4.1A8 8 0 1 1 20 11.6z"/>'),
+    slack: icon('<path d="M9.5 4 8 20M16 4l-1.5 16M4.5 9h15M4 15h15"/>'),
     google: icon('<rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M4 7.5l8 6 8-6"/>'),
-    treg: icon('<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><path d="M17 14v6M14 17h6"/>'),
   };
   // Owner-facing copy. `does` is what agents can do with it, `why` why it helps, `privacy` what it can see and where it runs.
   const COPY = {
@@ -21,18 +23,16 @@ const connectorsModel = (() => {
     whatsapp: {name: 'WhatsApp', does: 'Ordubashy reads your chats to catch you up. Sending a message always needs your approval.',
       why: 'Catch up on chats without scrolling through them.',
       privacy: 'Runs on this computer and links like WhatsApp on a second device. Your messages stay in a private folder of this installation.'},
+    // Connected by Ordubashy in Chat (he works the Slack pages in the agent browser); the card only shows the result.
+    slack: {name: 'Slack', does: 'Ordubashy reads your Slack conversations and searches them, and is told when someone messages you directly or mentions you. Sending a message always needs your approval.',
+      why: 'Catch up on Slack and have messages written for you to approve, without opening the app.',
+      privacy: 'Qorqbot acts in your workspace as you. Ordubashy creates the keys while connecting; they are kept in a private file on this computer. Only direct messages and mentions wake Ordubashy; other messages are read only when he looks for them. Messages that arrive while Qorqbot is not running are not picked up.'},
     // A Qorqbot extension: the owner signs in with their own OpenRouter account (or pastes a key) and Chat gets voice input.
     openrouter: {name: 'OpenRouter', does: 'Speak your Chat messages instead of typing them. Press the microphone in Chat, or Ctrl+Shift+Space, talk, and your words appear in the message box for you to check and send.',
       why: 'Talking is faster than typing for long instructions. One OpenRouter account covers it, with no separate speech service to set up.',
       privacy: 'Only what you record goes to OpenRouter and the speech model it runs, and only when you press the microphone. Recordings are not kept on this computer. Your key is kept in a private file on this computer and is never shown to your agents.',
       needs: 'Your own OpenRouter account with a small balance. OpenRouter charges your account for each recording, usually a fraction of a cent.',
       steps: ['Press Connect. OpenRouter opens in this tab.', 'Sign in or create an account there, set a spending limit if you like, and approve.', 'You come back here connected. If you already have an OpenRouter key, press Paste a key instead.']},
-    // A Qorqbot extension: the owner pastes a treg key here and the tools reach every agent through Qorqbot itself.
-    treg: {name: 'treg', does: 'Agents look up live data when a task needs it: search results, keyword and backlink numbers, company and contact details, social profiles and web pages. Lookups run on their own, each capped at $0.10. treg tools that post, send or buy stay switched off.',
-      why: 'One key gives your agents thousands of data tools, so they don’t need a separate account for each service. It works with Claude Code and Codex alike.',
-      privacy: 'What your agents look up goes to treg and the data provider it picks. Your key is kept in a private file on this computer and is never shown to your agents.',
-      needs: 'A treg account and a key from it. treg charges per lookup from a balance you top up there.',
-      steps: ['Create an account at treg.to and add a small balance.', 'Create an API key in your treg account and copy it.', 'Press Add key here, paste the key and save.']},
   };
   const STATUS = {
     connected: {label: 'Connected', tone: 'ok'}, unknown: {label: 'Unknown', tone: 'idle'},
@@ -56,6 +56,10 @@ const connectorsModel = (() => {
       if (item.status === 'connected' && item.send_ready === false) return {kind: 'wa-link', label: 'Finish setup', quiet: true};
       return {kind: 'none'};
     }
+    if (item.id === 'slack') {
+      // No connect button: Ordubashy sets Slack up. A connection that needs attention can still be removed here.
+      return ['connected', 'needs_attention'].includes(item.status) ? {kind: 'slack-disconnect', label: 'Disconnect', quiet: true} : {kind: 'none'};
+    }
     if (item.id === 'google') {
       // No connect button: Ordubashy sets Google up. A connection that needs attention, or a set-up under way, can be ended here.
       if (item.status === 'setting_up') return {kind: 'google-disconnect', label: 'Cancel set-up', quiet: true};
@@ -65,17 +69,13 @@ const connectorsModel = (() => {
       if (item.status === 'connected') return {kind: 'key', label: 'Change key', quiet: true};
       return item.status === 'not_set_up' ? {kind: 'connect', label: 'Connect', key: 'Paste a key'} : {kind: 'none'};
     }
-    if (item.id === 'treg') {
-      if (item.status === 'connected') return {kind: 'key', label: 'Change key', quiet: true};
-      return item.status === 'not_set_up' ? {kind: 'key', label: 'Add key'} : {kind: 'none'};
-    }
     return {kind: 'none'};
   }
   // Explains a status: {text, tone} where tone 'warn' means the owner has to act; null when the card's own copy is enough.
   function note(item) {
     const text = noteText(item);
     if (!text) return null;
-    return {text, tone: ['not_installed', 'unsupported', 'finishing'].includes(item.status) || (item.id === 'google' && item.status !== 'needs_attention') ? 'info' : 'warn'};
+    return {text, tone: ['not_installed', 'unsupported', 'finishing'].includes(item.status) || (['google', 'slack'].includes(item.id) && item.status !== 'needs_attention') ? 'info' : 'warn'};
   }
   function noteText(item) {
     if (item.id === 'google') {
@@ -87,8 +87,12 @@ const connectorsModel = (() => {
     }
     if (item.id === 'openrouter' && item.status === 'not_installed') return 'Comes with the OpenRouter extension, which isn’t part of this Qorqbot yet.';
     if (item.id === 'openrouter' && item.status === 'not_set_up') return 'Connect your OpenRouter account to turn on voice input.';
-    if (item.id === 'treg' && item.status === 'not_installed') return 'Comes with the treg extension, which isn’t part of this Qorqbot yet.';
-    if (item.id === 'treg' && item.status === 'not_set_up') return 'Add your treg key to turn it on.';
+    if (item.id === 'slack') {
+      if (item.status === 'not_installed') return 'Comes with the Slack extension, which isn’t part of this Qorqbot.';
+      if (item.status === 'connected') return item.workspace && item.user ? `Connected to ${item.workspace} as ${item.user}.` : 'Connected.';
+      if (item.status === 'needs_attention') return 'Slack needs attention. Ask Ordubashy in Chat to reconnect it, or disconnect it here.';
+      if (item.status === 'not_set_up') return 'Ask Ordubashy in Chat to connect it, for example “connect my Slack”.';
+    }
     if (item.id === 'whatsapp') {
       if (item.status === 'not_installed') return 'Comes with the WhatsApp extension, which isn’t part of this Qorqbot.';
       if (item.status === 'unsupported') return 'WhatsApp can’t be linked on this computer yet.';
@@ -441,6 +445,12 @@ const connectorsPanel = (() => {
       }
       if (button.dataset.cxAction === 'wa-link') { await whatsapp(button, 'link'); return; }
       if (button.dataset.cxAction === 'wa-cancel') { await whatsapp(button, 'cancel'); return; }
+      if (button.dataset.cxAction === 'slack-disconnect') {
+        button.disabled = true;
+        try { await post('/root/extensions/slack/setup', {action: 'disconnect'}); error(''); await load(); }
+        catch (failure) { if (live()) { error(failure.message || 'Slack could not be disconnected.'); button.disabled = false; } }
+        return;
+      }
       if (button.dataset.cxAction === 'key') {
         const form = root.querySelector(`[data-cx-key="${item.id}"]`);
         form.hidden = !form.hidden;

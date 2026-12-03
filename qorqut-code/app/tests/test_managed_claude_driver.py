@@ -26,6 +26,7 @@ from unittest import mock
 
 from qorqut.managed_runtime import ClaudeSession, ClaudeSessionError
 from qorqut.managed_runtime import claude_driver
+from qorqut_system import processes
 
 FAKE_CLI = r'''#!__PYTHON__
 import json, os, queue, signal, subprocess, sys, threading, time, uuid
@@ -426,6 +427,9 @@ class Recorder:
                 self.condition.wait(left)
 
 
+@unittest.skipIf(sys.platform == "win32",
+                 "these tests start a stand-in client, a script with a Unix start line, which Windows cannot run; "
+                 "starting a client on Windows comes in a later step")
 class DriverCase(unittest.TestCase):
     def setUp(self):
         self.isolated = isolated_cli_environment.isolate(self)
@@ -1360,9 +1364,9 @@ class FailureTests(DriverCase):
         transport = session._transport
         self.assertTrue(transport._reaped)
         with mock.patch.object(claude_driver.os, "killpg") as killpg, mock.patch.object(claude_driver.os, "kill") as kill:
-            transport._signal(claude_driver.signal.SIGKILL, group_only=True)
-            transport._signal(claude_driver.signal.SIGTERM)
-            transport._signal(claude_driver.signal.SIGKILL)
+            transport._signal(gentle=False, group_only=True)
+            transport._signal()
+            transport._signal(gentle=False)
             session.close()
         killpg.assert_not_called()
         kill.assert_not_called()
@@ -1370,17 +1374,17 @@ class FailureTests(DriverCase):
 
     def test_the_group_is_swept_while_the_leader_is_still_unreaped(self):
         calls = []
-        real = claude_driver.os.killpg
+        real = processes.kill_process_group
 
-        def spy(pid, sig):
-            calls.append((pid, sig, pid_state(pid)))
-            return real(pid, sig)
+        def spy(pid):
+            calls.append((pid, signal.SIGKILL, pid_state(pid)))
+            return real(pid)
         session, recorder = self.make()
         session.start()
         self.send(session, "QUIETKID go")
-        with mock.patch.object(claude_driver.os, "killpg", spy):
+        with mock.patch.object(processes, "kill_process_group", spy):
             recorder.wait("exited", timeout=15)
-        sweeps = [call for call in calls if call[1] == claude_driver.signal.SIGKILL]
+        sweeps = [call for call in calls if call[1] == signal.SIGKILL]
         self.assertTrue(sweeps)
         self.assertEqual({state for _, _, state in sweeps}, {"Z"})          # a zombie still owns the pid: it cannot have been reused
         session.close()
@@ -1398,7 +1402,7 @@ class FailureTests(DriverCase):
         if sys.platform != "linux":
             self.skipTest("PR_SET_PDEATHSIG is Linux only")
         pid = self.orphaned_cli(die_with_parent=False)
-        self.addCleanup(lambda: os.killpg(pid, 9) if pid_alive(pid) else None)
+        self.addCleanup(lambda: processes.kill_process_group(pid) if pid_alive(pid) else None)
         time.sleep(1.0)
         self.assertTrue(pid_alive(pid))          # proves the test above would notice a missing death signal
 

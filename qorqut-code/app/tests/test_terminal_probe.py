@@ -48,10 +48,33 @@ class Backend:
         return self.broker, None, "agent-session", None, None
 
 
+class Table:
+    """The layer's process questions, answered from this test's table: the start ticks, the parent, the zombie state and
+    the two process groups of the terminal check."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def start_token(self, pid):
+        return self.table[pid][19]
+
+    def parent_pid(self, pid):
+        return int(self.table[pid][1])
+
+    def is_zombie(self, pid):
+        return self.table[pid][0] == "Z"
+
+    def process_group(self, pid):
+        return int(self.table[pid][2])
+
+    def foreground_group(self, pid):
+        return int(self.table[pid][5])
+
+
 class TerminalProbeTests(unittest.TestCase):
     def setUp(self):
         self.table = {CLIENT: stat(parent=SHELL, started="777"), SHELL: stat(parent=1, foreground=10)}
-        patcher = mock.patch.object(probe_module, "process_fields", lambda pid, terminal=False: self.table[pid])
+        patcher = mock.patch.object(probe_module, "_processes", Table(self.table))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.managed = mock.Mock()

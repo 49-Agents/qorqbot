@@ -13,6 +13,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from qorqut_system import programs
+
 from .authoring import Authoring, Batch, BuildContext, FileOp
 from .changes import Changes
 from .core import LayerContext
@@ -47,7 +49,7 @@ class GitRunner:
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = {
-            "PATH": os.defpath,
+            "PATH": programs.system_path(),
             "HOME": self.home,
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",

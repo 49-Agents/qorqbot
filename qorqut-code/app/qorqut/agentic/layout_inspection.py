@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from qorqut.posix_files import immutable_database_uri
+from qorqut_system import private_files, programs
 
-import json
 import sqlite3
 
 
@@ -112,14 +112,15 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
     total, seen = 0, 0
     if not root.is_absolute() or '..' in root.parts:
         return files, [{'code': 'unsafe_root', 'path': str(root)}]
-    descriptor = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
+    descriptor = private_files.open_folder(root.anchor, follow_link=True)
     try:
         try:
             if area not in ('packages', 'roles', 'operations', 'overseer', 'plugins', 'user-preferences'):
                 raise OSError('invalid authored area')
             for part in (*root.parts[1:], area):
-                next_descriptor = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
-                os.close(descriptor)
+                next_descriptor = private_files.open_child_folder(descriptor, part)
+                descriptor.close()
                 descriptor = next_descriptor
         except OSError as exc:
             return files, [{'code': 'unsafe_or_missing_area', 'path': area, 'reason': type(exc).__name__}]
@@ -127,63 +128,62 @@ def read_legacy_tree(root, area='packages', *, metadata=None):
         def walk(parent, prefix):
             nonlocal total, seen
             entries = []
-            with os.scandir(parent) as stream:
-                for entry in stream:
-                    seen += 1
-                    if seen > 100000:
-                        conflicts.append({'code': 'file_count_limit_exceeded', 'path': prefix})
-                        return
-                    entries.append(entry)
-            for entry in sorted(entries, key=lambda item: item.name):
-                path = prefix + '/' + entry.name
+            for name in private_files.walk_entries(parent):
+                seen += 1
+                if seen > 100000:
+                    conflicts.append({'code': 'file_count_limit_exceeded', 'path': prefix})
+                    return
+                entries.append(name)
+            for name in sorted(entries):
+                path = prefix + '/' + name
                 try:
                     relative(path)
                     if len(path.split('/')) > 64:
                         conflicts.append({'code': 'path_depth_limit_exceeded', 'path': path})
                         continue
-                    info = entry.stat(follow_symlinks=False)
+                    info = private_files.stat_entry(parent, name)
                     if stat.S_ISDIR(info.st_mode):
-                        child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                        child = private_files.open_child_folder(parent, name)
                         try:
                             walk(child, path)
                         finally:
-                            os.close(child)
+                            child.close()
                     elif stat.S_ISREG(info.st_mode):
                         if info.st_size > MAX_FILE_BYTES or total + info.st_size > 96 * 1024 * 1024:
                             conflicts.append({'code': 'file_limit_exceeded', 'path': path})
                             continue
-                        child = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+                        stream = private_files.open_read(parent, name)
                         try:
-                            opened = os.fstat(child)
+                            opened = private_files.stat_folder(stream)
                             if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                                 raise OSError('file changed during inspection')
                             chunks, count = [], 0
                             while True:
-                                chunk = os.read(child, min(65536, MAX_FILE_BYTES + 1 - count))
+                                chunk = os.read(stream, min(65536, MAX_FILE_BYTES + 1 - count))
                                 if not chunk:
                                     break
                                 chunks.append(chunk)
                                 count += len(chunk)
                                 if count > MAX_FILE_BYTES or total + count > 96 * 1024 * 1024:
                                     raise OSError('file exceeds inspection bound')
-                            finished = os.fstat(child)
+                            finished = private_files.stat_folder(stream)
                             if count != opened.st_size or (finished.st_size, finished.st_mtime_ns, finished.st_ctime_ns, finished.st_mode) != (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns, opened.st_mode):
                                 raise OSError('file changed during inspection')
                             files[path] = b''.join(chunks)
                             if metadata is not None:
                                 import hashlib
                                 metadata[path] = {'sha256': hashlib.sha256(files[path]).hexdigest(),
-                                                  'bytes': count, 'mode': stat.S_IMODE(opened.st_mode)}
+                                                  'bytes': count, 'mode': private_files.mode_of(opened, mask=0o7777)}
                             total += count
                         finally:
-                            os.close(child)
+                            os.close(stream)
                     else:
                         conflicts.append({'code': 'unsafe_authored_file', 'path': path})
                 except (OSError, ImportFailure) as exc:
                     conflicts.append({'code': 'unsafe_authored_file', 'path': path, 'reason': type(exc).__name__})
         walk(descriptor, area)
     finally:
-        os.close(descriptor)
+        descriptor.close()
     return files, conflicts
 
 
@@ -200,16 +200,17 @@ def inspect_runtime(state_dir, root, instance_id):
     if not state_dir.is_absolute() or '..' in state_dir.parts:
         result['conflicts'].append({'code': 'unsafe_state_path', 'path': str(state_dir)})
         return result
-    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is '/').
+    directory = private_files.open_folder(state_dir.anchor, follow_link=True)
     db = None
     try:
         for component in state_dir.parts[1:]:
-            next_directory = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
+            next_directory = private_files.open_child_folder(directory, component)
+            directory.close()
             directory = next_directory
         def state(name):
             try:
-                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                info = private_files.stat_entry(directory, name)
             except FileNotFoundError:
                 return None
             if not stat.S_ISREG(info.st_mode):
@@ -222,7 +223,7 @@ def inspect_runtime(state_dir, root, instance_id):
             result['conflicts'].append({'code': 'runtime_wal_present', 'path': 'state.sqlite3-wal',
                 'instruction': 'Complete normal offline shutdown, checkpoint or recovery outside preparation before replanning.'})
             return result
-        db = os.open('state.sqlite3', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        db = private_files.open_read(directory, 'state.sqlite3')
         opened = os.fstat(db)
         if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != before['state.sqlite3']:
             raise OSError('runtime database changed before inspection')
@@ -276,7 +277,7 @@ def inspect_runtime(state_dir, root, instance_id):
     finally:
         if db is not None:
             os.close(db)
-        os.close(directory)
+        directory.close()
     return result
 
 
@@ -439,14 +440,14 @@ def inspect_git(root, *, entire_worktree=False):
                 raise OSError('Git refs contains a symlink')
             for name in names:
                 path = Path(directory) / name
-                if not stat.S_ISREG(os.lstat(path).st_mode):
+                if not stat.S_ISREG(private_files.stat_folder(path).st_mode):
                     raise OSError('Git ref is not a regular file')
                 if name.endswith('.lock'):
                     result['conflicts'].append({'code': 'unfinished_git_operation', 'path': str(path.relative_to(root))})
         if result['conflicts']:
             return result
         index_path = gitdir / 'index'
-        index = os.open(index_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        index = private_files.open_read(index_path.parent, index_path.name, nonblock=True)
         try:
             info = os.fstat(index)
             if not stat.S_ISREG(info.st_mode) or info.st_size > 96 * 1024 * 1024:
@@ -460,7 +461,7 @@ def inspect_git(root, *, entire_worktree=False):
                 hasher.update(chunk)
             result['index_sha256'] = hasher.hexdigest()
             before = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-            env = {'PATH': os.defpath, 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
+            env = {'PATH': programs.system_path(), 'HOME': '/nonexistent', 'GIT_CONFIG_NOSYSTEM': '1',
                    'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null',
                    'GIT_NO_REPLACE_OBJECTS': '1', 'GIT_TERMINAL_PROMPT': '0',
                    'GIT_ATTR_NOSYSTEM': '1', 'LC_ALL': 'C'}
@@ -516,7 +517,7 @@ def inspect_git(root, *, entire_worktree=False):
                 result['conflicts'].append({'code': 'git_changed_during_inspection'})
             after_info = os.fstat(index)
             after = (after_info.st_dev, after_info.st_ino, after_info.st_size, after_info.st_mtime_ns, after_info.st_ctime_ns)
-            if before != after or os.stat(index_path, follow_symlinks=False).st_ino != info.st_ino:
+            if before != after or private_files.stat_folder(index_path).st_ino != info.st_ino:
                 result['conflicts'].append({'code': 'git_changed_during_inspection'})
         finally:
             os.close(index)

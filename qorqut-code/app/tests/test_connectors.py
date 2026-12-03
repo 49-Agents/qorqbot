@@ -26,19 +26,20 @@ class ConnectorsTest(unittest.TestCase):
 
     def test_view_lists_the_extensions_with_their_statuses(self):
         result = connectors.view(self.runtime, environ=self.environ)
-        self.assertEqual([item["id"] for item in result["connectors"]], ["openrouter", "treg", "whatsapp", "google"])
+        self.assertEqual([item["id"] for item in result["connectors"]],
+                         ["openrouter", "whatsapp", "google", "slack"])
         status = {item["id"]: item["status"] for item in result["connectors"]}
-        self.assertEqual(status["treg"], "not_installed")
         self.assertEqual(status["openrouter"], "not_installed")
         self.assertEqual(status["whatsapp"], "not_installed")
         self.assertEqual(status["google"], "not_installed")
+        self.assertEqual(status["slack"], "not_installed")
         self.assertEqual(set(result), {"connectors", "platform"})
 
     def test_only_qorqbot_extensions_are_listed(self):
         items = connectors.view(self.runtime, environ=self.environ)["connectors"]
         self.assertEqual({item["kind"] for item in items}, {"extension"})
         ids = [item["id"] for item in items]
-        for hidden in ("browser", "chrome", "playwright", "gmail", "google_calendar", "google_drive", "notion", "slack"):
+        for hidden in ("browser", "chrome", "playwright", "gmail", "google_calendar", "google_drive", "notion"):
             self.assertNotIn(hidden, ids)
 
     def test_google_reports_the_extensions_own_setup_state(self):
@@ -69,27 +70,44 @@ class ConnectorsTest(unittest.TestCase):
                 mock.patch.object(subprocess, "Popen", side_effect=AssertionError("no program may run")):
             connectors.view(self.runtime, environ=self.environ)
 
-    def test_treg_follows_its_extension(self):
-        treg = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
-                            if item["id"] == "treg")
-        self.assertEqual(treg()["status"], "not_installed")
-        extension = SimpleNamespace(id="treg", status=lambda: "not_set_up")
-        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="other"), extension))
-        self.assertEqual(treg(), {"id": "treg", "kind": "extension", "clients": ["claude-code", "codex"],
-                                  "status": "not_set_up"})
-        extension.status = lambda: "connected"
-        self.assertEqual(treg()["status"], "connected")
+    def test_treg_is_a_contract_extension_with_no_hand_written_card(self):
+        # Its card comes from its manifest (``qorqut.extension_connections``); the selection names no treg any more.
+        ids = [item["id"] for item in connectors.view(self.runtime, environ=self.environ)["connectors"]]
+        self.assertNotIn("treg", ids)
+        self.assertEqual(connectors.HAND_WRITTEN, {"openrouter", "whatsapp", "google", "slack"})
 
     def test_openrouter_follows_its_extension(self):
         openrouter = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
                                   if item["id"] == "openrouter")
         self.assertEqual(openrouter()["status"], "not_installed")
         extension = SimpleNamespace(id="openrouter", status=lambda: "not_set_up")
-        self.runtime.selection = SimpleNamespace(extensions=(extension, SimpleNamespace(id="treg", status=lambda: "connected")))
+        self.runtime.selection = SimpleNamespace(extensions=(extension, SimpleNamespace(id="other", status=lambda: "connected")))
         self.assertEqual(openrouter(), {"id": "openrouter", "kind": "extension", "clients": ["claude-code", "codex"],
                                         "status": "not_set_up"})
         extension.status = lambda: "connected"
         self.assertEqual(openrouter()["status"], "connected")
+
+    def test_slack_reports_the_extensions_own_setup_state(self):
+        slack = lambda: next(item for item in connectors.view(self.runtime, environ=self.environ)["connectors"]
+                             if item["id"] == "slack")
+        self.assertEqual(slack(), {"id": "slack", "kind": "extension", "clients": ["claude-code", "codex"], "status": "not_installed"})
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=None),))
+        self.assertEqual(slack()["status"], "not_installed")
+        views = iter([{"state": "not_set_up"},
+                      {"state": "connected", "workspace": "Acme", "user": "Ana", "connected_at": "2026-11-29T10:00:00Z",
+                       "listener": {"connected": True, "last_error": None}},
+                      {"state": "needs_attention", "workspace": "Acme", "user": "Ana"}])
+        setup = SimpleNamespace(status=lambda: next(views))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=setup),))
+        self.assertEqual(slack()["status"], "not_set_up")
+        connected = slack()
+        self.assertEqual({key: connected.get(key) for key in ("status", "workspace", "user")}, {"status": "connected", "workspace": "Acme", "user": "Ana"})
+        self.assertNotIn("connected_at", connected)
+        attention = slack()
+        self.assertEqual((attention["status"], "workspace" in attention, "user" in attention), ("needs_attention", False, False))
+        broken = SimpleNamespace(status=lambda: (_ for _ in ()).throw(OSError("unreadable")))
+        self.runtime.selection = SimpleNamespace(extensions=(SimpleNamespace(id="slack", setup=broken),))
+        self.assertEqual(slack()["status"], "needs_attention")
 
     def test_whatsapp_without_extension_is_not_installed_on_every_platform(self):
         self.assertEqual(connectors._whatsapp_status(self.runtime), {"status": "not_installed"})
@@ -131,7 +149,8 @@ class PlatformTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory)
         version = directory / "version"
         version.write_text("Linux version 5.15.153.1-microsoft-standard-WSL2")
-        with mock.patch.object(connectors.os, "uname", return_value=SimpleNamespace(sysname="Linux")):
+        with mock.patch.object(connectors._platform, "family", return_value="linux"), \
+                mock.patch.object(connectors.os, "uname", return_value=SimpleNamespace(sysname="Linux"), create=True):
             self.assertEqual(connectors.host_platform(str(version)), "wsl")
             version.write_text("Linux version 6.8.0-generic")
             self.assertEqual(connectors.host_platform(str(version)), "linux")

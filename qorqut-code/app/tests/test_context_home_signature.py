@@ -3,6 +3,7 @@ Git process on a repeated call, and any ref change made by another process is in
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,14 @@ from qorqut_context.git_store import published_ref_signature
 from qorqut_context.integration.reading import PublishedContextText, SharedContextReader
 
 IDENTITY = ("-c", "user.name=Another process", "-c", "user.email=other@example.invalid")
+
+
+def remove_tree(path):
+    """Remove a tree: Windows keeps the read-only mark Git gives the object files of a repository."""
+    def clear(function, name, error):
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+    shutil.rmtree(path, onexc=clear)
 
 
 class Processes:
@@ -93,9 +102,9 @@ class HomeSignatureTests(unittest.TestCase):
 
     def test_a_replaced_repository_is_read_anew(self):
         first = self.seen()
-        shutil.rmtree(self.repository)
+        remove_tree(self.repository)
         self.assertEqual("not_initialized", self.reader.status()["status"])
-        shutil.rmtree(self.runtime)
+        remove_tree(self.runtime)
         Context.initialize(self.repository, self.runtime)
         self.git("commit", "-q", "--allow-empty", "-m", "a different history")
         self.assertNotEqual(first, self.main())

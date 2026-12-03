@@ -206,7 +206,9 @@ class MailEngine:
             if process.poll() is not None:
                 return False
             try:
-                with httpx.Client(timeout=2, trust_env=False, follow_redirects=False) as client:
+                # A short connect wait: Windows answers a loopback port nobody listens on only after about two seconds of
+                # retries, which would hide a child that already died. A listening engine accepts at once.
+                with httpx.Client(timeout=httpx.Timeout(2.0, connect=0.5), trust_env=False, follow_redirects=False) as client:
                     if client.get(f"http://{host}:{port}/health/live").status_code == 200:
                         return True
             except httpx.HTTPError:

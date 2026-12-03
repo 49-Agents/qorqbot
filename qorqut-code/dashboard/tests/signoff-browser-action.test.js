@@ -148,3 +148,46 @@ browserTest('a tab that closes while the panel is open swaps the live view for t
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
+
+browserTest('the card\'s live view offers full screen: the tab moves to a window-sized view (one stream), and the card\'s own view comes back when it closes', async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable, args: ['--allow-file-access-from-files']});
+  try {
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}}), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(fixture);
+    await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
+    await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
+    await page.locator('[data-signoff-key="browser"]').click();
+    await page.waitForSelector('.sg-row[data-id="browser"] .sg-actions [data-answer]:not([disabled])');
+    assert.equal(await page.evaluate(() => typeof liveMounts[0].expand), 'function', 'the live view is given the full-screen callback');
+    // Pressing the button: the picked tab goes full screen, the card's own view is closed, the card says so.
+    const other = 'B'.repeat(32);
+    await page.evaluate(id => liveMounts[0].expand(id), other);
+    const open = await page.evaluate(() => ({
+      mounts: liveMounts.map(m => [m.tab, m.disposed]), overlay: document.querySelectorAll('body > .overlay.sg-live-full').length,
+      title: document.querySelector('.sg-live-full-title')?.textContent, note: document.querySelector('.sg-row[data-id="browser"] .sg-browser-tab')?.textContent, pwned: !!window.pwned}));
+    assert.deepEqual(open.mounts, [[TAB, true], [other, false]]);
+    assert.equal(open.overlay, 1);
+    assert.equal(open.title, '<img src=x onerror=window.pwned=1>Log in | Mercury', 'the page\'s label is text');
+    assert.equal(open.pwned, false);
+    assert.equal(open.note, 'This tab is open full screen.');
+    // A repaint while it is open leaves it alone: no second view of the tab.
+    await page.evaluate(() => sgViews.forEach(v => v.render()));
+    assert.equal(await page.evaluate(() => liveMounts.length), 2);
+    // Closing brings the card's view back on the Signoff's tab, and the overlay and its stream are gone.
+    await page.click('.sg-live-full-min');
+    const closed = await page.evaluate(() => ({mounts: liveMounts.map(m => [m.tab, m.disposed]), overlay: document.querySelectorAll('.sg-live-full').length,
+      live: !!document.querySelector('.sg-row[data-id="browser"] .sg-browser-tab .aglive'), note: document.querySelector('.sg-row[data-id="browser"] .sg-browser-tab .sg-notice')?.textContent ?? null}));
+    assert.deepEqual(closed.mounts, [[TAB, true], [other, true], [TAB, false]]);
+    assert.equal(closed.overlay, 0); assert.equal(closed.live, true); assert.equal(closed.note, null);
+    // A Signoff answered while full screen is open takes the overlay with it.
+    await page.evaluate(() => liveMounts.at(-1).expand(TAB));
+    assert.equal(await page.locator('.sg-live-full').count(), 1);
+    await page.evaluate(() => document.querySelector('.sg-row[data-id="browser"] .sg-actions [data-answer="done"]').click());
+    await page.evaluate(() => testHarness.releaseWrite());
+    // The row is repainted or replaced; the next picture's check (the stub makes none, so it is made here) closes the view.
+    await page.evaluate(() => liveMounts.at(-1).current());
+    await page.waitForFunction(() => document.querySelectorAll('.sg-live-full').length === 0);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

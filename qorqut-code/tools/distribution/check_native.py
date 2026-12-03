@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -18,6 +19,18 @@ import uuid
 
 IMAGE = 'qorqbot-check-prerequisites:ubuntu24'
 INSTALL = os.environ.get('QORQBOT_CHECK_ROOT', '/install/qorqbot')
+
+
+def keep_inner_logs(installation, report):
+    """Copy the logs the application and set-up write inside the installation into the report.
+
+    The report keeps only its own top-level files, and the container is removed afterwards, so a failure at start
+    would otherwise leave nothing but "Details are in instance/logs/application.log".
+    """
+    for folder, prefix in ((installation / 'qorqbot/instance/logs', 'inner-'),
+                           (installation / 'qorqbot/.run', 'inner-run-')):
+        for path in sorted(folder.glob('*.log')):
+            shutil.copyfile(path, report / (prefix + path.name))
 
 
 def inside(phase):
@@ -73,8 +86,8 @@ def inside(phase):
     assert b'<html' in request('/').lower()
     session = request('/api/session')['data']
     assert session['is_installation_owner'] and session['operational_timezone'] == 'UTC'
-    # The bundled WhatsApp connector and Google connection are the only selected extensions with dashboard assets; they stay dormant.
-    assert sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions']) == ['google', 'whatsapp']
+    # The bundled WhatsApp connector, Google connection and Slack connector are the only selected extensions with dashboard assets; they stay dormant.
+    assert sorted(item['id'] for item in request('/api/root/extensions')['data']['extensions']) == ['google', 'slack', 'whatsapp']
     def command_line(process):
         try:
             return process.read_bytes()
@@ -227,6 +240,7 @@ def main():
             raise RuntimeError('Unexpected writes beside the installation folder')
         result['passed'] = True
     finally:
+        keep_inner_logs(installation, output)
         if application is not None:
             subprocess.run(['docker', 'exec', '-w', INSTALL, name, './qorqbot', 'stop'], capture_output=True, timeout=60)
         subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=60)

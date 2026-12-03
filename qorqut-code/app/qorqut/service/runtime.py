@@ -6,6 +6,7 @@ from pathlib import Path
 from types import MappingProxyType
 import threading
 
+from qorqut import spend_approval
 from qorqut.agents.operations import AgentOperations
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.catalog.operations import CatalogOperations
@@ -18,6 +19,7 @@ from qorqut.composition.delegation import (HOST_DELEGATED_CREATION_GROUPS, HOST_
 from qorqut.composition.files import FileTargetResolver, lock_paths
 from qorqut.composition.policy import HOST_POLICY_RULES
 from qorqut.composition.transactions import require_change_feed
+from qorqut.extension_exports import ExportFolder
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import NO_EXTENSIONS, ExtensionSet, arrange, installed_selection
 from qorqut.instance_paths import InstancePaths
@@ -77,6 +79,7 @@ class Runtime:
     extension_registry: object = None  # the installed extensions (``qorqut.extension_registry``); recorded at start
     extension_restarts: object = None  # restarts the sessions whose extensions in effect changed
     extension_setups: object = None  # runs the set-up of the installed extensions (``qorqut.extension_setup``)
+    paid_lookups: object = None  # the door a contract extension's code buys paid outside lookups through
     # By extension id, the ``GatedService`` of each service of a loaded contract extension, in place of its own.
     extension_gates: object = None
     agentic_inbox_bridge: object = None
@@ -139,6 +142,12 @@ class Runtime:
         if self.paths is None:
             raise DomainError("invalid_configuration", "This runtime has no instance folder")
         return PrivateFolder(self.paths.instance_root, extension_id)
+
+    def extension_exports(self, extension_id):
+        """The save step of one extension for a file meant for the owner; nothing is created until its first save."""
+        if self.paths is None:
+            raise DomainError("invalid_configuration", "This runtime has no instance folder")
+        return ExportFolder(self.paths, extension_id)
 
     @contextmanager
     def recovery_quiescence(self, **kwargs):
@@ -275,6 +284,10 @@ class Runtime:
             # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
             if self.extension_registry is not None:
                 self.extension_registry.sync(self.database, self.agentic_layer)
+                # A newly recorded extension whose private folder already holds a set-up reports what its set-up knows, as
+                # an install that finds a kept private folder does. Only the private folder is read; no service is asked.
+                if self.extension_setups is not None:
+                    self.extension_setups.kept_new()
                 # The worker of the extension change program, then the result of a change applied at this start to the
                 # one who asked.
                 with self.database.transaction() as uow:
@@ -556,6 +569,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     signoffs.bind(application)
     application.file_executor = PreparedFileExecutor(database, file_applier, writer_admission=recovery_admission)
     install_contribution(registry, signoffs.contribution())
+    # The owner's spending rule: one operation that only exists to be named by a paid tool's ``prepare``. It is
+    # registered once here, before any extension is installed, so a paid tool may name it from its first call.
+    spend_approval.register(application.registry)
     agents = AgentOperations(resolver)
     agents.register(registry, application)
     from qorqut.agents.operational_delegation import OperationalDelegation, OperationalDelegationOperations
@@ -803,6 +819,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         if extension.id not in contract:
             extension.install(runtime)
     if extension_registry is not None:
+        # The paid-lookup door exists before any code part is installed, so a provider's install can offer it.
+        from qorqut.extension_lookups import PaidLookups
+        runtime.paid_lookups = PaidLookups(extension_registry)
         from qorqut.extension_registry import NOT_LOADED, install_code
         install_code(runtime, extension_registry, registry)
         # Set-ups run through one place, for the owner's card and Ordubashy's tool alike. A loaded contract extension's

@@ -4,9 +4,11 @@ folder, then starts of ``build_runtime``.
 
 The instance is made from an export of this checkout's last commit (``tools/export-unified.py``), which gives the role
 and instruction sources; the code that runs is the code being tested. Without a Git checkout the test is skipped."""
+import gc
 import importlib.util
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -17,6 +19,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import InvocationOptions, Principal, new_id, plain
+from qorqut_system import private_files
 
 from qorqut.service.runtime import SERVICES_DO_NOT_FIT
 
@@ -25,6 +28,36 @@ EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / 
 KEYED = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "keyed"
 STATUS_TOOL = "keyed_status"
 TEST_TOKEN = "keyed-test-token"
+
+
+def remove_tree(path):
+    """Remove a tree: Windows keeps the read-only mark Git gives the object files of a repository, and a store the
+    seeding left open is closed once its last reference has gone."""
+    gc.collect()
+
+    def clear(function, name, error):
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+    shutil.rmtree(path, onexc=clear)
+
+
+def stop_runtime(runtime):
+    """Stop a started runtime, then close the kept data-version connection of every agentic store it holds: Windows
+    keeps the file while a handle is open, and the view's catalog keeps one of its own."""
+    try:
+        runtime.stop()
+    finally:
+        layers = (getattr(runtime, "agentic_layer", None),
+                  getattr(getattr(runtime, "agentic_view", None), "layer", None))
+        for layer in {id(layer): layer for layer in layers if layer is not None}.values():
+            store = getattr(getattr(layer, "_ctx", None), "store", None)
+            connection = getattr(store, "_version_conn", None)
+            if store is not None:
+                store._version_conn = None
+            if connection is not None:
+                connection.close()
+
+
 # Appended to the example: its install also registers a tool on the real registry, past the view it is given.
 STRAY = """
 _install = Keyed.install
@@ -69,9 +102,8 @@ class RuntimeCase(unittest.TestCase):
         from qorqut.instance_paths import InstancePaths
         from qorqut.source_snapshot import validate_export
 
-        directory = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(directory.cleanup)
-        root = Path(directory.name).resolve()
+        root = Path(tempfile.mkdtemp()).resolve()
+        cls.addClassCleanup(remove_tree, root)
         spec = importlib.util.spec_from_file_location("export_unified", tool)
         exporter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(exporter)
@@ -88,13 +120,36 @@ class RuntimeCase(unittest.TestCase):
         cls.created = seed_instance(cls.paths, cls.export, NO_EXTENSIONS, "Owner")
         shutil.copytree(cls.FOLDER, cls.paths.installed_extensions / cls.FOLDER.name)
 
+    def setUp(self):
+        # Another test file may have imported treg from this checkout's folder, as the whole suite in one process does.
+        # The start must load the export's copy of the built-in extension, so its name and folder are free here.
+        import sys
+        path = list(sys.path)
+        modules = {name: module for name, module in sys.modules.items() if name.split(".")[0] == "qorqut_treg"}
+        for name in modules:
+            del sys.modules[name]
+        own = (REPOSITORY / "qorqut-code" / "extensions" / "treg" / "code").resolve()
+
+        def restore():
+            sys.path[:] = path
+            for name in [name for name in sys.modules if name.split(".")[0] == "qorqut_treg"]:
+                del sys.modules[name]
+            sys.modules.update(modules)
+        self.addCleanup(restore)
+        sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() != own]
+
+    @property
+    def treg_code(self):
+        """The code folder of the built-in treg extension the export carries, which every start loads."""
+        return str((self.paths.component("app").parent / "extensions" / "treg" / "code").resolve())
+
     def start(self, before=None):
         from qorqut.service.runtime import build_runtime
-        runtime = build_runtime(self.export, paths=self.paths)
+        runtime = build_runtime(self.export, paths=self.paths, make_tables=True)   # the service's start
         if before is not None:
             before(runtime)
         runtime.start()
-        self.addCleanup(runtime.stop)
+        self.addCleanup(stop_runtime, runtime)
         return runtime
 
     def invoke(self, runtime, operation, args):
@@ -147,10 +202,11 @@ class ExtensionRuntimeTest(RuntimeCase):
         import sys
         path = list(sys.path)
         runtime = self.start()
-        # A folder with no code part loads nothing: the selection and the import path are as they were.
-        self.assertEqual(sys.path, path)
-        self.assertEqual(runtime.extension_registry.code, {})
-        self.assertEqual(runtime.extension_gates, {})
+        # The network folder has no code part: the built-in treg is the only code part loaded, and the import path is
+        # the path before the start plus its code folder.
+        self.assertEqual(sys.path, [*path, self.treg_code])
+        self.assertEqual(set(runtime.extension_registry.code), {"treg"})
+        self.assertEqual(set(runtime.extension_gates), {"treg"})
         # With an extension installed, Ordubashy has the three tools on extensions and the Learning Applier the list.
         from qorqut.extension_operations import TOOLS
         self.assertEqual(self.tools(runtime, ordubashy) & TOOLS, TOOLS)
@@ -162,9 +218,14 @@ class ExtensionRuntimeTest(RuntimeCase):
         self.assertEqual(subjects, ["Install extension network 1.0.0"])
         listed = self.invoke(runtime, "extensions_list", {})
         self.assertEqual(listed.status, "ok", plain(listed.error))
-        [entry] = plain(listed.data)["extensions"]
+        entries = plain(listed.data)["extensions"]
+        self.assertEqual([item["id"] for item in entries], ["treg", "network"])
+        entry = next(item for item in entries if item["id"] == "network")
         # The example names no role for after set-up, so it is on for nobody.
         self.assertEqual((entry["id"], entry["status"], entry["agents"]), ("network", "ready", []))
+        # The built-in treg is installed by the download and waits for the owner's key: on for nobody yet, and on for
+        # Ordubashy once it is set up.
+        self.assertEqual((entries[0]["status"], entries[0]["agents"]), ("not_set_up", [ordubashy]))
         self.assertNotIn("qorqut-plugin-network", self.skills(runtime, ordubashy))
 
         switched = self.invoke(runtime, "extensions_switch", {"extension": "network", "agent_id": ordubashy, "on": True})
@@ -199,37 +260,40 @@ class ExtensionRuntimeTest(RuntimeCase):
         for fake in fakes:
             fake.start()
             self.addCleanup(fake.stop)
+        sys.path[:] = path          # a new process starts from this path; this one has the first start's treg code
         later = self.start(before)
         self.assertIsNone(later.extension_restarts._held)
         self.assertEqual(held, [False])
         self.assertEqual(restarted, [(ordubashy, extension_restart.NOTICE.format(
             changes="The extension network was removed."))])
-        self.assertEqual(plain(self.invoke(later, "extensions_list", {}).data), {"extensions": []})
+        self.assertEqual([item["id"] for item in plain(self.invoke(later, "extensions_list", {}).data)["extensions"]],
+                         ["treg"])
         with later.database.read() as uow:
-            self.assertEqual(uow.connection.execute("SELECT count(*) FROM extensions").fetchone()[0], 0)
+            self.assertEqual(uow.connection.execute("SELECT count(*) FROM extensions").fetchone()[0], 1)
         self.assertFalse((later.agentic_layer.root / "plugins" / "network").exists())
         self.assertNotIn("qorqut-plugin-network", self.skills(later, ordubashy))
 
-        # With no extension installed, an agent's configuration is what it is with no registry at all: the three
-        # tools on extensions are listed for no agent, and no agent can call them.
+        # Only the built-in treg is installed now, and it is not set up: Ordubashy has the tools on extensions, no
+        # agent has treg's four tools, and no agent's configuration carries them in effect.
         from qorqut.extension_operations import TOOLS
-        configs = {agent_id: self.composed(later, agent_id) for agent_id in (ordubashy, applier)}
-        context = later.resolver.invocation_context(Principal(ordubashy, "agent"))
-        refused = later.application.invoke(context, "extensions_list", {"scope": "global"},
-                                           InvocationOptions(idempotency_key=new_id()))
-        self.assertNotEqual(refused.status, "ok")
+        from qorqut_treg.extension import operations as treg_operations
+        self.assertEqual(self.tools(later, ordubashy) & TOOLS, TOOLS)
+        self.assertEqual(self.tools(later, applier) & TOOLS, {"extensions_list"})
+        for agent_id in (ordubashy, applier):
+            self.assertFalse(set(treg_operations.NAMES) & self.tools(later, agent_id))
+            self.assertNotIn("extensions_in_effect", self.composed(later, agent_id))
+        # Without the registry the management tools are listed for no agent, as with no extension at all.
         later.resolver.extensions = later.agentic_view.extensions = None
-        for agent_id, config in configs.items():
-            self.assertEqual(config, self.composed(later, agent_id))
-            self.assertNotIn("extensions_in_effect", config)
-            self.assertFalse({tool["canonical_operation"] for tool in config["tools"]} & TOOLS)
-        self.assertEqual(sys.path, path)
+        for agent_id in (ordubashy, applier):
+            self.assertFalse({tool["canonical_operation"] for tool in self.composed(later, agent_id)["tools"]} & TOOLS)
+        self.assertEqual(sys.path, [*path, self.treg_code])
 
 
 
 class KeyedRuntimeTest(RuntimeCase):
-    """The ``keyed`` example end to end: its code is loaded at start and stays dormant until the owner types its token on
-    the Connections card; then its tool is Ordubashy's and its service runs, until the owner disconnects it."""
+    """The ``keyed`` example end to end: its code is loaded at start and stays dormant until Ordubashy hands its token in
+    with ``give`` or the owner types it on the Connections card; then its tool is Ordubashy's and its service runs,
+    until the owner disconnects it."""
     FOLDER = KEYED
 
     def setUp(self):
@@ -295,7 +359,8 @@ class KeyedRuntimeTest(RuntimeCase):
         runtime = self.start()
         registry = runtime.extension_registry
         extension = registry.code["keyed"].extension
-        self.assertEqual(sys.path, [*path, str(self.paths.installed_extensions.resolve() / "keyed" / "code")])
+        self.assertEqual(sys.path, [*path, self.treg_code,
+                                    str(self.paths.installed_extensions.resolve() / "keyed" / "code")])
         # Selected, installed and dormant: not set up, the tool is nobody's, the service waits and nothing is saved.
         self.assertIn("keyed", runtime.selection.ids)
         self.assertEqual(registry.get("keyed").status, "not_set_up")
@@ -306,11 +371,24 @@ class KeyedRuntimeTest(RuntimeCase):
         self.assertEqual(plain(self.call(runtime, ordubashy, STATUS_TOOL).error)["code"], "policy_denied")
         self.assertFalse((self.paths.instance_root / "private" / "extensions" / "keyed").exists())
 
-        # Ordubashy starts the set-up; the owner types the token on the card.
+        # Ordubashy starts the set-up and is given the guide from the agentic layer and the field to hand in. The
+        # extension is in effect for nobody yet, so its skill and tool are not his; the guide reaches him past that.
+        self.assertEqual(registry.on_for(ordubashy), ())
         started = self.call(runtime, ordubashy, "extensions_setup", {"extension": "keyed", "action": "start"})
         self.assertEqual(started.status, "ok", plain(started.error))
         self.assertEqual(plain(started.data)["next"],
-                         "Ask the owner to open Settings, then Connections, and finish setting up Keyed on its card.")
+                         "Follow the guide. Hand in the values listed in fields with the action give. The owner can "
+                         "instead type them on the Keyed card in Settings, under Connections.")
+        self.assertEqual(plain(started.data)["guide"], (KEYED / "plugin" / "instructions" / "set-up.md").read_text().strip())
+        self.assertEqual(plain(started.data)["fields"], [{"id": "token", "label": "Token", "secret": True}])
+        # He hands in a token the check refuses: the check's note and how to hand in again, and the value is kept nowhere.
+        wrong = self.call(runtime, ordubashy, "extensions_setup",
+                          {"extension": "keyed", "action": "give", "values": {"token": "wrong-token-canary"}})
+        self.assertEqual((plain(wrong.data)["extension"]["status"], plain(wrong.data)["next"]),
+                         ("needs_attention", "Keyed did not accept this token. Hand in the values again with the action "
+                                             "give and a new idempotency_key, or ask the owner to type them on the Keyed "
+                                             "card in Settings, under Connections."))
+        # The owner types the token on the card.
         client = self.owner_client(runtime)
 
         def post(body):
@@ -337,9 +415,9 @@ class KeyedRuntimeTest(RuntimeCase):
 
         # The token is in the private file only, which only this user can read.
         saved = self.paths.instance_root / "private" / "extensions" / "keyed" / "setup.json"
-        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertTrue(private_files.is_private_and_mine(private_files.stat_entry(saved.parent, saved.name)))
         for folder in (saved.parent, saved.parent.parent, saved.parent.parent.parent):
-            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(folder)))
         self.assertEqual(self.holding(TEST_TOKEN), [saved])
         self.assertEqual(self.holding("wrong-token-canary"), [])
         listed = self.call(runtime, ordubashy, "extensions_list")
@@ -366,6 +444,27 @@ class KeyedRuntimeTest(RuntimeCase):
         self.assertEqual(plain(self.call(runtime, ordubashy, STATUS_TOOL).error)["code"], "policy_denied")
         self.assertTrue(self.until(lambda: not extension.ticker.running()))
         self.assertEqual(self.holding(TEST_TOKEN), [])
+
+        # Ordubashy hands the token in himself: ready, and the token is in the private file only, in no table of the
+        # store, no other file of the instance and no log line.
+        given = self.call(runtime, ordubashy, "extensions_setup",
+                          {"extension": "keyed", "action": "give", "values": {"token": TEST_TOKEN}})
+        self.assertEqual((given.status, plain(given.data)["next"]), ("ok", "Keyed is set up."), plain(given.error))
+        self.assertEqual(registry.get("keyed").status, "ready")
+        self.assertIn(STATUS_TOOL, self.tools(runtime, ordubashy))
+        status = self.call(runtime, ordubashy, "extensions_setup", {"extension": "keyed", "action": "status"})
+        self.assertFalse({"guide", "fields"} & set(plain(status.data)))
+        self.assertEqual(self.holding(TEST_TOKEN), [saved])
+        with runtime.database.read() as uow:
+            tables = [row[0] for row in uow.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                rows = [tuple(row) for row in uow.connection.execute(f'SELECT * FROM "{table}"')]
+                for value in (TEST_TOKEN, "wrong-token-canary"):
+                    self.assertFalse([row for row in rows if any(value.encode() in item if isinstance(item, bytes)
+                                                                 else value in str(item) for item in row)], table)
+        self.assertNotIn(TEST_TOKEN, json.dumps([plain(given.to_dict()), plain(status.to_dict())]))
+        self.assertEqual(post({"action": "disconnect"}).json()["data"]["status"], "not_set_up")
+        self.assertEqual(self.holding(TEST_TOKEN), [])
         runtime.stop()
         self.assertFalse(any(TEST_TOKEN in line or "wrong-token-canary" in line for line in logs.lines))
 
@@ -383,8 +482,9 @@ class KeyedRuntimeTest(RuntimeCase):
             self.assertNotIn("keyed_stray", self.tools(later, agent_id))
             self.assertEqual(plain(self.call(later, agent_id, "keyed_stray").error)["code"], "policy_denied")
         self.assertFalse(later.registry.known(STATUS_TOOL))
-        self.assertEqual((later.extension_registry.code, later.extension_gates), ({}, {"keyed": ()}))
-        self.assertEqual(sys.path, path)
+        self.assertEqual(set(later.extension_registry.code), {"treg"})
+        self.assertEqual(later.extension_gates, {"treg": (), "keyed": ()})
+        self.assertEqual(sys.path, [*path, self.treg_code])
         self.assertEqual([name for name in sys.modules if name.split(".")[0] == "qorqut_keyed"], [])
         self.assertIn("extensions_list", self.tools(later, ordubashy))
         later.stop()
@@ -394,7 +494,7 @@ class KeyedRuntimeTest(RuntimeCase):
         later = self.restart(path)
         entry = later.extension_registry.get("keyed")
         self.assertEqual((entry.status, entry.note), ("needs_attention", SERVICES_DO_NOT_FIT))
-        self.assertEqual(later.extension_gates, {"keyed": ()})
+        self.assertEqual(later.extension_gates, {"treg": (), "keyed": ()})
         # Its tool was registered before its services were checked; it stays routed to it, so nobody has it.
         self.assertEqual(later.extension_registry.extension_of(STATUS_TOOL), "keyed")
         self.assertNotIn(STATUS_TOOL, self.tools(later, ordubashy))

@@ -9,9 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import ntpath
 import os
 import re
 from typing import Literal
+
+from qorqut_system import platform as _platform
 
 Provider = Literal["claude", "codex"]
 PROVIDERS = ("claude", "codex")
@@ -64,14 +67,35 @@ def text(value: object, name: str, limit: int) -> str:
     return value
 
 
+def _windows_parts(path: str) -> list[str]:
+    r"""The parts below the root of an absolute Windows path, or none when it names no root of its own.
+
+    Windows names a path absolute through its drive (``C:``) or its server and share (``\\server\share``); a path
+    that starts with one separator is relative to the current drive, so it is not exact."""
+    drive = ntpath.splitdrive(path)[0]
+    below = path[len(drive):]
+    if not drive or below[:1] not in ("\\", "/"):
+        return []
+    return re.split(r"[\\/]", below[1:])
+
+
+def _parts_below_root(path: str) -> list[str]:
+    """The parts below the root this system names a path absolute with, or none when it names no root."""
+    if _platform.family() == "windows":
+        return _windows_parts(path)
+    return path.split("/")[1:] if path.startswith("/") and path != "/" else []
+
+
 def absolute_path(value: object, name: str) -> str:
-    """An exact absolute path in normal form: no relative, ``.``, ``..`` or empty component."""
+    """An exact absolute path in normal form: no relative, ``.``, ``..`` or empty component.
+
+    A path is absolute through the root of the system it belongs to, the leading slash on Unix and the drive or the
+    server and share on Windows; what lies below that root is held to the same rule on either."""
     if isinstance(value, os.PathLike):
         value = os.fspath(value)
     path = text(value, name, MAX_PATH_BYTES)
-    parts = path.split("/")
-    if (not path.startswith("/") or path == "/" or "\x00" in path
-            or any(part in {"", ".", ".."} for part in parts[1:])):
+    parts = _parts_below_root(path)
+    if "\x00" in path or not parts or any(part in {"", ".", ".."} for part in parts):
         raise ValueError(f"{name} must be an exact absolute path without relative, empty or parent components")
     return path
 

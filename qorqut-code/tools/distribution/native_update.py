@@ -6,7 +6,7 @@ is no feed or automatic download. Schema-changing and extension-bearing updates
 require a qualified migration and are refused by this first updater.
 """
 import argparse
-import fcntl
+from contextlib import closing
 import hashlib
 import importlib.util
 import os
@@ -18,6 +18,20 @@ import sys
 import tarfile
 import uuid
 from urllib.parse import quote
+
+try:
+    import fcntl
+except ImportError:             # Windows has no fcntl; take_lock uses the installed layer's lock there
+    fcntl = None
+
+
+def take_lock(stream):
+    """Hold the file's exclusive lock without waiting; a holder already there raises ``BlockingIOError``."""
+    if fcntl is None:
+        from qorqut_system import locks
+        locks.acquire(stream, exclusive=True, wait=False)
+    else:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def load_launcher(runtime):
@@ -86,7 +100,7 @@ def require_supported_store(db, schema_target):
     instance's selection and the record, and its refusal restores the previous runtime. A new runtime whose check does
     not know that option refuses it, so a record is never admitted by a runtime that cannot read it. The payload
     ``schema_target`` equality, checked before this, still holds the core schema fixed."""
-    with sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True) as connection:
+    with closing(sqlite3.connect('file:' + quote(str(db)) + '?mode=ro', uri=True)) as connection:
         observed = connection.execute("SELECT name, version, digest FROM target_identity WHERE id='target'").fetchone()
         recorded = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                                       (RECORD_TABLE,)).fetchone() is not None
@@ -164,10 +178,10 @@ def main(argv=None):
     journal = root / '.run/update.json'
     root.joinpath('.run').mkdir(mode=0o700, exist_ok=True)
     with (root / '.run/app.lock').open('a') as app_lock:
-        fcntl.flock(app_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        take_lock(app_lock)
         lifetime = instance / 'operations/.runtime/instance-lifetime.lock'
         with lifetime.open('a') as instance_lock:
-            fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            take_lock(instance_lock)
             if args.recover:
                 if runtime_processes(runtime) or runtime_processes(previous):
                     raise ValueError('Stop this installation’s remaining processes before recovery')
@@ -184,10 +198,15 @@ def main(argv=None):
             if runtime_processes(runtime):
                 raise ValueError('Stop this installation’s remaining agents, browsers and helper processes before updating')
             config = launcher.read_json(instance / 'config/extensions.json')
+            # The old treg factory is accepted here on purpose: an installation that still selects it is carried over by
+            # the new launcher's first start, which takes it out of this list.
             bundled = {'qorqut_google_calendar.extension:create', launcher.TREG_FACTORY, launcher.OPENROUTER_FACTORY,
-                       launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY}
+                       launcher.WHATSAPP_FACTORY, launcher.GOOGLE_FACTORY, launcher.SLACK_FACTORY}
             if any(item.get('factory') not in bundled for item in config.get('extensions', ())):
-                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports core, the bundled calendar provider, the bundled treg toolkit, the bundled OpenRouter extension, the bundled WhatsApp connector and the bundled Google connection')
+                raise ValueError('Selected optional extensions need a compatible update bundle; this bundle supports '
+                                 'core, the bundled calendar provider, the treg extension or the entry an installation '
+                                 'made before it, the bundled OpenRouter extension, the bundled WhatsApp connector, '
+                                 'the bundled Google connection and the bundled Slack connector')
             stage.mkdir(mode=0o700)
             try:
                 unpack(archive_stream, stage)

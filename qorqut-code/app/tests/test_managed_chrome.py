@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ import zipfile
 from qorqut_operations.contracts import DomainError
 from qorqut import native_paths
 from qorqut.browser import managed_chrome as mc
+from qorqut_system import private_files, processes
 from tests.test_browser_shared_profile import SharedProfileTest
 
 TOP = "chrome-linux64"
@@ -54,10 +56,22 @@ class Download:
 
 
 def program_file(path):
-    """An executable file standing in for an installed Chrome."""
-    Path(path).write_text("#!/bin/sh\n")
-    Path(path).chmod(0o755)
+    """An executable file standing in for an installed Chrome.
+
+    A program is found on PATH by its extension on Windows, so the file written there carries the one this system's
+    lookup uses -- spelled as ``PATHEXT`` spells it, because that is the text the lookup answers with. The answer is the
+    file that was written, whichever system wrote it."""
+    path = Path(path)
+    if os.name == "nt":
+        path = path.with_name(path.name + ".CMD")
+    path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
     return str(path)
+
+
+def script(*lines):
+    """A stand-in program's Python source, one line per argument."""
+    return "\n".join(lines) + "\n"
 
 
 class ManagedChromeTest(unittest.TestCase):
@@ -121,8 +135,14 @@ class InstallTest(ManagedChromeTest):
         self.assertEqual(self.download.urls, [f"https://storage.googleapis.com/chrome-for-testing-public/{mc.VERSION}"
                                               "/linux64/chrome-linux64.zip"])
         self.assertEqual(self.checked, [str(self.root / build / TOP / "chrome")])
-        self.assertTrue(os.access(selected, os.X_OK))
-        self.assertFalse(os.access(self.root / build / TOP / "resources.pak", os.X_OK))
+        if os.name == "nt":
+            # Windows keeps no mode bits, so a program and a data file are both private files owned by this user; the
+            # mode the installer asks for is still applied, and the layer's own tests say what it means there.
+            for path in (selected, self.root / build / TOP / "resources.pak"):
+                self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)), path)
+        else:
+            self.assertTrue(os.access(selected, os.X_OK))
+            self.assertFalse(os.access(self.root / build / TOP / "resources.pak", os.X_OK))
         self.assertEqual(mc.preferred(self.runtime), str(selected))
         self.assertTrue(mc.settled(self.runtime))
         self.assertEqual(mc.view(self.runtime)["state"], "ready")
@@ -500,7 +520,7 @@ class GoogleChromeLookupTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("QORQUT_CHROME_EXECUTABLE", None)
-        patcher = mock.patch.object(native_paths, "sys", SimpleNamespace(platform="linux"))
+        patcher = mock.patch.object(native_paths.platform, "family", lambda: "linux")
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -530,7 +550,7 @@ class GoogleChromeLookupTest(unittest.TestCase):
         application = program_file(self.bin.parent / (self.bin.name + "-Google Chrome"))
         with mock.patch.object(native_paths, "MAC_CHROME", application):
             self.assertIsNone(self.lookup(), "only on a Mac")
-            with mock.patch.object(native_paths, "sys", SimpleNamespace(platform="darwin")):
+            with mock.patch.object(native_paths.platform, "family", lambda: "mac"):
                 self.assertEqual(self.lookup(), application)
                 self.assertEqual(native_paths.installed_chrome(), application)
                 program_file(self.bin / "chromium")
@@ -538,54 +558,100 @@ class GoogleChromeLookupTest(unittest.TestCase):
 
 
 class StartCheckTest(unittest.TestCase):
-    """The real check against stand-in programs that behave like a Chrome that starts, lacks a library, or has no sandbox."""
+    """The real check against stand-in programs that behave like a Chrome that starts, lacks a library, or has no sandbox.
+
+    A stand-in is written once in Python and run through a wrapper this system can execute: a shell script on Unix, a
+    batch file on Windows. On Unix the wrapper hands its own process to the interpreter, so the program the check starts
+    and the process that does the work are the same one; a batch file cannot do that, and the two are then one process
+    apart."""
 
     def setUp(self):
         # Chrome's singleton socket path must fit a Unix socket address (104 bytes on macOS), and macOS's own temporary
-        # directory is too long for that, so the stand-in programs run from a short real path.
-        folder = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"))
+        # directory is too long for that, so the stand-in programs run from a short real path where that matters.
+        folder = tempfile.TemporaryDirectory(**({} if os.name == "nt" else {"dir": os.path.realpath("/tmp")}))
         self.addCleanup(folder.cleanup)
         self.folder = Path(os.path.realpath(folder.name))
 
-    def run_check(self, script):
-        program = self.folder / "chrome"
-        program.write_text("#!/bin/sh\n" + script + "\n")
-        program.chmod(0o755)
-        mc.start_check(program, self.folder / ".check")
+    def program(self, body):
+        """A stand-in program that does ``body`` (Python source), wrapped so that this system can run it."""
+        script = self.folder / "chrome.py"
+        script.write_text(body, newline="\n")
+        if os.name == "nt":
+            program = self.folder / "chrome.cmd"
+            program.write_bytes(("@echo off\r\n" + '"' + sys.executable + '" "' + str(script) + '" %*\r\n').encode())
+        else:
+            program = self.folder / "chrome"
+            program.write_text('#!/bin/sh\nexec "' + sys.executable + '" "' + str(script) + '" "$@"\n', newline="\n")
+            program.chmod(0o755)
+        return program
 
-    def code(self, script):
+    def run_check(self, body):
+        mc.start_check(self.program(body), self.folder / ".check")
+
+    def code(self, body):
         with self.assertRaises(DomainError) as raised:
-            self.run_check(script)
+            self.run_check(body)
         self.assertFalse((self.folder / ".check").exists())
         return raised.exception
 
     def test_a_chrome_that_prints_the_blank_page_passes_and_leaves_no_profile_behind(self):
-        self.run_check('case "$*" in *--headless=new*--user-data-dir=*--dump-dom*) echo "<html><head></head></html>";; *) exit 3;; esac')
+        self.run_check(script("import sys",
+                              "flags = sys.argv[1:]",
+                              "wanted = ('--headless=new' in flags and '--dump-dom' in flags",
+                              "          and any(flag.startswith('--user-data-dir=') for flag in flags))",
+                              "if wanted:",
+                              "    print('<html><head></head></html>')",
+                              "else:",
+                              "    sys.exit(3)"))
         self.assertFalse((self.folder / ".check").exists())
 
     def test_a_missing_system_library_is_named(self):
-        error = self.code('echo "chrome: error while loading shared libraries: libnss3.so: cannot open shared object file" >&2; exit 127')
+        error = self.code(script("import sys",
+                                 "sys.stderr.write('chrome: error while loading shared libraries: libnss3.so: "
+                                 "cannot open shared object file\\n')",
+                                 "sys.exit(127)"))
         self.assertEqual((error.code, error.message), ("chrome_libraries_missing", "Chrome needs the system library libnss3.so"))
 
     def test_a_denied_sandbox_is_reported_as_one(self):
-        error = self.code('echo "[1:1:FATAL:zygote_host_impl_linux.cc:144] No usable sandbox! If you are running on Ubuntu 23.10+" >&2; kill -ABRT $$')
+        error = self.code(script("import os, sys",
+                                 "sys.stderr.write('[1:1:FATAL:zygote_host_impl_linux.cc:144] No usable sandbox! "
+                                 "If you are running on Ubuntu 23.10+\\n')",
+                                 "sys.stderr.flush()",
+                                 "os.abort()"))
         self.assertEqual(error.code, "chrome_sandbox_unavailable")
 
     def test_any_other_failure_carries_its_first_line(self):
-        error = self.code('echo "something else broke" >&2; exit 1')
+        error = self.code(script("import sys", "sys.stderr.write('something else broke\\n')", "sys.exit(1)"))
         self.assertEqual(error.code, "chrome_not_starting")
         self.assertIn("something else broke", error.message)
 
     def test_a_page_without_success_is_not_a_start(self):
-        self.assertEqual(self.code('echo "<html></html>"; exit 1').code, "chrome_not_starting")
+        self.assertEqual(self.code(script("import sys", "print('<html></html>')", "sys.exit(1)")).code,
+                         "chrome_not_starting")
 
     def test_a_chrome_that_hangs_is_stopped_and_reported(self):
+        recorded = self.folder / "pid"
+        body = script("import os, time",
+                      "worker = os.getpid()",
+                      "leader = worker if os.name != 'nt' else os.getppid()",
+                      "open(" + repr(str(recorded)) + ", 'w').write(str(leader) + ' ' + str(worker))",
+                      "time.sleep(60)")
         with mock.patch.object(mc, "CHECK_TIMEOUT", 1):
-            error = self.code('echo $$ > "$PWD/../pid"; sleep 60')
+            error = self.code(body)
         self.assertEqual(error.code, "chrome_not_starting")
         self.assertIn("within 1 seconds", error.message)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int((self.folder / "pid").read_text()), 0)
+        leader, worker = (int(value) for value in recorded.read_text().split())
+        # A gone process is a missing one, and the layer answers that shape on Unix and Windows alike.
+        gone = (ProcessLookupError, FileNotFoundError)
+        with self.assertRaises(gone):
+            processes.identity(leader)
+        if os.name != "nt":
+            # Windows ends the one program the check started, and the job that program was started in holds whatever it
+            # started itself; ending that job is the process work's, so on Windows this test does not claim the helper
+            # that did the work is gone. Everywhere else the wrapper hands its process over, and one program is one
+            # process.
+            with self.assertRaises(gone):
+                processes.identity(worker)
 
     def test_a_program_that_cannot_be_run_is_reported(self):
         with self.assertRaises(DomainError) as raised:
@@ -610,10 +676,20 @@ class ExtractTest(unittest.TestCase):
                             TOP + "/Framework/Resources": ("Versions/Current/Resources", 0o120755),
                             TOP + "/chrome_sandbox": ("helper", 0o104755), TOP + "/deb.deps": ("deps", 0o100600)})
         self.assertEqual(os.readlink(top / "Framework/Versions/Current"), "158")
+        # A link that names a folder through another link of the archive: the walk goes through `Current` to `158`.
         self.assertTrue((top / "Framework/Resources").is_dir())
-        self.assertEqual(stat.S_IMODE((top / "Framework/Versions/158/lib").stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE((top / "chrome_sandbox").stat().st_mode), 0o755, "no set-user-ID bit survives")
-        self.assertEqual(stat.S_IMODE((top / "deb.deps").stat().st_mode), 0o644)
+        self.assertEqual(private_files.read_link(top / "Framework/Resources"), "Versions/Current/Resources")
+        self.assertEqual(os.listdir(top / "Framework/Resources"), [])
+        if os.name == "nt":
+            # Windows keeps no mode bits: plain permissions are the private access list naming this user alone, and
+            # there is no set-user-ID bit to survive. Every file the unpacker writes is such a file, whichever mode the
+            # archive asked for.
+            for name in ("Framework/Versions/158/lib", "chrome_sandbox", "deb.deps"):
+                self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(top / name)), name)
+        else:
+            self.assertEqual(stat.S_IMODE((top / "Framework/Versions/158/lib").stat().st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE((top / "chrome_sandbox").stat().st_mode), 0o755, "no set-user-ID bit survives")
+            self.assertEqual(stat.S_IMODE((top / "deb.deps").stat().st_mode), 0o644)
 
     def test_anything_that_would_leave_the_build_is_refused(self):
         outside = self.folder / "outside"
@@ -655,11 +731,15 @@ class ExtractTest(unittest.TestCase):
 
     def test_size_and_entry_limits_hold(self):
         for limits in ({"unpacked": 10}, {"members": 1}, {"link": 2}):
-            with self.subTest(limits=limits), tempfile.TemporaryDirectory(dir=self.folder) as work, \
-                    mock.patch.dict(mc.LIMITS, limits), self.assertRaises(DomainError) as raised:
-                Path(work, "chrome.zip").write_bytes(archive({TOP + "/chrome": "x" * 64, TOP + "/link": ("chrome", 0o120777)}))
-                mc.extract(Path(work, "chrome.zip"), Path(work, "build"), TOP)
-            self.assertEqual(raised.exception.code, "chrome_archive_unsafe")
+            # The answer is read inside the sub-test: a failure that is not the refusal asked for must reach the
+            # sub-test, not leave this loop reading a refusal that never happened.
+            with self.subTest(limits=limits):
+                with tempfile.TemporaryDirectory(dir=self.folder) as work, mock.patch.dict(mc.LIMITS, limits), \
+                        self.assertRaises(DomainError) as raised:
+                    Path(work, "chrome.zip").write_bytes(archive({TOP + "/chrome": "x" * 64,
+                                                                 TOP + "/link": ("chrome", 0o120777)}))
+                    mc.extract(Path(work, "chrome.zip"), Path(work, "build"), TOP)
+                self.assertEqual(raised.exception.code, "chrome_archive_unsafe")
 
     def test_a_file_that_is_not_an_archive_is_refused(self):
         (self.folder / "chrome.zip").write_bytes(b"<html>proxy sign-in page</html>")
@@ -793,14 +873,14 @@ class BackgroundTest(ManagedChromeTest):
 
 class PinTest(unittest.TestCase):
     def test_every_packaged_platform_has_a_pinned_archive(self):
-        keys = {mc.platform_key("Linux", "x86_64"), mc.platform_key("Darwin", "arm64"), mc.platform_key("Darwin", "x86_64")}
+        keys = {mc.platform_key("linux", "x86_64"), mc.platform_key("mac", "arm64"), mc.platform_key("mac", "x86_64")}
         self.assertEqual(keys, set(mc.ARCHIVES))
         for digest in mc.ARCHIVES.values():
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
         self.assertRegex(mc.VERSION, r"^\d+\.\d+\.\d+\.\d+$")
 
     def test_other_computers_have_no_build(self):
-        for system, machine in (("Linux", "aarch64"), ("Windows", "AMD64"), ("FreeBSD", "amd64")):
+        for system, machine in (("linux", "aarch64"), ("windows", "AMD64"), ("other", "amd64")):
             self.assertIsNone(mc.platform_key(system, machine))
 
     def test_the_program_is_where_each_archive_puts_it(self):
@@ -1040,6 +1120,17 @@ class NewAndExistingBrowsersTest(SharedProfileTest):
         self.assertEqual(self.chrome(), google, "the browser is not moved to another Chrome")
         self.assertEqual((self.profile() / "Cookies").read_text(), "signed in")
         self.assertIn("google.com/chrome", setup.explanation("stopped", failure_code="browser_chrome_missing"))
+
+
+class IsOwnTest(unittest.TestCase):
+    def test_a_build_under_the_runtime_folder_is_ours_and_an_installed_program_is_not(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        runtime = Path(folder.name)
+        self.assertTrue(mc.is_own(mc.chrome_root(runtime) / "158.0.8127.36-linux64" / "chrome-linux64" / "chrome", runtime))
+        self.assertTrue(mc.is_own(mc.chrome_root(runtime) / "158.0.8127.36-linux64", runtime), "the build folder itself")
+        self.assertFalse(mc.is_own(Path("/usr/bin/google-chrome"), runtime))
+        self.assertFalse(mc.is_own(mc.chrome_root(runtime).parent / "elsewhere" / "chrome", runtime))
 
 
 del SharedProfileTest          # its own tests run from their module, not again from here

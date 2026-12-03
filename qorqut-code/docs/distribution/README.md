@@ -115,8 +115,8 @@ Google Calendar is included but inactive. With Qorqbot stopped, run:
 ./qorqbot calendar-connect --name main --google-client /path/to/client.json
 ```
 
-You supply the account/client configuration. WhatsApp is built in and dormant: ask
-Ordubashy to set it up, or use Settings > Connections; no terminal step. Fastmail and
+You supply the account/client configuration. WhatsApp and Slack are built in and dormant: ask
+Ordubashy to set them up (WhatsApp can also be linked from Settings > Connections); no terminal step. Fastmail and
 Telegram are separate optional downloads; you handle accounts and connection setup. Fastmail
 requires your separately configured email engine URL and private token file.
 Install a trusted connector while Qorqbot and its agents are stopped:
@@ -139,8 +139,9 @@ Back up the whole folder while Qorqbot and its agents are stopped. Update with:
 ```
 
 This release supports only updates with unchanged schemas and managed instruction
-contents, with core and the bundled Google Calendar, treg, OpenRouter and WhatsApp
-extensions only. Updates with separately installed
+contents, with core and the bundled Google Calendar, OpenRouter and WhatsApp
+extensions and the built-in treg extension folder only. An installation that still
+selects the earlier treg is carried over at its first start. Updates with separately installed
 connectors are refused until compatible updates are qualified. Instance data is
 never replaced. An interrupted update can be recovered with
 `./qorqbot update --recover` before the new app is admitted to run.

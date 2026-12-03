@@ -46,11 +46,12 @@ async function renderSettings(c) {
     <p class="st-help">Changes apply to new agent sessions and later jobs. Agents already running keep their current environment.</p>`;
   const look = appearance.get(), alerts = desktopNotify.prefs();
   const body = {
-    connections: `<div class="st-block" data-search="connections browser websites extensions openrouter voice input microphone treg whatsapp google gmail" data-connectors-slot></div>`,
+    connections: `<div class="st-block" data-search="connections browser websites extensions openrouter voice input microphone treg whatsapp google gmail slack" data-connectors-slot></div>`,
     agents: `${global ? settingsGroup('Agent sessions', '<div class="st-rows" data-agent-mode></div>') : ''}
       ${settingsGroup('Clients', `<div class="st-rows" data-agent-clients></div>${global ? '<div class="st-rows" data-agent-extras></div>' : ''}`)}
       <div class="record-section" data-search="agents model provider account switch client effort claude codex"><div class="record-section-head"><h4>Client, model and effort</h4></div>
-        <p class="st-help">What each agent runs on. Leave a field empty to use the default.</p><div data-agent-options></div></div>
+        <p class="st-help">What each agent runs on. Leave a field empty to use the default.</p><div data-agent-options></div>
+        <div class="ao-list" data-context-filing></div><p class="ao-foot">${esc(agentOptions.NOTE)}</p></div>
       ${global ? settingsGroup('Experimental', settingsRow({label: 'Testing mode', keywords: 'testing overseer global agent roster chat workspace experimental',
         help: 'Show Overseer in the Global agent roster and enable its chat and workspace. Also shows the Timeline, Journal, Files and Context views in Ordubashy’s pane. Off by default.<span class="set-testing-note" id="set-testing-note" role="status"></span>',
         control: `<label class="set-switch" for="set-testing-toggle"><input type="checkbox" id="set-testing-toggle" role="switch" aria-label="Testing mode" disabled><span class="set-switch-track" aria-hidden="true"></span><span class="set-switch-label" id="set-testing-state">Loading…</span></label>`,
@@ -87,8 +88,7 @@ async function renderSettings(c) {
   };
   const icon = path => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
   pane.innerHTML = `
-    <header class="agfiles-head"><div><strong>${global ? 'Settings' : 'Project settings'}</strong>
-      ${global ? '<span>Private by design: your work stays on this computer. <button type="button" class="cx-link" data-show-section="about">Details</button></span>' : ''}</div>
+    <header class="agfiles-head"><div><strong>${global ? 'Settings' : 'Project settings'}</strong></div>
       ${global ? `${searchField({placeholder: "Search settings", attrs: {"data-settings-search": true}})}` : ''}</header>
     <div class="agfiles-layout">
       ${global ? `<nav class="agfiles agfiles-tree" aria-label="Settings sections">${sections.map(section =>
@@ -206,7 +206,7 @@ async function renderSettings(c) {
   });
   if (global) {
     connectorsPanel.mount(pane.querySelector('[data-connectors-slot]'), {compact: true, rows: true});
-    paintAgentMode(pane); paintAgentClients(pane); void paintAgentOptions(pane); void paintAbout(pane);
+    paintAgentMode(pane); paintAgentClients(pane); void paintAgentOptions(pane); paintContextFiling(pane); void paintAbout(pane);
   }
   pane.querySelector("#envsave").onclick = () => saveEnv(p);
   pane.querySelector("#envadd").onclick = () => {
@@ -296,17 +296,27 @@ function paintAgentClients(pane) {
   panel.root.addEventListener('agent-clients-painted', () => pane.dispatchEvent(new Event('settings-painted')));
 }
 
-// One row per agent: client, model and effort (js/agent-options.js). The agent list is the one the agents menu shows.
+// One row per agent: client, model and effort (js/agent-options.js). The agent list is the one the agents menu shows, with
+// Ordubashy first and Learning Applier last, so the Context filing row (js/context-filing.js) sits right under Learning Applier's.
+const agentOptionsRank = role => role === 'ordubashy' ? 0 : role === 'learning-applier' ? 2 : 1;
 async function paintAgentOptions(pane) {
   const host = pane.querySelector('[data-agent-options]'); if (!host) return;
   host.innerHTML = '<div class="st-rows"><p class="ao-empty">Reading your agents…</p></div>';
   let agents;
-  try { agents = (await loadGlobalAgentProfiles()).filter(globalRosterAgent).map(a => ({agent_id: a.agent_id, name: a.display_name || a.name || a.agent_id})); }
+  try { agents = (await loadGlobalAgentProfiles()).filter(globalRosterAgent).map(a => ({agent_id: a.agent_id, name: a.display_name || a.name || a.agent_id, role: a.role?.id || a.role_id}))
+    .sort((a, b) => agentOptionsRank(a.role) - agentOptionsRank(b.role)); }
   catch (_) { host.innerHTML = '<div class="st-rows"><p class="ao-empty">Your agents couldn’t be read. Reload the page to try again.</p></div>'; return; }
   if (!host.isConnected) return;
-  const panel = agentOptions.mount(host, agents);
+  const panel = agentOptions.mount(host, agents, {foot: false});
   panel.root.classList.add('st-rows');
   panel.root.addEventListener('agent-options-painted', () => pane.dispatchEvent(new Event('settings-painted')));
+}
+
+// Which client and model file into shared Context (js/context-filing.js): one row under the agents' rows.
+function paintContextFiling(pane) {
+  const host = pane.querySelector('[data-context-filing]'); if (!host) return;
+  const panel = contextFiling.mount(host);
+  panel.root.addEventListener('context-filing-painted', () => pane.dispatchEvent(new Event('settings-painted')));
 }
 
 // The Qorqbot account row in About (qorqut/account.py): who is signed in, personal or work use, and sign out.

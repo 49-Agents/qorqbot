@@ -2,9 +2,16 @@
 
 This is a byte snapshot, not a signature or a working-tree cleanliness assertion.
 No provider or host runtime imports are permitted here.
+
+Every folder the walk enters is held open where the standard library can open one: that handle is the folder that was
+checked, so a folder swapped for a link while the walk is inside it cannot be read through. A system whose C runtime
+opens files only (Windows) has no folder handle, and its walk reads each folder by its path instead: the folder is
+read before and after it is listed, refused there when it is a link or a junction, and refused when its identity
+changed in between. A folder swapped away and back during its own listing is the one thing that walk cannot see.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -16,6 +23,10 @@ MAX_MANIFEST = 4 * 1024 * 1024
 MAX_FILE = 128 * 1024 * 1024
 MAX_FILES = 100_000
 MAX_TOTAL = 2 * 1024 * 1024 * 1024
+
+# Opening a folder is what keeps the walk on the folder it checked. A system whose os module has no flag for that
+# cannot open a folder at all, and its walk reads each folder by its path instead.
+_FOLDER_FLAG = getattr(os, "O_DIRECTORY", 0)
 
 
 class SnapshotError(ValueError):
@@ -42,14 +53,104 @@ def relative(value):
     return value
 
 
+def _is_link(info):
+    """Whether a stat result describes a link rather than what it points at.
+
+    Windows has directory junctions beside symbolic links and its stat calls both reparse points; where the field or
+    the flag does not exist the result reads no more than ``S_ISLNK``."""
+    return bool(stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
+def _inside(node, name):
+    """A name and the folder it is read in: the folder's handle where the walk holds one, else the folder's path."""
+    return (name, node) if isinstance(node, int) else (Path(node) / name, None)
+
+
+def _folder_identity(path):
+    """The identity of the real folder at ``path``, read through a link or a junction when one is there."""
+    info = os.lstat(path)
+    if _is_link(info):
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path))
+    return info
+
+
+def _names_in(node):
+    """The names in the folder the walk is in, checked before and after a folder that is read by its path."""
+    if isinstance(node, int):
+        return sorted(os.listdir(node))
+    before = _folder_identity(node)
+    names = sorted(os.listdir(node))
+    after = _folder_identity(node)
+    if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        raise SnapshotError("Export folder changed while it was read: " + str(node))
+    return names
+
+
+def _entry_info(node, name):
+    """The identity and kind of one entry, without following a final link."""
+    path, folder = _inside(node, name)
+    return os.stat(path, dir_fd=folder, follow_symlinks=False)
+
+
+def _link_target(node, name):
+    """What the link called ``name`` in the walk's folder points at, exactly as the system writes it."""
+    path, folder = _inside(node, name)
+    return os.readlink(path, dir_fd=folder)
+
+
+def _open_checked(path, folder, flags):
+    """Open a file whose final name is never a link, with the checks of every system.
+
+    The systems that have the no-follow flag refuse a link inside the open itself. Every system also reads the name
+    first and then requires the opened file to be the very file it read, so a link at the name, and a file swapped in
+    between the two reads, are refused as well."""
+    before = os.stat(path, dir_fd=folder, follow_symlinks=False)
+    if _is_link(before):
+        raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+    descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), dir_fd=folder)
+    try:
+        opened = os.fstat(descriptor)
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(path))
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_child(node, name):
+    """Enter the folder called ``name``, so that the walk stays on the folder that was checked."""
+    path, folder = _inside(node, name)
+    if not _FOLDER_FLAG:
+        _folder_identity(path)
+        return Path(path)
+    return os.open(path, os.O_RDONLY | _FOLDER_FLAG | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC, dir_fd=folder)
+
+
+def _close_child(node):
+    """Close the walk's handle on a folder, where the walk holds one."""
+    if isinstance(node, int):
+        os.close(node)
+
+
 def _directory(path):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts:
         raise SnapshotError("Export paths must be explicit and absolute")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    if not _FOLDER_FLAG:
+        node = Path(path.anchor)
+        for part in path.parts[1:]:
+            node = node / part
+            _folder_identity(node)
+        return node
+    # The path's own anchor, so a path on another drive keeps its drive (on Unix the anchor is "/").
+    fd = os.open(path.anchor, os.O_RDONLY | _FOLDER_FLAG | os.O_CLOEXEC)
     try:
         for part in path.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            child = _open_child(fd, part)
             os.close(fd)
             fd = child
         return fd
@@ -85,32 +186,33 @@ def _snapshot_walk(root, *, exclude=()):
     """Collect sorted path/kind/content/mode records without following symlinks.
 
     Exclusions are relative descendant component roots, validated as directories.
-    File descriptors pin the directories and reject replacements with symlinks.
+    File descriptors pin the directories and reject replacements with symlinks. A system without folder descriptors
+    reads each folder by its path and checks that it is the same folder before and after it is listed.
     """
     excludes = {relative(p) for p in exclude}
     records, directories, total, entries = [], [], 0, 0
     root = Path(root)
-    def walk(fd, prefix=""):
+    def walk(node, prefix=""):
         nonlocal total, entries
-        for name in sorted(os.listdir(fd)):
+        for name in _names_in(node):
             entries += 1
             path = relative(prefix + name)
             if entries > MAX_FILES or len(path.split("/")) > 64 or len(path) > 4096:
                 raise SnapshotError("Export exceeds snapshot path bounds")
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            info = _entry_info(node, name)
             if path in excludes:
                 if not stat.S_ISDIR(info.st_mode):
                     raise SnapshotError("Nested component is not a real directory: " + path)
                 continue
             if stat.S_ISDIR(info.st_mode):
                 directories.append(path)
-                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                child = _open_child(node, name)
                 try:
                     walk(child, path + "/")
                 finally:
-                    os.close(child)
+                    _close_child(child)
             elif stat.S_ISLNK(info.st_mode):
-                target = os.readlink(name, dir_fd=fd)
+                target = _link_target(node, name)
                 resolved = os.path.normpath(os.path.join(os.path.dirname(path), target))
                 if not target or os.path.isabs(target) or resolved == ".." or resolved.startswith("../"):
                     raise SnapshotError("Symlink escapes component: " + path)
@@ -118,7 +220,12 @@ def _snapshot_walk(root, *, exclude=()):
                     raise SnapshotError("Symlink crosses nested ownership: " + path)
                 records.append({"path": path, "kind": "symlink", "target": target})
             elif stat.S_ISREG(info.st_mode):
-                file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
+                file_path, folder = _inside(node, name)
+                # The bytes must be the file's own: Windows' C runtime translates line breaks on a descriptor opened
+                # without its binary flag, so a file with other line endings would read short and be refused below.
+                file = _open_checked(file_path, folder,
+                                     os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+                                     | getattr(os, "O_BINARY", 0))
                 try:
                     before = os.fstat(file)
                     if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE:
@@ -145,7 +252,7 @@ def _snapshot_walk(root, *, exclude=()):
     try:
         walk(fd)
     finally:
-        os.close(fd)
+        _close_child(fd)
     return sorted(records, key=lambda r: r["path"]), sorted(directories)
 
 
@@ -163,7 +270,7 @@ def component_observations(root, component, components):
     # A descendant may have intervening path components; all must be real directories.
     for child in descendants:
         fd = _directory(Path(root) / dest / child)
-        os.close(fd)
+        _close_child(fd)
     return _snapshot_walk(Path(root) / dest, exclude=descendants)
 
 
@@ -180,13 +287,14 @@ def validate_export(root):
     root = Path(root)
     directory = _directory(root)
     try:
-        fd = os.open("SOURCE-MANIFEST.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        path, folder = _inside(directory, "SOURCE-MANIFEST.json")
+        fd = _open_checked(path, folder, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 raise SnapshotError("SOURCE-MANIFEST.json must be a regular file")
             raw = handle.read(MAX_MANIFEST + 1)
     finally:
-        os.close(directory)
+        _close_child(directory)
     if len(raw) > MAX_MANIFEST:
         raise SnapshotError("Source manifest exceeds its bound")
     manifest = validate_manifest(json.loads(raw, object_pairs_hook=unique_object))

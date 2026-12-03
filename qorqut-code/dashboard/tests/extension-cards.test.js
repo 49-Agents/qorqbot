@@ -168,14 +168,13 @@ test('with no contract extension the Connections panel draws exactly as before',
   catch { t.skip('the version before is not available here'); return; }
   const today = [
     {id: 'openrouter', kind: 'extension', clients: ['claude-code', 'codex'], status: 'not_set_up'},
-    {id: 'treg', kind: 'extension', clients: ['claude-code', 'codex'], status: 'connected'},
     {id: 'whatsapp', kind: 'extension', clients: ['claude-code', 'codex'], status: 'not_installed'},
   ];
   for (const options of [{}, {rows: true}, {rows: true, compact: true}]) {
     const [now, then] = [read('js/connectors.js'), before].map(source => drawPanel(source, today, options));
     await new Promise(resolve => setImmediate(resolve));
     const list = root => root.querySelector('[data-cx-list]').innerHTML;
-    assert.ok(list(now).includes('data-cx-card="treg"') || list(now).includes('data-cx-id="treg"'), 'today\'s cards are drawn');
+    assert.ok(list(now).includes('data-cx-card="openrouter"') || list(now).includes('data-cx-id="openrouter"'), 'today\'s cards are drawn');
     assert.equal(list(now), list(then));
     assert.equal(now.innerHTML, then.innerHTML);
     assert.equal(now.className, then.className);

@@ -9,6 +9,7 @@ import re
 from qorqut import file_identity
 from qorqut.private_files import read_private_file
 from qorqut_agentic.store import Store, _verify_layout
+from qorqut_system import private_files
 from qorqut_agentic.changes import package_ids_of
 from . import managed_binding, managed_feed, managed_files, managed_git, managed_intent, managed_journal, managed_verified
 from . import layout_git
@@ -69,12 +70,12 @@ def _check_identities(paths, record, intent, journal):
     rootfd = layout_files._open_root(paths.agentic_root)
     try:
         gitdir, _ = layout_files._head_identity(rootfd)
-        root = os.fstat(rootfd)
+        root = private_files.stat_folder(rootfd)
         if not copied and (not file_identity.matches(journal['gitdir'], gitdir, root.st_dev)
                 or not file_identity.matches(journal['root'], layout_files._identity(root), file_identity.fd_parent_volume(rootfd))):
             raise _conflict('Managed Git or authored root identity changed')
     finally:
-        os.close(rootfd)
+        rootfd.close()
 
 
 def _check_ancestor(paths, commit):

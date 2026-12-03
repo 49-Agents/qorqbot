@@ -1,9 +1,10 @@
 """Extensions the owner sets up for their agents: what each one is and whether it is ready.
 
-Each entry is a Qorqbot extension (OpenRouter, treg, WhatsApp, Google), set up through that extension. Extensions that follow
-the contract follow them, one entry each of kind ``contract`` (``qorqut.extension_connections``). Its tools reach the agents through
+Each entry is a Qorqbot extension written into this screen by hand (OpenRouter, WhatsApp, Google, Slack), set up
+through that extension. Extensions that follow the contract follow them, one entry each of kind ``contract``
+(``qorqut.extension_connections``); treg is one of those, drawn from its manifest. Its tools reach the agents through
 Qorqbot, so they work for every agent client. The core never contacts these services and keeps no copy of their data; an
-extension makes its own requests (treg's are described in ``qorqut_treg``, OpenRouter's in ``qorqut_openrouter``).
+extension makes its own requests (OpenRouter's are described in ``qorqut_openrouter``).
 
 Connectors of the owner's Claude account are not listed or set up here. An agent running in Claude Code still receives
 whatever that account has connected, and ``qorqut.connector_gate`` keeps such a call from changing anything before the
@@ -14,15 +15,28 @@ import os
 from pathlib import Path
 import shutil
 
+from qorqut_system import platform as _platform
+from qorqut_system import programs
+
 # Standard locations a GUI-launched service may be missing from PATH; Node itself must be findable by npx's shebang.
 SYSTEM_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 CATALOG = (
     {"id": "openrouter", "kind": "extension", "clients": ["claude-code", "codex"]},
-    {"id": "treg", "kind": "extension", "clients": ["claude-code", "codex"]},
     {"id": "whatsapp", "kind": "extension", "clients": ["claude-code", "codex"]},
     {"id": "google", "kind": "extension", "clients": ["claude-code", "codex"]},
+    {"id": "slack", "kind": "extension", "clients": ["claude-code", "codex"]},
 )
 HAND_WRITTEN = frozenset(entry["id"] for entry in CATALOG)
+
+
+def _system_folders():
+    """The folders a client on this system is found in when the owner's own PATH names none of them.
+
+    Windows answers from the machine's own registry and program folders, by the layer's reading of them, and keeps the
+    answer to this system's spelling; the other systems keep the list they had."""
+    if _platform.family() == "windows":
+        return [path for path in programs.system_path().split(os.pathsep) if path]
+    return list(SYSTEM_PATH)
 
 
 def _probe_environment(environ=None):
@@ -40,12 +54,14 @@ def _probe_environment(environ=None):
         elif isinstance(value, str):
             base[key] = value
     if not shutil.which("claude", path=base.get("PATH")):
-        base["PATH"] = ":".join([base.get("PATH", ""), *SYSTEM_PATH, str(Path(base.get("HOME", "/")) / ".local/bin")])
+        base["PATH"] = os.pathsep.join([base.get("PATH", ""), *_system_folders(),
+                                        str(Path(base.get("HOME", "/")) / ".local/bin")])
     return base
 
 
-# Extensions the owner turns on by saving a key; each reports its own ``status()``.
-KEYED = frozenset({"openrouter", "treg"})
+# Extensions written into this screen by hand that the owner turns on by saving a key; each reports its own
+# ``status()``. A contract extension's key is set up through its own card and its set-up handler.
+KEYED = frozenset({"openrouter"})
 
 
 def _keyed_status(runtime, identity) -> dict:
@@ -91,15 +107,29 @@ def _google_status(runtime) -> dict:
     return result
 
 
-def host_platform(proc_version="/proc/version") -> str:
-    """"darwin", "wsl" (Windows through WSL2) or "linux"."""
-    if os.uname().sysname == "Darwin":
-        return "darwin"
+def _slack_status(runtime) -> dict:
+    """The Slack extension's own set-up state (``qorqut_slack.setup``): not_set_up, connected or needs_attention, with the
+    workspace and user once connected. ``not_installed`` when the extension is not selected. Reads local files only; no
+    token is ever part of what comes back."""
+    selected = getattr(getattr(runtime, "selection", None), "extensions", ())
+    extension = next((item for item in selected if item.id == "slack"), None)
+    setup = getattr(extension, "setup", None)
+    if setup is None:
+        return {"status": "not_installed"}
     try:
-        with open(proc_version) as source:
-            return "wsl" if "microsoft" in source.read().lower() else "linux"
-    except OSError:
-        return "linux"
+        view = setup.status()
+    except Exception:  # noqa: BLE001 - one unreadable card never hides the others
+        return {"status": "needs_attention"}
+    state = view.get("state")
+    result = {"status": state if state in ("not_set_up", "connected", "needs_attention") else "needs_attention"}
+    if result["status"] == "connected":
+        result.update({key: view[key] for key in ("workspace", "user") if isinstance(view.get(key), str)})
+    return result
+
+
+def host_platform(proc_version=_platform.KERNEL_RELEASE) -> str:
+    """"darwin", "wsl" (Windows through WSL2) or "linux"."""
+    return _platform.host_kind(proc_version)
 
 
 def _contract_items(runtime) -> tuple[list, set]:
@@ -133,6 +163,8 @@ def view(runtime, *, environ=None) -> dict:
             item.update(_keyed_status(runtime, entry["id"]))
         elif entry["id"] == "google":
             item.update(_google_status(runtime))
+        elif entry["id"] == "slack":
+            item.update(_slack_status(runtime))
         else:
             item.update(_whatsapp_status(runtime))
         items.append(item)

@@ -8,6 +8,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from qorqut.experience.tool_calls import SETUP_TOOL
 from qorqut_operations.contracts import new_id
 from qorqut.transcript_provenance import is_compaction
 
@@ -119,8 +120,20 @@ def _rel(p, project):
         return p[len(project.root) + 1:]
     return p
 
+def _setup_arg(inp):
+    """The input of the set-up tool with ``values`` replaced by the field ids it names, or by ``not shown``: a value
+    handed in for an extension's set-up never reaches the Learning Applier's digest."""
+    if not isinstance(inp, dict):
+        return "not shown"
+    if "values" in inp:
+        values = inp["values"]
+        inp = {**inp, "values": sorted(values) if isinstance(values, dict) else "not shown"}
+    return clip(json.dumps(inp, ensure_ascii=False, sort_keys=True), JSON_ARG_MAX)
+
 def arg_digest(name, inp, project):
     """One short string describing what the tool was asked to do (SPEC.md "Core")."""
+    if isinstance(name, str) and re.split(r"__|\.", name)[-1] == SETUP_TOOL:
+        return _setup_arg(inp)
     inp = inp if isinstance(inp, dict) else {}
     if name == "Bash":
         return clip(inp.get("command") or "", BASH_CMD_MAX)

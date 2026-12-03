@@ -1,7 +1,7 @@
 """What the Connections card of a contract extension reads and sends: the one place for its shapes.
 
 The card is drawn by Qorqbot from the manifest and the status (EXTENSION-CONTRACT.md section 10, rule 13). Today's
-hand-written cards (WhatsApp, treg, OpenRouter) keep their own entries in ``qorqut.connectors``; a contract extension adds
+hand-written cards (WhatsApp, OpenRouter) keep their own entries in ``qorqut.connectors``; a contract extension adds
 one entry of ``kind`` ``contract`` after them:
 
     {"id": "keyed", "kind": "contract", "name": "Keyed", "summary": "...", "version": "1.0.0",

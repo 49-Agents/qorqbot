@@ -16,13 +16,13 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-import tempfile
 import threading
 import time
 import re
 import weakref
 
 from qorqut_operations.contracts import DomainError, utc_now
+from qorqut_system import private_files
 from .assembly import Assembly
 from .inventory import CompiledTarget, IDENTITY_DDL, IDENTITY_TABLE, compile_target, describe, differences, read_objects
 from .relocation import RelocationGuard, permitted
@@ -546,7 +546,7 @@ class Database:
         finally:
             connection.close()
         if created:
-            self.path.chmod(0o600)
+            private_files.set_private(self.path)
         return self
 
     def columns(self, table: str) -> frozenset[str]:
@@ -847,7 +847,7 @@ class Database:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.exists():
             raise DomainError("backup_exists", "Snapshot destination already exists")
-        fd, name = tempfile.mkstemp(prefix=".snapshot-", suffix=".sqlite3", dir=destination.parent)
+        fd, name = private_files.make_temporary_file(destination.parent, prefix=".snapshot-", suffix=".sqlite3")
         os.close(fd)
         temporary = Path(name)
         target = sqlite3.connect(temporary)
@@ -861,15 +861,11 @@ class Database:
             source.backup(target, pages=128, progress=progress, sleep=0.05)
             target.close()
             metadata = self.validate_snapshot(temporary)
-            with temporary.open("rb") as handle:
+            with temporary.open("rb+") as handle:      # Windows flushes a file through a writable handle, not a read-only one
                 os.fsync(handle.fileno())
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
-            os.link(temporary, destination)
-            directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            private_files.link_entry(temporary.parent, temporary.name, destination.name, follow_symlinks=True)
+            private_files.sync_folder(destination.parent)
             return {"path": str(destination), "checksum": digest, **metadata}
         except FileExistsError as exc:
             raise DomainError("backup_exists", "Snapshot destination already exists") from exc

@@ -61,7 +61,6 @@ const attentionQueue=(()=>{
         const pending = entries(), candidates = [...order.slice(index+1),...order.slice(0,index)];
         const next = candidates.map(key=>pending.find(entry=>entryKey(entry)===key)).find(Boolean) || pending[0];
         if (next) await selectEntry(next,session.host);
-        else if (!signoffsError && !remindersError) toast('All caught up.');
       }
     }
     void refreshSignoffs(false,[session.entry.kind==='reminder'?'reminders':'signoffs']); void refresh();
@@ -314,6 +313,8 @@ const attentionQueue=(()=>{
     }
     notifyCalendar();
     paintSelection();
+    // The first Signoff after a first walkthrough gets the walkthrough's pointer once; onboarding decides whether it is due.
+    if(signoffs.length && typeof onboarding!=='undefined')onboarding.signoffHint();
   }
   async function loadSignoffs(){
     signoffsLoading=true;

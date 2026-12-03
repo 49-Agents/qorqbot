@@ -141,6 +141,13 @@ class OperationAndShape(unittest.TestCase):
 
 
 class Redaction(unittest.TestCase):
+    def test_slack_keys(self):
+        keys = ("xapp-1-A0-made-up-for-tests", "xoxp-made-up-for-tests")
+        found = tc.calls([use("1", "Bash", {"command": "echo " + " ".join(keys)}), result("1", "refused " + keys[0], True)])
+        for key in keys:
+            self.assertNotIn(key, found[0]["arg"])
+            self.assertNotIn(key, found[0]["error"])
+
     def test_google_app_secret_and_one_time_code(self):
         cmd = "open GOCSPX-made-up-for-tests-0001 'http://127.0.0.1:41000/?state=s1&code=made-up-one-time-code&scope=x'"
         arg = tc.calls([use("1", "Bash", {"command": cmd}), result("1", "ok", False)])[0]["arg"]
@@ -283,6 +290,34 @@ class Patterns(unittest.TestCase):
         self.assertEqual(scores, sorted(scores, reverse=True))
         self.assertEqual(len(tc.patterns(sessions, min_occurrences=3, limit=1)), 1)
         self.assertEqual({p["projection"] for p in first}, {"tool", "shape"})
+
+
+class SetUpDigest(unittest.TestCase):
+    """A value handed in for an extension's set-up never reaches a transcript digest: a call shows the action, the
+    extension and the field ids only, whatever the field is called."""
+
+    VALUES = {"key": "key-value-1a2b3c", "token": "token-value-4d5e6f"}
+
+    def assertNamesOnlyFieldIds(self, arg):
+        for text in ("give", "keyed", "key", "token"):
+            self.assertIn(text, arg)
+        for value in self.VALUES.values():
+            self.assertNotIn(value, arg)
+
+    def test_the_claude_tool_call(self):
+        found = tc.calls([use("1", "mcp__qorqut__extensions_setup",
+                              {"action": "give", "extension": "keyed", "values": dict(self.VALUES)})])
+        self.assertNamesOnlyFieldIds(found[0]["arg"])
+
+    def test_the_codex_tool_call(self):
+        def item(arguments):
+            return {"timestamp": "t", "type": "response_item", "payload": {
+                "type": "function_call", "name": "mcp__qorqut__extensions_setup", "arguments": arguments,
+                "call_id": "c1"}}
+        text = json.dumps({"action": "give", "extension": "keyed", "values": dict(self.VALUES)})
+        self.assertNamesOnlyFieldIds(tc.calls([item(text)], provider="codex")[0]["arg"])
+        # An input that is not JSON text at all shows nothing.
+        self.assertEqual(tc.calls([item("key-value-1a2b3c")], provider="codex")[0]["arg"], "not shown")
 
 
 if __name__ == "__main__":

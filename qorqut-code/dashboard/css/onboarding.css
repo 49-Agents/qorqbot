@@ -16,6 +16,8 @@
 .onboarding-private b { color:var(--ok); font-weight:600; }
 .onboarding-card { position:absolute; width:350px; max-width:calc(100vw - 32px); max-height:calc(100dvh - 32px); overflow:auto; padding:24px; pointer-events:auto; color-scheme:dark; background:#171717; color:var(--fg); border:1px solid rgba(255,255,255,.12); border-radius:18px; box-shadow:0 16px 80px rgba(0,0,0,.5); animation:tour-in .16s ease-out; }
 .onboarding-card h2 { margin:17px 0 10px; max-width:290px; font-size:23px; font-weight:500; text-transform:none; color:var(--fg); line-height:1.2; letter-spacing:-.035em; }
+/* The first-Signoff card has no chapter header above its title, so the title starts at the card's top padding. */
+.onboarding-card .onboarding-signoff-title { margin-top:0; }
 .onboarding-card p { margin:0; font-size:13px; line-height:1.65; color:#c0c0c0; }
 .onboarding-card .onboarding-hint { margin-top:13px; font-size:12px; color:#909090; }
 .onboarding-step-head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }

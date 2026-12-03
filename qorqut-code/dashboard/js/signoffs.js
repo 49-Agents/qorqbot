@@ -612,17 +612,20 @@ function sgCreateView(options) {
   // the Signoffs page; chat shows only a one-line row that opens Focus). Without the live view (or for a tab with no usable reference)
   // Chat's own tab chip stands in. The page label and the agent's name come from outside and are set as text. A repaint with the same
   // tab keeps the mounted view; it is closed when the tab changes, the Signoff stops being pending, its row is closed or removed.
+  // The view is drawn as large as the pane has room for, and a button at its top right opens it over the whole window
+  // (signoff-live.js); the card's own view is closed meanwhile, so the tab has one stream, and comes back when that is closed.
   const browserTabUsable = tab => tab?.available === true && typeof tab.agent_id === 'string' && typeof tab.tab_id === 'string';
-  function disposeBrowserTab(host) { host?._sgCard?.dispose(); if (host) host._sgCard = null; }
+  function disposeBrowserTab(host) { host?._sgFull?.close(false); host?._sgCard?.dispose(); if (host) host._sgCard = null; }
   function paintBrowserTab(detail, s) {
     let host = detail.querySelector('.sg-browser-tab');
     if (!sgIsBrowserAction(s) || s.state !== 'pending') { disposeBrowserTab(host); host?.remove(); return; }
+    if (host?._sgFull) { host._sgFit?.refit(); return; }
     const tab = s.tab, available = browserTabUsable(tab);
     const live = available && typeof agliveMount === 'function';
     const open = available && !live && typeof chatViewTabButton === 'function' && typeof chatViewTabTarget === 'function' && !!chatViewTabTarget(tab);
     const signature = live ? JSON.stringify(['live', tab.agent_id, tab.tab_id]) : open ? JSON.stringify([tab.agent_id, tab.tab_id, tab.label ?? '', tab.agent_label ?? '']) : 'closed';
     if (!host) { host = document.createElement('div'); host.className = 'sg-browser-tab'; detail.querySelector('.sg-preview').after(host); }
-    if (host._sgTab === signature) return;
+    if (host._sgTab === signature) { host._sgFit?.refit(); return; }
     disposeBrowserTab(host);
     host._sgTab = signature;
     if (live) {
@@ -630,9 +633,18 @@ function sgCreateView(options) {
       const dispose = () => { disposed = true; for (const stop of stops.splice(0)) stop(); };
       host._sgCard = {dispose};
       host.replaceChildren();
+      if (typeof sgFitLive === 'function') { host._sgFit = sgFitLive(host, () => sgLiveScroller(host)); stops.push(host._sgFit.stop); }
       // A row that was replaced or removed leaves its host disconnected; the next check (every picture) then closes the stream.
       const current = () => { if (!disposed && !(host.isConnected && host._sgTab === signature && !detail.hidden)) dispose(); return !disposed; };
-      void agliveMount(tab.agent_id, host, {current, onDispose: stop => { if (disposed) stop(); else stops.push(stop); }, tab: tab.tab_id});
+      const expand = typeof sgLiveFull === 'function' ? tabId => {
+        if (host._sgFull) return;
+        disposeBrowserTab(host);
+        const note = document.createElement('p'); note.className = 'sg-notice'; note.textContent = 'This tab is open full screen.'; host.replaceChildren(note);
+        host._sgFull = sgLiveFull({...tab, tab_id: typeof tabId === 'string' && tabId ? tabId : tab.tab_id}, {
+          alive: () => host.isConnected && !detail.hidden,
+          onClose: repaint => { host._sgFull = null; host._sgTab = null; if (repaint && host.isConnected) sgViews.forEach(peer => peer.render()); }});
+      } : null;
+      void agliveMount(tab.agent_id, host, {current, onDispose: stop => { if (disposed) stop(); else stops.push(stop); }, tab: tab.tab_id, expand});
     }
     else if (open) { const card = chatViewTabButton(tab); host.replaceChildren(card.el); host._sgCard = card; }
     else { const note = document.createElement('p'); note.className = 'sg-notice'; note.textContent = 'This tab is no longer open.'; host.replaceChildren(note); }

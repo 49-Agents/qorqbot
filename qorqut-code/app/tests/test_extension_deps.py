@@ -425,7 +425,7 @@ class JudgementTest(DepsCase):
 
     def test_the_markers_of_a_platform_word_are_those_of_the_system_qorqbot_runs_in_there(self):
         from qorqut import connectors
-        for host, word in (("darwin", "mac"), ("linux", "linux"), ("wsl", "linux")):
+        for host, word in (("darwin", "mac"), ("linux", "linux"), ("wsl", "linux"), ("windows", "linux")):
             with mock.patch.object(connectors, "host_platform", lambda: host):
                 self.assertEqual(registry.current_platform(), word, host)
             manifest_word = deps.HOSTS[host]
@@ -446,6 +446,65 @@ class JudgementTest(DepsCase):
         with self.assertRaisesRegex(ValueError, "it needs qorqbot-missing-dist==2, which"):
             builder.build_folder(self.folder(requires=("qorqbot-missing-dist==2",)), "any", self.root / "tinyuse.tar.gz",
                                  [make_wheel(self.wheels)])
+
+    def test_a_wheel_is_built_for_the_platform_its_file_name_names(self):
+        every = ("any", "linux-x86_64", "linux-arm64", "linux-i686", "mac-arm64", "mac-x86_64")
+        table = {
+            "py3-none-any": every,
+            "cp312-cp312-linux_x86_64": ("linux-x86_64",),
+            "cp312-cp312-manylinux1_x86_64": ("linux-x86_64",),
+            "cp312-cp312-manylinux2010_x86_64": ("linux-x86_64",),
+            "cp312-cp312-manylinux2014_x86_64": ("linux-x86_64",),
+            "cp312-cp312-manylinux_2_17_x86_64": ("linux-x86_64",),
+            "cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64": ("linux-x86_64",),
+            "cp312-cp312-musllinux_1_1_x86_64": ("linux-x86_64",),
+            "cp312-cp312-manylinux_2_17_aarch64": ("linux-arm64",),
+            "cp312-cp312-manylinux_2_17_arm64": (),
+            "cp312-cp312-manylinux_2_17_i686": ("linux-i686",),
+            "cp312-cp312-macosx_11_0_arm64": ("mac-arm64",),
+            "cp312-cp312-macosx_10_9_x86_64": ("mac-x86_64",),
+            "cp312-cp312-macosx_10_9_universal2": ("mac-arm64", "mac-x86_64"),
+            "cp312-cp312-macosx_10_9_x86_64.macosx_11_0_arm64": ("mac-arm64", "mac-x86_64"),
+            "cp312-cp312-macosx_10_9_intel": ("mac-x86_64",),
+            "cp312-cp312-macosx_10_9_fat64": ("mac-x86_64",),
+            "cp312-cp312-macosx_10_9_fat32": ("mac-x86_64",),
+            "cp312-cp312-macosx_10_9_universal": ("mac-x86_64",),
+            "cp312-cp312-macosx_11_0_arm64.manylinux_2_17_x86_64": ("linux-x86_64", "mac-arm64"),
+            "cp312-cp312-win_amd64": (),
+            "cp312-cp312-win32": (),
+            "cp312-cp312-manylinux_2_17_x86_64x": (),
+            "cp312-cp312-xmanylinux_2_17_x86_64": (),
+            "cp312-cp312-manylinux_2_x86_64": (),
+            "cp312-cp312-manylinux_x86_64": (),
+            "cp312-cp312-macosx_11_arm64": (),
+            "cp312-cp312-macosx_11_0_arm64e": (),
+            "cp312-cp312-macosx_11_0_aarch64": (),
+            "cp312-cp312-linux_aarch64": ("linux-arm64",),
+        }
+        for tags, fits in table.items():
+            for platform in every:
+                self.assertEqual(deps.built_for(f"x-1.0-{tags}.whl", platform), platform in fits, (tags, platform))
+        # No rule knows a platform word that is neither ``linux`` nor ``mac``: only ``any`` fits there.
+        self.assertTrue(deps.built_for("x-1.0-py3-none-any.whl", "windows-x86_64"))
+        self.assertFalse(deps.built_for("x-1.0-cp312-cp312-win_amd64.whl", "windows-x86_64"))
+
+    def test_the_rule_agrees_with_the_tag_library(self):
+        try:
+            from packaging import tags
+        except ImportError:
+            from pip._vendor.packaging import tags
+        here = extension_index.bundle_platform(registry.current_platform())
+        if not here.startswith(("linux-", "mac-")):
+            self.skipTest(f"This computer is {here}.")
+        for platform, machine in (("mac-arm64", "arm64"), ("mac-x86_64", "x86_64")):
+            given = list(tags.mac_platforms((15, 0), machine))
+            self.assertTrue(given, machine)
+            for tag in given:
+                self.assertTrue(deps.built_for(f"x-1.0-{tag}.whl", platform), (platform, tag))
+                for other in ("linux-x86_64", "linux-arm64"):
+                    self.assertFalse(deps.built_for(f"x-1.0-{tag}.whl", other), (other, tag))
+        for tag in tags.sys_tags():
+            self.assertTrue(deps.built_for(f"x-1.0-{tag.platform}.whl", here), (here, tag.platform))
 
 
 LEAVING = ("C:/Windows/evil.py", "D:evil.py", "mod.py:stream", "//server/share/evil.py")

@@ -15,9 +15,11 @@ import shlex
 ARG_LIMIT = 160
 ERROR_LIMIT = 300
 SIGNATURE_LIMIT = 120
+# The set-up tool of a contract extension: a digest of its input names the field ids only, never a value.
+SETUP_TOOL = "extensions_setup"
 
 _SECRET_PATTERNS = (
-    (re.compile(r"(?i)\b(?:sk-|fmu\d-|ghp_|gho_|xox[baprs]-)[A-Za-z0-9_-]{12,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\b(?:sk-|fmu\d-|ghp_|gho_|xox[baprs]-|xapp-)[A-Za-z0-9_-]{12,}"), "[REDACTED]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9._-]{16,}", re.I), "[REDACTED]"),
     # A Google client secret, and the one-time code in the address Google's consent page returns to (``google_setup finish``).
     (re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{10,}"), "[REDACTED]"),
@@ -144,7 +146,20 @@ def _shape(operation, inp, command):
     return "%s:%s" % (operation, ",".join(keys))
 
 
+def _setup_input(inp):
+    """The input of the set-up tool with ``values`` replaced by the field ids it names, or by ``not shown``: a value
+    handed in for an extension's set-up never reaches a transcript digest."""
+    if not isinstance(inp, dict):
+        return "not shown"
+    if "values" not in inp:
+        return _compact(inp)
+    values = inp["values"]
+    return _compact({**inp, "values": sorted(values) if isinstance(values, dict) else "not shown"})
+
+
 def _digest(tool, operation, inp, command):
+    if re.split(r"__|\.", tool)[-1] == SETUP_TOOL:
+        return _clean(_setup_input(inp), ARG_LIMIT)
     value = None
     if operation == "execute" and command is not None:
         value = command

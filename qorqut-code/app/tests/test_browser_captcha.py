@@ -3,8 +3,8 @@
 Chrome and the solver are stand-ins. What ``captcha.js`` does inside a page is checked on a real Chrome by
 ``scripts/check_browser_captcha.py``; here its answers are scripted."""
 
-import fcntl
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -17,6 +17,7 @@ from qorqut.bootstrap import browser
 from qorqut.browser import captcha, captcha_solver, live, tab_reference
 from qorqut.browser.access import BrowserAccess
 from qorqut.browser.captcha import Frame
+from qorqut_system import locks, private_files
 
 KEY, TOKEN = "test-solver-key", "test-solver-answer"
 AGENT, WORKER, TAB = "4f6c1a2e-8d35-4b97-a1c0-2e9d7f3b5a64", "8fdca155-2f3b-4735-800f-41624c6d26cc", "A1B2C3D4E5F60718293A4B5C6D7E8F90"
@@ -528,7 +529,12 @@ class CommandTest(unittest.TestCase):
         self.assertEqual((set(entry) - {"agent", "captcha", "host", "type", "method", "cost"}, type(entry["seconds"])), ({"at", "seconds"}, float))
         session = browser.session_name(self.workspace, self.target[0], "configured:agent-1")
         self.on_tab.assert_called_once_with(self.target[0], session, True, key=KEY, provider=None)
-        self.assertEqual((self.root / "runtime" / captcha.LOG).stat().st_mode & 0o777, 0o600)
+        log = self.root / "runtime" / captcha.LOG
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(log)))
+        else:
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_a_failure_tells_the_agent_why_and_what_next_and_logs_its_code(self):
         code, out, _ = self.run_command({"captcha": "failed", "type": "recaptcha", "method": "click", "code": "captcha_solver_no_balance",
@@ -554,8 +560,7 @@ class CommandTest(unittest.TestCase):
     def test_it_holds_the_sessions_command_lock_so_no_other_command_of_the_agent_runs_into_it(self):
         directory = self.workspace / "work/browser" / browser.session_name(self.workspace, self.target[0], "configured:agent-1")
         directory.mkdir(parents=True)
-        with (directory / "command.lock").open("a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
+        with (directory / "command.lock").open("a") as held, locks.held(held):
             with self.assertRaises(browser.BrowserError) as raised:
                 self.run_command({"captcha": "solved"})
         self.assertIn("Another browser command is running", str(raised.exception))

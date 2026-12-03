@@ -121,10 +121,10 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
 
 - **Connections** (the tools the agents can use):
   - **Agent browser** is included with Qorqbot. Ordubashy and the permanent workers all use the one Shared browser: they share its website sign-ins and each works in its own tabs. It is prepared automatically when Chrome and the browser tool are available. When it is not ready, Ordubashy sets it up himself with `agent_browser_manage` (`status`, then `ensure` or `repair`) and does not send the owner to Settings for it; the owner is asked only for what needs them, such as installing Google Chrome. Settings also shows readiness and has a Retry setup button that does the same.
-  - It is the default way agents use websites. When a site needs the owner's account (Slack, for example), Ordubashy connects it through the browser with `website_sign_in`: it says which site it is opening and opens the site's sign-in page in the Shared browser. The owner signs in there themselves through that agent's **Browser** tab, so no password passes through an agent, and no agent's browser is paused. Ordubashy asks for a password or code only if the owner cannot use that. Other agents ask Ordubashy to do this.
+  - It is the default way agents use websites. When a site needs the owner's account (Notion, for example), Ordubashy connects it through the browser with `website_sign_in`: it says which site it is opening and opens the site's sign-in page in the Shared browser. The owner signs in there themselves through that agent's **Browser** tab, so no password passes through an agent, and no agent's browser is paused. Ordubashy asks for a password or code only if the owner cannot use that. Other agents ask Ordubashy to do this.
   - Connected sites are listed in **Settings > Connections** under **Websites your agents can use as you**, with **Sign out**. A signed-in agent can act on the site as the owner, and only its instructions make it ask first, so get approval in a Signoff before sending or changing anything through a website.
   - **Extensions** are extra tools that run inside Qorqbot, so they work the same in Claude Code and Codex. They are
-    listed below the websites, each with its status: OpenRouter, treg, WhatsApp and Google.
+    listed below the websites, each with its status: OpenRouter, treg, WhatsApp, Google and Slack.
   - **OpenRouter** turns on voice input: the owner speaks a Chat message instead of typing it. In Chat they press the
     microphone beside Send, or Ctrl+Shift+Space, speak, and press again; the words appear in the message box to check
     before sending, and Escape discards a recording. It uses the owner's own OpenRouter account, which pays OpenRouter
@@ -135,10 +135,12 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
   - **treg** is the recommended toolkit for outside data: one key that reaches thousands of lookup tools (search
     results, keywords and backlinks, companies and contacts, social profiles, web pages). It is a Qorqbot extension, so
     its tools arrive through Qorqbot's own tools and work in Claude Code and Codex alike, for Ordubashy and general
-    workers. The owner creates a key at treg.to, pastes it into the treg card (**Add key**) and pays treg per lookup
-    from a balance there. `treg_search` finds a tool and `treg_tool_get` shows its inputs and price; both are free and
-    need no key. `treg_lookup` runs one lookup without approval, and Qorqbot caps what treg may charge for it ($0.10 by
-    default). treg tools that change something (post, send, buy) are not available through Qorqbot.
+    workers. The owner creates a key at treg.to and pays treg per lookup from a balance there. They type the key on the
+    treg card in Settings, Connections, or give it to Ordubashy, who hands it in with `extensions_setup`; Qorqbot checks
+    it with treg. Until that is done the card says **Not set up** and none of treg's tools reaches an agent.
+    `treg_search` finds a tool and `treg_tool_get` shows its inputs and price; `treg_lookup` runs one lookup without
+    approval, and Qorqbot caps what treg may charge for it (1.00 US dollars by default). treg tools that change
+    something (post, send, buy) are not available through Qorqbot.
   - **WhatsApp** lets Ordubashy read the owner's chats; sending always needs the owner's approval in a Signoff. It is
     linked to the owner's phone like WhatsApp on a second device. When the owner asks for it, Ordubashy runs
     `whatsapp_setup` (`start`, then `status`) and asks the owner to open **Settings > Connections > WhatsApp** and scan
@@ -152,8 +154,11 @@ Environment, Walkthrough and About & privacy; there is a search box at the top.
     with that approval he makes the Google app in the owner's Google account and connects it, and the owner signs in to
     Google themselves in the live browser view, so no Google password passes through an agent. **Settings > Connections**
     shows the connected address and **Disconnect**; it has no Connect button, because set-up is Ordubashy's job.
+  - **Slack** lets Ordubashy read and search the owner's Slack and send as the owner; every send needs approval in a
+    Signoff, and new direct messages and mentions reach Ordubashy. When the owner asks for it, Ordubashy sets it up
+    himself in the agent browser (`slack_setup`); the owner copies and pastes nothing. The card shows its status.
   - Gmail and Google Calendar are used through the Google connection once Ordubashy has set it up; other services such as
-    Google Drive, Notion and Slack are used through the agent browser. Settings does not list or set up connectors from
+    Google Drive and Notion are used through the agent browser. Settings does not list or set up connectors from
     the owner's Claude account. If a Claude Code agent has one anyway, any connector action that changes something is
     blocked by Qorqbot until the owner approves that exact content in a Signoff: tell the owner in Chat, then repeat the
     identical call after approval.

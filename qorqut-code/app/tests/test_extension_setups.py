@@ -20,6 +20,7 @@ from qorqut.extensions import ServiceDeclaration, SetupStart, SetupStatus
 from qorqut.service import stopping
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.quiescence import BoundedWriter
+from qorqut_system import private_files
 
 from test_extension_registry import APPLIER, ORDUBASHY, StoreCase
 
@@ -67,8 +68,11 @@ class KeyedCase(StoreCase):
         return folder
 
     def files_holding(self, value):
-        """Every file holding ``value``, leaving out the extension folders (the example's code names its test token)."""
-        return sorted(str(path.relative_to(self.root)) for path in self.root.rglob("*")
+        """Every file holding ``value``, leaving out the extension folders (the example's code names its test token).
+
+        The names are written with forward slashes on every system, so an expectation does not depend on the folder
+        separator this machine uses."""
+        return sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*")
                       if path.is_file() and not path.is_symlink() and not path.is_relative_to(self.downloaded)
                       and value.encode() in path.read_bytes())
 
@@ -83,6 +87,19 @@ class ExtensionSetupsTest(KeyedCase):
         self.spy = Spy(keyed.KeySetup(self.folder, keyed.FIELDS, keyed.check))
         self.handlers = {"keyed": self.spy}
         self.setups = ExtensionSetups(self.found, self.handlers.get)
+
+    def test_a_start_refuses_a_layer_copy_whose_guide_breaks_the_rules(self):
+        copy = self.layer.root / "plugins" / "keyed" / "instructions" / "set-up.md"
+        self.assertEqual(copy.read_text(), (KEYED / "plugin" / "instructions" / "set-up.md").read_text())
+        copy.write_text("<b>Set up</b>\n")
+        found = self.start()
+        entry = found.get("keyed")
+        self.assertEqual((entry.status, entry.note), (
+            "needs_attention", "Its plugin part in the agentic layer cannot be used: `setup.guide` names the text file "
+            "'instructions/set-up.md', which begins with '<'; a text may not begin with a tag."))
+        with self.assertRaises(DomainError):
+            ExtensionSetups(found, self.handlers.get).start("keyed", OWNER)
+        self.assertEqual(self.spy.calls, [])
 
     def test_listing_asks_no_handler(self):
         self.assertEqual(self.setups.status("keyed").status, "not_set_up")
@@ -107,7 +124,11 @@ class ExtensionSetupsTest(KeyedCase):
         self.assertIn(("keyed", "status", (ORDUBASHY,)), [(c.extension, c.what, c.affected) for c in heard])
         # The token is in the private file only: not in the store, the agentic layer or any other file.
         self.assertEqual(self.files_holding(keyed.TEST_TOKEN), ["instance/private/extensions/keyed/setup.json"])
-        self.assertEqual(stat.S_IMODE(os.stat(self.folder.path / "setup.json").st_mode), 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(self.folder.path / "setup.json")))
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(self.folder.path / "setup.json").st_mode), 0o600)
         self.assertEqual(self.setups.cancel("keyed").status, "ready")
         entry = self.setups.disconnect("keyed")
         self.assertEqual(entry.status, "not_set_up")
@@ -261,30 +282,31 @@ class ConnectionsTest(KeyedCase):
         runtime = SimpleNamespace(selection=SimpleNamespace(extensions=()), database=self.database,
                                   extension_registry=self.start())
         today = connectors.view(runtime)
-        self.assertEqual([item["id"] for item in today["connectors"]], ["openrouter", "treg", "whatsapp", "google"])
+        self.assertEqual([item["id"] for item in today["connectors"]],
+                         ["openrouter", "whatsapp", "google", "slack"])
         self.assertEqual(today, connectors.view(SimpleNamespace(selection=SimpleNamespace(extensions=()))))
         # A folder named like one of today's extensions whose manifest cannot be read leaves today's card.
-        broken = self.downloaded / "treg"
+        broken = self.downloaded / "whatsapp"
         broken.mkdir(parents=True)
         (broken / "extension.yaml").write_text("contract: [\n")
         runtime.extension_registry = self.start()
-        self.assertEqual(runtime.extension_registry.get("treg").status, "needs_attention")
+        self.assertEqual(runtime.extension_registry.get("whatsapp").status, "needs_attention")
         self.assertEqual(connectors.view(runtime), today)
         shutil.rmtree(broken)
         self.place_keyed()
         # A converted extension shows once, by its contract entry.
-        treg = self.place(name="treg")
-        self.manifest(treg, lambda data: data.update(id="treg", name="treg"))
-        skills = treg / "plugin" / "skills"
-        (skills / "network").rename(skills / "treg")
-        skill = skills / "treg" / "SKILL.md"
-        skill.write_text(skill.read_text().replace("qorqut-plugin-network", "qorqut-plugin-treg"))
+        whatsapp = self.place(name="whatsapp")
+        self.manifest(whatsapp, lambda data: data.update(id="whatsapp", name="WhatsApp"))
+        skills = whatsapp / "plugin" / "skills"
+        (skills / "network").rename(skills / "whatsapp")
+        skill = skills / "whatsapp" / "SKILL.md"
+        skill.write_text(skill.read_text().replace("qorqut-plugin-network", "qorqut-plugin-whatsapp"))
         runtime.extension_registry = self.start()
-        self.assertEqual(runtime.extension_registry.get("treg").refused_findings, ())
+        self.assertEqual(runtime.extension_registry.get("whatsapp").refused_findings, ())
         items = connectors.view(runtime)["connectors"]
         self.assertEqual([(item["id"], item["kind"]) for item in items],
-                         [("openrouter", "extension"), ("whatsapp", "extension"), ("google", "extension"), ("keyed", "contract"),
-                          ("treg", "contract")])
+                         [("openrouter", "extension"), ("google", "extension"), ("slack", "extension"),
+                          ("keyed", "contract"), ("whatsapp", "contract")])
 
     def test_actions_are_checked_for_their_shape(self):
         parse = extension_connections.parse_action
@@ -299,6 +321,54 @@ class ConnectionsTest(KeyedCase):
         with self.assertRaises(DomainError) as refusal:
             parse({"action": "accept", "values": {"token": 5, "canary-value": "x"}})
         self.assertNotIn("canary-value", refusal.exception.message)
+
+
+class KeptNewTest(KeyedCase):
+    """A start that records an extension for the first time writes the status its set-up reports for the private folder
+    already there (``ExtensionSetups.kept_new``): ``ready`` with a kept key, ``not_set_up`` without one. The four
+    combinations of a key and the optional settings file are covered; nothing else is read or contacted."""
+
+    def start_with(self, key=None, settings=None):
+        self.place_keyed()
+        folder = PrivateFolder(self.paths.instance_root, "keyed")
+        if key is not None:
+            folder.write("setup.json", json.dumps({"token": key}, sort_keys=True).encode())
+        if settings is not None:
+            folder.write("settings.json", settings)
+        found = self.start()
+        self.assertEqual(found.recorded_now(), ("keyed",))
+        spy = Spy(keyed.KeySetup(folder, keyed.FIELDS, keyed.check))
+        ExtensionSetups(found, {"keyed": spy}.get).kept_new()
+        return found, folder, spy
+
+    def assert_start(self, key, settings):
+        found, folder, spy = self.start_with(key=key, settings=settings)
+        self.assertEqual(found.get("keyed").status, "ready" if key else "not_set_up")
+        if key:
+            self.assertEqual(found.on_for(ORDUBASHY), ("keyed",))
+        self.assertEqual(spy.calls, ["status"])            # only the private folder is read: no service is asked
+        if settings is not None:
+            self.assertEqual(folder.read("settings.json"), settings)
+
+    def test_a_kept_key_is_ready_without_the_optional_settings_file(self):
+        self.assert_start(keyed.TEST_TOKEN, None)
+
+    def test_a_kept_key_is_ready_with_an_owners_settings_file(self):
+        self.assert_start(keyed.TEST_TOKEN, b'{"lookup_ceiling_usd": 0.25}')
+
+    def test_no_key_is_not_set_up_without_the_optional_settings_file(self):
+        self.assert_start(None, None)
+
+    def test_no_key_is_not_set_up_with_an_owners_settings_file(self):
+        self.assert_start(None, b'{"lookup_ceiling_usd": 0.25}')
+
+    def test_a_later_start_does_nothing_more(self):
+        found, folder, spy = self.start_with(key=keyed.TEST_TOKEN)
+        found.sync(self.database, self.layer)
+        self.assertEqual(found.recorded_now(), ())
+        ExtensionSetups(found, {"keyed": spy}.get).kept_new()
+        self.assertEqual(spy.calls, ["status"])
+        self.assertEqual(found.get("keyed").status, "ready")
 
 
 class FreshModuleCase(KeyedCase):

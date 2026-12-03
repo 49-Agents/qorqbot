@@ -12,3 +12,7 @@
 .ao-empty, .ao-foot { margin: 0; font-size: 12px; line-height: 1.5; color: var(--fg-2); }
 .ao-foot { color: var(--fg-3); }
 @media (max-width: 1100px) { .ao-fields { justify-content: flex-start; } }
+/* The Context filing row (js/context-filing.js) continues the agents' list: the list stays open at its end, and the row's model field is wider. */
+.settingspane .ao-list.ao-open-end > :last-child { border-bottom: 0; }
+.ao-field.cf-model { width: 258px; } /* the agents' model and effort columns with the gap between them, so Client and Model line up with theirs */
+.cf-row .ao-note.cf-help { color: var(--fg-2); }

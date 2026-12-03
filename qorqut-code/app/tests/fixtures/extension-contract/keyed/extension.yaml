@@ -15,6 +15,7 @@ setup:
     - id: token
       label: Token
       secret: true
+  guide: instructions/set-up.md
 agents:
   allowed: [ordubashy, global-worker]
   on_after_setup: [ordubashy]

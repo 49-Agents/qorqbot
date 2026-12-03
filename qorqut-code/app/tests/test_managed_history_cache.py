@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import types
 import unittest
@@ -22,6 +23,7 @@ from qorqut.agentic import managed_feed, managed_journal, managed_verified
 from qorqut.agentic.layout_intent import _conflict
 from qorqut.agentic.support import canonical, digest
 from qorqut.agentic.upgrade import history_directory, history_snapshot
+from qorqut_system import private_files
 from qorqut_operations.contracts import DomainError
 
 INSTANCE = 'inst_' + '1' * 32
@@ -57,11 +59,11 @@ class Chain(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.base)
         self.paths = types.SimpleNamespace(instance_root=self.base / 'instance', agentic_root=self.base / 'agentic',
                                            agentic_runtime=self.base / 'runtime' / 'agentic', runtime=self.base / 'runtime')
+        private_files.make_private_directory(self.paths.runtime, parents=True)
         for directory in (self.paths.agentic_root, self.paths.agentic_runtime):
-            directory.mkdir(parents=True)
+            directory.mkdir(parents=True, exist_ok=True)
         self.history = history_directory(self.paths)
-        self.history.mkdir(parents=True, mode=0o700)
-        os.chmod(self.history, 0o700)
+        private_files.make_private_directory(self.history, parents=True)
         common = {'instance_id': INSTANCE, 'root': str(self.paths.agentic_root), 'state': str(self.paths.agentic_runtime),
                   'initial_commit': 'c' * 40, 'selected_extensions': []}
         self.records, self.raws = [], []
@@ -100,7 +102,7 @@ class Chain(unittest.TestCase):
 
     def write(self, path, data):
         path.write_bytes(data)
-        os.chmod(path, 0o600)
+        private_files.set_private(path, mode=0o600)       # the proof reader accepts a private file on every system
 
     def journal(self, metadata, changes):
         value = {'schema_version': 1, 'phase': 'complete', 'plan_digest': metadata['plan_digest'],
@@ -142,8 +144,9 @@ class RememberedProofTests(Chain):
         self.assertEqual(self.verify(), set(self.digests))
         self.assertEqual(self.full.call_count, 2)
         self.assertEqual(len(managed_verified.load(self.paths)), 2)
-        self.assertEqual(oct(os.stat(self.cache_file()).st_mode & 0o777), '0o600')
-        self.assertEqual(oct(os.stat(self.cache_file().parent).st_mode & 0o777), '0o700')
+        if sys.platform != 'win32':      # a Windows file and folder say private in their access list, not in a mode
+            self.assertEqual(oct(os.stat(self.cache_file()).st_mode & 0o777), '0o600')
+            self.assertEqual(oct(os.stat(self.cache_file().parent).st_mode & 0o777), '0o700')
 
     def test_repeat_check_skips_rederivation_but_repeats_every_current_state_check(self):
         self.verify()
@@ -233,7 +236,11 @@ class RememberedProofTests(Chain):
             self.full.reset_mock()
             self.verify()
             self.assertEqual(self.full.call_count, 2)
-        os.chmod(self.cache_file(), 0o644)
+        if sys.platform == "win32":
+            from windows_access import let_everyone_read
+            let_everyone_read(self.cache_file())        # what a mode of 0644 means there
+        else:
+            os.chmod(self.cache_file(), 0o644)
         self.full.reset_mock()
         self.verify()
         self.assertEqual(self.full.call_count, 2)
@@ -262,7 +269,7 @@ class RememberedProofTests(Chain):
         self.assertRegex(managed_verified.code_identity(), r'\A[0-9a-f]{64}\Z')
 
     def test_cache_write_failure_does_not_fail_the_check(self):
-        with mock.patch.object(managed_verified.tempfile, 'mkstemp', side_effect=OSError('disk full')):
+        with mock.patch.object(private_files, 'make_temporary_file', side_effect=OSError('disk full')):
             self.assertEqual(self.verify(), set(self.digests))
         self.assertEqual(managed_verified.load(self.paths), {})
 

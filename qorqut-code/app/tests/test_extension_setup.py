@@ -15,10 +15,13 @@ from qorqut.extension_private import PrivateFolder
 from qorqut.extension_setup import CHECK_FAILED, SET_UP_AGAIN, SETUP_FILE, KeySetup
 from qorqut.extensions import Extension, SetupStart, SetupStatus
 from qorqut_operations.contracts import DomainError
+from qorqut_system import private_files
+
+import windows_access
 
 # Today's extensions are bundled source beside the host; they are not installed in the test environment.
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
-for name in ("whatsapp", "treg", "openrouter"):
+for name in ("whatsapp", "openrouter"):
     sys.path.insert(0, str(EXTENSIONS / name))
 
 TOKEN = "canary-token-5b1e0d"
@@ -52,9 +55,8 @@ class SetupTypesTest(unittest.TestCase):
 
     def test_todays_extensions_have_no_handler(self):
         from qorqut_openrouter.extension import create as openrouter
-        from qorqut_treg.extension import create as treg
         from qorqut_whatsapp.extension import create as whatsapp
-        for factory in (whatsapp, treg, openrouter):
+        for factory in (whatsapp, openrouter):
             extension = factory()
             self.assertIsNone(extension.setup_handler(), extension.id)
         self.assertIsNone(whatsapp().setup)       # WhatsApp's own attribute keeps its name and meaning
@@ -89,9 +91,16 @@ class KeySetupTest(unittest.TestCase):
         self.assertNoToken(status)
         self.assertEqual(self.checked, [VALUES])
         path = self.folder.path / SETUP_FILE
-        self.assertEqual(mode(path), 0o600)
+        if os.name == "nt":
+            # Windows keeps no modes: 0600 is the protected access list that names this user alone.
+            self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)))
+        else:
+            self.assertEqual(mode(path), 0o600)
         for directory in (self.root / "private", self.root / "private" / "extensions", self.folder.path):
-            self.assertEqual(mode(directory), 0o700)
+            if os.name == "nt":
+                self.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(directory)))
+            else:
+                self.assertEqual(mode(directory), 0o700)
         self.assertEqual(json.loads(path.read_bytes()), VALUES)
         self.assertEqual(os.listdir(self.folder.path), [SETUP_FILE])
         self.assertEqual(self.setup.values(), VALUES)
@@ -161,7 +170,10 @@ class KeySetupTest(unittest.TestCase):
 
     def test_status_and_values_agree_on_a_file_that_is_not_private(self):
         self.setup.accept(VALUES)
-        os.chmod(self.folder.path / SETUP_FILE, 0o644)
+        if os.name == "nt":
+            windows_access.let_everyone_read(self.folder.path / SETUP_FILE)     # what 0644 means here
+        else:
+            os.chmod(self.folder.path / SETUP_FILE, 0o644)
         self.assertSetUpAgain()
 
     def test_status_and_values_agree_on_a_symbolic_link(self):

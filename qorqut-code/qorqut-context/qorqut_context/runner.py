@@ -12,10 +12,12 @@ import re
 import select
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 from typing import Protocol
+
+from qorqut_system import private_files as _private_files
+from qorqut_system import processes as _processes
 
 from .engine import atomic_write
 from .schema import ContextError, digest, encode
@@ -132,9 +134,10 @@ class PrivateLog:
     def __init__(self, directory, limit):
         self.directory, self.limit, self.written = Path(directory), limit, 0
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.directory.chmod(0o700)
+        _private_files.set_private(self.directory, mode=0o700)
         self.path = self.directory / "protocol.jsonl"
-        self.handle = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+        self.handle = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                        | getattr(os, "O_BINARY", 0), 0o600), "wb")
 
     def write(self, value):
         data = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode() + b"\n"
@@ -149,9 +152,36 @@ class PrivateLog:
         self.handle.close()
 
 
+def launch_overrides(environment=None, arguments=()):
+    """The validated launch overrides of a runner: ``environment`` maps a variable to its value, or to ``None`` to leave it out
+    of the client's environment (a host starts the client as the owner's own command line would); ``arguments`` go right after
+    the executable, before the runner's own. Neither can name the model, the tools or anything else of the turn."""
+    environment = dict(environment or {})
+    if not all(isinstance(key, str) and key and "=" not in key and (value is None or isinstance(value, str))
+               for key, value in environment.items()):
+        raise RunnerError("Runner environment overrides are names with text or null values")
+    arguments = tuple(arguments or ())
+    if not all(isinstance(item, str) for item in arguments):
+        raise RunnerError("Runner launch arguments are text")
+    return environment, arguments
+
+
+def client_environment(environment, dropped=(), dropped_prefixes=("ACLA_",)):
+    """This process's environment with the overrides applied, without ``dropped`` names and ``dropped_prefixes``."""
+    result = dict(os.environ)
+    for key, value in environment.items():
+        if value is None:
+            result.pop(key, None)
+        else:
+            result[key] = value
+    return {key: value for key, value in result.items()
+            if key not in dropped and not any(key.startswith(prefix) for prefix in dropped_prefixes)}
+
+
 class AppServerRunner:
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, environment=None, arguments=()):
         self.config = config or RunnerConfig()
+        self.environment, self.arguments = launch_overrides(environment, arguments)
 
     def run(self, *, stage, instructions, payload, directory, tools=None,
             output_schema=None, on_identity=None, on_usage=None):
@@ -167,7 +197,7 @@ class AppServerRunner:
         log = PrivateLog(directory, self.config.diagnostic_bytes)
         try:
             # Scratch contains no data, runtime logs, repository, or host instructions.
-            with termination_guard(), tempfile.TemporaryDirectory(prefix="qorqut-context-model-") as scratch:
+            with termination_guard(), _private_files.temporary_folder(prefix="qorqut-context-model-") as scratch:
                 return self._run(stage, instructions, payload, definitions, tools, output_schema,
                                  directory, scratch, log, on_identity, on_usage)
         finally:
@@ -177,15 +207,13 @@ class AppServerRunner:
              directory, scratch, log, on_identity, on_usage):
         config = self.config
         overrides = restricted_config(config)
-        command = [config.executable, "app-server", "--listen", "stdio://"]
+        command = [config.executable, *self.arguments, "app-server", "--listen", "stdio://"]
         for key, value in overrides.items():
             command.extend(("-c", key + "=" + json.dumps(value)))
         # Retain authentication environment; do not copy credentials or inherit an actor identity.
-        environment = {k: v for k, v in os.environ.items()
-                       if k not in ("CODEX_THREAD_ID", "CODEX_TURN_ID") and not k.startswith("ACLA_")}
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, cwd=scratch, env=environment,
-                                   start_new_session=True)
+        environment = client_environment(self.environment, dropped=("CODEX_THREAD_ID", "CODEX_TURN_ID"))
+        process = _processes.start_in_background(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                 stderr=subprocess.PIPE, cwd=scratch, env=environment)
         events = queue.Queue(maxsize=256)
         stopped = threading.Event()
         stderr = bytearray()
@@ -507,7 +535,7 @@ class AppServerRunner:
             # This new process group belongs only to this invocation, including its code host.
             stopped.set()
             try:
-                os.killpg(process.pid, signal.SIGTERM)
+                _processes.terminate_process_group(process.pid)
             except ProcessLookupError:
                 pass
             try:
@@ -515,7 +543,7 @@ class AppServerRunner:
             except subprocess.TimeoutExpired:
                 pass
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                _processes.kill_process_group(process.pid)
             except ProcessLookupError:
                 pass
             process.wait()

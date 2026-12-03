@@ -74,10 +74,10 @@ def _package(factory):
 
 def _package_folder(factory):
     """The folder of this tree that holds the package of ``factory``, or None when no folder of it does; ``ValueError``
-    when more than one does."""
+    when more than one does. A contract extension keeps its package in its ``code/`` part."""
     package = _package(factory)
-    found = [root / folder.name for root in PACKAGE_ROOTS if root.is_dir() for folder in sorted(root.iterdir())
-             if (folder / package).is_dir()]
+    found = [holder for root in PACKAGE_ROOTS if root.is_dir() for folder in sorted(root.iterdir())
+             for holder in (folder, folder / 'code') if (holder / package).is_dir()]
     if len(found) > 1:
         raise ValueError(f'This tree holds the package {package} more than once.')
     return str(found[0]) if found else None

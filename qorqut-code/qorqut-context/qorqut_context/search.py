@@ -1,14 +1,16 @@
 """Revisioned retrieval boundary shared by text and future embedding indexes."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import tempfile
 from typing import Iterable, Protocol
+
+from qorqut_system import private_files
 
 from .schema import ContextError, attributes as normalize_attributes, digest, value_key
 
@@ -88,6 +90,20 @@ def changes_between(before, after) -> IndexChanges:
                         tuple(sorted(set(old) - set(new))))
 
 
+@contextmanager
+def _connection(path):
+    """A connection that is closed when its work ends, committed or rolled back as the ``with`` statement does.
+
+    Windows refuses to replace or remove a file another handle still holds, so a connection to the index is closed
+    before the file is swapped in, not left to the garbage collector to close later."""
+    db = sqlite3.connect(path)
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
 class SQLiteIndex:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -96,7 +112,7 @@ class SQLiteIndex:
         if not self.path.exists():
             return None
         try:
-            with sqlite3.connect(self.path) as db:
+            with _connection(self.path) as db:
                 row = db.execute("SELECT revision FROM state WHERE singleton = 1").fetchone()
                 return row[0] if row else None
         except sqlite3.DatabaseError:
@@ -117,10 +133,10 @@ class SQLiteIndex:
 
     def rebuild(self, revision, records):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix="search-", suffix=".sqlite3", dir=self.path.parent)
+        fd, temporary = private_files.make_temporary_file(self.path.parent, prefix="search-", suffix=".sqlite3")
         os.close(fd)
         try:
-            with sqlite3.connect(temporary) as db:
+            with _connection(temporary) as db:
                 self._schema(db)
                 for record in records:
                     self._insert(db, record)
@@ -130,7 +146,7 @@ class SQLiteIndex:
             Path(temporary).unlink(missing_ok=True)
 
     def apply(self, changes):
-        with sqlite3.connect(self.path) as db:
+        with _connection(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT revision FROM state WHERE singleton=1").fetchone()
             if row is None or row[0] != changes.base_revision:
@@ -160,7 +176,7 @@ class SQLiteIndex:
         tokens = list(dict.fromkeys(re.findall(r"\w+", query, re.UNICODE)))
         if not tokens and query.strip():
             return [], "all"
-        with sqlite3.connect(self.path) as db:
+        with _connection(self.path) as db:
             db.execute("BEGIN")
             row = db.execute("SELECT revision FROM state WHERE singleton=1").fetchone()
             if row is None or row[0] != revision:

@@ -537,6 +537,28 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            if parts == ["root", "context-filing"] and request.method in {"GET", "POST"}:
+                # Which client and model file into the shared Context (``shared_context/filing_settings.py``): the owner's own
+                # setting, never an agent's.
+                if request.headers.get("authorization") is not None:
+                    raise DomainError("forbidden", "The Context filing setting is for the owner's dashboard")
+                context, _ = self.context(actor)
+                with self.runtime.database.read() as uow:
+                    owner = uow.repository("installation").get("service")
+                if context.principal_kind != "human" or not owner or owner["owner_principal_id"] != context.principal_id:
+                    raise DomainError("forbidden", "Only the installation owner can change Context filing")
+                from qorqut.shared_context import filing_settings
+                if request.method == "GET":
+                    data = await anyio.to_thread.run_sync(partial(filing_settings.view, self.runtime))
+                else:
+                    body = await read_json(request, limit=1024)
+                    if not isinstance(body, dict):
+                        raise DomainError("validation_error", "A Context filing change must be an object")
+                    checked_fields(body, {"client", "model"})
+                    data = await anyio.to_thread.run_sync(partial(filing_settings.change, self.runtime, body))
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
             if parts == ["root", "agent-clients"] and request.method in {"GET", "POST"}:
                 if request.headers.get("authorization") is not None:
                     raise DomainError("forbidden", "Agent clients are for the owner's dashboard")
