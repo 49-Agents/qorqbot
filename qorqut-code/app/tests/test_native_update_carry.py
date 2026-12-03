@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -56,6 +57,34 @@ def refresh_manifest(export):
     for component in manifest['components']:
         component['snapshot_sha256'] = component_digest(export, component, manifest['components'])
     path.write_text(json.dumps(manifest, indent=2) + '\n')
+
+
+def instance_files(root):
+    """All instance entries except the two locks the updater must not restore."""
+    root = Path(root)
+    entries = {}
+    for directory, folders, files in os.walk(root, followlinks=False):
+        parent = Path(directory)
+        if parent.relative_to(root).as_posix() == 'operations/.runtime':
+            folders[:] = [name for name in folders if name != 'locks']
+            files = [name for name in files if name != 'instance-lifetime.lock']
+        for name in [*folders, *files]:
+            path = parent / name
+            info = path.lstat()
+            mode = stat.S_IMODE(info.st_mode)
+            if stat.S_ISLNK(info.st_mode):
+                kind = 'link'
+                sha = hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+            elif stat.S_ISREG(info.st_mode):
+                kind = 'file'
+                with path.open('rb') as stream:
+                    sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+            elif stat.S_ISDIR(info.st_mode):
+                kind, sha = 'directory', None
+            else:
+                kind, sha = f'other:{stat.S_IFMT(info.st_mode)}', None
+            entries[path.relative_to(root).as_posix()] = (kind, mode, sha)
+    return entries
 
 
 class ProtocolTests(unittest.TestCase):
@@ -182,6 +211,7 @@ class RealCarryTests(unittest.TestCase):
         carry = load_files()
         carry._backup(self.root, wanted['backup'])
         record = {'phase': 'carrying', 'carry': {'backup': carry.BACKUP, 'paths': wanted['backup']}}
+        before = instance_files(self.paths.instance_root)
         status, lines = self.cli('apply')
         self.assertEqual(status, 0, lines)
         self.assertEqual([item['step'] for item in lines[:-1]], ['database', 'instructions', 'agents', 'verify'])
@@ -191,6 +221,9 @@ class RealCarryTests(unittest.TestCase):
         status, lines = self.cli('plan')
         self.assertEqual((status, lines[-1]['result']), (0, {'needed': False}))
         carry.restore(self.root, record)
+        after = instance_files(self.paths.instance_root)
+        changed = sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+        self.assertEqual(changed, [])
         self.assertEqual((self.paths.agentic_root / MANAGED).read_bytes(), original)
         self.assertEqual(identities, [(path.stat().st_dev, path.stat().st_ino) for path in directories])
         open_installation(self.paths, ())
