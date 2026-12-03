@@ -211,11 +211,15 @@ def recover(root, launcher, carry):
         return
     if record.get('phase') not in {'prepared', 'switched', 'carrying', 'restoring'}:
         raise ValueError('Unrecognized update recovery state; no files were changed')
-    if record.get('phase') == 'carrying':
+    carrying = record.get('phase') == 'carrying'
+    if carrying:
         carry.restore(root, record)
     restore_runtime(root, launcher, record)
     retain_completed(root, launcher)
-    print('Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
+    if carrying:
+        print('The old version and your data are back as they were before the update. Start Qorqbot normally.')
+    else:
+        print('Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
 
 
 STATUS_PAGE = '''<!doctype html>

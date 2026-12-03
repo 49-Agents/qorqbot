@@ -4,7 +4,7 @@ The app update and the record of extension tables: the updater (``tools/distribu
 installed runtime) judges a store without the record exactly as before; a store with the record is opened by the new
 runtime's check with the instance's selection and the record, and a refusal there restores the previous runtime."""
 import base64
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 import hashlib
 import importlib.util
 import io
@@ -525,11 +525,29 @@ class UpdaterTests(StoreCase):
         with self.assertRaises(RuntimeError):
             self.update(CARRY_MODE='restore-failed')
         updater = load_updater(self.root / 'runtime/update.py')
-        with mock.patch.dict(os.environ, self.environment):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
             self.assertEqual(updater.main(['--recover']), 0)
+        self.assertEqual(output.getvalue().strip(), 'The old version and your data are back as they were before the update. '
+                         'Start Qorqbot normally.')
         self.assertEqual(self.carry_log.read_text().splitlines(), ['run new', 'carrying new', 'restore new'])
         self.assertEqual(json.loads((self.root / 'runtime/PAYLOAD.json').read_text())['version'], 'old')
         self.assertEqual((self.root / 'qorqbot').read_text(), 'old launcher\n')
+
+    def test_recover_before_carry_keeps_the_existing_message(self):
+        self.core_store()
+        with self.assertRaises(RuntimeError):
+            self.update(CARRY_MODE='restore-failed')
+        journal = self.root / '.run/update.json'
+        record = json.loads(journal.read_text())
+        record['phase'] = 'switched'
+        journal.write_text(json.dumps(record))
+        updater = load_updater(self.root / 'runtime/update.py')
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment), redirect_stdout(output):
+            self.assertEqual(updater.main(['--recover']), 0)
+        self.assertEqual(output.getvalue().strip(),
+                         'Previous runtime restored. Instance data was unchanged; start Qorqbot normally.')
 
     def test_failed_restore_keeps_carrying_and_refuses_start(self):
         self.core_store()
