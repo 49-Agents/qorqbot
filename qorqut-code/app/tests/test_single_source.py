@@ -1,7 +1,7 @@
 """One record per fact: the Task holds the work, everything else follows it. One test per rule, over the real Task engine
 with Todo boards, Focus, reminders, Tables and the CRM wired to it as the runtime wires them."""
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -34,7 +34,8 @@ from qorqut_operations.tasks.ports import TaskPorts
 
 STAMP = '2026-11-10T12:00:00.000000Z'
 NOW = datetime(2026, 11, 11, 12, tzinfo=timezone.utc)
-LATER = '2026-12-01T09:00:00.000000Z'
+# A snooze must still be ahead when the test runs, so it is two days from now.
+LATER = (datetime.now(timezone.utc) + timedelta(days=2)).strftime('%Y-%m-%dT09:00:00.000000Z')
 
 
 def profile(role):

@@ -8,5 +8,13 @@
     "per": "person",
     "free_until": "2027-01-01"
   },
-  "releases": []
+  "releases": [
+    {
+      "version": "1.7.0",
+      "license": "PolyForm-Noncommercial-1.0.0",
+      "first_public_distribution_date": "2026-12-02",
+      "date_timezone": "America/La_Paz",
+      "commercial_license": "https://qorqbot.com/commercial-license/"
+    }
+  ]
 }
