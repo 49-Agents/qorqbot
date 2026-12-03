@@ -7,8 +7,8 @@ read_for: Creating a Project (`project_create`)
 # Create a project
 
 Use this whenever a piece of work needs its own container, or a subproject would keep an area of
-work together. The owner has given you full freedom here: decide yourself, do not ask first, and
-tell the owner afterwards in one line what you created and where. A project holds the work it owns:
+work together. This is your decision: do not ask the owner first, and tell the owner afterwards in
+one line what you created and where. A project holds the work it owns:
 Tasks, assets, documents, tables, code and the routines that apply to it. Global stays available
 for work that belongs to no project. Read your current profile (`agent_config_get`) for the projects you can reach
 and use one that already fits; never create a second project for the same purpose.
