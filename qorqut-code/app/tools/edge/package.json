@@ -1,0 +1,7 @@
+{
+  "name": "qorqbot-windows-edge",
+  "private": true,
+  "version": "1.0.0",
+  "engines": { "node": ">=22" },
+  "dependencies": { "playwright-core": "1.62.1" }
+}

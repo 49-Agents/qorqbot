@@ -91,6 +91,7 @@ function agbrowserStatus(p, body, message, role = 'status', retry = null, ctx = 
   const button = $('[data-browser-reconnect]', body);
   if (button && retry) button.onclick = retry;
   agbrowserWireMode(p, body);
+  if (typeof agedgeButton === 'function') agedgeButton(p, body, ctx);
 }
 
 // The frame and its size observers are removed before another stream mounts, so
@@ -138,6 +139,7 @@ function agbrowserShow(p, body, surfaces, selected, ctx = null) {
   const reconnect = $('[data-browser-reconnect]', host);
   if (reconnect) reconnect.onclick = () => agbrowserMount(p, true, ctx);
   agbrowserWireMode(p, host);
+  if (typeof agedgeButton === 'function') agedgeButton(p, host, ctx);
   choose(selected);
 }
 
@@ -147,21 +149,44 @@ async function agbrowserMount(p, reconnect = false, ctx = null) {
   if (!body) return;
   if (ctx) ctx.reset();
   p.browserFrameDispose?.();
+  p.browserLiveDispose?.();
   const request = p.browserRequest = (p.browserRequest || 0) + 1;
   const tab = agbrowserTakeTab(p);
   let liveDispose = null;
-  const dispose = () => { p.browserRequest++; p.browserFrameDispose?.(); liveDispose?.(); };
+  const onLiveDispose = fn => { liveDispose = p.browserLiveDispose = fn; };
+  const dispose = () => {
+    p.browserRequest++; p.browserFrameDispose?.(); liveDispose?.();
+    if (p.browserLiveDispose === liveDispose) p.browserLiveDispose = null;
+  };
   if (ctx) ctx.onDispose(dispose); else p.workspaceDispose = dispose;
   const current = () => (ctx ? ctx.current() : agpadActive(p) && p.view === 'browser') && p.browserRequest === request && body.isConnected;
   agbrowserStatus(p, body, 'Loading browser…', 'status', null, ctx);
+  if (!tab && typeof agedgeMount === 'function') {
+    if (!p.edgeMode) {
+      try {
+        const edge = coreData(await api(aglivePath(p.agentId, '/edge')));
+        if (!current()) return;
+        p.windowsEdgeSupported = edge.supported;
+        p.edgeMode = !!(edge.selection || edge.preferred);
+      } catch (_) { /* Shared browser remains available. */ }
+    }
+    if (!current()) return;
+    if (p.edgeMode) {
+      await agedgeMount(p, body, ctx, current, onLiveDispose);
+      return;
+    }
+  }
   let surfaces = null, failed = false;
   try { surfaces = await agbrowserSurfaces(p, reconnect); } catch (error) { failed = true; }
   if (!current()) return;
   // Without a configured viewer, the agent's built-in browser is shown live; when finding out failed, the error is shown, not this.
   // A requested tab (a Chat reference) belongs to that built-in browser, so it is shown live whatever else is configured.
   if ((tab || (!failed && !surfaces?.browsers.length)) && typeof agliveMount === 'function') {
-    agliveMount(p.agentId, body, {current, onDispose: fn => { liveDispose = fn; }, tab,
-      bar: ctx ? '' : agbrowserModeToggle(p, 'browser'), wire: host => agbrowserWireMode(p, host)});
+    agliveMount(p.agentId, body, {current, onDispose: onLiveDispose, tab,
+      bar: ctx ? '' : agbrowserModeToggle(p, 'browser'), wire: host => {
+        agbrowserWireMode(p, host);
+        if (typeof agedgeButton === 'function') agedgeButton(p, host, ctx);
+      }});
     return;
   }
   if (failed) {

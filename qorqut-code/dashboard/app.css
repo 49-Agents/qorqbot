@@ -1,4 +1,7 @@
 
+/* Chromium's PDF reader computes its scroll range at native scale. An ancestor's CSS zoom clips the last page. */
+iframe[data-native-pdf] { zoom:calc(1 / var(--dashboard-text-zoom, 1) / var(--ag-pane-zoom, 1)); }
+
 /* ============================================================ tokens */
 :root {
   --bg: #090909;

@@ -186,7 +186,7 @@ def _connect(port_, tab_id):
 class View:
     """One open stream of one tab. ``next`` is called by the stream's own thread; ``send`` by any request thread."""
 
-    def __init__(self, agent_id, port_, tab_id, *, marks=None, width=None, connect=_connect, clock=time.monotonic):
+    def __init__(self, agent_id, port_, tab_id, *, marks=None, width=None, connect=_connect, clock=time.monotonic, foreground=True):
         self.agent_id, self.tab_id, self.id = agent_id, tab_id, str(uuid.uuid4())
         width = picture_width(width)
         with _lock:     # The slot is taken before the connection is made, so concurrent requests cannot all pass the check.
@@ -208,7 +208,8 @@ class View:
             raise DomainError("browser_not_ready", "This tab could not be opened. It may have been closed.") from error
         self._watching()
         try:
-            self._call("Page.bringToFront")
+            if foreground:
+                self._call("Page.bringToFront")
             self._call("Emulation.setFocusEmulationEnabled", {"enabled": True})     # stays drawn and focused when sent back
             self._call("Page.startScreencast", self._screencast())
         except Closed as error:

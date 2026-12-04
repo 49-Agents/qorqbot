@@ -91,6 +91,8 @@ button { font: inherit; }
 .fv.fv-fill { display: flex; flex-direction: column; box-sizing: border-box; max-width: none; min-height: 100dvh; padding: 12px 14px; }
 .fv.fv-fill .fv-body { display: flex; flex: 1; min-height: 0; }
 .fv.fv-fill .fv-frame { flex: 1; height: auto; min-height: 200px; }
+.fv.fv-fill:has(.fv-pdf) { height: 100dvh; min-height: 0; }
+.fv.fv-fill .fv-pdf { flex: 1; height: auto; min-height: 0; }
 .fv-diff .add { background: var(--add); } .fv-diff .del { background: var(--del); } .fv-diff .hunk { background: var(--hunk); color: var(--link); }
 .fv-diff span { display: block; }
 

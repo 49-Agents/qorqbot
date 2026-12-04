@@ -104,6 +104,14 @@ function sgAttachTable(head, rows) {
 async function sgAttachFileBody(ref, section) {
   const meta = await sgAttachFile('metadata', ref.route.search);
   section.setSubtitle(typeof meta.name === 'string' && meta.name !== ref.label ? meta.name : '');
+  if (meta.preview_kind === 'html') {
+    // The owner viewer handles sandboxing, embedded images, source and truncated files.
+    const frame = sgAttachNode('iframe', 'sg-attachment-html');
+    frame.title = ref.label; frame.referrerPolicy = 'no-referrer';
+    frame.src = '/files/view' + ref.route.search;
+    section.setTall();
+    return [frame];
+  }
   if (meta.preview_kind === 'image') {
     const src = safeImageSrc(ref.href);
     if (!src) return [sgAttachNode('p', 'sg-notice', 'This file cannot be shown here.')];
@@ -115,6 +123,7 @@ async function sgAttachFileBody(ref, section) {
   // A PDF shows in the browser's own viewer, from the route that serves only files whose header says PDF.
   if (meta.preview_kind === 'pdf' && typeof meta.urls?.pdf === 'string' && meta.urls.pdf.startsWith('/api/root/files/pdf?')) {
     const frame = sgAttachNode('iframe', 'sg-attachment-pdf');
+    frame.dataset.nativePdf = '';
     frame.title = ref.label; frame.src = meta.urls.pdf;
     section.setTall?.();
     return [frame];
@@ -221,7 +230,7 @@ function sgAttachPill(ref) {
 // is read now. A read that failed is read again on the next open; one that worked is kept.
 const SG_ATTACH_SHRINK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>';
 function sgAttachCover(ref, kind) {
-  const section = sgAttachNode('section', 'sg-attachment sg-attachment-full');
+  const section = sgAttachNode('section', 'sg sg-attachment sg-attachment-full');
   section.dataset.sgAttachment = ref.href; section.dataset.kind = ref.kind; section.tabIndex = -1;
   section.setAttribute('role', 'dialog'); section.setAttribute('aria-label', `${kind}: ${ref.label}`);
   const head = sgAttachNode('header', 'sg-attachment-head'), names = sgAttachNode('div', 'sg-attachment-names');
@@ -235,7 +244,7 @@ function sgAttachCover(ref, kind) {
   const body = sgAttachNode('div', 'sg-attachment-body');
   body.append(sgAttachNode('p', 'sg-notice', 'Loading…'));
   section.append(head, body);
-  const control = {setSubtitle: text => { subtitle.textContent = text ? `· ${text}` : ''; }, setTall: () => body.classList.add('sg-attachment-body-pdf'),
+  const control = {setSubtitle: text => { subtitle.textContent = text ? `· ${text}` : ''; }, setTall: () => body.classList.add('sg-attachment-body-framed'),
     open: () => sgAttachOpen(ref, control), record: null, section, min, failed: false};
   open.onclick = event => { event.stopPropagation(); void control.open(); };
   const reader = ref.kind === 'file' ? sgAttachFileBody : ref.kind === 'table' ? sgAttachTableBody : sgAttachTaskBody;
@@ -250,34 +259,24 @@ let sgAttachOpenCover = null;
 function sgAttachShow(ref, pill, kind) {
   sgAttachOpenCover?.close(false);
   if (!pill._sgCover || pill._sgCover.failed) pill._sgCover = sgAttachCover(ref, kind);
-  const {section, min} = pill._sgCover, host = pill.closest('.sg-attachments') || pill.parentNode;
-  const pane = () => pill.closest('.agfocus') || pill.closest('.tbody') || document.documentElement;
-  // The pane is measured in screen pixels, but the cover's own lengths are scaled by the CSS zoom it sits under (the page's
-  // text size times the pane's own zoom), so they are divided by that zoom; otherwise the cover sat off to one side and
-  // overflowed at any zoom other than 1.
-  const place = () => {
-    const box = pane().getBoundingClientRect(), zoom = section.currentCSSZoom || 1;
-    const top = Math.max(0, box.top), left = Math.max(0, box.left);
-    Object.assign(section.style, {top: `${top / zoom}px`, left: `${left / zoom}px`,
-      width: `${Math.min(box.width, innerWidth - left) / zoom}px`, height: `${Math.min(box.height, innerHeight - top) / zoom}px`});
-  };
+  const {section, min} = pill._sgCover;
+  const pane = pill.closest('.agfocus') || pill.closest('.tbody');
+  const scrollTop = pane?.scrollTop, scrollLeft = pane?.scrollLeft;
   const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cover.close(true); } };
-  const resize = new ResizeObserver(place);
   // A Signoff that closes or rerenders takes its pill out of the page; the cover goes with it.
   const gone = new MutationObserver(() => { if (!pill.isConnected) cover.close(false); });
   const cover = {close(refocus) {
     if (sgAttachOpenCover !== cover) return;
     sgAttachOpenCover = null;
-    resize.disconnect(); gone.disconnect();
-    removeEventListener('resize', place); section.removeEventListener('keydown', onKey);
+    gone.disconnect(); section.removeEventListener('keydown', onKey);
     section.remove();
+    if (pane?.isConnected) pane.scrollTo(scrollLeft, scrollTop);
     if (refocus && pill.isConnected) pill.focus({preventScroll: true});
   }};
   sgAttachOpenCover = cover;
   min.onclick = event => { event.stopPropagation(); cover.close(true); };
-  host.append(section);
-  place();
-  resize.observe(pane()); addEventListener('resize', place); section.addEventListener('keydown', onKey);
+  (pane || document.body).append(section);
+  section.addEventListener('keydown', onKey);
   gone.observe(document.body, {childList: true, subtree: true});
   section.focus({preventScroll: true});
 }

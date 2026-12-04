@@ -1180,21 +1180,59 @@ class HTTPAPI:
             raise DomainError("forbidden", "Only the installation owner can watch an agent's browser")
         if request.headers.get("sec-fetch-site") not in (None, "same-origin"):      # as the change feed: only this dashboard
             raise DomainError("csrf_required", "The live browser view must originate in this dashboard")
+        edge, binding = None, None
+        if tail[:1] == ["edge"]:
+            from qorqut.browser import setup
+            edge = self.runtime.browser_access.edge
+            if request.method == "POST" and request.headers.get("sec-fetch-site") != "same-origin":
+                raise DomainError("csrf_required", "Use the dashboard to share your Edge tab.")
+            if tail == ["edge"] or tail == ["edge", "tabs"]:
+                if tail == ["edge"] and request.method == "GET":
+                    data = {"supported": edge.supported, "preferred": edge.preferred(agent_id), "browser_wide": agent_id == edge.browser_agent,
+                            "selection": await anyio.to_thread.run_sync(edge.state, agent_id)}
+                elif not edge.supported:
+                    raise DomainError("operation_unavailable", "Use my Edge requires a Qorqbot service running in WSL.")
+                elif tail == ["edge", "tabs"] and request.method == "GET":
+                    data = {"tabs": await anyio.to_thread.run_sync(edge.call, "tabs")}
+                elif tail == ["edge"] and request.method == "POST":
+                    body = await read_json(request, limit=4096)
+                    checked_fields(body, {"action", "expected", "tab"}, {"action", "expected"})
+                    if body["action"] in ("select", "connect"):
+                        _, agents = await anyio.to_thread.run_sync(setup.targets, self.runtime)
+                        if not any(item["agent_id"] == agent_id for item in agents):
+                            raise DomainError("not_found", "Select a registered Global agent.")
+                    state = await anyio.to_thread.run_sync(edge.update, agent_id, body["action"], body["expected"], body.get("tab"))
+                    data = {"selection": state}
+                else:
+                    raise DomainError("not_found", "Unknown Edge control.")
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
+            if len(tail) < 2:
+                raise DomainError("not_found", "Edge session is missing.")
+            binding, tail = tail[1], tail[2:]
         if not tail and request.method == "GET":
             def listing():
-                return {"agent_id": agent_id, "tabs": live.tabs(live.port(self.runtime, agent_id))}
+                tabs = edge.listed(agent_id, binding) if edge else live.tabs(live.port(self.runtime, agent_id))
+                return {"agent_id": agent_id, "tabs": tabs}
             result = response(OperationResult.ok(await anyio.to_thread.run_sync(listing), request_id=request_id))
             result.headers["Cache-Control"] = "private, no-store"
             return result
+        def active_view(identity):
+            view = live.view(agent_id, identity)
+            if getattr(view, "edge_binding", None) != binding:
+                raise DomainError("not_found", "This view belongs to a different browser selection.")
+            return view
+
         if tail == ["input"] and request.method == "POST":
             body = await read_json(request, limit=262144)
             checked_fields(body, {"view", "events", "order"}, {"view", "events"})
-            await anyio.to_thread.run_sync(live.view(agent_id, body["view"]).send, body["events"], body.get("order"))
+            await anyio.to_thread.run_sync(active_view(body["view"]).send, body["events"], body.get("order"))
             return response(OperationResult.ok({}, request_id=request_id))
         if tail == ["received"] and request.method == "POST":
             body = await read_json(request, limit=4096)
             checked_fields(body, {"view", "picture", "width"}, {"view", "picture"})
-            view = live.view(agent_id, body["view"])
+            view = active_view(body["view"])
             if body.get("width") is None:
                 view.confirm(body["picture"])       # only notes a number: no thread to wait for, many times a second
             else:
@@ -1216,7 +1254,10 @@ class HTTPAPI:
             view, refusal = None, None
             with anyio.CancelScope(shield=True):
                 try:
-                    view, port = await anyio.to_thread.run_sync(live.open_view, self.runtime, agent_id, tab, width)
+                    if edge:
+                        view = await anyio.to_thread.run_sync(edge.open_view, agent_id, binding, tab, width)
+                    else:
+                        view, port = await anyio.to_thread.run_sync(live.open_view, self.runtime, agent_id, tab, width)
                 except DomainError as error:
                     refusal = error
             if refusal is not None:
@@ -1226,7 +1267,8 @@ class HTTPAPI:
                 yield event("open", {"view": view.id, "tab": tab})
                 while not STOPPING.is_set() and not await request.is_disconnected():
                     if time.monotonic() - checked_at >= 2:
-                        current = await anyio.to_thread.run_sync(live.tabs, port)
+                        current = (await anyio.to_thread.run_sync(edge.listed, agent_id, binding) if edge
+                                   else await anyio.to_thread.run_sync(live.tabs, port))
                         checked_at = time.monotonic()
                         if current != listed:
                             listed = current

@@ -17,6 +17,7 @@ const appearance = (() => {
     document.documentElement.dataset.theme = light ? 'light' : 'dark';
     document.documentElement.style.colorScheme = light ? 'light' : 'dark';
     document.documentElement.style.zoom = SIZES[prefs.textSize] === 1 ? '' : String(SIZES[prefs.textSize]);
+    document.documentElement.style.setProperty('--dashboard-text-zoom', String(SIZES[prefs.textSize]));
   }
   function set(change) {
     const next = {...read(), ...change};

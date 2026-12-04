@@ -173,10 +173,9 @@ class ServerFirstStartTest(unittest.TestCase):
 
         status, body = self.get(port, "/api/root/agents")
         self.assertEqual(status, 200, f"The owner's agent list did not answer: {body[:200]!r}")
-        data = json.loads(body)
-        named = json.dumps(data)
-        for agent in (AGENT, "learning-applier"):
-            self.assertIn(agent, named, f"The owner's agent list does not name {agent}")
+        agents = {agent["name"]: agent for agent in json.loads(body)["data"]["agents"]}
+        self.assertIn("coordinate_projects", agents[AGENT]["scope"]["global_capabilities"])
+        self.assertNotIn("coordinate_projects", agents["learning-applier"]["scope"]["global_capabilities"])
 
         status, body = self.get(port, "/api/root/agents", {"Origin": "http://refused.invalid"})
         self.assertEqual(status, 403, f"A foreign origin was not refused: {status} {body[:200]!r}")

@@ -7,7 +7,7 @@ function browser({permission = 'default', visible = true, focused = true} = {}) 
   const store = new Map();
   const shown = [];
   global.localStorage = {getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v))};
-  global.document = {documentElement: {dataset: {}, style: {}}, visibilityState: visible ? 'visible' : 'hidden', hasFocus: () => focused};
+  global.document = {documentElement: {dataset: {}, style: {setProperty(key, value) { this[key] = value; }}}, visibilityState: visible ? 'visible' : 'hidden', hasFocus: () => focused};
   global.matchMedia = () => ({matches: false, addEventListener() {}});
   global.window = {focus() {}};
   global.Notification = function (title, options) { shown.push({title, ...options}); this.close = () => {}; };
