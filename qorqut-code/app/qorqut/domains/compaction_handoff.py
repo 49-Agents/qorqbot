@@ -239,7 +239,7 @@ class CompactionHandoff:
                         problems.append(f"{entry['id']} is on_tasks: give parts instead of task_id and next_step.")
                     seen = set()
                     for part in entry.get("parts", ()):
-                        identity = part["task_id"].strip().lower()
+                        identity = part["task_id"].strip()
                         if identity in seen:
                             problems.append(f"{entry['id']} names Task {part['task_id'].strip()} twice.")
                         seen.add(identity)
@@ -290,7 +290,11 @@ class CompactionHandoff:
         filing = {
             "messages": [{"handle": message["handle"], "message_id": message["id"], "at": message["at"],
                           "status": entry["status"], "note": entry["note"], "task": task(entry.get("task_id")),
-                          "next_step": entry.get("next_step", "")} for message, entry in ((m, given[m["handle"]]) for m in answered)],
+                          "next_step": entry.get("next_step", ""),
+                          **({"parts": [{"task": task(part["task_id"]), "part": part["part"],
+                                         "next_step": part.get("next_step", "")} for part in entry["parts"]]}
+                             if entry["status"] == "on_tasks" else {})}
+                         for message, entry in ((m, given[m["handle"]]) for m in answered)],
             "tasks": [{"task": task(item["task_id"]), "note": item["note"], "next_step": item.get("next_step", "")}
                       for item in args.get("tasks", ())],
             "stopped": {"task": task(stopped.get("task_id")), **{key: stopped[key] for key, _ in STOPPED},
@@ -330,7 +334,8 @@ class CompactionHandoff:
                     entry.get("next_step", ""))
             if entry["status"] == "on_tasks":
                 for part in entry.get("parts", ()):
-                    add(part["task_id"], f"Handoff: the owner's message of {when(message['at'])} is on_tasks. {entry['note']}",
+                    add(part["task_id"], f"Handoff: this Task holds a part of the owner's message of {when(message['at'])} "
+                        f"({message['id']}): {part['part']}. {entry['note']}",
                         part.get("next_step", ""))
         for item in args.get("tasks", ()):
             add(item["task_id"], "Handoff: " + item["note"], item.get("next_step", ""))

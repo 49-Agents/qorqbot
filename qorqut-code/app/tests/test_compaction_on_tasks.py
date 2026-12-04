@@ -8,6 +8,56 @@ from test_compaction_handoff import HandoffCase, NAME, STOPPED
 
 
 class CompactionOnTasksTests(HandoffCase):
+    def test_two_parts_write_each_task_and_store_the_handoff(self):
+        message_id = self.say('Pay the creators and fix the car.', 10)
+        self.say('A separate request.', 20)
+        result = self.filed([
+            {'id': 'm1', 'status': 'on_tasks', 'note': 'Both are started.', 'parts': [
+                {'task_id': self.pay, 'part': 'Pay the creators', 'next_step': 'Pay Sanzida'},
+                {'task_id': self.car, 'part': 'Fix the car', 'next_step': 'Call the shop'}]},
+            {'id': 'm2', 'status': 'done', 'note': 'Finished.'},
+        ])
+        self.assertEqual(result['tasks'], [{'task_id': self.pay, 'set': 'note and next step'},
+                                           {'task_id': self.car, 'set': 'note and next step'}])
+        prefix = f"Handoff: this Task holds a part of the owner's message of 2026-11-18 09:10 UTC ({message_id}): "
+        self.assertEqual(self.seen(self.pay), ('Pay Sanzida', [prefix + 'Pay the creators. Both are started.']))
+        self.assertEqual(self.seen(self.car, self.project), ('Call the shop', [prefix + 'Fix the car. Both are started.']))
+        filing = self.rows()[0]['filing_json']
+        entry = filing['messages'][0]
+        self.assertEqual({key: entry[key] for key in ('status', 'note', 'task', 'next_step', 'parts')}, {
+            'status': 'on_tasks', 'note': 'Both are started.', 'task': None, 'next_step': '', 'parts': [
+                {'task': {'id': self.pay, 'project_id': None, 'title': 'Pay creators'},
+                 'part': 'Pay the creators', 'next_step': 'Pay Sanzida'},
+                {'task': {'id': self.car, 'project_id': self.project, 'title': 'Fix the car'},
+                 'part': 'Fix the car', 'next_step': 'Call the shop'}]})
+        self.assertNotIn('parts', filing['messages'][1])
+        self.assertNotIn('Pay the creators and fix the car.', str(filing))
+        self.assertNotIn('Pay the creators and fix the car.', self.seen(self.pay)[1][0])
+
+    def test_a_task_shared_between_messages_gets_one_note_and_the_last_step(self):
+        first = self.say('Pay Liam.', 10)
+        second = self.say('Pay Sanzida.', 20)
+        result = self.filed([
+            {'id': 'm1', 'status': 'on_tasks', 'note': 'First started.', 'parts': [
+                {'task_id': self.pay, 'part': 'Liam', 'next_step': 'Pay Liam'}]},
+            {'id': 'm2', 'status': 'on_tasks', 'note': 'Second started.', 'parts': [
+                {'task_id': self.pay, 'part': 'Sanzida', 'next_step': 'Pay Sanzida'}]},
+        ])
+        self.assertEqual(result['tasks'], [{'task_id': self.pay, 'set': 'note and next step'}])
+        self.assertEqual(self.seen(self.pay), ('Pay Sanzida', [
+            f"Handoff: this Task holds a part of the owner's message of 2026-11-18 09:10 UTC ({first}): Liam. First started.\n"
+            f"Handoff: this Task holds a part of the owner's message of 2026-11-18 09:20 UTC ({second}): Sanzida. Second started."]))
+
+    def test_a_worker_can_file_a_part_on_a_task_it_may_write(self):
+        message_id = self.say('Pay the creators.', 10)
+        entry = {'id': 'm1', 'status': 'on_tasks', 'note': 'Started.', 'parts': [
+            {'task_id': self.pay, 'part': 'Pay the creators', 'next_step': 'Pay Sanzida'}]}
+        result = plain(self.ok(self.file([entry], who=self.worker)))
+        self.assertEqual(result['tasks'], [{'task_id': self.pay, 'set': 'note and next step'}])
+        self.assertEqual(self.seen(self.pay), ('Pay Sanzida', [
+            f"Handoff: this Task holds a part of the owner's message of 2026-11-18 09:10 UTC ({message_id}): "
+            'Pay the creators. Started.']))
+
     def test_invalid_parts_are_refused_without_writing(self):
         self.say('Pay the creators today.', 10)
         part = {'task_id': self.pay, 'part': 'Pay the creators'}
@@ -16,7 +66,7 @@ class CompactionOnTasksTests(HandoffCase):
             ({'parts': []}, 'm1 is on_tasks and names no parts'),
             ({'parts': [part], 'task_id': self.pay}, 'm1 is on_tasks: give parts instead of task_id and next_step'),
             ({'parts': [part], 'next_step': ''}, 'm1 is on_tasks: give parts instead of task_id and next_step'),
-            ({'parts': [part, {**part, 'task_id': self.pay.upper()}]}, f'm1 names Task {self.pay.upper()} twice'),
+            ({'parts': [part, {**part, 'task_id': f' {self.pay} '}]}, f'm1 names Task {self.pay} twice'),
         ]
         for fields, problem in cases:
             with self.subTest(fields=fields):
