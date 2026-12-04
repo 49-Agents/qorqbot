@@ -8,6 +8,30 @@ from test_compaction_handoff import HandoffCase, NAME, STOPPED
 
 
 class CompactionOnTasksTests(HandoffCase):
+    def test_opening_shows_parts_and_the_next_form_carries_only_partly(self):
+        self.say('Pay the creators.\nFix the car too.', 10)
+        self.say('Find a dentist.', 20)
+        self.filed([
+            {'id': 'm1', 'status': 'on_tasks', 'note': 'Both are started.', 'parts': [
+                {'task_id': self.pay, 'part': 'Pay the creators', 'next_step': 'Pay Sanzida'},
+                {'task_id': self.car, 'part': 'Fix the car'}]},
+            {'id': 'm2', 'status': 'partly', 'note': 'Still looking.', 'task_id': self.pay},
+        ])
+        opening = self.open()
+        self.assertIn('[2026-11-18 09:10 UTC, chat] Pay the creators.\nFix the car too.\n'
+                      '    ON TASKS: Both are started.\n'
+                      f'      - Pay the creators Read: Task "Pay creators" ({self.pay}). Next step: Pay Sanzida\n'
+                      f'      - Fix the car Read: Task "Fix the car" ({self.car}).', opening)
+        self.assertNotIn('NO STATUS', opening)
+        listed = self.form()
+        self.assertEqual([(item['id'], item['text']) for item in listed], [('m1', 'Find a dentist.')])
+        self.assertEqual(listed[0]['open']['status'], 'partly')
+        self.assertEqual(listed[0]['open']['note'], 'Still looking.')
+        with self.db.transaction() as uow:
+            _, request = self.tool.ask(self.ctx(self.lead), uow)
+        self.assertIn('Find a dentist.\n    your last handoff: partly. Still looking.', request)
+        self.assertNotIn('Fix the car too.', request)
+
     def test_two_parts_write_each_task_and_store_the_handoff(self):
         message_id = self.say('Pay the creators and fix the car.', 10)
         self.say('A separate request.', 20)

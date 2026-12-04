@@ -528,7 +528,12 @@ class CompactionHandoff:
         elif cap and len(text) > MESSAGE_CAP:
             text = text[:MESSAGE_CAP] + f" …[cut: read all of it with owner_input_get {message['id']}]"
         lines = [f"[{when(message['at'])}, {where(message)}] {text}"]
-        if entry:
+        if entry and entry["status"] == "on_tasks":
+            lines.append(f"    ON TASKS: {entry['note']}")
+            for part in entry.get("parts", ()):
+                lines.append(f"      - {part['part']} Read: Task {named(part['task'])}."
+                             + (f" Next step: {part['next_step']}" if part["next_step"] else ""))
+        elif entry:
             lines.append(f"    {entry['status'].upper()}: {entry['note']}"
                          + (f" Read: Task {named(entry['task'])}." if entry["task"] else "")
                          + (f" Next step: {entry['next_step']}" if entry["next_step"] else ""))
