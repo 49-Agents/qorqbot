@@ -56,9 +56,9 @@ not running is never read, started or woken.
 2. **File.** The agent files any rule the owner stated on how agents work
    (`experience_observation_file`), then calls `compaction_handoff_file` once, from
    memory. The call is refused as a whole, with every reason, if a listed
-   message has no status, or Ordubashy's open one names no Task. Another agent's
-   open message may name none, and a Task the agent may not write on is a reason
-   in that list, not a bare denial.
+   message has no status, or Ordubashy's `partly` or `remaining` message names no
+   Task. Another agent may name none for those statuses, and a Task the agent may
+   not write on is a reason in that list, not a bare denial.
 3. **Stop.** After the filing the controller waits for the turn to end. A turn
    that goes on for two minutes is interrupted.
 4. **Replace.** `SessionOpener.replace` closes the host and starts a fresh
@@ -98,10 +98,16 @@ again. A request is never sent to another conversation.
 takes:
 
 - `messages`: one entry per listed message with `status` (`done`, `partly`,
-  `remaining`), a `note`, and for an open one the `task_id` that holds it and an
-  optional `next_step`. Ordubashy must name the Task. Any other agent leaves
-  `task_id` out when no Task holds the work; the opening then shows the status
-  and note without a Task to read.
+  `remaining` or `on_tasks`) and a `note` on what was done so far. Use `on_tasks`
+  once every part still open is held by an open Task: give `parts` (one to eight
+  entries, each with `task_id`, `part` saying what it holds, and optional
+  `next_step`) instead of `task_id` and `next_step` on the message. Each Task
+  must be open, unarchived and writable by the filer. Use `partly` or `remaining`
+  for a message the agent must come back to itself: a part with no Task yet, or
+  an answer still owed to the owner. For those statuses, give the `task_id` that
+  holds the work and an optional `next_step`. Ordubashy must name the Task. Any
+  other agent leaves `task_id` out when no Task holds the work; the opening then
+  shows the status and note without a Task to read.
 - `tasks`: notes for Tasks that no owner message is tied to.
 - `stopped`: the step in progress, the last action and its result, the next
   action, and what is being waited on.
@@ -119,7 +125,8 @@ Both tools are for an agent in person, and each agent reads and files only its
 own handoff. A delegated identity and the owner are refused.
 
 A message that is `partly` or `remaining` is listed again in the next handoff
-until one marks it `done`.
+until one marks it `done` or `on_tasks`. An `on_tasks` message is shown once
+more in the opening, with each part and its Task, and is not listed after that.
 
 ## The log
 

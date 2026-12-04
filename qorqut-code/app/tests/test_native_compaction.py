@@ -360,6 +360,27 @@ class NativeCompactionTests(HandoffCase):
 
     # -- filed --------------------------------------------------------------------------------------------------------
 
+    def test_a_filing_with_parts_opens_the_next_conversation_through_the_controller(self):
+        self.say('Pay the creators and fix the car.', 10)
+        self.fill()
+        self.step()
+        self.filed([{'id': 'm1', 'status': 'on_tasks', 'note': 'Both started.', 'parts': [
+            {'task_id': self.pay, 'part': 'Pay the creators', 'next_step': 'Pay Sanzida'},
+            {'task_id': self.car, 'part': 'Fix the car'}]}])
+        self.session.end_turn()
+        self.step(1.0)
+        text, = self.opener.texts
+        self.assertIn('Pay the creators and fix the car.\n    ON TASKS: Both started.\n'
+                      f'      - Pay the creators Read: Task "Pay creators" ({self.pay}). Next step: Pay Sanzida\n'
+                      f'      - Fix the car Read: Task "Fix the car" ({self.car}).', text)
+        self.assertNotIn('NO STATUS', text)
+        self.step(1.0)
+        row, = self.rows()
+        self.assertEqual(row['opened_json'], {'unanswered': [], 'closed': OLD, 'session': NEW})
+        with self.db.read() as uow:
+            self.assertEqual(self.tool.continued(uow, self.lead, NEW), {'conversation_id': OLD, 'at': row['opened_at']})
+        self.assertEqual(self.form(), [])
+
     def test_once_filed_and_the_turn_has_ended_the_conversation_is_closed_and_a_fresh_one_gets_the_opening(self):
         self.say('Pay the creators today.', 10)
         self.session.transcript = self.transcript(
