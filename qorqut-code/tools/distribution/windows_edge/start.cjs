@@ -13,10 +13,10 @@ function start() {
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error('Edge setup did not complete. See README.txt.');
-  const {user, changed} = JSON.parse(result.stdout);
+  const {root, changed} = JSON.parse(result.stdout);
   if (changed) console.log('Edge configured. If Qorqbot is already running, restart it in Ubuntu.');
   console.log('Keep this window open while using Edge. Press Ctrl+C to stop the companion.');
-  const relay = spawnSync(process.execPath, [path.join(__dirname, 'companion.cjs'), distro, user], {stdio:'inherit'});
+  const relay = spawnSync(process.execPath, [path.join(__dirname, 'companion.cjs'), distro, '', root + '/runtime/venv/bin/python'], {stdio:'inherit'});
   if (relay.error) throw relay.error;
   process.exitCode = relay.status ?? 1;
 }

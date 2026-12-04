@@ -42,6 +42,21 @@ class Folders(unittest.TestCase):
             self.assertEqual(folder.stat().st_uid, os.geteuid())
 
 
+class UserHome(unittest.TestCase):
+    def test_the_user_home_is_an_absolute_folder_that_exists(self):
+        home = places.user_home()
+        self.assertTrue(home.is_absolute())
+        self.assertTrue(home.is_dir())
+
+    @unittest.skipIf(sys.platform == "win32", "the Unix version reads the account database instead of the variable")
+    def test_the_user_home_ignores_a_changed_home_variable(self):
+        before = places.user_home()
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.dict(os.environ, {"HOME": root}):
+                self.assertEqual(places.user_home(), before)
+                self.assertNotEqual(places.user_home(), Path(root))
+
+
 class ChannelPath(unittest.TestCase):
     def test_the_limit_is_the_one_of_this_system(self):
         if sys.platform == "win32":
@@ -185,7 +200,7 @@ class Loading(unittest.TestCase):
             "SYSTEMCTL", "SYSTEMCTL_NAME", "SYSTEMD_RUN", "SYSTEMD_RUN_NAME", "channel_path_fits", "channel_path_limit",
             "data_folder", "outside_private_mounts", "require_service_manager", "run_folder", "run_session_host",
             "service_main_pid", "service_manager_available", "service_manager_environment", "session_host_command",
-            "session_host_state", "stop_session_host", "temporary_folder"]))
+            "session_host_state", "stop_session_host", "temporary_folder", "user_home"]))
 
 
 if __name__ == "__main__":

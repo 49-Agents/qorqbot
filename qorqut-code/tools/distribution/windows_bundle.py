@@ -21,7 +21,7 @@ def add_edge(package, runtime_tar, playwright, helper_source):
         digest = base64.b64encode(hashlib.file_digest(stream, 'sha512').digest()).decode()
     if not match or match[1] != digest:
         raise ValueError("Windows Playwright archive differs from the Edge companion's lockfile")
-    for name in ('companion.cjs', 'relay.py', 'package.json'):
+    for name in ('companion.cjs', 'package.json'):
         package.writestr('edge/' + name, source(name), compress_type=zipfile.ZIP_DEFLATED)
     launcher = Path(__file__).with_name('windows_edge')
     for name in ('Start-Edge.cmd', 'start.cjs', 'configure.py'):

@@ -40,8 +40,7 @@ class WindowsEdgeTest(TestCase):
         return self.edge.tool(self.actor, "command", {"handle": handle, "command": ["get", "title"]})
 
     def test_local_default_waits_for_owner_and_allows_shared_override(self):
-        with TemporaryDirectory() as directory, patch("platform.system", return_value="Linux"), patch(
-                "platform.release", return_value="microsoft-standard-WSL2"):
+        with TemporaryDirectory() as directory, patch("qorqut.browser.windows_edge.host_kind", return_value="wsl"):
             root = Path(directory)
             (root / "config").mkdir()
             (root / "config/windows-edge-default-agent").write_text("agent\n")

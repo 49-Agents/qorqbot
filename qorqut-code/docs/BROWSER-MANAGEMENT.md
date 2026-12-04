@@ -140,8 +140,11 @@ Run the service and dashboard from the revision that contains Windows Edge suppo
    ```powershell
    cd qorqut-code/app/tools/edge
    pnpm install --frozen-lockfile
-   node companion.cjs Ubuntu-24.04 qorqbot
+   node companion.cjs Ubuntu-24.04 qorqbot /home/qorqbot/qorqbot/runtime/venv/bin/python
    ```
+
+   The last argument is the Linux path of the Python that runs Qorqbot in WSL (a packaged installation keeps it at
+   `runtime/venv/bin/python`); the relay runs from that Python.
 
 3. In the agent's **Browser** panel choose **Use my Edge**. Approve the connection in Edge if prompted, then select the tab to share. The panel and that agent's next browser acquisition use the selected tab even if you switch to another tab in Windows.
 4. Choose **Take over** before typing in the panel or directly in Edge. **Resume agent** hands the tab back. **Disconnect Edge** releases the selection and leaves Edge running. After a service restart or a closed tab, select the tab again.

@@ -1,26 +1,24 @@
 """Windows Edge access for native agents, scoped to a shared tab or an explicit installation grant."""
 import json
-import os
 from pathlib import Path
-import platform
 import secrets
-import socket
 import threading
 
 from qorqut_operations.contracts import DomainError
+from qorqut_system import channel
+from qorqut_system.platform import host_kind
 from . import live
+from .edge_relay import SOCKET_NAME, socket_folder
 
 
 def companion(op, **fields):
-    # The packaged service sets HOME to the instance sandbox. WSL starts the relay as the OS user.
-    import pwd
-    path = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/qorqbot/edge/companion.sock"
+    # The packaged service sets HOME to the instance sandbox. WSL starts the relay as the OS user, so the folder
+    # comes from the account's own home, which the relay module names once for both sides.
+    path = socket_folder() / SOCKET_NAME
     limit = 12 * 1024 * 1024
     submitted = False
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(16)
-            sock.connect(str(path))
+        with channel.connect(path, timeout=16) as sock:
             submitted = True
             sock.sendall(json.dumps({"op": op, **fields}).encode() + b"\n")
             with sock.makefile("rb") as stream:
@@ -39,7 +37,7 @@ def companion(op, **fields):
 
 class WindowsEdge:
     def __init__(self, call=companion, *, instance_root=None):
-        self.supported = platform.system() == "Linux" and "microsoft" in platform.release().lower()
+        self.supported = host_kind() == "wsl"
         self.call = call
         self.lock = threading.RLock()
         self.selections = {}

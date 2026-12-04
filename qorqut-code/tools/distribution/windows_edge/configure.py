@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import pwd
 import sqlite3
 import sys
 import tempfile
@@ -28,7 +27,7 @@ def configure(root):
             temp.write(agent)
         os.replace(temp.name, marker)
         changed = True
-    return {"user": pwd.getpwuid(os.getuid()).pw_name, "changed": changed}
+    return {"root": str(root), "changed": changed}
 
 
 if __name__ == "__main__":

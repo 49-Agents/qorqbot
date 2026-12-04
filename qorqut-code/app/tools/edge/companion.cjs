@@ -3,8 +3,6 @@
 const {chromium} = require('playwright-core');
 const {randomUUID} = require('node:crypto');
 const {spawn} = require('node:child_process');
-const fs = require('node:fs');
-const path = require('node:path');
 const readline = require('node:readline');
 
 function webPage(url) {
@@ -203,9 +201,9 @@ function companion(connect = connectEdge) {
 
 if (require.main === module) {
   if (process.platform !== 'win32') throw new Error('Start the companion from Windows.');
-  const [distro = 'Ubuntu-24.04', user = 'qorqbot'] = process.argv.slice(2);
-  const relay = spawn('wsl.exe', ['-d', distro, '-u', user, '--exec', 'python3', '-u', '-c',
-    fs.readFileSync(path.join(__dirname, 'relay.py'), 'utf8')], {stdio:['pipe','pipe','inherit'], windowsHide:true});
+  const [distro = 'Ubuntu-24.04', user = '', python = 'python3'] = process.argv.slice(2);
+  const relay = spawn('wsl.exe', ['-d', distro, ...(user ? ['-u', user] : []), '--exec', python, '-I', '-B', '-u', '-m',
+    'qorqut.browser.edge_relay'], {stdio:['pipe','pipe','inherit'], windowsHide:true});
   const dispatch = companion();
   readline.createInterface({input:relay.stdout}).on('line', async line => {
     const {id, request} = JSON.parse(line);
