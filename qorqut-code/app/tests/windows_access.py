@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 from pathlib import Path
 import stat
 import sys
@@ -158,3 +159,22 @@ def let_everyone_read(path):
     Unix, and it is enough to make a private file or folder not private on Windows.
     """
     set_access(path, "D:P(A;;FA;;;" + user_sid() + ")(A;;GR;;;" + EVERYONE_SID + ")")
+
+
+def open_to_others(path, mode):
+    """Give ``path`` the access ``mode`` (such as 0o644 or 0o755) gives on Unix, so it is no longer private."""
+    if WINDOWS:
+        let_everyone_read(path)
+    else:
+        os.chmod(path, mode)
+
+
+def assert_private(case, path, mode):
+    """Assert that ``path`` has ``mode`` (0o600 for a file, 0o700 for a folder).
+
+    Windows keeps no modes: there the same statement is an access list that names this user alone, read through the
+    layer the product reads it with."""
+    if WINDOWS:
+        case.assertTrue(private_files.is_private_and_mine(private_files.stat_folder(path)), access_text(path))
+    else:
+        case.assertEqual(stat.S_IMODE(os.stat(path).st_mode), mode)
