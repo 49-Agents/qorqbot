@@ -3,8 +3,8 @@ conversation starts with.
 
 A conversation that nears its limit is closed and a fresh one opened. The fresh one gets the agent's instructions as
 always, and nothing of the old conversation is summarised for it. The agent files a handoff first
-(``compaction_handoff_file``): for every message the owner sent it, a status (done, partly, remaining), a short note, the
-Task that holds the work and that Task's next step; for any other Task it worked on, a note and next step; a fixed form
+(``compaction_handoff_file``): for every message the owner sent it, a status (done, partly, remaining, on_tasks), a short
+note, the Task or Tasks that hold the work and their next steps; for any other Task it worked on, a note and next step; a fixed form
 on where it stopped; and a paragraph on its workers. Filing writes the records: each note and next step goes onto the
 Task named, through the Task service's own write and in the same transaction. What the next conversation is pointed at
 is therefore a record that was written, never one typed from memory. Every agent files its own; the coordinator also
@@ -13,7 +13,7 @@ gives the paragraph on its workers, which any other agent may leave out.
 ``opening`` is what the fresh conversation starts with after its instructions: the owner's messages in their exact
 words, each with the filed status and the Task to read; where the agent stopped; the other Tasks it wrote on; its
 workers (the coordinator's); and the rules the owner stated that the agent filed for the Learning Applier's review. A
-message is listed again in every handoff until one marks it done.
+message left partly or remaining is listed again until one marks it done or on_tasks.
 
 One row of ``compactions`` per compaction is the log. The row waiting to be opened is the one a filing fills, so filing
 again before the fresh conversation starts replaces the earlier filing. Each agent reads and files its own row, in person.
@@ -69,16 +69,20 @@ FILE_SCHEMA = schema({
 
 GET_DESCRIPTION = (
     "The form of your next handoff: the owner's messages it must give a status, oldest first, each with its "
-    "id (m1, m2, ...), time, where it was written, the start of its text and, where your last handoff left it open or gave it "
-    "no status, what that handoff said. Changes nothing.")
+    "id (m1, m2, ...), time, where it was written, the start of its text and, where your last handoff left it partly or "
+    "remaining or gave it no status, what that handoff said. Messages marked done or on_tasks are not listed again. Changes nothing.")
 FILE_DESCRIPTION = (
     "File your handoff when you are asked to because your conversation is nearly full: the conversation is "
     "then closed and a fresh one opened for you from what you file. Write from memory, without looking anything up. "
-    "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status (done, partly or "
-    "remaining), note (one or two lines on what was done and what remains, written afresh for a message that was already "
-    "open), task_id (the Task that holds the work; needed unless done, from the coordinator, who creates the Task first if none holds it; any other agent "
-    "leaves it out when no Task holds the work) and "
-    "next_step (what happens next on that Task and who does it). tasks: every other Task you worked on whose record does "
+    "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status (done, partly, "
+    "remaining or on_tasks), note (one or two lines on what was done so far, written afresh for a message that was already "
+    "open). For on_tasks, every part still open is held by an open Task: give parts (one to eight, each with task_id, part "
+    "saying what it holds, and optional next_step) instead of task_id and next_step on the message. The message is not listed "
+    "again, so use on_tasks as soon as each open part has its Task. Use partly or remaining for a message you must come back "
+    "to itself: a part with no Task yet, or an answer you still owe the owner. For the other statuses, task_id names the "
+    "Task that holds the work; it is needed for partly or remaining from the coordinator, who creates the Task first if "
+    "none holds it, and optional for done. Any other agent leaves it out when no Task holds the work. Optional next_step "
+    "says what happens next on that Task and who does it. tasks: every other Task you worked on whose record does "
     "not yet show what you found, decided, promised or assigned: task_id, note, next_step. stopped: where you stopped, one "
     "line each: task_id (the Task you were on; leave out if none), doing (the step in progress), last_action (the last call, "
     "its target and its result, with the error text if it failed), next_action (the one next call or step with its exact "
@@ -87,7 +91,8 @@ FILE_DESCRIPTION = (
     "wait for from each (required of the coordinator, optional for any other agent). not_recorded: only what no record can "
     "hold. Filing writes each note onto its Task and sets its next step, so the next conversation is pointed at records "
     "that exist; do not write those notes yourself as well. It is refused, saying why, when a listed message has no entry, "
-    "the coordinator's open message names no Task or a Task is not found or not yours to write on: fix that and file "
+    "the coordinator's partly or remaining message names no Task, a Task is not found or not yours to write on, or a part "
+    "names a closed or archived Task: fix that and file "
     "again. A rule the owner stated on how agents work that should keep applying is not filed here: file it with "
     "experience_observation_file before you file.")
 ASK = """Your context is nearly full. Stop the work you are doing now: do not start another step, message the owner or send \
