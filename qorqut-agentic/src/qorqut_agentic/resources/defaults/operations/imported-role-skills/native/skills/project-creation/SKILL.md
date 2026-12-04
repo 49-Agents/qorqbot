@@ -1,15 +1,16 @@
 ---
 name: qorqut-role-project-creation
-description: Create a Project, the container for Tasks, assets, documents, tables, code and routines, with project_create when the owner asks you for or agrees to a new one. Only the configured Ordubashy creates projects. It takes a name, an optional Description and a folder slug and makes only the record and a project folder with an empty code folder, with no agents, setup, services or documents.
+description: Create a Project, the container for Tasks, assets, documents, tables, code and routines, with project_create whenever a piece of work needs its own container. You decide; the owner's approval is not needed. Only the configured Ordubashy creates projects. It takes a name, an optional Description and a folder slug and makes only the record and a project folder with an empty code folder, with no agents, setup, services or documents.
 read_for: Creating a Project (`project_create`)
 ---
 
 # Create a project
 
-Use this when the owner asks you for a new project or agrees that a piece of work needs its own
-container. A project holds the work it owns: Tasks, assets, documents, tables, code and
-the routines that apply to it. Global stays available for work that belongs to no
-project. Read your current profile (`agent_config_get`) for the projects you can reach
+Use this whenever a piece of work needs its own container, or a subproject would keep an area of
+work together. This is your decision: do not ask the owner first, and tell the owner afterwards in
+one line what you created and where. A project holds the work it owns:
+Tasks, assets, documents, tables, code and the routines that apply to it. Global stays available
+for work that belongs to no project. Read your current profile (`agent_config_get`) for the projects you can reach
 and use one that already fits; never create a second project for the same purpose.
 
 ## Authority
@@ -20,8 +21,7 @@ step, so a similar name or role does not qualify. The owner has no creation tool
 and you create the project for them. No worker, other human, the installation owner
 included, retired role or system program can create one, whatever plugin, capability,
 skill or old setup grant it holds, and reading this skill grants nothing. A worker that
-needs a project asks you (`agents_message_send`); create it when the owner's intent covers it,
-otherwise ask the owner.
+needs a project asks you (`agents_message_send`); create it when it fits the work.
 An explicit deny or Signoff requirement on the operation still applies: report a denial
 instead of working around it, and surface a required Signoff honestly.
 
@@ -35,8 +35,8 @@ Call `project_create` in Global (select no project) with:
   fine. A short statement of what the project is for, not a working brief.
 - `slug` (optional): the folder `projects/<slug>`. Lowercase ASCII, starting with a
   letter, then letters, digits or hyphens, at most 64 characters. When omitted it is
-  derived from the name. It is fixed at creation: editing
-  the name later never renames the folder. Agree it with the owner when it matters.
+  derived from the name. Choose it yourself; it is fixed at creation: editing
+  the name later never renames the folder.
 - a stable `idempotency_key`.
 
 Nothing else is accepted. Do not pass confirmation text, core, sources or any setup
@@ -48,17 +48,17 @@ under the old key conflict.
 
 `revision_conflict` with `slug` and `suggested_slug` means that folder name is taken, or
 collides by case or with an unsafe path. Nothing was adopted and the existing folder or
-project is untouched. Never reuse or take over it. Ask the owner; if only a derived slug
-collided and they have no preference, retry with `suggested_slug` under a new key.
+project is untouched. Never reuse or take over it. Choose another slug yourself
+(`suggested_slug` is fine) and retry under a new key.
 
 ## Subprojects
 
 A subproject is an ordinary project inside another project, to any depth (49 › Marketing › SEO).
 It is an area of work; a Story is one ongoing thread about a person, client or idea, and can
-sit inside a subproject. Create one with `project_create` and `parent_project_id` (an active
-project); its folder is `subprojects/<slug>` inside the parent's folder. Each project lists only
-its own Tasks, and a parent Task is always in the same project. Move a project under another, or
-back to the top level with `parent_project_id: null`, with `project_move`: its folder and its
+sit inside a subproject. Create one directly under any active project with `project_create` and
+`parent_project_id`; its folder is `subprojects/<slug>` inside the parent's folder. Each project
+lists only its own Tasks, and a parent Task is always in the same project. Move a project under
+another, or back to the top level with `parent_project_id: null`, with `project_move`: its folder and its
 subprojects move with it. Archiving a project archives its subprojects; restoring it restores
 the ones archived with it.
 
