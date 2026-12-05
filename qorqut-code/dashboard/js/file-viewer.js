@@ -267,6 +267,9 @@ function renderTools() {
       tools.push(segment("Table", state.mode === "rendered", () => setMode("rendered")), segment("Source", state.mode === "source", () => setMode("source")));
     } else if (payload.kind === "html") {
       tools.push(segment("Preview", state.mode === "rendered", () => setMode("rendered")), segment("Source", state.mode === "source", () => setMode("source")));
+      if (state.mode === "rendered" && /<script\b/i.test(payload.text)) {
+        tools.push(h("span", {class: "fv-muted"}, "Static preview. Download and open the HTML file to use its JavaScript features."));
+      }
     }
   }
   parts.tools.replaceChildren(...tools);
@@ -306,8 +309,9 @@ function renderBody() {
   else if (payload.kind === "markdown") node = markdownNode(payload.html);
   else if (payload.kind === "csv") node = csvNode(payload);
   else node = frameNode(payload);
-  // Inside the dashboard Viewbox the rendered HTML preview takes the whole pane instead of a fixed viewport fraction.
+  // Both embedded document types fill the space below the reader controls.
   root.classList.toggle("fv-fill", (node.classList.contains("fv-frame") || node.classList.contains("fv-pdf")) && window.self !== window.top);
+  if (window.frameElement) window.frameElement.toggleAttribute("data-native-pdf", payload.kind === "pdf");
   parts.body.replaceChildren(node);
 }
 
@@ -413,5 +417,10 @@ async function main() {
   renderHead(); renderNotices(); renderTools(); renderBody();
 }
 
+// A Files or Viewbox frame can be reused to open a different page.
+window.addEventListener("pagehide", () => window.frameElement?.removeAttribute("data-native-pdf"));
+window.addEventListener("pageshow", event => {
+  if (event.persisted && state.payload?.kind === "pdf") window.frameElement?.setAttribute("data-native-pdf", "");
+});
 main();
 })();

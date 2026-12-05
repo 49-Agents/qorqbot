@@ -23,6 +23,11 @@ def data_folder() -> Path:
     return Path(value) if value else Path.home() / "AppData" / "Local"
 
 
+def user_home() -> Path:
+    """The home folder of the account this process runs as: ``Path.home()``."""
+    return Path.home()
+
+
 def run_folder() -> Path | None:
     """Windows has no short per-user runtime folder that is private by construction, so there is none to hand out.
 

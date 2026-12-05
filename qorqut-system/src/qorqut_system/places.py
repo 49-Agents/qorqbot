@@ -15,15 +15,15 @@ if sys.platform == "win32":
                                  channel_path_limit, data_folder, outside_private_mounts, require_service_manager,
                                  run_folder, run_session_host, service_main_pid, service_manager_available,
                                  service_manager_environment, session_host_command, session_host_state,
-                                 stop_session_host, temporary_folder)
+                                 stop_session_host, temporary_folder, user_home)
 else:
     from .places_unix import (SYSTEMCTL, SYSTEMCTL_NAME, SYSTEMD_RUN, SYSTEMD_RUN_NAME, channel_path_fits,
                               channel_path_limit, data_folder, outside_private_mounts, require_service_manager,
                               run_folder, run_session_host, service_main_pid, service_manager_available,
                               service_manager_environment, session_host_command, session_host_state,
-                              stop_session_host, temporary_folder)
+                              stop_session_host, temporary_folder, user_home)
 
 __all__ = ["SYSTEMCTL", "SYSTEMCTL_NAME", "SYSTEMD_RUN", "SYSTEMD_RUN_NAME", "channel_path_fits", "channel_path_limit",
            "data_folder", "outside_private_mounts", "require_service_manager", "run_folder", "run_session_host",
            "service_main_pid", "service_manager_available", "service_manager_environment", "session_host_command",
-           "session_host_state", "stop_session_host", "temporary_folder"]
+           "session_host_state", "stop_session_host", "temporary_folder", "user_home"]

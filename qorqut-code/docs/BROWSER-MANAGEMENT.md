@@ -130,6 +130,41 @@ again. `stop` ends exactly that supervisor (and, only if it ignored the stop, ex
 * Settings shows whether the browser is ready and offers Retry setup; there is nothing to choose. Ordubashy does the same
   with `ensure`, so the owner does not have to open Settings.
 
+## Share a Windows Edge tab with one agent
+
+Run the service and dashboard from the revision that contains Windows Edge support. The Windows companion runs under your Windows login. Its relay connects to the service through a private socket within WSL. This works with WSL NAT.
+
+1. In your everyday Windows Edge, visit `edge://inspect/#remote-debugging` and enable **Allow remote debugging for this browser instance**. Open the web page you want to share.
+2. Start the companion from PowerShell in the checkout. It needs Windows Node.js 22 or later and pnpm. Supply the distribution and Linux user running Qorqbot.
+
+   ```powershell
+   cd qorqut-code/app/tools/edge
+   pnpm install --frozen-lockfile
+   node companion.cjs Ubuntu-24.04 qorqbot /home/qorqbot/qorqbot/runtime/venv/bin/python
+   ```
+
+   The last argument is the Linux path of the Python that runs Qorqbot in WSL (a packaged installation keeps it at
+   `runtime/venv/bin/python`); the relay runs from that Python.
+
+3. In the agent's **Browser** panel choose **Use my Edge**. Approve the connection in Edge if prompted, then select the tab to share. The panel and that agent's next browser acquisition use the selected tab even if you switch to another tab in Windows.
+4. Choose **Take over** before typing in the panel or directly in Edge. **Resume agent** hands the tab back. **Disconnect Edge** releases the selection and leaves Edge running. After a service restart or a closed tab, select the tab again.
+5. Stop the companion with Ctrl+C when finished. To turn off browser debugging, clear the Edge checkbox.
+
+To make Windows Edge the default for one Global agent on this WSL installation, put its agent ID on a single line in
+`instance/config/windows-edge-default-agent` and restart Qorqbot. The agent's Browser panel opens the Edge tab picker.
+Its next browser acquisition waits for the owner to choose a tab. **Shared browser** switches the agent back to the
+managed browser for this service session. Selecting an Edge tab restores Edge. Remove the setting and restart to
+restore the installation's original default.
+
+For browser-wide access, put the Global agent's ID in `instance/config/windows-edge-browser-agent` and restart Qorqbot.
+The agent connects on its next `browser_turn acquire`. It uses the focused web tab when available, or opens a blank
+tab when there are no eligible tabs. It can list, open, switch and close web tabs in the connected Windows Edge profile.
+Tabs shared with other agents are excluded. The dashboard follows the tab the agent is using. **Take over** pauses its
+commands across tabs. **Disconnect Edge** returns it to the shared browser for this service session. To permanently
+return to single-tab sharing, remove the browser-wide setting and restart.
+
+The tab picker lists HTTP and HTTPS pages in the connected default browser context. Agent commands cover reading, accessibility snapshots, navigation, clicking, typing, selecting, scrolling and common keys. Handle browser prompts and native file dialogs directly in Windows. [Microsoft's Edge connection guide](https://learn.microsoft.com/en-us/microsoft-edge/web-ai/devtools-mcp-server#option-b-use-edgeinspect-to-enable-remote-debugging)
+
 ## The owner's live view
 
 The dashboard's Browser tab of a global agent shows that agent's managed browser live when no viewer is configured for it

@@ -34,7 +34,7 @@ def register_browser_operation(runtime):
             "consumer_id": {**_UUID, "description": instruction_text('operations-optional-uuid-of-your-own-choosing-given-on')},
             "browser_id": {"type": ["string", "null"], "pattern": "^[a-z0-9][a-z0-9-]{0,62}$", "description": instruction_text('operations-ordubashy-only-on-acquire-with-protocol-handles-the')},
             "browser_key": {"type": ["string", "null"], "maxLength": 200, "description": instruction_text('operations-durable-workers-use-the-exact-assignment-target-native')},
-            "handle": {"type": ["string", "null"], "pattern": "^b[a-f0-9]{12}$", "description": instruction_text('operations-short-browser-handle-returned-by-acquire-use-it')},
+            "handle": {"type": ["string", "null"], "pattern": "^[be][a-f0-9]{12}$", "description": instruction_text('operations-short-browser-handle-returned-by-acquire-use-it')},
             "action_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 200, "description": instruction_text('operations-stable-action-identity-reused-exactly-for-reconciliation-defaults')}, "command": {"type": ["array", "null"], "items": {"type": "string", "maxLength": 2000}, "maxItems": 32,
                         "description": "One command, each word its own item. Commands: read, observe, snapshot, get, click, dblclick, "
                                        "fill, type, press, hover, focus, check, uncheck, select, upload, drag, find, scroll, wait, "

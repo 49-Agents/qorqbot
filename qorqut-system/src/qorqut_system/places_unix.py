@@ -34,6 +34,18 @@ def data_folder() -> Path:
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
 
 
+def user_home() -> Path:
+    """The home folder of the account this process runs as, read from the account database and not from ``$HOME``.
+
+    The packaged service points ``$HOME`` at its own folder, while a program started for the account itself (a relay
+    started through WSL) must find the account's real home. An account without an entry falls back to ``Path.home()``."""
+    import pwd
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return Path.home()
+
+
 def run_folder() -> Path | None:
     """The user's own short runtime folder (``/run/user/<uid>``), or ``None`` when it is missing or not this user's.
 

@@ -158,7 +158,8 @@ function chatViewFileKind(name) {
   if (/^(mp4|mov|webm|m4v|avi|mkv)$/.test(ext)) return ['video', 'Video'];
   if (/^(mp3|wav|m4a|ogg|flac|aac)$/.test(ext)) return ['audio', 'Audio'];
   if (/^(zip|gz|tgz|tar|7z|rar|bz2|xz)$/.test(ext)) return ['archive', 'Archive'];
-  if (/^(js|jsx|ts|tsx|py|rb|go|rs|java|c|cpp|h|sh|css|html?|jsonl?|ya?ml|toml|xml|sql)$/.test(ext)) return ['code', 'Code'];
+  if (/^html?$/.test(ext)) return ['code', 'HTML'];
+  if (/^(js|jsx|ts|tsx|py|rb|go|rs|java|c|cpp|h|sh|css|jsonl?|ya?ml|toml|xml|sql)$/.test(ext)) return ['code', 'Code'];
   if (/^(md|txt|docx?|odt|rtf|pages)$/.test(ext)) return ['document', ext === 'md' ? 'Markdown' : ext === 'txt' ? 'Text' : 'Document'];
   return ['file', 'File'];
 }
@@ -826,16 +827,14 @@ function mountChatView(host, options = {}) {
     previewTrigger = null;
   };
   cleanups.push(() => closePreview(false));
-  const openPreview = button => {
-    const target = chatViewReferenceTarget(button.dataset.previewHref);
+  const openPreview = (trigger, target, title) => {
     if (!target) return;
     if ((target.image || target.viewer && target.url.pathname === '/files/view') && options.onFilePreview) {
       closePreview(false);
-      emit('onFilePreview', {href: target.url.href, title: button.dataset.previewTitle});
+      emit('onFilePreview', {href: target.url.href, title});
       return;
     }
-    clearPreview(); previewTrigger = button;
-    const title = button.dataset.previewTitle;
+    clearPreview(); previewTrigger = trigger;
     $q('.gchat-preview-title').textContent = title;
     $q('.gchat-preview-open').href = target.url.href;
     const media = document.createElement(target.image ? 'img' : 'iframe');
@@ -1427,14 +1426,15 @@ function mountChatView(host, options = {}) {
   }
 
   // ---- interaction
-  // An inline picture opens the same image preview as an Image reference card. (safe-links.js stops these clicks
-  // at the document's capture phase, so this listens there too.)
+  // safe-links.js stops propagation at document capture. Handle plain file clicks at that same phase.
   listen(document, 'click', event => {
-    const link = event.target instanceof Element && event.target.closest('a.safe-image-link');
-    if (!link || !root.contains(link) || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target instanceof Element && event.target.closest('.gchat-body a.safe-link');
+    if (!link || !root.contains(link)) return;
+    const target = chatViewReferenceTarget(link.href);
+    if (!target?.viewer || target.url.pathname !== '/files/view') return;
     event.preventDefault();
-    const fake = {dataset: {previewHref: link.href, previewTitle: link.querySelector('img')?.alt || 'Image'}, isConnected: true, focus() { link.focus({preventScroll: true}); }};
-    openPreview(fake);
+    openPreview(link, target, link.textContent.trim() || link.querySelector('img')?.alt || target.path.split('/').pop() || 'File');
   }, true);
   listen(root, 'click', event => {
     const copy = event.target.closest('.gchat-copy');
@@ -1452,7 +1452,7 @@ function mountChatView(host, options = {}) {
       return;
     }
     const chip = event.target.closest('[data-preview-href]');
-    if (chip) { openPreview(chip); return; }
+    if (chip) { openPreview(chip, chatViewReferenceTarget(chip.dataset.previewHref), chip.dataset.previewTitle); return; }
     if (event.target.closest('[data-preview-close]')) { closePreview(); return; }
     const entryNode = event.target.closest('.gchat-msg[data-id]');
     const ref = event.target.closest('[data-ref-key]');

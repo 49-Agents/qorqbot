@@ -43,7 +43,10 @@ _TIMEOUT_MESSAGE = ("Browser command timed out; inspect the page before repeatin
 
 class BrowserAccess:
     def __init__(self, runtime):
+        from .windows_edge import WindowsEdge
         self.runtime = runtime
+        instance = getattr(getattr(runtime, "paths", None), "instance_root", None)
+        self.edge = WindowsEdge(instance_root=instance)
         self.turns = getattr(runtime, "browser_turns", None) or BrowserTurnQueue()
         self.targets = BrowserTargets(runtime)
         self.clock = time.monotonic
@@ -295,6 +298,9 @@ class BrowserAccess:
         from .handles import BrowserHandles
         if action == "list":
             return self.catalog(actor)
+        edge_result = self.edge.tool(actor, action, body)
+        if edge_result is not None:
+            return edge_result
         # Keep prepared v1 callers usable until their role is published/adopted.
         # A handle is always resolved through its binding; it never downgrades.
         if body.get("handle") is None and body.get("protocol", "legacy") == "legacy":
@@ -340,6 +346,8 @@ class BrowserAccess:
         self.authorize_ordubashy(actor)
         with self.runtime.database.read() as uow:
             browsers = self.targets.catalog(uow, actor.principal.id)
+        if self.edge.browser_agent == actor.principal.id and (self.edge.preferred(actor.principal.id) or self.edge.state(actor.principal.id)):
+            browsers = [{"id": "windows-edge", "label": "Windows Edge"}] + browsers
         return {"browsers": browsers + [{"id": agent, "label": self._worker_label(agent, name)}
                                         for agent, name in self.worker_browsers(actor.principal.id).items()]}
 
