@@ -18,11 +18,13 @@ from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, 
 from qorqut.calendar.operations import CAPABILITY, CalendarOperations
 from qorqut.extension_private import PrivateFolder
 from qorqut.extensions import CalendarProvider, Extension, ExtensionSet
+from qorqut_system import private_files
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from private_thread_runtime import build_runtime  # noqa: E402
+import windows_access  # noqa: E402
 from qorqut_google import store  # noqa: E402
 from qorqut_google.calendar import CALENDAR_SCOPE, Calendar  # noqa: E402
 from test_google_calendar import ADDRESS, CLIENT_ID, GMAIL_SCOPE, OWN_CLIENT, OWN_REFRESH, OWN_SECRET, REFRESH, FakeGoogle, record  # noqa: E402
@@ -71,7 +73,10 @@ class SeamTests(unittest.TestCase):
         path = self.runtime.workspace / "config" / "calendar.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"connections": connections}))
-        path.chmod(mode)
+        if mode == 0o600:
+            private_files.set_private(path, mode=mode)
+        else:
+            windows_access.open_to_others(path, mode)
 
     def test_the_connection_exists_only_while_google_is_connected_and_needs_no_file(self):
         self.assertFalse((self.runtime.workspace / "config").exists())

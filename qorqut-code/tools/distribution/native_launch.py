@@ -43,7 +43,11 @@ def save_json(path, value):
         stream.flush()
         os.fsync(stream.fileno())
     temp.replace(path)
-    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    directory_flag = getattr(os, 'O_DIRECTORY', None)
+    if directory_flag is None:
+        # Windows has no flag to open a folder with and does not flush one; the file was flushed before the rename.
+        return
+    descriptor = os.open(path.parent, os.O_RDONLY | directory_flag)
     try:
         os.fsync(descriptor)
     finally:

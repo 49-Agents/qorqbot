@@ -54,6 +54,7 @@ class MailArrivalsCase(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.tmp = Path(self.directory.name)
         self.runtime = build_runtime(self.tmp)
+        self.addCleanup(self.runtime.database.close)
         self.runtime.paths.instance_root = self.tmp / "instance"
         self.source = FakeSource()
         self.now = [START]

@@ -5,6 +5,9 @@ import tempfile
 import unittest
 
 from qorqut_operations.contracts import DomainError
+
+import windows_access
+
 # The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
 
@@ -29,8 +32,8 @@ class StoreTests(unittest.TestCase):
     def test_save_then_load_round_trips_with_private_modes(self):
         store.save(self.root, RECORD)
         self.assertEqual(store.load(self.root), RECORD)
-        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.file.parent.stat().st_mode & 0o777, 0o700)
+        windows_access.assert_private(self, self.file, 0o600)
+        windows_access.assert_private(self, self.file.parent, 0o700)
         self.assertEqual([p.name for p in self.file.parent.iterdir()], ["connection.json"])
 
     def test_save_replaces_an_existing_record(self):
@@ -40,7 +43,7 @@ class StoreTests(unittest.TestCase):
 
     def test_file_with_wrong_mode_is_refused_and_not_read(self):
         store.save(self.root, RECORD)
-        os.chmod(self.file, 0o644)
+        windows_access.open_to_others(self.file, 0o644)
         with self.assertRaises(DomainError) as caught:
             store.load(self.root)
         self.assertEqual(caught.exception.code, "invalid_configuration")
@@ -48,7 +51,7 @@ class StoreTests(unittest.TestCase):
 
     def test_folder_with_wrong_mode_is_refused(self):
         store.save(self.root, RECORD)
-        os.chmod(self.file.parent, 0o755)
+        windows_access.open_to_others(self.file.parent, 0o755)
         with self.assertRaises(DomainError):
             store.load(self.root)
 

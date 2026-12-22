@@ -9,7 +9,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import stat
 import sys
 import tempfile
 import threading
@@ -22,6 +21,8 @@ import httpx
 
 from qorqut.extension_private import PrivateFolder
 from qorqut_operations.contracts import DomainError
+
+import windows_access
 
 # The extension is bundled source beside the host (qorqut-code/extensions/google); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "google"))
@@ -198,8 +199,8 @@ class StoreTest(Base):
     def test_a_saved_connection_is_private_and_the_public_view_has_no_key(self):
         store.save(self.folder, RECORD)
         path = self.folder.path / store.CONNECTION
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.folder.path.stat().st_mode), 0o700)
+        windows_access.assert_private(self, path, 0o600)
+        windows_access.assert_private(self, self.folder.path, 0o700)
         self.assertEqual(store.load(self.folder), RECORD)
         shown = store.public(RECORD)
         self.assertEqual(set(shown), {"email", "scopes", "agent_id", "connected_at", "account_id"})
@@ -399,7 +400,7 @@ class SetupTest(Base):
         listener = FakeListener.made[0]
         self.assertEqual((pending["port"], pending["state"], pending["agent_id"]), (listener.port, state, AGENT))
         self.assertEqual(pending["expires_at"], self.now[0] + 15 * 60)
-        self.assertEqual(stat.S_IMODE((self.folder.path / store.PENDING).stat().st_mode), 0o600)
+        windows_access.assert_private(self, self.folder.path / store.PENDING, 0o600)
         query = parse_qs(urlsplit(answer["consent_url"]).query)
         self.assertEqual(query["code_challenge"], [oauth.challenge(pending["verifier"])])
         self.assertEqual(query["redirect_uri"], [f"http://127.0.0.1:{listener.port}"])
@@ -415,7 +416,7 @@ class SetupTest(Base):
         self.assertEqual(self.google.form(oauth.TOKEN_URL)["code_verifier"], verifier)
         record = self.record()
         self.assertEqual(record, {**RECORD, "connected_at": record["connected_at"]})
-        self.assertEqual(stat.S_IMODE((self.folder.path / store.CONNECTION).stat().st_mode), 0o600)
+        windows_access.assert_private(self, self.folder.path / store.CONNECTION, 0o600)
         self.assertEqual(self.engine.put, [{"kind": "gmail", "account_id": store.account_id(ADDRESS), "address": ADDRESS.lower(),
                                             "client_id": CLIENT_ID, "client_secret": SECRET, "refresh_token": REFRESH}])
         self.assertEqual((self.host.workers, self.host.grants), (1, [(AGENT, ("manage_gmail", "manage_calendar"))]))

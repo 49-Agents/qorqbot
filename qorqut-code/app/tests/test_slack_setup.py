@@ -12,6 +12,8 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 
+import windows_access
+
 # The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
 
@@ -179,7 +181,8 @@ class ConnectTest(Base):
         self.assertEqual((self.host.workers, self.host.grants), (1, [AGENT]))
         self.assertEqual(self.listener.events, ["stop", "start"])
         path = store.directory(self.root) / store.FILE
-        self.assertEqual((path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777), (0o600, 0o700))
+        windows_access.assert_private(self, path, 0o600)
+        windows_access.assert_private(self, path.parent, 0o700)
 
     def test_a_failed_check_saves_nothing(self):
         for bad in ((None, USER), (APP, None), ("xoxp-" + "a" * 20, USER), (APP, "xapp-" + "a" * 20), ("", ""), (APP, USER + "x" * 600)):
@@ -261,7 +264,7 @@ class StatusTest(Base):
 
     def test_an_unsafe_record_file_is_needs_attention_and_never_read(self):
         self.setup.connect(AGENT, APP, USER)
-        os.chmod(store.directory(self.root) / store.FILE, 0o644)
+        windows_access.open_to_others(store.directory(self.root) / store.FILE, 0o644)
         view = self.setup.status()
         self.assertEqual((view["state"], view["reason"]), ("needs_attention", "store_refused"))
         self.assertNoKey(view)

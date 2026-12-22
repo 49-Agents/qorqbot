@@ -9,6 +9,8 @@ import unittest
 from qorqut_operations.background.programs import ProgramPending, ProgramResult
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
+import windows_access
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from slack_runtime import APP_TOKEN, TEXT, USER_TOKEN, Env  # noqa: E402
 
@@ -74,7 +76,7 @@ class AccessTest(unittest.TestCase):
 
     def test_a_record_that_cannot_be_read_hides_everything_and_leaks_nothing(self):
         env = Env(self)
-        (env.root / "private" / "slack" / "connection.json").chmod(0o644)
+        windows_access.open_to_others(env.root / "private" / "slack" / "connection.json", 0o644)
         with env.rt.database.read() as uow:
             self.assertIsNone(access.bound_agent(env.rt.paths, uow))
         self.assertEqual(env.code(OPERATION, {"conversation_id": "C100", "text": TEXT}), "operation_unavailable")
