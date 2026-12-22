@@ -239,6 +239,8 @@ class EventFinalizer:
                 group['actor'] = actor or group['actor']
                 if event_type not in group['types']: group['types'].append(event_type)
                 group['direct'].update(direct)
+                if table == 'signoffs' and capture['source_type'] == 'signoff_notes' and capture['after_json']:
+                    group.setdefault('note_ids', []).append(edge['id'])
         now = utc_now()
         for (project, table, identity, _capture_id), change in grouped.items():
             record, actor = change['record'], change['actor']
@@ -274,6 +276,8 @@ class EventFinalizer:
             if not active: continue
             title = self.host.presentation_summary(record) or source_summary(record, table)
             visibility = {k: record[k] for k in ('kind', 'owning_agent_id', 'path') if k in record}
+            if change.get('note_ids'):
+                visibility['note_ids'] = change['note_ids']
             # The decision already communicates a combined closing message; one
             # existing response event remains sufficient for consumers.
             event_types = change['types']
