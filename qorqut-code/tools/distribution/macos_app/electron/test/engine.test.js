@@ -241,6 +241,32 @@ test('an update that changes the database schema is not compatible', async () =>
   assert.deepEqual(await updater.updateCompatibility(), { compatible: false, reason: 'schema' });
 });
 
+test('an installed updater that can carry data accepts a different schema', async () => {
+  const engine = await engineFor(makePayload('1.0.0').payload);
+  await engine.install();
+  const file = path.join(engine.root, 'runtime', 'PAYLOAD.json');
+  const installed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const updater = await engineFor(makePayload('1.1.0', { schema: ['qorqut-v1.2', 2, 'b'.repeat(64)] }).payload);
+  for (const carry of [1, 2]) {
+    fs.writeFileSync(file, JSON.stringify({ ...installed, update: { carry } }));
+    assert.deepEqual(await updater.updateCompatibility(), { compatible: true, reason: '' });
+  }
+  fs.writeFileSync(file, JSON.stringify({ ...installed, update: { carry: 0 } }));
+  assert.deepEqual(await updater.updateCompatibility(), { compatible: false, reason: 'schema' });
+});
+
+test('carry support does not admit an absent schema or a different platform', async () => {
+  const engine = await engineFor(makePayload('1.0.0').payload);
+  await engine.install();
+  const file = path.join(engine.root, 'runtime', 'PAYLOAD.json');
+  const installed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({ ...installed, update: { carry: 1 } }));
+  const noSchema = await engineFor(makePayload('1.1.0', { schema: null }).payload);
+  assert.equal((await noSchema.updateCompatibility()).reason, 'schema');
+  const otherPlatform = await engineFor(makePayload('1.2.0', { platform: 'ubuntu24-x86_64' }).payload);
+  assert.equal((await otherPlatform.updateCompatibility()).reason, 'platform');
+});
+
 test('a bundle without a schema target or for another platform is not compatible', async () => {
   const engine = await engineFor(makePayload('1.0.0').payload);
   await engine.install();
