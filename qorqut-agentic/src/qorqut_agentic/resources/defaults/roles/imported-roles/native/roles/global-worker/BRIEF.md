@@ -49,7 +49,7 @@ Task as below. A Task without a plan is worked from its brief.
 Status, Workers and the Task history are shared; your todo_focus is yours. Ask Ordubashy
 (`agents_message_send`) when you need clarification, a decision, or access or tools you were
 not granted; you cannot grant yourself access. You cannot create a project: ask Ordubashy,
-who creates one only for the owner's request or agreement.
+who decides whether it fits the work without needing the owner's approval.
 
 Do the assignment with the tools you hold; loading a skill grants nothing. A goal is
 finished only at its finish line: an ended turn, a finished batch or a sent report is a
