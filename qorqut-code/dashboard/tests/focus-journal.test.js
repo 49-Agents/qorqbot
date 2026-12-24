@@ -41,7 +41,7 @@ async function fixture(t, {rows = [], layouts = {}, carried = [], hold = false, 
       if (window.hold && !/focus-layout/.test(url)) await new Promise(() => {});   // a server that never answers
       const layout = /\\/root\\/agents\\/([^/]+)\\/focus-layout$/.exec(url);
       if (layout) return structuredClone(window.layouts[layout[1]] || {revision: 0, blocks: [], statuses: {}});
-      return structuredClone(window.rows);
+      return {items: structuredClone(window.rows), next_cursor: null, total: window.rows.length};
     };
     const post = async (url, body) => {
       posts.push({url, body});

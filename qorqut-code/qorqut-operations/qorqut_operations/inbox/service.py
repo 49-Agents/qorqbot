@@ -34,7 +34,7 @@ SIGNOFF_ENTRY_LIMIT = 12
 # Tasks, Actions and Tables are followed through the discussion's follow state (a personal, sticky preference), not
 # through a subscription row; every other source keeps its subscription.
 THREAD_SOURCES = {'tasks': 'task', 'actions': 'action', 'data_tables': 'table'}
-CONSUMER = {'type': 'string', 'format': 'uuid'}
+CONSUMER = UUID
 SCOPE = {'scope': {'enum': ['project', 'global']}}
 SOURCE_ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 # The installation owner or Ordubashy may manage a global worker's subscriptions; omitted, the caller's own.
@@ -115,7 +115,7 @@ class InboxService:
                 ('event_ids',), instruction_text('service-acknowledge-exact-handled-events-a-read-or-a')),
             'inbox_subscribe': ({**TARGET, **WORKER, 'include_related': {'type': 'boolean'}}, ('source_type', 'source_id'),
                 instruction_text('service-follow-an-authorized-item-a-task-action-or')),
-            'inbox_unsubscribe': ({**WORKER, 'subscription_id': {'type': 'string', 'format': 'uuid'},
+            'inbox_unsubscribe': ({**WORKER, 'subscription_id': UUID,
                 'source_type': {'enum': list(THREAD_SOURCES)}, 'source_id': SOURCE_ID}, (),
                 instruction_text('service-remove-an-explicit-subscription-by-subscription-id-or')),
         }

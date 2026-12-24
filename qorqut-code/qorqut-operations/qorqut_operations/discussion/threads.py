@@ -30,19 +30,17 @@ from qorqut_operations.global_agents import global_profile, is_coordinator
 from qorqut_operations import owner_text
 
 BODY = {"type": "string", "minLength": 1, "maxLength": 20000}
-RELAY_SOURCE = schema({"provider": {"enum": ["claude", "codex", "owner_conversation", "thread", "agent_message"]},
-                       "session_id": IDENTITY, "message_id": IDENTITY, "conversation_id": IDENTITY})
-RELAY = {"description": instruction_text('threads-optional-attribution-of-a-relayed-statement-the-registered'),
-         "oneOf": [
-             schema({"kind": {"const": "explicit_owner_statement"}, "owner_id": IDENTITY,
-                     "statement_text": {"type": "string", "minLength": 1, "maxLength": 20000}, "source": RELAY_SOURCE},
-                    ("kind", "owner_id", "statement_text")),
-             schema({"kind": {"const": "owner_intent"}, "owner_id": IDENTITY,
-                     "statement_text": {"type": "string", "minLength": 1, "maxLength": 20000}, "source": RELAY_SOURCE},
-                    ("kind", "owner_id", "statement_text")),
-             schema({"kind": {"const": "agent_report"}, "agent_id": IDENTITY,
-                     "report_text": {"type": "string", "minLength": 1, "maxLength": 20000}, "source": RELAY_SOURCE},
-                    ("kind", "agent_id", "report_text"))]}
+RELAY_KINDS = ("explicit_owner_statement", "owner_intent", "agent_report")
+RELAY_SOURCES = ("claude", "codex", "owner_conversation", "thread", "agent_message")
+RELAY_TEXT_LIMIT = 20000
+# One flat shape for every kind: the owner is always the installation's own owner (the server fills it in), ``agent_id``
+# names the reporting agent of an agent_report, and ``from`` with ``message_id`` says where the words were said. The rules
+# that one schema per kind used to state are checked in ``attribution``. What is stored keeps its earlier form
+# (``owner_id`` and ``statement_text``, or ``agent_id`` and ``report_text``, and ``source``), so records, the Trace and
+# the owner filters read old and new relays alike.
+RELAY = schema({"kind": {"enum": list(RELAY_KINDS)}, "text": {"type": "string"}, "agent_id": {"type": "string"},
+                "from": {"enum": list(RELAY_SOURCES)}, "message_id": {"type": "string"}}, ("kind", "text"))
+RELAY["description"] = instruction_text('threads-optional-attribution-of-a-relayed-statement-the-registered')
 THREAD_READ = {**PAGE}
 SELF = {"kind": "self"}
 NOTE_REF_LIMIT = 10
@@ -86,6 +84,28 @@ def _registered_coordinator(uow, principal_id) -> bool:
     return is_coordinator(uow.connection, principal_id)
 
 
+def relay_text(relay: Mapping) -> str:
+    """The relayed words of a relay as a tool takes it (``text``), or of one in the earlier per-kind shape that a plan
+    prepared before the change may still carry."""
+    value = relay.get("text")
+    if value is None:
+        value = relay.get("report_text") if relay.get("kind") == "agent_report" else relay.get("statement_text")
+    return value if isinstance(value, str) else ""
+
+
+def _relay_source(relay: Mapping) -> dict:
+    """Where the relayed words were said, in the stored ``source`` form; ``{}`` when the relay names nothing."""
+    if "source" in relay:                      # the earlier shape, from a plan prepared before the change
+        return {key: value for key, value in dict(relay["source"] or {}).items() if value}
+    source = {"provider": relay.get("from"), "message_id": relay.get("message_id")}
+    source = {key: value for key, value in source.items() if value}
+    if "provider" in source and source["provider"] not in RELAY_SOURCES:
+        raise DomainError("validation_error", "A relay's from must be one of " + ", ".join(RELAY_SOURCES))
+    if "message_id" in source and (not isinstance(source["message_id"], str) or len(source["message_id"]) > 200):
+        raise DomainError("validation_error", "A relay's message_id must be text of at most 200 characters")
+    return source
+
+
 def attribution(ctx, uow, relay: Mapping | None) -> tuple[str, dict]:
     """The attributed speaker and the stored attribution of a comment by ``ctx``'s principal."""
     if relay is None:
@@ -95,22 +115,30 @@ def attribution(ctx, uow, relay: Mapping | None) -> tuple[str, dict]:
     if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id
             or not _registered_coordinator(uow, ctx.principal_id)):
         raise DomainError("forbidden", "Only the registered coordinator may relay a statement")
+    text = relay_text(relay)
+    if not text.strip() or len(text) > RELAY_TEXT_LIMIT:
+        raise DomainError("validation_error", f"A relay's text must be 1 to {RELAY_TEXT_LIMIT:,} characters")
     if kind in {"explicit_owner_statement", "owner_intent"}:
         owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()
-        if owner is None or owner["owner_principal_id"] != relay["owner_id"]:
+        if owner is None or not owner["owner_principal_id"]:
+            raise DomainError("validation_error", "The installation has no registered owner to relay")
+        if relay.get("owner_id") not in (None, owner["owner_principal_id"]):
             raise DomainError("validation_error", "An owner relay must name the registered installation owner")
-        stored = {"kind": kind, "owner_id": relay["owner_id"], "statement_text": relay["statement_text"]}
-        speaker = relay["owner_id"]
+        speaker = owner["owner_principal_id"]
+        stored = {"kind": kind, "owner_id": speaker, "statement_text": text}
     elif kind == "agent_report":
         # A new report names another current global; a stored report keeps its attribution whatever its speaker became.
-        speaker = relay["agent_id"]
+        speaker = relay.get("agent_id")
+        if not isinstance(speaker, str) or not speaker:
+            raise DomainError("validation_error", "An agent_report relay needs agent_id: the agent whose report it is")
         if speaker == ctx.principal_id or global_profile(uow.connection, speaker) is None:
             raise DomainError("validation_error", "An agent report must name another current global agent")
-        stored = {"kind": kind, "agent_id": speaker, "report_text": relay["report_text"]}
+        stored = {"kind": kind, "agent_id": speaker, "report_text": text}
     else:
         raise DomainError("validation_error", "Unknown relay kind")
-    if relay.get("source"):
-        stored["source"] = dict(relay["source"])
+    source = _relay_source(relay)
+    if source:
+        stored["source"] = source
     return speaker, stored
 
 
@@ -192,7 +220,7 @@ def plan_comment(ctx, uow, builder, item: ThreadItem, *, note, summary, refs, re
     summary = normalize_summary(summary)
     refs = list(refs or ())
     if relay and not note:
-        note = relay['report_text'] if relay['kind'] == 'agent_report' else relay['statement_text']
+        note = relay_text(relay)
         if len(note) > 2000:
             raise DomainError("validation_error", "A relayed statement longer than 2000 characters needs a note that says what it means here")
     if summary and not note:

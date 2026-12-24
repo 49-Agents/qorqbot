@@ -179,6 +179,21 @@ class SignoffSourceTests(unittest.TestCase):
         repeated = self.invoke('signoffs_source_link', {'source': self.source, 'signoff_id': created['signoff']['id']})
         self.assertEqual(result, repeated)
 
+    def test_signoffs_list_answers_each_signoffs_sources(self):
+        # One Signoff opened from a Task, the same one linked to a second Task, and one opened from nothing.
+        linked = self.create('linked')['signoff']
+        project_source = {**self.source, 'id': 'project-work', 'project_id': self.project}
+        self.invoke('signoffs_source_link', {'source': project_source, 'signoff_id': linked['id']})
+        alone = self.create('alone', source=False)['signoff']
+        items = {item['id']: item for item in self.invoke('signoffs_list', {})['items']}
+        self.assertEqual({(source['type'], source['id'], source['project_id']) for source in items[linked['id']]['sources']},
+                         {('task', 'work', None), ('task', 'project-work', self.project)})
+        self.assertEqual(items[alone['id']]['sources'], [])
+        # Only the list gains the field: a detail read is unchanged.
+        result = self.app.invoke(self.ctx, 'signoffs_get', {'signoff_id': linked['id']}, {'idempotency_key': new_id()})
+        self.assertEqual(result.status, 'ok', result.error)
+        self.assertNotIn('sources', plain(result.data)['signoff'])
+
     def test_legacy_status_is_diagnostic_and_new_manual_status_is_refused(self):
         with self.db.transaction() as uow:
             uow.repository('tasks', project_id=None).update('work', {'status': 'needs_input'}, expected_revision=1)

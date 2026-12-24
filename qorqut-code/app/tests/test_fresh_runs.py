@@ -1,6 +1,6 @@
 """The driver that starts runs in a fresh conversation: any number of agents and sources, over a source and hosts that are fakes.
 The Learning Applier's own use of it is in ``test_experience_runs.py``."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import sqlite3
 from types import SimpleNamespace as NS
@@ -26,6 +26,9 @@ class Database:
     @contextmanager
     def read(self):
         yield NS(connection=self.connection)
+
+    def observe(self, name):
+        return nullcontext()
 
     @contextmanager
     def transaction(self, operation=None):

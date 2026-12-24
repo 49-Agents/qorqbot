@@ -1,0 +1,23 @@
+- id: content_piece
+  based_on: task
+  label: Piece of content
+  plural: Pieces of content
+  fields:
+    - {id: file, label: File, type: string}
+
+- id: content_blob
+  based_on: task
+  label: Content blob
+  plural: Content blobs
+  fields:
+    - {id: file, label: File, type: string}
+
+- id: content_posting
+  based_on: task
+  label: Posting
+  plural: Postings
+
+- id: content_post
+  based_on: story
+  label: Post
+  plural: Posts

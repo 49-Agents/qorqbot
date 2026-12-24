@@ -1,0 +1,17 @@
+/* A record-list workspace an extension declares in its manifest (docs/EXTENSION-CONTRACT.md section 6). Its top row is
+   the Focus tab's row (css/agent-focus.css): one launcher per list, the quiet divider, then the attention queue's place.
+   Below it, the selected list: one section per project, records as the record panel's compact rows. */
+.agpad .tbody > .agfocus.record-lists { overflow:hidden; padding-bottom:0; }
+.record-lists-panel { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:2px 6px 18px; min-width:0; }
+.record-lists-toolbar { display:flex; justify-content:flex-end; align-items:center; padding:2px 4px 8px; }
+.record-lists-closed { display:inline-flex; align-items:center; gap:6px; font-size:11px; color:var(--fg-2); cursor:pointer; }
+.record-lists-closed input { width:13px; height:13px; min-height:0; margin:0; padding:0; accent-color:var(--fg-2); }
+.record-lists-status, .record-lists-error, .record-lists-empty { margin:5px 6px; font-size:12px; }
+.record-lists-group { margin:0 0 14px; min-width:0; }
+.record-lists-group h3 { margin:0 0 3px; padding:0 6px; font-size:10px; font-weight:600; letter-spacing:.06em;
+  text-transform:uppercase; color:var(--fg-3); }
+/* The record's own field values follow its title, small and muted; a long one is cut rather than wrapped. */
+.record-lists-fields { flex:none; min-width:0; max-width:55%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  font-size:10.5px; color:var(--fg-3); }
+.record-lists-file { flex:none; min-height:22px; height:22px; padding:0 7px; font-size:10px; color:var(--fg-2); }
+.record-lists-chip-icon { display:inline-flex; align-items:center; justify-content:center; flex:none; }

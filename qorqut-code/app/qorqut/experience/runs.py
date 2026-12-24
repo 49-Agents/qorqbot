@@ -33,6 +33,7 @@ from qorqut_operations.contracts import new_id
 from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE
 from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, moment, stamp
+from qorqut_operations.storage.database import labelled
 
 from .schema import RUNS
 
@@ -278,7 +279,7 @@ class ExperienceSource(RunSource):
                                        'result_json': {'reason': reason, **({'code': code} if code else {})}})
 
     def kickoff(self, run):
-        with self.runs.database.read() as uow:
+        with labelled(self.runs.database, 'experience.runs.kickoff'), self.runs.database.read() as uow:
             count = uow.connection.execute("SELECT count(*) FROM flares WHERE state='open'").fetchone()[0]
         return kickoff(run, self.runs.zone, count)
 

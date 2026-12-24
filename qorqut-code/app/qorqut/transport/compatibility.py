@@ -453,6 +453,48 @@ class DashboardCompatibility:
                 found[upload["metadata_json"]["journal_source_id"]].append(upload)
         return found
 
+    # The Journal navigation's page order: pinned pages first, then the newest edit, then the id. A cursor names the
+    # last row a page returned, so the next page continues exactly where the previous one stopped.
+    NOTE_PAGE_LIMIT = 100
+
+    @staticmethod
+    def note_page_key(document):
+        meta = document["metadata"]
+        return (meta.get("pinned") in (True, "true"), str(meta.get("updated") or document.get("updated_at") or ""), document["id"])
+
+    @staticmethod
+    def note_page_cursor(key):
+        return base64.urlsafe_b64encode(json.dumps(list(key)).encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def note_page_after(cursor):
+        """The decoded cursor position, or None without one. A cursor this route did not write is refused, never guessed."""
+        if not cursor:
+            return None
+        try:
+            pinned, updated, identity = json.loads(base64.urlsafe_b64decode(cursor.encode("ascii")))
+            if not isinstance(pinned, bool) or not isinstance(updated, str) or not isinstance(identity, str):
+                raise ValueError
+        except (ValueError, TypeError, UnicodeError):
+            raise DomainError("validation_error", "Invalid notes page cursor") from None
+        return (pinned, updated, identity)
+
+    @staticmethod
+    def note_page_follows(key, after):
+        if key[0] != after[0]:
+            return key[0] < after[0]        # a pinned page comes before every unpinned one
+        if key[1] != after[1]:
+            return key[1] < after[1]        # newest edit first
+        return key[2] > after[2]            # ties by id, ascending
+
+    @classmethod
+    def note_page_rows(cls, rows, after=None):
+        """Every row in the navigation's order, from the one after a cursor on (all of them without one)."""
+        ordered = sorted(rows, key=lambda row: row["id"])
+        ordered.sort(key=lambda row: cls.note_page_key(row)[1], reverse=True)   # stable: equal edits keep the id order
+        ordered.sort(key=lambda row: not cls.note_page_key(row)[0])              # stable: pinned pages first
+        return ordered if after is None else [row for row in ordered if cls.note_page_follows(cls.note_page_key(row), after)]
+
     def page_view(self, document, uow=None, context=None, *, journal_uploads=None):
         """A note or journal entry. Its ``filing`` (and each journal submission's) is the one current-source projection of the
         upload it references, taken from the document operations; ``context`` is the caller (it decides error redaction)."""
@@ -664,11 +706,33 @@ class DashboardCompatibility:
                 tag = request.query_params.get("tag")
                 target = self.project_target(context, request.query_params.get("target_project_id"))
                 rows = self.collection(context, tail[0] + "_list", {**({"tag": tag} if tag else {}), **target})
+                # Without a limit the whole list is answered exactly as before; with one, the navigation's own page order
+                # and a cursor. Only the rows actually returned are turned into views (and given their submissions).
+                if "limit" not in request.query_params:
+                    with self.runtime.database.read() as uow:
+                        uploads = self.journal_uploads(rows, uow)
+                        return JSONResponse([self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())) for row in rows])
+                limit = integer_parameter(request.query_params["limit"], "limit", 1, self.NOTE_PAGE_LIMIT)
+                ordered = self.note_page_rows(rows, self.note_page_after(request.query_params.get("cursor")))
+                selected = ordered[:limit]
                 with self.runtime.database.read() as uow:
-                    uploads = self.journal_uploads(rows, uow)
-                    return JSONResponse([self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())) for row in rows])
+                    uploads = self.journal_uploads(selected, uow)
+                    items = [self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())) for row in selected]
+                return JSONResponse({"items": items, "total": len(rows),
+                    "next_cursor": self.note_page_cursor(self.note_page_key(selected[-1])) if len(ordered) > limit else None})
             # page_view()'s filing status reads the Context queue's rows (coarse, global-only context_queue) and `jobs` directly
             # (coarse jobs_routines).
+            return revalidated(request, self.runtime.changes, {"documents", "jobs_routines", "context_queue"}, context.project_id, produce)
+        if len(tail) == 2 and tail[0] == "notes":
+            # One page in the same row shape as the list: the dashboard reads a page the loaded navigation pages do
+            # not hold (a remembered one). It is selected through the same authorized notes_list, so the project
+            # target is bound exactly as it is there, and a note outside this scope is simply not found.
+            def produce():
+                target = self.project_target(context, request.query_params.get("target_project_id"))
+                row = self.document_selector(context, tail[1], tail[0] + "_list", arguments=target)
+                with self.runtime.database.read() as uow:
+                    uploads = self.journal_uploads([row], uow)
+                    return JSONResponse(self.page_view(row, uow, context, journal_uploads=uploads.get(row["id"], ())))
             return revalidated(request, self.runtime.changes, {"documents", "jobs_routines", "context_queue"}, context.project_id, produce)
         if tail == ["assets"]:
             groups = {"polished": [], "drafted": []}

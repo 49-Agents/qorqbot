@@ -43,7 +43,7 @@ async function fixture(t) {
     const ICO_PLUS='+', ICO_UPLOAD='', SVG_TINBOX='', aicon=()=>'', agentGlyph=()=>'';
     const srcActive=()=>false, srcFilingLine=()=>'', workRelatedChips=()=>{};
     window.openJournal = (scope='/root') => { window.mount=journalMount(document.querySelector('#host'),{scope}); };
-    window.finish = (index, rows) => requests[index].resolve(rows);
+    window.finish = (index, rows) => requests[index].resolve(Array.isArray(rows) ? {items: rows, next_cursor: null, total: rows.length} : rows);
     window.fail = index => requests[index].reject(new TypeError('Network interrupted'));
   `});
   for (const file of ['js/writing.js', 'js/status-ball.js', 'js/lines-editor.js', 'js/notes.js']) await page.addScriptTag({path: path.join(dashboard, file)});

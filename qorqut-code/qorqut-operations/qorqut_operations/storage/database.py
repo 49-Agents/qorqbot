@@ -9,7 +9,7 @@ older format; an incompatible store is refused.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import logging
@@ -243,13 +243,24 @@ class _OptimisticConnection:
     committed since the snapshot was taken; it refuses at once otherwise, because waiting could not make the
     snapshot current again. A refusal marks the attempt and abandons it (``_WriterRequired``), and from then on
     every statement is refused the same way, so no handler in the code being run can carry on in a transaction
-    that is going to be discarded. Everything else is the underlying connection."""
-    __slots__ = ("_connection", "_attempt", "_changes", "_began")
+    that is going to be discarded. Everything else is the underlying connection.
 
-    def __init__(self, connection, attempt):
+    ``claim`` runs once, the moment the first write takes the writer, and returns the token that marks this unit as
+    the holder: from then until its release, a unit that waits for the writer can name it."""
+    __slots__ = ("_connection", "_attempt", "_changes", "_began", "_claim", "holder_token")
+
+    def __init__(self, connection, attempt, claim=None):
         self._connection, self._attempt = connection, attempt
         self._changes = connection.total_changes
         self._began = time.monotonic()
+        self._claim, self.holder_token = claim, None
+
+    def _took(self, when):
+        """The first write took the writer: note when, and register this unit as its holder once."""
+        self._attempt.wrote_at = when
+        if self._claim is not None:
+            claim, self._claim = self._claim, None
+            self.holder_token = claim()
 
     def _run(self, call, arguments):
         attempt = self._attempt
@@ -258,7 +269,7 @@ class _OptimisticConnection:
         if attempt.wrote_at is None:
             if self._connection.total_changes != self._changes:
                 # The statement before this one wrote; SQLite counted its rows only once they had been read back.
-                attempt.wrote_at = self._began
+                self._took(self._began)
             else:
                 self._began = time.monotonic()
         try:
@@ -275,7 +286,7 @@ class _OptimisticConnection:
         """Note when this unit first changed a row: it has held the writer since that statement began. A statement
         that takes the writer without changing anything is not seen here, which only makes the unit look idle."""
         if self._attempt.wrote_at is None and self._connection.total_changes != self._changes:
-            self._attempt.wrote_at = self._began
+            self._took(self._began)
 
     def execute(self, *arguments):
         return self._run(self._connection.execute, arguments)
@@ -418,6 +429,20 @@ class UnitOfWork:
         return row[0]
 
 
+def labelled(database, name):
+    """Name this unit's reads, unless an enclosing observation already names them.
+
+    ``Database.observe`` replaces the whole observation, so a labelled read reached from an engine operation would
+    drop that operation's name and its request, job and receipt ids -- the ids that say which request a slow unit
+    belonged to. Inside one, the enclosing name and ids stay and the unit is attributed to it; anywhere else the
+    unit carries the name it was given. The database is whatever object holds ``observe``: the store itself, or a
+    stand-in in a test."""
+    current = OBSERVATION.get()
+    if current[0] != 'unlabelled' or current[1] is not None or current[2] is not None or current[3] is not None:
+        return nullcontext()
+    return database.observe(name)
+
+
 class Database:
     # anyio's default worker pool plus the background threads that open units
     # (see docs/perf/... Stage 2 report); a bounded LIFO pool this size covers
@@ -441,6 +466,11 @@ class Database:
         self._closed = False
         # Write units of this process take SQLite's writer in arrival order (see ``WriterQueue``).
         self._writers = WriterQueue()
+        # The resolved name of the unit holding this store's writer, with a token that tells this store's own
+        # registration from another's: a unit that waited a second or more reports it as ``holder=``. Only a unit
+        # opened with ``BEGIN IMMEDIATE`` registers, because only that unit takes the writer at a known moment; a
+        # writer in another process and an optimistic unit that takes the writer at its first write are unknown.
+        self._holder: tuple[object, str] | None = None
 
     def _connect(self):
         connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False,
@@ -698,12 +728,14 @@ class Database:
         optimistic = attempt is not None
         started, acquired, outcome, healthy = time.monotonic(), None, 'ok', True
         queued, remaining = WriterQueue.REFUSED, None
+        helped_by = self._holder[1] if self._holder is not None else None
+        holder_token = None
         if writable and not optimistic:
             # Wait for this process's other writers here, in order, instead of polling SQLite for the lock. The
             # wait has the same bound, and giving up is the same failure, as SQLite refusing after its timeout.
             queued = self._writers.enter(self.busy_timeout)
             if not queued:
-                self._observe_unit(writable, operation, started, None, time.monotonic(), 'busy')
+                self._observe_unit(writable, operation, started, None, time.monotonic(), 'busy', held_by=helped_by)
                 raise storage_error(_BUSY)
             if queued == WriterQueue.AFTER_WAITING:
                 # What is left of the one busy timeout is all SQLite's own lock may still take (a writer in
@@ -733,6 +765,9 @@ class Database:
                 finally:
                     connection.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout * 1000)}")
             acquired = time.monotonic()
+            if writable and not optimistic:
+                # This unit has the writer from here to its release; a later unit that waits can name it.
+                holder_token = self._claim_writer(operation)
             # A coarse-tagged unit (the routine scheduler tick, job admission) opens
             # this on a fixed cadence whether or not there is anything to do; only a
             # real row change means the coarse kind actually moved (change_feed.py's
@@ -742,7 +777,11 @@ class Database:
             changes_before = connection.total_changes if writable else None
             # Everything an optimistic unit runs, the commit hooks below included, goes through the handle that
             # notices a refused write; an ordinary unit uses the connection itself.
-            handle = _OptimisticConnection(connection, attempt) if optimistic else connection
+            # An optimistic unit takes the writer at its first write, so it can only name itself from then on: the
+            # claim below runs at that moment, not at the open.
+            handle = (_OptimisticConnection(connection, attempt,
+                                            claim=(lambda: self._claim_writer(operation)) if writable else None)
+                      if optimistic else connection)
             uow = UnitOfWork(self, handle, writable=writable, project_id=project_id)
             yield uow
             publisher, captured, touched = self.assembly.change_publisher, None, ()
@@ -799,6 +838,9 @@ class Database:
                 except sqlite3.Error:
                     pass
             self._release(connection, healthy=healthy)
+            claimed = holder_token if not optimistic else getattr(handle, "holder_token", None)
+            if claimed is not None and self._holder is not None and self._holder[0] is claimed:
+                self._holder = None
             if queued:
                 self._writers.leave()
             ended = time.monotonic()
@@ -806,11 +848,11 @@ class Database:
                 # It held the writer only from its first write; one that never wrote was a read unit in effect.
                 wrote_at = attempt.wrote_at
                 self._observe_unit(wrote_at is not None, operation, started, acquired, ended, outcome,
-                                   blocking=0 if wrote_at is None else ended - wrote_at)
+                                   blocking=0 if wrote_at is None else ended - wrote_at, held_by=helped_by)
             else:
-                self._observe_unit(writable, operation, started, acquired, ended, outcome)
+                self._observe_unit(writable, operation, started, acquired, ended, outcome, held_by=helped_by)
 
-    def _observe_unit(self, writable, operation, started, acquired, ended, outcome, *, blocking=None):
+    def _observe_unit(self, writable, operation, started, acquired, ended, outcome, *, blocking=None, held_by=None):
         """Request timing and the slow-unit warning for one finished unit.
 
         ``wait`` is the time to open the transaction: for a writer, its place in this process's queue and then the
@@ -835,8 +877,17 @@ class Database:
             last_warned = _SLOW_UNIT_LAST_WARNED_AT.get(resolved_operation)
             if last_warned is None or ended - last_warned >= _SLOW_UNIT_WARNING_WINDOW_SECONDS:
                 _SLOW_UNIT_LAST_WARNED_AT[resolved_operation] = ended
-                LOGGER.warning('storage_transaction operation=%s request_id=%s job_id=%s receipt_id=%s wait_ms=%.1f hold_ms=%.1f outcome=%s',
-                    resolved_operation, request_id, job_id, receipt_id, wait * 1000, blocking * 1000, outcome)
+                # A wait of a second or more names what held the writer when this unit started waiting. Only this
+                # process's writers are visible, so another process's unit is unknown here.
+                waited_for = f" holder={held_by or 'unknown'}" if wait >= 1.0 else ''
+                LOGGER.warning('storage_transaction operation=%s request_id=%s job_id=%s receipt_id=%s wait_ms=%.1f hold_ms=%.1f outcome=%s%s',
+                    resolved_operation, request_id, job_id, receipt_id, wait * 1000, blocking * 1000, outcome, waited_for)
+
+    def _claim_writer(self, operation):
+        """Register this store's writer for the unit that just took it; return the token only that unit clears."""
+        token = object()
+        self._holder = (token, operation or OBSERVATION.get()[0])
+        return token
 
     @contextmanager
     def observe(self, operation, request_id=None, *, job_id=None, receipt_id=None):

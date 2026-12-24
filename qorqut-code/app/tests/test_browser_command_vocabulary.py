@@ -439,7 +439,7 @@ class RunTest(unittest.TestCase):
 class ClosedAndUnknownCommandsTest(VocabularyCase):
     def test_commands_closed_on_purpose_say_so(self):
         for name in ("launch", "start", "stop", "quit", "exit", "kill", "restart", "install", "connect", "close",
-                     "cookies", "storage", "network", "set", "mouse", "clipboard", "download"):
+                     "cookies", "storage", "network", "set", "mouse", "clipboard"):
             message = self.assertRefused([name], f"'{name}' is closed on purpose")
             self.assertNotIn("is not a supported browser command", message)
 
@@ -468,8 +468,29 @@ class ClosedAndUnknownCommandsTest(VocabularyCase):
         self.assertIn("An empty command is not a supported browser command", str(raised.exception))
 
     def test_the_new_commands_are_listed(self):
-        for name in ("read", "wait", "get", "scroll", "focus"):
+        for name in ("read", "wait", "get", "scroll", "focus", "download"):
             self.assertIn(name, COMMANDS)
+
+
+class DownloadTest(VocabularyCase):
+    """``download`` is a command the server runs over the tab, so the validator takes its two forms and the tool is never
+    given it."""
+
+    def test_it_takes_no_argument_or_one_ref(self):
+        for command in (["download"], ["download", "e12"], ["download", "@e12"], ["download", "f1e3"]):
+            validate_arguments(command)
+
+    def test_the_tool_is_never_given_it(self):
+        for command in (["download"], ["download", "e12"]):
+            with self.assertRaises(ValueError) as refused:
+                agent_browser.translate(command, "http://cdp")
+            self.assertIn("run by the server", str(refused.exception))
+
+    def test_an_argument_that_is_no_ref_is_refused_before_anything_runs(self):
+        self.assertRefused(["download", "e12", "e13"], "download takes no argument, or one ref")
+        self.assertRefused(["download", "/tmp/report.pdf"], "snapshot or observe ref like e12 or f1e3")
+        self.assertRefused(["download", "report.pdf"], "snapshot or observe ref like e12 or f1e3")
+        self.assertRefused(["download", "--path", "/tmp/report.pdf"], "download does not take '--path'")
 
 
 class LifecycleOptionsTest(VocabularyCase):

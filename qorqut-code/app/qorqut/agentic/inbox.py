@@ -8,6 +8,7 @@ made here. The receiver cursor and ordinary inbox appends commit or roll back to
 import json
 import logging
 import re
+import time
 
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut_operations.discussion.events import emit_event
@@ -20,6 +21,53 @@ EVENT_TYPE = "agentic_layer_changed"
 LOG = logging.getLogger(__name__)
 _INSTANCE = re.compile(r"inst_[0-9a-f]{32}")
 _CHANGE = re.compile(r"chg_[0-9a-f]{32}")
+
+# The pass asks for the authoring lock without waiting (``scan(lock_timeout=0)``), so every instant another authoring
+# write holds it is one skipped pass, and a line per pass buries the log. The first skip of a run is reported as it is;
+# repeats are counted and summarised every few minutes, and a run that never gets the lock past the stall bound is named
+# once. Any other failure keeps its own line, unchanged.
+SKIP_SUMMARY_SECONDS = 600.0
+SKIP_STALL_SECONDS = 60.0
+
+
+class SkipLog:
+    """Counts consecutive skipped passes for one reason, so the log shows the run rather than every pass."""
+
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._started = None        # when the current run of consecutive skips began; None between runs
+        self._run = 0               # skips in the current run
+        self._stalled = False       # whether this run has already been reported as a stall
+        self._summary_at = None     # when the last summary line was written
+        self._since = 0             # skips since that summary
+        self._longest = (0, 0.0)    # (skips, seconds) of the longest run seen since that summary
+
+    def skipped(self, code: str, error_type: str) -> None:
+        """Record one skip; log only the first of its run, a periodic summary, and a stall."""
+        now = self._clock()
+        if self._summary_at is None:
+            self._summary_at = now
+        if self._started is None:
+            self._started = now
+            self._run, self._stalled = 0, False
+            LOG.warning("Agentic inbox reconcile failed: %s (%s)", code, error_type)
+        self._run += 1
+        self._since += 1
+        lasted = now - self._started
+        self._longest = max(self._longest, (self._run, lasted))
+        if not self._stalled and lasted > SKIP_STALL_SECONDS:
+            self._stalled = True
+            LOG.warning("Agentic inbox reconcile stalled: the authoring lock stayed busy for %.0f s (%d skipped passes)",
+                        lasted, self._run)
+        if now - self._summary_at >= SKIP_SUMMARY_SECONDS:
+            count, seconds = self._longest
+            LOG.warning("Agentic inbox reconcile skipped: %d passes in the last %.0f min; longest run %d passes over %.0f s",
+                        self._since, (now - self._summary_at) / 60.0, count, seconds)
+            self._summary_at, self._since, self._longest = now, 0, (0, 0.0)
+
+    def passed(self) -> None:
+        """A scan ran: the run of skips is over."""
+        self._started, self._run, self._stalled = None, 0, False
 
 
 def recipient(connection):
@@ -35,9 +83,11 @@ def recipient(connection):
 
 
 class AgenticInboxBridge:
-    def __init__(self, layer):
+    def __init__(self, layer, *, clock=time.monotonic):
         self.layer = layer
         self._last_callback_failure = None
+        # The throttled skip counter of this bridge's pass (see ``SkipLog``); the clock is injectable for its tests.
+        self.skips = SkipLog(clock)
 
     @property
     def last_callback_failure(self):
@@ -160,13 +210,18 @@ class AgenticInboxBridge:
 def _reported(bridge, error):
     """Record and log one failed step of the agentic reconcile as a bounded diagnostic.
 
-    No exception text, paths, attribution or file contents enter it. Pending durable work remains retryable.
+    No exception text, paths, attribution or file contents enter it. Pending durable work remains retryable. A busy
+    authoring lock is what an ordinary pass of a busy installation sees: it is counted and summarised instead of one
+    line per pass, and anything else is reported exactly as it was.
     """
     code = getattr(error, "code", None)
     if not isinstance(code, str) or re.fullmatch(r"[A-Za-z0-9_]{1,80}", code) is None:
         code = "agentic_callback_failed"
     error_type = type(error).__name__[:80]
     bridge._last_callback_failure = {"code": code, "error_type": error_type, "observed_at": utc_now()}
+    if code == "lock_timeout":
+        bridge.skips.skipped(code, error_type)
+        return
     LOG.warning("Agentic inbox reconcile failed: %s (%s)", code, error_type)
 
 
@@ -191,6 +246,7 @@ def attach_agentic_inbox(runtime, layer, inbox):
         raise DomainError("invalid_configuration", "Conflicting agentic inbox attachment")
     bridge = AgenticInboxBridge(layer)
     previous = backend.reconcile
+    from qorqut.native_chat.nudges import pass_timing
     scanned = [True]   # whether this pass's scan ran, for the diagnostic the drain keeps while it lasts
 
     def scan():
@@ -208,12 +264,14 @@ def attach_agentic_inbox(runtime, layer, inbox):
             _reported(bridge, error)
         else:
             scanned[0] = True
+            bridge.skips.passed()
 
     def reconcile(uow):
         if previous is not None:
             previous(uow)
         connection = uow.connection
         connection.execute("SAVEPOINT agentic_inbox_drain")
+        started = time.monotonic()
         try:
             # A restored/foreign feed must fail before draining can append events
             # that happen to fill the missing sequence numbers.
@@ -230,6 +288,8 @@ def attach_agentic_inbox(runtime, layer, inbox):
             if scanned[0]:
                 bridge._last_callback_failure = None
             return result
+        finally:
+            pass_timing().part("agentic drain", time.monotonic() - started)
 
     bridge._backend, bridge._hook, bridge._scan = backend, reconcile, scan
     host.agentic_inbox_bridge = runtime.agentic_inbox_bridge = bridge

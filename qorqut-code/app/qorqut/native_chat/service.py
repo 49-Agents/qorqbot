@@ -24,6 +24,7 @@ import time
 
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut.managed_runtime import mode
+from qorqut_operations.storage.database import labelled
 
 from . import store
 from .arbiter import AgentLocks, InputArbiter
@@ -104,7 +105,7 @@ class NativeBackend:
                 store.recover_claimed(uow.connection)
             self._recovered = True
         self.undeliver_ineligible()
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.service.run_once'), self.database.read() as uow:
             agents = store.observed_agents(uow.connection, self.runtime.paths)
             open_agents = {row["agent_id"] for row in store.open_sessions(uow.connection)}
         for profile in agents:
@@ -156,7 +157,7 @@ class NativeBackend:
 
         Eligibility is checked again under the agent's lock inside the write transaction, so a recipient restored meanwhile
         keeps its queue. Closed writes refuse the transaction, as they refuse startup recovery, and nothing is settled."""
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.service.undeliver_ineligible'), self.database.read() as uow:
             candidates = [agent for agent in store.waiting_agents(uow.connection)
                           if store.active_profile(uow.connection, agent) is None]
         for agent_id in candidates:
@@ -193,7 +194,7 @@ class NativeBackend:
                 step = self.indexer.step(profile, session)
                 if step.more:
                     self.wake()
-            with self.database.read() as uow:
+            with labelled(self.database, 'native_chat.service.observe'), self.database.read() as uow:
                 waiting = bool(store.waiting_inputs(uow.connection, profile["agent_id"]))
             if waiting:
                 self.arbiter.dispatch(profile["agent_id"])
@@ -253,7 +254,7 @@ class NativeBackend:
             waiting.setdefault(event["message_uuid"], [reason, 0])
         for message_uuid, entry in list(waiting.items()):
             entry[1] += 1
-            with self.database.read() as uow:
+            with labelled(self.database, 'native_chat.service.apply_blocked'), self.database.read() as uow:
                 row = store.input_by_message_uuid(uow.connection, agent_id, message_uuid)
             if row is not None and row["state"] == STATE_SUBMITTED:
                 with self.database.transaction(operation="native_chat.prompt_blocked") as uow:
@@ -265,13 +266,13 @@ class NativeBackend:
 
     def finish_ended(self) -> None:
         """The final capture of every session that ended: exact exit evidence, a stable observation, then the verified tail."""
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.service.finish_ended'), self.database.read() as uow:
             pending = store.unfinalized_sessions(uow.connection)
         for session in pending:
             if self._stop_event.is_set():
                 return
             with self.locks(session["agent_id"]):
-                with self.database.read() as uow:
+                with labelled(self.database, 'native_chat.service.finish_ended'), self.database.read() as uow:
                     profile = store.active_profile(uow.connection, session["agent_id"], self.runtime.paths)
                 if profile is None:
                     self.indexer.give_up_final(session, "agent_inactive")

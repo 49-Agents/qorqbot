@@ -26,6 +26,7 @@ from typing import Callable, Iterable
 from qorqut import extension_contract
 from qorqut.composition.extension_deliveries import TABLE
 from qorqut_agentic.behavior.instructions import EXTENSION_REST_FILE as REST_FILE, extension_notes
+from qorqut_operations.storage.database import labelled
 
 __all__ = ["Composition", "Entry", "TimedNudges", "applies", "compose", "due", "entries_for", "read_entries", "record", "stop_issues",
            "tool_notes", "watched_tools"]
@@ -309,7 +310,7 @@ class TimedNudges:
             return "none"
         from qorqut.native_chat import store
         now = self.clock()
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'extension_hooks.send_due'), self.runtime.database.read() as uow:
             last = {(row["extension_id"], row["entry_id"]): row["at"] for row in uow.connection.execute(
                 f"SELECT extension_id,entry_id,max(delivered_at) AS at FROM {TABLE} WHERE agent_id=? AND point='timed' "
                 "GROUP BY extension_id,entry_id", (agent_id,))}
@@ -352,7 +353,7 @@ class TimedNudges:
         # submitted (or may have been) is the delivery and nothing more is sent for the slot.
         slot = "extension-timed:" + hashlib.sha256(json.dumps(sorted(
             [e.extension_id, e.entry_id, last[(e.extension_id, e.entry_id)]] for e in ready)).encode()).hexdigest()[:32] + ":"
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'extension_hooks.send_due'), self.runtime.database.read() as uow:
             earlier = {row["source_key"]: dict(row) for row in uow.connection.execute(
                 "SELECT source_key,state,id,session_id,settled_at,updated_at FROM native_inputs WHERE agent_id=? "
                 "AND substr(source_key,1,?)=? ORDER BY attempt", (agent_id, len(slot), slot))}
@@ -369,7 +370,7 @@ class TimedNudges:
         # the failed base with each, up to the cap, from the latest one's end. A new session is tried at once.
         from qorqut_operations.inbox_nudges.contracts import FAILED
         from qorqut_operations.inbox_nudges.state import TRAILING, retry_delay
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'extension_hooks.send_due'), self.runtime.database.read() as uow:
             trailing = [dict(row) for row in uow.connection.execute(
                 "SELECT state,session_id,settled_at,updated_at FROM native_inputs WHERE agent_id=? "
                 "AND substr(source_key,1,16)='extension-timed:' ORDER BY sequence DESC LIMIT ?", (agent_id, TRAILING))]

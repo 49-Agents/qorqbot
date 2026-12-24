@@ -16,6 +16,7 @@ from qorqut.transport import mcp
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import ArtifactRef, InvocationContext, OperationResult, PolicyDecision, Principal, plain
+from qorqut_operations.records import public_ids
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.roles import GLOBAL_WORKER_ROLE
 from qorqut_operations.storage.database import Database
@@ -476,10 +477,16 @@ class TransportLookupTests(Harness):
         def agent_context(principal, *, diagnostic=False, project_id=None, session_registration_id=None,
                           review_project_id=None):
             return replace(base, project_id=project_id, review_project_id=review_project_id)
-        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context)
+        # The scope options' public ids are read from the database.
+        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
         self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()),
                         delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+
+    def shown(self, internal):
+        """Agents over MCP are shown a record's public id, never its internal one."""
+        with self.db.read() as uow:
+            return public_ids.registered(uow.connection, internal)
 
     def send(self, name, arguments):
         with patch.object(mcp.logger, 'exception'):  # No live request: the tasks_get timeline delivery is skipped.
@@ -490,7 +497,7 @@ class TransportLookupTests(Harness):
         task = self.legacy(self.alpha)
         read = self.send('tasks_get', {'task_id': task['id']})
         self.assertEqual(read['status'], 'ok', read)
-        self.assertEqual(read['data']['task']['project_id'], self.alpha)
+        self.assertEqual(read['data']['task']['project_id'], self.shown(self.alpha))
         written = self.send('tasks_comment', {'task_id': task['id'], 'text': 'Over MCP.', 'idempotency_key': str(uuid4())})
         self.assertEqual(written['status'], 'ok', written)
         self.assertEqual(self.comments(task['id']), [(self.alpha, 'Over MCP.')])
@@ -550,14 +557,14 @@ class TransportLookupTests(Harness):
                 self.assertEqual([item['id'] for item in over_mcp['data']['items']], [item['id'] for item in items[20:]])
 
     def test_a_generated_short_id_is_found_by_its_exact_match(self):
-        # tasks_create gives a short id (five characters, too short for the shortened-UUID suggestion): passed alone over
-        # MCP it is found exactly, in its project, for reads and writes alike.
+        # tasks_create gives a short id (six characters): passed alone over MCP it is found exactly, in its project, for
+        # reads and writes alike, and in either case.
         task = self.create(self.beta)
-        self.assertEqual(len(task['id']), 5)
+        self.assertEqual(len(task['id']), 6)
         for given in (task['id'], task['id'].upper()):
             read = self.send('tasks_get', {'task_id': given})
             self.assertEqual(read['status'], 'ok', read)
-            self.assertEqual((read['data']['task']['id'], read['data']['task']['project_id']), (task['id'], self.beta))
+            self.assertEqual((read['data']['task']['id'], read['data']['task']['project_id']), (task['id'], self.shown(self.beta)))
         written = self.send('tasks_comment', {'task_id': task['id'], 'text': 'Short.', 'idempotency_key': str(uuid4())})
         self.assertEqual(written['status'], 'ok', written)
         self.assertEqual(self.comments(task['id']), [(self.beta, 'Short.')])

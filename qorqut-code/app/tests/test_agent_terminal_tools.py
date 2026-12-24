@@ -6,7 +6,7 @@ in the same conversation; kill closes it and turns it off; ping (and the owner-i
 The tool names, schemas and the stored plan binding keep their shape. Stand-ins replace the opener, the arbiter and the database;
 nothing here starts a host or a client.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import inspect
 from types import SimpleNamespace
 import unittest
@@ -80,7 +80,8 @@ class Case(unittest.TestCase):
         self.arbiter = FakeArbiter(InputResult(state=STATE_SUBMITTED, reason="accepted_by_host"))
         self.runtime = SimpleNamespace(
             native_chat=SimpleNamespace(opener=self.opener, arbiter=self.arbiter), managed_runtime=self.managed,
-            database=SimpleNamespace(read=read), paths=SimpleNamespace(runtime="/r"), application=SimpleNamespace())
+            database=SimpleNamespace(read=read, observe=lambda _name: nullcontext()),
+            paths=SimpleNamespace(runtime="/r"), application=SimpleNamespace())
         self.control = TerminalControl.__new__(TerminalControl)
         self.control.runtime = self.runtime
         self.target = {"agent_id": AGENT, "revision": 3}

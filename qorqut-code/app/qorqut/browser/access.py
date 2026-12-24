@@ -192,10 +192,12 @@ class BrowserAccess:
             raise DomainError("validation_error", "commands must be a list of 1 to %d commands, each a non-empty list of strings"
                               % _BATCH_LIMIT)
         # Every command is checked before the first one runs: a refused tenth must not leave nine half-done steps.
-        from . import captcha, tab_reference
+        from . import captcha, download, tab_reference
         for index, command in enumerate(commands):
             if captcha.is_command(command):
                 raise DomainError("validation_error", f"commands[{index}]: captcha goes in a call of its own, as command.")
+            if download.is_command(command):
+                raise DomainError("validation_error", f"commands[{index}]: download goes in a call of its own, as command.")
             if tab_reference.is_command(command):
                 raise DomainError("validation_error", f"commands[{index}]: tab-reference goes in a call of its own, as command.")
             try:
@@ -279,12 +281,14 @@ class BrowserAccess:
         return result
 
     def _runner(self, actor, command):
-        """What runs a checked command: ``agent-browser`` for a page command, the server itself for ``captcha`` and
-        ``tab-reference``."""
+        """What runs a checked command: ``agent-browser`` for a page command, the server itself for ``captcha``,
+        ``download`` and ``tab-reference``."""
         from qorqut.bootstrap import browser
-        from . import captcha, tab_reference
+        from . import captcha, download, tab_reference
         if captcha.is_command(command):
             return captcha.runner(self.runtime, actor.principal.id)
+        if download.is_command(command):
+            return download.runner(self.runtime, actor.principal.id)
         if tab_reference.is_command(command):
             return tab_reference.runner()
         try:

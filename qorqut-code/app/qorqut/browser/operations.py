@@ -4,6 +4,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .agent_browsers import ACTIONS
 
 from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.application.plans import UUID
 
 
 BROWSER_OPERATION = "browser_turn"
@@ -11,7 +12,7 @@ AGENT_BROWSER_MANAGE = "agent_browser_manage"
 WEBSITE_SIGN_IN = "website_sign_in"
 
 
-_UUID = {"type": ["string", "null"], "format": "uuid"}
+_UUID = {"anyOf": [UUID, {"type": "null"}]}
 _TEXT = {"type": ["string", "null"], "maxLength": 2000}
 
 
@@ -39,8 +40,8 @@ def register_browser_operation(runtime):
                         "description": "One command, each word its own item. Commands: read, observe, snapshot, get, click, dblclick, "
                                        "fill, type, press, hover, focus, check, uncheck, select, upload, drag, find, scroll, wait, "
                                        "goto, go-back, go-forward, reload, tab-list, tab-new, tab-select, tab-close, frame, eval, "
-                                       "screenshot, pdf, console, resize, dialog-accept, dialog-dismiss, captcha, tab-reference. The browser skill "
-                                       "gives their arguments."},
+                                       "screenshot, pdf, console, resize, dialog-accept, dialog-dismiss, captcha, tab-reference, "
+                                       "download. The browser skill gives their arguments."},
             "commands": {"type": ["array", "null"], "minItems": 1, "maxItems": 10,
                          "items": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "maxLength": 2000}},
                          # A plain string, not a tool-instructions key: the wording ships with the code that enforces it.

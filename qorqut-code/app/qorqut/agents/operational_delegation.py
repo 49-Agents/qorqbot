@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from qorqut_operations.application.plans import UUID as UUID_SCHEMA
 from qorqut_operations.project_lifecycle import is_archived_project
 from qorqut_operations.contracts import (ChangeSet, DomainError, ExpectedTarget, PreparedChange, ResourceRef,
                                          canonical_bytes, new_id, plain, utc_now)
@@ -1192,7 +1193,7 @@ class OperationalDelegationOperations:
         self.registry = registry
         self.application = application
 
-        uuid = {"type": "string", "format": "uuid"}
+        uuid = UUID_SCHEMA
         text = {"type": "string", "minLength": 1, "maxLength": 10_000}
         object_schema = {"type": "object"}
         list_schema = {"type": "array"}
@@ -1210,7 +1211,7 @@ class OperationalDelegationOperations:
                 read=lambda ctx, args, options, uow, operation=name: self.read(operation, ctx, args, uow)))
 
         create_properties = {
-            "project_id": {"type": ["string", "null"], "format": "uuid"},
+            "project_id": {"anyOf": [UUID_SCHEMA, {"type": "null"}]},
             "scope": object_schema, "objective": text, "plan": object_schema,
             "allowed_operations": {"type": "array", "items": {"type": "string"}, "minItems": 0, "maxItems": 100},
             "links": object_schema, "constraints": object_schema,

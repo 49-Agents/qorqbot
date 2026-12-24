@@ -11,14 +11,14 @@ itself stays where it was posted). A report with no Task has no row and reads ``
 """
 from dataclasses import replace
 
-from qorqut_operations.application.plans import schema
+from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
 TABLE = 'signoff_report_tasks'
 REPORT_TASK = schema({'id': {'type': 'string', 'minLength': 1, 'maxLength': 300},
-    'project_id': {'type': ['string', 'null'], 'format': 'uuid'}}, ('id',))
+    'project_id': {'anyOf': [UUID, {'type': 'null'}]}}, ('id',))
 SCHEMA = (
     '''CREATE TABLE signoff_report_tasks (
  signoff_id TEXT PRIMARY KEY REFERENCES signoffs(id),

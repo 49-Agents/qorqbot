@@ -37,6 +37,7 @@ from qorqut_context.integration.queue.queue import encode, general_arguments, ge
 from qorqut_operations import local_time
 from qorqut_operations.application.plans import utc_clock
 from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.records import public_ids
 
 SETTLE = timedelta(minutes=15)            # a day is digested this long after its local midnight
 MAX_DAYS = 7                              # days one run digests; a longer gap is caught up by the following runs
@@ -221,7 +222,7 @@ class ActionDigests:
         heading = NO_TASK if task is None else "Task: " + task[0]
         excerpt = None if task is None else task[1]
         parts = [f"- {occurred(snapshot.get('occurred') or {}, row['created_at'], day, zone)}, {names.actor(row)}: "
-                 f"{clip(snapshot['text'], 4000)} (ref {row['action_id'][:8]})"]
+                 f"{clip(snapshot['text'], 4000)} (ref {names.action(row['action_id'])})"]
         others = [names.project(value) for value in snapshot.get("project_ids", []) if value != project]
         if others:
             parts.append("  Also for: " + ", ".join(others) + ".")
@@ -241,7 +242,7 @@ class ActionDigests:
         where = ("Global" if project is None else "project " + names.project(project)) + (
             "" if task is None else ", Task " + quoted(task[0]))
         subject = f"the Action recorded {recorded} by {names.actor(row)} ({where})"
-        ref = f"(ref {row['action_id'][:8]})"
+        ref = f"(ref {names.action(row['action_id'])})"
         if row["operation"] == "remove":
             return Entry("withdrawn", row["sequence"], CORRECTIONS_SECTION, None,
                          f"- Withdrawn: {subject}, {quoted(clip(before['text'], 4000))}, did not happen as recorded. {ref}",
@@ -369,6 +370,14 @@ class Names:
         if performer is None:
             return f"a delegated worker of {recorder}"
         return performer if row["performed_by"] == row["recorded_by"] else f"{performer} (recorded by {recorder})"
+
+    def action(self, action_id) -> str:
+        """The Action's public id: what the digest text refers to an Action by. An id that cannot be named is written as
+        the store holds it, so a digest is never lost to naming."""
+        try:
+            return public_ids.public_for(self.connection, action_id, "record") or action_id
+        except DomainError:
+            return action_id
 
     def task(self, task_id):
         """``(title, excerpt)`` of the Task, or None when the Action links none or it no longer exists."""

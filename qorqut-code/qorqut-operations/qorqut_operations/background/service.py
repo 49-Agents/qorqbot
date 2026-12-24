@@ -164,13 +164,21 @@ class BackgroundService:
         if slot and slot["state_json"].get("job_id") == row["id"]:
             slots.update(key, {"state_json": {**slot["state_json"], "done": True}}, expected_revision=slot["revision"])
 
+    def _signoff_finish(self, row, uow):
+        if row["state"] not in {"succeeded", "failed", "cancelled"}:
+            return
+        finish_job = getattr(getattr(self.app, "signoffs", None), "finish_job", None)
+        if callable(finish_job):
+            finish_job(row, uow)
+
     def _fail(self, job_id, error):
         with self.database.transaction() as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
-            if row and row["state"] not in {"succeeded", "cancelled"}:
+            if row and row["state"] not in {"succeeded", "cancelled", "failed"}:
                 row = self._update(row, {"state": "cancelled" if error.code == "cancelled" else "failed",
                     "error_json": error.to_dict(), "claimed_by": None, "lease_until": None}, uow)
                 self._routine_finish(row, uow)
+                self._signoff_finish(row, uow)
 
     def _freeze(self, row, result):
         if not isinstance(result, ProgramResult):
@@ -238,6 +246,7 @@ class BackgroundService:
             current = self._update(current, {"state": "failed" if error else "succeeded", "error_json": error,
                 "claimed_by": None, "lease_until": None}, uow)
             self._routine_finish(current, uow)
+            self._signoff_finish(current, uow)
         return True
 
     def _defer(self, job_id, seconds, *, state="queued"):

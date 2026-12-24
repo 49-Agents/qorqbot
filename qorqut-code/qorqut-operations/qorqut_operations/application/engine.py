@@ -10,6 +10,7 @@ from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationConte
     OperationResult, PolicyDecision, canonical_hash, plain)
 from qorqut_operations.global_agents import effective_project_ids, global_profile
 from qorqut_operations.project_lifecycle import owner_may_act
+from qorqut_operations.records import public_inputs
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
 from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts
 from .delegation import authorize_delegation, creation_groups
@@ -521,11 +522,15 @@ class Application:
         descriptor = self.registry.get(operation_name)
         if descriptor.transport_only:
             raise DomainError("operation_unavailable", "This tool requires its authenticated MCP dispatcher")
-        arguments = self.registry.bind_arguments(operation_name, {} if arguments is None else arguments)
-        if descriptor.effect_kind != "read" and options.idempotency_key is None:
-            raise DomainError("validation_error", "Mutations require an idempotency_key")
         outside = None
         with self.database.read() as uow:
+            # A public name the caller typed is translated to the internal id it names before the arguments validate, so
+            # the operation, the plan and the idempotency hash all see the internal id (see ``records.public_inputs``).
+            arguments = self.registry.bind_arguments(
+                operation_name, {} if arguments is None else arguments,
+                translate=lambda values: public_inputs.translate(uow.connection, descriptor.input_schema, values))
+            if descriptor.effect_kind != "read" and options.idempotency_key is None:
+                raise DomainError("validation_error", "Mutations require an idempotency_key")
             context = self._options_context(self.current_context(context, uow), options)
             required_plugin = self.registry.required_plugin_for(operation_name)
             if (required_plugin and context.principal_kind == "agent"

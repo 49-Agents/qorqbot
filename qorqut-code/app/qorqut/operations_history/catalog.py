@@ -479,6 +479,7 @@ def catalog(extensions=()):
             TableClassification('backup_runs', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
             TableClassification('maintenance_state', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
             TableClassification('target_identity', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
+            TableClassification('public_ids', TECHNICAL_EXCLUDED, 'The public name of each record, derived from the record it names; not an authored operational record.'),
             TableClassification('artifacts', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
             TableClassification('imports', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),
             TableClassification('learning_scan_state', TECHNICAL_EXCLUDED, 'Installation and service runtime bookkeeping is not an authored operational record.'),

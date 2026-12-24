@@ -7,7 +7,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 import hashlib
 
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import PAGE, PlanBuilder, page, schema
+from qorqut_operations.application.plans import PAGE, UUID, PlanBuilder, page, schema
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.discussion.threads import RELAY, attribution
 from .journal_access import JOURNAL_KINDS, entries, require_writer
@@ -31,12 +31,12 @@ class JournalOperations:
             description=instruction_text('journal-when-the-owner-asks-list-visible-journal-entry'),
             read=lambda c, a, o, u: self.read_list(c, a, u), **shared))
         registry.register(OperationDescriptor(
-            "journal_entry_get", schema({"document_id": {"type": "string", "format": "uuid"}}, ("document_id",)),
+            "journal_entry_get", schema({"document_id": UUID}, ("document_id",)),
             effect_kind="read", supports_signoff=False,
             description=instruction_text('journal-when-the-owner-asks-return-the-complete-current'),
             read=lambda c, a, o, u: self.read_entry(c, a, u), **shared))
         if self.sources is not None:
-            identity = {'type':'string', 'format':'uuid'}
+            identity = UUID
             text = {'type':'string', 'minLength':1, 'maxLength':200000}
             edit = {'document_id':identity, 'expected_revision':{'type':'integer','minimum':1},
                     'expected_content_hash':{'type':'string','minLength':1}}

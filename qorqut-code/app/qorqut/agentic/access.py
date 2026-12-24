@@ -12,6 +12,7 @@ import time
 from uuid import UUID
 
 from qorqut_agentic.cli import OPERATIONS
+from qorqut_operations.application.plans import UUID as ID_SCHEMA
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError
 
@@ -58,7 +59,7 @@ class AgenticAccess:
             "agentic_access",
             {"type": "object", "additionalProperties": False, "required": ["operation"], "properties": {
                 "operation": {"type": "string", "enum": sorted(OPERATIONS)},
-                "project_id": {"type": "string", "format": "uuid"},
+                "project_id": ID_SCHEMA,
                 "work_type": {"type": "string", "minLength": 1, "maxLength": 200},
             }},
             description=instruction_text('access-read-current-native-toolkit-access-and-routing-performs'),

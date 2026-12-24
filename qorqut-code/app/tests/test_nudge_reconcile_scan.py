@@ -9,12 +9,13 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace as NS
 
 from qorqut.agentic.inbox import attach_agentic_inbox
 from qorqut.composition.assembly import host_assembly
-from qorqut.native_chat.nudges import NudgeBackend
+from qorqut.native_chat.nudges import NudgeBackend, isolated
 from qorqut.service.changes import ChangeFeed
 from qorqut_agentic.errors import AgenticError
 from qorqut_operations.storage.database import Database
@@ -141,6 +142,23 @@ class NudgeReconcileScanTests(unittest.TestCase):
         self.assertEqual(self.rows(), ['duty'])
         self.assertEqual(self.binding(), [(INSTANCE, 0)])
         self.assertEqual(self.bridge.last_callback_failure['code'], 'lock_timeout')
+
+    def test_a_slow_pass_names_the_parts_that_made_it_slow(self):
+        def slow(uow):
+            isolated(uow, 'Fake slow duty', lambda: time.sleep(1.05))
+
+        self.nudges.reconcile = slow
+        with self.assertLogs('qorqut.native_chat.nudges', level='WARNING') as logs:
+            self.nudges._run_hook()
+        slow_lines = [line for line in logs.output if 'inbox_nudges.reconcile slow:' in line]
+        self.assertEqual(len(slow_lines), 1, logs.output)
+        self.assertIn('Fake slow duty:', slow_lines[0])
+        self.assertRegex(slow_lines[0], r'runs=[12]\b')
+        self.assertRegex(slow_lines[0], r'total_ms=\d{4,}')
+
+    def test_a_fast_pass_logs_no_parts(self):
+        with self.assertNoLogs('qorqut.native_chat.nudges', level='WARNING'):
+            self.nudges._run_hook()
 
     def test_failed_scan_does_not_stop_the_database_duties_and_is_reported(self):
         self.layer.changes.failure = RuntimeError('the tree could not be read')

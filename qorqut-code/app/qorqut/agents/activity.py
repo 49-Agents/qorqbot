@@ -20,6 +20,7 @@ from qorqut_operations.records.references import Ref, References
 from qorqut_operations.discussion import ThreadItem, can_follow, set_follow
 from qorqut_operations.application.plans import PAGE, UUID, PlanBuilder, apply_records, page, schema, timestamp, utc_clock
 from qorqut_operations.project_lifecycle import active_project_ids
+from qorqut_operations.storage.database import labelled
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_system import processes as _processes
 
@@ -248,7 +249,7 @@ class AgentActivity:
 
     def sample(self):
         from qorqut.bootstrap.activity_hook import safe_path, owner_alive, write_state
-        with self.app.database.read() as u:
+        with labelled(self.app.database, 'agents.activity.sample'), self.app.database.read() as u:
             rows=u.connection.execute('SELECT s.*,w.work_reviewed_at AS assignment_reviewed_at '
                 'FROM agent_activity s JOIN agent_profiles a ON a.agent_id=s.agent_id '
                 'LEFT JOIN agent_current_work w ON w.agent_id=s.agent_id '
@@ -663,7 +664,7 @@ class AgentActivity:
         """Each current agent's ``state`` exactly as ``agents_activity_list`` reports it, under the same permission, for the
         dashboard's working dots. It reads the agents, their newest sessions and their session owners, and nothing the dots
         do not show: declared work, Tasks, checkpoints, inbox notices and assignments."""
-        with self.app.database.observe('agents_presence'), self.app.database.read() as uow:
+        with labelled(self.app.database, 'agents_presence'), self.app.database.read() as uow:
             ctx = task_context(self.app.current_context(ctx, uow), {'scope': 'global'}, uow)
             self.allowed(ctx, None, 'agents_activity_list', uow)
             now = self.clock()

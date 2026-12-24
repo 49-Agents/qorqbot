@@ -95,11 +95,27 @@ function normalizeWorkspaceType(value) {
   if (!value || typeof value !== "object" || typeof value.key !== "string" || !value.key
       || value.key === "threads" || value.renderer === "threads") return null;
   const strings = list => Array.isArray(list) ? list.filter(item => typeof item === "string") : [];
+  // The lists an extension declares for the record-list renderer: their id, label, icon and record types.
+  const lists = Array.isArray(value.lists) ? value.lists.filter(item => item && typeof item === "object"
+    && typeof item.id === "string" && typeof item.label === "string" && typeof item.icon === "string"
+    && Array.isArray(item.record_types) && item.record_types.every(type => typeof type === "string"))
+    .map(item => ({ id: item.id, label: item.label, icon: item.icon, record_types: [...item.record_types] })) : [];
   return { key: value.key, display_name: typeof value.display_name === "string" ? value.display_name : value.key,
     supported_roles: strings(value.supported_roles), renderer: typeof value.renderer === "string" ? value.renderer : "",
-    presentation_actions: strings(value.presentation_actions) };
+    presentation_actions: strings(value.presentation_actions), lists };
 }
 function workspaceTypes() { return (workspaceDeclaration || WORKSPACE_SEED).filter(type => type.key !== "threads" && type.renderer !== "threads"); }
+// A server-declared tab's header label and icon, registered the way a renderer's own static views are: the workspace's
+// name, and the icon of its first list (the built-in record-list renderer draws those types).
+function workspaceTypeLabels(types) {
+  if (typeof T_VIEW_LABEL !== "object" || typeof T_VIEW_ICON !== "object") return;
+  for (const type of Array.isArray(types) ? types : []) {
+    if (!type || type.renderer !== "record_lists" || !type.key) continue;
+    if (type.display_name) T_VIEW_LABEL[type.key] = type.display_name;
+    const icon = typeof recordListIcon === "function" && type.lists.length ? recordListIcon(type.lists[0].icon) : "";
+    if (icon) T_VIEW_ICON[type.key] = icon;
+  }
+}
 function workspaceType(key) { return workspaceTypes().find(type => type.key === key) || null; }
 function workspaceRenderer(type) { return type && WORKSPACE_RENDERERS.get(type.renderer)?.mount || null; }
 function workspaceViewsFor(roleId) { return roleId ? workspaceTypes().filter(type => type.supported_roles.includes(roleId)) : []; }
@@ -180,6 +196,7 @@ function workspaceTypesLoad() {
   workspaceDeclarationPending = extensionsLoad().then(() => post("/root/operations/workspace_types", {})).then(result => {
     const types = coreData(result)?.types;
     if (Array.isArray(types)) workspaceDeclaration = types.map(normalizeWorkspaceType).filter(Boolean);
+    workspaceTypeLabels(workspaceDeclaration || []);
     return workspaceDeclaration;
   }).catch(() => workspaceDeclaration).finally(() => {
     workspaceDeclarationPending = null;

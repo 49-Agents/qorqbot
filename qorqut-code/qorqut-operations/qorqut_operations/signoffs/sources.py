@@ -2,7 +2,7 @@
 from dataclasses import replace
 import json
 
-from qorqut_operations.application.plans import PlanBuilder, schema
+from qorqut_operations.application.plans import UUID, PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.global_agents import is_coordinator
@@ -16,7 +16,7 @@ from .ports import ABSENT
 TABLE = 'signoff_source_links'
 SOURCE = schema({'type': {'enum': ['task', 'table', 'project', 'reference']},
     'id': {'type': 'string', 'minLength': 1, 'maxLength': 300},
-    'project_id': {'type': ['string', 'null'], 'format': 'uuid'}}, ('type', 'id'))
+    'project_id': {'anyOf': [UUID, {'type': 'null'}]}}, ('type', 'id'))
 SCHEMA = (
     '''CREATE TABLE signoff_source_links (
  id TEXT PRIMARY KEY CHECK(length(id)=36),
@@ -80,7 +80,7 @@ class SignoffSources:
             prepare=lambda c, a, o, u, n=name: self.prepare(n, c, a, u), apply=self.apply)
             for name, extra, required, description in (
                 ('signoffs_source_link', {}, (), 'Make an existing pending owner Signoff the explicit reason a task or record thread needs input. Authorizes both ends; never changes the proposal or task revision.'),
-                ('signoffs_source_unlink', {'link_id': {'type': 'string', 'format': 'uuid'},
+                ('signoffs_source_unlink', {'link_id': UUID,
                     'expected_link_revision': {'type': 'integer', 'minimum': 1}}, ('link_id', 'expected_link_revision'),
                  'Remove one response dependency using its current link revision. Keeps the Signoff, answers and work status unchanged. '
                  'The proposer, the owner or the configured Ordubashy may remove it.')))

@@ -166,6 +166,33 @@ Deploy the companion core operation, then publish/adopt Ordubashy 1.19.0 and
 reprepare its native projections explicitly. Source changes alone do not upgrade
 live agents. Existing sessions may need refreshed tool metadata/instructions.
 
+## Records of given extension record types
+
+`tasks_records_list({record_types: ["content", "post"]})` lists the Tasks whose
+extension record type (docs/EXTENSION-CONTRACT.md section 9) is one of the given
+types, from Global and every project the caller may read, in one call, whatever
+scope is selected. It takes 1 to 8 distinct type ids; they are not checked against
+the active types, so a record of an extension that is switched off is still found,
+as `tasks_list` finds it. `include_closed` (default false) leaves out `done` and
+`cancelled`, and an archived Task is never returned.
+
+The answer has `groups`, one per project with matches (`project_id`, `name`,
+`records`): Global first, then projects by name, and inside a group records by
+`updated_at`, newest first. Each record carries `id`, `revision`, `title` (cut at 180
+characters), `status`, `task_type`, `record_type`, `parent_id`, `due`, `updated_at`
+and `fields`, the record's own custom field values without the engine's `$task`
+attributes. Only string, number and boolean values are shown; a string is cut at 500
+characters. Discussions and notes are not read. `limit` (default 100, maximum 200)
+pages across all scopes and `cursor` continues the same page; a continuation is bound
+to the caller, the readable scopes and the filters. More than 20,000 matches are
+refused rather than partly listed.
+
+Only the installation owner (the dashboard's root operations route) and the active
+ecosystem Ordubashy (MCP) can call it; every other caller gets `forbidden`. Each scope
+runs the same `tasks_list` authorization a call in that scope would get, so a project
+the caller may not read is skipped silently and never becomes a way around a read
+denial. Read `tasks_get` for one record's full detail.
+
 ## Signoff urgency
 
 `signoffs_attention_set` additionally lets active ecosystem Ordubashy update

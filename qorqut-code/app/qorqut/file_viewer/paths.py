@@ -19,6 +19,10 @@ from qorqut_operations.contracts import DomainError
 VIEWER_PATH = "/files/view"
 MAX_PATH_CHARS = 4096
 MAX_LABEL_CHARS = 200
+# The one area the owner edits: a project's (or subproject's) own ``content/`` folder, one piece folder below it.
+PROJECTS_FOLDER = "projects"
+SUBPROJECTS_FOLDER = "subprojects"
+CONTENT_FOLDER = "content"
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _VERSION = re.compile(r"[1-9][0-9]{0,8}")
@@ -115,6 +119,29 @@ def reject_bad_escapes(raw_query):
     """Refuse a raw query string holding a malformed percent escape (a stray ``%``)."""
     if _BAD_ESCAPE.search(raw_query or b""):
         raise invalid("The link contains a malformed percent escape")
+
+
+def editable_place(relative):
+    """``(piece folder, file path within it)`` for a file in a project's ``content/`` folder, else None.
+
+    The path is ``projects/<project folder>``, then zero or more ``subprojects/<name>`` pairs for a subproject, then the
+    project's own ``content`` folder as the very next part: any other folder in between (``code``, ``notes``) means the
+    path is not edited here. The piece folder is the first folder below ``content`` and the file may lie deeper in it.
+    No hidden part is editable: a name starting with ``.`` in the piece folder or below it (``.git/config``,
+    ``.env``) gives None. Only the spelling of the path is decided here: whether the file exists, is regular and has no
+    symlink on its path is decided by ``files.py``.
+    """
+    parts = relative.split("/")
+    if parts[0] != PROJECTS_FOLDER or len(parts) < 5:
+        return None
+    index = 2                                   # Every folder of the project itself, subproject pairs included.
+    while parts[index:index + 1] == [SUBPROJECTS_FOLDER] and index + 1 < len(parts):
+        index += 2
+    if parts[index:index + 1] != [CONTENT_FOLDER] or len(parts) < index + 3:
+        return None
+    if any(part.startswith(".") for part in parts[index + 1:]):
+        return None
+    return "/".join(parts[:index + 2]), "/".join(parts[index + 2:])
 
 
 @dataclass(frozen=True)

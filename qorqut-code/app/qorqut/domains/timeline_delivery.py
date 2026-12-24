@@ -87,7 +87,7 @@ class TimelineDelivery:
         if timeline_state.empty(held):
             # Everything filed here was removed: say so, or the conversation keeps believing what it was told before.
             return f"{timeline_state.heading(held, title)} — nothing holds now (revision {revision})", revision
-        return timeline_state.render(held, title, Timeline.further_reading(item, uow)), revision
+        return timeline_state.render(held, title, Timeline.further_reading(item, uow), Timeline.state_names(uow, held)), revision
 
     def record(self, agent, conversation, sent):
         if not conversation or not sent:

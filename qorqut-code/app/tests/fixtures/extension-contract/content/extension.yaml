@@ -1,0 +1,19 @@
+contract: 1
+id: content
+name: Content
+summary: Ordubashy keeps the owner's content in record types of its own and gathers them in one tab of the agent pane.
+version: 1.0.0
+delivery: downloadable
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+setup:
+  kind: none
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]
+workspace:
+  name: Content
+  lists:
+    - {id: pieces, label: Pieces of content, icon: pencil, record_types: [content_piece, content_blob]}
+    - {id: posts, label: Posts, icon: newspaper, record_types: [content_posting, content_post]}

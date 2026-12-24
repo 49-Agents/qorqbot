@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from qorqut_operations.contracts import Principal, plain
 from qorqut.agents.resolver import AgentConfigResolver as AgentResolver
+from qorqut.composition import public_ids as host_public_ids
 from qorqut_operations.timeline import filing
 from qorqut.domains.timeline import Timeline
 from qorqut.domains.timeline_delivery import TimelineDelivery
@@ -131,7 +132,9 @@ class DeliveryTests(Fixture):
             'Task "Pay October creators": unchanged since 14:02; timeline_get reads it again'])
 
     def entry(self, item):
-        return self.rows('SELECT id FROM timeline_entries WHERE item_type=? AND item_id=?', item['type'], item['id'])[0][0]
+        """The public id of the item's one entry: the delivered text names the entry the agent reads by that id."""
+        internal = self.rows('SELECT id FROM timeline_entries WHERE item_type=? AND item_id=?', item['type'], item['id'])[0][0]
+        return host_public_ids.names(self.db, [('timeline', internal)])[internal]
 
     def test_a_level_without_entries_or_questions_is_its_title_only_and_needs_no_record(self):
         task = self.task(self.lead, 'Plain work')

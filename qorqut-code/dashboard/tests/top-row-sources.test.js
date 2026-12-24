@@ -70,17 +70,16 @@ test('Signoff chips are painted from a completed Signoff read', async () => {
   assert.equal(host.hidden, false);
 });
 
-test('a failed source shows its retry button and the button reads again', async () => {
-  for (const [name, attribute, pattern] of [['signoffs','data-signoffs-retry',/data-signoffs-retry/],['reminders','data-reminders-retry',/data-reminders-retry/]]) {
+test('a failed source shows no retry button and reads again on its own', async () => {
+  for (const name of ['signoffs', 'reminders']) {
     const r = rig(), host = r.host();
     r.fail.add(name);
     r.context.queue.mountSignoffs(host); await flush();
-    assert.match(host.innerHTML, pattern, name);
+    assert.doesNotMatch(host.innerHTML, /retry/i, name);
     const before = r.reads[name];
     r.fail.delete(name);
-    r.listeners.click({target:r.button('[' + attribute + ']'), currentTarget:host}); await flush();
-    assert.equal(r.reads[name], before + 1, name);
-    assert.doesNotMatch(host.innerHTML, pattern, name);
+    await r.advance(70000); await flush();
+    assert.ok(r.reads[name] > before, name + ' reads again by itself');
   }
 });
 
@@ -167,13 +166,11 @@ test('a Signoff change reads Signoffs only', async () => {
   assert.deepEqual(counts(r), [2,1,1]);
 });
 
-test('tab return and retry buttons read all three sources, each once', async () => {
+test('tab return reads all three sources, each once', async () => {
   const r = rig(), host = r.host();
   r.context.queue.mountSignoffs(host); await flush();
   r.tabBack(); await flush();
   assert.deepEqual(counts(r), [2,2,2]);
-  r.listeners.click({target:r.button('[data-signoffs-retry]'), currentTarget:host}); await flush();
-  assert.deepEqual(counts(r), [3,3,3]);
 });
 
 test('a decision in the row leaves its chip at once and reads nothing itself; the change it announces reads Signoffs once', async () => {
@@ -241,7 +238,7 @@ test('no source has two reads at once, and a storm of triggers gives one trailin
   const r = rig(), host = r.host();
   NAMES.forEach(name => r.holds.add(name));
   r.context.queue.mountSignoffs(host); await flush();
-  for (let i = 0; i < 5; i++) { r.changeSignoffs(); r.calendarChanges.forEach(fn => fn()); r.listeners.click({target:r.button('[data-signoffs-retry]'), currentTarget:host}); }
+  for (let i = 0; i < 5; i++) { r.changeSignoffs(); r.calendarChanges.forEach(fn => fn()); r.tabBack(); }
   await flush();
   assert.deepEqual(counts(r), [1,1,1]);
   r.holds.clear(); NAMES.forEach(name => r.release(name)); await flush();

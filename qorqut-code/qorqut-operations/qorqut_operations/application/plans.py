@@ -20,7 +20,11 @@ from qorqut_operations.storage.repositories import decode_row
 
 TEXT = {"type": "string", "minLength": 1, "maxLength": 2000}
 IDENTITY = {"type": "string", "minLength": 1, "maxLength": 200}
-UUID = {"type": "string", "format": "uuid"}
+# A public id: six characters of the one pool's alphabet (no 0/o, 1/l/i), in either case. Every field that names a record
+# by an id accepts the record's public name too; the engine translates it to the internal id before validation
+# (``records.public_inputs``).
+PUBLIC_ID = {"type": "string", "pattern": r"^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$"}
+UUID = {"type": "string", "anyOf": [{"format": "uuid"}, PUBLIC_ID]}
 DATE = {"type": "string", "format": "date"}
 REVISION = {"type": "integer", "minimum": 1}
 STRING_MAP = {"type": "object", "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 4000}}

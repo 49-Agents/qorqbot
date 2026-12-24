@@ -7,14 +7,13 @@ from urllib.parse import urlsplit
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
-from qorqut_operations.application.plans import PlanBuilder, schema, timestamp
+from qorqut_operations.application.plans import PlanBuilder, UUID, schema, timestamp
 from qorqut.agents.global_scope import active_global
 from qorqut.agents.roles import ORDUBASHY_ROLE
 from qorqut_operations.items import UNAVAILABLE
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 
-UUID = {'type': 'string', 'format': 'uuid'}
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000}
 
 

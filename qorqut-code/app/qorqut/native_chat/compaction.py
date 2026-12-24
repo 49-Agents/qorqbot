@@ -52,6 +52,7 @@ from qorqut.composition.compactions import TABLE
 from qorqut.composition.locations import agent_workspace_of
 from qorqut.domains.compaction_handoff import WRAP
 from qorqut.managed_runtime import clients as table
+from qorqut_operations.storage.database import labelled
 
 from . import store
 
@@ -366,7 +367,7 @@ class CompactionController:
         if self.mode != ONLY or self.handoff is None:
             return False
         try:
-            with self.database.read() as uow:
+            with labelled(self.database, 'native_chat.compaction.replaces_client'), self.database.read() as uow:
                 principal = uow.repository("principals").get(agent_id)
             return principal is not None and principal["kind"] == "agent" and bool(principal["active"])
         except Exception:  # noqa: BLE001 - asked while a session starts: that start must not fail here
@@ -390,7 +391,7 @@ class CompactionController:
         agents = list(self._flows)
         if now - self._checked >= CHECK_SECONDS:
             self._checked = now
-            with self.database.read() as uow:
+            with labelled(self.database, 'native_chat.compaction.step'), self.database.read() as uow:
                 staged_agents = uow.connection.execute(
                     f"SELECT DISTINCT agent_id FROM {TABLE} WHERE reason=? AND opened_at IS NULL", (REASON,)).fetchall()
             running = self._running() if self.enabled else []
@@ -432,7 +433,7 @@ class CompactionController:
 
     def _resume_opening(self, agent_id, status) -> bool:
         """Pick up a durable staged opening after the service or a successor process stopped."""
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.compaction.resume_opening'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
             profile = self._profile(agent_id, uow) if waiting and waiting["reason"] == REASON else None
         if profile is None:
@@ -461,7 +462,7 @@ class CompactionController:
             return
         if not table.compacted_here(status.get("client") or table.CLAUDE):
             return                           # a client this does not know keeps its own compaction
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.compaction.watch'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
         request = (waiting["request_json"] or {}) if waiting else {}
         flow = {"agent_id": agent_id, "session": status["session_id"], "stage": "asked", "row": None, "asks": 1, "text": None,
@@ -514,7 +515,7 @@ class CompactionController:
     def _asked(self, flow, host, status) -> None:
         now = self._clock()
         if flow["row"] is not None:
-            with self.database.read() as uow:
+            with labelled(self.database, 'native_chat.compaction.asked'), self.database.read() as uow:
                 row = uow.repository(TABLE).get(flow["row"])
             if row is None or row["opened_at"]:
                 self._flows.pop(flow["agent_id"], None)
@@ -586,7 +587,7 @@ class CompactionController:
     # ----- replacing: close, then open the next conversation ----------------------------------------------------------
 
     def _replace(self, flow, status) -> None:
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.compaction.replace'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, flow["agent_id"])
             profile = self._profile(flow["agent_id"], uow)
         if waiting is None or waiting["id"] != flow["row"] or profile is None:
@@ -619,7 +620,7 @@ class CompactionController:
             return flow["opening_text"]
 
         tail = transcript_tail(flow["transcript"], flow.get("client"))
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.compaction.opening'), self.database.read() as uow:
             context = self._context(flow["agent_id"], uow)
             opening = self.handoff.opening(context, uow, tail=tail)
             waiting, _ = self.handoff.rows(uow, flow["agent_id"])

@@ -31,6 +31,7 @@ from qorqut_operations.tasks.schema import CLOSED_STATES
 from qorqut_operations.tasks.types import LINE_LIMIT
 
 from qorqut.composition.compactions import TABLE
+from qorqut.composition import public_ids as host_public_ids
 from qorqut.management.identity import configured_ordubashy
 
 NAME = "compaction_handoff_file"
@@ -145,8 +146,31 @@ def cut(text, limit=PREVIEW):
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def named(task):
-    return f"\"{task['title']}\" ({task['id']})"
+def named(task, public=None):
+    """One Task as the opening names it: its title and the public id it is read by."""
+    return f"\"{task['title']}\" ({(public or {}).get(task['id'], task['id'])})"
+
+
+def task_ids(filing):
+    """The ``(kind, id)`` pairs of every Task a filed handoff names: where it stopped, the other Tasks it wrote on, and the
+    Tasks that hold each owner message (or one part of it)."""
+    found = []
+
+    def add(task):
+        if isinstance(task, dict) and task.get("id"):
+            found.append(("task", task["id"]))
+
+    stopped = filing.get("stopped") or {}
+    add(stopped.get("task"))
+    for item in stopped.get("also_open") or ():
+        add(item.get("task"))
+    for item in filing.get("tasks") or ():
+        add(item.get("task"))
+    for entry in filing.get("messages") or ():
+        add(entry.get("task"))
+        for part in entry.get("parts") or ():
+            add(part.get("task"))
+    return found
 
 
 class CompactionHandoff:
@@ -209,13 +233,13 @@ class CompactionHandoff:
         return {"waiting": waiting, "asked": asked, "since": since, "until": until, "messages": messages}
 
     @staticmethod
-    def line(message):
+    def line(message, public=None):
         """One listed message as the agent is shown it when asked for a status."""
         text = f"{message['handle']} [{when(message['at'])}, {where(message)}] {cut(message['text'])}"
         left = message["open"]
         if left:
             text += f"\n    your last handoff: {left['status']}. {left['note']}" + (
-                f" Task {named(left['task'])}." if left.get("task") else "")
+                f" Task {named(left['task'], public)}." if left.get("task") else "")
         return text
 
     def get(self, ctx, args, options, uow):
@@ -495,7 +519,9 @@ class CompactionHandoff:
                                           "opened_json": None})
         listed = self.form(ctx, uow)["messages"]
         none = "(none in this period: give an empty list for messages)"
-        return identity, ASK.format(messages="\n".join(self.line(message) for message in listed) or none,
+        public = host_public_ids.names(uow, [("task", message["open"]["task"]["id"]) for message in listed
+                                             if (message["open"] or {}).get("task")])
+        return identity, ASK.format(messages="\n".join(self.line(message, public) for message in listed) or none,
                                     holds=HOLDS_COORDINATOR if self.is_coordinator(uow, ctx.principal_id) else HOLDS_AGENT)
 
     def opening(self, ctx, uow, *, tail=""):
@@ -514,6 +540,9 @@ class CompactionHandoff:
                                                     limit=MAX_MESSAGES)
         known = {message["id"] for message in listed}
         coordinator = self.is_coordinator(uow, ctx.principal_id)
+        # The public ids the opening reads out: every Task the filed handoff names, and every owner message it quotes or
+        # cuts (the cut names the id the rest is read by).
+        public = host_public_ids.names(uow, task_ids(filing) + [("record", message["id"]) for message in (*listed, *later)])
         parts = [OPENING]
         rules = self.rules(uow, ctx.principal_id)
         if rules:
@@ -522,23 +551,26 @@ class CompactionHandoff:
                          + "\n".join(f"- {rule}" for rule in rules))
         if listed:
             parts.append("THE OWNER'S MESSAGES TO YOU, IN THEIR EXACT WORDS, AND WHERE EACH STANDS BY YOUR HANDOFF\n"
-                         + "\n".join(self.quoted(message, entries.get(message["id"]), cap=coordinator) for message in listed))
+                         + "\n".join(self.quoted(message, entries.get(message["id"]), cap=coordinator, public=public)
+                                     for message in listed))
         arrived = [message for message in later if message["id"] not in known]
         if arrived:
             parts.append("THE OWNER'S MESSAGES THAT ARRIVED WHILE YOU WERE FILING. You have not answered or acted on them.\n"
-                         + "\n".join(self.quoted(message, None, pending=False, cap=coordinator) for message in arrived))
+                         + "\n".join(self.quoted(message, None, pending=False, cap=coordinator, public=public)
+                                     for message in arrived))
         stopped = filing.get("stopped")
         if stopped:
-            lines = [f"Task: {named(stopped['task']) if stopped['task'] else 'none'}",
+            lines = [f"Task: {named(stopped['task'], public) if stopped['task'] else 'none'}",
                      *(f"{label}: {stopped[key]}" for key, label in STOPPED)]
             if stopped["also_open"]:
                 lines.append("Also started and not finished: " + "; ".join(
-                    f"{named(item['task'])}: {item['pending']}" for item in stopped["also_open"]))
+                    f"{named(item['task'], public)}: {item['pending']}" for item in stopped["also_open"]))
             parts.append("WHERE YOU STOPPED\n" + "\n".join(lines))
         others = [item for item in filing.get("tasks", ())]
         if others:
             parts.append("OTHER TASKS YOU WROTE A NOTE ON WHEN YOU STOPPED (the note is on each Task)\n" + "\n".join(
-                f"- {named(item['task'])}" + (f". Next step: {item['next_step']}" if item["next_step"] else "") for item in others))
+                f"- {named(item['task'], public)}" + (f". Next step: {item['next_step']}" if item["next_step"] else "")
+                for item in others))
         held = self.held(uow, ctx.principal_id) if coordinator else []
         if filing.get("workers") or held:
             parts.append("YOUR WORKERS\n" + "\n".join(part for part in (
@@ -577,23 +609,23 @@ class CompactionHandoff:
         return {"conversation_id": found["closed"], "at": found["opened_at"]} if found else None
 
     @staticmethod
-    def quoted(message, entry, *, pending=True, cap=True):
+    def quoted(message, entry, *, pending=True, cap=True, public=None):
         """One owner message in its exact words with where it stands. ``cap`` cuts one over ``MESSAGE_CAP`` and names the tool
-        that reads the rest; an agent that cannot call it gets the whole message."""
+        that reads the rest by its public id; an agent that cannot call it gets the whole message."""
         text = message["text"]
         if text is None:
             text = "(text withheld: possibly a private input)" if message["redacted"] else "(text not readable now)"
         elif cap and len(text) > MESSAGE_CAP:
-            text = text[:MESSAGE_CAP] + f" …[cut: read all of it with owner_input_get {message['id']}]"
+            text = text[:MESSAGE_CAP] + f" …[cut: read all of it with owner_input_get {(public or {}).get(message['id'], message['id'])}]"
         lines = [f"[{when(message['at'])}, {where(message)}] {text}"]
         if entry and entry["status"] == "on_tasks":
             lines.append(f"    ON TASKS: {entry['note']}")
             for part in entry.get("parts", ()):
-                lines.append(f"      - {part['part']} Read: Task {named(part['task'])}."
+                lines.append(f"      - {part['part']} Read: Task {named(part['task'], public)}."
                              + (f" Next step: {part['next_step']}" if part["next_step"] else ""))
         elif entry:
             lines.append(f"    {entry['status'].upper()}: {entry['note']}"
-                         + (f" Read: Task {named(entry['task'])}." if entry["task"] else "")
+                         + (f" Read: Task {named(entry['task'], public)}." if entry["task"] else "")
                          + (f" Next step: {entry['next_step']}" if entry["next_step"] else ""))
         elif pending:
             lines.append("    NO STATUS: your handoff did not say where this stands.")
@@ -618,10 +650,13 @@ class CompactionHandoff:
     def held(uow, agent_id):
         """Who holds which open Task now, one line per worker, read from the Tasks themselves."""
         names = {row["id"]: row["display_name"] for row in uow.connection.execute("SELECT id, display_name FROM principals")}
+        rows = uow.connection.execute(
+            "SELECT t.id, t.title, w.value AS worker FROM tasks t, json_each(t.worker_ids_json) w WHERE t.archived=0 "
+            f"AND t.status NOT IN ({','.join('?' * len(CLOSED_STATES))}) AND w.value<>? ORDER BY t.updated_at DESC LIMIT ?",
+            (*CLOSED_STATES, agent_id, WORKER_LINES)).fetchall()
+        public = host_public_ids.names(uow, [("task", row["id"]) for row in rows])
         by_worker = {}
-        for row in uow.connection.execute(
-                "SELECT t.id, t.title, w.value AS worker FROM tasks t, json_each(t.worker_ids_json) w WHERE t.archived=0 "
-                f"AND t.status NOT IN ({','.join('?' * len(CLOSED_STATES))}) AND w.value<>? ORDER BY t.updated_at DESC LIMIT ?",
-                (*CLOSED_STATES, agent_id, WORKER_LINES)):
-            by_worker.setdefault(names.get(row["worker"]) or row["worker"], []).append(f"\"{row['title']}\" ({row['id']})")
+        for row in rows:
+            by_worker.setdefault(names.get(row["worker"]) or row["worker"], []).append(
+                f"\"{row['title']}\" ({public.get(row['id'], row['id'])})")
         return [f"- {worker}: " + "; ".join(titles) for worker, titles in sorted(by_worker.items())]

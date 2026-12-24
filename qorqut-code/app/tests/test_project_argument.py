@@ -28,6 +28,7 @@ from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal
 from qorqut_operations.items import ItemContribution, ItemResolver
+from qorqut_operations.records import public_ids
 from qorqut_operations.storage.database import Database
 
 try:
@@ -124,27 +125,31 @@ class Harness(unittest.TestCase):
         self.registry.register(sample('sample_selector_read', {'project_id': UUID, 'label': {'type': 'string'}}))
         self.registry.register(sample('sample_global_read', {'project_id': UUID}, ('project_id',), scopes=('global',)))
 
+    def shown(self, internal):
+        """The id a caller of this route is shown for the record ``internal``: the record's own id here."""
+        return internal
+
     def records(self, call, reach):
         """Each of the six operations once: read Alpha, list it, find Beta, read Beta as its item, link and unlink it."""
         item = {'type': 'project', 'id': self.beta, 'project_id': self.beta}
         read = call('project_record_get', {'project_id': self.alpha})
         self.assertEqual(read['status'], 'ok', read)
-        self.assertEqual(read['data']['project']['id'], self.alpha)
+        self.assertEqual(read['data']['project']['id'], self.shown(self.alpha))
         listed = call('project_items_list', {'project_id': self.alpha})
         self.assertEqual(listed['status'], 'ok', listed)
         self.assertEqual(listed['data']['items'], [])
         found = call('project_items_candidates', {'project_id': self.alpha, 'source_project_id': None, 'type': 'project'})
         self.assertEqual(found['status'], 'ok', found)
         # Every other Project the caller reaches, never the Project itself.
-        self.assertEqual({entry['id'] for entry in found['data']['items']}, reach - {self.alpha})
+        self.assertEqual({entry['id'] for entry in found['data']['items']}, {self.shown(project) for project in reach - {self.alpha}})
         shown = call('project_item_get', {'project_id': self.alpha, 'item': item})
         self.assertEqual(shown['status'], 'ok', shown)
-        self.assertEqual(shown['data']['record']['project']['id'], self.beta)
+        self.assertEqual(shown['data']['record']['project']['id'], self.shown(self.beta))
         linked = call('project_items_link', {'project_id': self.alpha, 'item': item, 'idempotency_key': str(uuid4())})
         self.assertEqual(linked['status'], 'ok', linked)
         link = linked['data']['link']
         listed = call('project_items_list', {'project_id': self.alpha})
-        self.assertEqual([entry['id'] for entry in listed['data']['items']], [self.beta], listed)
+        self.assertEqual([entry['id'] for entry in listed['data']['items']], [self.shown(self.beta)], listed)
         # expected_revision is the unlink's own input as well as an option name; either way it reaches the handler.
         stale = call('project_items_unlink', {'project_id': self.alpha, 'link_id': link['id'],
                                               'expected_revision': link['revision'] + 1, 'idempotency_key': str(uuid4())})
@@ -204,10 +209,16 @@ class MCPTests(Harness):
                 raise DomainError('forbidden', OUT_OF_SCOPE)
             return replace(base, project_id=project_id, review_project_id=review_project_id,
                            session_registration_id=session_registration_id)
-        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context)
+        # The scope options' public ids are read from the database.
+        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
         self.actor = NS(principal=base.principal, registration_id=self.registration, credential_id=str(uuid4()),
                         delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+
+    def shown(self, internal):
+        """Agents over MCP are shown a record's public id, never its internal one."""
+        with self.db.read() as uow:
+            return public_ids.registered(uow.connection, internal)
 
     def send(self, name, arguments):
         return asyncio.run(self.transport._single_result(name, arguments, self.actor))
@@ -273,13 +284,13 @@ class MCPTests(Harness):
                 del self.options[:]
                 result = self.send(name, {'project_id': self.alpha, 'label': 'x'})
                 self.assertEqual(result['status'], 'ok', result)
-                self.assertEqual(result['data'], {'arguments': {'label': 'x'}, 'selected_project_id': self.alpha})
+                self.assertEqual(result['data'], {'arguments': {'label': 'x'}, 'selected_project_id': self.shown(self.alpha)})
                 self.assertEqual(self.options, [self.alpha])
                 beyond = self.send(name, {'project_id': self.gamma})
                 self.assertEqual(beyond['error']['message'], OUT_OF_SCOPE, beyond)
         del self.options[:]
         kept = self.send('sample_global_read', {'project_id': self.gamma})
-        self.assertEqual(kept['data'], {'arguments': {'project_id': self.gamma}, 'selected_project_id': None}, kept)
+        self.assertEqual(kept['data'], {'arguments': {'project_id': self.shown(self.gamma)}, 'selected_project_id': None}, kept)
         self.assertEqual(self.options, [None])
 
     def access(self, **context):
@@ -311,7 +322,7 @@ class MCPTests(Harness):
     def test_agentic_access_with_a_project_inside_native_access(self):
         result = self.access(project_id=self.alpha, work_type='research')
         self.assertEqual(result['status'], 'ok', result)
-        self.assertEqual(result['data']['selection'], {'project_id': self.alpha, 'work_type': 'research'})
+        self.assertEqual(result['data']['selection'], {'project_id': self.shown(self.alpha), 'work_type': 'research'})
         self.assertEqual(self.selections, [{'project_id': self.alpha, 'work_type': 'research'}])
         # It reads where the caller is: the Project is routing context, not the selected scope.
         self.assertEqual(self.options, [None])

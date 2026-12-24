@@ -29,6 +29,7 @@ import stat
 from uuid import uuid4
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.database import labelled
 from qorqut_system import locks, private_files
 
 from . import _areas, _state
@@ -335,7 +336,7 @@ class History:
 
     def _read_database(self, held=None):
         """One consistent read: exported rows and area selections together; the unit is closed on return."""
-        with self._database.read() as uow:
+        with labelled(self._database, 'history.snapshot_read'), self._database.read() as uow:
             exported = self._catalog.export(uow, held)
             returned = self._areas(uow)
             try:
