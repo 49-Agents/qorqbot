@@ -64,9 +64,11 @@ _REMINDERS = ("reminders_create", "reminders_get", "reminders_list", "reminders_
 _ROUTINES = ("routines_list", "routines_get", "routines_preview", "routines_runs", "routines_costs", "routines_create",
              "routines_update", "routines_delete", "routines_pause", "routines_resume", "routines_run", "routines_stop")
 _TASK_PLANS = ("tasks_delegate", "tasks_step_done", "tasks_step_add", "tasks_step_skip", "tasks_step_confirm")
+_TODO_FOCUS = ("attention_focus_set", "attention_focus_clear", "attention_workflow_context",
+               "attention_workflow_sync", "attention_workflow_update")
 
 REMOVED = frozenset({*_CLOUDFLARE, *_CONTENT, *_DELEGATION, *_WORKFLOW_SCHEDULES, *_TERMINAL_CONTROL, *_BROADCASTS, *_REMINDERS, *_ROUTINES,
-                     *_TASK_PLANS, "viewbox_place", "agents_create"})
+                     *_TASK_PLANS, *_TODO_FOCUS, "viewbox_place", "agents_create", "brief_submit"})
 _LOGGER = logging.getLogger(__name__)
 _LOGGED: set[str] = set()
 _LOGGED_LOCK = threading.Lock()

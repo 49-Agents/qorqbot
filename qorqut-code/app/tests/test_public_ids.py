@@ -147,7 +147,7 @@ class PublicIdTests(unittest.TestCase):
         # Nothing a dashboard or an internal job owns is named: the Context stores, counters, receipts, jobs and runs.
         named = {table for _, tables in fill.KINDS for table, _ in tables}
         self.assertEqual(named & {'jobs', 'routine_runs', 'apply_receipts', 'idempotency_receipts', 'inbox_events',
-                                  'focus_cards', 'native_sessions', 'session_registrations'}, set())
+                                  'focus_cards', 'native_sessions', 'session_registrations', 'attention_workflows'}, set())
         counts = fill.backfill(self.db)
         # The store's own seeded rows (the assembly's principals and profiles) are records too, so only what this test
         # added is counted exactly.
@@ -227,6 +227,27 @@ class PublicIdTests(unittest.TestCase):
             for unknown in ('fghjkm', 'nobody-at-all', '', None, 7):
                 self.assertIsNone(public_ids.resolve(uow.connection, unknown), unknown)
         self.assertEqual((len(drawn), len(self.rows())), (public_ids.LENGTH, 2))
+
+    def test_startup_fill_skips_retired_attention_workflows_and_keeps_existing_mappings(self):
+        agent = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert(dict(id=agent, kind='agent', display_name='Ordubashy', active=1,
+                                                     created_at=STAMP, updated_at=STAMP))
+            uow.repository('agent_profiles', project_id=None).insert(
+                dict(agent_id=agent, principal_id=agent, name='ordubashy', workspace='/tmp/ordubashy',
+                     status='active', profile_json={'status': 'active', 'role': {'id': 'ordubashy'},
+                                                    'scope': {'kind': 'ecosystem'}},
+                     created_at=STAMP, updated_at=STAMP))
+            public_ids.register(uow.connection, 'record', 'kept-run', 'kept23')
+            for run_id in ('retired-run', 'kept-run'):
+                uow.connection.execute(
+                    'INSERT INTO attention_workflows(agent_id,run_id,consumer_id,work_task_json,workflow_ref,'
+                    'workflow_name,updated_at) VALUES(?,?,?,?,?,?,?)',
+                    (agent, run_id, 'session', '{"type":"task","id":"work","project_id":null}', 'ref', 'Example', STAMP))
+        fill.backfill(self.db)
+        with self.db.read() as uow:
+            self.assertIsNone(public_ids.registered(uow.connection, 'retired-run'))
+            self.assertEqual(public_ids.registered(uow.connection, 'kept-run', 'record'), 'kept23')
 
 
 if __name__ == '__main__':

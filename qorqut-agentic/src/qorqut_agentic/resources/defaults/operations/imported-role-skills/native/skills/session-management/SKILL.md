@@ -8,26 +8,76 @@ read_for: Starting or managing a session (`sessions_*`)
 
 Use a session for new work that needs an agent to research, produce, check or
 carry out an authorized job. Handle a simple answer or your own secretary work
-yourself when that is enough. Keep Tasks with you and start sessions for work
-that needs another agent.
+yourself when that is enough.
 
 ## Start
 
-You can start from a Task id, from your own text, or from a saved workflow and
-its arguments. A Task is optional. The same brief rules apply to
-all three. For a Task, read the Task, its thread and the relevant originals
-first. For text or a workflow, gather the request, decisions and sources the
-session needs. Keep Tasks with you; a session works on them but does not own or
-close them.
+You can start from a Task, your own text or a saved workflow and its
+arguments. A Task is optional. Keep linked Tasks with you. A session works
+on them but does not own or close them.
 
-Write a brief for every start. Use the owner-brief skill's reading-guide rules:
-give the topic, a summary of the request and its purpose, and links to relevant
-original sources. Preserve the owner's decisions and limits, say what is known
-and what is missing, and give the expected result and any stop conditions. Name
-the project `work/` folder for lasting files and the linked Tasks, if any. Give
-only material the session may access; exclude credentials and unrelated private
-information. A short brief is enough for a small job. The brief is sent with the
-start and does not need its own card; do not submit it with `brief_submit`.
+Write a brief for every start. A short brief is enough for a small job.
+
+### Gather the evidence
+
+Read the original request, corrections, decisions and relevant replies in
+full. Treat drafts and summaries as evidence. Check the user's own words
+to establish what was requested and authorized.
+
+- In Operations, read the Task and its thread with `tasks_get` and
+  `tasks_thread_get` when there is a Task. Check related Tasks, the parent
+  Project or Story, `timeline_get` with history and relevant Signoffs.
+- In Context, use `context_find`, `context_object` and `context_expand`
+  where available. Find documents with `context_search` or `context_list`
+  and open the returned document ID with `context_get` in the same scope.
+  Keep graph, queue and document IDs distinct. Follow summaries back to
+  original calls, messages, notes (`notes_get`), research, data and code.
+- Check related work, later decisions and messages, distribution records
+  and actual work folders before reporting something missing.
+- Follow each tool's continuation fields. On `result_cut`, retry the same
+  page with a smaller `max_chars` or `limit` where supported, or follow
+  the tool's recovery instructions. In document search, `refresh_cursor`
+  continues an index refresh and `next_cursor` continues the results.
+  Check `incomplete_reasons`, restart when originals change and report
+  gaps or stalled searches.
+
+### Write the brief
+
+Give the topic, purpose and audience. Quote and date the relevant parts of
+the user's request and corrections where the session may read them.
+Preserve the user's decisions and limits. Say what work is authorized,
+what result is expected and when to stop. Leave unsettled choices open.
+Do not invent a specification, acceptance criteria or an execution plan.
+
+Explain what exists and what changed, in order, with the sources and the
+date, time and time zone of your evidence cutoff. Distinguish decisions
+from proposals, drafts from releases, and background from approved claims
+or wording.
+
+Say where to start reading and what each original will clarify. Include
+the relevant Operations and Context originals in reading order. Give
+each a clear label, record type, ID and scope or a stable link, the exact
+place to read and why it matters. For replies give the parent, date and
+passage. For recordings give timecodes. For code give the revision and
+path. Identify the assets, editable originals and any checkout needed.
+
+Say what you inspected and what you only located. A path or link alone
+does not establish the contents. Quote only text you inspected and keep
+it verbatim. Check the session's access separately. Say when access is
+unconfirmed. Never change sharing to make a link work.
+
+Give only material the session may access. Exclude credentials and
+unrelated private information. For withheld material give a neutral
+description without private details, locators or excerpts.
+
+Explain any missing evidence, what it would settle and whether it blocks
+the work. Account for either source layer that has no useful original.
+If the guide needs more space, link a verified index the session can read
+or say what is missing.
+
+Name the linked Tasks and the project's `work/` folder for lasting files.
+Check the guide against the originals. Send it with the start. Do not send
+a second assignment message.
 
 Call `sessions_start` with `title` and `brief`. Include `task_ids` for linked
 Tasks when relevant. For a saved workflow give `workflow` (package-id/entry-id)

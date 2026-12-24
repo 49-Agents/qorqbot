@@ -14,7 +14,7 @@ from qorqut.composition import public_ids as host_public_ids
 from qorqut_operations.timeline import filing
 from qorqut.domains.timeline import Timeline
 from qorqut.domains.timeline_delivery import TimelineDelivery
-from qorqut.transport import mcp
+from qorqut.transport import batches, mcp, mcp_outcomes, mcp_presentation
 
 from test_single_source import Fixture
 
@@ -88,16 +88,16 @@ class DeliveryTests(Fixture):
     def item(self, task):
         return {'type': 'task', 'id': task['id'], 'project_id': None}
 
-    def tasks_get(self, task_id):
+    def tasks_get(self, task_id, **more):
         """The agent route's tasks_get call as the model receives it (the result data)."""
         value = asyncio.run(self.transport._single_result_timed(
-            'tasks_get', {'scope': 'global', 'task_id': task_id}, NS(principal=Principal(self.worker, 'agent')), 'request', {}))
+            'tasks_get', {'scope': 'global', 'task_id': task_id, **more}, NS(principal=Principal(self.worker, 'agent')), 'request', {}))
         return plain(value)
 
-    def reread(self, task_id, token=''):
+    def reread(self, task_id, token='', **more):
         """A tasks_get with ``if_read_token``: the whole result, whose ``read_state`` carries the token to echo next time."""
         value = asyncio.run(self.transport._single_result_timed(
-            'tasks_get', {'scope': 'global', 'task_id': task_id, 'if_read_token': token},
+            'tasks_get', {'scope': 'global', 'task_id': task_id, 'if_read_token': token, **more},
             NS(principal=Principal(self.worker, 'agent'), credential_id='credential', registration_id='registration'),
             'request', {}))
         return plain(value)
@@ -115,6 +115,100 @@ class DeliveryTests(Fixture):
         return self.rows('SELECT conversation_id, item_type, project_id, revision FROM timeline_deliveries ORDER BY item_type, item_id')
 
     # -- what a Task read carries ---------------------------------------------------------------------------------
+
+    def test_status_only_is_lean_and_does_not_consume_a_changed_timeline(self):
+        task = self.task(self.lead, 'Pay creators')
+        self.file(self.item(task), 'decision', 'The owner set the payment day.')
+        self.conversation()
+        result = self.tasks_get(task['id'], timeline_detail='omit')
+        self.assertEqual(result['status'], 'ok')
+        self.assertNotIn('timeline', result['data'])
+        self.assertIn('timeline_get', result['data']['timeline_omitted']['read_with'])
+        self.assertEqual(self.recorded(), [])
+        # Omission is never delivery: a subsequent ordinary read must still contain the filed decision.
+        self.assertIn('The owner set the payment day.', self.chain(task['id']))
+        self.assertEqual(len(self.recorded()), 1)
+
+    def test_receipts_batch_does_not_deliver_task_timeline(self):
+        task = self.task(self.lead, 'Pay creators')
+        self.file(self.item(task), 'decision', 'The owner set the payment day.')
+        self.conversation()
+        self.registry.add_retired_name('old_tasks_get', 'tasks_get')
+        actor = NS(principal=Principal(self.worker, 'agent'))
+
+        async def authorize():
+            return actor
+
+        async def invoke(name, arguments, actor, **kwargs):
+            return await self.transport._single_result(name, arguments, actor, **kwargs)
+
+        for name, detail in [('old_tasks_get', {}), ('tasks_get', {'timeline_detail': 'omit'})]:
+            arguments = {'result_detail': 'receipts', 'operations': [
+                {'id': 'task', 'operation': name, 'arguments': {'scope': 'global', 'task_id': task['id'], **detail}}]}
+            batches.validate_entries(arguments, self.registry)
+            result = asyncio.run(batches.execute(arguments, invoke=invoke, authorize=authorize, registry=self.registry))
+            receipt = mcp_outcomes.batch_receipts(mcp_presentation.finalize(result))
+            self.assertTrue(receipt['data']['results'][0]['timeline_omitted'])
+            self.assertIn('normal tasks_get or timeline_get', receipt['result_cut']['note'])
+            self.assertEqual(self.recorded(), [])
+        self.assertIn('The owner set the payment day.', self.chain(task['id']))
+        self.assertEqual(len(self.recorded()), 1)
+
+    def test_status_only_never_consumes_a_newer_revision(self):
+        task = self.task(self.lead, 'Pay creators')
+        self.file(self.item(task), 'decision', 'Pay by card.')
+        self.conversation()
+        self.chain(task['id'])
+        earlier = self.recorded()
+        self.file(self.item(task), 'fact', 'The owner cleared the hold.')
+        self.assertNotIn('timeline', self.tasks_get(task['id'], timeline_detail='omit')['data'])
+        self.assertEqual(self.recorded(), earlier)
+        self.assertIn('The owner cleared the hold.', self.chain(task['id']))
+
+    def test_task_timeline_option_does_not_allow_unknown_values_or_other_operations(self):
+        task = self.task(self.lead, 'Pay creators')
+        self.conversation()
+        self.assertEqual(self.tasks_get(task['id'], timeline_detail='nope')['status'], 'error')
+        self.assertEqual(self.recorded(), [])
+        with self.assertRaises(mcp.DomainError):
+            mcp.split_task_timeline('tasks_list', {'timeline_detail': 'omit'})
+
+    def test_status_only_and_normal_tokens_are_not_interchangeable(self):
+        task = self.task(self.lead, 'Pay creators')
+        self.file(self.item(task), 'fact', 'The owner cleared the hold.')
+        self.conversation()
+        short = self.reread(task['id'], timeline_detail='omit')
+        self.assertEqual(self.recorded(), [])
+        self.assertIn('timeline_omitted', short['data'])
+        # Switching view still runs the read and cannot hide the previously omitted context.
+        normal = self.reread(task['id'], token=short['read_state']['token'])
+        self.assertFalse(normal['read_state']['unchanged'])
+        self.assertIn('The owner cleared the hold.', normal['data']['timeline'])
+
+    def test_status_only_unknown_conversation_keeps_context_for_normal_read(self):
+        task = self.task(self.lead, 'Pay creators')
+        self.file(self.item(task), 'fact', 'The owner cleared the hold.')
+        self.conversation(None)
+        self.assertNotIn('timeline', self.tasks_get(task['id'], timeline_detail='omit')['data'])
+        self.assertEqual(self.recorded(), [])
+        self.assertIn('The owner cleared the hold.', self.chain(task['id']))
+
+    def test_status_only_failed_read_has_no_omission_receipt_or_delivery(self):
+        self.conversation()
+        result = self.tasks_get('no-such-task', timeline_detail='omit')
+        self.assertEqual(result['status'], 'error')
+        self.assertNotIn('timeline_omitted', result.get('data', {}))
+        self.assertEqual(self.recorded(), [])
+
+    def test_task_tool_schema_exposes_status_only_and_default_behavior(self):
+        schema = mcp.tool_schema(self.registry, 'tasks_get')
+        option = schema['properties']['timeline_detail']
+        self.assertEqual(option['enum'], ['normal', 'omit'])
+        self.assertEqual(option['default'], 'normal')
+        self.assertIn('timeline_detail=omit', mcp_presentation.description('tasks_get'))
+        for name in ('tasks_list', *sorted(mcp_presentation.TASK_WRITES)):
+            self.assertNotIn('timeline_detail', mcp_presentation.description(name), name)
+            self.assertNotIn('timeline_detail', mcp.tool_schema(self.registry, name)['properties'], name)
 
     def test_a_task_read_carries_the_chain_and_the_second_read_shows_unchanged_lines(self):
         parent = self.task(self.lead, 'Pay creators')
@@ -285,7 +379,7 @@ class DeliveryTests(Fixture):
         self.file(self.item(task), 'fact', 'The hold was cleared.')
         self.conversation()
         for event, last, resets in (('startup', 'c', True), ('clear', 'c', True), ('compact', 'c', True), ('fork', 'c', True),
-                                    ('prompt', None, True), ('resume', 'c', False), ('prompt', 'c', False)):
+                                    ('prompt', None, False), ('resume', 'c', False), ('prompt', 'c', False)):
             with self.subTest(event=event, last=last):
                 self.chain(task['id'])
                 self.assertEqual(len(self.recorded()), 1)
@@ -338,7 +432,7 @@ class DeliveryTests(Fixture):
                 'agentic_catalog_revision': 'r', 'mandatory_context': {'rendered': 'Mandatory.'}}
         config = NS(effective_config_id='config-1', to_dict=lambda: data)
         resolver = NS(resolve_agent_config=lambda *a, **k: config, briefing=lambda *a: {'rendered': 'Briefing.'},
-                      timeline_delivery=self.delivery)
+                      timeline_delivery=self.delivery, database=self.db)
         with patch('qorqut.bootstrap.skill_refresh.refresh', return_value=False):
             return AgentResolver._bootstrap(resolver, Principal(self.worker, 'agent'), registration_id='reg', session_id=session,
                                             event=event, last_effective_config_id=last, runtime='codex')
@@ -352,7 +446,7 @@ class DeliveryTests(Fixture):
         self.assertEqual(briefing, 'Briefing.')
         self.assertIn('The hold was cleared.', self.chain(task['id']))
         for event, last, kept in (('prompt', 'config-1', True), ('resume', 'config-1', True), ('compact', 'config-1', False),
-                                  ('fork', 'config-1', False), ('clear', 'config-1', False), ('prompt', None, False)):
+                                  ('fork', 'config-1', False), ('clear', 'config-1', False), ('prompt', None, True)):
             with self.subTest(event=event, last=last):
                 self.chain(task['id'])
                 result = self.bootstrap(event, last)
@@ -629,6 +723,85 @@ class DeliveryTests(Fixture):
             NS(principal=Principal(self.worker, 'agent')), 'request', {})))
         self.assertEqual(value['status'], 'ok', value)
         self.assertNotIn('timeline', value['data'])
+
+    def test_receipts_batch_omits_write_timelines_without_delivering_or_advancing_revision(self):
+        self.stub_card()
+        actor = NS(principal=Principal(self.worker, 'agent'))
+
+        async def authorize():
+            return actor
+
+        async def invoke(name, arguments, caller_actor, **kwargs):
+            return await self.transport._single_result(name, arguments, caller_actor, **kwargs)
+
+        cases = (
+            ('tasks_create', lambda task: ('tasks_create', {'title': 'Email Harlow', 'idempotency_key': str(uuid4())}), True),
+            ('tasks_update', lambda task: ('tasks_update', {
+                'task_id': task['id'], 'changes': {'next_step': 'Draft it'}, 'idempotency_key': str(uuid4())}), True),
+            ('card_task', lambda task: ('signoffs_input_create', {
+                'request_key': 'tk', 'form': {'title': 'Q', 'explanation': 'x'},
+                'source': {'type': 'task', 'id': task['id'], 'project_id': self.project},
+                'idempotency_key': str(uuid4())}), True),
+            ('card_project', lambda task: ('signoffs_input_create', {
+                'request_key': 'pk', 'form': {'title': 'Q', 'explanation': 'x'},
+                'source': {'type': 'project', 'id': self.project},
+                'idempotency_key': str(uuid4())}), True),
+            ('card_table', lambda task: ('signoffs_input_create', {
+                'request_key': 'tb', 'form': {'title': 'Q', 'explanation': 'x'},
+                'source': {'type': 'table', 'id': 'prices'},
+                'idempotency_key': str(uuid4())}), False),
+        )
+        for label, build_op, expect_omitted in cases:
+            with self.subTest(case=label):
+                session = str(uuid4())
+                self.conversation(session)
+                self.transport.caller.ctx = replace(self.ctx(self.worker), project_id=self.project, review_project_id=self.project)
+                project_item = {'type': 'project', 'id': self.project, 'project_id': self.project}
+                initial_text = f'Initial project rule {label}.'
+                self.file(project_item, 'decision', initial_text)
+                task = self.in_project(f'Work {label}')
+                self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', f'Task fact {label}.')
+                # Deliver the project level once, then advance it to a newer revision before the receipts batch.
+                normal_first = plain(asyncio.run(self.transport._single_result('tasks_get', {'task_id': task['id']}, actor)))
+                self.assertIn(initial_text, normal_first['data']['timeline'])
+                earlier = self.recorded()
+                newer_text = f'Newer project decision {label}.'
+                self.file(project_item, 'decision', newer_text)
+
+                op_name, op_args = build_op(task)
+                arguments = {'result_detail': 'receipts', 'operations': [
+                    {'id': 'write', 'operation': op_name, 'arguments': op_args}]}
+                batches.validate_entries(arguments, self.registry)
+                result = asyncio.run(batches.execute(arguments, invoke=invoke, authorize=authorize, registry=self.registry))
+                self.assertEqual(result['status'], 'ok', result)
+                self.assertEqual(result['data']['attempted'], 1)
+                self.assertEqual(self.recorded(), earlier)
+
+                receipt = mcp_outcomes.batch_receipts(mcp_outcomes.batch_index(mcp_presentation.finalize(result), receipts=True))
+                row = receipt['data']['results'][0]
+                if expect_omitted:
+                    self.assertTrue(row.get('timeline_omitted'))
+                    self.assertIn('normal tasks_get or timeline_get', receipt['result_cut']['note'])
+                    self.assertIn('Project', receipt['result_cut']['note'])
+                else:
+                    self.assertNotIn('timeline_omitted', row)
+
+                read_id = row['result']['data']['task']['id'] if op_name == 'tasks_create' else task['id']
+                normal_after = plain(asyncio.run(self.transport._single_result('tasks_get', {'task_id': read_id}, actor)))
+                self.assertIn(newer_text, normal_after['data']['timeline'])
+                compacted = plain(asyncio.run(self.transport._single_result('tasks_get', {'task_id': read_id}, actor)))
+                self.assertIn('unchanged since', compacted['data']['timeline'])
+
+        # A failed write in receipts mode must not carry timeline_omitted.
+        self.conversation(str(uuid4()))
+        self.transport.caller.ctx = replace(self.ctx(self.worker), project_id=self.project, review_project_id=self.project)
+        failed_batch = {'result_detail': 'receipts', 'operations': [{
+            'id': 'bad', 'operation': 'tasks_update',
+            'arguments': {'task_id': 'missing-task', 'changes': {'next_step': 'x'}, 'idempotency_key': str(uuid4())}}]}
+        batches.validate_entries(failed_batch, self.registry)
+        failed_result = asyncio.run(batches.execute(failed_batch, invoke=invoke, authorize=authorize, registry=self.registry))
+        failed_receipt = mcp_outcomes.batch_receipts(mcp_outcomes.batch_index(mcp_presentation.finalize(failed_result), receipts=True))
+        self.assertNotIn('timeline_omitted', failed_receipt['data']['results'][0])
 
     def test_a_delivery_that_fails_leaves_the_write_as_it_was(self):
         self.stub_card()

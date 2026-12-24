@@ -24,10 +24,10 @@ types into an agent.
 | `GET  chat/history?before=&limit=&conversation=&provider=` | Older entries only: `{entries, older, rendered_boundary}`. `before` is required; `conversation` + `provider` select the conversation as above. |
 | `GET  chat/events?cursor=` | Server-sent events (below). `Last-Event-ID` resumes. |
 | `GET chat/commands?client=claude\|codex` | Built-in slash commands plus the owner's and agent's Claude commands. Managed `/compact` and `/clear` have `where:"qorqbot"`; the Terminals catalog is unchanged. |
-| `POST chat/messages` `{text, idempotency_key, expected_binding}` | Admit one owner message for the pinned session (below). All three fields are required. Returns at once. |
+| `POST chat/messages` `{text, idempotency_key, expected_binding?}` | Admit one owner message for the pinned session, or hold it during a managed compaction (below). The pin may be omitted during compaction. Returns at once. |
 | `POST chat/compact` `{expected_binding?, note?}` | Ask Qorqbot to file a handoff and continue in a fresh conversation. Returns `{compaction, started, waits_for_session}`. `note`, when non-empty, is trimmed and 1–2000 characters. |
 | `POST chat/clear` `{idempotency_key, expected_binding?}` | Close the conversation and start fresh with only the clear notice. Returns `{cleared:{id,closed,session}}`; repeating the key returns the first result. |
-| `POST chat/attachments` raw bytes | Owner-only copy to the selected agent's downloads; headers `Idempotency-Key`, percent-encoded UTF-8 `X-File-Name`, and `X-Chat-Binding`. Returns `{id,name,size,path,url,reference}`. |
+| `POST chat/attachments` raw bytes | Owner-only copy to the selected agent's downloads; headers `Idempotency-Key`, percent-encoded UTF-8 `X-File-Name`, and `X-Chat-Binding` (optional during a managed compaction). Returns `{id,name,size,path,url,reference,binding_id,held?}`. |
 | `POST /api/root/thread-attachments` raw bytes | Owner-only Task-thread file copy to the configured Ordubashy's downloads, also while offline. Headers `Idempotency-Key` and percent-encoded UTF-8 `X-File-Name`; the same result shape and 25 MB bound. Saving sends no message. Normal Task/private-channel authorization still applies when posting the returned reference. |
 | `POST chat/read` `{sequence}` | Move the owner's read boundary to a completed reply: `{last_read_sequence, newest_sequence}`. |
 
@@ -38,9 +38,10 @@ File selection stays in the browser until Send. The client first uploads each fi
 returned local-file Markdown reference in its normal `chat/messages` text. Claude/Codex receives the local path, never file
 bytes. The owner sees a reference card using the existing file viewer. Files live in the recipient's
 `downloads/<upload-id>/` so matching names never overwrite each other; retrying the same upload key and bytes returns the
-same file. Uploads require the exact live captured binding and normal write admission. A failed upload admits no message;
+same file. Uploads require the exact live captured binding and normal write admission, except during a managed compaction when
+the receipt is bound to that compaction. A failed upload admits no message;
 a later failed message leaves its saved files available for an explicit resend. Files are not automatically deleted.
-No schema, transcript format, runtime input adapter or agent lifecycle change is required.
+No transcript format, runtime input adapter or agent lifecycle change is required.
 
 ## State (`GET chat`)
 
@@ -65,6 +66,7 @@ No schema, transcript format, runtime input adapter or agent lifecycle change is
   older: int | null,                    // pass as `before` for the next older page; null = start of the conversation
   rendered_boundary: int,               // newest completion sequence among the completed assistant entries this page returns (0 = none); acknowledge THIS
   inputs: [ Input ],                    // the agent's 30 most recent application inputs, descending by sequence (newest first)
+  held: [ HeldInput ],                  // up to the 30 newest held or undelivered owner messages, in send order
   last_read_sequence: int,              // owner read boundary
   newest_sequence: int                  // newest completed reply of the whole agent: informational only, never an acknowledgement
 }
@@ -200,10 +202,25 @@ conversation is starting and enable itself when `reason` becomes `live`.
   `undelivered` may be offered for resend; an `uncertain` one is never resent, and a system or relayed input is never presented
   as an owner Chat message.
 
+### Held input
+
+```
+{ id, kind: "held", sequence: int, origin: "owner", input_type: "chat",
+  state: "held" | "undelivered", reason: string | null, body: string | null,
+  idempotency_key: string, compaction_id, created_at, settled_at }
+```
+
+`held` includes the newest 30 held and undelivered rows in oldest-first send order. A released row leaves `held` and appears as
+an ordinary `Input` in `inputs` with the same `idempotency_key`. A held send returns `{input: HeldInput, binding: null, created,
+held: true}`; the pin is ignored, and an exact retry returns the same held row. If the same key was released, a retry returns its
+ordinary input response. An undelivered row remains visible until it leaves the 30-row window and can be resent with a new key.
+An upload during a managed compaction returns the saved file fields with `binding_id: null, held: true`; its saved receipt uses
+`binding: "compaction:<compaction_id>"`. The file reference is sent with the held message.
+
 ## Send (`POST chat/messages`)
 
-Body `{ "text": 1–17000 chars, "idempotency_key": 8–120 chars, "expected_binding": <binding_id> }`; all three are required and
-there is no unpinned form. `expected_binding` is the `session.binding.binding_id` the page last saw (the opaque id of an exact
+Body `{ "text": 1–17000 chars, "idempotency_key": 8–120 chars, "expected_binding"?: <binding_id> }`. The pin is required except
+while a managed compaction is waiting to open. `expected_binding` is the `session.binding.binding_id` the page last saw (the opaque id of an exact
 native session), not a new authority. Response `{ input: Input, binding: SessionBinding, created: bool }`; `binding` is the
 input's own, equal to `input.binding`.
 

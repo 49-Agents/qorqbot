@@ -24,7 +24,7 @@ SUBMISSION_WRITES = frozenset({
     "signoffs_submission_block", "signoffs_submission_track"})
 SIGNOFF_COMPLETION_WRITES = frozenset({
     "signoffs_reject", "signoffs_input_cancel", "signoffs_input_answer_delegated"})
-RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "brief_submit", "inbox_resolve"})
+RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "inbox_resolve"})
 INDEX_READS = frozenset({"signoffs_list", "signoffs_get", "inbox_list", "agents_activity_list",
     "agents_messages_list", "agents_message_recipients", "tables_rows_list",
     "tasks_get", "tasks_notes_list", "operations_describe"})
@@ -106,6 +106,8 @@ SIGNOFF_ATTENTION_FLAGS = ("notify", "urgent", "blocking")
 SIGNOFF_ATTENTION_TERMS = ("reason", "deadline", "snoozed_until")
 SIGNOFF_CHANGES = 5
 SIGNOFF_CHANGE_FIELDS = 8
+SIGNOFF_FIELD_VALUE = 300
+SIGNOFF_EXPLANATION = 1500
 SIGNOFF_CHOICES = ("id", "label")
 SIGNOFF_PREVIEW_MORE = 'response_detail=full for the whole preview'
 SIGNOFF_FORM_MORE = 'response_detail=full for the submitted form'
@@ -162,7 +164,7 @@ TASK_DECISION_FIELDS = ("id", "project_id", "project_name", "revision", "title",
 TASK_INDEX_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
     "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step")
 TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name")
-TASK_OUTCOME_FIELDS = ("id", "description", "evidence_requirement", "next_actor_id", "next_actor_name", "next_check_at",
+TASK_OUTCOME_FIELDS = ("id", "revision", "description", "evidence_key", "evidence_requirement", "next_actor_id", "next_actor_name", "next_check_at",
     "state", "blocker")
 TASK_NEXT_STEP_LIMIT = 120
 TASK_CHILD_PREVIEW = 5
@@ -813,21 +815,44 @@ def signoff_attention(value):
     return kept
 
 
-def signoff_change(change):
-    """One line for one prepared change: the record it moves and the fields, or how much text, and nothing authored.
+def _signoff_field_value(key, value):
+    """Bound one Signoff field value to ``SIGNOFF_FIELD_VALUE`` characters, pointing longer values to full detail."""
+    if isinstance(value, str):
+        if len(value) <= SIGNOFF_FIELD_VALUE:
+            return {key: value}
+        return {key: value[:SIGNOFF_FIELD_VALUE],
+                f"{key}_cut": {"characters": len(value), "read": "response_detail=full"}}
+    if isinstance(value, (list, dict)):
+        encoded = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        if len(encoded) <= SIGNOFF_FIELD_VALUE:
+            return {key: value}
+        return {key: {"characters": len(encoded), "read": "response_detail=full"}}
+    return {key: value}
 
-    The before/after values are the reviewed proposal itself, which the owner reads and the full-detail read returns;
-    an unchanged change is marked as such rather than losing its place in the count."""
-    change = preview_change(change)
+
+def signoff_change(change):
+    """One line for one prepared change: the record it moves, each changed field's path and bounded new value, or how much text changed.
+
+    Before values and values longer than ``SIGNOFF_FIELD_VALUE`` stay in the full-detail read; an unchanged change
+    is marked as such rather than losing its place in the count."""
     if not isinstance(change, dict):
         return change
+    raw_fields = change.get("fields")
+    if change.get("kind") == "structured" and isinstance(raw_fields, list):
+        fields = [field for field in raw_fields
+                  if isinstance(field, dict) and field.get("before") != field.get("after")]
+    else:
+        change = preview_change(change)
+        fields = ([field for field in change["fields"] if isinstance(field, dict)]
+                  if isinstance(change.get("fields"), list) else None)
     resource = change.get("resource") if isinstance(change.get("resource"), dict) else {}
     line = {key: resource[key] for key in ("label", "resource_type", "resource_id") if key in resource}
     if "kind" in change:
         line["kind"] = change["kind"]
-    if isinstance(change.get("fields"), list):
-        line["fields"] = _bounded_names((field.get("path") for field in change["fields"] if isinstance(field, dict)),
-                                        SIGNOFF_CHANGE_FIELDS)
+    if fields is not None:
+        entries = [{"path": field.get("path"), **_signoff_field_value("after", field.get("after"))}
+                   for field in fields]
+        line["fields"] = _bounded_names(entries, SIGNOFF_CHANGE_FIELDS)
     elif isinstance(change.get("diff"), str):
         line["changed_lines"] = sum(1 for row in change["diff"].splitlines()
                                     if row[:1] in "+-" and not row.startswith(("+++", "---")))
@@ -856,13 +881,13 @@ def signoff_preview(value):
 
 
 def signoff_form(value):
-    """The submitted form as the owner was asked it: the question text, the choices, and each draft field's label.
+    """The submitted form as the owner was asked it: the question text, the choices, and each draft field's label and bounded value.
 
-    Choice explanations, selection policy and the draft text the agent itself supplied are schema-like detail the
-    full-detail read returns; what the owner returned is in the decision."""
+    Choice explanations, selection policy, and explanations or draft values beyond their compact bounds stay in the
+    full-detail read; what the owner returned is in the decision."""
     if not isinstance(value, dict):
         return value
-    kept = {key: value[key] for key in ("kind", "title", "explanation", "tab") if value.get(key) not in (None, "")}
+    kept = {key: value[key] for key in ("kind", "audience", "title", "explanation", "tab") if value.get(key) not in (None, "")}
     if isinstance(value.get("choices"), list) and value["choices"]:
         kept["choices"] = [select(choice, SIGNOFF_CHOICES) if isinstance(choice, dict) else choice for choice in value["choices"]]
     if isinstance(value.get("questions"), list):
@@ -873,9 +898,12 @@ def signoff_form(value):
                               if item not in (None, "")}
                              for question in value["questions"] if isinstance(question, dict)]
     if isinstance(value.get("draft_fields"), list):
-        kept["draft_fields"] = [select(field, SIGNOFF_CHOICES) if isinstance(field, dict) else field
-                                for field in value["draft_fields"]]
-    cut_text(kept, "explanation", 500)
+        kept["draft_fields"] = [
+            {**select(field, SIGNOFF_CHOICES),
+             **(_signoff_field_value("value", field["value"]) if "value" in field else {})}
+            if isinstance(field, dict) else field
+            for field in value["draft_fields"]]
+    cut_text(kept, "explanation", SIGNOFF_EXPLANATION)
     kept["read"] = SIGNOFF_FORM_MORE
     return kept
 
@@ -888,12 +916,15 @@ def submission_receipt(name, submission):
     if name == "signoffs_submission_claim":
         # Preserve the exact owner response and previously persisted interpretation on takeover.
         receipt.update(select(submission, ("input_kind", "payload")))
-        processing.update(select(state, ("clauses",)))
+        # A takeover may follow a partially handled or reopened submission. The
+        # already-persisted dispositions (including no_action reasons) must be
+        # copied exactly; the handler is not free to invent replacements.
+        processing.update(select(state, ("clauses", "dispositions")))
     elif name == "signoffs_submission_resolve":
         # In request order. The agent already has the text it submitted.
         processing["clauses"] = [select(c, ("id", "kind", "followup_key")) for c in state.get("clauses") or ()]
     elif name == "signoffs_submission_handle":
-        processing["dispositions"] = [select(d, ("clause_id", "kind", "ref", "reply_id"))
+        processing["dispositions"] = [select(d, ("clause_id", "kind", "ref", "reply_id", "reason"))
                                        for d in state.get("dispositions") or ()]
     receipt["processing"] = {k: v for k, v in processing.items() if v is not None}
     return receipt
@@ -936,6 +967,33 @@ def signoff_detail(value):
             **({"next_before": history["next_before"]} if history.get("next_before") else {}),
             "read": SIGNOFF_HISTORY_MORE}
     return result
+
+
+def signoff_full(value):
+    """Leave out exact copies of the form from a full Signoff read's preview.
+
+    The stored preview repeats the form and explanation that ``signoff.input`` already carries;
+    the dashboard reads its own HTTP route, so agents do not need these copies.
+    """
+    if not isinstance(value, dict):
+        return value
+    preview = value.get("preview")
+    if not isinstance(preview, dict):
+        return dict(value)
+    form = value.get("input")
+    removed = []
+    updated = dict(preview)
+    if "input" in updated and "input" in value and updated["input"] == value["input"]:
+        updated.pop("input")
+        removed.append("input")
+    if ("explanation" in updated and isinstance(form, dict) and "explanation" in form
+            and updated["explanation"] == form["explanation"]):
+        updated.pop("explanation")
+        removed.append("explanation")
+    if not removed:
+        return dict(value)
+    updated["same_as_signoff"] = removed
+    return {**value, "preview": updated}
 
 
 def elide(value, *, preserved_keys=ELIDE_PRESERVED_KEYS):
@@ -1094,12 +1152,13 @@ def description(name):
         return instruction_text('mcp-presentation-decision-bindings-and-approval-evidence-are-complete')
     if name == "inbox_list":
         return (instruction_text('mcp-presentation-compact-index-omitted-fields-are-empty-or')
-                + " has_owner_note flags an acknowledgment that needs a note reference; its absence does not rule out owner text.")
+                + " has_owner_note flags an acknowledgment that needs a note reference; its absence does not rule out owner text."
+                + " An event already shown in this conversation and unchanged comes back as one line; read it with event_id for the full entry.")
     if name in SIGNOFF_COMPLETION_WRITES or name in SUBMISSION_WRITES:
         return instruction_text('mcp-presentation-returns-a-short-decision-execution-receipt-approval')
     if name == "agents_message_send":
         return instruction_text('mcp-presentation-returns-a-delivery-receipt-message-thread-event')
-    if name in {"signoffs_input_create", "brief_submit"}:
+    if name == "signoffs_input_create":
         return instruction_text('mcp-presentation-returns-the-created-signoff-s-status-index')
     if name in SUMMARY_OPERATIONS:
         return instruction_text('mcp-presentation-compact-index-by-default-response-detail-summary')
@@ -1341,8 +1400,8 @@ def _preserved_keys(name, detail):
         # The exact input of a one-event detail.
         preserved.add("input")
     if name == "signoffs_get":
-        # The explicit null cursor marks the end of a submitted brief.
-        preserved.add("brief_page")
+        # The explicit null cursor marks the end of a submitted brief; bounded preview `after` values (including None/empty) stay intact.
+        preserved.update({"brief_page", "after"})
     if name in {"signoffs_get", "signoffs_list"}:
         # The owner's answer and the frozen form are authored data: an empty note, an empty choice list and an
         # unanswered question are part of the answer, not platform defaults.
@@ -1375,7 +1434,13 @@ def _preserved_keys(name, detail):
 
 
 def present(name, value, detail="compact", *, tool_names=None, sections=None, arguments=None):
-    if detail == "full" or name not in COMPACT_OPERATIONS or value.get("status") != "ok":
+    if detail == "full":
+        if name == "signoffs_get" and isinstance(value, dict) and value.get("status") == "ok":
+            original = value.get("data")
+            if isinstance(original, dict) and isinstance(original.get("signoff"), dict):
+                return {**value, "data": {**original, "signoff": signoff_full(original["signoff"])}}
+        return value
+    if name not in COMPACT_OPERATIONS or value.get("status") != "ok":
         return value
     original = value.get("data")
     if not isinstance(original, dict):
@@ -1471,7 +1536,7 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         rows("saved", ("clause", "kind", "id"))
     elif name == "agents_message_send" and isinstance(data.get("message"), dict):
         data["message"] = select(data["message"], MESSAGE_RECEIPT_FIELDS)
-    elif name in {"signoffs_input_create", "brief_submit"} and isinstance(data.get("signoff"), dict):
+    elif name == "signoffs_input_create" and isinstance(data.get("signoff"), dict):
         data["signoff"] = select(data["signoff"], SIGNOFF_FIELDS)
     elif name == "tables_rows_write" and isinstance(data.get("rows"), list):
         data["rows"] = [select(row, ("id", "table_id", "revision", "created_by", "updated_by")) for row in data["rows"]]

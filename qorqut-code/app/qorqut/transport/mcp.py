@@ -76,7 +76,7 @@ OVERSEER_SESSION_OPERATIONS = frozenset({
 })
 
 ATTENTION_SESSION_OPERATIONS = frozenset({'todo_get', 'todo_add', 'todo_remove', 'attention_get', 'attention_add', 'attention_remove',
-    'attention_focus_set', 'attention_focus_clear', 'attention_workflow_update'})
+})
 
 
 def attention_binding(headers):
@@ -175,7 +175,25 @@ ARGUMENT_ALIASES = {
     "conversation_history_search": {"q": "query", "search": "query"},
 }
 # Transport fields that are never an operation's own argument, so never a name to rename.
-TRANSPORT_ARGUMENTS = frozenset({"response_detail", "tool_names", "sections", "if_read_token"})
+TRANSPORT_ARGUMENTS = frozenset({"response_detail", "tool_names", "sections", "if_read_token", "timeline_detail"})
+
+TASK_TIMELINE_SCHEMA = {
+    "type": "string", "enum": ["normal", "omit"], "default": "normal",
+    "description": ("For a routine status-only read, omit skips the Task/parent/Project timeline and does not mark "
+                    "it delivered. Before acting on the Task, read its timeline with timeline_detail=normal "
+                    "or timeline_get. The default normal keeps existing timeline delivery behavior."),
+}
+
+
+def split_task_timeline(name, arguments):
+    """A presentation choice only; it never enters or relaxes the Task read's authorization."""
+    arguments = dict(arguments)
+    if "timeline_detail" not in arguments:
+        return arguments, "normal"
+    detail = arguments.pop("timeline_detail")
+    if name != "tasks_get" or detail not in TASK_TIMELINE_SCHEMA["enum"]:
+        raise DomainError("validation_error", "timeline_detail is supported by tasks_get and must be normal or omit")
+    return arguments, detail
 
 
 def rename_arguments(descriptor, arguments):
@@ -310,9 +328,21 @@ def tool_schema(registry, name):
         schema["properties"]["sections"] = mcp_presentation.SECTIONS_SCHEMA
     if descriptor.name in mcp_reads.OPERATIONS:
         schema["properties"]["if_read_token"] = mcp_reads.TOKEN_SCHEMA
+    if descriptor.name == "tasks_get":
+        schema["properties"]["timeline_detail"] = TASK_TIMELINE_SCHEMA
     required = set(schema.get("required", []))
     if descriptor.effect_kind != "read":
         required.add("idempotency_key")
+    if descriptor.name == "project_archive":
+        # Archive guards the exact project revision before staging its owner approval.
+        # Make that requirement visible at discovery rather than asking an agent to guess.
+        required.add("expected_revision")
+        schema["properties"]["expected_revision"] = {
+            **schema["properties"]["expected_revision"],
+            "description": "Required: read the revision from project_config_get for the same project_id. "
+                           "If it changed, re-read and review the project before proposing again. "
+                           "This proposal still requires owner approval.",
+        }
     for key, value in descriptor.alias_bindings.get(name, {}).items():
         schema["properties"][key] = {**schema["properties"].get(key, {}), "const": plain(value)}
         required.discard(key)
@@ -464,6 +494,7 @@ def tool_read(application, context, name, arguments):
     canonical_name = descriptor.name
     arguments, _renamed = rename_arguments(descriptor, dict(arguments or {}))
     arguments, detail = mcp_presentation.split_detail(canonical_name, arguments)
+    arguments, _timeline_detail = split_task_timeline(canonical_name, arguments)
     arguments, tool_names = mcp_presentation.split_tool_names(canonical_name, arguments, detail)
     arguments, sections = mcp_presentation.split_sections(canonical_name, arguments, detail)
     # A Global-only operation may target a project without selecting its scope; an operation that takes project_id as
@@ -627,8 +658,8 @@ class MCPTransport:
                 try:
                     await self._authorize_batch()
                     arguments = self.runtime.registry.bind_arguments(name, arguments)
-                    batches.validate_entries(arguments)
-                    value = await batches.execute(arguments, invoke=self._single_result, authorize=self._authorize_batch)
+                    batches.validate_entries(arguments, self.runtime.registry)
+                    value = await batches.execute(arguments, invoke=self._single_result, authorize=self._authorize_batch, registry=self.runtime.registry)
                 except DomainError as exc:
                     value = OperationResult.failure(exc, request_id=new_id()).to_dict()
                 except Exception:
@@ -638,11 +669,14 @@ class MCPTransport:
             else:
                 value = await self._single_result(name, arguments)
             wire = mcp_presentation.finalize(value)
+            receipts_only = name == BATCH_NAME and isinstance(arguments, dict) and arguments.get("result_detail") == "receipts"
             if name == BATCH_NAME:
-                wire = mcp_outcomes.batch_index(wire)
+                wire = mcp_outcomes.batch_index(wire, receipts=receipts_only)
+                if receipts_only:
+                    wire = mcp_outcomes.batch_receipts(wire)
             blocks = self._content_blocks(wire)
             structured = None
-            if (name == BATCH_NAME and value["status"] == "error" and "operation_statuses" in wire
+            if (name == BATCH_NAME and not receipts_only and value["status"] == "error" and "operation_statuses" in wire
                     and len(blocks[0].text) > mcp_outcomes.BATCH_ERROR_BUDGET):
                 # The text (not the raw wire object) has already stripped private image data.
                 structured = json.loads(blocks[0].text)
@@ -757,21 +791,43 @@ class MCPTransport:
     def _option_record(self, value):
         return option_record(self.runtime.database, value)
 
-    async def _single_result(self, name, arguments, actor=None):
+    async def _single_result(self, name, arguments, actor=None, *, deliver_context=True):
         request_id = new_id()
         timing = {"operation": "unknown", "configuration_ms": 0.0, "execution_ms": 0.0}
         started = time.perf_counter()
         try:
-            value = await self._single_result_timed(name, arguments, actor, request_id, timing)
+            value = await (self._single_result_timed(name, arguments, actor, request_id, timing)
+                           if deliver_context else
+                           self._single_result_timed(name, arguments, actor, request_id, timing, deliver_context=False))
+            inbox_delivery = None
+            if (deliver_context and timing["operation"] == "inbox_list" and isinstance(self.caller, RegisteredAgentCaller)
+                    and isinstance(arguments, dict) and "event_id" not in arguments and value.get("status") == "ok"):
+                try:
+                    from qorqut.inbox.delivery import InboxDelivery
+                    request = self.server.request_context
+                    conversation = conversation_id(request.request.headers, request.meta)
+                    agent = (actor or self._request_actor(authority=False)).principal.id
+                    inbox_delivery = InboxDelivery(self.runtime)
+                    value = await anyio.to_thread.run_sync(inbox_delivery.page, agent, conversation, value)
+                except Exception:
+                    inbox_delivery = None
+                    logger.exception("Inbox delivery failed for %s", request_id)
             value = self._public_names(name, value, request_id)
             if (timing["operation"] == BROWSER_OPERATION and isinstance(arguments, dict)
                     and (arguments.get("action") == "command"
                          or (arguments.get("action") == "reconcile" and value.get("status") == "error"))):
                 value = mcp_outcomes.browser_command(value)
+            if not deliver_context:
+                value = mcp_outcomes.receipt_result(value, operation=timing["operation"])
             value = self._bounded(name, value, request_id)
+            if inbox_delivery:
+                try:
+                    await anyio.to_thread.run_sync(inbox_delivery.record, agent, conversation, value)
+                except Exception:
+                    logger.exception("Inbox delivery record failed for %s", request_id)
             if "browser_outcome" in value:
                 value = {"browser_outcome": value["browser_outcome"], **value}
-            if isinstance(self.caller, RegisteredAgentCaller) and isinstance(value, dict) and value.get("status") == "ok":
+            if deliver_context and isinstance(self.caller, RegisteredAgentCaller) and isinstance(value, dict) and value.get("status") == "ok":
                 value = await self._extension_notes(name, timing["operation"], value, actor, request_id)
             return value
         finally:
@@ -835,7 +891,7 @@ class MCPTransport:
     def _bounded(self, name, value, request_id):
         return bounded_result(self.runtime.registry, name, value, request_id)
 
-    async def _single_result_timed(self, name, arguments, actor, request_id, timing):
+    async def _single_result_timed(self, name, arguments, actor, request_id, timing, *, deliver_context=True):
         detail = "full"
         canonical_name = name
         known_operation = None
@@ -863,6 +919,7 @@ class MCPTransport:
             # receipts and prepared plans below only ever see the operation's own names.
             arguments, renamed = rename_arguments(descriptor, arguments)
             arguments, detail = mcp_presentation.split_detail(canonical_name, arguments)
+            arguments, timeline_detail = split_task_timeline(canonical_name, arguments)
             arguments, tool_names = mcp_presentation.split_tool_names(canonical_name, arguments, detail)
             arguments, sections = mcp_presentation.split_sections(canonical_name, arguments, detail)
             arguments, read_token = mcp_reads.split(canonical_name, arguments, detail)
@@ -968,8 +1025,7 @@ class MCPTransport:
                 tool_names=tool_names, sections=sections, arguments=presentation_args)
             if omit_task_notes:
                 presented = task_notes_pointer(presented)
-            if canonical_name in {"tasks_update", "tasks_complete", "attention_add", "todo_add",
-                                  "attention_focus_set"} and result.status == "ok":
+            if canonical_name in {"tasks_update", "tasks_complete", "attention_add", "todo_add"} and result.status == "ok":
                 # Guidance is optional presentation after commit, outside the
                 # database writer. A failed read cannot undo a saved operation.
                 try:
@@ -997,26 +1053,37 @@ class MCPTransport:
                     "global_capabilities": sorted(context.global_capabilities),
                     "profile_revision": context.profile_revision, "policy_revision": context.policy_revision,
                     "owner_session_project_id": context.owner_session_project_id}
+                if canonical_name == "tasks_get" and (timeline_detail == "omit" or not deliver_context):
+                    binding["timeline_detail"] = "omit"
                 presented = self.read_revalidation.present(requested=read_token, binding=binding,
                     canonical=result.to_dict(), presented=presented)
             if canonical_name == "tasks_get" and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
                 # The timelines above the Task ride with the read: the Project, each parent Task, the Task. Agent
                 # reads only; the dashboard's and internal reads of a Task stay as they are. Best effort after the read.
-                try:
-                    request = self.server.request_context
-                    task = (result.to_dict().get("data") or {}).get("task")
-                    delivery = getattr(self.runtime, "timeline_delivery", None)
-                    if delivery and isinstance(task, dict) and isinstance(presented.get("data"), dict):
-                        # A not_modified re-read gets the chain only when some level changed for this conversation.
-                        send = delivery.chain_if_changed if presented["data"].get("not_modified") else delivery.chain
-                        chain = await anyio.to_thread.run_sync(send, actor.principal.id,
-                            conversation_id(request.request.headers, request.meta), task, context)
-                        if chain is not None:
-                            presented = {**presented, "data": {**presented["data"], "timeline": chain}}
-                except Exception:
-                    logger.exception("Timeline delivery failed for %s", request_id)
+                if (timeline_detail == "omit" or not deliver_context) and isinstance(presented.get("data"), dict):
+                    # Skipping presentation is not delivery: the next normal read must still carry any changed context.
+                    presented = {**presented, "data": {**presented["data"], "timeline_omitted": {
+                        "reason": "receipt-only batch" if not deliver_context else "requested status-only read",
+                        "read_with": "tasks_get with timeline_detail=normal; timeline_get reads an individual item"}}}
+                elif deliver_context and timeline_detail != "omit":
+                    try:
+                        request = self.server.request_context
+                        task = (result.to_dict().get("data") or {}).get("task")
+                        delivery = getattr(self.runtime, "timeline_delivery", None)
+                        if delivery and isinstance(task, dict) and isinstance(presented.get("data"), dict):
+                            # A not_modified re-read gets the chain only when some level changed for this conversation.
+                            send = delivery.chain_if_changed if presented["data"].get("not_modified") else delivery.chain
+                            chain = await anyio.to_thread.run_sync(send, actor.principal.id,
+                                conversation_id(request.request.headers, request.meta), task, context)
+                            if chain is not None:
+                                presented = {**presented, "data": {**presented["data"], "timeline": chain}}
+                    except Exception:
+                        logger.exception("Timeline delivery failed for %s", request_id)
             if canonical_name in TIMELINE_WRITES and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
-                presented = await self._write_timeline(presented, canonical_name, args, context, result, actor, request_id)
+                if deliver_context:
+                    presented = await self._write_timeline(presented, canonical_name, args, context, result, actor, request_id)
+                else:
+                    presented = self._omit_write_timeline(presented, canonical_name, args, result)
             if canonical_name == STALE_CHECK_OPERATION and result.status == "ok":
                 presented = await self._stale_check_hint(presented, context, request_id)
             return await self._recoverable(presented, known_operation, name, renamed)
@@ -1041,6 +1108,24 @@ class MCPTransport:
         failure = (mcp_outcomes.uncertain_effect() if effect_dispatched else
                    DomainError("internal_error", "The operation failed; use its correlation ID for diagnosis"))
         return OperationResult.failure(failure, request_id=request_id).to_dict()
+
+    @staticmethod
+    def _omit_write_timeline(presented, name, args, result):
+        """Mark omitted timeline delivery for receipts without fetching records or recording deliveries."""
+        if not isinstance(presented.get("data"), dict):
+            return presented
+        if name == "signoffs_input_create":
+            source = args.get("source")
+            if (not isinstance(source, Mapping) or source.get("type") not in {"project", "task"}
+                    or not isinstance(source.get("id"), str)):
+                return presented
+        else:
+            task = result.data.get("task") if isinstance(result.data, Mapping) else None
+            if not isinstance(task, Mapping) or not isinstance(task.get("id"), str):
+                return presented
+        return {**presented, "data": {**presented["data"], "timeline_omitted": {
+            "reason": "receipt-only batch",
+            "read_with": "tasks_get with timeline_detail=normal; timeline_get reads the affected item, including a Project source"}}}
 
     async def _write_timeline(self, presented, name, args, context, result, actor, request_id):
         """The timelines above what a write names ride with its result, as with ``tasks_get``: the Task a Task write

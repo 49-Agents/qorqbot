@@ -1,9 +1,8 @@
-"""The references an agent passes to the Todo board, Focus, workflow context and current work name their record by id."""
+"""The references an agent passes to the Todo board and current work name their record by id."""
 from dataclasses import replace
 import unittest
 from uuid import uuid4
 
-from qorqut.agentic.attention import WorkflowAttention
 from qorqut.agents.activity import AgentActivity
 from qorqut_operations.contracts import InvocationOptions, plain
 from types import SimpleNamespace as NS
@@ -23,9 +22,6 @@ class AgentReferenceTests(Fixture):
         self.in_beta = self.work(self.beta, 'Beta work')
         self.in_global = self.work(None, 'Global work')
         AgentActivity(NS(application=self.app)).register()
-        context = object.__new__(WorkflowAttention)
-        context.app = self.app
-        context.register()
 
     def ctx(self, who):
         ctx = super().ctx(who)
@@ -64,38 +60,12 @@ class AgentReferenceTests(Fixture):
         self.assertEqual(self.put({'type': 'task', 'id': self.in_global, 'project_id': self.alpha}).status, 'error')
         self.assertEqual(self.memberships(), [])
 
-    def test_focus_and_task_are_completed_each_by_its_own_type(self):
-        for operation in ('attention_focus_set', 'attention_workflow_update'):
-            self.assertIsNotNone(self.registry.get(operation).complete_references, operation)
-        seen = self.located('attention_focus_set', {'scope': 'global', 'agent_id': self.worker, 'expected_revision': 0,
-                                                    'focus': {'type': 'task', 'id': self.in_alpha},
-                                                    'task': {'type': 'task', 'id': self.in_alpha}})
-        self.assertEqual(seen['focus'], seen['task'])
-        self.assertEqual(seen['task'], {'type': 'task', 'id': self.in_alpha, 'project_id': self.alpha})
-        # A workflow is not looked up: it reads as Global, which is where a workflow association lives.
-        seen = self.located('attention_focus_set', {'scope': 'global', 'agent_id': self.worker, 'expected_revision': 0,
-                                                    'focus': {'type': 'workflow', 'id': 'run-1'},
-                                                    'task': {'type': 'task', 'id': self.in_global}})
-        self.assertEqual((seen['focus'], seen['task']), ({'type': 'workflow', 'id': 'run-1', 'project_id': None},
-                                                         {'type': 'task', 'id': self.in_global, 'project_id': None}))
-        seen = self.located('attention_workflow_update', {'scope': 'global', 'agent_id': self.worker, 'run_id': 'run-1',
-            'expected_revision': 1, 'state': 'blocked', 'related_refs': [
-                {'type': 'task', 'id': self.in_alpha}, {'type': 'task', 'id': self.in_beta},
-                {'type': 'workflow', 'id': 'run-2'}, {'type': 'task', 'id': self.in_global, 'project_id': None}]})
-        self.assertEqual([ref['project_id'] for ref in seen['related_refs']], [self.alpha, None, None, None])
 
     def test_the_aliases_complete_like_the_operations_they_repeat(self):
         self.assertIs(type(self.registry.get('todo_add').complete_references), type(self.registry.get('attention_add').complete_references))
         seen = self.located('todo_add', {'scope': 'global', 'agent_id': self.worker, 'task': {'type': 'task', 'id': self.in_alpha}})
         self.assertEqual(seen['task']['project_id'], self.alpha)
 
-    def test_the_workflow_context_task_is_completed_and_the_signed_context_keeps_the_full_reference(self):
-        arguments = {'scope': 'global', 'operation': 'workflows.start', 'operation_id': 'op', 'consumer_id': 'c', 'binding_generation': 1}
-        seen = self.located('attention_workflow_context', {**arguments, 'task': {'type': 'task', 'id': self.in_alpha}})
-        self.assertEqual(seen['task'], {'type': 'task', 'id': self.in_alpha, 'project_id': self.alpha})
-        sync = self.registry.get('attention_workflow_sync').input_schema
-        signed = sync['properties']['context']['properties']['payload']['properties']['task']['anyOf'][0]
-        self.assertEqual(tuple(signed['required']), ('type', 'id', 'project_id'))
 
     # -- current work ---------------------------------------------------------------------------------------------
 

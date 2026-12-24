@@ -14,9 +14,11 @@ Run from the repository root with the source directories on PYTHONPATH:
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -163,7 +165,7 @@ class Retained(unittest.TestCase):
         catalog = broken / names["qorqut-agentic"] / ("src/qorqut_agentic/resources/defaults/"
                                                       "operations/imported-role-skills/agentic.yaml")
         text = catalog.read_text(encoding="utf-8")
-        bad_text = text.replace("- id: asset-9bd7eb5e776294ec8873", "- id: owner-brief")
+        bad_text = text.replace("- id: asset-e7fd82311103ade31a44", "- id: owner-input")
         self.assertNotEqual(bad_text, text)
         catalog.write_text(bad_text, encoding="utf-8")
         sign(broken)
@@ -174,6 +176,63 @@ class Retained(unittest.TestCase):
         self.assertTrue(plan["complete"], plan["conflicts"])
         self.assertEqual(plan["selected_extensions"], selected)
         self.assertFalse(plan["conflicts"])
+
+    def test_retained_owner_brief_replays_and_changed_witness_is_rejected(self):
+        # An export from before the brief skill was removed: the former skill, its manifest entry and its role binding are
+        # written back into this checkout's own export.
+        export = self.export("owner-brief-historical", telegram="code")
+        defaults = export / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
+        library = defaults / "operations/imported-role-skills"
+        write(library / "native/skills/owner-brief/SKILL.md", skill("qorqut-role-owner-brief"))
+        for catalog, before, entry in (
+                (library / "agentic.yaml", "- id: asset-e7fd82311103ade31a44\n",
+                 "- id: asset-9bd7eb5e776294ec8873\n  kind: skill\n  description: Prepare a brief for the owner.\n"
+                 "  when_to_use: The owner asks for a brief.\n  path: native/skills/owner-brief/SKILL.md\n"),
+                (defaults / "roles/imported-roles/native/roles/ordubashy/role.yaml", "- id: owner-input\n",
+                 "- id: owner-brief\n  path: operations/imported-role-skills/native/skills/owner-brief/SKILL.md\n")):
+            text = catalog.read_text(encoding="utf-8")
+            self.assertEqual(text.count(before), 1)
+            catalog.write_text(text.replace(before, entry + before), encoding="utf-8")
+        sign(export)
+        # Seal the export in a process of its own, then re-derive it here. Both run this checkout's code.
+        script = '''
+import base64, json, sys
+from pathlib import Path
+from qorqut.agentic import installation, managed_witness
+root = Path(sys.argv[1])
+assert Path(installation.__file__).resolve().is_relative_to(root.resolve())
+prepared = installation.prepare_installation(str(root), [], _historical=True)
+seeds = {"management_seed": prepared["seed"], "overseer_seed": prepared["overseer_seed"]}
+manifest = json.loads((root / "SOURCE-MANIFEST.json").read_bytes())
+witnesses = managed_witness.capture(str(root), manifest, prepared["inventory"], seeds)
+encoded = {name: {path: base64.b64encode(body).decode("ascii") for path, body in files.items()}
+           for name, files in seeds.items()}
+print(json.dumps({"inventory": prepared["inventory"], "seeds": encoded, "witnesses": witnesses}))
+'''
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(str(export / path) for path in (
+            "dependencies/document-history/src", "qorqut-agentic/src", "qorqut-code/app",
+            "qorqut-code/qorqut-context", "qorqut-code/qorqut-operations", "services/email-engine",
+            "qorqut-system/src"))
+        sealed = json.loads(subprocess.run([sys.executable, "-B", "-c", script, str(export)], cwd=export, env=env,
+                                           check=True, capture_output=True, text=True).stdout)
+        standard, witnesses = sealed["inventory"], sealed["witnesses"]
+        seeds = {name: {path: base64.b64decode(body) for path, body in files.items()}
+                 for name, files in sealed["seeds"].items()}
+        role = next(b for b in standard["bindings"] if b["kind"] == "role" and b["native_id"] == "ordubashy")
+        self.assertIn({"native_skill_id": "owner-brief",
+                       "canonical_entry": "imported-role-skills/asset-9bd7eb5e776294ec8873"}, role["skills"])
+        manifest_raw = (export / "SOURCE-MANIFEST.json").read_bytes()
+        managed_witness.validate(str(export), manifest_raw, standard, seeds, witnesses, [])
+
+        files = witnesses["qorqut-agentic"]["used_files"]
+        path = next(p for p in files if p.endswith("/owner-brief/SKILL.md"))
+        original = files[path]["content_base64"]
+        changed = base64.b64encode(base64.b64decode(original) + b"changed\n").decode("ascii")
+        self.assertNotEqual(changed, original)
+        files[path]["content_base64"] = changed
+        with self.assertRaisesRegex(ValueError, "Source input does not match component witness"):
+            managed_witness.validate(str(export), manifest_raw, standard, seeds, witnesses, [])
 
     def test_a_telegram_selection_read_from_its_source_folder(self):
         inventory = self.retain(self.export("telegram", telegram="folder"), ["telegram"])

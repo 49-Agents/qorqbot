@@ -18,6 +18,8 @@ checkpointed, every later attempt only asks the connector for its receipt. An ou
 
 from __future__ import annotations
 
+import logging
+
 from qorqut_operations.background.programs import ProgramPending, ProgramResult
 from qorqut_operations.contracts import DomainError, plain
 
@@ -32,6 +34,7 @@ ATTEMPTS = 8
 FIELDS = {"scope", "account_ref", "chat_id", "text"}
 FILE_FIELDS = {"scope", "account_ref", "chat_id", "file", "caption"}
 NO_FILE = "file no longer available; propose again"
+LOG = logging.getLogger(__name__)
 
 
 class WhatsAppSendProgram:
@@ -106,6 +109,7 @@ class WhatsAppSendProgram:
                     fingerprint=media_fingerprint(chat_id, file["kind"], sha256, file["name"], file["mime"], caption))
         stored = self._stored(control, bind, FILE_OPERATION)
         if stored is not None:
+            self._try_record_file(control, args, stored.data["receipt"])
             return stored
         if control.saved("dispatch_intent") is not None:
             return self._recover(control, bind, FILE_OPERATION)
@@ -122,7 +126,7 @@ class WhatsAppSendProgram:
                                         caption, account_ref)
         except UnknownOutcome:
             return self._pending(control, "The WhatsApp send outcome is not yet known")
-        return self._settle(control, check_receipt(receipt, **bind), FILE_OPERATION)
+        return self._settle(control, check_receipt(receipt, **bind), FILE_OPERATION, args)
 
     # -- the shared path before any dispatch ---------------------------------------------------------------------------
 
@@ -180,11 +184,27 @@ class WhatsAppSendProgram:
             raise
         if receipt is None:
             return self._pending(control, "The WhatsApp send has no durable connector receipt")
-        return self._settle(control, check_receipt(receipt, **bind), operation)
+        return self._settle(control, check_receipt(receipt, **bind), operation, control.job["arguments_json"])
 
-    def _settle(self, control, receipt, operation):
+    def _record_file(self, control, args, receipt):
+        from qorqut.background.approved_send import approved_send_plan
+        from .sent import record
+        with control.service.database.read() as uow:
+            plan = approved_send_plan(control.job, args, FILE_OPERATION, uow)
+            source = plain(plan.arguments["source"])
+        record(self.operations.paths, receipt, args["chat_id"], args["file"], source)
+
+    def _try_record_file(self, control, args, receipt):
+        try:
+            self._record_file(control, args, receipt)
+        except Exception:
+            LOG.warning("Could not record an accepted WhatsApp file send")
+
+    def _settle(self, control, receipt, operation, args=None):
         if receipt["state"] == "accepted":
             control.checkpoint("external_receipt", receipt)
+            if operation == FILE_OPERATION:
+                self._try_record_file(control, args, receipt)
             return ProgramResult(data={"operation": operation, "receipt": receipt})
         return self._pending(control, "The WhatsApp send outcome is unconfirmed")
 

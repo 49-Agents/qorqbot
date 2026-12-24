@@ -227,7 +227,6 @@
 @media(max-height:650px) { .agent-nav-timeline { overflow-y:auto; } .agent-nav-events { flex:none; max-height:220px; } }
 
 .agent-nav-copy { display:flex; flex-direction:column; gap:4px; min-width:0; flex:1; }
-.agent-nav-focus { color:var(--fg-2); font-size:11px; font-weight:400; line-height:1.4; white-space:normal; overflow-wrap:anywhere; }
 .agent-nav-status { display:flex; align-items:center; gap:8px; flex:none; padding-right:10px; }
 .agent-workspace-app .global-agents .agent-nav-status > .chat-unread-dot { position:absolute; top:8px; right:10px; flex:none; width:7px; height:7px; margin:0; transform:none; }
 

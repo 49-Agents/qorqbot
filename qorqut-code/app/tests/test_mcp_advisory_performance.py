@@ -46,7 +46,7 @@ class AdvisoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mutation_guidance_runs_after_success_and_failure_does_not_change_receipt(self):
         clock = fixtures.Clock()
-        names = ('tasks_update', 'tasks_complete', 'attention_add', 'todo_add', 'attention_focus_set')
+        names = ('tasks_update', 'tasks_complete', 'attention_add', 'todo_add')
         delays = {name: {'data': {'revision': 2}} for name in names}
         application = fixtures.Application(clock, delays, {})
         def advisory(_ctx, _args, name):

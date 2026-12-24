@@ -792,6 +792,7 @@ class BackendHookTests(unittest.TestCase):
         with mock.patch.object(backend, "undeliver_ineligible"), mock.patch.object(backend, "finish_ended"), \
                 mock.patch.object(chat_store, "observed_agents", return_value=[]), \
                 mock.patch.object(chat_store, "open_sessions", return_value=[]), \
+                mock.patch.object(chat_store, "held_agents", return_value=set()), \
                 mock.patch.object(chat_store, "recover_claimed"):
             backend.run_once()
 

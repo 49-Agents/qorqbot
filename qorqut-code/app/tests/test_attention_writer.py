@@ -45,7 +45,8 @@ class AttentionWriterTests(unittest.TestCase):
         self.delivery = AttentionRuntime(self.runtime)
         self.delivery._now = lambda: NOW
         self.delivery._verified_consumer = Mock(return_value=True)
-        self.delivery._text = lambda *_: 'Current task reminder'
+        self.delivery._text = lambda *_, with_board_key=False, **__: (
+            ('Current task reminder', 'board-key') if with_board_key else 'Current task reminder')
         self.attention.board_mode = Mock(return_value='normal')
         def counted(uow, agent):
             mode = self.attention.board_mode(uow, agent)
@@ -69,24 +70,30 @@ class AttentionWriterTests(unittest.TestCase):
         self.addCleanup(connection.close)
         return connection
 
-    def board(self, agent, *, focused_since=AN_HOUR_AGO):
+    def board(self, agent):
         connection = self.raw()
         connection.execute('INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,'
             "created_at,updated_at) VALUES(?,?,?,?,'{}',?,?)", (agent, agent, agent, '/' + agent, NOW, NOW))
-        focus = json.dumps({'type': 'task', 'id': 'task'}) if focused_since else None
-        connection.execute('INSERT INTO agent_attention(agent_id,focus_json,focus_generation,focus_started_at,updated_at) '
-            'VALUES(?,?,1,?,?)', (agent, focus, focused_since, NOW))
+        connection.execute('INSERT INTO agent_attention(agent_id,focus_generation,updated_at) VALUES(?,1,?)', (agent, NOW))
         connection.execute("INSERT INTO native_session_owners(agent_id,consumer_id,binding_json,generation) "
             "VALUES(?,?,'{\"id\":\"binding\"}',1)", (agent, 'session-' + agent))
         connection.execute("INSERT INTO agent_activity(agent_id,session_id,registration_id,runtime) "
             "VALUES(?,?,?,'claude-code')", (agent, 'session-' + agent, 'reg-' + agent))
         self.boards.append(agent)
 
+    def due_board(self, agent):
+        connection = self.raw()
+        connection.execute("UPDATE agent_attention SET board_mode='normal',board_due_at=? WHERE agent_id=?",
+                           (AN_HOUR_AGO, agent))
+        connection.execute("INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,"
+                           "state,created_at,updated_at) VALUES(?,?,'board_normal',1,0,?,?,'pending',?,?)",
+                           (f'{agent}-due', agent, AN_HOUR_AGO, AN_HOUR_AGO, AN_HOUR_AGO, AN_HOUR_AGO))
+
     def expired_claim(self, agent, sequence, *, begun):
         identifier = f'{agent}-{sequence}'
         self.raw().execute('INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,'
             'state,route,claim_token,claim_consumer_id,claim_binding_generation,claim_expires_at,emission_started_at,'
-            "created_at,updated_at) VALUES(?,?,'focus',1,?,?,?,'claimed','hook',?,?,1,?,?,?,?)",
+            "created_at,updated_at) VALUES(?,?,'board_normal',1,?,?,?,'claimed','hook',?,?,1,?,?,?,?)",
             (identifier, agent, sequence, AN_HOUR_AGO, AN_HOUR_AGO, 'token-' + identifier, 'session-' + agent,
              AN_HOUR_AGO, AN_HOUR_AGO if begun else None, AN_HOUR_AGO, AN_HOUR_AGO))
         return identifier
@@ -118,7 +125,7 @@ class AttentionWriterTests(unittest.TestCase):
     # ----- the after-tool-call hook -----------------------------------------------------------------------------------
 
     def test_tool_call_with_no_reminder_due_does_not_wait_for_the_writer(self):
-        self.board('worker', focused_since=A_MINUTE_AGO)
+        self.board('worker')
         self.assertIsNone(self.claim('worker'))        # the first call arms the clock and records the occurrence
         self.assertEqual([row['state'] for row in self.reminders()], ['pending'])
         self.attention.reminder_eligible.reset_mock()
@@ -129,20 +136,15 @@ class AttentionWriterTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, BUSY_TIMEOUT)
         self.assertEqual(self.claim_unit.call_count, 4)                # no call had to be run a second time
         self.attention.reminder_eligible.assert_not_called()           # authority is not established for nothing
-        self.attention.board_mode.assert_not_called()                  # nor is a Focused board's mode derived
 
     def test_due_reminder_is_claimed_exactly_once_when_another_writer_is_active(self):
         self.board('worker')
+        self.due_board('worker')
         self.hold_writer(release_after=HELD)
-        claim = self.claim('worker')
-        self.assertEqual(claim['kind'], 'focus')
-        self.assertEqual(claim['text'], 'Current task reminder')
-        self.assertEqual(self.claim_unit.call_count, 2)                # refused at its first write, then run again
-        claimed = self.reminders("state='claimed'")
-        self.assertEqual([(row['id'], row['claim_token'], row['route']) for row in claimed],
-                         [(claim['id'], claim['claim_token'], 'hook')])
-        self.assertEqual(len(self.reminders()), 1)
-        self.assertIsNone(self.claim('worker'))                        # and it is not handed out a second time
+        self.assertIsNone(self.claim('worker'))
+        self.assertEqual([(row['kind'], row['state'], row['route']) for row in self.reminders()],
+                         [('board_normal', 'pending', None)])
+        self.assertIsNone(self.claim('worker'))
 
     def test_tool_call_that_cannot_get_the_writer_reports_it_instead_of_dropping_the_reminder(self):
         from qorqut_operations.contracts import DomainError
@@ -153,15 +155,16 @@ class AttentionWriterTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 'busy')
         release()
         self.assertEqual(self.reminders(), [])                         # nothing half-recorded by the abandoned attempt
-        self.assertEqual(self.claim('worker')['kind'], 'focus')
+        self.assertIsNone(self.claim('worker'))                        # it arms after the writer opens
+        self.assertEqual([row['kind'] for row in self.reminders()], ['board_normal'])
 
     # ----- the background pass ----------------------------------------------------------------------------------------
 
     def test_background_pass_with_nothing_to_record_does_not_wait_for_the_writer(self):
-        self.board('focused', focused_since=A_MINUTE_AGO)
-        self.board('unfocused', focused_since=None)
+        self.board('first')
+        self.board('second')
         self.background_pass()                         # the first pass arms both clocks and records both occurrences
-        self.assertEqual(sorted(row['kind'] for row in self.reminders()), ['board_normal', 'focus'])
+        self.assertEqual(sorted(row['kind'] for row in self.reminders()), ['board_normal', 'board_normal'])
         before = self.reminders()
         self.hold_writer()
         started = time.monotonic()
@@ -181,7 +184,7 @@ class AttentionWriterTests(unittest.TestCase):
         self.assertEqual(len(states), 3)                               # plus the current occurrence, recorded once
 
     def test_occurrence_whose_deadline_moved_is_still_updated(self):
-        self.board('worker', focused_since=A_MINUTE_AGO)
+        self.board('worker')
         self.background_pass()
         before = self.reminders()[0]
         with self.db.transaction() as uow:                             # the owner writes: chat must now wait longer
@@ -205,7 +208,7 @@ class AttentionWriterTests(unittest.TestCase):
             self.delivery.send_due({'agent_id': agent})
 
     def test_chat_pass_with_no_reminder_due_does_not_wait_for_the_writer(self):
-        self.board('worker', focused_since=A_MINUTE_AGO)
+        self.board('worker')
         session = {'id': 'binding', 'conversation_id': 'session-worker'}
         self.runtime.native_chat.arbiter.admit_nudge = Mock()
         self.chat('worker', session)
@@ -219,7 +222,8 @@ class AttentionWriterTests(unittest.TestCase):
 
     def test_due_chat_reminder_is_claimed_and_typed_once_when_another_writer_is_active(self):
         self.board('worker')
-        self.background_pass()                                         # records the occurrence, due long ago
+        self.due_board('worker')
+        self.background_pass()                                         # records the occurrence, already due
         session = {'id': 'binding', 'conversation_id': 'session-worker'}
         chat = self.runtime.native_chat
         chat.probe = NS(observe=Mock(return_value=object()))

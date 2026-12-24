@@ -1,6 +1,6 @@
 schema_version: 1
 id: ordubashy
-version: 1.128.0
+version: 1.131.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/ordubashy/BRIEF.md
@@ -14,8 +14,6 @@ skills:
   path: operations/imported-role-skills/native/skills/project-operations/SKILL.md
 - id: browser-control
   path: operations/imported-role-skills/native/skills/managed-browser-control/SKILL.md
-- id: owner-brief
-  path: operations/imported-role-skills/native/skills/owner-brief/SKILL.md
 - id: owner-input
   path: operations/imported-role-skills/native/skills/owner-input/SKILL.md
 - id: chat-references
@@ -69,7 +67,6 @@ default_tool_policy:
   owner_conversation_send: allow
   signoffs_reject: allow
   signoffs_input_create: allow
-  brief_submit: allow
   signoffs_source_link: allow
   signoffs_source_unlink: allow
   signoffs_input_cancel: allow
@@ -196,11 +193,6 @@ default_tool_policy:
   attention_get: allow
   attention_add: allow
   attention_remove: allow
-  attention_focus_set: allow
-  attention_focus_clear: allow
-  attention_workflow_update: allow
-  attention_workflow_context: allow
-  attention_workflow_sync: allow
   calendar_calendars_list: allow
   calendar_events_list: allow
   calendar_event_get: allow

@@ -14,14 +14,16 @@ from __future__ import annotations
 import base64
 from datetime import datetime
 import http.client
+import hashlib
 import json
 import re
+import unicodedata
 from urllib.parse import urlencode
 
 from qorqut_operations.contracts import DomainError
 from qorqut_system import channel
 
-ACTIONS = ("status", "chats", "messages", "changes")
+ACTIONS = ("status", "chats", "messages", "changes", "sent")
 RESPONSE_LIMIT = 16 << 20
 TIMEOUT = 15.0
 DEFAULT_LIMIT = 50
@@ -43,12 +45,12 @@ def check_arguments(args: dict) -> dict:
         raise DomainError("validation_error", "invalid action")
     chat_id, query = args.get("chat_id", ""), args.get("query", "")
     before, after_chat = args.get("before", ""), args.get("after_chat", "")
-    after, limit = args.get("after", 0), args.get("limit") or DEFAULT_LIMIT
+    after, limit = args.get("after", 0), args.get("limit") or (5 if action == "sent" else DEFAULT_LIMIT)
     since = args.get("since")
     texts = (chat_id, query, before, after_chat)
     if (not all(isinstance(value, str) for value in texts) or type(after) is not int or type(limit) is not int
             or not 1 <= limit <= 100 or after < 0 or len(query) > 256 or len(chat_id) > 256 or len(before) > 1024
-            or len(after_chat) > 1024):
+            or len(after_chat) > 1024 or (action == "sent" and limit > 20)):
         raise DomainError("validation_error", BOUNDS)
     if action == "messages" and not chat_id and not query:
         raise DomainError("validation_error", "messages requires chat_id or query")
@@ -56,29 +58,44 @@ def check_arguments(args: dict) -> dict:
         raise DomainError("validation_error", "invalid before cursor")
     request = {"action": action, "chat_id": chat_id, "query": query, "before": before, "after_chat": after_chat,
                "after": after, "limit": limit}
+    if action == "sent":
+        kind = args.get("kind", "")
+        if kind not in ("", "text", "image", "video", "audio", "document"):
+            raise DomainError("validation_error", BOUNDS)
+        request["kind"] = kind
+        if "message_id" in args:
+            identity = args["message_id"]
+            if not isinstance(identity, str) or len(identity) > 256:
+                raise DomainError("validation_error", BOUNDS)
+            request["message_id"] = identity
+        if "sha256" in args:
+            digest = args["sha256"]
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise DomainError("validation_error", BOUNDS)
+            request["sha256"] = digest
     if since is not None:
-        if action != "chats":
+        if action not in ("chats", "sent"):
             raise DomainError("validation_error", BOUNDS)
         request["since"] = _since_seconds(since)
     return request
 
 
-def _since_seconds(value) -> int:
+def _since_seconds(value, field="since") -> int:
     """A chat or message bound as Unix seconds: an integer of 0 or more, or an ISO-8601 time that carries a UTC offset.
 
     A naive time, a date alone, a bool, a float or a time before 1970 is refused with the one fixed bounds sentence."""
-    if type(value) is int and value >= 0:
+    if type(value) is int and 0 <= value < 2**63:
         return value
     if isinstance(value, str):
         try:
             moment = datetime.fromisoformat(value)
             if moment.tzinfo is not None:
                 seconds = int(moment.timestamp())
-                if seconds >= 0:
+                if 0 <= seconds < 2**63:
                     return seconds
         except (ValueError, OSError, OverflowError):
             pass
-    raise DomainError("validation_error", BOUNDS)
+    raise DomainError("validation_error", f"{field} takes integer Unix seconds or an ISO time with offset")
 
 
 def _page_key(cursor: str) -> bool:
@@ -129,11 +146,12 @@ def message_request(args):
         # Always check the resulting triple: if removed, the preceding row must never stand in for it.
         request.update(before=_position(sent, chat, identity + "\x00"), limit=1)
     else:
-        start = _since_seconds(request.pop("sent_from", 0))
+        start = _since_seconds(request.pop("sent_from", 0), "sent_from")
         if "sent_until" in request:
-            end = _since_seconds(request.pop("sent_until"))
-            if end <= start or end >= 2**63:
-                raise DomainError("validation_error", BOUNDS)
+            end = _since_seconds(request.pop("sent_until"), "sent_until")
+            if end <= start:
+                raise DomainError("validation_error", "sent_until takes integer Unix seconds or an ISO time with offset; "
+                                  "it must be after sent_from")
             if not request.get("before"):
                 # A nonempty chat id sorts after this sentinel at the exclusive end second.
                 request["before"] = _position(end, "\x00", "\x00")
@@ -175,13 +193,92 @@ def message_view(args, page):
         return {"messages": []}
     result = dict(page)
     if "sent_from" in args or "sent_until" in args:
-        start = _since_seconds(args.get("sent_from", 0))
-        end = _since_seconds(args.get("sent_until", 2**63))
+        start = _since_seconds(args.get("sent_from", 0), "sent_from")
+        end = _since_seconds(args["sent_until"], "sent_until") if "sent_until" in args else 2**63
         if any(m["sent_at"] < start for m in messages):
             result.pop("next_before", None)
         messages = [m for m in messages if start <= m["sent_at"] < end]
     result["messages"] = messages if args.get("full_text") else [_preview(m, args.get("query", "")) for m in messages]
     return result
+
+
+_FOLD = str.maketrans({"ı": "i", "ə": "e", "æ": "ae", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ŋ": "n", "ħ": "h"})
+_MATCHES = ("exact", "folded", "prefix", "contains")
+
+
+def _fold(value):
+    return "".join(c for c in unicodedata.normalize("NFKD", value.casefold().translate(_FOLD))
+                   if not unicodedata.category(c).startswith("M"))
+
+
+def _match(query, name, identity):
+    folded_query, folded_name = _fold(query), _fold(name)
+    if query == name:
+        return 0
+    if folded_query == folded_name:
+        return 1
+    if folded_name and (folded_name.startswith(folded_query) or
+                        (len(folded_name) >= 4 and folded_query.startswith(folded_name))):
+        return 2
+    if folded_query in folded_name or query in identity:
+        return 3
+    return None
+
+
+def search_chats(client, args, rules):
+    """Search all visible connector pages before ranking and merging aliases."""
+    from . import privacy
+
+    checked = check_arguments(args)
+    query, limit, cursor = checked["query"], args.get("limit") or 10, checked["after_chat"]
+    fingerprint = hashlib.sha256(json.dumps([query, checked.get("since")], ensure_ascii=False).encode()).hexdigest()
+    offset = 0
+    if cursor:
+        try:
+            key = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            if key.get("search") != fingerprint or type(key.get("offset")) is not int or key["offset"] < 0:
+                raise ValueError
+            offset = key["offset"]
+        except (ValueError, TypeError, AttributeError):
+            raise DomainError("validation_error", BOUNDS) from None
+    request = {**checked, "query": "", "after_chat": "", "limit": 100}
+    rows, seen = [], set()
+    while True:
+        page = privacy.filter_read("chats", client.read(request), rules)
+        rows.extend(page.get("chats", []))
+        next_cursor = page.get("next_after")
+        if not next_cursor:
+            break
+        if next_cursor in seen:
+            raise DomainError("external_result_invalid", INVALID)
+        seen.add(next_cursor)
+        request["after_chat"] = next_cursor
+
+    groups = []
+    for row in rows:
+        ids = {row["id"], *row.get("aliases", [])}
+        overlapping = [group for group in groups if group[0] & ids]
+        members = [row]
+        for group in overlapping:
+            ids.update(group[0])
+            members.extend(group[1])
+            groups.remove(group)
+        groups.append((ids, members))
+    matches = []
+    for ids, members in groups:
+        kinds = [kind for row in members if (kind := _match(query, row.get("name", ""), row["id"])) is not None]
+        if not kinds:
+            continue
+        newest = max(members, key=lambda row: (row.get("last_message_at", 0), row["id"]))
+        result = {**newest, "aliases": sorted(ids - {newest["id"]}), "match": _MATCHES[min(kinds)]}
+        matches.append(result)
+    matches.sort(key=lambda row: (-row.get("last_message_at", 0), row["id"]), reverse=False)
+    matches.sort(key=lambda row: _MATCHES.index(row["match"]))
+    answer = {"chats": matches[offset:offset + limit]}
+    if offset + limit < len(matches):
+        key = {"search": fingerprint, "offset": offset + limit}
+        answer["next_after"] = base64.urlsafe_b64encode(json.dumps(key, separators=(",", ":")).encode()).decode().rstrip("=")
+    return answer
 
 
 class _UnixConnection(http.client.HTTPConnection):

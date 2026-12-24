@@ -146,14 +146,15 @@ class InputArbiter:
         if request.input_type == TYPE_RECOVERY and not request.expected_binding:
             raise NativeChatError("validation_error", "A recovery notice names the exact session it is for")
 
-    def submit(self, request: InputRequest, *, on_checkpoint: Callable[[], None] | None = None) -> InputResult:
+    def submit(self, request: InputRequest, *, on_checkpoint: Callable[[], None] | None = None,
+               on_admit: Callable[[object, dict], None] | None = None) -> InputResult:
         """Admit and (for an attempt) deliver one input. Never raises for availability: the result states what happened.
 
         ``on_checkpoint`` is the producer's own gate (for example an inbox lease check). It runs just before the durable claim
         and just before the first input; if it raises, nothing is typed and the result is ``deferred``.
         """
         self.validate(request)
-        found = self._submit(request, on_checkpoint, True)
+        found = self._submit(request, on_checkpoint, on_admit, True)
         if not isinstance(found, _WakeNeeded):
             return found
         # No bound session and the agent may be woken: the open runs here, outside the agent's lock (the observer needs it to adopt
@@ -161,7 +162,7 @@ class InputArbiter:
         refused = self._wake(found.profile, request)
         if refused is not None:
             return refused
-        again = self._submit(request, on_checkpoint, False)
+        again = self._submit(request, on_checkpoint, on_admit, False)
         if isinstance(again, _WakeNeeded):
             return self._unavailable(request, again.observed)
         return again
@@ -183,7 +184,7 @@ class InputArbiter:
             return InputResult(state=RESULT_DEFERRED, reason=SESSION_STARTING, origin=request.origin, input_type=request.input_type)
         return None
 
-    def _submit(self, request: InputRequest, on_checkpoint, wake: bool):
+    def _submit(self, request: InputRequest, on_checkpoint, on_admit, wake: bool):
         profile = self._profile(request.agent_id)
         if profile is None:
             return self._refused(request, RESULT_REJECTED, "agent_unavailable")
@@ -231,6 +232,8 @@ class InputArbiter:
                     self.runtime.application.ensure_writes_open(uow)
                     row = store.insert_input(uow.connection, session, request, digest, state=STATE_WAITING, marker=marker,
                                              attempt=attempt)
+                    if on_admit is not None:
+                        on_admit(uow, row)
                     retention = getattr(self.runtime, 'overseer_retention', None)
                     if retention is not None:
                         retention.capture_owner_input(uow, session, request, row)

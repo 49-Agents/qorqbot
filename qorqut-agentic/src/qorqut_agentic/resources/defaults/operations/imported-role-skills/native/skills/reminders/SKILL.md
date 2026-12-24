@@ -80,12 +80,11 @@ wait for your session, direct inputs and the normal inbox pacing.
 - A reminder is not permission to do the remembered action, and dismissing it never
   completes a task. Reminders addressed to the owner stay in the owner's queue until the
   owner (or, on his request, Ordubashy) dismisses, snoozes or removes them.
-- Ordubashy only: while your todo_focus is set, ordinary unrelated reminders wait. One linked to your
-  todo_focus or current work is announced, and so is one the creator marked
-  `time_critical: true`. Set `time_critical` only when the requester says it is urgent
-  enough to interrupt unrelated work; a timestamp or an urgent-sounding word alone does
-  not. A time-critical notice is only a notice. It does not switch the todo_focus, start work or
-  authorize anything: keep your current todo_focus, capture it, and change the todo_focus deliberately.
+- Ordubashy only: authorized reminder notices arrive whether or not they relate to current work.
+  Set `time_critical` only when the requester says it is urgent enough to interrupt unrelated
+  work; a timestamp or an urgent-sounding word alone does not. A time-critical notice is only
+  a notice. It does not start work or authorize anything: capture it and decide deliberately
+  whether to act.
   Other agents receive reminders through the normal inbox path. A due reminder opens
   a closed session unless the agent runs in a terminal; an agent that is turned off, or closed in
   a terminal, keeps its due reminders until it is started.

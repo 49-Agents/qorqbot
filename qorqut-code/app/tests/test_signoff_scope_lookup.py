@@ -402,3 +402,54 @@ class AnyRecord:
 
 if __name__ == '__main__':
     unittest.main()
+
+class SignoffSearchTests(Harness):
+    def seed(self, count, *, operation='whatsapp_send', preview=None, target='edwin@example.com'):
+        import json
+        original = self.ask(None, key=str(uuid4()))
+        ids = [str(uuid4()) for _ in range(count)]
+        with self.db.transaction() as uow:
+            columns = [row[1] for row in uow.connection.execute('PRAGMA table_info(signoffs)')]
+            substitutions = {'id': '?', 'updated_sequence': '?', 'operation_name': '?', 'preview_json': '?',
+                             'expected_targets_json': '?', 'request_key': 'NULL'}
+            select = ','.join(substitutions.get(column, column) for column in columns)
+            maximum = uow.connection.execute('SELECT MAX(updated_sequence) FROM signoffs').fetchone()[0]
+            sql = f"INSERT INTO signoffs ({','.join(columns)}) SELECT {select} FROM signoffs WHERE id=?"
+            uow.connection.executemany(sql, [(sid, operation,
+                json.dumps(preview or {'title': 'Sent message', 'explanation': 'Hello Edwin'}),
+                json.dumps([{'resource': {'resource_id': target}}]), maximum + n + 1, original['id']) for n, sid in enumerate(ids)])
+            uow.connection.execute("UPDATE change_sequences SET value=? WHERE name='signoffs'", (maximum + count,))
+        return ids
+
+    def listed(self, **args):
+        result = self.call('signoffs_list', {'scope': 'global', **args})
+        self.assertEqual(result.status, 'ok', result.to_dict())
+        return plain(result.data)
+
+    def test_filters_order_limit_and_sync(self):
+        ids = self.seed(12)
+        self.seed(1, operation='fastmail_send', preview={'title': 'Another topic'}, target='other')
+        operation = self.listed(operation_name='whatsapp_send', order='updated_desc')
+        self.assertEqual([row['id'] for row in operation['items']], list(reversed(ids))[:10])
+        self.assertEqual([row['id'] for row in self.listed(target='edwin@example.com', order='updated_desc')['items']], list(reversed(ids))[:10])
+        self.assertEqual([row['id'] for row in self.listed(query='HELLO edwin', order='updated_desc')['items']], list(reversed(ids))[:10])
+        self.assertEqual(self.listed(target='edwin')['items'], [])
+        sync = self.listed(operation_name='whatsapp_send', updated_after=0, limit=100)
+        self.assertEqual([row['id'] for row in sync['items']], ids)
+        page = self.listed(operation_name='whatsapp_send', order='updated_desc', limit=3)
+        following = self.listed(operation_name='whatsapp_send', order='updated_desc', limit=3, cursor=page['next_cursor'])
+        self.assertEqual([row['id'] for row in following['items']], list(reversed(ids))[3:6])
+        chat = self.seed(1, target='account', preview={'title': 'Sent', 'changes': [{'fields': [
+            {'path': 'chat_id', 'after': 'chat-123'}, {'path': 'text', 'after': 'not-a-recipient'}]}]})[0]
+        self.assertEqual([row['id'] for row in self.listed(target='chat-123')['items']], [chat])
+        self.assertEqual(self.listed(target='not-a-recipient')['items'], [])
+
+    def test_search_cap_and_continuation(self):
+        old = self.seed(1, preview={'title': 'Needle'})[0]
+        self.seed(2000, preview={'title': 'Other'})
+        first = self.listed(query='needle')
+        self.assertEqual(first['items'], [])
+        self.assertTrue(first['search_capped'])
+        older = self.listed(query='needle', search_cursor=first['search_cursor'])
+        self.assertEqual([row['id'] for row in older['items']], [old])
+        self.assertFalse(older['search_capped'])

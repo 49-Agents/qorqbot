@@ -36,7 +36,6 @@ async function fixture({mode='absent',remembered=SHELL,link=null}={}) {
     window.testingModeReady=async()=>{};window.testingModeEnabled=()=>true;window.testingModeSubscribe=()=>()=>{};
     window.coreData=value=>value;window.acOccurred=action=>action.occurred?.date || 'Undated';
     window.post=async url=>url.endsWith('/global_progress_get')?{series:[],timezone:'UTC'}:{actions:[]};
-    window.agentFocusRead=async id=>({agent_id:id,attention:{state:'focused',focus:{label:'Review the plan'}}});
     window.agentNavPaint=()=>{};window.agentNavRefresh=()=>{};
     window.agTakeLinkedWorkspace=()=>null;window.agentWorkspaceTakeRequest=()=>null;window.agentWorkspaceRehydrate=()=>null;
     window.agentWorkspaceRequest=null;window.agentWorkspaceApplied=null;window._agpad=null;
@@ -67,6 +66,7 @@ browserTest('managed mode, with or without agentMode: no shell entry, and a save
     try {
       assert.equal(await page.locator(entry).count(),0,mode);
       assert.equal(await page.locator('.global-workspace-terminal').count(),0,mode);
+      assert.equal(await page.locator('[data-agent-focus]').count(),0,mode);
       assert.deepEqual(await page.evaluate(()=>mounts),['ord'],mode);
       assert.deepEqual(await page.evaluate(()=>toasts),[],mode);
       assert.deepEqual(errors,[],mode);

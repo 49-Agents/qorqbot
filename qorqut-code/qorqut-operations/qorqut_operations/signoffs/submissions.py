@@ -171,7 +171,9 @@ class Submissions:
         }
         return tuple(OperationDescriptor(name, schema({**fields,**more}, ('signoff_id','submission_id',*required)),
             **common, complete_references=complete_signoff_id(name),
-            description=descriptions[name]+' Intake never grants execution authority. '+LOCATED,
+            description=descriptions[name]+(' For an owner submission in your inbox, use inbox_resolve instead; '
+                'these operations are for cases it does not cover.' if name != 'signoffs_submission_block' else '')
+                +' Intake never grants execution authority. '+LOCATED,
             describe_refusal=self.disposition_refusal if name=='signoffs_submission_handle' else None,
             prepare=lambda c,a,o,u,op=name:self.prepare(op,c,a,u), apply=self.apply, replay_validator=self.validate_replay)
             for name,(more,required) in specs.items())

@@ -1,3 +1,0 @@
-If you believe that your work is blocked, or needs input from the user, take a minute to check whether that is really the case: a blocker is often avoidable.
-
-Continue the Task your todo_focus points at: if it is a goal you were assigned, take the next item toward its finish line; as coordinator, use sessions for new work that needs an agent. For owner input link a Signoff to the Task. Waiting is for external parties and blocked is for technical obstacles and dependencies. Record the next check. Your todo_focus must point only at a Task you are actively working on. Then choose another board task you can progress. An empty inbox does not establish that no work remains. If no task is actionable, wait quietly; report only a new result, blocker or decision needed.

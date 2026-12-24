@@ -14,7 +14,10 @@ INPUT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["o
             "operation": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$", "maxLength": 100},
             "arguments": {"type": "object", "description": instruction_text('batches-exact-ordinary-mcp-arguments-each-write-needs-its')}}}},
     "on_non_ok": {"enum": ["stop", "continue"], "default": "stop",
-        "description": instruction_text('batches-stop-on-error-pending-approval-or-async-acceptance')}}}
+        "description": instruction_text('batches-stop-on-error-pending-approval-or-async-acceptance')},
+    "result_detail": {"enum": ["full", "receipts"], "default": "full",
+        "description": "Optional batch detail; default is full. Receipts return outcomes and small IDs. "
+                       "They skip timeline, inbox and extension-note delivery. Use full for contents."}}}
 
 
 def descriptor():

@@ -96,6 +96,7 @@ BRIEFING_TAG, BRIEFING_CHARACTERS, BRIEFING_POINTER = startup_briefing.TAG, star
 AGAIN = ("Your turn ended and no handoff was filed. File it now with compaction_handoff_file, before anything else: this "
          "conversation is closed after this turn whether or not it is filed.\n\n")
 TAIL_EVENTS, TAIL_RESULT, TAIL_CALL, TAIL_CAP, TAIL_BYTES = 12, 1_000, 300, 8_000, 1 << 20
+CUT_WINDOW = timedelta(seconds=15)
 TAIL_LABELS = {"owner": "OWNER", "agent": "YOU", "call": "TOOL CALL", "result": "TOOL RESULT"}
 _CARD = re.compile(r"\b\d(?:[ -]?\d){12,18}\b")
 _SECRET = re.compile(r"(?i)\b(password|passwd|pwd|passcode|cvv|cvc)\b(\s*(?:is|:|=|-)?\s*)\S+")
@@ -109,10 +110,16 @@ _STOPPED_CALL = "The user doesn't want to proceed with this tool use"
 STOPPED_CALL_NOTE = ("[this call was cut off when the conversation was closed; it may have run in part or in full, so check "
                      "before repeating it. A stop does not carry into a new conversation: carry on with your work unless the "
                      "owner has told you in words to stop]")
+RESUME_CUT_NOTE = ("Your last turn was cut off at {time} UTC when Qorqbot restarted your session{tool_clause}. The owner did "
+                   "not stop you: any text about that turn being interrupted, or about stopping and waiting for the user, came "
+                   "from the restart. Anything that was running may have run in part or in full, so check before repeating it. "
+                   "Carry on with your work unless the owner has told you in words to stop.")
 # The parts of a Codex rollout message that carry text, and the speakers whose messages are never the owner's or the agent's.
 _CODEX_TEXT = ("input_text", "output_text", "text")
 # User messages of a Codex rollout that are the client's own notes: the instruction file it writes in (seen in Codex 0.170.0).
 _CODEX_NOTES = ("# AGENTS.md instructions for ",)
+_CODEX_HOOK_PREFIXES = ("Inbox watcher", "Inbox reminders paused", "Preparation is available again", "Recovery update from Codex",
+                        "Sent by Codex", "<in-app-browser-context", "$role")
 
 
 OFF, ON, ONLY = "off", "on", "only"
@@ -314,6 +321,233 @@ def transcript_tail(path, client=None) -> str:
             text = text[:TAIL_RESULT] + " …[cut]"
         shown.append(f"{TAIL_LABELS[kind]}: {text}")
     return "\n".join(shown)[-TAIL_CAP:]
+
+
+def _timestamp(value):
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def ended_within_cut_window(recorded_at, ended_at) -> bool:
+    """Whether a native process ended no earlier than, and within ``CUT_WINDOW`` after, a transcript record."""
+    recorded, ended = _timestamp(recorded_at), _timestamp(ended_at)
+    return recorded is not None and ended is not None and timedelta(0) <= ended - recorded <= CUT_WINDOW
+
+
+def _claude_said(record) -> bool:
+    """Whether a Claude record is an owner prompt or system input rather than client or hook text."""
+    if record.get("type") != "user" or record.get("isSidechain") or record.get("isCompactSummary"):
+        return False
+    origin = record.get("origin") if isinstance(record.get("origin"), dict) else {}
+    content = (record.get("message") or {}).get("content") if isinstance(record.get("message"), dict) else None
+    if isinstance(content, str):
+        text = content
+    else:
+        values = content if isinstance(content, list) else []
+        text = "\n".join(str(part.get("text") or "") for part in values
+                         if isinstance(part, dict) and part.get("type") == "text")
+    text = text.strip()
+    if not text or text.startswith(_CLIENT_NOTES):
+        return False
+    if text.lstrip().startswith("<qorqut-system-input"):
+        return True
+    if record.get("isMeta") or record.get("isVisibleInTranscriptOnly"):
+        return False
+    if _OPENING_TAG.match(text):
+        return origin.get("kind") == "human"
+    return True
+
+
+def _codex_text(content):
+    if isinstance(content, str):
+        return content
+    return "\n".join(str(part.get("text") or "") for part in content if isinstance(part, dict)
+                     and part.get("type") in _CODEX_TEXT) if isinstance(content, list) else ""
+
+
+def _codex_said(record):
+    """Whether a Codex record is an owner prompt or system input rather than client or hook text."""
+    payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+    if record.get("type") == "event_msg" and payload.get("type") == "user_message":
+        text = payload.get("message")
+    elif (record.get("type") == "response_item" and payload.get("type") == "message"
+          and payload.get("role") == "user"):
+        text = _codex_text(payload.get("content"))
+    else:
+        return False
+    text = text.strip() if isinstance(text, str) else ""
+    if not text or text.startswith(_CLIENT_NOTES):
+        return False
+    if text.lstrip().startswith("<qorqut-system-input"):
+        return True
+    if text.startswith(_CODEX_NOTES) or text.startswith(_CODEX_HOOK_PREFIXES) or _OPENING_TAG.match(text):
+        return False
+    return True
+
+
+def _transcript_records(path):
+    """Read only the bounded tail of one Claude transcript or Codex rollout."""
+    if not isinstance(path, str) or not path:
+        return []
+    try:
+        with open(path, "rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, size - TAIL_BYTES))
+            lines = stream.read().split(b"\n")
+    except (OSError, TypeError, ValueError):
+        return []
+    if size > TAIL_BYTES:
+        lines = lines[1:]
+    records = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _claude_cut(records):
+    calls = {}
+    pending = []
+    stopped_tool = None
+    cut = None
+    for record_index, record in enumerate(records):
+        if record.get("isSidechain") or record.get("isCompactSummary"):
+            continue
+        if record.get("type") == "assistant":
+            message = record.get("message") if isinstance(record.get("message"), dict) else {}
+            for part in message.get("content") or ():
+                if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("id"):
+                    calls[part["id"]] = part.get("name")
+                    pending.append(part["id"])
+        elif record.get("type") == "user":
+            message = record.get("message") if isinstance(record.get("message"), dict) else {}
+            content = message.get("content")
+            text = _said(content).strip()
+            for part in content if isinstance(content, list) else ():
+                if isinstance(part, dict) and part.get("type") == "tool_result":
+                    body = part.get("content")
+                    body = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+                    tool_use_id = part.get("tool_use_id")
+                    if _STOPPED_CALL in body:
+                        stopped_tool = calls.get(tool_use_id) or stopped_tool
+                    elif tool_use_id in pending:
+                        pending.remove(tool_use_id)
+            if text.startswith("[Request interrupted by user"):
+                tool = stopped_tool
+                if tool is None and "for tool use" in text[:80] and pending:
+                    tool = calls.get(pending[-1])
+                cut = (record_index, record.get("timestamp"), tool)
+                stopped_tool = None
+            elif _claude_said(record):
+                pending.clear()
+                stopped_tool = None
+    return cut
+
+
+def _codex_cut(records):
+    calls = []
+    outputs = set()
+    aborts = []
+    running = {}
+    for index, record in enumerate(records):
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        kind = record.get("type")
+        stamp = payload.get("timestamp") or record.get("timestamp")
+        if _codex_said(record):
+            running.clear()
+        if kind == "event_msg" and payload.get("type") == "turn_aborted":
+            latest = max(running.values(), default=None, key=lambda item: item[0])
+            aborts.append((index, stamp, latest[2] if latest else None))
+        elif kind == "response_item":
+            item_kind = payload.get("type")
+            if item_kind in ("function_call", "custom_tool_call"):
+                call = (index, stamp, payload.get("name"), payload.get("call_id") or payload.get("id"))
+                calls.append(call)
+                if call[3]:
+                    running[call[3]] = call
+            elif item_kind in ("function_call_output", "custom_tool_call_output"):
+                call_id = payload.get("call_id") or payload.get("id")
+                if call_id:
+                    outputs.add(call_id)
+                    running.pop(call_id, None)
+            elif item_kind == "message" and payload.get("role") == "developer":
+                text = _codex_text(payload.get("content")).lstrip()
+                if text.startswith("<turn_aborted>"):
+                    latest = max(running.values(), default=None, key=lambda item: item[0])
+                    aborts.append((index, stamp, latest[2] if latest else None))
+    abort = max(aborts, default=None, key=lambda item: item[0])
+    final_call = calls[-1] if calls else None
+    if final_call and (not final_call[3] or final_call[3] in outputs):
+        final_call = None
+    if final_call and (abort is None or final_call[0] > abort[0]):
+        return final_call[0], final_call[1], final_call[2]
+    if abort is None:
+        return None
+    index, stamp, tool = abort
+    return index, stamp, tool
+
+
+def _resume_cut_note(path, ended_at, provider):
+    """The bounded transcript rule for one already-selected ended native session."""
+    if provider not in {"claude", "codex"}:
+        return None
+    records = _transcript_records(path)
+    if not records:
+        return None
+    reader, cut = (_claude_said, _claude_cut(records)) if provider == "claude" else (_codex_said, _codex_cut(records))
+    if cut is None:
+        return None
+    record_index, recorded_at, tool = cut
+    if not ended_within_cut_window(recorded_at, ended_at) or any(reader(record) for record in records[record_index + 1:]):
+        return None
+    time = _timestamp(recorded_at)
+    if time is None:
+        return None
+    tool_clause = f", during the call {tool.strip()}" if isinstance(tool, str) and tool.strip() else ""
+    return RESUME_CUT_NOTE.format(tool_clause=tool_clause, time=time.strftime("%H:%M"))
+
+
+def resume_cut_note(database, agent_id: str, conversation_id: str) -> str | None:
+    """Find the latest ended native binding of this conversation and explain a turn cut off by its process end.
+
+    The transcript is read only from the bounded tail. An absent row, unreadable transcript, or any malformed evidence means
+    no note, so this check cannot prevent a session from starting.
+    """
+    try:
+        with database.read() as uow:
+            row = uow.connection.execute(
+                "SELECT provider,transcript_path,ended_at FROM native_sessions WHERE agent_id=? "
+                "AND conversation_id=? AND ended_at IS NOT NULL ORDER BY generation DESC LIMIT 1",
+                (agent_id, conversation_id)).fetchone()
+            if row is None:
+                return None
+            session = dict(row)
+            path = session.get("transcript_path")
+            if not path:
+                capture = uow.connection.execute(
+                    "SELECT transcript_path FROM native_captures WHERE agent_id=? AND provider=? AND conversation_id=?",
+                    (agent_id, session["provider"], conversation_id)).fetchone()
+                path = capture["transcript_path"] if capture else None
+    except Exception:
+        return None
+    try:
+        return _resume_cut_note(path, session.get("ended_at"), session.get("provider"))
+    except Exception:
+        return None
 
 
 class CompactionController:

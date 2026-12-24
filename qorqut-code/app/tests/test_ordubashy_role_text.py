@@ -49,8 +49,10 @@ class RoleTextForOrdubashy(unittest.TestCase):
         review = (root / "overseer/overseer/instructions/record-direct-instruction.md").read_text(encoding="utf-8")
         self.assertIn("agentic_delta_proposal_get", review)
         self.assertIn("Needs your input is derived", message("attention-oversight"))
-        self.assertIn("Assign to <worker>", message("workspace-team-delegation"))
-        for name in ("initial-ordubashy-assignment", "attention-board", "attention-continue", "attention-oversight"):
+        team_delegation = message("workspace-team-delegation")
+        self.assertNotIn("Assign to <worker>", team_delegation)
+        self.assertIn("sessions_start(task_ids)", team_delegation)
+        for name in ("initial-ordubashy-assignment", "attention-board", "attention-oversight"):
             for old in ("delegate independent execution", "create more agents", "delegate useful work",
                         "set its status to waiting or blocked"):
                 self.assertNotIn(old, message(name).lower())
@@ -74,6 +76,9 @@ class RoleTextForOrdubashy(unittest.TestCase):
     def test_text_without_such_paragraphs_is_returned_as_it_is(self):
         sample = "One.\n\nTwo mentions agents other than Ordubashy inside.\n\n\nThree.\n"
         self.assertEqual(role_workflow.for_ordubashy(sample), sample)
+
+    def test_ordubashy_marks_tasks_working_with_tasks_update(self):
+        self.assertIn("marks it working with tasks_update", " ".join(TEXT.split()))
 
     def test_closing_a_task_names_result_everywhere(self):
         self.assertNotIn("tasks_complete(note=", TEXT)
@@ -106,14 +111,19 @@ class DelegationRules(unittest.TestCase):
         self.assertIn("Run independent questions in parallel", core)
         self.assertNotIn("tasks_delegate", core)
         self.assertNotIn("tasks_step_", core)
-        self.assertIn("sessions_start(task_ids)", core)
+        self.assertIn("start the session with `sessions_start`. Include `task_ids` for linked Tasks.", core)
         self.assertIn("session_report", core)
         self.assertIn("checks the result and closes the Task", core)
-        self.assertIn("Start a session for new work", core)
-        self.assertIn("submit the existing owner brief", core)
-        self.assertIn("PDF, IP document, specification, website, codebase", core)
-        self.assertIn("brief_submit", core)
-        for name in ("attention-board", "attention-continue", "attention-oversight", "operational-intake",
+        self.assertIn("Start a session for the authorized work as in step 4.", core)
+        self.assertIn("For a substantive deliverable, find or create the Task as in step 1 and stay its Worker.", core)
+        self.assertIn("PDFs, IP documents, specifications, websites, code", core)
+        self.assertIn("When a session starts work on a Task, use the Task's `status_line` to say what work has started.", core)
+        self.assertIn("When the owner asks for a brief or handoff, establish what they want delivered.", core)
+        for removed in ("brief_submit", "owner-brief", "submit the existing owner brief",
+                        "Delivered:", "Returned:", "Not doing:", "Assign:"):
+            self.assertNotIn(removed, core)
+        self.assertNotIn("brief is pending", (messages / "attention-oversight.md").read_text(encoding="utf8"))
+        for name in ("attention-board", "attention-oversight", "operational-intake",
                      "initial-ordubashy-assignment", "workspace-team-delegation", "ordubashy-core"):
             reminder = (messages / (name + ".md")).read_text(encoding="utf8")
             self.assertNotRegex(reminder.lower(), "delegate independent execution|delegate useful work|create more (agents|workers)|give no worker new work")
@@ -131,30 +141,44 @@ class OneCopy(unittest.TestCase):
         self.assertIn("Engineering workspace and authority", composition.INSTRUCTION_SECTIONS)
         self.assertNotIn("Identity And Assignment", composition.INSTRUCTION_SECTIONS)
 
-    def test_owner_brief_skill_and_ordubashy_rules_render_through_the_production_paths(self):
-        root = Path(__file__).resolve().parents[3]
-        source = root / "qorqut-agentic/src/qorqut_agentic/resources/defaults/operations/imported-role-skills/native/skills/owner-brief/SKILL.md"
+    def test_session_management_skill_and_ordubashy_rules_render_through_the_production_paths(self):
+        defaults = Path(__file__).resolve().parents[3] / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
+        source = defaults / "operations/imported-role-skills/native/skills/session-management/SKILL.md"
+        role = (defaults / "roles/imported-roles/native/roles/ordubashy/role.yaml").read_text(encoding="utf-8")
+        self.assertIn("id: session-management", role)
         runtime = runtime_defaults()
         for provider, folder in (("codex", ".agents"), ("claude-code", ".claude")):
             with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
                 directory = str(Path(directory).resolve())
-                skill = Path(directory) / folder / "skills/qorqut-role-owner-brief/SKILL.md"
+                skill = Path(directory) / folder / "skills/qorqut-role-session-management/SKILL.md"
                 skill.parent.mkdir(parents=True)
                 skill.write_bytes(source.read_bytes())
                 discovery = instruction_policy.render_skill_discovery(runtime, directory, provider)
                 rendered = instruction_policy.render_skills(runtime, directory, provider,
-                                                            names=("qorqut-role-owner-brief",))
-                self.assertIn("owner-brief", discovery)
-                self.assertIn("owner request for a brief or handoff", discovery)
-                self.assertIn('<skill name="qorqut-role-owner-brief"', rendered)
-                for guidance in ("chat, on a Task and in a review reply", "tasks_thread_get", "context_find",
-                                 "context_search", "refresh_cursor", "brief_cursor", "next_cursor",
-                                 "Reader access unconfirmed. Try the cited source.", "Independent briefs can share a Task",
-                                 "the source Task ID and scope automatically", "within the limits of that reply"):
-                    self.assertIn(guidance, rendered)
+                                                            names=("qorqut-role-session-management",))
+                self.assertIn("session-management", discovery)
+                self.assertNotIn("owner-brief", discovery)
+                self.assertIn('<skill name="qorqut-role-session-management"', rendered)
+                normalized = " ".join(rendered.split())
+                for guidance in ("Keep linked Tasks with you", "Gather the evidence", "Write the brief",
+                                 "tasks_get", "tasks_thread_get", "context_find", "context_search",
+                                 "refresh_cursor", "next_cursor", "incomplete_reasons",
+                                 "Do not invent a specification, acceptance criteria or an execution plan.",
+                                 "Quote only text you inspected and keep it verbatim.",
+                                 "Never change sharing to make a link work.",
+                                 "Exclude credentials and unrelated private information.",
+                                 "Explain any missing evidence",
+                                 "Say what work is authorized, what result is expected and when to stop.",
+                                 "project's `work/` folder",
+                                 "Send it with the start. Do not send a second assignment message."):
+                    self.assertIn(guidance, normalized)
+                for removed in ("brief_submit", "owner-brief"):
+                    self.assertNotIn(removed, rendered)
         core = runtime.render("ordubashy-core")
-        self.assertIn("revise a work brief or handoff", core)
-        self.assertIn("Never select a replacement by recency alone.", core)
+        self.assertIn("When the owner asks for a brief or handoff", core)
+        self.assertIn("status_line", core)
+        for removed in ("brief_submit", "owner-brief"):
+            self.assertNotIn(removed, core)
 
     def test_no_skill_named_role_is_managed_or_installed(self):
         self.assertFalse(hasattr(role_workflow, "skill_files"))

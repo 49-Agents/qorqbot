@@ -160,7 +160,7 @@ const attentionQueue=(()=>{
     }
   }
   // The list behind a queue chip: a Focus surface with one row per pending Signoff of the kind, oldest first, repainted by paintSignoffs.
-  const groupOne={browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',brief:'Brief',session:'Session',reminders:'Reminder'};
+  const groupOne={browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',session:'Session',reminders:'Reminder'};
   // Compact ages for the list rows: Just now, 5m ago, 3h ago, 2d ago.
   const queueAge=s=>{const time=Date.parse(s.created_at);if(!Number.isFinite(time))return '';const m=Math.max(0,Math.floor((Date.now()-time)/60000));return m<1?'Just now':m<60?`${m}m ago`:m<1440?`${Math.floor(m/60)}h ago`:`${Math.floor(m/1440)}d ago`;};
   // Message and email rows show who the Signoff is to. The recipient comes from one read of each Signoff (its preview), cached by revision, at most four reads at once.
@@ -191,43 +191,53 @@ const attentionQueue=(()=>{
     const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
     const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${recipientKinds.includes(kind)?` title="${esc(title)}"`:''}>${signoffIcon(s)}<span class="focus-queue-title">${esc(to||title)}</span><span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
     // A message or email waiting for approval shows an Approve button on hover, where the name and age were; something to read shows
-    // an Acknowledge button; a brief shows Copy for Expert. A Signoff with unsaved edits shows none.
-    const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':rowExpertLine(kind,s)?'copy':'';
+    // an Acknowledge button; a question shows its first choice by name. A Signoff with unsaved edits shows none.
+    const first=rowFirstChoice(kind,s);
+    const action=rowApprovable(kind,s)?'approve':rowAcknowledgeable(kind,s)?'acknowledge':first?'answer':'';
     if(!action||unsaved)return row;
-    const busy=rowBusy.has(s.id),verb={approve:['Approve','Approving…'],acknowledge:['Acknowledge','Acknowledging…'],copy:['Copy for Expert','Copy for Expert']}[action];
-    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='copy'?' focus-queue-copy':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}" aria-label="${esc(`${verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${busy?verb[1]:verb[0]}</button></div>`;
+    const busy=rowBusy.has(s.id),verb={approve:['Approve','Approving…'],acknowledge:['Acknowledge','Acknowledging…'],answer:[first?.label,'Answering…']}[action];
+    const answer=action==='answer'?` data-choice-id="${esc(first.id)}" title="${esc(first.label)}"`:'';
+    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve${action==='answer'?' focus-queue-answer':''}" data-approve-id="${esc(s.id)}" data-row-action="${action}"${answer} aria-label="${esc(`${action==='answer'?`Answer ${first.label}`:verb[0]}: ${to||title}`)}"${busy?' disabled':''}>${action==='answer'&&!busy?`<span class="focus-queue-answer-name">${esc(first.label)}</span>`:esc(busy?verb[1]:verb[0])}</button></div>`;
   }
-  // A brief's row copies the same instruction for an Expert as its card's Copy for Expert button; only the owner gets it, as on the card.
-  const rowExpertLine=(kind,s)=>kind==='brief'&&s.state==='pending'&&typeof sgExpertBriefLine==='function'
-    &&typeof state!=='undefined'&&state?.session?.principal_kind==='human'&&state.session.is_owner===true?sgExpertBriefLine(s):'';
-  function copyRow(group,id,ls){
-    const line=rowExpertLine(group,groupList(group, ls.host).find(item=>item.id===id));
-    if(!line)return;
-    // Written in the click itself (an async body runs at once): some browsers allow the clipboard only during the click.
-    (async()=>navigator.clipboard.writeText(line))().then(()=>toast('Copied for Expert.'),()=>toast('Clipboard unavailable. Open the brief to copy it.'));
-  }
+  // A question is answered from its row with its first choice, the name on the button; one that is an Approve or Reject answers Approve,
+  // as its card's Approve button does. A question that wants a written answer, offers no choices or is a form of several questions has
+  // no button: it is answered on its card.
+  const rowFirstChoice=(kind,s)=>{
+    const f=s?.input;
+    if(kind!=='question'||s.category!=='input_request'||s.state!=='pending'||!f||!['question','request'].includes(f.kind)||'schema_version' in f||'questions' in f
+      ||f.notes_required||!['single','multiple'].includes(f.selection_mode)||!Array.isArray(f.choices)||!f.choices.length)return null;
+    const ids=f.choices.map(c=>c?.id).sort();
+    if(f.selection_mode==='single'&&ids.length===2&&ids[0]==='approve'&&ids[1]==='reject')return {id:'approve',label:'Approve'};
+    const c=f.choices[0];
+    return typeof c?.id==='string'&&typeof c.label==='string'&&c.label.trim()?{id:c.id,label:c.label.trim()}:null;
+  };
   // Only messages and emails are approved from their row: their own card is a plain Approve or Reject of what will be sent.
   const rowApprovable=(kind,s)=>recipientKinds.includes(kind)&&s.category!=='input_request'&&s.state==='pending';
   // Something to read is acknowledged from its row with no comment, as its card's Acknowledge button does with an empty comment box.
   const rowAcknowledgeable=(kind,s)=>kind==='read'&&s.category==='input_request'&&s.input?.kind==='acknowledge'&&s.state==='pending';
   const rowBusy=new Set();
   // Approves exactly what the Signoff says now: a fresh read (following the owner's edits) supplies the revision and hash the server checks.
-  async function approveRow(group,id,ls,action='approve'){
+  async function approveRow(group,id,ls,action='approve',choiceId=''){
     const s=groupList(group, ls.host).find(item=>item.id===id);
     if(!s||rowBusy.has(id))return;
-    const ack=action==='acknowledge';
-    if(ack?!rowAcknowledgeable(group,s):!rowApprovable(group,s))return;
+    const ack=action==='acknowledge',answer=action==='answer',shown=answer?rowFirstChoice(group,s):null;
+    if(ack?!rowAcknowledgeable(group,s):answer?shown?.id!==choiceId:!rowApprovable(group,s))return;
+    const verb=ack?'acknowledge':answer?'answer':'approve';
     rowBusy.add(id);paintList(ls);
     try{
       const base=signoffBase(s);
-      if(base==null||typeof sgReadSignoff!=='function')throw new Error(ack?'Could not acknowledge from the list.':'Could not approve from the list.');
+      if(base==null||typeof sgReadSignoff!=='function')throw new Error(`Could not ${verb} from the list.`);
       const read=await sgReadSignoff(base,id);
       if(read.state!=='pending'||read.superseded_by_id)throw new Error('Already decided elsewhere.');
+      // The answer sent is the choice the button showed: if the question changed since, it is answered on its card instead.
+      const now=answer?rowFirstChoice(group,read):null;
+      if(answer&&(now?.id!==shown.id||now.label!==shown.label))throw new Error('The question changed. Open it to answer.');
       const fields={proposal_revision:read.proposal_revision,payload_hash:read.payload_hash,expected_status_revision:read.status_revision,idempotency_key:newRequestId()};
-      const data=coreData(await post(`${base}/${encodeURIComponent(read.id)}/${ack?'respond':'approve'}`,ack?fields:{...fields,feedback:null}));
+      const body=ack?fields:answer?{...fields,notes:'',selected_choices:[shown.id]}:{...fields,feedback:null};
+      const data=coreData(await post(`${base}/${encodeURIComponent(read.id)}/${ack||answer?'respond':'approve'}`,body));
       if(!data.signoff||data.signoff.id!==read.id)throw new Error('The decision response could not be verified.');
       if(typeof storeLocalChange==='function')storeLocalChange('signoffs',read.review_project_id??null);
-    }catch(error){toast(error.message||(ack?'Could not acknowledge.':'Could not approve.'));}
+    }catch(error){toast(error.message||`Could not ${verb}.`);}
     finally{rowBusy.delete(id);void refreshSignoffs(true);paintList(ls);}
   }
   // The reminders list is a sibling of the Signoff lists: the same surface, rows and repaint, fed by the due reminders (oldest due first).
@@ -274,8 +284,7 @@ const attentionQueue=(()=>{
         box.addEventListener('click',event=>{
           const approve = event.target.closest?.('[data-approve-id]');
           if (approve && approve.dataset.rowAction==='done') { void dismissRow(approve.dataset.approveId,ls); return; }
-          if (approve && approve.dataset.rowAction==='copy') { copyRow(group,approve.dataset.approveId,ls); return; }
-          if (approve) { void approveRow(group,approve.dataset.approveId,ls,approve.dataset.rowAction||'approve'); return; }
+          if (approve) { void approveRow(group,approve.dataset.approveId,ls,approve.dataset.rowAction||'approve',approve.dataset.choiceId||''); return; }
           const row = event.target.closest?.('[data-queue-id]'), item = row && listItems(group, host).find(s=>listId(group,s)===row.dataset.queueId);
           if (item) void selectEntry(listEntry(group,item),host,group);
         });
@@ -378,8 +387,6 @@ const attentionQueue=(()=>{
     approval:'M9 5H5v16h14V5h-4M9 3h6v4H9zM8 14l3 3 5-6',
     read:'M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12ZM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
     request:'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
-    // A portable research, spec or general brief for the owner (owner_brief.py brief_submit): a page of writing with its fold.
-    brief:'M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h5',
     // A Delta proposal of the Learning Applier (a proposed change to the agents, learned from experience): a graduation cap.
     learning:'M2 9l10-5 10 5-10 5L2 9ZM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5M22 9v6',
     // A rule an agent filed from the owner's words, for the owner to approve: the brain of Context's Learning section.
@@ -389,9 +396,6 @@ const attentionQueue=(()=>{
   };
   // A Delta proposal's approval request is filed under a request key of its own (experience/operations.py REQUEST_PREFIX).
   const isDeltaProposal=s=>typeof s?.request_key==='string' && s.request_key.startsWith('agentic-delta-proposal:');
-  // A portable brief the coordinator hands the owner (owner_brief.py brief_submit): an input request, but something to
-  // read rather than a question to answer, so it is its own kind with its own glyph and its own queue chip.
-  const isBrief=s=>s?.operation_name==='brief_submit' && s.category==='input_request';
   // Something to read and acknowledge: a queue row says so itself, a listed Signoff by its form.
   const toRead=s=>!!s.to_read || s.input?.kind==='acknowledge';
   // A question for the owner (an input request asking or requesting something): a queue row says so itself, a listed Signoff by its form.
@@ -403,8 +407,8 @@ const attentionQueue=(()=>{
   const timelineIcon=()=>typeof T_VIEW_ICON==='object' ? (T_VIEW_ICON.timeline || '').replace('<svg ','<svg width="15" height="15" ') : '';
   // A browser action wears the browser icon the Chat tab card uses.
   const browserIcon=()=>typeof CHAT_VIEW_ICONS==='object' ? (CHAT_VIEW_ICONS.browser || '').replace('<svg ','<svg width="15" height="15" ') : '';
-  // A Signoff's kind, in classification order: filing, browser, read, learning, brief, question, request, rule, email, message, session, approval.
-  const restKind=s=>toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : isBrief(s) ? 'brief' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
+  // A Signoff's kind, in classification order: filing, browser, read, learning, question, request, rule, email, message, session, approval.
+  const restKind=s=>toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
       || ['email.send','email.batch'].includes(s.platform?.submission?.tool) ? 'email'
       : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message'
       : sessionOperations.has(s.operation_name) ? 'session' : 'approval';
@@ -454,9 +458,9 @@ const attentionQueue=(()=>{
   const isFiling=s=>s.operation_name==='timeline_file';
   // A pending Signoff that work is waiting on: its chip and its row carry a red frame.
   const signoffBlocking=s=>s?.state==='pending' && !!s.attention?.blocking;
-  // Eight kinds collapse into one queue chip with a count; the list is oldest first, and after one is closed the next most recent opens.
-  const groupKinds=['browser','message','email','learning','read','question','brief','session'];
-  const groupLabels={browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',brief:'Briefs',session:'Sessions',reminders:'Reminders'};
+  // Seven kinds collapse into one queue chip with a count; the list is oldest first, and after one is closed the next most recent opens.
+  const groupKinds=['browser','message','email','learning','read','question','session'];
+  const groupLabels={browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',session:'Sessions',reminders:'Reminders'};
   // After one is closed, the next to open is the most recent one older than it (walking down from newest), else the newest left.
   const createdTime=s=>Date.parse(s?.created_at)||0;
   const newestNext=(list,closed,time)=>{

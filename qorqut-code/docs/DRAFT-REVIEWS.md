@@ -34,6 +34,11 @@ Multiline defaults to true; single-line values reject CR/LF. Required fields may
 be blank during editing, but must be nonblank on return. Content is literal
 text: placeholders are preserved and markup is displayed as text.
 
+`audience` is `internal` (the default when absent) or `external`. An external
+draft is text read outside Qorqbot: a field value with a Qorqbot link (`open_task=`,
+`/files/view`, `/tables/view`, `/signoffs/`) is refused, and the card says the draft
+is external.
+
 Questions/choices can accompany a draft with the existing `choices`,
 `selection_mode`, `selection_required` and `notes_required` fields. The effective
 response policy is always `owner_only`, even if the caller supplies

@@ -358,6 +358,21 @@ row's `closed` and `session`. It is named only when the earlier conversation was
 captured for the same agent and client. A replacement that failed records
 neither id.
 
+## The owner's Chat messages during a compaction
+
+While a context or owner compaction is waiting to open, managed Chat holds the
+owner's messages and file uploads. A held message does not wake or reach the
+conversation being closed. Once the fresh conversation's opening is confirmed
+and its native binding is live, held messages enter the ordinary input queue in
+the order sent, behind the opening. Nothing is held while the compaction cannot
+move on without the owner's message: when the agent is asleep and the handoff is
+neither filed, being replaced nor staged, the message wakes the agent as before
+and the controller asks for the handoff again. Files are saved with that compaction's
+receipt binding, and their references travel in the held message text. If the
+handoff expires, is abandoned, or the agent moves to another conversation, the
+held message becomes undelivered and is never forwarded elsewhere; Chat offers
+the owner Resend.
+
 ## Turning it on
 
 `QORQUT_OWN_COMPACTION` in the service's environment decides:
@@ -410,6 +425,11 @@ stops reading the instruction file at 32 KiB without saying so.
 
 The last messages come from the client's own file: the Claude Code transcript or
 the Codex rollout (`response_item` messages, tool calls and their outputs).
+
+When Claude or Codex resumes the same conversation, the start context begins with a note naming the cut-off time and, when a
+tool was running, its name. It is given when the client's last turn was interrupted, no owner or system input followed, and
+Qorqbot ended that session within 15 seconds. The note says the interruption came from the restart and asks the agent to check
+before repeating anything that was running. An owner Stop followed by a later idle close does not meet this rule.
 
 ## Checking a change to the handoff
 

@@ -44,7 +44,7 @@
 .agent-workspace-app .agsplit.phone-compact .agpad :is(input, textarea, select) { font-size:16px; }
 .agent-workspace-app .agsplit.phone-compact .agpad .sg textarea.sg-message-editor { max-height:40vh; overflow-y:auto; }
 
-.agent-workspace-app .agsplit.phone-compact .agpad :is(.sg-expert-copy button,.sg-actions button) { min-height:44px; }
+.agent-workspace-app .agsplit.phone-compact .agpad .sg-actions button { min-height:44px; }
 
 /* Keep the search phrase readable alongside project and board controls. */
 .agent-workspace-app .agsplit.phone-compact .agpad .agwork-top { flex-wrap:wrap; padding:8px 4px; }

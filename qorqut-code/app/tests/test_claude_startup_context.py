@@ -101,6 +101,17 @@ class StartHookTests(unittest.TestCase):
             self.assertNotIn(body, text)
             self.assertNotIn("FIRST CONVERSATION", text)
 
+    def test_a_resume_cut_note_is_first_at_start_and_absence_keeps_the_context_unchanged(self):
+        note = "Your last call, inbox_list, was cut off at 11:05 UTC."
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                baseline = self.start(runtime)
+                self.response["resume_cut_note"] = note
+                resumed = self.hook(runtime, source="resume")[0]["hookSpecificOutput"]["additionalContext"]
+                self.assertEqual(resumed, note + "\n\n" + baseline)
+                self.response.pop("resume_cut_note")
+                self.assertEqual(self.hook(runtime, source="resume")[0]["hookSpecificOutput"]["additionalContext"], baseline)
+
     def test_a_start_says_the_session_id_and_the_environment_names(self):
         for runtime in RUNTIMES:
             with self.subTest(runtime=runtime):

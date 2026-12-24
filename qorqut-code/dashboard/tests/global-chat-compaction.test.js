@@ -44,14 +44,14 @@ function chat(network) {
     const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null;
     // Testing mode on: the inbox nudge markers below are drawn (they are hidden otherwise).
     const testingModeEnabled = () => true;
-    let session = null, conversation = null, inputs = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
+    let session = null, conversation = null, inputs = [], held = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
     let stream = {}, readTimer = null, loading = false, again = false, generation = 0, reading = 0, olderBusy = false, alive = true;
     const live = () => alive, bindComposer = () => {}, saveDraft = () => {}, connect = () => {}, retry = () => {}, paintSession = () => {};
     const showBanner = text => calls.banners.push(text);
     const paint = (patch = {}, scroll) => { if (patch.entries) calls.paints.push({rows: patch.entries, scroll, busy: olderBusy}); };
     ${mountSource}
     return {load, loadOlder, trimLoaded, queueTrim, invalidatePage, renderedBoundary, acceptedBubbles, openingBubble, newestPosition, olderAbove, earlier, entries,
-      rows: () => orderedEntries(loadedParts()), keys: () => orderedEntries(loadedParts()).map(row => row.key), olderCursor: () => older, lastRead: () => lastRead,
+      rows: () => orderedEntries(loadedParts()), keys: () => orderedEntries(loadedParts()).map(row => row.key), heldRows: () => held, olderCursor: () => older, lastRead: () => lastRead,
       restore() { generation++; loading = false; again = false; }, leave() { alive = false; }};`);
   const accepted = new Map(), opening = new Map();
   return {...make(api, view, calls, () => '<svg></svg>', accepted, opening, new Set()), calls, view, accepted, opening};
@@ -180,13 +180,19 @@ test('the marker breaks a run of activity like any other row', async () => {
 });
 
 test('a live update keeps the loaded earlier conversations', async () => {
-  let current = {conversation: C, entries: [entry('c1', 10, 'user'), entry('c2', 20)], older: null};
+  const waiting = {id: 'held-1', kind: 'held', sequence: 3, origin: 'owner', input_type: 'chat', state: 'held', body: 'hold this', idempotency_key: 'held-key'};
+  let current = {conversation: C, entries: [entry('c1', 10, 'user'), entry('c2', 20)], older: null, held: [waiting]};
   const c = chain({current: () => current});
   await c.load(); await flush();
+  assert.deepEqual(c.heldRows(), [waiting]);
+  c.invalidatePage();
+  await c.load(true); await flush();
+  assert.deepEqual(c.heldRows(), [waiting], 'a fresh state read restores the held bubble after page invalidation');
   await c.loadOlder();
   const read = c.calls.urls.length;
-  current = {conversation: {...C}, entries: [entry('c2', 20), entry('c3', 30)], older: 20};
+  current = {conversation: {...C}, entries: [entry('c2', 20), entry('c3', 30)], older: 20, held: [waiting]};
   await c.load(); await flush();
+  assert.deepEqual(c.heldRows(), [waiting], 'a live state update keeps the held bubble');
   assert.deepEqual(c.keys(), [MARK_B, 'b1', 'b2', 'b3', 'b4', MARK_C, 'c1', 'c2', 'c3']);
   assert.equal(c.calls.paints.at(-1).scroll, 'auto');
   assert.equal(c.earlier.length, 1);

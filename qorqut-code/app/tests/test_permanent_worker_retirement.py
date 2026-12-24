@@ -34,6 +34,23 @@ class RetirementDataTests(unittest.TestCase):
             self.db.execute('INSERT INTO agent_profiles(agent_id,name,workspace,status,profile_json) VALUES(?,?,?,?,?)',
                             (identity, identity, '/workspace/' + identity, status, profile))
 
+    def test_report_counts_only_cards_that_will_close_and_keeps_pending_briefs(self):
+        from qorqut.migration.session_schedules import _close_removed_cards
+
+        self.db.execute("CREATE TABLE signoffs(id TEXT, operation_name TEXT, state TEXT, proposer_agent_id TEXT, "
+                        "proposer_principal_id TEXT, status_revision INTEGER, updated_sequence INTEGER, "
+                        "updated_at TEXT, error_json TEXT, execution_json TEXT)")
+        self.db.execute("CREATE TABLE change_sequences(name TEXT, value INTEGER)")
+        self.db.execute("INSERT INTO change_sequences VALUES('signoffs', 10)")
+        self.db.executemany("INSERT INTO signoffs VALUES(?,?,?,?,?,?,?,?,?,?)", [
+            ('brief', 'brief_submit', 'pending', 'manager', 'manager', 1, 5, 'then', None, '{}'),
+            ('other', 'workflow_schedule_set', 'pending', 'manager', 'manager', 1, 6, 'then', None, '{}')])
+        before = self.db.execute("SELECT * FROM signoffs WHERE id='brief'").fetchone()
+        self.assertEqual(retire.inspect(self.db)['removed_tool_cards'], 1)
+        _close_removed_cards(self.db)
+        self.assertEqual(self.db.execute("SELECT * FROM signoffs WHERE id='brief'").fetchone(), before)
+        self.assertEqual(self.db.execute("SELECT state FROM signoffs WHERE id='other'").fetchone(), ('conflicted',))
+
     def test_selects_roles_without_retiring_current_or_special_agents(self):
         self.assertEqual({row['agent_id'] for row in retire.selected_profiles(self.db)}, {'worker', 'old-manager', 'founder'})
         self.db.executemany('INSERT INTO native_session_owners VALUES(?,?)', [('worker', 'running'), ('manager', 'running')])

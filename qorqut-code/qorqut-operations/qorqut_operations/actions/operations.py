@@ -64,7 +64,8 @@ CORRECT_DESCRIPTION = (
     instruction_text('operations-correct-an-action-you-recorded-the-installation-owner'))
 WITHDRAW_DESCRIPTION = (
     instruction_text('operations-withdraw-an-action-you-recorded-the-installation-owner'))
-LIST_DESCRIPTION = (instruction_text('operations-list-authorized-completed-actions-by-occurrence-newest-first') + models.SHARING)
+LIST_DESCRIPTION = (instruction_text('operations-list-authorized-completed-actions-by-occurrence-newest-first') + models.SHARING +
+                    ' Query searches action text; target matches visible refs and related object values exactly. Pass search_cursor to search further back.')
 THREAD_DESCRIPTION = (
     instruction_text('operations-read-one-bounded-page-of-an-authorized-action') + models.SHARING)
 COMMENT_DESCRIPTION = (
@@ -97,7 +98,10 @@ class ActionOperations:
         filters = {**PAGE, "since": DATE, "until": DATE, "project": UUID, "performer": UUID, "tags": LABELS_SCHEMA,
                    "categories": {"type": "array", "items": {"enum": [*CATEGORIES, "unclassified"]}, "uniqueItems": True, "maxItems": 4},
                    "origins": {"type": "array", "items": {"enum": list(models.ORIGINS)}, "uniqueItems": True, "maxItems": 4},
-                   "include_withdrawn": {"type": "boolean"}}
+                   "include_withdrawn": {"type": "boolean"},
+                   "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                   "target": {"type": "string", "minLength": 1, "maxLength": 2000},
+                   "search_cursor": {"type": "string", "minLength": 1, "maxLength": 2000}}
         reads = (("actions_list", filters, (), LIST_DESCRIPTION),
                  ("actions_get", {"action_id": ACTION_ID, "revision": {"type": "integer", "minimum": 1}}, ("action_id",),
                   "Read one authorized action by action_id (its current state, or an exact earlier revision with revision). "
@@ -373,7 +377,7 @@ class ActionOperations:
     ORDER_COLUMNS = ("COALESCE(a.occurred_date,'')", "CASE WHEN a.time_precision='day' THEN 0 ELSE 1 END",
                      "CASE WHEN a.time_precision='day' THEN '' ELSE COALESCE(a.occurred_at,'') END", "a.id")
 
-    def query_page(self, uow, scope, args, after, limit):
+    def query_page(self, uow, scope, args, after, limit, search_after=None, search_binding=None):
         """Authorized, filtered, cursor-positioned rows in SQL, fetching at most limit+1."""
         clause, parameters = scope_clause(scope)
         where = [clause]
@@ -405,6 +409,43 @@ class ActionOperations:
                          "AND i.item_type='action' AND i.item_id=a.id AND t.label_key=?)")
             parameters.append(label_key(label))
         columns = ", ".join(self.ORDER_COLUMNS)
+        searching = "query" in args or "target" in args
+        source = "action_logs"
+        search_capped, search_cursor = False, None
+        if searching:
+            if search_after is not None:
+                where.append(f"({columns}) < (?, ?, ?, ?)")
+                parameters.extend(search_after)
+            sorts = ", ".join(f"{column} AS sort_{index}" for index, column in enumerate(self.ORDER_COLUMNS))
+            window = (f"SELECT a.*, {sorts} FROM action_logs a WHERE {' AND '.join(where)} "
+                      f"ORDER BY {', '.join(column + ' DESC' for column in self.ORDER_COLUMNS)} LIMIT 2000")
+            boundary = uow.connection.execute(
+                f"SELECT count(*) OVER () AS n, sort_0, sort_1, sort_2, sort_3 FROM ({window}) "
+                "ORDER BY sort_0 ASC, sort_1 ASC, sort_2 ASC, sort_3 ASC LIMIT 1", parameters).fetchone()
+            search_capped = boundary is not None and boundary["n"] == 2000
+            if search_capped:
+                search_cursor = base64.urlsafe_b64encode(canonical_bytes(
+                    {"binding": search_binding, "after": [boundary[f"sort_{index}"] for index in range(4)]})).decode("ascii")
+            source = f"({window})"
+            where = ["1"]
+            if "target" in args:
+                # Evidence is searchable only where the same evidence is disclosed in the action view.
+                if scope["kind"] != "owner":
+                    allowed = sorted(scope["projects"])
+                    marks = ",".join("?" for _ in allowed) or "NULL"
+                    evidence = f"a.project_id IN ({marks})"
+                    parameters.extend(allowed)
+                    if scope["global_storage"]:
+                        evidence += (" OR (a.project_id IS NULL AND NOT EXISTS (SELECT 1 FROM action_projects ep "
+                                     f"WHERE ep.action_id=a.id AND ep.project_id NOT IN ({marks})))")
+                        parameters.extend(allowed)
+                    where.append(f"({evidence})")
+                where.append("(EXISTS (SELECT 1 FROM json_tree(a.refs_json) t WHERE t.type='text' AND t.value=?) "
+                             "OR EXISTS (SELECT 1 FROM json_tree(a.related_objects_json) t WHERE t.type='text' AND t.value=?))")
+                parameters.extend([args["target"]] * 2)
+            for word in args.get("query", "").split():
+                where.append("instr(lower(a.action_text), lower(?)) > 0")
+                parameters.append(word)
         if after is not None:
             if len(after) != 4 or not all(isinstance(value, (str, int)) for value in after):
                 raise DomainError("validation_error", "Invalid or differently scoped list cursor")
@@ -412,13 +453,13 @@ class ActionOperations:
             parameters.extend(after)
         sorts = ", ".join(f"{column} AS sort_{index}" for index, column in enumerate(self.ORDER_COLUMNS))
         found = uow.connection.execute(
-            f"SELECT a.*, {sorts} FROM action_logs a WHERE {' AND '.join(where)} "
+            f"SELECT a.*, {sorts} FROM {source} a WHERE {' AND '.join(where)} "
             f"ORDER BY {', '.join(column + ' DESC' for column in self.ORDER_COLUMNS)} LIMIT ?", [*parameters, limit + 1]).fetchall()
         result = []
         for row in found:
             decoded = decode_row(row)
             result.append((decoded, [decoded.pop(f"sort_{index}") for index in range(len(self.ORDER_COLUMNS))]))
-        return result
+        return result, search_capped, search_cursor
 
     @staticmethod
     def principals(uow, identities):
@@ -502,9 +543,19 @@ class ActionOperations:
         if project is not None and scope["kind"] != "owner" and project not in scope["projects"]:
             raise DomainError("forbidden", "Project is outside your action scope")
         binding = ctx.principal_id + ":" + scope["kind"] + ":" + ",".join(sorted(scope["projects"]))
+        searching = "query" in args or "target" in args
+        if "search_cursor" in args and not searching:
+            raise DomainError("validation_error", "search_cursor requires a search filter")
+        search_args = {k: v for k, v in args.items() if k not in ("cursor", "search_cursor")}
+        search_binding, _ = page_position(search_args, binding, operation + ":search")
+        search_after = None
+        if args.get("search_cursor"):
+            _, search_after = page_position({**search_args, "cursor": args["search_cursor"]}, binding, operation + ":search")
+            if len(search_after) != 4 or not all(isinstance(value, (str, int)) for value in search_after):
+                raise DomainError("validation_error", "Invalid search cursor position")
         binding, after = page_position(args, binding, operation)
         limit = args.get("limit", 50)
-        found = self.query_page(uow, scope, args, after, limit)
+        found, search_capped, search_cursor = self.query_page(uow, scope, args, after, limit, search_after, search_binding)
         selected = [row for row, _ in found[:limit]]
         cursor = (base64.urlsafe_b64encode(canonical_bytes({"binding": binding, "after": found[limit - 1][1]})).decode("ascii")
                   if len(found) > limit else None)
@@ -518,7 +569,8 @@ class ActionOperations:
         people = self.principals(uow, [value for row in selected for value in (row["performed_by"], row["recorded_by"])])
         names = self.projects(uow, [project for row_links in all_links.values() for project in row_links])
         return {"actions": [self.view(ctx, uow, row, scope, row_links=all_links[row["id"]], people=people, names=names)
-                            for row in selected], "next_cursor": cursor, **self.time_view()}
+                            for row in selected], "next_cursor": cursor,
+                **({"search_capped": search_capped, "search_cursor": search_cursor} if searching else {}), **self.time_view()}
 
     def config_view(self, ctx, uow, scope):
         directory = self.projects(uow, [project for project in scope["projects"] if project in active_project_ids(uow.connection)])

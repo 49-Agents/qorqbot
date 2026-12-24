@@ -1,12 +1,18 @@
 """The intake read of ``inbox_list``: public event IDs, older unfinished work, and reads that change nothing."""
+import asyncio
 from dataclasses import replace
 import json
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import PropertyMock, patch
 
 from qorqut.inbox.service import HostInbox
 from qorqut.intake_contracts import FullInboxDetail, InboxDetail, InboxListRow
+from qorqut.transport import batches, mcp, mcp_outcomes, mcp_presentation
 from qorqut.transport.mcp import bounded_result
+from qorqut.domains.timeline_delivery import TimelineDelivery
+from qorqut_operations.contracts import Principal
+from test_timeline_delivery import Caller, Headers, FIRST
 from qorqut.transport.mcp_presentation import present
 from qorqut_operations.contracts import new_id, plain
 from qorqut_operations.records import public_ids
@@ -55,6 +61,61 @@ class InboxIntakeReadTests(unittest.TestCase):
     def acknowledge(self, *events, **arguments):
         return self.app.invoke(self.worker, 'inbox_acknowledge', {'scope': 'global', 'event_ids': list(events), **arguments},
                                {'idempotency_key': new_id()})
+
+    def test_conversation_receives_unchanged_entries_as_short_lines(self):
+        long_note = 'Owner words beyond eighty characters: ' + 'detail-' * 12
+        signoff = self.posted(self.worker, key='one', form={'title': 'one'})
+        self.assertEqual(self.respond(signoff, notes=long_note).status, 'ok')
+        delivery = TimelineDelivery(NS(database=self.db))
+        headers = Headers(**{'x-qorqut-native-session': FIRST})
+        transport = mcp.MCPTransport(NS(application=self.app, registry=self.registry, database=self.db), None, None,
+                                     caller=Caller(self.worker))
+        actor = NS(principal=Principal(self.worker.principal_id, 'agent'))
+        request = NS(request=NS(headers=headers, scope={}), meta={})
+
+        async def authorize():
+            return actor
+
+        def deliveries():
+            with self.db.read() as uow:
+                return [dict(row) for row in uow.connection.execute('SELECT * FROM inbox_conversation_deliveries')]
+
+        def read(**args):
+            return asyncio.run(transport._single_result('inbox_list', {'scope': 'global', **args}, actor))['data']
+        with patch.object(type(transport.server), 'request_context', new_callable=PropertyMock, return_value=request):
+            self.assertEqual(deliveries(), [])
+            batch_args = {'result_detail': 'receipts', 'operations': [
+                {'id': 'inbox', 'operation': 'inbox_list', 'arguments': {'scope': 'global'}}]}
+            batches.validate_entries(batch_args, self.registry)
+            batch_wire = asyncio.run(batches.execute(batch_args, invoke=transport._single_result, authorize=authorize,
+                                                     registry=self.registry))
+            receipt = mcp_outcomes.batch_receipts(mcp_outcomes.batch_index(mcp_presentation.finalize(batch_wire), receipts=True))
+            self.assertNotIn('detail-', json.dumps(receipt))
+            self.assertNotIn(long_note[:80], json.dumps(receipt))
+            self.assertEqual(deliveries(), [])
+
+            first = read()['items'][0]
+            self.assertIn('entries', first)
+            self.assertIn(long_note, first['entries'][0]['text'])
+            second = read()['items'][0]
+            self.assertEqual(second['id'], first['id'])
+            self.assertIn('unchanged_since', second)
+            self.assertEqual(second['owner_note'], long_note[:80])
+            self.assertNotIn('entries', second)
+            self.assertIn('input', read(event_id=first['id']))
+            with self.db.transaction() as uow:
+                uow.connection.execute('UPDATE inbox_conversation_deliveries SET source_version=source_version-1 WHERE event_id=?',
+                                       (first['id'],))
+            self.assertIn('entries', read()['items'][0])
+            self.assertIn('unchanged_since', read()['items'][0])
+            self.set_state(self.internal(first['id']), status='blocked')
+            self.assertIn('entries', read()['items'][0])
+            self.assertIn('unchanged_since', read()['items'][0])
+            delivery.start(self.worker.principal_id, FIRST, 'compact', None)
+            self.assertIn('entries', read()['items'][0])
+            headers.values = {}
+            self.assertIn('entries', read()['items'][0])
+            self.assertIn('entries', read()['items'][0])
 
     def test_a_row_is_named_by_one_stable_public_id_and_a_read_claims_nothing(self):
         self.answered('one')

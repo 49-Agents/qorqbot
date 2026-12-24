@@ -1,11 +1,13 @@
 """The shipped session role and Ordubashy's session-management instructions."""
 
 from pathlib import Path
+import tempfile
 import unittest
 
 import yaml
 
-from qorqut_agentic.behavior.instructions import skill_gate_covers, skill_gate_tools
+from qorqut_agentic.behavior.instructions import render_skill_discovery, render_skills, skill_gate_covers, skill_gate_tools
+from qorqut_agentic.behavior.seeds import runtime_defaults
 
 
 ROOT = (Path(__file__).resolve().parents[3]
@@ -42,7 +44,7 @@ class SessionPackageTest(unittest.TestCase):
 
     def test_ordubashy_package_contains_the_management_skill(self):
         ordubashy = role("ordubashy")
-        self.assertEqual(ordubashy["version"], "1.128.0")
+        self.assertEqual(ordubashy["version"], "1.131.0")
         self.assertIn("session-management", {skill["id"] for skill in ordubashy["skills"]})
         text = SKILL.read_text(encoding="utf-8")
         metadata = yaml.safe_load(text.split("---", 2)[1])
@@ -50,10 +52,28 @@ class SessionPackageTest(unittest.TestCase):
         for operation in ("sessions_start", "sessions_wait", "sessions_send", "sessions_stop", "sessions_list", "sessions_get"):
             self.assertTrue(any(skill_gate_covers(pattern, operation) for pattern in gated), operation)
         self.assertFalse(any(skill_gate_covers(pattern, "session_report") for pattern in gated))
-        for part in ("Task id", "your own text", "saved workflow", "with no Signoff", "owner's Signoff",
-                     "does not need its own card", "`crashed`", "to-read Signoff", "no automatic restart", "browser tab",
-                     "close those Tasks", "browser-helper", "single quick page reads"):
+        for part in ("a Task, your own text or a saved workflow", "Keep linked Tasks with you",
+                     "Gather the evidence", "Write the brief", "with no Signoff", "owner's Signoff",
+                     "do not make a card for the", "`crashed`", "to-read Signoff", "no automatic restart",
+                     "browser tab", "close those Tasks", "browser-helper", "single quick page reads"):
             self.assertIn(part, text)
+        for removed in ("brief_submit", "owner-brief"):
+            self.assertNotIn(removed, text)
+        runtime = runtime_defaults()
+        for provider, folder in (("codex", ".agents"), ("claude-code", ".claude")):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as directory:
+                directory = str(Path(directory).resolve())
+                installed = Path(directory) / folder / "skills/qorqut-role-session-management/SKILL.md"
+                installed.parent.mkdir(parents=True)
+                installed.write_text(text, encoding="utf-8")
+                discovery = render_skill_discovery(runtime, directory, provider)
+                rendered = render_skills(runtime, directory, provider, names=("qorqut-role-session-management",))
+                self.assertIn("session-management", discovery)
+                self.assertNotIn("owner-brief", discovery)
+                self.assertIn("Gather the evidence", rendered)
+                self.assertIn("Write the brief", rendered)
+                self.assertNotIn("brief_submit", rendered)
+                self.assertNotIn("owner-brief", rendered)
 
     def test_browser_work_uses_a_type_that_does_not_ship_only_when_it_is_listed(self):
         from qorqut.sessions import types
@@ -69,11 +89,13 @@ class SessionPackageTest(unittest.TestCase):
         for path in paths:
             text = path.read_text(encoding="utf-8").lower()
             for obsolete in ("permanent worker", "tasks_delegate", "tasks_step_", "attention_workflow_update", "delegation",
-                             "agent_terminal_", "viewbox", "agents_create"):
+                             "agent_terminal_", "viewbox", "agents_create", "brief_submit", "owner-brief"):
                 self.assertNotIn(obsolete, text, path)
         core = paths[0].read_text(encoding="utf-8")
-        for instruction in ("Own all Tasks", "sessions_start(task_ids)", "session_report", "checks the result and closes the Task",
-                            "sessions_send", "sessions_wait", "sessions_stop"):
+        for instruction in ("Own all Tasks", "start the session with `sessions_start`", "task_ids",
+                            "session_report", "checks the result and closes the Task",
+                            "sessions_send", "sessions_wait", "sessions_stop",
+                            "When a session starts work on a Task, use the Task's `status_line` to say what work has started."):
             self.assertIn(instruction, core)
 
 

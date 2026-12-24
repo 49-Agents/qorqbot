@@ -340,6 +340,19 @@ class MCPTests(Harness):
         self.assertEqual(malformed['status'], 'error', malformed)
         self.assertEqual(self.options, [None, None, None])
 
+    def test_agentic_access_requires_operation_id_only_for_ordubashy(self):
+        ordubashy = self.access()
+        self.assertEqual(ordubashy['status'], 'ok', ordubashy)
+        self.assertIs(ordubashy['data']['operation_id_required'], True)
+        other_agent = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert(dict(id=other_agent, kind='agent', display_name='Other', active=1,
+                                                     created_at=STAMP, updated_at=STAMP))
+            uow.connection.execute("UPDATE installation SET management_coordinator_id=? WHERE id='service'", (other_agent,))
+        other = self.access()
+        self.assertEqual(other['status'], 'ok', other)
+        self.assertIs(other['data']['operation_id_required'], False)
+
 
 @unittest.skipUnless(SERVICE, "Starlette is not installed")
 class DashboardRouteTests(Harness):

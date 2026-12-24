@@ -341,7 +341,7 @@ class OpenFileTest(Base):
                                     "there and that it can only be seen on the phone."),
             "no_media": ("validation_error", None),
             "no_details": ("operation_unavailable", "This message arrived before WhatsApp files could be opened here; it can only be "
-                                                    "seen on the phone."),
+                                                    "seen on the phone.\nUse whatsapp_read action sent with this chat_id and kind to find a reusable copy."),
             "too_large": ("payload_too_large", "This file is over 25 MiB and is not downloaded."),
             "gone": ("file_unavailable", "WhatsApp no longer has this file; it can only be seen on the phone."),
             "unavailable": ("operation_unavailable", media.UNAVAILABLE),

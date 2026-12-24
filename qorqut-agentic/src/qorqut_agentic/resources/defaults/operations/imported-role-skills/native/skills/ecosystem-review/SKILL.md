@@ -46,7 +46,7 @@ Requests to develop Qorqut itself follow the platform-request handoff above.
 
 The global agents work with each project's
 files, resources, accounts and integrations directly. Coordinate the other globals
-through inbox and tasks with clear expected outcomes and references. Brief the owner on development. Sessions may gather supporting evidence. Tentative ideas
+through inbox and tasks with clear expected outcomes and references. Development needs the owner's authorization; once authorized, start a session for it. Sessions may gather supporting evidence. Tentative ideas
 are recorded without treating them as execution instructions. Substantial frontend/UI changes
 require the owner's approval of the reviewable result before deployment. Strategy
 and direction questions are settled with the owner in your own conversation and

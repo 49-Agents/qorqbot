@@ -10,18 +10,13 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [attention-board](messages/attention-board.md) | attention prompt | conditional |
 | [attention-board-transition](messages/attention-board-transition.md) | agents/attention.py | conditional |
 | [attention-candidates](messages/attention-candidates.md) | attention prompt | conditional |
-| [attention-continue](messages/attention-continue.md) | attention prompt | conditional |
 | [attention-data](messages/attention-data.md) | attention prompt | conditional |
-| [attention-detach](messages/attention-detach.md) | attention prompt | conditional |
 | [attention-empty](messages/attention-empty.md) | attention prompt | conditional |
-| [attention-focus](messages/attention-focus.md) | attention prompt | conditional |
-| [attention-focus-transition](messages/attention-focus-transition.md) | agents/attention.py | conditional |
 | [attention-more](messages/attention-more.md) | attention prompt | conditional |
 | [attention-next-actor](messages/attention-next-actor.md) | agents/attention.py | conditional |
 | [attention-unavailable](messages/attention-unavailable.md) | attention prompt | conditional |
 | [attention-handover](messages/attention-handover.md) | attention prompt | conditional |
 | [attention-oversight](messages/attention-oversight.md) | attention prompt | conditional |
-| [attention-focus-held](messages/attention-focus-held.md) | attention prompt | conditional |
 | [attention-team-available](messages/attention-team-available.md) | attention prompt | conditional |
 | [attention-team-blocked](messages/attention-team-blocked.md) | attention prompt | conditional |
 | [attention-team-stalled](messages/attention-team-stalled.md) | attention prompt | conditional |
@@ -98,7 +93,6 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [workspace-team-delegation](messages/workspace-team-delegation.md) | trusted workspace preparation | conditional |
 | [workspace-team-unavailable](messages/workspace-team-unavailable.md) | trusted workspace preparation | conditional |
 | [workspace-worker-browser](messages/workspace-worker-browser.md) | trusted workspace preparation | conditional |
-| [workspace-worker-delegation](messages/workspace-worker-delegation.md) | trusted workspace preparation | conditional |
 | [workspace-worker-queue](messages/workspace-worker-queue.md) | trusted workspace preparation | conditional |
 | [workspace-worker-unavailable](messages/workspace-worker-unavailable.md) | trusted workspace preparation | conditional |
 | [connection-unavailable](messages/connection-unavailable.md) | native MCP connection recovery | conditional |

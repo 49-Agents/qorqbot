@@ -124,9 +124,12 @@ def filter_read(action, result, rules) -> dict:
     if action == "chats" and isinstance(result.get("chats"), _list):
         return {**result, "chats": [chat for chat in result["chats"]
                                     if not (isinstance(chat, dict) and chat.get("id") in hidden)]}
-    if action == "messages" and isinstance(result.get("messages"), _list):
-        return {**result, "messages": [message for message in result["messages"]
-                                       if not (isinstance(message, dict) and message.get("chat_id") in silent)]}
+    if action in ("messages", "sent") and isinstance(result.get("messages"), _list):
+        return {**result, "messages": [
+            {**message, "copies": [copy for copy in message["copies"] if copy.get("chat_id") not in silent]}
+            if isinstance(message, dict) and isinstance(message.get("copies"), _list) else message
+            for message in result["messages"]
+            if not (isinstance(message, dict) and message.get("chat_id") in silent)]}
     if action == "changes" and isinstance(result.get("changes"), _list):
         return {**result, "changes": [change for change in result["changes"]
                                       if not (isinstance(change, dict) and isinstance(change.get("message"), dict)

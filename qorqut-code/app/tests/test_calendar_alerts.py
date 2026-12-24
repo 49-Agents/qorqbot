@@ -197,7 +197,22 @@ class CalendarAlertTests(unittest.TestCase):
         self.calendar.events = [self.event("call", 40, title="Call with Nora")]
         self.run_pass()
         self.assertTrue(all(r["text"].startswith(("In 15 min: Call with Nora at ", "In 5 min: Call with Nora at "))
-                            for r in self.reminders()))
+                            for r in self.reminders() if r["state"] == "scheduled"))
+        self.assertEqual(sum(r["state"] == "scheduled" for r in self.reminders()), 2)
+
+    def test_one_event_seen_through_two_connections_makes_one_reminder_per_lead(self):
+        # A Google calendar read directly and again through Fastmail: different ids, same start and title.
+        start = self.now + timedelta(minutes=40)
+        self.calendar.events = [
+            self.event("b2c3d4e5", timing.stamp(start), title="Call with Omar"),
+            self.event("https://caldav.example/0a1b/1234567i-b2c3d4e5@google.com.ics",
+                       start.astimezone(timezone(timedelta(hours=1))).isoformat(), title="Call  with Omar")]
+        self.run_pass()
+        self.assertEqual([r["text"].split(" at ")[0] for r in self.reminders()],
+                         ["In 15 min: Call with Omar", "In 5 min: Call with Omar"])
+        self.calendar.events = self.calendar.events[1:]     # one copy is gone: the other still holds the reminders
+        self.run_pass()
+        self.assertEqual({r["state"] for r in self.reminders()}, {"scheduled"})
 
     def test_an_alert_falling_between_two_clock_readings_is_made_and_the_pass_is_kept(self):
         """The pass reads the clock once; the service used to read it again for its future check, so an alert in between was
@@ -244,7 +259,7 @@ class CalendarAlertTests(unittest.TestCase):
         self.run_pass()
         self.assertTrue(any("Bad" in r["text"] for r in self.reminders()), "the next pass makes it")
 
-    def test_a_paused_alert_is_still_cancelled_renamed_and_tracked(self):
+    def test_a_paused_alert_is_still_cancelled_and_tracked(self):
         self.calendar.events = [self.event("call", 40)]
         self.run_pass()
         first = {r["id"] for r in self.reminders()}
@@ -253,12 +268,15 @@ class CalendarAlertTests(unittest.TestCase):
         self.assertEqual({r["state"] for r in self.reminders()}, {"paused"})
         self.calendar.events = [self.event("call", 40, title="Call with Nora")]
         self.run_pass()
-        self.assertTrue(all(r["text"].startswith(("In 15 min: Call with Nora", "In 5 min: Call with Nora")) for r in self.reminders()))
+        rows = {r["id"]: r for r in self.reminders()}
+        self.assertEqual({rows[i]["state"] for i in first}, {"cancelled"}, "the paused alerts of the renamed event were cancelled")
+        renamed = {i for i, r in rows.items() if i not in first}
+        self.assertTrue(all(rows[i]["text"].startswith(("In 15 min: Call with Nora", "In 5 min: Call with Nora")) for i in renamed))
         self.calendar.events = [self.event("call", 70, title="Call with Nora")]
         self.run_pass()
         rows = {r["id"]: r for r in self.reminders()}
-        self.assertEqual({rows[i]["state"] for i in first}, {"cancelled"}, "the paused alerts of the moved event were cancelled")
-        self.assertEqual(len([r for i, r in rows.items() if i not in first and r["state"] == "scheduled"]), 2)
+        self.assertEqual({rows[i]["state"] for i in renamed}, {"cancelled"}, "the alerts of the moved event were cancelled")
+        self.assertEqual(len([r for i, r in rows.items() if i not in first | renamed and r["state"] == "scheduled"]), 2)
 
     def test_a_claimed_alert_wakes_the_publisher_once_after_the_engine_commits(self):
         woken = []

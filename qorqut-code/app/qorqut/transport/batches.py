@@ -10,7 +10,14 @@ START_BUDGET_SECONDS = 30
 logger = logging.getLogger(__name__)
 
 
-def validate_entries(arguments):
+def is_task_get(registry, name):
+    try:
+        return registry.get(name).name == "tasks_get"
+    except DomainError:
+        return False
+
+
+def validate_entries(arguments, registry):
     # The registry validates the entire envelope's schema before this check.
     entries = arguments["operations"]
     if len({entry["id"] for entry in entries}) != len(entries):
@@ -22,7 +29,15 @@ def validate_entries(arguments):
         raise DomainError("validation_error", "response_detail=text is not available inside a batch; use compact or full")
 
 
-async def execute(arguments, *, invoke, authorize, clock=None):
+    if arguments.get("result_detail") == "receipts":
+        for entry in entries:
+            name = entry["operation"]
+            if is_task_get(registry, name):
+                if entry["arguments"].get("timeline_detail") == "normal":
+                    raise DomainError("validation_error", "Use result_detail=full to read Task timelines in a batch")
+
+
+async def execute(arguments, *, invoke, authorize, registry=None, clock=None):
     clock = clock or time.monotonic
     started, results, attempted = clock(), [], 0
     stopped_after, stop_reason = None, None
@@ -47,7 +62,13 @@ async def execute(arguments, *, invoke, authorize, clock=None):
             results.append({**row, "state": "not_executed", "reason": stop_reason})
             continue
         try:
-            result = await invoke(entry["operation"], entry["arguments"], actor)
+            child_arguments = entry["arguments"]
+            receipts = arguments.get("result_detail") == "receipts"
+            if (receipts and registry is not None and is_task_get(registry, entry["operation"])
+                    and "timeline_detail" not in child_arguments):
+                child_arguments = {**child_arguments, "timeline_detail": "omit"}
+            result = await (invoke(entry["operation"], child_arguments, actor, deliver_context=False)
+                            if receipts else invoke(entry["operation"], child_arguments, actor))
         except Exception:
             # Keep prior receipts even if dispatch unexpectedly fails. The current
             # effect may be unknown: never retry it with a fresh idempotency key.
@@ -57,6 +78,9 @@ async def execute(arguments, *, invoke, authorize, clock=None):
                 "Dispatch failed; the operation may have applied. Verify its effect before retrying with the same write key.",
                 details={"effect_uncertain": True}), request_id=request_id).to_dict()
             stop_reason, stopped_after = "dispatch_failed", entry["id"]
+        if (arguments.get("result_detail") == "receipts" and registry is not None
+                and is_task_get(registry, entry["operation"]) and result.get("status") == "ok"):
+            row["timeline_omitted"] = True
         attempted += 1
         results.append({**row, "state": "returned", "result": result})
         if result["status"] != "ok" and arguments.get("on_non_ok", "stop") == "stop":

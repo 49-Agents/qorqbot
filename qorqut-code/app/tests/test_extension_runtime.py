@@ -279,8 +279,7 @@ class ExtensionRuntimeTest(RuntimeCase):
         later = self.start(before)
         self.assertIsNone(later.extension_restarts._held)
         self.assertEqual(held, [False])
-        self.assertEqual(restarted, [(ordubashy, extension_restart.NOTICE.format(
-            changes="The extension network was removed."))])
+        self.assertEqual(restarted, [(ordubashy, None)])
         self.assertEqual([item["id"] for item in plain(self.invoke(later, "extensions_list", {}).data)["extensions"]],
                          ["treg"])
         with later.database.read() as uow:

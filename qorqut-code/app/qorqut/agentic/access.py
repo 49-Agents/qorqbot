@@ -105,4 +105,4 @@ class AgenticAccess:
                 "selection": selection, "root": str(layer.root), "state": str(layer.state),
                 "instance_id": layer.instance_id, "can_manage": can_manage,
                 "profile_revision": profile.revision, "registration_id": registration["id"],
-                "attention_required": profile.agent_id == configured_ordubashy(uow)}
+                "operation_id_required": profile.agent_id == configured_ordubashy(uow)}

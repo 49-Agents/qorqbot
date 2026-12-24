@@ -1130,6 +1130,11 @@ class AgentConfigResolver:
         first = management.first_conversation(principal) if management else ''
         if first:
             result["first_conversation"] = first
+        if event == "resume":
+            from qorqut.native_chat.compaction import resume_cut_note
+            note = resume_cut_note(self.database, principal.id, session_id)
+            if note:
+                result["resume_cut_note"] = note
         return result
 
     def record_delivery(self, principal: Principal, *, registration_id: str, session_id: str,

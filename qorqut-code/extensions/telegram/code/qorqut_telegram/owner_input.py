@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 
 from qorqut_operations.contracts import DomainError
 from qorqut.agents.global_scope import active_global
 from qorqut.managed_runtime import mode
+from qorqut.native_chat import store as native_store
 from qorqut.native_chat.contracts import (InputRequest, NativeChatError, RESULT_DEFERRED, STATE_FAILED, STATE_SUBMITTED,
                                             STATE_UNCERTAIN, TYPE_TELEGRAM)
 from . import store
@@ -69,6 +71,7 @@ MANAGED_CODES = frozenset({"host_timeout", "host_connection_lost", "driver_unava
 # What the shared arbiter reports for an input it did not type, in this worker's stable status codes. ``session_closed`` is
 # a managed agent whose session is not open; ``terminal_offline`` (only the terminal adapter says it) an agent with no running terminal.
 DEFERRALS = {"terminal_offline": "terminal_absent", "unsupported_target": "terminal_unsupported", "session_closed": "session_closed"}
+PREFACE_MARKER = "telegram_preface_v1"
 PREFACE = ("Qorqut owner message via Telegram (correlation {correlation}). The same message is in your inbox; handle it "
            "once. It is owner input for this request, not blanket authorization.")
 SIGNOFF_PREFACE = ("Qorqut owner reply via Telegram on your Signoff \"{title}\" (note {correlation}). The same reply is saved on "
@@ -154,6 +157,11 @@ class OwnerInputs:
             if arbiter is None:
                 self._defer(row, "terminal_unavailable" if self.terminal() else "session_unavailable", now)
                 return
+            if row["purpose"] == "owner_message" and not row["sensitive"]:
+                decided, ack_event = self._ensure_preface_decision(row, body)
+                if not decided:
+                    return
+                text = self._format_owner_message(row["correlation_id"], body, ack_event)
 
             def checkpoint():
                 # The wait can be long: authority is checked again in the very transaction that commits the intent,
@@ -206,7 +214,7 @@ class OwnerInputs:
         elif outcome.status == "failed" or outcome.reason == "terminal_unsupported":  # the legacy code of an unreachable target
             self._settle(row, "failed", outcome.reason)
         else:
-            self._defer(row, outcome.reason, now)
+            self._defer(row, outcome.reason, now, allow_submitting=entered["done"])
 
     @staticmethod
     def _outcome(result, terminal=False):
@@ -257,6 +265,138 @@ class OwnerInputs:
             raise Final("failed", "target_changed")
         return profile
 
+    @staticmethod
+    def _validated_event_id(value):
+        if value is None or isinstance(value, bool):
+            return None
+        event = str(value)
+        if (not event.isascii() or not event.isdecimal() or len(event) > 19
+                or str(int(event)) != event or int(event) > 9223372036854775807):
+            return None
+        return event
+
+    @staticmethod
+    def _format_owner_message(correlation_id, body, ack_event=None):
+        """Deterministic plain or annotated owner wrapper; preserves exact bytes of correlation, notice and body."""
+        text = PREFACE.format(correlation=correlation_id)
+        if ack_event is not None:
+            text += (" Inbox event " + str(ack_event) + " for this exact message was acknowledged, but that "
+                     "does not prove the request was completed. Check the canonical message and current evidence before "
+                     "repeating any action; handle anything still outstanding.")
+        return text + "\n\n" + body
+
+    @staticmethod
+    def _decode_receipt_json(receipt):
+        if isinstance(receipt, str):
+            try:
+                receipt = json.loads(receipt)
+            except ValueError:
+                return None
+        return receipt if isinstance(receipt, dict) else None
+
+    @classmethod
+    def _has_preface_marker(cls, receipt):
+        parsed = cls._decode_receipt_json(receipt)
+        return parsed is not None and PREFACE_MARKER in parsed
+
+    @classmethod
+    def _read_preface_decision(cls, row):
+        """Return ``(True, ack_event)`` when a pending wrapper decision is stored, else ``(False, None)``."""
+        parsed = cls._decode_receipt_json(row.get("receipt_json"))
+        if parsed is None or PREFACE_MARKER not in parsed:
+            return False, None
+        inner = parsed[PREFACE_MARKER]
+        if not isinstance(inner, dict) or "ack_event" not in inner:
+            return False, None
+        ack_event = inner["ack_event"]
+        if ack_event is None:
+            return True, None
+        if isinstance(ack_event, str) and cls._validated_event_id(ack_event) == ack_event:
+            return True, ack_event
+        return False, None
+
+    @classmethod
+    def _inbox_acknowledged(cls, uow, row):
+        """Whether this exact non-secret owner message was acknowledged by its intended agent.
+
+        Acknowledgement is not proof of completion. Signoff replies may carry independent pending
+        owner instructions, and secret input has only a redacted inbox copy; neither is annotated.
+        """
+        event = cls._validated_event_id(row.get("inbox_event_id"))
+        if row["purpose"] != "owner_message" or row["sensitive"] or event is None:
+            return False
+        try:
+            return uow.connection.execute(
+                "SELECT 1 FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id "
+                "JOIN agent_messages m ON m.event_id=e.id AND m.id=e.source_id "
+                "WHERE d.agent_id=? AND d.event_id=? AND d.acknowledged_at IS NOT NULL "
+                "AND e.project_id IS NULL AND e.source_type='agent_messages' AND e.event_type='direct_message' "
+                "AND e.actor_id=? AND m.id=? AND m.sender_id=? AND m.recipient_id=? "
+                "AND m.current_sender_id=? AND m.current_recipient_id=? LIMIT 1",
+                (row["agent_id"], int(event), row["owner_principal_id"], row["correlation_id"],
+                 row["owner_principal_id"], row["agent_id"], row["owner_principal_id"], row["agent_id"])
+            ).fetchone() is not None
+        except sqlite3.Error:
+            # Annotation is optional: an unavailable inbox join must never prevent delivery.
+            LOGGER.warning("Inbox acknowledgement lookup failed; delivering without annotation", exc_info=True)
+            return False
+
+    def _decide_preface(self, uow, row, body):
+        """Choose the immutable wrapper decision from any prior native attempt first, else live inbox state."""
+        source_key = "telegram:" + row["id"]
+        prior = native_store.input_by_key(uow.connection, row["agent_id"], source_key)
+        event = self._validated_event_id(row.get("inbox_event_id"))
+        if prior is not None:
+            if prior.get("input_type") != TYPE_TELEGRAM or prior.get("sensitive"):
+                raise NativeChatError("idempotency_conflict", "This source key was already used for a different input")
+            plain_text = self._format_owner_message(row["correlation_id"], body, None)
+            annotated_text = self._format_owner_message(row["correlation_id"], body, event) if event is not None else None
+            prior_body = prior.get("body")
+            if isinstance(prior_body, str):
+                if prior_body == plain_text:
+                    return None
+                if annotated_text is not None and prior_body == annotated_text:
+                    return event
+                raise NativeChatError("idempotency_conflict", "This source key was already used for a different input")
+            plain_hash = native_store.request_hash(
+                InputRequest(row["agent_id"], TYPE_TELEGRAM, source_key, plain_text, sensitive=False,
+                             metadata={"purpose": row["purpose"]}))
+            if prior.get("request_hash") == plain_hash:
+                return None
+            if annotated_text is not None:
+                annotated_hash = native_store.request_hash(
+                    InputRequest(row["agent_id"], TYPE_TELEGRAM, source_key, annotated_text, sensitive=False,
+                                 metadata={"purpose": row["purpose"]}))
+                if prior.get("request_hash") == annotated_hash:
+                    return event
+            raise NativeChatError("idempotency_conflict", "This source key was already used for a different input")
+        return event if (event is not None and self._inbox_acknowledged(uow, row)) else None
+
+    def _ensure_preface_decision(self, row, body):
+        """Load or atomically persist the wrapper decision for a queued nonsensitive owner message."""
+        for attempt_no in range(2):
+            try:
+                with self.bridge.write("input.preface") as uow:
+                    current = uow.repository("telegram_owner_inputs").get(row["id"])
+                    if current is None or current["state"] != "queued":
+                        return False, None
+                    decided, ack_event = self._read_preface_decision(current)
+                    if decided:
+                        return True, ack_event
+                    if current.get("receipt_json") is not None:
+                        raise DomainError("revision_conflict", "The owner input already carries receipt evidence")
+                    ack_event = self._decide_preface(uow, current, body)
+                    uow.repository("telegram_owner_inputs").update(
+                        current["id"],
+                        {"receipt_json": {PREFACE_MARKER: {"ack_event": ack_event}}},
+                        expected_revision=current["revision"],
+                    )
+                    return True, ack_event
+            except DomainError as exc:
+                if exc.code == "revision_conflict" and attempt_no == 0:
+                    continue
+                raise
+
     def _load(self, row, now):
         """The exact text to type and the target's profile row, or ``Final``. Authority is rechecked here."""
         bridge = self.bridge
@@ -269,10 +409,16 @@ class OwnerInputs:
                     "WHERE n.id=? AND s.id=?", (row["correlation_id"], row["signoff_id"])).fetchone()
             else:
                 canonical = uow.connection.execute("SELECT body FROM agent_messages WHERE id=?", (row["correlation_id"],)).fetchone()
+            ack_event = None
+            if row["purpose"] == "owner_message" and not row["sensitive"]:
+                decided, ack_event = self._read_preface_decision(row)
+                if not decided:
+                    ack_event = (self._validated_event_id(row.get("inbox_event_id"))
+                                 if self._inbox_acknowledged(uow, row) else None)
         if message is None or canonical is None:
             raise Final("failed", "message_missing")
         if row["purpose"] == "owner_message":
-            text = PREFACE.format(correlation=row["correlation_id"]) + "\n\n" + canonical["body"]
+            text = self._format_owner_message(row["correlation_id"], canonical["body"], None if row["sensitive"] else ack_event)
         else:
             title = " ".join(str(json.loads(canonical["preview_json"]).get("title", "")).split())[:120].replace('"', "'")
             text = SIGNOFF_PREFACE.format(title=title, correlation=row["correlation_id"]) + "\n\n" + canonical["body"]
@@ -285,13 +431,14 @@ class OwnerInputs:
 
     # ----- outcomes -------------------------------------------------------------------------------------------
 
-    def _defer(self, row, reason, now):
+    def _defer(self, row, reason, now, *, allow_submitting=False):
         """Nothing was delivered: stay queued with the reason, retry later and tell the owner once per queue episode."""
         bridge = self.bridge
         delay = min(30.0, 2.0 * 2 ** min(row["attempts"], 5)) * (0.5 + bridge.rng.random() * 0.5)
+        allowed = ("queued", "submitting") if allow_submitting else ("queued",)
         with bridge.write("input.defer") as uow:
             current = uow.repository("telegram_owner_inputs").get(row["id"])
-            if current is None or current["state"] not in ("queued", "submitting"):
+            if current is None or current["state"] not in allowed:
                 return
             changes = {"state": "queued", "deferral_reason": reason, "next_attempt_at": store.plus(now, delay)}
             if current["state"] == "queued":
@@ -352,6 +499,8 @@ class OwnerInputs:
                 changes["submitted_at"] = now
             if receipt is not None:
                 changes["receipt_json"] = receipt
+            elif self._has_preface_marker(current.get("receipt_json")):
+                changes["receipt_json"] = None
             uow.repository("telegram_owner_inputs").update(row["id"], changes, expected_revision=current["revision"])
             self._after(uow, {**current, **changes}, now)
         if row["spool_id"]:
@@ -382,16 +531,13 @@ class OwnerInputs:
         }
         notice(bridge, uow, message, texts[row["state"]], f"input:{row['id']}:{row['state']}")
 
-    @staticmethod
-    def _managed(row):
+    @classmethod
+    def _managed(cls, row):
         """Whether a settled input went to a session: its receipt names the ``managed`` transport, or its code is one only a
         session reports. Asked only in Terminals mode, where an older managed input may still settle."""
-        receipt = row.get("receipt_json")
-        if isinstance(receipt, str):
-            try:
-                receipt = json.loads(receipt)
-            except ValueError:
-                receipt = None
+        receipt = cls._decode_receipt_json(row.get("receipt_json"))
+        if receipt is not None and PREFACE_MARKER in receipt:
+            receipt = None
         return ((isinstance(receipt, dict) and receipt.get("transport") == "managed")
                 or row.get("error_code") in MANAGED_CODES | MANAGED_REASONS)
 
@@ -414,6 +560,8 @@ class OwnerInputs:
             for row in expired:
                 current = uow.repository("telegram_owner_inputs").get(row["id"])
                 changes = {"state": "expired", "error_code": "expired", "deferral_reason": None, "next_attempt_at": None}
+                if self._has_preface_marker(current.get("receipt_json")):
+                    changes["receipt_json"] = None
                 uow.repository("telegram_owner_inputs").update(row["id"], changes, expected_revision=current["revision"])
                 self._after(uow, {**current, **changes}, now)
                 if row["spool_id"]:

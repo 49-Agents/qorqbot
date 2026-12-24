@@ -125,7 +125,7 @@ WATCHER_HANDLER_REFUSED = frozenset({
     "tasks_move_targets", "tasks_move_to_project_preview", "tables_move_to_project_preview",
     "notes_move_to_project_preview", "owner_conversation_get", "tasks_records_list",
     # The configured Ordubashy only.
-    "settings_get", "tasks_overview", "journal_entries_list", "journal_entry_get", "attention_workflow_context",
+    "settings_get", "tasks_overview", "journal_entries_list", "journal_entry_get",
     # The Todo board of Ordubashy.
     "attention_get", "todo_get",
     # The owner, Ordubashy and the Learning Applier only.
@@ -505,7 +505,7 @@ def _sessions(name, defaults, overrides, registry, *, role_id, scope, resolve):
     if role_id == SESSION_ROLE:
         if name in SESSION_MESSAGE_OPERATIONS:
             return PolicyDecision('deny', 'sessions_restricted', {'refusal': SESSION_MESSAGE_REFUSAL})
-        if (name.startswith(('signoffs_', 'focus_', 'telegram_', 'agents_', 'todo_', 'schedules_message_', 'attention_focus_',
+        if (name.startswith(('signoffs_', 'focus_', 'telegram_', 'agents_', 'todo_', 'schedules_message_',
                                   'broadcast'))
                 or name in {'inbox_subscribe', 'inbox_unsubscribe', 'tasks_complete', 'owner_conversation_send', 'owner_action_propose', 'management_route',
                             'management_message_send', spend_approval.OPERATION}):

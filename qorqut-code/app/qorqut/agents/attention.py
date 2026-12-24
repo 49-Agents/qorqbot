@@ -3,8 +3,7 @@
 A board is not a second record of who does what. The Task says that: its recorded workers. A board entry exists for
 each recorded worker that keeps a board, for as long as the Task is open and not archived, and it is written by
 ``follow_task`` in the same transaction as the Task write that changed the workers or the state. Adding a Task to a
-board records the board's agent as a worker of the Task; removing it takes the agent off the Task. Focus is a pointer
-to one of the board's Tasks, and focusing on an open, waiting or blocked Task marks it working.
+board records the board's agent as a worker of the Task; removing it takes the agent off the Task.
 """
 
 
@@ -22,7 +21,6 @@ from qorqut_operations.tasks.workers import People, project_workers
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
 ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
-REF = schema({'type': ID, 'id': ID, 'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
 TASK = schema({'type': {'const': 'task'}, 'id': ID, 'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
 REV = {'type': 'integer', 'minimum': 0}
 OPEN_WORK_LIMIT = 50
@@ -34,7 +32,7 @@ OPEN_WORK = ("SELECT t.project_id,t.id,t.title,t.status,t.created_at,t.updated_a
              "AND NOT EXISTS (SELECT 1 FROM projects b WHERE b.id=t.project_id AND b.archived_at IS NOT NULL) "
              "AND NOT EXISTS (SELECT 1 FROM crm_entries e WHERE e.record_task_id=t.id AND e.record_project_id IS t.project_id "
              "AND e.removed=0) ORDER BY t.updated_at, t.id")
-CLOCK_FIELDS = frozenset({'board_mode', 'board_due_at', 'focus_due_at', 'last_agent_activity_at', 'last_owner_message_at', 'reminder_sequence'})
+CLOCK_FIELDS = frozenset({'board_mode', 'board_due_at', 'last_agent_activity_at', 'last_owner_message_at', 'reminder_sequence'})
 # ``project_archived``: a Task in an archived project is retained but is not current work, so it is left out like
 # any other Task the agent can no longer read instead of failing the whole read.
 UNREADABLE = frozenset({'forbidden', 'policy_denied', 'invalid_policy', 'not_found', 'operation_unavailable',
@@ -70,10 +68,6 @@ def on_boards(row):
     return row['status'] not in ('done', 'cancelled') and not row.get('archived')
 
 
-# An open Task in one of these states is not being worked: it waits on someone or something else.
-PAUSED = frozenset({'waiting', 'blocked', 'needs_input'})
-
-
 def task_recipients(uow, project_id, task, actor_id):
     """Current board membership is a routing reason, never a source grant."""
     rows = uow.connection.execute(
@@ -93,7 +87,7 @@ class Attention:
                       global_capability='read_global_context', resolve_namespace=lambda c, a: 'global')
         shared = {'scope': {'const': 'global'}, 'agent_id': ID}
         self.app.registry.register(OperationDescriptor('attention_get', schema({**shared,
-            'projection': {'enum': ['detail', 'summary', 'focus'],
+            'projection': {'enum': ['detail', 'summary'],
                 'description': instruction_text('attention-detail-includes-full-tasks-summary-returns-board-rows')},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'cursor': {'type': 'string', 'maxLength': 2000}}),
             **common, effect_kind='read', read=lambda c,a,o,u: self.read(c,a,u)))
@@ -101,27 +95,11 @@ class Attention:
             'attention_add': ({'task': TASK, 'expected_revision': REV}, ('task',)),
             'attention_remove': ({'membership_id': ID, 'expected_membership_revision': REV,
                 'owner_requested': {'type': 'boolean'}, 'rationale': {'type': 'string', 'maxLength': 4000}}, ('membership_id', 'expected_membership_revision')),
-            # Focus is a pointer to the Task; what is being done is the Task's own next_step. ``intent`` is still accepted.
-            'attention_focus_set': ({'focus': REF, 'task': TASK, 'intent': {'type': 'string', 'maxLength': 1000},
-                'expected_revision': REV}, ('focus', 'task')),
-            'attention_focus_clear': ({'expected_revision': REV}, ()),
-            'attention_workflow_update': ({'run_id': ID, 'expected_revision': REV,
-                'state': {'enum': ['blocked', 'ready', 'detached']}, 'blocker_key': ID,
-                'reason': {'type': 'string', 'maxLength': 2000}, 'resume_context': {'type': 'string', 'maxLength': 4000},
-                'related_refs': {'type': 'array', 'maxItems': 100, 'items': REF}}, ('run_id', 'expected_revision', 'state')),
         }
-        # A reference names its record by type and id; the record's project is found from the id.
-        references = {'attention_add': (Ref(('task',), kind='task'),),
-                      'attention_focus_set': (Ref(('focus',)), Ref(('task',), kind='task')),
-                      'attention_workflow_update': (Ref(('related_refs', '*')),)}
+        references = {'attention_add': (Ref(('task',), kind='task'),)}
         kinds = {**KINDS, 'signoff': reference_kind(self.app.signoffs)}
-        descriptions = {
-            'attention_focus_set': 'Point your todo_focus at the Task you are working on: pass the same Task reference as focus and task. An open, waiting or blocked Task is marked working in the same write; a Task that needs input cannot take a focus until its request is answered. expected_revision is optional: when given, the call is refused only if your own todo_focus changed since that revision.',
-            'attention_focus_clear': 'Clear your todo_focus. expected_revision is optional: when given, the call is refused only if your own todo_focus changed since that revision.',
-        }
         for name, (fields, required) in ops.items():
             self.app.registry.register(OperationDescriptor(name, schema({**shared, **fields}, required), **common,
-                description=descriptions.get(name, ''),
                 complete_references=References(*references[name], kinds=kinds) if name in references else None,
                 prepare=lambda c,a,o,u,op=name:self.prepare(op,c,a,u), apply=self.apply))
         # Same records and policy checks under the current product vocabulary.
@@ -179,14 +157,12 @@ class Attention:
         return task
 
     def state(self, uow, agent_id):
-        row = uow.connection.execute('SELECT * FROM agent_attention WHERE agent_id=?', (agent_id,)).fetchone()
-        data = dict(row) if row else {'agent_id': agent_id, 'revision': 0, 'focus_json': None, 'work_task_json': None,
-            'intent': '', 'focus_generation': 0, 'focus_started_at': None, 'last_agent_activity_at': None,
-            'last_owner_message_at': None, 'board_mode': 'empty', 'board_due_at': None, 'focus_due_at': None,
-            'reminder_sequence': 0, 'updated_at': None, 'focus_revision': 0, 'board_reminded_key': None}
-        for key in ('focus_json', 'work_task_json'):
-            if isinstance(data[key], str): data[key] = json.loads(data[key])
-        return data
+        row = uow.connection.execute('SELECT agent_id,revision,focus_generation,last_agent_activity_at,'
+            'last_owner_message_at,board_mode,board_due_at,reminder_sequence,updated_at,board_reminded_key '
+            'FROM agent_attention WHERE agent_id=?', (agent_id,)).fetchone()
+        return dict(row) if row else {'agent_id': agent_id, 'revision': 0, 'focus_generation': 0,
+            'last_agent_activity_at': None, 'last_owner_message_at': None, 'board_mode': 'empty',
+            'board_due_at': None, 'reminder_sequence': 0, 'updated_at': None, 'board_reminded_key': None}
 
     def ensure(self, uow, agent):
         uow.connection.execute('INSERT OR IGNORE INTO agent_attention(agent_id,updated_at) VALUES(?,?)', (agent, timestamp(self.clock)))
@@ -210,9 +186,9 @@ class Attention:
     def release_project(self, uow, project_id, actor_id):
         """Take an archived project's Tasks off every Todo board; returns how many entries were removed.
 
-        Runs inside the approved archive's own write. Each entry leaves the history record an ordinary removal does,
-        a workflow working on the Task is detached and a focus on it is cleared. No inbox event is sent, because an
-        archived project is not current work. The Tasks are retained; restoring the project does not re-add them."""
+        Runs inside the approved archive's own write. Each entry leaves the history record an ordinary removal does.
+        No inbox event is sent, because an archived project is not current work. The Tasks are retained; restoring the
+        project does not re-add them."""
         rows = uow.connection.execute('SELECT * FROM attention_memberships WHERE task_project_id=? ORDER BY agent_id,id',
                                       (project_id,)).fetchall()
         return self.release(uow, rows, actor_id, 'Project archived')
@@ -237,8 +213,6 @@ class Attention:
         else:
             removed = self.release(uow, [entry for entry in entries if entry['agent_id'] in had - held], actor_id,
                                    'No longer a recorded worker')
-        if on_boards(row) and row['status'] in PAUSED:
-            self.release_focus(uow, ref)
         present = {entry['agent_id'] for entry in entries if entry['task_created_at'] == row['created_at']}
         added = 0
         for agent in sorted(held - had - present):
@@ -246,18 +220,6 @@ class Attention:
                 self.enter(uow, agent, ref, row['created_at'], actor_id, timestamp(self.clock))
                 added += 1
         return {'added': added, 'removed': removed}
-
-    def release_focus(self, uow, ref):
-        """A Task written as waiting, blocked or needing input is not being worked, so a focus on it is cleared and the
-        dashboard stops showing the agent as on it. Only a plain Task focus is cleared: a workflow focus keeps its own
-        pause and detach rules."""
-        agents = [row[0] for row in uow.connection.execute(
-            "SELECT agent_id FROM agent_attention WHERE json_extract(work_task_json,'$.id')=? "
-            "AND json_extract(work_task_json,'$.project_id') IS ? ORDER BY agent_id", (ref['id'], ref['project_id']))]
-        for agent in agents:
-            state = self.state(uow, agent)
-            if state['focus_json'] == state['work_task_json'] == ref:
-                self.clear_focus(uow, agent, 'task_paused')
 
     def enter(self, uow, agent, ref, created_at, actor_id, now):
         """Write one board entry with its history record; returns the entry id."""
@@ -280,14 +242,8 @@ class Attention:
         plan = descriptor.prepare(selected, arguments, InvocationOptions(expected_revision=revision), uow)
         return descriptor.apply(selected, plan, uow)['task']
 
-    def start_work(self, ctx, uow, ref):
-        """Focusing on an open, waiting or blocked Task marks it working in the same write."""
-        task = self.task(ctx, ref, uow, lifecycle_only=True)
-        if task['status'] in ('open', 'waiting', 'blocked'):
-            self.write_task(ctx, uow, ref, task['revision'], {'status': 'working'})
-
     def release(self, uow, rows, actor_id, rationale):
-        """Remove board entries as an ordinary removal does: history record, workflow detached, focus on the Task cleared."""
+        """Remove board entries as an ordinary removal does: write the matching history record."""
         now = timestamp(self.clock)
         for row in rows:
             agent = row['agent_id']
@@ -295,11 +251,6 @@ class Attention:
             self.membership_event(uow, agent, row['id'], ref, row['task_created_at'], actor_id, 'removed', now,
                                   rationale=rationale)
             uow.connection.execute('DELETE FROM attention_memberships WHERE id=?', (row['id'],))
-            uow.connection.execute("UPDATE attention_workflows SET detached_at=?,updated_at=?,revision=revision+1 "
-                "WHERE agent_id=? AND detached_at IS NULL AND json_extract(work_task_json,'$.id')=? "
-                "AND json_extract(work_task_json,'$.project_id') IS ?", (now, now, agent, ref['id'], ref['project_id']))
-            if self.state(uow, agent)['work_task_json'] == ref:
-                self.clear_focus(uow, agent, 'membership_removed')
             uow.connection.execute('UPDATE agent_attention SET revision=revision+1,updated_at=? WHERE agent_id=?', (now, agent))
         return len(rows)
 
@@ -307,46 +258,6 @@ class Attention:
         row = uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=? AND task_project_id IS ? AND task_id=?',
             (agent_id, task_ref['project_id'], task_ref['id'])).fetchone()
         return dict(row) if row else None
-
-    def authorized_task(self, uow, ctx, agent_id, task_ref):
-        ctx, current = self.context(ctx, {}, uow)
-        if current != agent_id: raise DomainError('forbidden', 'Attention board changed')
-        task = self.board_task(ctx, agent_id, task_ref, uow)
-        membership = self.task_membership(uow, agent_id, task_ref)
-        if not membership or membership['task_created_at'] != task['created_at']:
-            raise DomainError('not_found', 'Work item is not on Todo')
-        if task.get('archived'):
-            raise DomainError('validation_error', 'Todo requires an unarchived work item')
-        return {'task': task, 'membership': membership}
-
-    def set_focus(self, uow, ctx, agent_id, *, focus, task, intent, expected_focus_generation):
-        state = self.state(uow, agent_id)
-        if state['focus_generation'] != expected_focus_generation: return False
-        args = {'focus':focus, 'task':task, 'intent':intent, 'expected_revision':state['revision']}
-        ctx, current, state = self.validate('attention_focus_set', ctx, args, uow)
-        if current != agent_id: raise DomainError('forbidden', 'Attention board changed')
-        self._set_focus(uow, agent_id, state, args, timestamp(self.clock))
-        self.start_work(ctx, uow, task)
-        return True
-
-    def _set_focus(self, uow, agent, state, args, now):
-        changed = state['focus_json'] != args['focus'] or state['work_task_json'] != args['task']
-        intent = (args.get('intent') or '').strip()
-        if changed or state['intent'] != intent:
-            self.ensure(uow,agent)
-            if changed: self.cancel_reminders(uow,agent,now)
-            uow.connection.execute('UPDATE agent_attention SET focus_json=?,work_task_json=?,intent=?,focus_generation=focus_generation+?,focus_started_at=?,focus_due_at=?,board_due_at=NULL,updated_at=?,focus_revision=CASE WHEN ? THEN revision+1 ELSE focus_revision END,revision=revision+1 WHERE agent_id=?',
-                (json.dumps(args['focus']),json.dumps(args['task']),intent,int(changed),now if changed else state['focus_started_at'],None if changed else state['focus_due_at'],now,int(changed),agent))
-
-    def clear_focus(self, uow, agent_id, reason):
-        state = self.state(uow, agent_id)
-        if not state['focus_json']: return
-        now = timestamp(self.clock)
-        uow.connection.execute("UPDATE agent_attention SET focus_json=NULL,work_task_json=NULL,intent='',focus_generation=focus_generation+1,focus_started_at=NULL,focus_due_at=NULL,board_due_at=NULL,board_mode='empty',updated_at=?,focus_revision=revision+1,revision=revision+1 WHERE agent_id=?", (now, agent_id))
-        self.cancel_reminders(uow, agent_id, now, focus_only=True)
-
-    def cancel_reminders(self, uow, agent, now, *, focus_only=False):
-        uow.connection.execute("UPDATE attention_reminders SET state=CASE WHEN emission_started_at IS NOT NULL THEN 'uncertain' ELSE 'cancelled' END,updated_at=?,revision=revision+1 WHERE agent_id=? AND state IN ('pending','claimed')" + (" AND kind IN ('focus','workflow_detach')" if focus_only else ''), (now, agent))
 
     def task(self, ctx, ref, uow, *, lifecycle_only=False, notes=True):
         # Board callers use board_task to check both actor and target. A plain
@@ -364,15 +275,6 @@ class Attention:
                 raise DomainError('not_found', 'Task is unavailable')
             return task
         return descriptor.read(selected, args, InvocationOptions(), uow)['task']
-
-    def resolve(self, ctx, agent, ref, uow):
-        if ref['type'] == 'workflow':
-            row = uow.connection.execute('SELECT * FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent, ref['id'])).fetchone()
-            if ref['project_id'] is not None or not row or row['detached_at'] or row['paused']:
-                raise DomainError('not_found', 'Workflow association is unavailable')
-            self.task(ctx, json.loads(row['work_task_json']), uow, lifecycle_only=True)
-            return {**ref, 'label': row['workflow_name']}
-        return self.runtime.focus.resolve(ctx, ref, uow)
 
     def counted_tasks(self, uow, agent_id):
         # Timer checks run inside write transactions. Do not hydrate task threads,
@@ -451,82 +353,11 @@ class Attention:
             for operation in ('attention_get', 'inbox_list'):
                 if self.app.policy.resolve(ctx, self.app.registry.get(operation), (), uow).mode != 'allow': return False
             state = self.state(uow, agent_id)
-            if kind in ('board_normal', 'board_reassess'):
-                return not state['focus_json'] and self.board_mode(uow, agent_id) == kind.removeprefix('board_')
-            if kind not in ('focus','workflow_detach') or not state['focus_json'] or state['focus_generation'] != focus_generation: return False
-            if agent_id != configured_ordubashy(uow) and state['focus_json'] != state['work_task_json']: return False
-            work = self.authorized_task(uow, ctx, agent_id, state['work_task_json'])['task']
-            # A snoozed Task was deferred on purpose: its focus reminder waits for the snooze to end instead of
-            # waking the agent every few minutes to say it is still waiting.
-            if kind == 'focus' and (work.get('snoozed_until') or '') > timestamp(self.clock): return False
-            focus = state['focus_json']
-            self.resolve(self.board_context(ctx, agent_id, uow), agent_id, focus, uow)
-            if focus['type'] == 'workflow':
-                workflow = uow.connection.execute('SELECT consumer_id,paused,detached_at,blocked_since,blocker_key FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent_id,focus['id'])).fetchone()
-                if not workflow or workflow['consumer_id'] != consumer_id or workflow['paused'] or workflow['detached_at']: return False
-                if kind == 'workflow_detach': return bool(workflow['blocked_since'] and workflow['blocker_key'])
-            return kind == 'focus'
+            return (kind in ('board_normal', 'board_reassess')
+                    and state['focus_generation'] == focus_generation
+                    and self.board_mode(uow, agent_id) == kind.removeprefix('board_'))
         except DomainError:
             return False
-
-    def related_reminder(self, uow, agent_id, event):
-        """A genuine reminder occurrence while Focused: the current occurrence addressed to this agent passes when it is
-        explicitly time-critical or when its linked item is related to the work by the same structured matching as any other
-        event. Nothing is inferred from its text or due time, and nothing here changes focus, work or any task."""
-        from qorqut.reminders.delivery import current_payload
-        payload = current_payload(self.app, uow, event)
-        if payload is None or payload.get('recipient_id') != agent_id: return False
-        if not self.state(uow, agent_id)['focus_json'] or payload.get('time_critical') is True: return True
-        link = payload.get('linked_item')
-        if not isinstance(link, dict) or not link.get('type') or not link.get('id'): return False
-        return self.related_event(uow, agent_id, {'source_type': link['type'], 'source_id': link['id'], 'project_id': link.get('project_id')})
-
-    def related_event(self, uow, agent_id, event):
-        event = dict(event)
-        if event.get('source_type') == 'reminders': return self.related_reminder(uow, agent_id, event)
-        state = self.state(uow, agent_id)
-        if not state['focus_json']: return True
-        installation = uow.repository('installation').get('service')
-        owner = (installation or {}).get('owner_principal_id')
-        if event.get('actor_id') == owner and event.get('source_type') == 'owner_conversations': return True
-        # Every Signoff event and every operational-item thread message (the canonical note_added marker, possibly coalesced
-        # with field changes) passes whoever wrote it and whatever it concerns. The caller has already applied source
-        # authorization; field-only changes to other items still wait. Nothing here changes focus or any task.
-        if (event.get('source_type') == 'signoffs'
-                or 'note_added' in (event.get('event_type') or '').split(',')): return True
-        if event.get('source_type') == 'agent_messages':
-            message = uow.connection.execute('SELECT current_sender_id,current_recipient_id FROM agent_messages WHERE id=?', (event.get('source_id'),)).fetchone()
-            if message and message['current_recipient_id'] == agent_id and message['current_sender_id'] in (
-                    owner, configured_ordubashy(uow)): return True
-        refs = [state['focus_json'], state['work_task_json']]
-        focus = state['focus_json']
-        if focus['type'] == 'workflow':
-            row = uow.connection.execute('SELECT related_refs_json FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent_id,focus['id'])).fetchone()
-            if row: refs.extend(json.loads(row[0]))
-        source_map = {'tasks':'task', 'actions':'action', 'signoffs':'signoff', 'documents':'material', 'data_tables':'table'}
-        kind = source_map.get(event.get('source_type'), event.get('source_type'))
-        work = state['work_task_json']
-        if kind == 'task' and work and work['project_id'] == event.get('project_id'):
-            if uow.connection.execute("SELECT 1 FROM relationships WHERE project_id IS ? AND from_type='task' AND from_id=? AND role='blocked_by' AND to_type='task' AND to_id=?", (work['project_id'],work['id'],event.get('source_id'))).fetchone(): return True
-        return any(ref and ref['type'] == kind and ref['id'] == event.get('source_id') and ref['project_id'] == event.get('project_id') for ref in refs)
-
-    def workflow_summary(self, uow, agent, run_id):
-        """Narrow read-only projection of the exact focused run; never raw arguments, outputs or events."""
-        row = uow.connection.execute('SELECT workflow_name,blocked_since,blocker_reason,paused,detached_at FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent, run_id)).fetchone()
-        unavailable = {'unavailable': True, 'run_id': run_id}
-        layer = getattr(self.runtime, 'agentic_layer', None)
-        if row is None or layer is None: return unavailable
-        try:
-            run = layer.workflows.get(run_id)['run']
-            if run.get('run_id') != run_id or run.get('actor') != {'actor_id': agent, 'actor_kind': 'agent'}: return unavailable
-            steps = [{'id': str(step['id'])[:200], 'label': str(step['id'])[:200], 'status': str(step.get('state'))[:40]} for step in run['steps']]
-            current = next((step for step in steps if step['status'] == 'active'), None) or next((step for step in steps if step['status'] != 'completed'), None)
-            if current and run['state'] in ('running', 'paused', 'waiting_arguments'): current['current'] = True
-            blocked = bool(row['blocked_since']) and run['state'] not in ('completed', 'cancelled')
-            return {'run_id': run_id, 'name': row['workflow_name'], 'state': str(run['state'])[:40], 'paused': bool(row['paused']),
-                'detached': bool(row['detached_at']), 'steps': steps, 'blocked': blocked,
-                'blocker_reason': (row['blocker_reason'] or '')[:1000] if blocked else ''}
-        except Exception: return unavailable
 
     @staticmethod
     def task_summary(task, uow, people=None):
@@ -546,9 +377,7 @@ class Attention:
         state = self.state(uow, agent)
         projection = args.get('projection', 'detail')
         items = []
-        memberships = (() if projection == 'focus' else uow.connection.execute(
-            'SELECT * FROM attention_memberships WHERE agent_id=?', (agent,)))
-        for row in memberships:
+        for row in uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=?', (agent,)):
             ref = {'type':'task','id':row['task_id'],'project_id':row['task_project_id']}
             try:
                 # Ordering and membership checks need lifecycle fields, not
@@ -573,38 +402,15 @@ class Attention:
             # Within one state a Task keeps its place by date.
             return (rank, inverted, item['added_at'], item['membership_id'])
         selected, next_cursor = page(items, args, None, 'attention_get:'+agent, key=ordering, reverse=False)
-        # Existing callers retain full Tasks. The board opts into compact rows,
-        # and the workflow header opts into focus only instead of reading a board.
+        # Existing callers retain full Tasks. The board opts into compact rows.
         people = People(uow) if projection == 'summary' and selected else None
         for item in selected:
             item['task'] = (self.task_summary(item['task'], uow, people) if projection == 'summary'
                             else self.board_task(ctx, agent, item['task_ref'], uow, notes=notes))
-        focus = state['focus_json']
-        intent, task_ref, next_step = state['intent'], state['work_task_json'], ''
-        if focus:
-            try:
-                # What the agent is doing is the focused Task's own next step; the board keeps no second sentence.
-                focused = self.board_task(ctx, agent, task_ref, uow, lifecycle_only=True)
-                fields = focused.get('fields_json') or {}
-                fields = json.loads(fields) if isinstance(fields, str) else fields
-                next_step = (fields.get('$task') or {}).get('next_step', '')
-                if ctx.principal_kind != 'agent' or ctx.principal_id != agent:
-                    self.resolve(self.board_context(ctx, agent, uow), agent, focus, uow)
-                focus = self.resolve(ctx, agent, focus, uow)
-            except DomainError as error:
-                if error.code not in UNREADABLE: raise
-                focus, task_ref, intent, next_step = {'unavailable': True}, None, '', ''
         installation = uow.repository('installation').get('service')
-        workflow = None
-        if state['focus_json'] and state['focus_json'].get('type') == 'workflow' and not focus.get('unavailable'):
-            workflow = self.workflow_summary(uow, agent, state['focus_json']['id'])
         return {'agent_id':agent, 'owner_id':installation['owner_principal_id'], 'revision':state['revision'],
-            'attention':{'state':'focused' if state['focus_json'] else 'unfocused','focus':focus,'task':task_ref,'intent':intent,
-                'next_step':next_step,
-                'focus_generation':state['focus_generation'],'focus_started_at':state['focus_started_at'],'updated_at':state['updated_at'],
-                **({'workflow': workflow} if workflow else {})},
             'items':selected, 'next_cursor':next_cursor,
-            **(self.open_work(uow, agent) if projection != 'focus' and not args.get('cursor') and agent == configured_ordubashy(uow) else {})}
+            **(self.open_work(uow, agent) if not args.get('cursor') and agent == configured_ordubashy(uow) else {})}
 
     def open_work(self, uow, coordinator):
         """The open work the coordinator answers for and does not hold itself, read from the Tasks.
@@ -645,42 +451,14 @@ class Attention:
             self.alias_authorize(ctx, op, uow)
             op = op.replace('todo_', 'attention_', 1)
         state = self.state(uow, agent)
-        if 'expected_revision' in args:
-            if op in ('attention_focus_set', 'attention_focus_clear'):
-                if args['expected_revision'] < state['focus_revision']:
-                    raise DomainError('revision_conflict', 'Your todo_focus changed since you last read your Todo; reread it',
-                                      current_revision=state['revision'])
-            elif args['expected_revision'] != state['revision']:
-                raise DomainError('revision_conflict', 'Todo changed; reread it', current_revision=state['revision'])
-        if op in ('attention_focus_set', 'attention_workflow_update') and not (
-                ctx.principal_kind == 'agent' and ctx.principal_id == agent):
-            # A manager reads and curates membership; the native focus stays the board agent's own declaration. A manager
-            # may still clear it (attention_focus_clear): a worker that stopped must not keep a stale focus nobody can lift.
-            raise DomainError('forbidden', "A board's todo_focus is set by its own agent")
-        if op in ('attention_add','attention_focus_set'):
+        if 'expected_revision' in args and args['expected_revision'] != state['revision']:
+            raise DomainError('revision_conflict', 'Todo changed; reread it', current_revision=state['revision'])
+        if op == 'attention_add':
             task = self.board_task(ctx, agent, args['task'], uow, notes=False)
             if task.get('archived'):
                 raise DomainError('validation_error', 'Todo requires an unarchived work item')
-            if op == 'attention_add' and task.get('closed') and not self.task_membership(uow, agent, args['task']):
+            if task.get('closed') and not self.task_membership(uow, agent, args['task']):
                 raise DomainError('validation_error', 'A done or cancelled Task is not work to do; reopen it before adding it to Todo')
-            if op == 'attention_focus_set':
-                if agent != configured_ordubashy(uow) and args['focus'] != args['task']:
-                    raise DomainError('validation_error', 'A worker sets its todo_focus on its exact Todo Task; use the same Task reference for focus and task')
-                membership = self.task_membership(uow, agent, args['task'])
-                if not membership or membership['task_created_at'] != task['created_at']: raise DomainError('not_found', 'Work item is not on Todo')
-                if args['focus']['type'] == 'task' and task.get('status') == 'needs_input':
-                    requests = task['input_requests']
-                    waiting = ('a request you cannot read' if not requests or requests[0].get('unavailable')
-                               else f'"{requests[0]["title"]}"')
-                    if len(requests) > 1:
-                        waiting += f' and {len(requests) - 1} more'
-                    raise DomainError('validation_error', f"This Task needs input: it waits for the owner's answer on {waiting}. "
-                                      'It can be worked on again when that is answered.')
-                if not isinstance(args.get('intent', ''), str) or len(args.get('intent', '')) > 1000: raise DomainError('validation_error', 'Intent must contain at most 1000 characters')
-                self.resolve(self.board_context(ctx, agent, uow), agent, args['focus'], uow)
-                if args['focus']['type'] == 'workflow':
-                    association = uow.connection.execute('SELECT work_task_json FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent,args['focus']['id'])).fetchone()
-                    if json.loads(association[0]) != args['task']: raise DomainError('validation_error', 'Workflow belongs to another work Task')
         if op == 'attention_remove':
             row = uow.connection.execute('SELECT * FROM attention_memberships WHERE id=? AND agent_id=?', (args['membership_id'],agent)).fetchone()
             if not row: raise DomainError('not_found', 'Membership is unavailable')
@@ -691,12 +469,6 @@ class Attention:
             task = self.app.signoffs.sources.project_tasks(ctx, [task], uow)[0]
             if ctx.principal_kind == 'agent' and task['status'] in ('blocked','needs_input','done') and (args.get('owner_requested') is not True or not args.get('rationale','').strip()):
                 raise DomainError('forbidden', {'blocked':'Blocked','needs_input':'Needs input','done':'Done'}[task['status']] + ' removal requires an owner instruction and rationale (owner_requested: true)')
-        if op == 'attention_workflow_update':
-            row = uow.connection.execute('SELECT * FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent,args['run_id'])).fetchone()
-            if not row: raise DomainError('not_found', 'Workflow association is unavailable')
-            self.board_task(ctx, agent, json.loads(row['work_task_json']), uow)
-            if args['state'] == 'blocked' and (not args.get('blocker_key','').strip() or not args.get('reason','').strip()): raise DomainError('validation_error', 'Blocked requires a blocker key and reason')
-            for ref in args.get('related_refs', []): self.resolve(self.board_context(ctx, agent, uow), agent, ref, uow)
         return ctx, agent, state
 
     def task_update_hint(self, ctx, args, operation):
@@ -709,19 +481,13 @@ class Attention:
             return 'Waiting is for an external party. Otherwise, check state and Workers.'
         if status == 'needs_input':
             return 'Create an owner_only Signoff with source pointing to the Task, or link the existing approval with signoffs_source_link. Needs input is derived; reassess the work after the response.'
-        if status not in ('working', 'done'):
+        if status != 'working':
             return None
         with self.runtime.database.read() as uow:
             agent = ctx.principal_id
             if not enrolled_board(uow, agent):
                 return None
-            if status == 'working':
-                key = 'attention-board-transition'
-            else:
-                state = self.state(uow, agent)
-                ref = {'type': 'task', 'id': args.get('task_id'), 'project_id': ctx.project_id}
-                key = ('attention-focus-transition' if state['focus_json']
-                       and ref in (state['focus_json'], state['work_task_json']) else None)
+            key = 'attention-board-transition'
         return self.runtime.resolver.require_agentic_view().runtime_instructions().render(key) if key else None
 
     def mutation_hint(self, ctx, args, operation):
@@ -734,7 +500,7 @@ class Attention:
                 current, agent = self.context(ctx, args, uow)
                 task = self.board_task(current, agent, args['task'], uow, notes=False)
                 next_actor = not task.get('worker_ids')
-        elif operation != 'attention_focus_set':
+        else:
             return None
         instructions = self.runtime.resolver.require_agentic_view().runtime_instructions()
         hint = instructions.render('attention-board-transition')
@@ -770,39 +536,17 @@ class Attention:
             task = self.board_task(ctx,agent,ref,uow,lifecycle_only=True)
             self.membership_event(uow,agent,row['id'],ref,row['task_created_at'],ctx.principal_id,'removed',now,owner_requested=args.get('owner_requested',False),rationale=args.get('rationale',''))
             uow.connection.execute('DELETE FROM attention_memberships WHERE id=?',(row['id'],))
-            uow.connection.execute("UPDATE attention_workflows SET detached_at=?,updated_at=?,revision=revision+1 WHERE agent_id=? AND detached_at IS NULL AND json_extract(work_task_json,'$.id')=? AND json_extract(work_task_json,'$.project_id') IS ?", (now,now,agent,ref['id'],ref['project_id']))
-            if state['work_task_json'] == ref: self.clear_focus(uow,agent,'membership_removed')
             uow.connection.execute('UPDATE agent_attention SET revision=revision+1,updated_at=? WHERE agent_id=?',(now,agent))
             emit_event(uow,project_id=ref['project_id'],source_type='tasks',source_id=ref['id'],source_revision=task['revision'],actor_id=ctx.principal_id,event_type='attention_removed',summary='Removed from Attention board',required={agent})
             if agent in task_workers(task) and on_boards(task):
                 # Leaving the board is giving the work up: the agent stops being a recorded worker of the Task.
                 self.write_task(ctx, uow, ref, task['revision'], {'worker_ids': sorted(task_workers(task) - {agent})})
-        elif op == 'attention_focus_clear': self.clear_focus(uow,agent,'explicit')
-        elif op == 'attention_focus_set':
-            self._set_focus(uow,agent,state,args,now)
-            self.start_work(ctx,uow,args['task'])
-        elif op == 'attention_workflow_update':
-            row = uow.connection.execute('SELECT * FROM attention_workflows WHERE agent_id=? AND run_id=?',(agent,args['run_id'])).fetchone()
-            mode = args['state']; key = args.get('blocker_key','').strip()
-            since = (row['blocked_since'] if row['blocker_key'] == key and row['blocked_since'] else now) if mode == 'blocked' else None
-            uow.connection.execute('UPDATE attention_workflows SET blocked_since=?,blocker_key=?,blocker_reason=?,resume_context=?,related_refs_json=?,detached_at=?,updated_at=?,revision=revision+1 WHERE agent_id=? AND run_id=?',
-                (since,key if mode == 'blocked' else None,args.get('reason','').strip() if mode == 'blocked' else '',args.get('resume_context',row['resume_context']),json.dumps(args.get('related_refs',json.loads(row['related_refs_json']))),now if mode == 'detached' else row['detached_at'],now,agent,args['run_id']))
-            current_workflow = state['focus_json'] == {'type':'workflow','id':args['run_id'],'project_id':None}
-            episode_changed = row['blocked_since'] and (mode != 'blocked' or row['blocker_key'] != key)
-            if episode_changed:
-                uow.connection.execute("UPDATE attention_reminders SET state=CASE WHEN emission_started_at IS NOT NULL THEN 'uncertain' ELSE 'cancelled' END,updated_at=?,revision=revision+1 WHERE agent_id=? AND kind='workflow_detach' AND workflow_run_id=? AND blocked_since=? AND state IN ('pending','claimed')", (now,agent,args['run_id'],row['blocked_since']))
-            if mode == 'detached' and current_workflow: self.clear_focus(uow,agent,'workflow_detached')
-            else:
-                self.ensure(uow,agent)
-                uow.connection.execute('UPDATE agent_attention SET revision=revision+1,updated_at=? WHERE agent_id=?',(now,agent))
         if op == 'attention_add':
             return self.add_result(ctx,agent,args['task'],task,uow)
         if op == 'attention_remove':
             return {'agent_id': agent, 'membership_id': args['membership_id'],
                     'removed': True, 'revision': self.state(uow, agent)['revision']}
-        # A mutation receipt confirms focus and revision; it does not rebuild the board.
-        result = self.read(ctx,{'agent_id':agent,'projection':'focus'},uow)
-        return result
+        raise ValueError('Unknown Todo mutation')
 
 
 def register_attention(runtime):

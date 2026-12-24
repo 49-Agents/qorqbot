@@ -37,7 +37,6 @@ async function fixture({remembered='__qorqut_workspace_terminal__',link=null}={}
     window.testingModeReady=async()=>{};window.testingModeEnabled=()=>true;window.testingModeSubscribe=()=>()=>{};
     window.coreData=value=>value;window.acOccurred=action=>action.occurred?.date || 'Undated';
     window.actionReads=[];window.post=async(url,body)=>{if(url.endsWith('/global_progress_get'))return {series:Array.from({length:7},(_,i)=>({date:'2026-11-'+String(i+5).padStart(2,'0'),tasks_done:0})),timezone:'UTC'};actionReads.push({url,body});return {actions:[{action_id:body.performer+'-1',text:'Reviewed the plan',occurred:{date:'2026-11-10',precision:'day'}}]};};
-    window.agentFocusRead=async id=>({agent_id:id,attention:{state:'focused',focus:{label:'Review the launch plan'}}});
     window.agentNavPaint=()=>{};window.agentNavRefresh=()=>{};
     window.agTakeLinkedWorkspace=()=>null;window.agentWorkspaceTakeRequest=()=>null;window.agentWorkspaceRehydrate=()=>null;
     window.agentWorkspaceRequest=null;window.agentWorkspaceApplied=null;window._agpad=null;
@@ -66,6 +65,7 @@ browserTest('a saved selection of the retired workspace shell falls back to Ordu
     assert.equal(await page.locator('[data-global-agent="__qorqut_workspace_terminal__"]').count(),0);
     assert.deepEqual(await page.evaluate(()=>mounts),['ord']);
     assert.deepEqual(await page.evaluate(()=>toasts),[]);
+    assert.equal(await page.locator('[data-agent-focus]').count(),0);
     assert.equal(await page.locator('.global-agent-session').innerText(),'Chat with Ordubashy');
     assert.deepEqual(errors,[]);
   } finally { await browser.close(); }

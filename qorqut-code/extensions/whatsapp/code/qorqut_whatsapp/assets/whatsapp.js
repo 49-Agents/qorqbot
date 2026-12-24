@@ -14,6 +14,7 @@ function sgWhatsApp(preview) {
   const recipient = waKnownRecipient(f) || (id.endsWith('@g.us') ? 'Unnamed WhatsApp group' : 'Unnamed WhatsApp contact');
   return { ok: true, hiddenResources: ['whatsapp_account','jobs'], html: `<section class="sg-content sg-whatsapp" aria-label="Proposed WhatsApp message">`
     + sgField('To', `<strong class="sg-recipient-name">${esc(recipient)}</strong>`)
+    + sgField('Chat ID', `<code>${esc(id)}</code>`)
     + sgTextBlock(f.get('text'), 'WhatsApp message text').replace('class="sg-text"', 'class="sg-text" data-sg-edit-field="text"') + `</section>` };
 }
 // A file the owner may approve: the same recipient logic, then the file itself and the caption (the one editable field).
@@ -34,6 +35,7 @@ function sgWhatsAppFile(preview) {
     ? `<img class="sg-file-thumbnail" alt="" src="${esc(thumbnail)}">` : `<span class="sg-file-kind-label">${esc(kind)}</span>`;
   return { ok: true, hiddenResources: ['whatsapp_account','jobs'], html: `<section class="sg-content sg-whatsapp" aria-label="Proposed WhatsApp file">`
     + sgField('To', `<strong class="sg-recipient-name">${esc(recipient)}</strong>`)
+    + sgField('Chat ID', `<code>${esc(id)}</code>`)
     + `<div class="sg-file">${lead}<div class="sg-file-meta"><div class="sg-file-name">${esc(f.get('file_name'))}</div>`
     + `<div class="sg-file-kind">${esc(kind)}${size ? ' &middot; ' + esc(size) : ''}</div>`
     + `<div class="sg-file-sha">SHA-256 ${esc(typeof fileSha === 'string' ? fileSha.slice(0, 12) : '')}</div></div></div>`

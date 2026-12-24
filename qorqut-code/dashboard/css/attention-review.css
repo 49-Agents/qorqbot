@@ -105,6 +105,10 @@
 .agfocus-review-open .sg .sg-asks .sg-actions button{min-height:44px;height:44px;padding:0 22px;font-size:14px}
 .agfocus-review-open .sg .sg-asks .sg-actions .sg-approve{background:var(--accent);color:var(--accent-fg);border-color:var(--accent);font-weight:600}
 .agfocus-review-open .sg-focus.sg-single .sg-urgent:has(.sg-asks) > h2{display:none}
+/* A report to read: the back button already says "To read", so no group label, and a lighter title. */
+.agfocus-review-open .sg-focus.sg-single section:has(.sg-read) > h2{display:none}
+.agfocus-review-open:has(.sg-read) .agfocus-surface-title{font-weight:400}
+.agfocus-review-open .sg-focus.sg-single .sg-detail:has(.sg-read) > .sg-detail-footer{box-sizing:border-box;width:100%;max-width:720px;margin-left:auto;margin-right:auto}
 .agfocus-review-open .sg .sg-asks .sg-attention-meta .sg-notice{margin:0 0 6px;color:var(--warn);font-size:12px}
 /* Every queue symbol is full white, as bright as a request's open circle (an open Task's state). */
 .focus-signoff-chip .attention-signoff{color:var(--fg)}

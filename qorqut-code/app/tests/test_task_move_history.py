@@ -274,5 +274,33 @@ class TaskMoveHistoryTests(unittest.TestCase):
             self.assertEqual(tuple(row), (self.destination, '{"project_id": "kept"}'))
             self.assertIsNone(uow.connection.execute('PRAGMA foreign_key_check(outreach_handoffs)').fetchone())
 
+    def test_legacy_work_task_pointer_ignores_clock_updates_between_preview_and_apply(self):
+        import json
+        from qorqut.domains.tasks.relocation import HostRelocation
+        self.tasks.relocation.adapters = (*self.tasks.relocation.adapters, HostRelocation())
+        task_id = self.task('Legacy pointer only', status='open')
+        pointer = json.dumps({'type': 'task', 'id': task_id, 'project_id': self.source})
+        with self.db.transaction() as uow:
+            uow.repository('agent_profiles', project_id=None).insert(
+                dict(agent_id=self.agent, principal_id=self.agent, name='ordubashy', workspace='/tmp/ordubashy',
+                     status='active', profile_json={'status': 'active', 'role': {'id': 'ordubashy'},
+                                                    'scope': {'kind': 'ecosystem'}},
+                     created_at=STAMP, updated_at=STAMP))
+            uow.connection.execute(
+                'INSERT INTO agent_attention(agent_id,revision,work_task_json,last_agent_activity_at,updated_at) VALUES(?,1,?,?,?)',
+                (self.agent, pointer, BEFORE, BEFORE))
+        inspection = self.preview(task_id)
+        self.assertEqual(inspection.counts['attention_references'], 0)
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE agent_attention SET last_agent_activity_at=? WHERE agent_id=?', (AFTER, self.agent))
+        with self.db.transaction() as uow:
+            self.tasks.relocation.apply(replace(self.ctx, project_id=self.source), uow, self.source, self.destination, [task_id],
+                                        inspection.fingerprint(self.owner), move_id=str(uuid4()), at=STAMP)
+        with self.db.read() as uow:
+            self.assertIsNotNone(uow.repository('tasks', project_id=self.destination).get(task_id))
+            row = uow.connection.execute('SELECT revision, work_task_json FROM agent_attention WHERE agent_id=?',
+                                         (self.agent,)).fetchone()
+            self.assertEqual(tuple(row), (1, pointer))
+
 if __name__ == '__main__':
     unittest.main()

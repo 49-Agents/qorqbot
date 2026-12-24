@@ -78,7 +78,7 @@ PRODUCER_RECORDS = "records"
 PRODUCERS = frozenset({PRODUCER_TRANSCRIPT, PRODUCER_RECORDS})
 
 TRANSCRIPT_KINDS = frozenset({
-    "owner_message", "owner_interrupt", "assistant_text", "thinking", "tool_call", "agent_message_sent", "signoff_raised",
+    "owner_message", "owner_interrupt", "session_cut", "assistant_text", "thinking", "tool_call", "agent_message_sent", "signoff_raised",
     "email_read", "browser_action", "nudge", "bootstrap_recovery", "wake", "handoff_request", "session_start",
     "system_notice",
 })

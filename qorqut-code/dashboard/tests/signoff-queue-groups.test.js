@@ -9,9 +9,9 @@ const kinds={
   browser:(id,n)=>sig(id,{asks:'browser_action'},n), message:(id,n)=>sig(id,{operation_name:'telegram_send'},n),
   email:(id,n)=>sig(id,{operation_name:'email_send'},n), learning:(id,n)=>sig(id,{asks:'request',request_key:'agentic-delta-proposal:p:1'},n),
   read:(id,n)=>sig(id,{to_read:true},n), approval:(id,n)=>sig(id,{},n),
-  // A listed Signoff carries the input form, not a queue row's ``asks``: a question, and a brief (owner_brief.py brief_submit).
+  // A listed Signoff carries the input form, not a queue row's ``asks``: a question, or a historical brief_submit input request.
   question:(id,n)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question'}},n),
-  brief:(id,n)=>sig(id,{category:'input_request',operation_name:'brief_submit',input:{kind:'request'}},n)};
+  historicalBrief:(id,n)=>sig(id,{category:'input_request',operation_name:'brief_submit',input:{kind:'request'}},n)};
 function rig(list,extra={}){
   let rows=list;const posts=[],urls=[],opened=[],viewed=new Set(),state={handles:[]};
   const key=s=>`signoff:${s.id}:1:h${s.id}`;
@@ -51,31 +51,32 @@ function rig(list,extra={}){
 
 test('each grouped kind is one chip with its count (even one), in the fixed order; other kinds stay single', async()=>{
   const r=rig([kinds.read('r1',1),kinds.email('e1',2),kinds.question('q1',3),kinds.message('m1',4),kinds.message('m2',5),kinds.approval('a1',6),
-    kinds.learning('l1',7),kinds.browser('b1',8),kinds.browser('b2',9),kinds.browser('b3',10),kinds.brief('br1',11),kinds.brief('br2',12)]);
+    kinds.learning('l1',7),kinds.browser('b1',8),kinds.browser('b2',9),kinds.browser('b3',10),kinds.historicalBrief('br1',11)]);
   await tick();await tick();
   const order=r.chips().map(c=>c.match(/data-signoff-(?:group|key)="([^"]+)"/)[1]);
-  assert.deepEqual(order,['a1','browser','message','email','learning','read','question','brief']);
-  for(const [kind,count] of [['browser',3],['message',2],['email',1],['learning',1],['read',1],['question',1],['brief',2]]){
+  assert.deepEqual(order,['a1','br1','browser','message','email','learning','read','question']);
+  for(const [kind,count] of [['browser',3],['message',2],['email',1],['learning',1],['read',1],['question',1]]){
     const chip=r.group(kind);assert.ok(chip,kind);
     assert.match(chip,new RegExp(`<span class="focus-group-count">${count}</span>`));
     assert.match(chip,new RegExp(`aria-label="[^"]*· ${count}[ "·]`));
   }
   assert.match(r.group('browser'),/aria-label="Browser actions · 3/);assert.match(r.group('read'),/title="To read \(1\)/);
-  assert.match(r.group('question'),/aria-label="Questions · 1/);assert.match(r.group('brief'),/aria-label="Briefs · 2/);
-  assert.equal((r.host.innerHTML.match(/data-signoff-key=/g)||[]).length,1,'the approval keeps its own chip');
+  assert.match(r.group('question'),/aria-label="Questions · 1/);assert.equal(r.group('brief'),undefined);
+  assert.equal((r.host.innerHTML.match(/data-signoff-key=/g)||[]).length,2,'the approval and historical input request keep their own chips');
   r.dispose();
 });
 
-test('questions stack into one "?" chip and briefs into their own document chip, each with its count', async()=>{
-  const r=rig([kinds.question('q1',1),kinds.brief('br1',2),kinds.question('q2',3),kinds.brief('br2',4),kinds.brief('br3',5)]);await tick();await tick();
-  const questions=r.group('question'),briefs=r.group('brief');
-  assert.ok(questions);assert.ok(briefs);assert.notEqual(questions,briefs,'the two kinds never share a chip');
-  // The question chip keeps the font's own bold "?"; the brief chip is a drawn page, never a "?".
-  assert.match(questions,/data-signoff-kind="question"/);assert.match(questions,/>\?<\/text>/);assert.doesNotMatch(questions,/<path d="M6 3h9/);
-  assert.match(briefs,/data-signoff-kind="brief"/);assert.match(briefs,/<path d="M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h5"\/>/);assert.doesNotMatch(briefs,/\?/);
-  assert.match(questions,/focus-group-count">2</);assert.match(briefs,/focus-group-count">3</);
-  assert.match(questions,/aria-label="Questions · 2/);assert.match(briefs,/aria-label="Briefs · 3/);
-  // Opening the question chip reaches every question, and nothing of the other stack.
+test('questions stack into one "?" chip, while a historical brief_submit input request keeps its own Request chip', async()=>{
+  const r=rig([kinds.question('q1',1),kinds.historicalBrief('br1',2),kinds.question('q2',3)]);await tick();await tick();
+  const questions=r.group('question');
+  assert.ok(questions);assert.equal(r.group('brief'),undefined);
+  assert.match(questions,/data-signoff-kind="question"/);assert.match(questions,/>\?<\/text>/);
+  assert.match(questions,/focus-group-count">2</);assert.match(questions,/aria-label="Questions · 2/);
+  const hist=r.host.innerHTML.match(/<button[^>]*data-signoff-key="br1"[^>]*>.*?<\/button>/)?.[0];
+  assert.ok(hist,'historical brief stays a single chip');
+  assert.match(hist,/aria-label="Request br1/);assert.match(hist,/data-signoff-kind="request"/);
+  assert.doesNotMatch(r.host.innerHTML,/focus-queue-copy|Copy for Expert/);
+  // Opening the question chip reaches every question, and nothing of the single request chip.
   await r.click({signoffGroup:'question'});
   assert.equal(r.current().title,'Questions · 2');assert.deepEqual(r.rows(),['q1','q2']);
   assert.doesNotMatch(r.list().box.innerHTML,/br\d/);
@@ -83,15 +84,12 @@ test('questions stack into one "?" chip and briefs into their own document chip,
   assert.equal(r.current().actions[0].textContent,'← Questions');
   r.current().actions[0].listeners.click();await tick();await tick();
   assert.equal(r.current().title,'Questions · 2');
-  await r.click({signoffGroup:'brief'});
-  assert.equal(r.current().title,'Briefs · 3');assert.deepEqual(r.rows(),['br1','br2','br3']);
   r.dispose();
 });
 
-test('the question and brief stacks carry the attention the group has always shown: read all, blocking if any, unsaved if any', async()=>{
-  const r=rig([kinds.question('q1',1),{...kinds.question('q2',2),attention:{blocking:true}},kinds.brief('br1',3),kinds.brief('br2',4)]);await tick();await tick();
+test('the question stack carries the attention the group has always shown: read all, blocking if any, unsaved if any', async()=>{
+  const r=rig([kinds.question('q1',1),{...kinds.question('q2',2),attention:{blocking:true}}]);await tick();await tick();
   assert.match(r.group('question'),/data-unread="true"/);assert.match(r.group('question'),/data-blocking="true"/);
-  assert.match(r.group('brief'),/data-unread="true"/);assert.doesNotMatch(r.group('brief'),/data-blocking/,'no brief needs attention');
   r.rightClick({signoffGroup:'question'});await tick();await tick();
   assert.match(r.group('question'),/data-unread="false"/);assert.doesNotMatch(r.group('question'),/· Unread/);
   assert.match(r.group('question'),/data-blocking="true"/,'marking read never clears the blocking frame');
@@ -230,10 +228,10 @@ test('a grouped Signoff reached another way also steps to the next of its kind w
 });
 
 test('a single kind keeps its own chip and today\'s stepping, skipping grouped kinds', async()=>{
-  const r=rig([kinds.approval('a1',1),kinds.approval('a2',2),kinds.message('m1',3),kinds.question('q1',4),kinds.email('e1',5),kinds.brief('br1',6)]);await tick();await tick();
+  const r=rig([kinds.approval('a1',1),kinds.approval('a2',2),kinds.message('m1',3),kinds.question('q1',4),kinds.email('e1',5)]);await tick();await tick();
   await r.click({signoffKey:'a1'});assert.deepEqual(r.opened,['a1']);
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
-  assert.deepEqual(r.opened,['a1','a2'],'steps past the message, the question, the email and the brief to the next single');
+  assert.deepEqual(r.opened,['a1','a2'],'steps past the message, the question and the email to the next single');
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
   assert.deepEqual(r.opened,['a1','a2'],'grouped Signoffs are reached through their lists, not by stepping');
   assert.equal(r.current(),null);
@@ -341,21 +339,33 @@ test('a message or email row has an Approve button for hover; other kinds have n
   r.dispose();
 });
 
-test('a brief row has an accent Copy for Expert button for the owner; it copies the card\'s instruction and opens nothing', async()=>{
-  const copied=[],toasts=[],owner={principal_kind:'human',is_owner:true};
-  const extra={sgExpertBriefLine:s=>`Read brief ${s.id}`,state:{session:owner},toast:m=>toasts.push(m),
-    navigator:{clipboard:{writeText:async text=>{copied.push(text);}}}};
-  const r=rig([kinds.brief('br1',10),kinds.brief('br2',20)],extra);await tick();await tick();
-  await r.click({signoffGroup:'brief'});
-  assert.match(r.list().box.innerHTML,/class="focus-queue-approve focus-queue-copy" data-approve-id="br1" data-row-action="copy"[^>]*>Copy for Expert<\/button>/);
-  r.list().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:'br1',rowAction:'copy'}}:null}});await tick();
-  assert.deepEqual(copied,['Read brief br1']);assert.deepEqual(toasts,['Copied for Expert.']);
-  assert.deepEqual(r.opened,[],'copying does not open the brief');assert.ok(!r.urls.some(url=>url.includes('br1')),'nor decide it');
+test('a question row answers with its first choice, named on the button; an Approve or Reject answers Approve; a written answer has no button', async()=>{
+  const ask=(id,n,form)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question',...form}},n);
+  const pick=(...labels)=>labels.map((label,i)=>({id:`c${i}`,label,explanation:'why'}));
+  const toasts=[];
+  const r=rig([ask('q1',1,{selection_mode:'single',choices:pick('Short and plain','Long')}),
+    ask('q2',2,{selection_mode:'single',choices:[{id:'reject',label:'No'},{id:'approve',label:'Yes'}]}),
+    ask('q3',3,{selection_mode:'multiple',choices:pick('X','Email')}),
+    ask('q4',4,{selection_mode:'single',notes_required:true,choices:pick('A','B')}),
+    ask('q5',5,{selection_mode:'none',choices:[]}),
+    ask('q6',6,{schema_version:2,questions:[]})],{toast:m=>toasts.push(m)});await tick();await tick();
+  await r.click({signoffGroup:'question'});
+  const html=r.list().box.innerHTML,button=id=>html.match(new RegExp(`<button[^>]*data-approve-id="${id}"[^>]*>(?:<span class="focus-queue-answer-name">)?([^<]*)(?:</span>)?</button>`));
+  assert.match(button('q1')[0],/class="focus-queue-approve focus-queue-answer"[^>]*data-row-action="answer" data-choice-id="c0" title="Short and plain"/);
+  assert.equal(button('q1')[1],'Short and plain','the name alone, no letter');
+  assert.equal(button('q2')[1],'Approve','approve, though Reject is listed first');assert.equal(button('q3')[1],'X');
+  for(const id of ['q4','q5','q6'])assert.equal(button(id),null,`${id} is answered on its card`);
+  const answer=async(id,choiceId)=>{r.list().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:id,rowAction:'answer',choiceId}}:null}});await tick();await tick();};
+  await answer('q1','c0');
+  const at=r.urls.indexOf('/root/signoffs/q1/respond');assert.ok(at>=0,'posts the answer of that question');
+  assert.deepEqual(r.posts[at],{proposal_revision:1,payload_hash:'hq1',expected_status_revision:3,idempotency_key:'key-1',notes:'',selected_choices:['c0']});
+  assert.deepEqual(r.opened,[],'answering from the row does not open the question');
+  await answer('q2','approve');assert.deepEqual(r.posts[r.urls.indexOf('/root/signoffs/q2/respond')].selected_choices,['approve']);
+  // The agent rewrote the first choice after the list was painted: nothing is sent, the owner is told to open it.
+  r.set([ask('q3',3,{selection_mode:'multiple',choices:pick('Telegram','Email')})]);
+  await answer('q3','c0');
+  assert.ok(!r.urls.includes('/root/signoffs/q3/respond'),'the changed question is not answered');assert.equal(toasts.at(-1),'The question changed. Open it to answer.');
   r.dispose();
-  const other=rig([kinds.brief('br1',10),kinds.brief('br2',20)],{...extra,state:{session:{...owner,is_owner:false}}});await tick();await tick();
-  await other.click({signoffGroup:'brief'});
-  assert.doesNotMatch(other.list().box.innerHTML,/focus-queue-copy/,'only the owner gets the button, as on the card');
-  other.dispose();
 });
 
 test('right-click on a Signoff row clears its notification, and sets it again on a second click', async()=>{

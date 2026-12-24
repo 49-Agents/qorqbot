@@ -84,8 +84,10 @@ class TaskProgressTests(unittest.TestCase):
         common = {'evidence_requirement': 'Read it back', 'next_actor_id': self.worker.principal_id,
                   'next_actor_name': self.stored_name(), 'next_check_at': LATER}
         self.assertEqual({item['id']: item for item in shown}, {
-            opened['id']: {'id': opened['id'], 'description': 'open', 'state': 'open', **common},
+            opened['id']: {'id': opened['id'], 'revision': opened['revision'], 'evidence_key': opened['evidence_key'],
+                           'description': 'open', 'state': 'open', **common},
             blocked['id']: {'id': blocked['id'], 'description': 'blocked', 'state': 'blocked',
+                            'revision': self.stored(blocked)['revision'], 'evidence_key': blocked['evidence_key'],
                             'blocker': 'The bank is closed', **common}})
 
     def stored_name(self):

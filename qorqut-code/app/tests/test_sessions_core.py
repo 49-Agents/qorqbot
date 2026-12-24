@@ -77,7 +77,7 @@ class SessionMigrationTests(unittest.TestCase):
                                    "VALUES('session','session','Session','/session','{}','now','now')")
                 result = upgrade.apply(connection)
                 added = ['sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables',
-                         'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules']
+                         'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries']
                 self.assertEqual((result['from'], result['added']), ('schedules', added))
                 connection.execute("INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,"
                                    "toolkits_json,client,model,folder,created_at) "
@@ -92,7 +92,7 @@ class SessionMigrationTests(unittest.TestCase):
                 self.assertEqual(reverted['dropped_rows'], {'sessions': 2, 'session_schedules': 0,
                                                             'delegation_columns': 0, 'delegation_tables': 0,
                                                             'viewbox_tables': 0, 'terminal_control_removal': 0,
-                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0})
+                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0, 'native_chat_held_inputs': 0, 'inbox_deliveries': 0})
                 self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='manager'").fetchone(), ('Manager',))
                 self.assertEqual(upgrade.apply(connection)['added'], added)
 
@@ -131,7 +131,7 @@ class SessionPolicyTests(unittest.TestCase):
         # Whatever would be held for the owner is denied; an override cannot make it a card either.
         self.assertEqual(self.decision('sessions_start', 'session'), 'deny')
         for name in ('signoffs_input_create', 'telegram_send', 'agents_message_send', 'owner_conversation_send', 'tasks_complete',
-                     'todo_add', 'reminders_create', 'attention_focus_set'):
+                     'todo_add', 'reminders_create'):
             if self.registry.known(name):
                 self.assertEqual(self.decision(name, 'session', {name: 'allow'}), 'deny', name)
 
@@ -523,6 +523,26 @@ class SessionServiceTests(SessionCase):
         view = self.start(type='writer')
         self.assertTrue(self.row(view['id'])['folder'].startswith('agents/writer/sessions/'))
         self.assertTrue((self.runtime.paths.operations / 'agents' / view['id'] / 'BRIEF.md').read_text().startswith('Write well.'))
+
+    def test_list_filters_task_and_title_or_brief(self):
+        with self.runtime.database.transaction() as uow:
+            for task_id in ('task-one', 'task-two'):
+                uow.connection.execute(
+                    "INSERT INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) "
+                    "VALUES(NULL,?,'Task','open',?,'2026-11-22T00:00:00Z','2026-11-22T00:00:00Z')",
+                    (task_id, self.runtime.owner.principal_id))
+        ended = self.start(title='First film', brief='Make a trailer', task_ids=['task-one'])['id']
+        active = self.start(title='Second film', brief='Make a portrait', task_ids=['task-one', 'task-two'])['id']
+        other = self.start(title='Third', brief='Write a TRAILER', task_ids=['task-two'])['id']
+        self.ok('sessions_stop', {'session_id': ended}, ctx=self.manager)
+        def ids(**args):
+            return {row['id'] for row in self.ok('sessions_list', args, ctx=self.manager)['sessions']}
+        self.assertEqual(ids(), {active, other})
+        self.assertEqual(ids(task_id='task-one'), {ended, active})
+        self.assertEqual(ids(task_id='task-one', state='active'), {active})
+        self.assertEqual(ids(task_id='task-one', query='FILM'), {ended, active})
+        self.assertEqual(ids(state='all', query='trailer'), {ended, other})
+        self.assertEqual(ids(task_id='task-two', query='trailer'), {other})
 
     def test_type_save_preview_covers_new_creation_and_existing_edit(self):
         self.held.add('sessions_type_save')

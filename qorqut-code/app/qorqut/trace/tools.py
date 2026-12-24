@@ -30,7 +30,7 @@ NAMES = ('trace_overview', 'trace_read', 'trace_open', 'trace_search')
 WHEN = ('Times are ISO (2026-12-03T14:30:00+01:00, or ...Z). A date (2026-12-03) is the start of that day, and a time (14:30 or '
         '14:30:15) is that time today; a form with no offset is read in the owner\'s time zone. Results are shown in that zone '
         'with the offset.')
-KINDS = ('owner_message, owner_interrupt, assistant_text, thinking, tool_call, agent_message_sent, signoff_raised, email_read, '
+KINDS = ('owner_message, owner_interrupt, session_cut, assistant_text, thinking, tool_call, agent_message_sent, signoff_raised, email_read, '
          'browser_action, nudge, bootstrap_recovery, wake, handoff_request, session_start, system_notice, signoff_answered, '
          'signoff_note, signoff_draft_edit, signoff_outcome, owner_action, agent_message, thread_comment, telegram_in, '
          'inbox_event, process_start, process_end, compaction; "inbox" stands for nudge and inbox_event')

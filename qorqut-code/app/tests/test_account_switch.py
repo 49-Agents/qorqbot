@@ -55,13 +55,16 @@ class OpenerRestartTests(RestartCase):
         self.assertEqual(self.order, [("close", "graceful"), "between", "open"])
         self.assertEqual(during, [(True, None)])                      # nothing runs while it changes; the flight is held
         self.assertEqual(self.managed.open_options[-1]["new_conversation"], False)         # the conversation is resumed, not replaced
-        expected = self.managed.first_message_uuid(AGENT, "account:claude:1", "NOTICE")
-        self.assertEqual(self.managed.first, [(AGENT, "NOTICE", expected)])
+        message = self.opener.RESTART_NOTICE + "\nNOTICE"
+        expected = self.managed.first_message_uuid(AGENT, "account:claude:1", message)
+        self.assertEqual(self.managed.first, [(AGENT, message, expected)])
         self.assertFalse(self.opener._lock(AGENT).locked())
 
-    def test_without_a_notice_nothing_is_sent(self):
+    def test_without_extra_text_the_restart_notice_is_sent_alone(self):
         self.opener.restart(self.profile(), None, "account:claude:1")
-        self.assertEqual((self.order, self.managed.first), ([("close", "graceful"), "open"], []))
+        expected = self.managed.first_message_uuid(AGENT, "account:claude:1", self.opener.RESTART_NOTICE)
+        self.assertEqual((self.order, self.managed.first),
+                         ([("close", "graceful"), "open"], [(AGENT, self.opener.RESTART_NOTICE, expected)]))
 
     def test_a_session_that_is_not_open_is_only_opened(self):
         self.managed.host = None
@@ -123,15 +126,12 @@ class RestartProductTests(RestartCase):
         self.assertEqual(counts, {"restarted": 1, "continued": 1, "failed": 0})
         agent, text, key = self.restarted[0]
         self.assertEqual((agent, key), (AGENT, "account:claude:2026-11-24T10:00:00Z"))
-        self.assertTrue(text.startswith("<qorqut-account-notice>"))          # an opening tag: Chat shows it as an internal notice
-        self.assertIn("carry on with what you were doing", text)
-        self.assertNotIn("account", text.replace("qorqut-account-notice", ""))
-        self.assertNotIn("limit", text)
+        self.assertIsNone(text)
 
     def test_a_session_that_stopped_on_a_sign_in_problem_is_told_so(self):
         self.view(turn_error_kind="sign_in")
         self.switch.restart_product("claude", "k")
-        self.assertIn("carry on with what you were doing", self.restarted[0][1])
+        self.assertIsNone(self.restarted[0][1])
 
     def test_a_session_that_was_fine_is_restarted_and_sent_nothing(self):
         self.view(turn_error_kind=None)
@@ -219,7 +219,8 @@ class UseOtherProductTests(RestartCase):
         self.assertEqual(stored.read(self.paths, AGENT).client, "codex")
         self.assertEqual(self.order[:2], [("close", "graceful"), "open"])
         text = self.managed.first[0][1]
-        self.assertTrue(text.startswith("<qorqut-account-notice>"))
+        self.assertTrue(text.startswith("<qorqut-restart-notice>"))
+        self.assertIn(account_switch.MOVED, text)
         self.assertIn("This is a new conversation", text)
         self.assertNotIn("Codex", text)
         self.assertNotIn("limit", text)

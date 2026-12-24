@@ -46,7 +46,8 @@ TASK_COLUMNS = {
     "task_moves.task_id": "audit", "task_moves.task_created_at": "audit",
     "attention_memberships.task_id": "followed", "attention_memberships.task_created_at": "followed",
     "attention_memberships.task_project_id": "followed",
-    "agent_attention.work_task_json": "followed", "attention_workflows.work_task_json": "followed",
+    # Retired todo_focus pointers; nothing reads them any more, so a move leaves them unchanged.
+    "agent_attention.work_task_json": "historical", "attention_workflows.work_task_json": "historical",
     "attention_membership_events.task_id": "historical", "attention_membership_events.task_created_at": "historical",
     "attention_membership_events.task_project_id": "historical",
     # The Task a read-and-acknowledge report belongs to; one row per report, so a move never meets a destination duplicate.
@@ -213,11 +214,11 @@ class HostRelocation:
         blockers.extend(self.unclassified_children(connection, tables, relocation))
         blockers.extend(self.active_bindings(connection, tables, relocation, material))
         attention = self.attention_rows(connection, tables, relocation)
-        if {"agent_attention", "attention_memberships", "attention_workflows"} & tables:
+        if "attention_memberships" in tables:
             material["attention"] = digest([[table, *list(row)] for table, row in attention])
             counts["attention_references"] = len(attention)
-        for table, row in attention:
-            if table == "attention_memberships" and connection.execute(
+        for _, row in attention:
+            if connection.execute(
                 "SELECT 1 FROM attention_memberships WHERE agent_id=? AND task_project_id IS ? AND task_id=?",
                 (row["agent_id"], relocation.destination, row["task_id"])).fetchone():
                 blockers.append(blocker("attention_membership_exists", "The destination already has this Attention membership", row["task_id"]))
@@ -225,24 +226,16 @@ class HostRelocation:
 
     @staticmethod
     def attention_rows(connection, tables, relocation):
-        """Snapshot all mutable Attention references that follow these scoped Tasks."""
-        result, ids = [], set(relocation.ids)
-        fields = {"agent_attention": ("focus_json", "work_task_json"),
-                  "attention_workflows": ("work_task_json", "related_refs_json")}
-        if "attention_memberships" in tables:
-            rows = connection.execute("SELECT * FROM attention_memberships WHERE task_project_id IS ? AND task_id IN "
-                                      + marks(relocation.ids) + " ORDER BY id", (relocation.source, *relocation.ids)).fetchall()
-            result.extend(("attention_memberships", row) for row in rows)
-        for table, columns in fields.items():
-            if table not in tables:
-                continue
-            for row in connection.execute(f'SELECT * FROM "{table}" ORDER BY rowid'):
-                if any(row[field] and rewrite(decoded(row[field]), relocation.source, relocation.destination, ids)[1]
-                       for field in columns):
-                    result.append((table, row))
-        if len(result) > MAXIMUM_ROWS:
+        """Snapshot all mutable Attention membership rows that follow these scoped Tasks."""
+        if "attention_memberships" not in tables:
+            return []
+        rows = connection.execute(
+            "SELECT * FROM attention_memberships WHERE task_project_id IS ? AND task_id IN "
+            + marks(relocation.ids) + " ORDER BY id",
+            (relocation.source, *relocation.ids)).fetchall()
+        if len(rows) > MAXIMUM_ROWS:
             raise DomainError("result_too_large", "Too many Attention references to move safely")
-        return result
+        return [("attention_memberships", row) for row in rows]
 
     @staticmethod
     def conversations(connection, tables, relocation):
@@ -447,25 +440,11 @@ class HostRelocation:
             uow.next_sequence("focus_board")
             counts["focus_cards"] += 1
         attention = self.attention_rows(connection, tables, relocation)
-        if {"agent_attention", "attention_memberships", "attention_workflows"} & tables:
+        if "attention_memberships" in tables:
             counts["attention_references"] = len(attention)
-        for table, row in attention:
-            if table == "attention_memberships":
-                updated = connection.execute("UPDATE attention_memberships SET task_project_id=?, revision=revision+1 WHERE id=? AND revision=?",
-                                             (destination, row["id"], row["revision"])).rowcount
-            else:
-                fields = ("focus_json", "work_task_json") if table == "agent_attention" else ("work_task_json", "related_refs_json")
-                values = {}
-                for field in fields:
-                    if row[field]:
-                        value, found = rewrite(decoded(row[field]), source, destination, ids)
-                        if found:
-                            values[field] = json.dumps(value)
-                assignments = ", ".join(f"{name}=?" for name in values)
-                predicate = "agent_id=?" if table == "agent_attention" else "agent_id=? AND run_id=?"
-                key = (row["agent_id"],) if table == "agent_attention" else (row["agent_id"], row["run_id"])
-                updated = connection.execute(f"UPDATE {table} SET {assignments}, revision=revision+1, updated_at=? WHERE {predicate} AND revision=?",
-                                             (*values.values(), at, *key, row["revision"])).rowcount
+        for _, row in attention:
+            updated = connection.execute("UPDATE attention_memberships SET task_project_id=?, revision=revision+1 WHERE id=? AND revision=?",
+                                         (destination, row["id"], row["revision"])).rowcount
             if updated != 1:
                 raise_changed()
         return counts

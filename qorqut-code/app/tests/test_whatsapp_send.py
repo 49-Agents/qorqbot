@@ -103,7 +103,7 @@ class ReadTest(unittest.TestCase):
         self.assertEqual((descriptor.effect_kind, descriptor.supports_signoff, set(descriptor.exposure), set(descriptor.scope_kinds)),
                          ("read", False, {"mcp"}, {"global"}))
         self.assertEqual(sorted(plain(descriptor.input_schema)["properties"]),
-                         ["action", "after", "after_chat", "before", "chat_id", "full_text", "limit",
+                         ["action", "after", "after_chat", "before", "chat_id", "full_text", "kind", "limit",
                           "message_id", "query", "sent_at", "sent_from", "sent_until", "since", "text_offset"])
         self.assertEqual(plain(descriptor.input_schema)["required"], ["action"])
         self.assertIn("This tool never sends", descriptor.description)

@@ -27,12 +27,8 @@ def _stamp(value):
     return value.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
-_CLOCK_FIELDS = frozenset({'board_mode', 'board_due_at', 'focus_due_at',
+_CLOCK_FIELDS = frozenset({'board_mode', 'board_due_at',
     'last_agent_activity_at', 'last_owner_message_at', 'reminder_sequence'})
-
-
-def _focus(value):
-    return json.loads(value) if isinstance(value, str) else value
 
 
 def _board_key(counted):
@@ -40,25 +36,6 @@ def _board_key(counted):
         return None
     encoded = json.dumps(sorted(counted), ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
-
-
-def _minutes(started_at, now):
-    """Whole minutes since the focus began; unavailable (None) when they cannot be derived."""
-    try:
-        minutes = int((_time(now) - _time(started_at)).total_seconds()) // 60
-    except (AttributeError, TypeError, ValueError):
-        return None
-    return minutes if minutes >= 0 else None
-
-
-def _age(started_at, now):
-    """Whole elapsed time since the focus began; unavailable (None) when it cannot be derived."""
-    minutes = _minutes(started_at, now)
-    if minutes is None:
-        return None
-    days, minutes = divmod(minutes, 1440)
-    hours, minutes = divmod(minutes, 60)
-    return ' '.join(part for part in (days and '%dd' % days, (days or hours) and '%dh' % hours, '%dm' % minutes) if part)
 
 
 def record_attention_activity(uow, agent_id, kind, at, event_key, *, attention):
@@ -74,15 +51,6 @@ def record_attention_activity(uow, agent_id, kind, at, event_key, *, attention):
     return True
 
 
-def _blocked_episode(uow, agent_id, state):
-    focus = _focus(state.get('focus_json'))
-    if not isinstance(focus, dict) or focus.get('type') != 'workflow':
-        return None
-    row = uow.connection.execute('SELECT blocked_since FROM attention_workflows WHERE agent_id=? AND run_id=? '
-        'AND detached_at IS NULL AND paused=0', (agent_id, focus.get('id'))).fetchone()
-    return (focus['id'], row['blocked_since']) if row and row['blocked_since'] else None
-
-
 # An agent's own short reply to a reminder is not work: activity this soon after one changes nothing.
 REMINDER_REPLY = timedelta(minutes=3)
 
@@ -91,14 +59,14 @@ def _backoff(uow, agent_id, state, event, at):
     """What the reminder back-off needs, for the coordinator's board and every worker's alike.
 
     ``previous_delivery_at`` is the last reminder delivered before this event. ``changed_at`` is the latest of an
-    owner message, the start of the current focus, an inbox event addressed to the agent that someone else caused
+    owner message, an inbox event addressed to the agent that someone else caused
     (a result, a blocker, a message; not a Task edit it merely follows), and the agent's own activity when it
     came later than a short reply to that reminder would."""
     row = uow.connection.execute("SELECT max(delivered_at) FROM attention_reminders WHERE agent_id=? "
-        "AND state='submitted' AND kind IN ('focus','board_normal','board_reassess') AND delivered_at<?",
+        "AND state='submitted' AND kind IN ('board_normal','board_reassess') AND delivered_at<?",
         (agent_id, at)).fetchone()
     delivered = row[0] if row else None
-    moments = [state.get('last_owner_message_at'), state.get('focus_started_at')]
+    moments = [state.get('last_owner_message_at')]
     if event == 'owner_message':
         moments.append(at)
     activity = max(filter(None, (state.get('last_agent_activity_at'), at if event == 'agent_activity' else None)),
@@ -113,36 +81,20 @@ def _backoff(uow, agent_id, state, event, at):
 
 
 def clock_advice(uow, agent_id, attention, now, *, event=None, event_at=None, delivered_kind=None,
-                 ignore_episode_receipt=False, board_mode=None):
-    """Advance only the shared clock columns; never replace focus or intent."""
+                 board_mode=None):
+    """Advance only the shared board clock columns."""
     from qorqut.agents.attention_clock import advance
     state = dict(attention.state(uow, agent_id))
     stored = {key: state.get(key) for key in _CLOCK_FIELDS}
-    focus = _focus(state.get('focus_json'))
-    episode = _blocked_episode(uow, agent_id, state)
-    blocked = episode[1] if episode else None
-    if episode and not ignore_episode_receipt:
-        receipt = uow.connection.execute("SELECT 1 FROM attention_reminders WHERE agent_id=? AND kind='workflow_detach' "
-            "AND workflow_run_id=? AND blocked_since=? AND (state IN ('submitted','uncertain') "
-            "OR (state='claimed' AND focus_generation<>?)) LIMIT 1",
-            (agent_id, episode[0], episode[1], state['focus_generation'])).fetchone()
-        if receipt:
-            state['blocked_reminded_since'] = blocked
     if delivered_kind:
         state['delivered_kind'] = delivered_kind
-    # Deriving the board mode authorizes and reads every Task on the board. While Focused the clock takes nothing
-    # from it: the board deadline is paused, and leaving focus rebuilds it from that moment whatever mode was
-    # stored. So a Focused board keeps the mode it has, and only an Unfocused one has it derived.
-    mode = (stored['board_mode'] if focus and stored['board_mode'] else
-            board_mode if board_mode is not None else attention.board_mode(uow, agent_id))
-    result = advance(state, now=now, mode=mode, focused=bool(focus),
-        focus_generation=state['focus_generation'], focus_started_at=state.get('focus_started_at'),
-        blocked_since=blocked, event=event, event_at=event_at,
+    mode = board_mode if board_mode is not None else attention.board_mode(uow, agent_id)
+    result = advance(state, now=now, mode=mode, focus_generation=state['focus_generation'],
+        event=event, event_at=event_at,
         backoff=_backoff(uow, agent_id, state, event, event_at or now))
     attention.update_clock(uow, agent_id, {key: result[key] for key in _CLOCK_FIELDS
                                          if key in result and result[key] != stored[key]})
     return result
-
 
 class AttentionRuntime:
     """Attention scheduling shares the existing nudge pass and input arbiter."""
@@ -150,101 +102,45 @@ class AttentionRuntime:
     def __init__(self, runtime):
         self.runtime = runtime
         self.attention = runtime.application.ordubashy_attention
-        self.hooks = HookClaims(self._hook_eligible, self._delivered)
+        # No reminder is delivered through the hook any more; a claim made by an older process can only settle.
+        self.hooks = HookClaims(lambda *_: False, self._delivered)
 
     def _now(self):
         return _stamp(datetime.now(timezone.utc))
 
     def _text(self, uow, agent_id, kind, *, with_board_key=False):
-        """The one reminder text shared by the hook and chat routes; reads only, never changes Attention state."""
+        """The one board reminder text shared by the hook and chat routes; reads only."""
         from qorqut.agents import attention_prompt
         view = self.runtime.application.policy.agent_resolver.require_agentic_view()
         with view.read_snapshot():
             instructions = view.runtime_instructions()
         state = self.attention.state(uow, agent_id)
-        focus = _focus(state.get('focus_json'))
-        focus = focus if isinstance(focus, dict) else None
-        if not focus and not kind.startswith('board_'):
-            return attention_prompt.render(kind, None, instructions=instructions)
-        snapshot = self._snapshot(uow, agent_id, state, focus)
-        if focus and focus.get('type') == 'workflow':
-            workflow = uow.connection.execute('SELECT workflow_name,run_id FROM attention_workflows '
-                'WHERE agent_id=? AND run_id=?', (agent_id, focus.get('id'))).fetchone()
-            if workflow:
-                snapshot['workflow'] = {'name': workflow['workflow_name'], 'run_id': workflow['run_id']}
+        snapshot = self._snapshot(uow, agent_id, state)
         text = attention_prompt.render(kind, snapshot, instructions=instructions)
         return (text, _board_key(snapshot.get('board_counted'))) if with_board_key else text
 
-    def _snapshot(self, uow, agent_id, state, focus):
-        """Bounded projection through scoped, lifecycle-only Task reads.
-
-        Whatever cannot be read as the coordinator is left unavailable (None) rather than reported as empty. The
-        board's default full read, Task threads, relationships and unchecked source labels are never touched."""
-        from qorqut_operations.contracts import DomainError
-        from qorqut_operations.tasks.types import attributes
-        from qorqut_operations.tasks.workers import project_workers
+    def _snapshot(self, uow, agent_id, state):
+        """Bounded Todo board projection through authorized lifecycle-only reads."""
         from qorqut.agents import attention_prompt as prompt
-        from qorqut.agents.attention import UNREADABLE, acts_on, task_workers
+        from qorqut.agents.attention import task_workers
         from qorqut.management.identity import configured_ordubashy
+        from qorqut_operations.tasks.workers import project_workers
         coordinator = configured_ordubashy(uow)
-        work_ref = state.get('work_task_json')
-        snapshot = {'focus': {key: focus.get(key) for key in ('type', 'id', 'project_id')} if focus else None,
-                    'focused_for': _age(state.get('focus_started_at'), self._now()) if focus else None,
-                    'focus_held_minutes': _minutes(state.get('focus_started_at'), self._now()) if focus else None,
-                    'work': None, 'intent': None, 'next_step': None, 'candidates': None, 'more': False,
-                    'team': None}
+        snapshot = {'candidates': None, 'more': False, 'team': None}
         try:
-            ctx = self.runtime.application.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
+            self.runtime.application.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
+            counted = self.attention.counted_tasks(uow, agent_id)
         except DomainError:
             return snapshot
-
-        def member(ref, created_at):
-            """The lifecycle record of a still-authorized, unarchived ordinary Task with this membership identity."""
-            try:
-                task = self.attention.task(ctx, ref, uow, lifecycle_only=True)
-            except DomainError as error:
-                if error.code not in UNREADABLE:
-                    raise
-                return None
-            if task.get('created_at') != created_at or task.get('archived') or attributes(task)['task_type'] != 'task':
-                return None
-            return task
-
-        if focus and isinstance(work_ref, dict):
-            membership = self.attention.task_membership(uow, agent_id, work_ref)
-            task = member(work_ref, membership['task_created_at']) if membership else None
-            if task is not None:
-                snapshot['work'] = prompt.describe(work_ref, task, project_workers(uow, task))
-                snapshot['intent'] = state.get('intent')
-                # What the agent is doing is the focused Task's own next step.
-                snapshot['next_step'] = attributes(task).get('next_step') or None
-        if not focus:
-            counted = self.attention.counted_tasks(uow, agent_id)
-            snapshot['board_counted'] = [(item['ref']['id'], item['task']['status']) for item in counted]
-            shown = [item for item in counted if agent_id != coordinator or not task_workers(item['task']) - {coordinator}]
-            shown = [item for item in shown if item['mode'] == 'normal'] + [item for item in shown if item['mode'] == 'reassess']
-            snapshot['board_more'] = max(0, len(shown) - 10)
-            snapshot['candidates'], snapshot['parked'] = [], []
-            for item in shown[:10]:
-                task, ref = item['task'], item['ref']
-                target = snapshot['candidates'] if item['mode'] == 'normal' else snapshot['parked']
-                target.append(prompt.describe(ref, task, project_workers(uow, task)))
-        else:
-            candidates = []
-            for row in uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=? ORDER BY created_at,id', (agent_id,)):
-                ref = {'type': 'task', 'id': row['task_id'], 'project_id': row['task_project_id']}
-                if isinstance(work_ref, dict) and (ref['id'], ref['project_id']) == (work_ref.get('id'), work_ref.get('project_id')):
-                    continue
-                task = member(ref, row['task_created_at'])
-                if task is None or task['status'] not in ('open', 'working') or not acts_on(task, agent_id, coordinator):
-                    continue
-                if agent_id == coordinator and task_workers(task) - {coordinator}:
-                    continue
-                if len(candidates) == prompt.CANDIDATES:
-                    snapshot['more'] = True
-                    break
-                candidates.append(prompt.describe(ref, task, project_workers(uow, task)))
-            snapshot['candidates'] = candidates
+        snapshot['board_counted'] = [(item['ref']['id'], item['task']['status']) for item in counted]
+        shown = [item for item in counted if agent_id != coordinator or not task_workers(item['task']) - {coordinator}]
+        shown = [item for item in shown if item['mode'] == 'normal'] + [item for item in shown if item['mode'] == 'reassess']
+        snapshot['board_more'] = max(0, len(shown) - 10)
+        snapshot['candidates'], snapshot['parked'] = [], []
+        for item in shown[:10]:
+            task, ref = item['task'], item['ref']
+            target = snapshot['candidates'] if item['mode'] == 'normal' else snapshot['parked']
+            target.append(prompt.describe(ref, task, project_workers(uow, task)))
         if agent_id == coordinator:
             snapshot['team'] = self.attention.team(uow, coordinator, self._now())
         return snapshot
@@ -266,22 +162,14 @@ class AttentionRuntime:
             if not self._verified_consumer(agent_id, consumer_id):
                 return None
             # Every tool call asks, and a reminder is due once in minutes. The unit takes the writer only for
-            # what it has to write (a moved clock, a recovered or new occurrence, the claim itself).
-            claimed = self.runtime.database.write_if_needed(
+            # what it has to write (a moved clock, a recovered or new occurrence).
+            self.runtime.database.write_if_needed(
                 lambda uow: self._claim_due(uow, agent_id, registration_id, consumer_id), operation='attention.hook_claim')
-            if claimed is None:
-                return None
-            claim, kind = claimed
-            # Rendering loads managed instructions and reads the task board.
-            # The claim is durable; hook_begin still checks its generation and
-            # eligibility before anything can be emitted.
-            with self.runtime.database.read() as uow:
-                text = self._text(uow, agent_id, kind)
-            return {**claim, 'registration_id': registration_id, 'kind': kind, 'text': text}
+            return None
 
     def _claim_due(self, uow, agent_id, registration_id, consumer_id):
-        """The claim's one unit: bring this board's occurrence up to date, then claim it for the hook if it is due.
-        Returns the claim and its kind, or None. Database work only, so the unit can be repeated."""
+        """The claim's one unit: bring this board's occurrence up to date; the hook never claims reminders.
+        Database work only, so the unit can be repeated."""
         from qorqut.agents.attention import enrolled_board
         self.runtime.application.ensure_writes_open(uow)
         if not enrolled_board(uow, agent_id):
@@ -294,20 +182,6 @@ class AttentionRuntime:
         now = self._now()
         self.hooks.recover_expired(uow, now, agent_id=agent_id)
         self.reconcile_board(uow, agent_id, now)
-        advice = clock_advice(uow, agent_id, self.attention, now)
-        if advice.get('hook_eligible') is not True:
-            # Not due yet, which is nearly every call. A claim requires this same advice to say otherwise, so
-            # there is nothing to look up and no authority to establish for an occurrence that cannot be claimed.
-            return None
-        state = self.attention.state(uow, agent_id)
-        rows = uow.connection.execute("SELECT * FROM attention_reminders WHERE agent_id=? AND state='pending' "
-            "AND kind IN ('focus','workflow_detach') AND kind=? AND focus_generation=? AND sequence=? AND due_at=? LIMIT 1",
-            (agent_id, advice.get('kind'), state['focus_generation'], advice.get('reminder_sequence'),
-             advice.get('due_at'))).fetchall()
-        for row in rows:
-            claim = self.hooks.claim(uow, row['id'], consumer_id, binding['generation'], now)
-            if claim:
-                return claim, row['kind']
         return None
 
     def hook_begin(self, agent_id, registration_id, claim):
@@ -350,41 +224,21 @@ class AttentionRuntime:
                     return False
                 return self.hooks.settle(uow, receipt, self._now())
 
-    def _hook_eligible(self, uow, row, consumer_id, binding_generation, now):
-        from qorqut.agents.attention import enrolled_board
-        # Both halves must hold, so their order only decides the cost: the clock is a few reads, while the
-        # authority half resolves policy and reads the focused Task. The clock goes first, behind the one check
-        # that keeps it from being advanced for an agent whose board is gone.
-        if not enrolled_board(uow, row['agent_id']):
-            return False
-        advice = clock_advice(uow, row['agent_id'], self.attention, now)
-        if not (advice.get('kind') == row['kind'] and advice.get('due_at') == row['due_at']
-                and advice.get('reminder_sequence') == row['sequence'] and advice.get('hook_eligible') is True):
-            return False
-        return bool(self.attention.reminder_eligible(uow, row['agent_id'], consumer_id=consumer_id,
-            binding_generation=binding_generation, focus_generation=row['focus_generation'], kind=row['kind']))
-
     def _delivered(self, uow, row, at):
+        if row['kind'] not in ('board_normal', 'board_reassess'):
+            # A claim begun by an older process may settle after this version is running; do not move the board clock.
+            return
         state = self.attention.state(uow, row['agent_id'])
         if (state['focus_generation'] != row['focus_generation']
                 or state['reminder_sequence'] != row['sequence']):
             return
         now = self._now()
-        focused = bool(_focus(state.get('focus_json')))
-        if focused != (row['kind'] in ('focus', 'workflow_detach')):
-            self.attention.update_clock(uow, row['agent_id'], {'reminder_sequence': row['sequence'] + 1})
-            return
-        if (row['kind'] == 'workflow_detach' and
-                _blocked_episode(uow, row['agent_id'], state) != (row['workflow_run_id'], row['blocked_since'])):
-            self.attention.update_clock(uow, row['agent_id'], {'reminder_sequence': row['sequence'] + 1})
-            return
-        before = clock_advice(uow, row['agent_id'], self.attention, now,
-                              ignore_episode_receipt=row['kind'] == 'workflow_detach')
+        before = clock_advice(uow, row['agent_id'], self.attention, now)
         after = clock_advice(uow, row['agent_id'], self.attention, now, event='delivered', event_at=at,
-                             delivered_kind=row['kind'], ignore_episode_receipt=row['kind'] == 'workflow_detach')
+                             delivered_kind=row['kind'])
         # The receipt may arrive after a newer owner message or activity moved
         # the deadline. Consume the occurrence without shortening that deadline.
-        field = 'focus_due_at' if focused else 'board_due_at'
+        field = 'board_due_at'
         prior, current = before.get(field), after.get(field)
         if prior and current and _time(prior) > _time(current):
             self.attention.update_clock(uow, row['agent_id'], {field: prior})
@@ -404,56 +258,40 @@ class AttentionRuntime:
 
     def reconcile_board(self, uow, agent_id, now):
         state = self.attention.state(uow, agent_id)
-        mode = None
-        if not _focus(state.get('focus_json')):
-            counted = self.attention.counted_tasks(uow, agent_id)
-            mode = 'normal' if any(item['mode'] == 'normal' for item in counted) else 'reassess' if counted else 'empty'
-            kind = {'normal': 'board_normal', 'reassess': 'board_reassess'}.get(mode)
-            active = uow.connection.execute("SELECT id,kind,state FROM attention_reminders WHERE agent_id=? "
-                "AND kind IN ('board_normal','board_reassess') AND state IN ('pending','claimed')", (agent_id,)).fetchall()
-            for row in active:
-                if row['kind'] != kind and row['state'] == 'pending':
-                    uow.connection.execute("UPDATE attention_reminders SET state='cancelled',updated_at=?,revision=revision+1 "
-                                           "WHERE id=? AND state='pending'", (now, row['id']))
-            active = [row for row in active if row['state'] == 'claimed' or row['kind'] == kind]
-            if not active:
-                key = _board_key([(item['ref']['id'], item['task']['status']) for item in counted])
-                if key is None or key == state.get('board_reminded_key'):
-                    changes = {field: value for field, value in (('board_mode', mode), ('board_due_at', None))
-                               if state.get(field) != value}
-                    if changes:
-                        self.attention.update_clock(uow, agent_id, changes)
-                    return
-                if state.get('board_due_at') is not None:
-                    self.attention.update_clock(uow, agent_id, {'board_due_at': None})
-            elif any(row['state'] == 'claimed' and row['kind'] != kind for row in active):
+        counted = self.attention.counted_tasks(uow, agent_id)
+        mode = 'normal' if any(item['mode'] == 'normal' for item in counted) else 'reassess' if counted else 'empty'
+        kind = {'normal': 'board_normal', 'reassess': 'board_reassess'}.get(mode)
+        active = uow.connection.execute("SELECT id,kind,state FROM attention_reminders WHERE agent_id=? "
+            "AND kind IN ('board_normal','board_reassess') AND state IN ('pending','claimed')", (agent_id,)).fetchall()
+        for row in active:
+            if row['kind'] != kind and row['state'] == 'pending':
+                uow.connection.execute("UPDATE attention_reminders SET state='cancelled',updated_at=?,revision=revision+1 "
+                                       "WHERE id=? AND state='pending'", (now, row['id']))
+        active = [row for row in active if row['state'] == 'claimed' or row['kind'] == kind]
+        if not active:
+            key = _board_key([(item['ref']['id'], item['task']['status']) for item in counted])
+            if key is None or key == state.get('board_reminded_key'):
+                changes = {field: value for field, value in (('board_mode', mode), ('board_due_at', None))
+                           if state.get(field) != value}
+                if changes:
+                    self.attention.update_clock(uow, agent_id, changes)
                 return
+            if state.get('board_due_at') is not None:
+                self.attention.update_clock(uow, agent_id, {'board_due_at': None})
+        elif any(row['state'] == 'claimed' and row['kind'] != kind for row in active):
+            return
         advice = clock_advice(uow, agent_id, self.attention, now, board_mode=mode)
         kind, due = advice.get('kind'), advice.get('due_at')
         if not kind or not due:
             return
         state = self.attention.state(uow, agent_id)
-        episode = _blocked_episode(uow, agent_id, state) if kind == 'workflow_detach' else None
-        if kind == 'workflow_detach' and not episode:
-            return
         previous = uow.connection.execute('SELECT * FROM attention_reminders WHERE agent_id=? AND kind=? '
             'AND focus_generation=? AND sequence=?', (agent_id, kind, state['focus_generation'],
                                                         advice['reminder_sequence'])).fetchone()
-        if (previous and episode and previous['state'] in ('claimed', 'uncertain', 'submitted')
-                and (previous['workflow_run_id'], previous['blocked_since']) != episode):
-            # A distinct blocked episode is independent; retain the old
-            # uncertain receipt while assigning the new episode a new key.
-            self.attention.update_clock(uow, agent_id, {'reminder_sequence': advice['reminder_sequence'] + 1})
-            advice = clock_advice(uow, agent_id, self.attention, now)
-            state = self.attention.state(uow, agent_id)
-            previous = None
         if previous and previous['state'] == 'uncertain':
-            # A reminder that was handed over and never confirmed is counted as not sent, so it is still owed. Its
-            # record stays uncertain under its own key and a new occurrence takes its place with the same due time:
-            # left in place, it kept every later reminder from being recorded until the focus changed. A confirmation
-            # that still arrives is recorded on the old occurrence and moves nothing.
+            # Keep the unresolved receipt under its old key and assign the owed occurrence a new sequence.
             self.attention.update_clock(uow, agent_id, {'reminder_sequence': advice['reminder_sequence'] + 1})
-            advice = clock_advice(uow, agent_id, self.attention, now)
+            advice = clock_advice(uow, agent_id, self.attention, now, board_mode=mode)
             kind, due = advice.get('kind'), advice.get('due_at')
             if not kind or not due:
                 return
@@ -468,38 +306,26 @@ class AttentionRuntime:
                 uow.connection.execute("UPDATE attention_reminders SET state='pending',route=NULL,claim_token=NULL,"
                     'claim_consumer_id=NULL,claim_binding_generation=NULL,claim_expires_at=NULL,updated_at=?,revision=revision+1 '
                     "WHERE id=? AND state='cancelled' AND emission_started_at IS NULL", (now, previous['id']))
-            # Settling a proven delivery advances the sequence, whereas an
-            # uncertain native input remains quarantined under its old key.
-            advice = clock_advice(uow, agent_id, self.attention, now)
+            advice = clock_advice(uow, agent_id, self.attention, now, board_mode=mode)
             kind, due = advice.get('kind'), advice.get('due_at')
             if not kind or not due:
                 return
             state = self.attention.state(uow, agent_id)
         not_before = advice.get('chat_not_before') or due
-        episode = _blocked_episode(uow, agent_id, state) if kind == 'workflow_detach' else None
-        if kind == 'workflow_detach' and not episode:
-            return
-        # The statement below changes nothing for an occurrence that is already recorded with these values, or
-        # that is no longer pending, yet running it would still take the writer. That is the usual case on every
-        # pass and every tool call, so it is decided by a read; the statement keeps its own conditions.
-        current = uow.connection.execute('SELECT state,due_at,not_before,workflow_run_id,blocked_since '
-            'FROM attention_reminders WHERE agent_id=? AND kind=? AND focus_generation=? AND sequence=?',
+        current = uow.connection.execute('SELECT state,due_at,not_before FROM attention_reminders '
+            'WHERE agent_id=? AND kind=? AND focus_generation=? AND sequence=?',
             (agent_id, kind, state['focus_generation'], advice['reminder_sequence'])).fetchone()
-        if current is not None and (current['state'] != 'pending' or (
-                current['due_at'] == due and current['not_before'] == not_before
-                and (current['workflow_run_id'], current['blocked_since']) == (episode or (None, None)))):
+        if current is not None and (current['state'] != 'pending' or
+                (current['due_at'] == due and current['not_before'] == not_before)):
             return
         uow.connection.execute('INSERT INTO attention_reminders '
             '(id,agent_id,kind,focus_generation,sequence,due_at,not_before,workflow_run_id,blocked_since,state,created_at,updated_at,revision) '
-            "VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,1) ON CONFLICT DO UPDATE SET due_at=excluded.due_at,"
-            'not_before=excluded.not_before,workflow_run_id=excluded.workflow_run_id,blocked_since=excluded.blocked_since,'
-            'updated_at=excluded.updated_at,revision=attention_reminders.revision+1 '
+            "VALUES(?,?,?,?,?,?,?,NULL,NULL,'pending',?,?,1) ON CONFLICT DO UPDATE SET due_at=excluded.due_at,"
+            'not_before=excluded.not_before,updated_at=excluded.updated_at,revision=attention_reminders.revision+1 '
             "WHERE attention_reminders.state='pending' AND (attention_reminders.due_at<>excluded.due_at "
-            'OR attention_reminders.not_before<>excluded.not_before '
-            'OR attention_reminders.workflow_run_id IS NOT excluded.workflow_run_id '
-            'OR attention_reminders.blocked_since IS NOT excluded.blocked_since)',
+            'OR attention_reminders.not_before<>excluded.not_before)',
             (str(uuid4()), agent_id, kind, state['focus_generation'], advice['reminder_sequence'],
-             due, not_before, episode[0] if episode else None, episode[1] if episode else None, now, now))
+             due, not_before, now, now))
 
     def _settle_chat(self, uow, row, native, now, *, clear_board_key=True):
         state = native['state'] if native else 'pending'
@@ -710,24 +536,6 @@ class HookClaims:
     def __init__(self, eligible, delivered):
         self.eligible = eligible
         self.delivered = delivered
-
-    def claim(self, uow, occurrence_id, consumer_id, binding_generation, now):
-        now = _stamp(_time(now))
-        conn = uow.connection
-        row = conn.execute('SELECT * FROM attention_reminders WHERE id=?', (occurrence_id,)).fetchone()
-        if not row or row['state'] != 'pending' or not self.eligible(uow, row, consumer_id, binding_generation, now):
-            return None
-        token = str(uuid4())
-        expires = _stamp(_time(now) + timedelta(seconds=60))
-        changed = conn.execute("UPDATE attention_reminders SET state='claimed',route='hook',claim_token=?,"
-            'claim_consumer_id=?,claim_binding_generation=?,claim_expires_at=?,emission_started_at=NULL,'
-            'updated_at=?,revision=revision+1 WHERE id=? AND state=\'pending\' AND revision=?',
-            (token, consumer_id, binding_generation, expires, now, occurrence_id, row['revision']))
-        if changed.rowcount != 1:
-            return None
-        return {'id': occurrence_id, 'claim_token': token, 'claim_consumer_id': consumer_id,
-                'claim_binding_generation': binding_generation, 'focus_generation': row['focus_generation'],
-                'revision': row['revision'] + 1, 'claim_expires_at': expires}
 
     def begin(self, uow, claim, now):
         now = _stamp(_time(now))

@@ -195,6 +195,17 @@ class FilterTest(unittest.TestCase):
         self.assertEqual([message["id"] for message in filtered["messages"]], ["4"])
         self.assertEqual(filtered["next_before"], "cursor")
 
+    def test_sent_hides_private_messages_and_copies(self):
+        answer = {"messages": [{"chat_id": HIDDEN, "id": "secret"},
+                               {"chat_id": SEND, "id": "silent"},
+                               {"chat_id": OTHER, "id": "visible", "copies": [
+                                   {"chat_id": ALIAS, "message_id": "secret"},
+                                   {"chat_id": SEND, "message_id": "silent"},
+                                   {"chat_id": OTHER, "message_id": "allowed"}]}]}
+        filtered = privacy.filter_read("sent", answer, RULES)
+        self.assertEqual([m["id"] for m in filtered["messages"]], ["visible"])
+        self.assertEqual(filtered["messages"][0]["copies"], [{"chat_id": OTHER, "message_id": "allowed"}])
+
     def test_changes_lose_items_by_their_message_chat_id(self):
         answer = {"changes": [{"cursor": 1, "message": {"chat_id": HIDDEN, "id": "1"}},
                               {"cursor": 2, "message": {"chat_id": SEND, "id": "3"}},

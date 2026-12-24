@@ -40,26 +40,8 @@
       "previous_source": "agents/attention_prompt.py"
     },
     {
-      "id": "attention-continue",
-      "path": "messages/attention-continue.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
       "id": "attention-data",
       "path": "messages/attention-data.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-detach",
-      "path": "messages/attention-detach.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "attention prompt",
@@ -74,24 +56,6 @@
       "trigger": "attention prompt",
       "audience": "registered agents; role/runtime conditions retained by the caller",
       "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-focus",
-      "path": "messages/attention-focus.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-focus-transition",
-      "path": "messages/attention-focus-transition.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "agents/attention.py",
-      "audience": "registered agent",
-      "previous_source": "qorqut-code/app/qorqut/agents/attention.py:446"
     },
     {
       "id": "attention-more",
@@ -135,17 +99,6 @@
       "id": "attention-oversight",
       "path": "messages/attention-oversight.md",
       "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "the configured coordinator; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-focus-held",
-      "path": "messages/attention-focus-held.md",
-      "parameters": [
-        "AGE"
-      ],
       "status": "conditional",
       "trigger": "attention prompt",
       "audience": "the configured coordinator; role/runtime conditions retained by the caller",
@@ -921,15 +874,6 @@
     {
       "id": "workspace-worker-browser",
       "path": "messages/workspace-worker-browser.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "trusted workspace preparation",
-      "audience": "prepared native agent",
-      "previous_source": "bootstrap/preparation.py:build_projection"
-    },
-    {
-      "id": "workspace-worker-delegation",
-      "path": "messages/workspace-worker-delegation.md",
       "parameters": [],
       "status": "conditional",
       "trigger": "trusted workspace preparation",

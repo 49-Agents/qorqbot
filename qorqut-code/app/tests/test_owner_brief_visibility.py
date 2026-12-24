@@ -22,9 +22,10 @@ NOTE = 'Private coordinator note for this handoff'
 
 
 class BriefReaders:
-    """The real brief and Task operations, with operation grants intentionally left open."""
+    """Frozen historical briefs and real Task operations, with grants intentionally left open."""
     agent = research.ResearchSpecRequestTests.agent
     payload = research.ResearchSpecRequestTests.payload
+    historical = research.ResearchSpecRequestTests.historical
     ok = research.ResearchSpecRequestTests.ok
 
     def setUp(self):
@@ -32,8 +33,7 @@ class BriefReaders:
         self.project_id = self.project if self.scoped else None
         self.source = {'type': 'task', 'id': 'project-work' if self.scoped else 'work', 'project_id': self.project_id}
         self.worker = self.agent('session')
-        self.brief = self.ok(self.call(self.coordinator, 'brief_submit',
-            **self.payload(scope='project' if self.scoped else 'global')))['signoff']
+        self.brief = self.historical(self.payload(scope='project' if self.scoped else 'global'))['signoff']
         self.assertEqual(self.brief['review_project_id'], self.project_id)
         self.target = {'signoff_id': self.brief['id']}
 
@@ -314,12 +314,12 @@ class ProjectBriefReaders(BriefReaders, unittest.TestCase):
 class OwnerBriefSubmittedVisibilityTests(unittest.TestCase):
     agent = research.ResearchSpecRequestTests.agent
     payload = research.ResearchSpecRequestTests.payload
-    submit = research.ResearchSpecRequestTests.submit
+    historical = research.ResearchSpecRequestTests.historical
     ok = research.ResearchSpecRequestTests.ok
 
     def setUp(self):
         research.ResearchSpecRequestTests.setUp(self)
-        self.card = self.ok(self.submit())["signoff"]
+        self.card = self.historical()["signoff"]
 
     def test_owner_and_coordinator_only(self):
         for caller in (self.ctx, self.coordinator, self.agent("session")):

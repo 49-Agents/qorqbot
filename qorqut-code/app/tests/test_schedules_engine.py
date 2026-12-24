@@ -613,7 +613,7 @@ class MessageScheduleEngineTests(RunCase):
                 (recips, timing),
             )
             res1 = upgrade.apply(conn, NO_EXTENSIONS)
-            self.assertEqual(res1['added'], [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES])
+            self.assertEqual(res1['added'][:3], [BROADCASTS_SCHEDULES, REMINDERS_SCHEDULES, ROUTINES_SCHEDULES])
             rows1 = conn.execute('SELECT broadcast_id,occurrence,state,payload_json FROM broadcast_deliveries').fetchall()
             self.assertEqual(len(rows1), 1)
             self.assertEqual((rows1[0][0], rows1[0][1], rows1[0][2]), ('b1', 1, 'pending'))

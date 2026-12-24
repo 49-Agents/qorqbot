@@ -29,6 +29,7 @@ import re
 import sqlite3
 
 from qorqut.transcript_provenance import is_compaction
+from qorqut.native_chat.compaction import ended_within_cut_window
 
 from . import store
 
@@ -393,6 +394,8 @@ class Joins:
         self.continues: dict[str, dict] = {}   # conversation id -> {prev, compaction_id}
         self.continued_by: dict[str, dict] = {}
         self.requests: dict[str, list] = {}    # conversation id -> [(requested_at, compaction_id, tokens)]
+        self.session_ended_at = []
+        self.finalized = False
         self.loaded = conn is not None
         if conn is not None:
             self._load()
@@ -413,6 +416,14 @@ class Joins:
     _INPUT_COLUMNS = "id, input_type, source_key, marker, metadata_json, evidence_json, created_at, state"
 
     def _load(self):
+        ended = self._query(
+            "SELECT ended_at FROM native_sessions WHERE agent_id=? AND provider=? AND conversation_id=? AND ended_at IS NOT NULL",
+            (self.agent_id, self.provider, self.conv))
+        self.session_ended_at = [row[0] for row in ended]
+        captures = self._query(
+            "SELECT finalized FROM native_captures WHERE agent_id=? AND provider=? AND conversation_id=?",
+            (self.agent_id, self.provider, self.conv))
+        self.finalized = bool(captures and captures[0][0])
         for row in self._query(
                 f"SELECT {self._INPUT_COLUMNS} FROM native_inputs WHERE agent_id=? AND session_id IN "
                 "(SELECT id FROM native_sessions WHERE agent_id=? AND conversation_id=?) ORDER BY created_at",
@@ -454,6 +465,10 @@ class Joins:
             ids = _loads_list(rows[0][1]) if rows else []
             self._attempts[attempt_id] = {"event_ids": ids, "kind": rows[0][0]} if rows else None
         return self._attempts[attempt_id]
+
+    def session_cut(self, at):
+        """Whether this native conversation ended within the shared cut window after ``at``."""
+        return any(ended_within_cut_window(at, ended_at) for ended_at in self.session_ended_at)
 
     def input_for(self, cls, info, uuids, only_one=True):
         """The ``native_inputs`` row of one delivered input: by the exact marker of a system input, else by the record's uuid,
@@ -951,8 +966,12 @@ class Parser:
                 refs["dropped_prompt_uuids"] = dropped
             if ids:
                 refs["dropped_native_input_ids"] = ids
-            self.add(**base, actor="owner", kind="owner_interrupt", summary=interrupt_summary(info["text"]), refs=refs,
-                     text=info["text"])
+            if joins.session_cut(base["ts"]):
+                self.add(**base, actor="system", kind="session_cut", summary="cut off when Qorqbot ended the session", refs=refs,
+                         text=info["text"])
+            else:
+                self.add(**base, actor="owner", kind="owner_interrupt", summary=interrupt_summary(info["text"]), refs=refs,
+                         text=info["text"])
         elif cls == "notice":
             actor, summary, body, extra = notice_event(info)
             refs.update(extra)
@@ -1221,12 +1240,27 @@ class CodexParser(Parser):
         super().__init__(agent_id, "codex", conv, joins, state, **kwargs)
         self.last_agent: dict[str, list] = {turn: list(pos) for turn, pos in (state.last_agent or {}).items()}
         self.fresh_rows: dict[str, dict] = {}   # turn id -> the last agent message row emitted in this slice
+        self.pending_cut_calls = {}
+        self.last_input_offset = None
+        for key, value in state.pending.items():
+            if key == "codex:last_input" and isinstance(value, list) and value:
+                self.last_input_offset = value[0]
+            elif key.startswith("codex:call:") and isinstance(value, list) and len(value) >= 5:
+                self.pending_cut_calls[key[len("codex:call:"):]] = value
 
     def finish(self):
+        if self.joins.finalized and self.pending_cut_calls:
+            call = max(self.pending_cut_calls.values(), key=lambda item: item[0])
+            if self.last_input_offset is None or self.last_input_offset < call[0]:
+                self.interrupt((call[0], call[1]), call[3], "[Request interrupted by user for tool use]", turn=call[2])
+            self.pending_cut_calls.clear()
         return {}
 
     def state_after(self, off, seen):
-        return State(off, self.turn, {}, None, self.last_agent, seen, self.run)
+        pending = {"codex:call:" + call_id: call for call_id, call in self.pending_cut_calls.items()}
+        if self.last_input_offset is not None:
+            pending["codex:last_input"] = [self.last_input_offset]
+        return State(off, self.turn, pending, None, self.last_agent, seen, self.run)
 
     def feed(self, record):
         value = record.value
@@ -1248,6 +1282,31 @@ class CodexParser(Parser):
                                                 f"cli {payload.get('cli_version') or '?'})"),
                          refs={"originator": payload.get("originator"), "cwd": payload.get("cwd")})
             return
+        if kind == "event_msg" and payload.get("type") == "turn_aborted":
+            self.interrupt(at, payload.get("timestamp") or value.get("timestamp"), "[Request interrupted by user]",
+                           turn=payload.get("turn_id"))
+            return
+        if kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "developer":
+            text = _codex_text(payload.get("content")).lstrip()
+            if text.startswith("<turn_aborted>"):
+                self.interrupt(at, payload.get("timestamp") or value.get("timestamp"), text,
+                               turn=payload.get("turn_id"))
+            return
+        if kind == "response_item" and payload.get("type") == "message" and payload.get("role") == "user":
+            if classify_input(_codex_text(payload.get("content")), "human")[0] is not None:
+                self.last_input_offset = record.offset
+            return
+        if kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call"):
+            call_id = payload.get("call_id") or payload.get("id")
+            if isinstance(call_id, str) and call_id:
+                stamp = payload.get("timestamp") or value.get("timestamp")
+                self.pending_cut_calls[call_id] = [record.offset, record.length, self.turn, stamp, payload.get("name")]
+            return
+        if kind == "response_item" and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
+            call_id = payload.get("call_id") or payload.get("id")
+            if call_id:
+                self.pending_cut_calls.pop(call_id, None)
+            return
         if kind != "event_msg":
             return
         inner = payload.get("type")
@@ -1257,6 +1316,14 @@ class CodexParser(Parser):
             self.task_complete(payload)
         elif inner == "item_completed" and isinstance(payload.get("item"), dict):
             self.item(at, value, payload, payload["item"])
+
+    def interrupt(self, at, ts, text, *, turn=None):
+        cut = self.joins.session_cut(ts)
+        self.add(at=at, ts=ts, turn_id=turn or self.turn, actor="system" if cut else "owner",
+                 kind="session_cut" if cut else "owner_interrupt",
+                 summary="cut off when Qorqbot ended the session" if cut else interrupt_summary(text),
+                 text=text, refs={"turn_id": turn} if turn else {})
+        self.pending_cut_calls = {identity: call for identity, call in self.pending_cut_calls.items() if call[0] > at[0]}
 
     @staticmethod
     def item_ts(payload, value, which):
@@ -1359,6 +1426,8 @@ class CodexParser(Parser):
         if cls is None:
             self.skip(info.get("label", "other"))
             return
+        if cls in ("owner_chat", "owner_telegram", "nudge", "bootstrap_recovery", "wake", "handoff_request"):
+            self.last_input_offset = at[0]
         # A Codex notice or recovery has no application marker to join on; the typed text stands for it.
         self.input_row_codex(at, item, cls, info, text, ts, turn)
 
@@ -1388,8 +1457,12 @@ class CodexParser(Parser):
             self.add(**base, actor="system", kind="handoff_request", refs=refs, text=info["text"],
                      summary="context nearly full: Qorqut asked the agent to file a handoff")
         elif cls == "owner_interrupt":
-            self.add(**base, actor="owner", kind="owner_interrupt", summary=interrupt_summary(info["text"]), refs=refs,
-                     text=info["text"])
+            if self.joins.session_cut(stamp):
+                self.add(**base, actor="system", kind="session_cut", summary="cut off when Qorqbot ended the session", refs=refs,
+                         text=info["text"])
+            else:
+                self.add(**base, actor="owner", kind="owner_interrupt", summary=interrupt_summary(info["text"]), refs=refs,
+                         text=info["text"])
         elif cls == "notice":
             actor, summary, body, extra = notice_event(info)
             refs.update(extra)

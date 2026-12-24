@@ -106,7 +106,9 @@ class FakeDatabase:
     def __init__(self):
         self.conn = sqlite3.connect(":memory:")
         self.conn.executescript("""
-            CREATE TABLE native_sessions (id TEXT, agent_id TEXT, conversation_id TEXT);
+            CREATE TABLE native_sessions (id TEXT, agent_id TEXT, provider TEXT, conversation_id TEXT,
+                generation INTEGER, ended_at TEXT);
+            CREATE TABLE native_captures (agent_id TEXT, provider TEXT, conversation_id TEXT, finalized INTEGER);
             CREATE TABLE native_inputs (id TEXT, agent_id TEXT, session_id TEXT, input_type TEXT, source_key TEXT, marker TEXT,
                 metadata_json TEXT, evidence_json TEXT, created_at TEXT, state TEXT);
             CREATE TABLE native_replies (id TEXT, agent_id TEXT, provider TEXT, conversation_id TEXT, identity_kind TEXT,
@@ -114,7 +116,7 @@ class FakeDatabase:
             CREATE TABLE compactions (id TEXT, agent_id TEXT, requested_at TEXT, request_json TEXT, opened_json TEXT);
             CREATE TABLE inbox_nudge_attempts (id TEXT, kind TEXT, event_ids_json TEXT);
         """)
-        self.conn.execute("INSERT INTO native_sessions VALUES ('s1', ?, ?)", (AGENT, CONV))
+        self.conn.execute("INSERT INTO native_sessions VALUES ('s1', ?, 'claude', ?, 1, NULL)", (AGENT, CONV))
 
     def input(self, ident, input_type, *, message_uuid=None, marker_=None, created="2026-12-03T11:59:50.500000Z",
               source_key="chat:1", metadata=None, state="submitted"):
@@ -175,6 +177,28 @@ class ClaudeInputTests(unittest.TestCase):
         row = one(rows, "owner_interrupt")
         self.assertEqual((row["actor"], row["full"], row["summary"]), ("owner", 1, "interrupted the request (during a tool call)"))
         self.assertEqual(row["refs"]["dropped_prompt_uuids"], ["x1"])
+
+    def test_an_interrupt_before_a_claude_session_end_is_a_system_cut_but_an_owner_stop_stays_an_interrupt(self):
+        cut = FakeDatabase()
+        cut.conn.execute("UPDATE native_sessions SET ended_at=?", (stamp(15),))
+        row = one(Feed(joins=cut.joins()).feed(user("[Request interrupted by user for tool use]", 7)).rows(), "session_cut")
+        self.assertEqual((row["actor"], row["summary"]), ("system", "cut off when Qorqbot ended the session"))
+
+        for ended_at in (None, stamp(60)):
+            with self.subTest(ended_at=ended_at):
+                owner_stop = FakeDatabase()
+                if ended_at is not None:
+                    owner_stop.conn.execute("UPDATE native_sessions SET ended_at=?", (ended_at,))
+                row = one(Feed(joins=owner_stop.joins()).feed(
+                    user("[Request interrupted by user for tool use]", 7)).rows(), "owner_interrupt")
+                self.assertEqual(row["actor"], "owner")
+
+    def test_an_earlier_cut_still_matches_when_a_later_session_of_the_conversation_ended(self):
+        db = FakeDatabase()
+        db.conn.execute("UPDATE native_sessions SET ended_at=? WHERE id='s1'", (stamp(15),))
+        db.conn.execute("INSERT INTO native_sessions VALUES ('s2', ?, 'claude', ?, 2, ?)", (AGENT, CONV, stamp(60)))
+        row = one(Feed(joins=db.joins()).feed(user("[Request interrupted by user for tool use]", 7)).rows(), "session_cut")
+        self.assertEqual(row["actor"], "system")
 
     def test_a_nudge_joins_its_attempt_and_its_inbox_events(self):
         db = FakeDatabase().input("in-2", "inbox_nudge", marker_="marker-12345678", message_uuid="u8",
@@ -552,6 +576,39 @@ class CodexTests(unittest.TestCase):
 
     def user_item(self, ident, body, **kwargs):
         return self.item({"type": "UserMessage", "id": ident, "content": [{"type": "text", "text": body}]}, **kwargs)
+
+    def test_a_codex_turn_abort_is_a_session_cut_when_the_process_ends_within_the_window(self):
+        db = FakeDatabase()
+        db.conn.execute("UPDATE native_sessions SET provider='codex', ended_at=?", (stamp(15),))
+        joins = transcripts.Joins(db.conn, AGENT, "codex", CONV)
+        row = one(Feed("codex", joins=joins).feed(self.event({"type": "turn_aborted", "turn_id": self.TURN}, stamp(7))).rows(),
+                  "session_cut")
+        self.assertEqual((row["actor"], row["summary"]), ("system", "cut off when Qorqbot ended the session"))
+
+        no_end = FakeDatabase()
+        no_end.conn.execute("UPDATE native_sessions SET provider='codex'")
+        joins = transcripts.Joins(no_end.conn, AGENT, "codex", CONV)
+        row = one(Feed("codex", joins=joins).feed(self.event({"type": "turn_aborted", "turn_id": self.TURN}, stamp(7))).rows(),
+                  "owner_interrupt")
+        self.assertEqual(row["actor"], "owner")
+
+    def test_a_final_codex_call_without_output_is_a_cut_record_after_final_capture(self):
+        db = FakeDatabase()
+        db.conn.execute("UPDATE native_sessions SET provider='codex', ended_at=?", (stamp(15),))
+        db.conn.execute("INSERT INTO native_captures VALUES (?, 'codex', ?, 1)", (AGENT, CONV))
+        joins = transcripts.Joins(db.conn, AGENT, "codex", CONV)
+        call = {"type": "response_item", "timestamp": stamp(7),
+                "payload": {"type": "function_call", "call_id": "c1", "name": "tasks_get", "arguments": "{}"}}
+        rows = Feed("codex", joins=joins).feed(call).rows()
+        row = one(rows, "session_cut")
+        self.assertEqual(row["actor"], "system")
+
+        db.conn.execute("DELETE FROM native_captures")
+        db.conn.execute("INSERT INTO native_captures VALUES (?, 'codex', ?, 1)", (AGENT, CONV))
+        joins = transcripts.Joins(db.conn, AGENT, "codex", CONV)
+        rows = Feed("codex", joins=joins).feed(call, self.user_item("u2", "Keep going", started=1796299208000,
+                                                                       completed=1796299209000)).rows()
+        self.assertNotIn("session_cut", [row["kind"] for row in rows])
 
     def agent_item(self, ident, body, **kwargs):
         return self.item({"type": "AgentMessage", "id": ident, "content": [{"type": "text", "text": body}]}, **kwargs)

@@ -5,8 +5,9 @@ whose skill set changed cannot repair itself: its next hook is refused with ``re
 So after each change of the set of extensions in effect for some agents (``ExtensionRegistry.subscribe``: a switch, a
 change of status into or out of ``ready``, a plugin part installed, updated or removed at start, or an extension taken out
 of effect for a fault in its layer copy), the session of each of them that is open is closed and opened again
-(``SessionOpener.restart``), resuming its conversation, and the new session is sent one notice saying what changed. As
-with a change of account (``account_switch.py``), nothing asks, waits for a quiet moment or protects a running turn.
+(``SessionOpener.restart``), resuming its conversation, and the opener sends the new session its one general restart notice
+(``SessionOpener.RESTART_NOTICE``). As with a change of account (``account_switch.py``), nothing asks, waits for a quiet moment
+or protects a running turn.
 
 Restarts run off the committing thread. Changes made while the service starts (``sync``) are held until Chat has started
 (``release``). An agent with no session open, or one that is off or paused, is left alone: its next session is prepared
@@ -20,27 +21,11 @@ import logging
 import threading
 import uuid
 
-from qorqut_operations.contracts import DomainError
-
 from qorqut.managed_runtime import mode
 from . import store
 from .account_switch import restart_session
 
 LOG = logging.getLogger(__name__)
-
-# The notice is a system message, not the owner's: it starts with an opening tag, as the account notices do.
-NOTICE = ('<qorqut-extension-notice>\n{changes} Please carry on with what you were doing. This notice needs no other '
-          'reply.\n</qorqut-extension-notice>')
-# One sentence for each extension in the notice, by what happened: the owner's switch, an update of its plugin part, or
-# otherwise the state it is in now (a change of status, or what a start found).
-SWITCHED_ON = "The extension {name} was switched on for you."
-SWITCHED_OFF = "The extension {name} was switched off for you."
-UPDATED = "The extension {name} was updated."
-IN_EFFECT = "The extension {name} is now in effect for you."
-REMOVED = "The extension {name} was removed."
-NEEDS_ATTENTION = "The extension {name} was taken out of use because it needs attention."
-UNSUPPORTED = "The extension {name} was taken out of use because it cannot run on this computer."
-NOT_IN_EFFECT = "The extension {name} is no longer in effect for you."
 
 # What happens to the agent's session, for the owner's switch and the log line of every change.
 SESSION = {
@@ -105,30 +90,6 @@ class ExtensionRestarts:
             return "terminal"
         return "restarted" if self._open(agent_id) else "not_open"
 
-    def notice(self, agent_id, items) -> str:
-        return NOTICE.format(changes=" ".join(self._sentence(agent_id, ext_id, what) for ext_id, what in items))
-
-    def _sentence(self, agent_id, ext_id, what) -> str:
-        try:
-            entry = self.extensions.get(ext_id)
-        except DomainError:
-            return REMOVED.format(name=ext_id)
-        name = entry.manifest.name if entry.manifest else ext_id
-        on = self.extensions.is_on(ext_id, agent_id)
-        if what == "updated":
-            sentence = UPDATED
-        elif what == "switch":
-            sentence = SWITCHED_ON if on else SWITCHED_OFF
-        elif on:
-            sentence = IN_EFFECT
-        elif entry.status == "needs_attention":
-            sentence = NEEDS_ATTENTION
-        elif entry.status == "unsupported":
-            sentence = UNSUPPORTED
-        else:
-            sentence = NOT_IN_EFFECT
-        return sentence.format(name=name)
-
     def restart(self, affected) -> dict:
         """Restart the open session of each agent in ``affected`` (agent id to its ``(extension, what)`` changes). Returns
         each agent's outcome: a key of ``SESSION``, or ``failed``."""
@@ -148,6 +109,6 @@ class ExtensionRestarts:
             profile = store.active_profile(uow.connection, agent_id, self.chat.runtime.paths)
         if profile is None:
             return "not_open"
-        restarted = restart_session(self.chat, profile, self.notice(agent_id, items), f"extensions:{uuid.uuid4().hex}",
+        restarted = restart_session(self.chat, profile, None, f"extensions:{uuid.uuid4().hex}",
                                     "an extension change")
         return "restarted" if restarted else "failed"

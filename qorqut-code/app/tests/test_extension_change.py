@@ -134,10 +134,6 @@ class ListTest(ChangeCase):
             self.write(lambda uow: listed.set_status("network", "ready", uow=uow))
         self.assertIsNone(listed.plugin_file("network", "hooks.yaml"))
         self.assertEqual((listed.on_for("agent-ordubashy"), listed.active("network")), ((), False))
-        from qorqut.native_chat.extension_restart import ExtensionRestarts
-        restarts = ExtensionRestarts(mock.Mock(), listed, start=lambda work: work())
-        # An offered id is not an installed extension to the notice either.
-        self.assertIn("The extension network was removed.", restarts.notice("agent-ordubashy", [("network", "switch")]))
 
     def test_an_installed_extension_is_listed_once(self):
         self.place()
