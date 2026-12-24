@@ -124,7 +124,8 @@ class CalendarOperations:
                           description=descriptions[name])
             if name in READS:
                 descriptor = OperationDescriptor(name, SCHEMAS[name], effect_kind="read", external_read=True,
-                    read=lambda c, a, o, u, op=name: self.read(c, a, u, op), **common)
+                    read=lambda c, a, o, u, op=name: self.read(c, a, u, op),
+                    read_outside=lambda c, a, o, op=name: self.read_outside(c, a, op), **common)
             else:
                 descriptor = OperationDescriptor(name, SCHEMAS[name], effect_kind="compound",
                     prepare=lambda c, a, o, u, op=name: self.prepare(c, a, o, u, op),
@@ -172,8 +173,9 @@ class CalendarOperations:
         except (OSError, ValueError):
             raise DomainError("invalid_configuration", "Calendar configuration must be valid private JSON (chmod 600)") from None
 
-    def provider(self, connection_id):
-        config = self.config().get(connection_id)
+    def provider(self, connection_id, config=None):
+        """The adapter for one connection; ``config`` is the connection table when the caller has already read it."""
+        config = self.config().get(connection_id) if config is None else config.get(connection_id)
         if not config:
             raise DomainError("not_found", "Calendar connection is not configured")
         name = config.get("provider")
@@ -196,6 +198,29 @@ class CalendarOperations:
                     errors.append({"connection_id": identity, "code": exc.code, "message": exc.message})
             return {"calendars": calendars, "errors": errors, "configured": bool(self.config())}
         with self.provider(args["connection_id"]) as provider:
+            if operation == READS[1]:
+                return provider.events(plain(args))
+            return {"event": provider.get(args["calendar_id"], args["event_id"])}
+
+    def read_outside(self, ctx, args, operation):
+        """The same reads as ``read``: the access check alone inside a database unit, then every provider call after it.
+
+        ``_grant`` reads the installation and agent-profile rows, so the check needs a unit. It is closed before a
+        provider is asked anything, so a slow provider holds no pooled connection and no read snapshot. The connection
+        table is read once for the whole read; within one operation it cannot answer differently than a second read."""
+        with self.runtime.database.read() as uow:
+            self.access(ctx, uow)
+        config = self.config()
+        if operation == READS[0]:
+            calendars, errors = [], []
+            for identity in config:
+                try:
+                    with self.provider(identity, config) as provider:
+                        calendars.extend(provider.calendars())
+                except DomainError as exc:
+                    errors.append({"connection_id": identity, "code": exc.code, "message": exc.message})
+            return {"calendars": calendars, "errors": errors, "configured": bool(config)}
+        with self.provider(args["connection_id"], config) as provider:
             if operation == READS[1]:
                 return provider.events(plain(args))
             return {"event": provider.get(args["calendar_id"], args["event_id"])}

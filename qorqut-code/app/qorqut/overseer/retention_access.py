@@ -42,7 +42,11 @@ class RetentionEventAccess:
                 unique[json.dumps(ref, sort_keys=True, separators=(',', ':'), ensure_ascii=False)] = ref
         return list(unique.values())
 
-    def _resolve(self, uow):
+    def _resolve(self, uow, receipt=None):
+        """The event, its source, the binding, the current context and session, decided from what is stored now.
+
+        ``receipt`` is the already loaded receipt of a ``native_capture`` event: a caller that already read it before
+        opening its write unit passes it, so the same receipt is compared without reading the archive here."""
         event = uow.connection.execute('SELECT * FROM overseer_retention_events WHERE event_key=?', (self.event_key,)).fetchone()
         if event is None:
             raise DomainError('forbidden', 'Retention event is unavailable')
@@ -67,11 +71,14 @@ class RetentionEventAccess:
             if uow.connection.execute('SELECT 1 FROM native_captures WHERE agent_id=? AND provider=? AND conversation_id=?',
                     (holder, source['provider'], source['conversation_id'])).fetchone() is None:
                 raise DomainError('evidence_unavailable', 'The registered capture is unavailable')
+            # The active profile is still checked here; only the archive file itself is read where the caller
+            # already read it, before this unit was opened.
             profile_view = store.active_profile(uow.connection, holder, self.runtime.paths)
-            try:
-                receipt = self.runtime.native_chat.indexer.archive(profile_view).load_receipt(source['receipt_id'])
-            except Exception as error:
-                raise DomainError('evidence_unavailable', 'The committed capture receipt is unavailable') from error
+            if receipt is None:
+                try:
+                    receipt = self.runtime.native_chat.indexer.archive(profile_view).load_receipt(source['receipt_id'])
+                except Exception as error:
+                    raise DomainError('evidence_unavailable', 'The committed capture receipt is unavailable') from error
             if (receipt.agent_id, receipt.provider, receipt.conversation_id, receipt.archive_id) != (
                     holder, session['provider'], session['conversation_id'], source.get('archive_id')):
                 raise DomainError('forbidden', 'The capture receipt names another lineage')

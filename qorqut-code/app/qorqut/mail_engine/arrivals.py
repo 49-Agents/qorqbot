@@ -249,7 +249,7 @@ class Arrivals:
         ranges = "|".join(f"{c['source']}:{c['epoch']}:{min(i['seq'] for i in c['items'])}-{c['seq']}" for c in found)
         source_id = "m" + hashlib.sha256(ranges.encode()).hexdigest()[:32]
         summary = f"{total} new {'mail' if total == 1 else 'mails'}"
-        with self.runtime.database.transaction() as uow:
+        with self.runtime.database.transaction(operation="mail_arrivals.write") as uow:
             from qorqut.management.identity import configured_ordubashy
             agent_id = configured_ordubashy(uow)
             if agent_id is None:

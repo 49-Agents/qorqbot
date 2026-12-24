@@ -69,7 +69,7 @@ class BroadcastDispatch:
             self.application.ensure_writes_open(uow)
             if not uow.connection.execute(DUE, (_stamp(now),)).fetchone():
                 return None
-        with self.database.transaction() as uow:
+        with self.database.transaction(operation="inbox_dispatch.tick") as uow:
             self.application.ensure_writes_open(uow)
             found = uow.connection.execute(DUE, (_stamp(now),)).fetchone()
             if not found:
@@ -133,7 +133,7 @@ class BroadcastDispatch:
                 return
             payload = json.loads(delivery['payload_json'])
             input_reserved = False
-            with self.database.transaction() as uow:
+            with self.database.transaction(operation="inbox_dispatch.deliver_record") as uow:
                 self.application.ensure_writes_open(uow)
                 current = uow.connection.execute("SELECT state FROM broadcast_deliveries WHERE broadcast_id=? "
                     "AND occurrence=? AND recipient_id=?", (broadcast_id, occurrence, delivery['recipient_id'])).fetchone()
@@ -166,7 +166,7 @@ class BroadcastDispatch:
                     detail = result.get('detail')
                 except Exception:
                     state, detail = 'uncertain', 'Delivery outcome is uncertain'
-                with self.database.transaction() as uow:
+                with self.database.transaction(operation="inbox_dispatch.deliver_settle") as uow:
                     self._finish(uow, delivery, state, _stamp(self.clock()), detail=detail, prior='uncertain')
 
     def _inbox(self, payload, delivery, uow):

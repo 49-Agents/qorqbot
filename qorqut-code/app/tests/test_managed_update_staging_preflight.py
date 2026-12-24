@@ -50,6 +50,7 @@ class Harness(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root)
         self.previous = dict(publication_unix._staging)
+        publication_unix._staging.clear()       # the product closes the descriptor it replaces, and this one is kept
         self.addCleanup(self.restore_staging)
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)

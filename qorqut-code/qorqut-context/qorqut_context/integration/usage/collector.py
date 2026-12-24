@@ -251,7 +251,7 @@ class ContextUsageCollector:
             return self._unavailable(traversal, problem["code"], problem["message"], none)
         status = "partial" if following is not None else "ready"
         try:
-            with self.database.transaction() as uow:
+            with self.database.transaction(operation="usage_collector.page") as uow:
                 result = (context_usage.ingest(uow, driver_id=self.driver_id, input_id=traversal.input_id, receipts=items)
                           if items else None)
                 context_usage.record_scan(uow, driver_id=self.driver_id, input_id=traversal.input_id,
@@ -308,7 +308,7 @@ class ContextUsageCollector:
         """Record the bounded diagnostic and let the scan move on; if even that cannot be saved, say so explicitly."""
         error = _bounded(code, message)
         try:
-            with self.database.transaction() as uow:
+            with self.database.transaction(operation="usage_collector.unavailable") as uow:
                 context_usage.record_scan(uow, driver_id=self.driver_id, input_id=traversal.input_id,
                                           context_event_id=traversal.event_id, status="unavailable", error=error)
         except Exception as failure:

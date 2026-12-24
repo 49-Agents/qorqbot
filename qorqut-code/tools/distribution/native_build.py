@@ -340,6 +340,7 @@ def main(argv=None):
     wheel_records = [strip_wheel(w, runtime / 'wheelhouse' / w.name, args.sign_identity) for w in sorted(downloads.glob('*.whl'))]
     shutil.copy2(Path(__file__).with_name('native_launch.py'), runtime / 'launch.py')
     shutil.copy2(Path(__file__).with_name('native_update.py'), runtime / 'update.py')
+    shutil.copy2(Path(__file__).with_name('native_update_carry.py'), runtime / 'update_carry.py')
     shutil.copy2(Path(__file__).with_name('native_extension.py'), runtime / 'extension_install.py')
     launcher = output / 'qorqbot/qorqbot'
     launcher.write_text(LAUNCHER)
@@ -417,7 +418,7 @@ def main(argv=None):
                    't=host_assembly(ChangeFeed()).target;print(json.dumps([t.name,t.version,t.digest]))')
     schema_target = json.loads(subprocess.check_output([python, '-I', '-c', schema_code], text=True))
     (runtime / 'PAYLOAD.json').write_text(json.dumps({'format': 1, 'version': args.version,
-         'platform': args.target, 'schema_target': schema_target, 'files': files,
+         'platform': args.target, 'schema_target': schema_target, 'update': {'carry': 1}, 'files': files,
          **({'bundled': bundled} if bundled else {})}, indent=2) + '\n')
     archive = output / ('qorqbot-' + args.version + '-' + args.target + '.tar.gz')
     def public_header(member):

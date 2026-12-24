@@ -210,8 +210,9 @@ and scope from storage and only accepts the bound job's own claimed worker (`run
 worker and active project); a presented receipt of another job, a cancelled or stopped job, a revoked worker or a changed
 definition is `forbidden` and stays unapplied. `completion.applied_marker(builder, uow, receipt, application)` is the
 fresh-row compare-and-set the host adds to the same prepared plan as its own source bookkeeping.
-`completion.verify_pending(uow, driver_id=, programs=)` marks an unapplied receipt `conflict` (`binding_changed`) when its job
-is gone or its frozen program definition is no longer registered, and returns it to `pending` when it matches again.
+`completion.verify_pending(uow, driver_id=, programs=, receipt_id=)` checks one unapplied receipt in its own unit of work:
+it marks it `conflict` (`binding_changed`) when its job is gone or its frozen program definition is no longer registered, and
+returns it to `pending` when it matches again.
 `completion.reconcile_stopped(uow, driver_id=, outcomes=)` is the cancellation seam: for unfinished bound inputs whose job is
 `cancel_requested`/`cancelled` it uses the queue's own controls with a system-principal request and the job, its state and
 its recorded error as the stored reason evidence (an unstarted input is discarded at once and its receipt recorded; a blocked

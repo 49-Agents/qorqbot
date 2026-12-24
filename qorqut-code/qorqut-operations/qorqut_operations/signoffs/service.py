@@ -810,7 +810,7 @@ class SignoffService:
             except DomainError:
                 plan = None
         if plan is None:
-            with self.database.transaction() as uow:
+            with self.database.transaction(operation="signoffs_apply.record_failure") as uow:
                 row = uow.repository("signoffs", project_id=row["review_project_id"]).get(signoff_id, required=True)
                 if row["state"] == "approved":
                     self._update(row, {"state": "failed", "error_json": {"code": "invalid_plan", "message": "Stored prepared content failed verification",
@@ -833,7 +833,7 @@ class SignoffService:
         retryable = recognized and not authority_conflict and error.code in {"busy", "file_apply_failed", "operation_failed", "storage_error", "maintenance"}
         details = error.to_dict()
         details.update(retryable=retryable, effect_status="none" if unchanged else "partial_or_uncertain")
-        with self.database.transaction() as uow:
+        with self.database.transaction(operation="signoffs_apply.record_failure") as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
             if row["state"] != "approved":
                 return
@@ -866,7 +866,7 @@ class SignoffService:
 
     def _run_claimed(self, signoff_id):
         try:
-            with self.database.transaction() as uow:
+            with self.database.transaction(operation="signoffs_apply.run_claimed") as uow:
                 row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
                 if row is None or row["state"] != "approved":
                     return None
@@ -877,7 +877,7 @@ class SignoffService:
                 ApplyReceipts(uow).claim_resources(signoff_id)
             if has_files:
                 self.file_applier.apply(signoff_id)
-            with self.database.transaction() as uow:
+            with self.database.transaction(operation="signoffs_apply.run_claimed") as uow:
                 row = uow.repository("signoffs", project_id=plan.review_project_id).get(signoff_id, required=True)
                 if row["state"] != "approved":
                     return None

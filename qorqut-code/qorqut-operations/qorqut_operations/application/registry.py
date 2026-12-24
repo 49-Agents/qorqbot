@@ -115,6 +115,10 @@ class OperationDescriptor:
     # It may only refuse; a replay never reapplies the mutation. Absent for operations whose receipts carry no private data.
     replay_validator: Callable | None = None
     external_read: bool = False
+    # Optional second entry point for a read: ``(context, arguments, options)``. With it set the engine closes the
+    # read unit before calling it, so a provider call holds no pooled connection; ``read`` stays required and is
+    # unchanged for the callers that read inside a unit of their own.
+    read_outside: Callable | None = None
     transport_only: bool = False
     # False for a write that never reads ``expected_revision``: the tool schema then does not offer that option.
     takes_revision: bool = True
@@ -147,6 +151,8 @@ class OperationDescriptor:
                 raise ValueError("Read descriptors require only a read handler")
         elif self.prepare is None or self.apply is None or self.read is not None:
             raise ValueError("Mutation descriptors require prepare and apply handlers")
+        if self.read_outside is not None and self.effect_kind != "read":
+            raise ValueError("Only a read operation may run its handler outside the database unit")
         if self.signoff_category not in {"internal_change", "platform_action"}:
             raise ValueError("Unknown Signoff category")
         if self.signoff_category == "platform_action" and (not self.supports_signoff or self.effect_kind == "read"):

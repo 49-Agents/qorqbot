@@ -1,0 +1,14 @@
+.app-update-gate { position:fixed; inset:0; z-index:10060; display:grid; place-items:center; padding:16px;
+  background:color-mix(in srgb, var(--bg) 80%, transparent); backdrop-filter:blur(6px); }
+.app-update-gate .app-update-card { position:relative; width:460px; }
+.app-update-card h2 { max-width:none; margin-top:0; }
+.app-update-card .app-update-restarting { margin-top:12px; color:var(--fg-2); }
+.app-update-steps { display:grid; gap:8px; margin:18px 0 0; padding:0; list-style:none; }
+.app-update-steps li { display:flex; align-items:baseline; gap:10px; color:var(--fg-2); font-size:13px; line-height:1.4; }
+.app-update-mark { flex:none; width:1em; text-align:center; color:var(--fg-3); }
+.app-update-steps [data-state="running"] { color:var(--fg); }
+.app-update-steps [data-state="running"] .app-update-mark { color:var(--accent); }
+.app-update-steps [data-state="done"] .app-update-mark { color:var(--ok); }
+.app-update-steps [data-state="failed"] .app-update-mark { color:var(--warn); }
+.app-update-steps [data-state="skipped"] { color:var(--fg-3); }
+.app-update-card .app-update-delay { margin-top:16px; color:var(--warn); }

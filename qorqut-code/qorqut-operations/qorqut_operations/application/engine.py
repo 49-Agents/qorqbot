@@ -521,6 +521,7 @@ class Application:
         arguments = self.registry.bind_arguments(operation_name, {} if arguments is None else arguments)
         if descriptor.effect_kind != "read" and options.idempotency_key is None:
             raise DomainError("validation_error", "Mutations require an idempotency_key")
+        outside = None
         with self.database.read() as uow:
             context = self._options_context(self.current_context(context, uow), options)
             required_plugin = self.registry.required_plugin_for(operation_name)
@@ -539,44 +540,51 @@ class Application:
             self.authorize(context, descriptor, (), uow, namespace=namespace,
                            arguments=arguments if context.delegation_assignment_id is not None else None)
             if descriptor.effect_kind == "read":
-                return descriptor.validate_output(self.result(context, descriptor.read(context, arguments, options, uow)))
-            input_hash = self._input_hash(descriptor, arguments, options, context.project_id, context.review_project_id)
-            replay = IdempotencyReceipts(uow).lookup(context.principal_id, namespace, descriptor.name,
-                                                     options.idempotency_key, input_hash)
-            if replay:
-                self._validate_replay(context, descriptor, arguments, replay, uow)
-                return self.result(context, replay)
-            pending = (self.file_executor.pending(context, descriptor, options, input_hash, uow, namespace=namespace)
-                       if self.file_executor and hasattr(self.file_executor, "pending") else None)
-            if context.delegation_assignment_id is not None and pending is not None:
-                raise DomainError("forbidden", "Delegated operations cannot resume out-of-transaction file effects")
-            if pending is None:
-                plan = descriptor.prepare(context, arguments, options, uow)
-                if (not isinstance(plan, ChangeSet) or plan.operation_name != descriptor.name
-                        or plan.operation_version != descriptor.version or plan.principal_id != context.principal_id
-                        or plan.target_namespace != namespace or canonical_hash(plan.arguments) != canonical_hash(arguments)):
-                    raise DomainError("invalid_plan", "Prepare handler returned an incorrectly bound change set")
-                self._scope_plan(context, plan)
-                if (context.delegation_assignment_id is not None
-                        and any(change.kind == "file" for change in plan.changes)):
-                    raise DomainError("forbidden", "Delegated workers are limited to transactionally receipted record effects")
-                decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
-                needs_signoff = descriptor.signoff_category == "platform_action" or any(decision.mode == "signoff" for decision in decisions.values())
-                if options.supersedes_signoff_id and not needs_signoff:
-                    raise DomainError("validation_error", "Replacing a signoff requires the current policy to stage a new proposal; policy now permits immediate execution")
-                review_project = namespace.removeprefix("project:") if namespace.startswith("project:") else None
-                if options.review_project_id and options.review_project_id != review_project:
-                    raise DomainError("validation_error", "Review destination is determined by resource ownership")
-                review_scope = self._review_scope(context, plan)
-                plan = replace(plan, policy_binding=self._binding(context, decisions),
-                               review_project_id=review_project, review_scope=review_scope, encoding_version=2,
-                               proposer_agent_id=context.agent_id,
-                               initiated_by_principal_id=context.initiated_by_principal_id)
-                if self.policy is not None and hasattr(self.policy, "validate_plan"):
-                    self.policy.validate_plan(context, descriptor, plan, uow)
-                self.check_targets(context, plan, uow)
-                if descriptor.validate_targets:
-                    descriptor.validate_targets(context, plan, uow)
+                if descriptor.read_outside is None:
+                    return descriptor.validate_output(self.result(context, descriptor.read(context, arguments, options, uow)))
+                outside = descriptor.read_outside
+            else:
+                input_hash = self._input_hash(descriptor, arguments, options, context.project_id, context.review_project_id)
+                replay = IdempotencyReceipts(uow).lookup(context.principal_id, namespace, descriptor.name,
+                                                         options.idempotency_key, input_hash)
+                if replay:
+                    self._validate_replay(context, descriptor, arguments, replay, uow)
+                    return self.result(context, replay)
+                pending = (self.file_executor.pending(context, descriptor, options, input_hash, uow, namespace=namespace)
+                           if self.file_executor and hasattr(self.file_executor, "pending") else None)
+                if context.delegation_assignment_id is not None and pending is not None:
+                    raise DomainError("forbidden", "Delegated operations cannot resume out-of-transaction file effects")
+                if pending is None:
+                    plan = descriptor.prepare(context, arguments, options, uow)
+                    if (not isinstance(plan, ChangeSet) or plan.operation_name != descriptor.name
+                            or plan.operation_version != descriptor.version or plan.principal_id != context.principal_id
+                            or plan.target_namespace != namespace or canonical_hash(plan.arguments) != canonical_hash(arguments)):
+                        raise DomainError("invalid_plan", "Prepare handler returned an incorrectly bound change set")
+                    self._scope_plan(context, plan)
+                    if (context.delegation_assignment_id is not None
+                            and any(change.kind == "file" for change in plan.changes)):
+                        raise DomainError("forbidden", "Delegated workers are limited to transactionally receipted record effects")
+                    decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
+                    needs_signoff = descriptor.signoff_category == "platform_action" or any(decision.mode == "signoff" for decision in decisions.values())
+                    if options.supersedes_signoff_id and not needs_signoff:
+                        raise DomainError("validation_error", "Replacing a signoff requires the current policy to stage a new proposal; policy now permits immediate execution")
+                    review_project = namespace.removeprefix("project:") if namespace.startswith("project:") else None
+                    if options.review_project_id and options.review_project_id != review_project:
+                        raise DomainError("validation_error", "Review destination is determined by resource ownership")
+                    review_scope = self._review_scope(context, plan)
+                    plan = replace(plan, policy_binding=self._binding(context, decisions),
+                                   review_project_id=review_project, review_scope=review_scope, encoding_version=2,
+                                   proposer_agent_id=context.agent_id,
+                                   initiated_by_principal_id=context.initiated_by_principal_id)
+                    if self.policy is not None and hasattr(self.policy, "validate_plan"):
+                        self.policy.validate_plan(context, descriptor, plan, uow)
+                    self.check_targets(context, plan, uow)
+                    if descriptor.validate_targets:
+                        descriptor.validate_targets(context, plan, uow)
+        if outside is not None:
+            # A read whose handler needs no database: its unit is closed and the pooled connection is free for the
+            # provider call that follows.
+            return descriptor.validate_output(self.result(context, outside(context, arguments, options)))
         if pending is not None:
             return self.result(context, self.file_executor.execute(self, context, descriptor, pending, options, input_hash))
         if not needs_signoff and any(change.kind == "file" for change in plan.changes):
