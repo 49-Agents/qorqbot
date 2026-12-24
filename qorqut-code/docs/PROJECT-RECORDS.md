@@ -24,10 +24,10 @@ reaches the handler, while `split_options` moves `expected_revision` and `idempo
 options, so `project_items_unlink` receives its `expected_revision` exactly as the dashboard HTTP route does. Reads and links never send notifications or start
 product agents.
 
-The narrow **Project reminder read** `owner_reminders_list` uses the existing owner-reminder decision and reads only
-the owner's already stored shared reminders (see [shared reminders](REMINDERS.md)) of exactly one scope: `scope: "global"` is Global only, `scope: "project"` is the selected
-Project only. It never schedules, updates or delivers a reminder. It is registered on the narrow root surface with
-the six Project operations; a project route uses the same existing reminder read.
+The Project **reminder read** is a host read, not a tool: the inventory reads the owner's already stored reminder (see
+[shared reminders](REMINDERS.md)) of exactly one scope from its row and its schedule: `scope: "global"` is Global only, a
+project is that Project only. It never schedules, updates or delivers a reminder, and the caller is already the owner or the
+configured Ordubashy.
 
 `project_create` and the rest of Project lifecycle policy are untouched. The standing defaults only name
 `project_record_get`, `project_items_list`, `project_items_candidates`, `project_item_get`, `project_items_link` and
@@ -74,7 +74,7 @@ shows the real Project name; a custom Focus display name is refused for a Projec
   associations. The page is full only when the requested limit is met or every reader is exhausted; a cursor is the
   only continuation signal. A linked row is ordered by its target's real source time, never the link creation time.
 - `record` is the appropriate existing domain read: `tasks_get`, `signoffs_get`, `actions_get`, `tables_get`,
-  `routines_get` (Project or `scope:"global"` routine), `owner_reminders_list`, `notes_get`/`content_get`,
+  `schedules_get` (a Project or `scope:"global"` script schedule), the host reminder read, `notes_get`/`content_get`,
   `assets_get` (`asset_id`), `data_uploads_get` (`upload_id`), `context_get`/`context_people_get` (`document_id`),
   `assignees_list` for a person, `project_record_get` for a Project, or the extension item's
   authorized neutral read. It is never a raw database dump and never a mutation: `context_upload` staging rows have
@@ -108,17 +108,17 @@ Families:
   and uploads stay available. Context topics, notes and people use their own canonical reads; assets and data uploads
   use `assets_get`/`data_uploads_get`; plans use their own agent contract; `context_upload` is never a readable item.
 - `tables`: data tables through `tables_get` (rows are not enumerated here);
-- `automation`: Project routines through `routines_list` and, because Global routines are link targets too, Global
-  routines through `routines_list(scope="global")`/`namespace="global"`. Routine executions stay in
-  `routines_runs(items)` under the routine's exact id and scope; a routine's job reference navigates through the
+- `automation`: Project routines through `schedules_list` (kind script) and, because Global routines are link targets too, Global
+  routines through the Global scope (`namespace="global"`). Routine executions stay in
+  `schedules_history(runs)` under the routine's exact id and scope; a routine's job reference navigates through the
   existing canonical job refs. Listing a routine never starts it. The pane reads those existing parent/detail
   operations through the real owner paths:
-  `POST /api/project/<slug>/operations/routines_runs` (body `{routine_id, limit?, cursor?}`) for a Project routine and
+  `POST /api/project/<slug>/operations/schedules_history` (body `{schedule_id, runs: true, limit?, cursor?}`) for a Project routine and
   `POST /api/project/<slug>/operations/jobs_get` (body `{job_id}`) for a Project job, or the corresponding
   `POST /api/root/operations/...` with `scope: "global"` for a Global source. The root route refuses a missing/non-
   Global scope and the project route refuses `scope:"global"`; job IDs must come from structured authorized data,
   never arbitrary strings. There is no job browser or job enumeration.
-- `other`: stored Project reminders (`owner_reminders_list`), linked external references and installed extension kinds.
+- `other`: stored Project reminders (host read), linked external references and installed extension kinds.
 
 A family the caller may not read is omitted; each denied candidate is skipped before its label or count is emitted.
 No internal receipts, outbox destinations, leases, sessions or credentials are items.
@@ -148,7 +148,7 @@ projection without deleting the stored conversation or link rows.
 
 Registry integration: `project` is one `ItemContribution` in the single neutral resolver and candidate enumeration;
 it is a Focus source (and reference target) through the existing schemas, guarded by the same Project read policy;
-the post-commit catalog has entries for the six operations and `owner_reminders_list`; the item kinds and sources are
+the post-commit catalog has entries for the six operations; the item kinds and sources are
 additive, so an extension cannot replace `project`.
 
 ## Storage

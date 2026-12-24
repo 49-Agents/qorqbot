@@ -21,7 +21,7 @@ def http_status(result, *, created=False, statuses=None):
     code = result.error["code"]
     if code in {"unauthenticated", "invalid_credential", "expired_credential"}:
         return 401
-    if code in {"forbidden", "policy_denied", "invalid_origin", "invalid_host", "csrf_required"}:
+    if code in {"forbidden", "policy_denied", "invalid_origin", "invalid_host", "csrf_required", "session_read_only"}:
         return 403
     if code in {"not_found", "unknown_project"}:
         return 404

@@ -16,8 +16,7 @@ from qorqut.catalog.packages import Catalog
 from qorqut.catalog.sources import load_sources
 from qorqut.composition.assembly import host_assembly, open_database, require_additive_registrations, require_selected_storage
 from qorqut.composition.catalog import builtin_registry, install_contribution
-from qorqut.composition.delegation import (HOST_DELEGATED_CREATION_GROUPS, HOST_REVIEW_EXCEPTIONS,
-                                             HostDelegationProvider)
+from qorqut.composition.review_exceptions import HOST_REVIEW_EXCEPTIONS
 from qorqut.composition.files import FileTargetResolver, lock_paths
 from qorqut.composition.policy import HOST_POLICY_RULES
 from qorqut.composition.transactions import require_change_feed
@@ -61,14 +60,12 @@ def once(call):
 # by contract: a composition that lacks them is incomplete, never an empty class. A selected extension's services are
 # further named writers (``Runtime.extension_writers``) and required while the extension is selected; an absent
 # extension adds no required writer.
-RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "terminal_control", "broadcast_dispatcher", "changes",
-                    "context", "history")
+RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "schedule_engine",
+                    "broadcast_dispatcher", "changes", "context", "history")
 RECOVERY_REQUIRED = RECOVERY_WRITERS
 # The refusal for each kind of open session the host writer inventory marks in the ``details`` of its own refusal.
 OPEN_SESSION_REFUSALS = {"agent": "An agent session is open, so the backup did not start.",
                          "terminal": "A terminal session is open, so the backup did not start."}
-# How often the backend pass looks for workers whose sessions cannot take input.
-UNREACHABLE_PASS_SECONDS = 60.0
 # The runtime attribute behind a lifecycle step whose name differs from it.
 STEP_ATTRIBUTES = {"context": "context_services", "history": "history_observer"}
 BACKUP_WAIT_SECONDS = 20  # the most a recovery window waits for sessions that are being opened, before it stops anything
@@ -117,8 +114,9 @@ class Runtime:
     activity: object = None
     broadcasts: object = None
     broadcast_dispatcher: object = None
+    schedule_engine: object = None
     agent_worker: object = None  # The host worker of a server installation (bootstrap/handoff_worker.py); installed by service composition.
-    terminal_control: object = None
+    terminal_backend: object = None
     managed_launch: object = None  # Prepares and launches managed sessions; installed once by service composition.
     terminals: object = None  # The assembled TerminalService (every entry point refuses in managed mode); installed once likewise.
     runtime_switch: object = None  # The owner's switch between managed sessions and terminals (native_chat/runtime_switch.py).
@@ -130,7 +128,6 @@ class Runtime:
     owner_bootstrap: object = None
     workspaces: object = None
     changes: object = None
-    delegation: object = None
     native_chat: object = None
     # The expert sessions' owner surface over their store and runtime (``qorqut/expert_agents/``). Installed once by
     # service composition; its ``start``/``stop`` are the runtime's ``tick`` thread.
@@ -372,6 +369,11 @@ class Runtime:
             # before admission or any background writer, never during assembly.
             self.database.enable_wal()
 
+        def finish_retired_moves():
+            # An upgrade that committed but died before moving the retired agents' folders finishes the moves at the next start.
+            from qorqut.migration import retire_permanent_workers
+            retire_permanent_workers.finish_moves_at_start(self.database, self.paths)
+
         def prepare_browser_turns():
             # Expire browser turns before workers can reacquire a persisted queue. This is recovery bookkeeping
             # only; it never starts a model or watcher.
@@ -395,7 +397,7 @@ class Runtime:
         def sync_extensions():
             # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
             if self.extension_registry is not None:
-                self.extension_registry.sync(self.database, self.agentic_layer)
+                self.extension_registry.sync(self.database, self.agentic_layer, root=self.paths.installed_extensions)
                 # A newly recorded extension whose private folder already holds a set-up reports what its set-up knows, as
                 # an install that finds a kept private folder does. Only the private folder is read; no service is asked.
                 if self.extension_setups is not None:
@@ -459,14 +461,14 @@ class Runtime:
             step("context", getattr(self, "context_services", None), lambda x: x.start(),
                  stopping.context_loop(lambda x, timeout: x.stop(timeout=timeout)), "the shared Context services are not composed",
                  required=True, running=lambda x: bool(x.running)),
-            step("terminal_control", self.terminal_control, lambda x: x.start(), stop_with_timeout, "no terminal control",
-                 timeout=35, required=True, running=thread_running("thread")),
             # The host worker that repairs session bindings, delivers hook follow-ups and keeps the handoff state bounded. It holds
             # the host's supervisor lock while it runs and writes no SQLite row itself (it calls this service over loopback), so it
             # is a caller of the recovery barrier, never drained by it, and it stops before the services it depends on.
             step("agent_worker", self.agent_worker, lambda x: x.start(), stop_with_timeout,
                  "no host worker: this is not a server installation", timeout=15, recovery="caller",
                  running=thread_running("thread")),
+            step("schedule_engine", self.schedule_engine, lambda x: x.start(), stop_with_timeout,
+                 "no schedule engine", required=True, running=thread_running("thread")),
             step("broadcast_dispatcher", self.broadcast_dispatcher, lambda x: x.start(), stop_with_timeout,
                  "no broadcast dispatcher", running=thread_running("thread")),
             # Retain the old ordering boundaries for installed extensions. These
@@ -495,7 +497,7 @@ class Runtime:
                  recovery="caller", running=lambda x: bool(x.running)))
         # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
         stop_order = ("recovery_admin", "maintenance_capture", "recovery_settler", "agent_worker", "context", "history", "inbox_nudges",
-                      "expert_agents", "native_chat", "terminal_control", "broadcast_dispatcher", "activity", "changes",
+                      "expert_agents", "native_chat", "schedule_engine", "broadcast_dispatcher", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
         # recovery writer: it drains and resumes through the same stop adapter and start the lifetime uses.
@@ -504,7 +506,7 @@ class Runtime:
             self.lifetime_state = LifetimeState(ownership=self.ownership, running=self.running)
         return ServiceLifetime(
             self.database, self.application.writer_admission, prepare_target,
-            (prepare_browser_turns, lambda: self.application.file_executor.recover_at_start(self.application),
+            (finish_retired_moves, prepare_browser_turns, lambda: self.application.file_executor.recover_at_start(self.application),
              self.signoffs.recover_at_start, sync_extensions,
              register_nightly_worker, register_public_ids, ensure_project_work_folders),
             steps, stop_order, self.lifetime_state, before=undo_cut_off_backup)
@@ -689,9 +691,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     root, workspace = paths.operations, Path(workspace).resolve()
     from qorqut.dashboard_preferences import apply_operational_timezone
     apply_operational_timezone(paths.runtime)      # the owner's saved timezone, before anything reads the clock
-    from qorqut.agents.terminal_control import validate_package as validate_terminal_package
     from qorqut.bootstrap.email_guidance import validate_package as validate_email_guidance_package
-    core_validators = {"agent-terminal-control": validate_terminal_package, "email-management": validate_email_guidance_package}
+    core_validators = {"email-management": validate_email_guidance_package}
     require_additive_registrations(database.assembly, selection, core_validators)
     changes = require_change_feed(database.assembly.change_publisher)
     from qorqut import attention_queue
@@ -741,8 +742,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                               locks=locks, file_applier=file_applier)
     application = Application(database, registry, policy=policy, signoffs=signoffs,
                               context_resolver=policy.refresh_context, writer_admission=recovery_admission,
-                              delegation=HostDelegationProvider(), review_exceptions=HOST_REVIEW_EXCEPTIONS,
-                              delegated_creation_groups=HOST_DELEGATED_CREATION_GROUPS)
+                              review_exceptions=HOST_REVIEW_EXCEPTIONS)
     signoffs.bind(application)
     application.file_executor = PreparedFileExecutor(database, file_applier, writer_admission=recovery_admission)
     install_contribution(registry, signoffs.contribution())
@@ -751,9 +751,6 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     spend_approval.register(application.registry)
     agents = AgentOperations(resolver)
     agents.register(registry, application, extension_capabilities=selection.global_capabilities)
-    from qorqut.agents.operational_delegation import OperationalDelegation
-    delegation = OperationalDelegation()
-    application.operational_delegation = delegation
     publisher = CatalogOperations(catalog, sources=load_sources(workspace, paths=paths))
     publisher.register(registry, application)
     from qorqut.shared_context.service import ContextServices, compose_context
@@ -779,8 +776,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                    agents, catalog, publisher, domains, file_applier, signoffs, inbox=inbox, management=management,
                    agentic_layer=agentic_layer, agentic_view=agentic_view, extension_registry=extension_registry,
                    programs=job_programs, authority=authority, signoff_domains=signoff_domains,
-                   delegation=delegation, paths=paths, locks=locks,
-                   browser_turns=BrowserTurnQueue(delegation=delegation),
+                   paths=paths, locks=locks,
+                   browser_turns=BrowserTurnQueue(),
                    ownership=InstanceOwnership(paths),
                    # The background slot is a zero-writer inventory only while no background service is attached (the
                    # check is made each time the barrier runs); attaching one replaces it with a real controller.
@@ -808,8 +805,6 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                                                changes=changes)
     from qorqut.inbox.broadcasts import Broadcasts
     runtime.broadcasts = Broadcasts(inbox).register()
-    from qorqut.agents.terminal_control import TerminalControl
-    runtime.terminal_control = TerminalControl(runtime).register()
     from qorqut.native_chat.chat import NativeChat
     from qorqut.overseer.retention import Retention
     runtime.overseer_retention = Retention(runtime)
@@ -830,7 +825,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # Ordubashy's asks to install, update or remove a downloaded extension, held for the owner's approval.
         from qorqut.domains.extension_tools import ExtensionTools
         runtime.extension_tools = ExtensionTools(runtime, extension_registry).register()
-    # The terminal backend is installed later by service composition and read late (``runtime.terminal_control.backend``), so it
+    # The terminal backend is installed later by service composition and read late, so it
     # is not needed here. The switch reads everything late too; the service recovers an interrupted one once all of it exists.
     from qorqut.native_chat.runtime_switch import RuntimeSwitch
     runtime.runtime_switch = RuntimeSwitch(runtime, spawn=runtime.native_chat.session_work.spawner("runtime-switch"))
@@ -846,14 +841,6 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # agent. Without a Task service there are no snoozes to reconcile.
     tasks = getattr(domains, "tasks", None)
     from qorqut.overseer.due import reconcile as reconcile_due
-    # A worker whose session cannot take input leaves its assigned work unseen. Once a minute the pass reads the nudge
-    # attempts and sends Ordubashy one inbox event per worker that has been unreachable for a while; it touches no
-    # session and changes no worker.
-    from qorqut.agents import unreachable
-    from qorqut.managed_runtime import mode as runtime_mode
-    # The mode is asked on every pass (the owner can switch while the service runs): in Terminals mode nothing wakes a worker.
-    unreachable_workers = paced(UNREACHABLE_PASS_SECONDS,
-                                lambda uow: unreachable.reconcile(uow, terminal=runtime_mode.is_terminal(runtime.paths)))
     # A private Signoff comment kept its event even when no coordinator was
     # available. Readdress only its delivery before the existing nudge reads.
     private_signoff_deliveries = paced(30.0, lambda uow: runtime.private_conversations.reconcile_signoff_deliveries(
@@ -873,7 +860,6 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
             isolated(uow, "Calendar alerts", lambda: calendar_alerts(uow))
         isolated(uow, "Reminder reconcile", lambda: runtime.reminders.reconcile(uow))
         isolated(uow, "Due extraction reconcile", lambda: reconcile_due(runtime, uow))
-        isolated(uow, "Unreachable worker reconcile", lambda: unreachable_workers(uow))
         isolated(uow, "Private Signoff delivery reconcile", lambda: private_signoff_deliveries(uow))
         # The Learning Applier's scheduled workflows: queue a run whose time has come, and let a delta proposal follow an
         # approval the Signoff observer missed. Starting a run is the native Chat backend's pass (``experience/runs.py``).
@@ -881,9 +867,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # The Watcher's hourly runs: queue the run the hour makes due. Starting it is the native Chat backend's pass
         # (``watcher/runs.py``).
         isolated(uow, "Watcher runs due", lambda: runtime.watcher.runs.due(uow))
-        # Workflow runs: queue the run a schedule makes due and give a waiting run in an agent's current conversation to its
-        # agent. Database work only; the engine calls are the backend pass's (``workflow_runs/runs.py``).
-        isolated(uow, "Workflow runs due", lambda: runtime.workflow_runs.due(uow))
+        # Workflow runs: give a waiting run in an agent's current conversation to its agent.
+        # Database work only; schedule firing belongs to ``schedule_engine`` and engine calls to the backend pass (``workflow_runs/runs.py``).
+        isolated(uow, "Workflow runs given", lambda: runtime.workflow_runs.due(uow))
         isolated(uow, "Delta proposal decisions", lambda: settle_proposals(uow))
         isolated(uow, "Retire rule check cards", lambda: retire_checks(uow))
         # The daily Action digest: once a local day is over (00:15 in the installation's time zone), its recorded Actions
@@ -963,6 +949,10 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # conversation or a fresh one. Its fresh runs go through the driver the experience runs use, so it follows them.
     from qorqut.workflow_runs.operations import register as register_workflow_runs
     register_workflow_runs(runtime)
+    from qorqut.sessions.service import register as register_sessions
+    register_sessions(runtime)
+    from qorqut.schedules.engine import ScheduleEngine
+    runtime.schedule_engine = ScheduleEngine(runtime, changes=changes)
     # The six Project record operations: one existing Project's inventory, item reads and explicit cross-scope links.
     from qorqut.domains.projects import ProjectRecords
     runtime.projects = ProjectRecords(application, domains.items).register(registry)
@@ -1006,19 +996,12 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # Archiving a project takes its Tasks off every Todo board in the same write.
         archive.release_todos = attention.release_project
     # Closing a Task takes it off every Todo board and Focus and cancels agents' follow-up reminders, in the same write.
-    # A worker's done closure is also recorded as an Action there, admitted through the Actions' one ``on_revision``.
     from qorqut.domains.tasks.closure import TaskClosure
-    from qorqut.domains.tasks.closure_actions import ClosureActions
-    actions = runtime.domains.actions
-    runtime.domains.tasks.on_change = TaskClosure(attention, runtime.focus.board, runtime.reminders,
-                                                  ClosureActions(actions.on_revision, clock=actions.clock))
+    runtime.domains.tasks.on_change = TaskClosure(attention, runtime.focus.board, runtime.reminders)
     # The one-time alignment of older records with their Tasks needs both boards.
     runtime.domains.records_health.bind(attention, runtime.focus.board)
     from qorqut.agentic.attention import register_workflow_attention
     register_workflow_attention(runtime)
-    # A delegated Task's plan: the step tools, and the reading of where a plan stands for tasks_get.
-    from qorqut.agents.task_plans import register_task_plans
-    register_task_plans(runtime)
     from qorqut.agents.attention_delivery import attach_attention_runtime
     attach_attention_runtime(runtime)
     runtime.focus.desktop_url = lambda: next((pair['value'] for pair in LocalFiles(runtime).environment_pairs(None)

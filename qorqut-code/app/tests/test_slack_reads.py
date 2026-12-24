@@ -219,7 +219,7 @@ class SearchTest(Base):
 class AccessAndRegistrationTest(Base):
     def test_nobody_but_the_bound_ordubashy_reads(self):
         for name, args in (("slack_conversations", {}), ("slack_messages", {"conversation_id": "C100"}), ("slack_search", {"query": "a"})):
-            for ctx in (self.env.owner, self.env.worker, self.env.rt.other, self.env.project_ctx(), self.env.delegated_ctx()):
+            for ctx in (self.env.owner, self.env.worker, self.env.rt.other, self.env.project_ctx()):
                 self.assertNotEqual(self.env.code(name, args, ctx), "ok", (name, ctx.principal_id))
         self.assertEqual(self.api.seen, [])
 

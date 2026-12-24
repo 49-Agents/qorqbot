@@ -84,10 +84,6 @@ class ServiceGateTest(Fixture):
                     self.assertTrue(error.retryable)
                     self.assertEqual(error.message, "Agents are being switched. Try again in a minute.")
 
-    def test_a_managed_installation_receives_no_broadcast(self):
-        service = self.service()
-        self.assertEqual(service.input_existing(None, "ordubashy", "hello", key="k")["state"], "unavailable")
-
     def test_constructing_the_service_starts_no_process_and_writes_no_file(self):
         before = sorted(self.base.rglob("*"))
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("a process was started")), \

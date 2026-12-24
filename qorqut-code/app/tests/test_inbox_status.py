@@ -79,7 +79,7 @@ class InboxStatusTests(unittest.TestCase):
         self.assert_counts(unaccounted=0, needs_attention=0, blank_acknowledged=0)
 
     def test_what_did_not_reach_ordubashy_or_is_older_does_not_count(self):
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         self.note('n', self.event('tasks', 'work', 'updated', to=peer))
         self.note('silent', None)
         self.turn(peer.principal_id)
@@ -132,7 +132,7 @@ class InboxStatusTests(unittest.TestCase):
         self.assert_counts(needs_owner=3)
 
     def test_another_agent_gets_only_new(self):
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         self.assertEqual(self.status(peer), {'new': 0})
         self.event('tasks', 'work', 'updated', to=peer)
         shown = present('inbox_list', self.app.invoke(peer, 'inbox_list', {'scope': 'global'}).to_dict())['data']

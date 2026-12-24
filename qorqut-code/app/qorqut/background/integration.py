@@ -12,16 +12,15 @@ from qorqut.signoffs.privacy import PRIVATE_JOB_KINDS
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.quiescence import BoundedWriter
-from qorqut.composition.catalog import install_contribution
 from qorqut_operations.application.plans import UUID, schema
 from qorqut.domains.learnings.operations import EXTRACT_ARGUMENTS, LearningOperations
 from qorqut_operations.routines.operations import RoutineOperations
+from qorqut.schedules.scripts import ScriptService
 from qorqut_context.integration.filing.programs import FilingPrograms
 from .learnings import LearningProgram
 from .models import ModelCalls
 from qorqut_operations.background.programs import Program
 from .repository import repository_status
-from qorqut_operations.background.routines import RoutineScheduler
 from qorqut_operations.background.service import BackgroundService
 
 
@@ -30,7 +29,7 @@ def reads_whole_job(ctx, row, uow) -> bool:
     configured coordinator in person, which has to diagnose a job another agent started. Every other agent gets status."""
     if ctx.principal_kind != "agent" or row["initiated_by_principal_id"] == ctx.principal_id:
         return True
-    return ctx.delegation_assignment_id is None and ctx.principal_id == configured_ordubashy(uow)
+    return ctx.principal_id == configured_ordubashy(uow)
 
 
 def register_programs(programs, *, models=None, transcript_source=None,
@@ -85,9 +84,10 @@ def register_operations(runtime, programs, authority, *, clock=None):
         routines, learnings = runtime.background_operations
         if clock is not None:
             routines.clock = clock
+            runtime.script_service.clock = clock
         return routines, learnings
     routines = RoutineOperations(programs, authority, clock=clock)
-    install_contribution(runtime.registry, routines.contribution())
+    runtime.script_service = ScriptService(routines, clock=clock)
     learnings = LearningOperations(runtime.application, programs, authority, documents=runtime.domains.documents).register()
 
     def job_get(ctx, args, options, uow):
@@ -158,9 +158,7 @@ def attach_background(runtime, programs, *, model_client_factory=None, transcrip
     for program in programs:
         if program.background_queue != "general":
             queues.setdefault(program.background_queue, []).append(program.id)
-    background = BackgroundService(runtime.application, programs, authority, locks=runtime.locks,
-                                   scheduler=RoutineScheduler(routines, runtime.database), clock=clock,
-                                   queues=queues)
+    background = BackgroundService(runtime.application, programs, authority, locks=runtime.locks, clock=clock, queues=queues)
     background.routines, background.learnings = routines, learnings
 
     runtime.background = background

@@ -82,7 +82,7 @@ class JobControl:
 
 
 class BackgroundService:
-    def __init__(self, application, programs, authority, *, locks: LockPaths, scheduler=None,
+    def __init__(self, application, programs, authority, *, locks: LockPaths,
                  clock=None, interval=5, queues=None):
         if not isinstance(locks, LockPaths):
             raise TypeError("The background service needs explicit LockPaths for its serial execution claim")
@@ -112,12 +112,10 @@ class BackgroundService:
         self._stop, self._wake = Event(), Event()
         self._queue_locks = {name: Lock() for name in self.queues}
         self._queue_wakes = {name: Event() for name in self.queues}
-        self._lifecycle_lock, self._scheduler_lock = Lock(), Lock()
+        self._lifecycle_lock = Lock()
         self._threads = {}
         self._thread = None
-        self.scheduler = scheduler
         self.last_error = None
-        self.scheduler_error = None
         self.instance_id = new_id()
 
     def context_for(self, row, uow):
@@ -397,22 +395,8 @@ class BackgroundService:
                 self._fail(row["id"], DomainError("background_failed", "Registered background program failed"))
             raise
 
-    def _schedule(self):
-        if not self.scheduler:
-            return
-        with self._scheduler_lock:
-            try:
-                queued = self.scheduler.tick(self.clock())
-                self.scheduler_error = None
-                if queued:
-                    for wake in self._queue_wakes.values():
-                        wake.set()
-            except Exception:
-                self.scheduler_error = "Routine scheduling is unavailable"
-                raise
-
     def tick(self):
-        self._schedule()
+        """Run one queued job. Routines are claimed by the schedule engine, not here."""
         return self.run_one()
 
     def routine_status(self, context):
@@ -446,9 +430,8 @@ class BackgroundService:
                 seconds=max(0, int((self.clock() - datetime.fromisoformat(started.replace('Z', '+00:00'))).total_seconds())))
             jobs.append(row)
         return {"current": next((row for row in jobs if row["state"] != "queued"), None),
-            "queued": [row for row in jobs if row["state"] == "queued"], "error": self.scheduler_error,
-            "invalid": [row for row in (self.scheduler.errors if self.scheduler else [])
-                if row["namespace"] == context.project_id or global_view and row["namespace"] == "global"]}
+            "queued": [row for row in jobs if row["state"] == "queued"], "error": None,
+            "invalid": []}
 
     def status(self, project_id=None):
         with self.database.read() as uow:
@@ -461,7 +444,7 @@ class BackgroundService:
                          "queued": sum(count for kind, count in counts if self._queue_for(kind) == name)} for name in self.queues}
         return {"current": next(iter(running), None), "running": running, "queues": queues,
                 "queued": sum(count for _, count in counts), "recent": rows, "error": self.last_error,
-                "invalid": [row for row in (self.scheduler.errors if self.scheduler else []) if row["project_id"] == project_id]}
+                "invalid": []}
 
     def kick(self):
         self._wake.set()
@@ -485,21 +468,6 @@ class BackgroundService:
                     thread = Thread(target=self._work_queue, args=(queue,), name="background-" + queue, daemon=True)
                     self._threads[queue] = thread
                     thread.start()
-            if not self._thread or not self._thread.is_alive():
-                self._thread = Thread(target=self._work, name="background-scheduler", daemon=True)
-                self._thread.start()
-
-    def _work(self):
-        # Scheduling has no provider work. It must keep admitting due jobs even when the general queue is occupied.
-        while not self._stop.is_set():
-            self._wake.clear()
-            if self._stop.is_set():
-                break
-            try:
-                self._schedule()
-            except Exception as exc:
-                self.last_error = type(exc).__name__
-            self._wake.wait(self.interval)
 
     def _work_queue(self, queue):
         wake = self._queue_wakes[queue]

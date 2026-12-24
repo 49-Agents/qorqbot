@@ -1,7 +1,8 @@
 """Qorqut's own compaction of every agent's conversation, in place of the client's.
 
-When an agent's conversation reaches the limit (``limit``: 400,000 tokens, or less for a model whose own window is
-small), or its last turn failed on a full context (``context_full``), the agent is told to stop and file its handoff (``domains/compaction_handoff.py``). Once it is
+When an agent's conversation reaches the limit (``limit``: 520,000 tokens for Ordubashy and 400,000 for every other agent
+and session, or less for a model whose own window is small), or its last turn failed on a full context (``context_full``),
+the agent is told to stop and file its handoff (``domains/compaction_handoff.py``). Once it is
 filed, the conversation is closed and a fresh one is opened. The fresh session's start file gives the agent its
 instructions again; its first message is the opening: the owner's messages in their exact words with where each stands by the
 filing, where the agent stopped, and the last messages of the closed conversation word for word. No model summarises anything
@@ -65,6 +66,7 @@ from qorqut.composition.locations import agent_workspace_of
 from qorqut.domains.compaction_handoff import stamp
 from qorqut.managed_runtime import account_errors
 from qorqut.managed_runtime import clients as table
+from qorqut.management.identity import configured_ordubashy
 from qorqut_operations.storage.database import labelled
 
 from . import store
@@ -73,6 +75,7 @@ LOG = logging.getLogger(__name__)
 
 ENVIRONMENT = "QORQUT_OWN_COMPACTION"
 LIMIT_TOKENS = table.HANDOFF_TOKENS
+ORDUBASHY_LIMIT_TOKENS = table.ORDUBASHY_HANDOFF_TOKENS
 FULL_PERCENT = 70
 LEFT_TOKENS = 45_000
 REASON = "context"
@@ -122,12 +125,14 @@ def mode_by_environment() -> str:
     return OFF if value in ("0", "false", "no", "off") else ON if value in ("1", "true", "yes", "on") else ONLY
 
 
-def limit(window=None) -> int:
-    """How many tokens the context may hold before the handoff is asked for: ``LIMIT_TOKENS``, or less for a model whose own
-    window (``window``, when the client has reported it) is small: the earlier of 70% of it and 45,000 tokens before its end."""
+def limit(window=None, *, ordubashy=False) -> int:
+    """How many tokens the context may hold before the handoff is asked for: ``LIMIT_TOKENS`` (``ORDUBASHY_LIMIT_TOKENS``
+    for Ordubashy), or less for a model whose own window (``window``, when the client has reported it) is small: the earlier
+    of 70% of it and 45,000 tokens before its end."""
+    cap = ORDUBASHY_LIMIT_TOKENS if ordubashy else LIMIT_TOKENS
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
-        return LIMIT_TOKENS
-    return max(1, min(LIMIT_TOKENS, window * FULL_PERCENT // 100, window - LEFT_TOKENS))
+        return cap
+    return max(1, min(cap, window * FULL_PERCENT // 100, window - LEFT_TOKENS))
 
 
 def wrapped(tag: str, text: str) -> str:
@@ -790,6 +795,9 @@ class CompactionController:
             return False
         with labelled(self.database, 'native_chat.compaction.end_unconfirmed'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
+            ordubashy = configured_ordubashy(uow) == agent_id
+        if not failed and tokens < limit(usage.get("window"), ordubashy=ordubashy):
+            return False
         if waiting is None or waiting["reason"] not in REASONS:
             return False
         workspace = agent_workspace_of(self.runtime.paths, agent_id)
@@ -868,6 +876,7 @@ class CompactionController:
             return                           # a client this does not know keeps its own compaction
         with labelled(self.database, 'native_chat.compaction.watch'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
+            ordubashy = configured_ordubashy(uow) == agent_id
         request = (waiting["request_json"] or {}) if waiting else {}
         flow = {"agent_id": agent_id, "session": status["session_id"], "stage": "asked", "row": None, "reason": REASON,
                 "note": None, "asks": 1, "text": None, "sent": False, "asked_at": self._clock(), "accepted_at": None,
@@ -909,7 +918,7 @@ class CompactionController:
             # No notice goes out before the limit: a "conversation is getting full, start no new long work" notice would make
             # agents put off owner requests until the handoff, and an agent that stops working stops filling its context, so
             # the handoff it waits for would come much later.
-            maximum = limit(usage.get("window"))
+            maximum = limit(usage.get("window"), ordubashy=ordubashy)
             if tokens < maximum and not full:
                 return
             flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": maximum}
@@ -1060,9 +1069,6 @@ class CompactionController:
             if session is None:
                 session = self.chat.opener.replace(flow["profile"], flow["session"], lambda: self._opening(flow),
                                                    "compaction:" + flow["row"], close_seconds=CLOSE_SECONDS, handoff=True)
-                remember = getattr(self.chat.opener, 'remember_briefing', None)
-                if callable(remember) and 'briefing_state' in flow:
-                    remember(flow['agent_id'], session, *flow['briefing_state'])
             flow["queued_at"] = self._clock()
             flow["outcome"] = ("opened", session)
         except Exception as error:  # noqa: BLE001 - reported to the pass, which decides whether to try again
@@ -1076,8 +1082,7 @@ class CompactionController:
         if "opening_text" in flow:
             return flow["opening_text"]
 
-        briefing, material_hash, tasks = startup_briefing.compose(self.runtime, flow["agent_id"])
-        flow['briefing_state'] = (material_hash, tasks)
+        briefing = startup_briefing.compose(self.runtime, flow["agent_id"])
         tail = transcript_tail(flow["transcript"], flow.get("client"))
         with labelled(self.database, 'native_chat.compaction.opening'), self.database.read() as uow:
             context = self._context(flow["agent_id"], uow)

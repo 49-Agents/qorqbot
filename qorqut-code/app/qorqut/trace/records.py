@@ -107,7 +107,11 @@ NOTE_AMEND_WINDOW_S = 5.0                   # a note this close to an amend is t
 WRITE_BATCH = 500                           # events written to the Trace store per short transaction
 NUDGE_IDS_SHOWN = 20                        # an event nudged hundreds of times names its last attempts, not all of them
 REMINDER_OPS = {"reminders_dismiss": ("dismissed", "dismissed"), "reminders_snooze": ("snoozed", "snoozed"),
-                "reminders_cancel": ("cancelled", "cancelled")}     # operation -> (verb, occurrence close_reason)
+                "reminders_cancel": ("cancelled", "cancelled"),     # operation -> (verb, occurrence close_reason)
+                # Reminders are message schedules now; the old names stay for receipts written before the change.
+                "schedules_message_dismiss": ("dismissed", "dismissed"), "schedules_message_snooze": ("snoozed", "snoozed"),
+                "schedules_remove": ("cancelled", "cancelled")}
+SNOOZE_OPS = ("reminders_snooze", "schedules_message_snooze")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 # The cards read: the proposer is an agent (``proposer_agent_id``, or ``proposer_principal_id`` on older cards).
 AGENT_CARD = "COALESCE(s.proposer_agent_id, s.proposer_principal_id) IN (SELECT id FROM principals WHERE kind = 'agent')"
@@ -698,7 +702,7 @@ def reminder_parts(ctx: Ctx, op: str, rem: dict, ts: str | None) -> tuple[str, d
     rid = rem.get("reminder_id") or rem.get("id")
     occ = ctx.occurrence(rid, reason, ts) if ts else None
     fired = _try_ts(occ["due_at"]) if occ is not None else None
-    until = _try_ts(rem.get("snoozed_until") or rem.get("next_at") or rem.get("at")) if op == "reminders_snooze" else None
+    until = _try_ts(rem.get("snoozed_until") or rem.get("next_at") or rem.get("at")) if op in SNOOZE_OPS else None
     text = rem.get("text") or ""
     if not text and rid and ctx.has_table("reminders"):
         row = ctx.c.execute("SELECT text FROM reminders WHERE id=?", (rid,)).fetchone()
@@ -708,7 +712,7 @@ def reminder_parts(ctx: Ctx, op: str, rem: dict, ts: str | None) -> tuple[str, d
         summary += f" until {local_clock(until, ts)}"
     if fired:
         summary += f" (fired {local_clock(fired, ts)})"
-    elif op != "reminders_snooze" and _try_ts(rem.get("at")):
+    elif op not in SNOOZE_OPS and _try_ts(rem.get("at")):
         summary += f" (due {local_clock(_try_ts(rem.get('at')), ts)})"
     refs = {"reminder_id": rid, "reminder_text": clip(text, 240), "reminder_state": rem.get("state"), "snoozed_until": until,
             "occurrence_id": occ["id"] if occ is not None else None, "occurrence_due_at": fired,
@@ -766,6 +770,12 @@ def src_receipts(ctx: Ctx, pos: dict) -> tuple[list[dict], dict]:
         op = r["operation_name"]
         refs = {"operation_name": op, "receipt": r["idempotency_key"], "target_namespace": r["target_namespace"]}
         rem = data.get("reminder") if isinstance(data.get("reminder"), dict) else None
+        schedule = data.get("schedule") if isinstance(data.get("schedule"), dict) else None
+        if rem is None and op in REMINDER_OPS and schedule and isinstance(schedule.get("reminder"), dict):
+            # A reminder schedule's own receipt: the payload sits under the schedule view.
+            rem = {**schedule["reminder"], "state": schedule.get("status"), "next_at": schedule.get("next_at")}
+        elif op == "schedules_remove":
+            rem = None  # a session, script or broadcast schedule removed: an ordinary receipt
         agents: list[str] = []
         if op in REMINDER_OPS and rem:
             summary, extra = reminder_parts(ctx, op, rem, ts)

@@ -341,19 +341,21 @@ class RecordsTests(unittest.TestCase):
     # ---- the owner's dashboard actions
     def test_owner_receipts_skip_the_operations_other_kinds_cover(self):
         self.ops.insert("reminders", id="rem-1", creator_id=ATLAS, authority_principal_id=OWNER, recipient_id=OWNER,
-                        text="Call the bank about the wire", state="dismissed", created_at=at(8), updated_at=at(11))
+                        text="Call the bank about the wire", created_at=at(8))
         self.ops.insert("reminder_occurrences", id="occ-1", reminder_id="rem-1", recipient_id=OWNER, generation=1,
                         due_at=at(14), created_at=at(9), closed_at=at(14, 0, 4), close_reason="dismissed")
         self.ops.db.commit()
-        reminder = {"reminder_id": "rem-1", "at": at(14), "creator_id": ATLAS, "recipient_id": OWNER}
-        self.ops.receipt(OWNER, "reminders_dismiss", {"reminder": reminder}, "k1", created=at(14, 0, 3))
+        # A reminder is a message schedule: its receipts carry the schedule with the reminder payload under it.
+        reminder = {"id": "rem-1", "status": "ended", "next_at": None,
+                    "reminder": {"reminder_id": "rem-1", "creator_id": ATLAS, "recipient_id": OWNER, "due_at": at(14)}}
+        self.ops.receipt(OWNER, "schedules_message_dismiss", {"schedule": reminder}, "k1", created=at(14, 0, 3))
         self.ops.receipt(OWNER, "signoffs_respond", {"signoff": {"id": "s1"}}, "k2")
         self.ops.receipt(OWNER, "owner_conversation_send", {"message": "x"}, "k3")
         self.ops.receipt(OWNER, "agents_update", {"agent_id": HARBOR, "overrides": {"a": "allow", "b": "deny"}, "profile_revision": 7},
                          "k4", created=at(15))
         self.ops.receipt(OWNER, "notes_create", {"document": {"metadata": {"title": "Daily"}, "path": "notes/daily.md"}}, "k5",
                          created=at(16))
-        self.ops.receipt(ATLAS, "reminders_dismiss", {"reminder": reminder}, "k6")         # an agent's receipt is not the owner's
+        self.ops.receipt(ATLAS, "schedules_message_dismiss", {"schedule": reminder}, "k6")         # an agent's receipt is not the owner's
         self.run_records()
         actions = {e["refs"]["receipt"]: e for e in self.events("owner_action")}
         self.assertEqual(set(actions), {"k1", "k4", "k5"})

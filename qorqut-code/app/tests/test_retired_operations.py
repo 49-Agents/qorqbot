@@ -5,6 +5,8 @@ tool. The operation registry resolves an old name to the installed tool (a store
 an old tool runs the tool), a saved agent profile that holds a per-tool override under an old name reads it under the new one,
 and an old name is never listed to an agent. Nothing here contacts anything: the descriptors are stand-ins."""
 from types import SimpleNamespace as NS
+from pathlib import Path
+import tempfile
 import unittest
 from uuid import uuid4
 
@@ -230,6 +232,11 @@ CONTENT = ("content_session_start", "content_sessions_list", "content_session_ge
            "content_session_round_submit", "content_session_complete", "content_session_abandon", "content_session_review",
            "content_session_round_feedback", "content_session_draft_set", "content_session_file_add",
            "content_session_inputs_add", "content_session_message_add", "content_experience_get")
+WORKFLOW_SCHEDULES = ("workflow_schedule_set", "workflow_schedule_pause", "workflow_schedule_remove",
+                      "workflow_schedules_list", "schedules_workflow_set")
+TASK_PLANS = ("tasks_delegate", "tasks_step_done", "tasks_step_add", "tasks_step_skip", "tasks_step_confirm")
+TERMINAL_CONTROL = ("agent_terminal_status", "agent_terminal_start", "agent_terminal_restart", "agent_terminal_kill",
+                    "agent_terminal_ping", "agent_terminal_execute_command", "terminal_command_issue")
 
 
 class RemovedTest(unittest.TestCase):
@@ -239,8 +246,37 @@ class RemovedTest(unittest.TestCase):
         retired_operations._LOGGED.clear()
 
     def test_the_table_names_the_tools_of_the_cloudflare_helper_the_content_sessions_and_delegation(self):
-        self.assertEqual(sorted(retired_operations.REMOVED), sorted({*CLOUDFLARE, *CONTENT, *DELEGATION}))
+        self.assertEqual(sorted(retired_operations.REMOVED), sorted({*CLOUDFLARE, *CONTENT, *DELEGATION, *WORKFLOW_SCHEDULES,
+                                                                   *TASK_PLANS, *TERMINAL_CONTROL, *retired_operations._BROADCASTS, *retired_operations._REMINDERS, *retired_operations._ROUTINES, "viewbox_place", "agents_create"}))
         self.assertFalse(set(TELEGRAM) & retired_operations.REMOVED)
+
+    def test_a_saved_agent_create_override_and_role_default_load_without_the_tool(self):
+        from qorqut.catalog.packages import load_package
+        from qorqut.composition.catalog import builtin_registry
+
+        registry = builtin_registry()
+        self.assertFalse(registry.known("agents_create"))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "BRIEF.md").write_text("Role instructions.\n")
+            for mode in ("allow", "signoff", "deny"):
+                with self.subTest(mode=mode):
+                    (root / "role.yaml").write_text(
+                        "schema_version: 1\nid: ordubashy\nversion: 1.0.0\nscope_kinds: [ecosystem]\n"
+                        "brief: BRIEF.md\nscope_brief: ecosystem-agent\nskills: []\n"
+                        f"default_tool_policy:\n  agents_create: {mode}\n")
+                    package = load_package(root, "role.yaml", "role", registry)
+                    self.assertIn(b"agents_create", package.files["role.yaml"])
+                    self.assertNotIn("agents_create", package.manifest["default_tool_policy"])
+                    for stored in (True, False):
+                        read = AgentProfile.from_dict(profile({"agents_create": mode}), registry, stored=stored)
+                        self.assertEqual(dict(read.data["tool_policy"]["overrides"]), {})
+
+    def test_a_saved_workflow_schedule_override_loads_without_granting_the_replacement(self):
+        registry = installed_registry()
+        for mode in ("allow", "signoff", "deny"):
+            read = AgentProfile.from_dict(profile({"workflow_schedule_set": mode}), registry, stored=True)
+            self.assertEqual(dict(read.data["tool_policy"]["overrides"]), {})
 
     def test_the_documents_tools_of_the_core_are_not_removed_tools(self):
         for name in ("content_list", "content_get"):

@@ -11,8 +11,8 @@ from uuid import uuid4
 from qorqut_operations.contracts import InvocationContext, Principal
 from qorqut_operations.storage.database import Database
 from qorqut.composition.assembly import host_assembly
-from qorqut.reminders import defaults, timing
-from qorqut.reminders.service import ReminderService
+from qorqut.reminders import defaults, firing, timing
+from qorqut.reminders.service import ROWS, ReminderService
 from qorqut.service.changes import ChangeFeed
 
 
@@ -40,7 +40,7 @@ class DefaultsTest(unittest.TestCase):
         uow.repository("principals").insert({"id": identity, "kind": kind, "display_name": identity,
             "active": 1, "created_at": timing.stamp(self.now), "updated_at": timing.stamp(self.now)})
 
-    def agent(self, *, role="global-worker", runtime="codex", status="active", malformed=False):
+    def agent(self, *, role="ordubashy", runtime="codex", status="active", malformed=False):
         identity = str(uuid4())
         with self.db.transaction() as uow:
             self.principal(uow, identity, "agent")
@@ -57,24 +57,26 @@ class DefaultsTest(unittest.TestCase):
 
     def reminders(self):
         with self.db.read() as uow:
-            return [dict(r) for r in uow.connection.execute("SELECT * FROM reminders ORDER BY recipient_id")]
+            return [self.service.decode(r) for r in uow.connection.execute(f"SELECT * FROM ({ROWS}) ORDER BY recipient_id")]
 
-    def test_every_role_but_the_overseer_and_every_runtime_enroll_on_normal_pass_and_new_agents_follow(self):
+    def test_ordubashy_on_every_runtime_enrolls_on_normal_pass_and_new_agents_follow(self):
         identities = [self.agent(role=role, runtime=runtime) for role, runtime in
-                      [("ordubashy", "codex"), ("global-worker", "claude-code"), ("global-worker", "codex")]]
-        # The Overseer has no browser and no reminder tools, so it gets no cleanup reminder.
+                      [("ordubashy", "codex"), ("ordubashy", "claude-code"), ("ordubashy", "codex")]]
+        # The Overseer has no browser and no reminder tools, a session is an on-demand run: neither gets a cleanup reminder.
         overseer = self.agent(role="learning-applier", runtime="claude-code")
+        session = self.agent(role="session", runtime="claude-code")
         self.assertEqual(self.reminders(), [])  # construction/inspection is inert
         self.reconcile()
         self.assertEqual({r["recipient_id"] for r in self.reminders()}, set(identities))
         self.assertNotIn(overseer, {r["recipient_id"] for r in self.reminders()})
+        self.assertNotIn(session, {r["recipient_id"] for r in self.reminders()})
         for row in self.reminders():
             self.assertEqual(row["state"], "scheduled")
             self.assertEqual(row["creator_id"], self.owner)
             self.assertFalse(row["time_critical"])
             self.assertLessEqual(len(row["text"]), 240)
-            # The coordinator's daily occurrence is also its daily reconcile; every other agent gets the cleanup alone.
-            self.assertEqual(row["text"], defaults.COORDINATOR_TEXT if row["recipient_id"] == identities[0] else defaults.TEXT)
+            # Ordubashy is the only agent enrolled now: its daily occurrence is also its daily reconcile.
+            self.assertEqual(row["text"], defaults.COORDINATOR_TEXT)
             first = timing.parse_stamp(row["next_at"])
             self.assertEqual(timing.first_slot_after(row["schedule"], row["timezone"], first) - first, timedelta(hours=24))
         self.assertIn("daily reconcile of open work", defaults.COORDINATOR_TEXT)
@@ -95,12 +97,13 @@ class DefaultsTest(unittest.TestCase):
                 self.reconcile()
                 row = next(r for r in self.reminders() if r["recipient_id"] == identity)
                 with self.db.transaction() as uow:
-                    changes = (self.service.cancellation(row) if action == "cancel" else
-                               self.service.snoozing(row, {"at": timing.stamp(self.now + timedelta(days=3))}, self.now, self.owner)
-                               if action == "snooze" else {"text": "Customized cleanup"} if action == "edit" else
-                               {"recipient_id": self.owner})
-                    changes.pop("close", None)
-                    self.service.save(uow, row, changes, timing.stamp(self.now))
+                    if action == "cancel":
+                        self.service.cancel(uow, self.ctx, row["id"])
+                    elif action == "snooze":
+                        self.service.snooze(uow, self.ctx, row["id"], timing.stamp(self.now + timedelta(days=3)))
+                    else:
+                        self.service.edit(uow, self.ctx, row["id"], {"text": "Customized cleanup"} if action == "edit"
+                                          else {"recipient_id": self.owner}, None, None)
                 before = self.reminders()
                 self.service.defaults = defaults.BrowserCleanupDefaults(self.service)
                 self.reconcile()
@@ -112,13 +115,14 @@ class DefaultsTest(unittest.TestCase):
             uow.repository("tasks", project_id=None).insert({"id": task_id, "title": defaults.LEGACY_TITLE,
                 "status": "open", "created_by": self.owner, "created_at": timing.stamp(self.now),
                 "updated_at": timing.stamp(self.now)})
-            args = {"recipient_id": identity, "text": "Daily browser cleanup: follow the linked task.",
-                    "recurrence": {"schedule": "23 4 * * *", "timezone": "America/La_Paz"}}
-            row = self.service.new_row(self.service.caller(self.ctx, uow), args, self.now, uow)
-            row["linked_item_json"] = json.dumps({"type": "task", "id": task_id, "project_id": None})
+            args = {"recipient_id": identity, "text": "Daily browser cleanup: follow the linked task."}
+            when = {"kind": "cron", "cron": "23 4 * * *", "timezone": "America/La_Paz"}
+            made = self.service.create(uow, self.ctx, args, when)
+            uow.connection.execute("UPDATE reminders SET linked_item_json=? WHERE id=?",
+                                   (json.dumps({"type": "task", "id": task_id, "project_id": None}), made))
             if cancelled:
-                row["state"] = "cancelled"
-            self.service.insert(uow, row)
+                self.service.cancel(uow, self.ctx, made)
+            row = dict(uow.connection.execute("SELECT * FROM reminders WHERE id=?", (made,)).fetchone())
         return row
 
     def test_adopts_existing_and_cancelled_series_without_changing_them(self):
@@ -130,7 +134,7 @@ class DefaultsTest(unittest.TestCase):
         self.assertEqual(self.reminders(), before)
         with self.db.transaction() as uow:
             for row in before:
-                self.service.save(uow, row, {"text": "Owner customization", "linked_item_json": None}, timing.stamp(self.now))
+                uow.connection.execute("UPDATE reminders SET text='Owner customization', linked_item_json=NULL WHERE id=?", (row["id"],))
         before = self.reminders()
         self.service.defaults = defaults.BrowserCleanupDefaults(self.service)
         self.reconcile()
@@ -174,24 +178,31 @@ class DefaultsTest(unittest.TestCase):
         self.reconcile()
         self.assertEqual(self.reminders(), [])
 
-    def test_denied_owner_and_inactive_owner_do_not_seed(self):
+    def test_inactive_owner_does_not_seed(self):
         self.agent()
-        self.authorize.return_value = SimpleNamespace(mode="deny")
-        with self.assertLogs(defaults.LOG, level="WARNING"):
-            self.reconcile()
-        self.assertEqual(self.reminders(), [])
-        self.authorize.return_value = SimpleNamespace(mode="allow")
         with self.db.transaction() as uow:
             uow.connection.execute("UPDATE principals SET active=0 WHERE id=?", (self.owner,))
         self.reconcile()
         self.assertEqual(self.reminders(), [])
+
+    def test_sessions_are_not_enrolled(self):
+        self.agent(role="session")
+        self.reconcile()
+        self.assertEqual(self.reminders(), [])
+
+    def test_the_watcher_and_the_learning_applier_are_not_enrolled_and_ordubashy_is(self):
+        self.agent(role="watcher")
+        self.agent(role="learning-applier")
+        ordubashy = self.agent(role="ordubashy")
+        self.reconcile()
+        self.assertEqual([r["recipient_id"] for r in self.reminders()], [ordubashy])
 
     def test_retirement_does_not_reset_opt_out_on_reactivation(self):
         identity = self.agent()
         self.reconcile()
         row = self.reminders()[0]
         with self.db.transaction() as uow:
-            self.service.save(uow, row, {"state": "cancelled"}, timing.stamp(self.now))
+            self.service.cancel(uow, self.ctx, row["id"])
             uow.connection.execute("UPDATE principals SET active=0 WHERE id=?", (identity,))
         self.reconcile()
         with self.db.transaction() as uow:
@@ -228,21 +239,19 @@ class DefaultsTest(unittest.TestCase):
             self.reconcile()
         self.assertEqual(self.reminders()[0]["recipient_id"], identities[1])
 
-    def test_due_dismissal_and_next_day_use_existing_reminder_lifecycle(self):
+    def test_a_claimed_cleanup_is_dismissed_and_stays_scheduled_for_the_next_day(self):
         self.agent()
         self.reconcile()
-        self.now = timing.parse_stamp(self.reminders()[0]["next_at"])
-        self.assertEqual(self.reconcile()["fired"], 1)
         row = self.reminders()[0]
-        self.assertEqual(row["state"], "due")
+        slot = timing.parse_stamp(row["next_at"])
+        with self.db.transaction() as uow:       # the engine's claim of the slot
+            firing.claim(uow.connection, row["id"], slot, slot)
+        due = self.reminders()[0]
+        self.assertEqual((due["state"], due["due_at"]), ("due", row["next_at"]))
         with self.db.transaction() as uow:
-            changes = self.service.dismissal(row, {"occurrence_id": row["current_occurrence_id"]})
-            reason = changes.pop("close")
-            self.service.close_occurrence(uow, row["current_occurrence_id"], reason, timing.stamp(self.now))
-            self.service.save(uow, row, changes, timing.stamp(self.now))
-        self.assertEqual(self.reminders()[0]["state"], "scheduled")
-        self.now += timedelta(hours=24)
-        self.assertEqual(self.reconcile()["fired"], 1)
+            self.service.dismiss(uow, self.ctx, row["id"], occurrence_id=due["current_occurrence_id"])
+        again = self.reminders()[0]
+        self.assertEqual((again["state"], again["sched_status"]), ("scheduled", "active"))
         self.assertEqual(len(self.reminders()), 1)
 
 

@@ -94,11 +94,11 @@ class PolicyTests(TraceCase):
         self.assertLessEqual(TRACE_READS, EXPERIENCE_WORK)
         self.assertFalse(TRACE_READS & EXPERIENCE_READS)
         for name in NAMES:
-            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'watcher', 'ordubashy', 'global-worker', None)],
+            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'watcher', 'ordubashy', 'session', None)],
                              ['allow', 'allow', 'deny', 'deny', 'deny'], name)
             # no role file and no override gives one to another role; a deny on another role is respected
             self.assertEqual(self.decision(name, 'ordubashy', overrides={name: 'allow'}), 'deny')
-            self.assertEqual(self.decision(name, 'global-worker', defaults={name: 'allow'}), 'deny')
+            self.assertEqual(self.decision(name, 'session', defaults={name: 'allow'}), 'deny')
             self.assertEqual(self.decision(name, 'learning-applier', defaults={name: 'deny'}), 'deny')
 
     def test_only_the_learning_applier_and_the_watcher_get_through_the_handler(self):

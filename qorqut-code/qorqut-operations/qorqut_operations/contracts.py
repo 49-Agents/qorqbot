@@ -136,18 +136,12 @@ class InvocationContext:
     # Trusted provenance set by the owner-session transport from credential
     # metadata. It is never populated from operation arguments or options.
     owner_session_project_id: str | None = None
-    # Trusted subordinate identity, populated only from an authenticated
-    # server-side assignment binding. Caller arguments never set these fields.
-    delegation_binding_id: str | None = None
-    delegation_assignment_id: str | None = None
-    delegation_generation: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.principal, Principal):
             raise ValueError("Context requires an authenticated Principal")
         for name in ("project_id", "review_project_id", "initiated_by_principal_id", "job_id",
-                     "owner_session_project_id",
-                     "delegation_binding_id", "delegation_assignment_id"):
+                     "owner_session_project_id"):
             _uuid(getattr(self, name), name)
         object.__setattr__(self, "allowed_project_ids", frozenset(self.allowed_project_ids))
         object.__setattr__(self, "global_capabilities", frozenset(self.global_capabilities))
@@ -161,12 +155,6 @@ class InvocationContext:
             raise ValueError("Owner-session provenance requires the authenticated human MCP route")
         if self.job_id is not None and (self.source != "worker" or self.principal.kind != "system"):
             raise ValueError("Only authenticated system worker invocations may carry a registered job ID")
-        delegation_values = (self.delegation_binding_id, self.delegation_assignment_id, self.delegation_generation)
-        if any(value is not None for value in delegation_values):
-            if (self.principal.kind != "agent" or self.source not in ("mcp", "worker")
-                    or any(value is None for value in delegation_values)
-                    or type(self.delegation_generation) is not int or self.delegation_generation < 1):
-                raise ValueError("Delegation context requires a bound agent, assignment, and positive generation")
         for name in ("profile_revision", "policy_revision"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 1):

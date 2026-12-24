@@ -256,8 +256,8 @@ requests, every image it does not embed (remote, protocol-relative or absolute, 
 the limits, or any image of a saved version) is replaced in the server's HTML by its alt text, escaped,
 and the browser keeps only a `data:image/` image. Saved versions embed no image of either kind, since the
 sibling files are today's.
-**Source**, **Copy** and **Download** show and deliver the file unchanged (`text`). Inside the dashboard
-Viewbox the rendered preview fills the pane. This is a deliberate limitation: a page that needs script or
+**Source**, **Copy** and **Download** show and deliver the file unchanged (`text`). When embedded in the dashboard,
+the rendered preview fills the pane. This is a deliberate limitation: a page that needs script or
 remote resources is read as source.
 
 The preview cannot reach the reader, its parent, the owner API or the network, including by
@@ -269,8 +269,8 @@ is sent) and shows its own blocked-content page in the preview frame. Source and
 
 ### Framing
 
-Only the exact path `/files/view` may be shown in a frame, and only by the dashboard's own origin
-(the Viewbox): `X-Frame-Options: SAMEORIGIN` with `Content-Security-Policy: frame-ancestors 'self'`.
+Only the exact path `/files/view` may be shown in a frame, and only by the dashboard's own origin:
+`X-Frame-Options: SAMEORIGIN` with `Content-Security-Policy: frame-ancestors 'self'`.
 A parent from another origin cannot embed it. Every other path, the owner file APIs and downloads
 included, keeps `X-Frame-Options: DENY` with `frame-ancestors 'none'` (so do `/files/view/` and other
 neighbours), and there is no prefix or generic exception for authored files. The configured

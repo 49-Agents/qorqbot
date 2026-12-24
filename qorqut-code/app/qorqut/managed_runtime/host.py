@@ -305,7 +305,8 @@ class ManagedHost:
                        "state": "starting", "started_at": layout.now_iso(), "session_id": None, "transcript_path": None,
                        "claude_pid": None, "claude_identity": None, "last_activity_at": self.last_activity_at,
                        "socket_path": str(self._socket_path), "socket_fallback": fallback, "exit": None,
-                       "client": launch.get("client") or table.CLAUDE}
+                       "client": launch.get("client") or table.CLAUDE,
+                       "resumed": bool(launch.get("resume_session_id"))}
         self._write_managed_host_file(identity)
         self._publish()
         self._serving = True
@@ -462,7 +463,8 @@ class ManagedHost:
                 "state": self.phase_state, "protocol": layout.PROTOCOL,
                 "session_id": self.session_id, "transcript_path": self.transcript_path,
                 "transcript_exists": self._transcript_exists(), "claude_pid": self.claude_pid,
-                "claude_identity": self.claude_identity, "claude_ticks": self._ticks(self.claude_identity)}
+                "claude_identity": self.claude_identity, "claude_ticks": self._ticks(self.claude_identity),
+                "resumed": bool(self.launch.get("resume_session_id"))}
 
     def _transcript_exists(self) -> bool:
         """The transcript file is only created once a message was processed; its path is reported before that."""

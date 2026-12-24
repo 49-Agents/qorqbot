@@ -58,7 +58,7 @@ class Harness(unittest.TestCase):
                                                          created_at=STAMP, updated_at=STAMP))
             uow.repository('installation').insert(dict(id='service', installation_id=str(uuid4()),
                                                        owner_principal_id=self.owner, created_at=STAMP, updated_at=STAMP))
-            for identity, role in ((self.coordinator, 'ordubashy'), (self.worker, 'global-worker')):
+            for identity, role in ((self.coordinator, 'ordubashy'), (self.worker, 'session')):
                 uow.repository('agent_profiles', project_id=None).insert(dict(
                     agent_id=identity, principal_id=identity, name=role, workspace='/tmp/' + role, status='active',
                     profile_json=profile(role), created_at=STAMP, updated_at=STAMP))

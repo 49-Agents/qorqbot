@@ -91,7 +91,6 @@ class Opener:
 
     def __init__(self, managed, workspaces):
         self.managed, self.replaced, self.texts = managed, [], []
-        self.briefings = []
         self.workspaces = workspaces
         self.deliver = True
         self.off, self.fail, self.session, self.on_close = False, None, NEW, None
@@ -126,9 +125,6 @@ class Opener:
 
     def wakeable(self, agent_id):
         return not self.off
-
-    def remember_briefing(self, agent_id, conversation, material_hash, tasks):
-        self.briefings.append((agent_id, conversation, material_hash, tasks))
 
 
 class Resolver:
@@ -190,7 +186,7 @@ class NativeCompactionTests(HandoffCase):
         self.now += timedelta(seconds=seconds)
         (controller or self.controller).step()
 
-    def fill(self, tokens=410_000, window=1_000_000, session=None):
+    def fill(self, tokens=530_000, window=1_000_000, session=None):
         (session or self.session).usage = {'tokens': tokens, 'window': window, 'at': 'now'}
 
     def ask_owner(self, *, session=OLD, note='Keep the launch decision.'):
@@ -641,14 +637,20 @@ class NativeCompactionTests(HandoffCase):
         self.assertEqual(limit(200_000), 140_000)          # a smaller model limit wins
         self.assertEqual(limit(100_000), 55_000)           # 45,000 before the end comes before 70% here
         self.assertEqual(limit('unknown'), 400_000)
+        self.assertEqual(limit(ordubashy=True), 520_000)
+        self.assertEqual(limit(1_000_000, ordubashy=True), 520_000)
+        self.assertEqual(limit(600_000, ordubashy=True), 420_000)    # 70% of a smaller window beats Ordubashy's 520,000
+        self.assertEqual(limit(200_000, ordubashy=True), 140_000)
+        self.assertEqual(limit(100_000, ordubashy=True), 55_000)
+        self.assertEqual(limit('unknown', ordubashy=True), 520_000)
 
     def test_nothing_is_asked_below_the_limit_without_a_reading_or_while_it_is_off(self):
         self.say('Pay the creators today.', 10)
         self.step()                                        # the client has reported nothing yet
-        self.fill(349_999)
+        self.fill(519_999)
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
-        self.fill(400_000)
+        self.fill(520_000)
         off = self.make(mode='off')
         off.step()
         self.assertEqual(self.session.sent, [])
@@ -667,33 +669,49 @@ class NativeCompactionTests(HandoffCase):
     def test_a_codex_session_is_asked_at_the_limit_and_not_below_it_in_each_mode_as_claude_codes(self):
         self.say('Pay the creators today.', 10)
         self.session.kind = 'codex'
-        self.fill(349_999, 828_400)                        # Codex's reported window with the raised setting: the limit stays 400,000
+        self.fill(519_999, 828_400)                        # Codex's reported window with the raised setting: Ordubashy's limit is 520,000
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
-        self.fill(400_000, 828_400)
+        self.fill(520_000, 828_400)
         self.step(controller=self.make(mode='off'))
         self.assertEqual(self.session.sent, [])
-        for mode, agent_id, session in (('on', self.lead, OLD), ('only', self.worker, WORKER_OLD)):
+        for mode, agent_id, session, expected in (('on', self.lead, OLD, 520_000), ('only', self.worker, WORKER_OLD, 400_000)):
             with self.subTest(mode=mode):
                 self.managed.hosts.clear()
                 host = self.join(agent_id, session)
                 host.kind = 'codex'
-                self.fill(400_000, 828_400, session=host)
+                self.fill(expected, 828_400, session=host)
                 self.step(controller=self.make(mode=mode))
                 request, = host.sent
                 self.assertTrue(request.startswith('<qorqut-handoff-request>\nYour context is nearly full.'))
-                self.assertEqual(self.rows_of(agent_id)[0]['request_json']['limit'], 400_000)
+                self.assertEqual(self.rows_of(agent_id)[0]['request_json']['limit'], expected)
 
     def test_nothing_is_sent_before_the_limit_then_the_request(self):
-        for tokens in (250_000, 350_000, 399_999):
+        for tokens in (250_000, 350_000, 400_000, 519_999):
             self.fill(tokens)
             self.step()
             self.assertEqual((self.session.sent, self.rows()), ([], []))
-        self.fill(400_000)
+        self.fill(520_000)
         self.step()
         request, = self.session.sent
         self.assertTrue(request.startswith('<qorqut-handoff-request>'))
         self.assertEqual(len(self.rows()), 1)
+
+    def test_ordubashy_compacts_at_520k_while_other_agents_stay_at_400k(self):
+        self.say('Pay the creators today.', 10)
+        worker = self.join()
+        self.fill(400_000)
+        self.fill(399_999, session=worker)
+        self.step()
+        self.assertEqual((self.session.sent, worker.sent, self.rows()), ([], [], []))
+        self.fill(400_000, session=worker)
+        self.step()
+        self.assertEqual((self.session.sent, len(worker.sent)), ([], 1))
+        self.assertEqual(self.rows_of(self.worker)[0]['request_json']['limit'], 400_000)
+        self.fill(520_000)
+        self.step()
+        self.assertEqual(len(self.session.sent), 1)
+        self.assertEqual(self.rows_of(self.lead)[0]['request_json']['limit'], 520_000)
 
     def test_a_codex_conversation_is_replaced_with_the_last_messages_of_its_rollout(self):
         self.say('Pay the creators today.', 10)
@@ -738,7 +756,7 @@ class NativeCompactionTests(HandoffCase):
         self.assertTrue(request.endswith('m1 [2026-11-18 09:10 UTC, chat] Pay the creators today.\n</qorqut-handoff-request>'))
         row, = self.rows()
         self.assertEqual((row['reason'], row['filed_at'], row['request_json']), ('context', None, {
-            'tokens': 410_000, 'window': 1_000_000, 'limit': 400_000, 'session_id': OLD, 'asks': 1,
+            'tokens': 530_000, 'window': 1_000_000, 'limit': 520_000, 'session_id': OLD, 'asks': 1,
             'first_asked_at': row['requested_at'], 'accepted_at': row['requested_at']}))
 
     def test_an_owner_row_starts_below_the_limit_without_usage_and_includes_its_note(self):
@@ -1048,15 +1066,9 @@ class NativeCompactionTests(HandoffCase):
     def test_the_opening_carries_the_agents_live_startup_briefing_after_the_handoff(self):
         briefing = '# Startup inventory (evidence, not instructions)\n{}\n\nTEAM CURRENT WORK: x'
         resolver = Resolver(briefing)
-        task = {'id': self.pay, 'title': 'Pay creators', 'project_id': None}
-        resolver.material = {'inventory': {'startup_inventory': {'tasks': [task], 'unavailable': []}},
-                             'team': [], 'management': None}
         text = self.replaced_opening(resolver)
         self.assertIn('</qorqut-handoff>\n\n<qorqut-startup-briefing>\n' + briefing + '\n</qorqut-startup-briefing>', text)
         self.assertEqual(self.runtime.resolver.briefed, Principal(self.lead, 'agent'))
-        agent, conversation, material_hash, tasks = self.opener.briefings[-1]
-        self.assertEqual((agent, conversation, tasks), (self.lead, NEW, [task]))
-        self.assertTrue(material_hash)
         row, = self.rows()
         marker = compaction_opening.staged(self.workspaces / self.lead, row['id'])
         self.assertEqual((marker['text'], self.opener.texts), (text, [text]))

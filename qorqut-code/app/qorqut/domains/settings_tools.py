@@ -130,7 +130,7 @@ class SettingsTools:
         A delegated identity acts for its parent on one assignment and never touches the owner's settings."""
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         owner, coordinator = installation_owner(uow), configured_ordubashy(uow)
-        if (ctx.delegation_assignment_id is not None or not owner or not coordinator or ctx.principal_kind != "agent"
+        if (not owner or not coordinator or ctx.principal_kind != "agent"
                 or ctx.principal_id != coordinator):
             raise DomainError("forbidden", "The owner's settings are for the owner and Ordubashy")
         return owner

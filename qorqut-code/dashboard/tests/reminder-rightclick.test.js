@@ -2,6 +2,9 @@
 const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
 const source=name=>fs.readFileSync(path.join(__dirname,'../js',name),'utf8');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+// A schedule view as schedules_get / schedules_list / snooze / dismiss return it, from the flat fields the views use.
+const sched=(r,over={})=>({id:r.reminder_id,revision:(r.revision||1)+1,status:over.status||'active',next_at:null,when:r.recurrence?{kind:'cron',cron:r.recurrence.schedule,timezone:'UTC'}:{kind:'once',at:'2026-12-20T14:00:00Z'},
+  reminder:{reminder_id:r.reminder_id,recipient_id:r.recipient_id,project_id:r.project_id??null,text:r.text,time_critical:false,linked_item:null,due:over.due??false,due_at:over.due?r.due_at:null,occurrence_id:over.due?r.occurrence_id:null}});
 test('right-click surfaces coalesce an occurrence and retain uncertain request for recovery',async()=>{
   let resolveWrite, rejectWrite, serial=0, refreshes=0, opened=0; const writes=[], listeners={}, timers=new Map(); let timerId=0;
   const reminder={reminder_id:'r',recipient_id:'owner',project_id:'b',revision:7,state:'due',occurrence_id:'one',text:'Repeat',recurrence:{schedule:'0 9 * * *'}};
@@ -26,11 +29,11 @@ test('right-click surfaces coalesce an occurrence and retain uncertain request f
   const row={dataset:{queueId:'r'},closest:s=>s==='[data-queue-id]'?row:null};
   const event={target:row,currentTarget:listBox,preventDefault(){this.prevented=true}};
   listBox.listeners.contextmenu(event);listBox.listeners.contextmenu(event);await tick();
-  assert.equal(event.prevented,true);assert.equal(writes.length,1);assert.equal(writes[0].url,'/project/acme/operations/reminders_dismiss');assert.deepEqual(writes[0].args,{reminder_id:'r',revision:7,occurrence_id:'one',idempotency_key:'key-1'});
+  assert.equal(event.prevented,true);assert.equal(writes.length,1);assert.equal(writes[0].url,'/project/acme/operations/schedules_message_dismiss');assert.deepEqual(writes[0].args,{reminder_id:'r',occurrence_id:'one',idempotency_key:'key-1'});
   rejectWrite(new Error('lost response'));await tick();assert.equal(context.attempts.size,1);
   await assert.rejects(context.dismissDue(reminder),/unconfirmed/);assert.equal(writes.length,1);
-  const retry=context.submit([...context.attempts.values()][0]);await tick();assert.deepEqual(writes[1],writes[0]);resolveWrite({reminder:{...reminder,state:'scheduled',occurrence_id:null}});await retry;
-  const next=context.dismissDue({...reminder,revision:8,occurrence_id:'two'});await tick();assert.equal(writes[2].args.occurrence_id,'two');assert.notEqual(writes[2].args.idempotency_key,'key-1');resolveWrite({reminder:{...reminder,state:'scheduled',occurrence_id:null}});await next;
+  const retry=context.submit([...context.attempts.values()][0]);await tick();assert.deepEqual(writes[1],writes[0]);resolveWrite({schedule:sched(reminder)});await retry;
+  const next=context.dismissDue({...reminder,revision:8,occurrence_id:'two'});await tick();assert.equal(writes[2].args.occurrence_id,'two');assert.notEqual(writes[2].args.idempotency_key,'key-1');resolveWrite({schedule:sched(reminder)});await next;
   listBox.listeners.click({target:row});assert.equal(opened,1);assert.equal(writes.length,3);
   const ordinary={closest:()=>null};const unrelated={target:ordinary,currentTarget:host,preventDefault(){throw Error('unrelated menu intercepted')}};listeners.contextmenu(unrelated);
   dispose();assert.equal(listeners.contextmenu,undefined);
@@ -97,16 +100,18 @@ test('a note with actions shows them on their own line, stays until handled and 
 test('a due reminder note offers In 1 hour, Tomorrow and Done wired to snooze and dismiss', async () => {
   const writes=[],notes=[];
   const reminder={reminder_id:'r',recipient_id:'owner',revision:7,state:'due',occurrence_id:'one',text:'Text Fares.',due_at:new Date().toISOString()};
-  const ctx={document:{addEventListener(){},dispatchEvent(){}},window:{addEventListener(){}},Event:class{},state:{session:{principal_id:'owner'},projects:[]},
+  const ctx={listCalls:[],document:{addEventListener(){},dispatchEvent(){}},window:{addEventListener(){}},Event:class{},state:{session:{principal_id:'owner'},projects:[]},
     loadSession:async()=>({principal_id:'owner',principal_kind:'human',is_owner:true}),newRequestId:()=>`k${writes.length}`,coreData:x=>x,Date,Intl,Map,Set,JSON,Promise,
     setTimeout:()=>0,clearTimeout(){},notify:n=>notes.push(n),
-    post:async(url,args)=>{if(url.endsWith('reminders_list'))return {reminders:[reminder]};writes.push({url,args:{...args}});return {reminder:{...reminder,state:'scheduled',occurrence_id:null}};}};
+    post:async(url,args)=>{if(url.endsWith('schedules_list')){ctx.listCalls.push({...args});}if(url.endsWith('schedules_list'))return {schedules:[sched(reminder,{due:true})]};writes.push({url,args:{...args}});return {schedule:sched(reminder)};}};
   vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(source('san-juan-time.js')+source('relative-time.js')+source('reminders.js'),ctx);
   await tick();await tick();await tick();
   assert.equal(notes.length,1);assert.equal(notes[0].text,'Text Fares.');assert.equal(notes[0].sub,'Reminder · due now');
   assert.deepEqual(Array.from(notes[0].actions,a=>a.label),['In 1 hour','Tomorrow','Done']);
-  await notes[0].actions[0].run();assert.match(writes[0].url,/reminders_snooze$/);assert.equal(writes[0].args.occurrence_id,undefined);
-  const hour=Date.parse(writes[0].args.at)-Date.now();assert.ok(hour>3500000&&hour<3700000);
-  await notes[0].actions[1].run();assert.equal(new Date(writes[1].args.at).getHours(),9);
-  await notes[0].actions[2].run();assert.match(writes[2].url,/reminders_dismiss$/);assert.equal(writes[2].args.occurrence_id,'one');
+  await notes[0].actions[0].run();assert.match(writes[0].url,/schedules_message_snooze$/);assert.equal(writes[0].args.occurrence_id,'one');assert.equal(writes[0].args.at,undefined);assert.equal(writes[0].args.revision,undefined);
+  const hour=Date.parse(writes[0].args.until)-Date.now();assert.ok(hour>3500000&&hour<3700000);
+  await notes[0].actions[1].run();assert.equal(new Date(writes[1].args.until).getHours(),9);
+  await notes[0].actions[2].run();assert.match(writes[2].url,/schedules_message_dismiss$/);assert.equal(writes[2].args.occurrence_id,'one');assert.equal(writes[2].args.revision,undefined);
+  // The due list is one schedules_list call for the owner's due reminders.
+  assert.ok(ctx.listCalls.length>=1);assert.deepEqual(ctx.listCalls[0],{shape:'reminder',due:true,limit:100,recipient_id:'owner'});
 });

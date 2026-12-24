@@ -45,7 +45,7 @@ class UncertainRepeatTests(shared.SharedChatFixture):
         super().setUp()
         runtime = NS(application=NS(current_context=lambda ctx, uow: ctx))
         self.operations = TelegramOperations(runtime, self.bridge)
-        self.ctx = NS(principal_id=self.agent, principal_kind="agent", delegation_assignment_id=None,
+        self.ctx = NS(principal_id=self.agent, principal_kind="agent",
                       project_id=None, review_project_id=None, agent_id=None)
         self.sent = []
 

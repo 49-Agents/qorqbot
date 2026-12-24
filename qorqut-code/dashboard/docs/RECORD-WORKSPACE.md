@@ -257,17 +257,20 @@ the pane.
 Two Project families have dedicated safe readers:
 
 - **Reminder** (`type:"reminder"`, `resource_type:"owner_reminders"`) — `record.reminder`
-  supplies the host's safe projection (`reminder_id`, `revision`, `text`, `at`, `state`).
-  The pane mounts the shared reminder detail (`js/reminders.js`), the same view and
-  controls as the owner strip: it reads the full reminder with `reminders_get` as soon as
-  it mounts and repaints with the result, then offers Dismiss, Snooze, Edit and Cancel
-  through the shared `reminders_*` operations on this record's route. Opening or reading
-  never dismisses. Losing access removes the controls at once. The host's
-  `owner_reminders_list` read remains the inventory adapter, consumed through
+  supplies the host's safe projection (`reminder_id`, `revision`, `text`, `at`, `state`
+  where state is `scheduled`, `due` or `ended`). A reminder is a message schedule. The pane
+  mounts the shared reminder detail (`js/reminders.js`), the same view and controls as the
+  owner strip: it reads the full reminder with `schedules_get` (`schedule_id` = the
+  reminder id) as soon as it mounts and repaints with the result, then offers only Dismiss
+  and Snooze on a due reminder, through `schedules_message_dismiss` (with the
+  `occurrence_id` it saw) and `schedules_message_snooze` on this record's route. There is
+  no Edit and no Cancel: the owner asks Ordubashy. Opening or reading never dismisses.
+  Losing access removes the controls at once. The host's inventory read (the owner's
+  reminder row and its schedule, no tool) remains the inventory adapter, consumed through
   `project_item_get`; without `js/reminders.js` the pane falls back to a read-only view.
 - **Routine** (`type:"routine"`, `resource_type:"routines"`) — `record.routine` is the
-  unchanged `routines_get` result. The pane shows the routine, then a bounded history by
-  calling the existing scoped `routines_runs` with its exact `routine_id`. History has its
+  `routine` view of `schedules_get`. The pane shows the routine, then a bounded history by
+  calling `schedules_history` (`runs: true`) with its exact `schedule_id`. History has its
   own cursor/More control and preserves the routine's own project or Global scope. Runs
   are not flattened into Project inventory. A run's structured `job_id` can open the
   existing `jobs_get` reader in the same pane; job IDs from arbitrary strings are never
@@ -286,12 +289,11 @@ All calls are synthetic-tested; the UI never invents data.
 | `project_items_link` | Explicit association, idempotency key |
 | `project_items_unlink` | Explicit association removal, link id + expected revision |
 
-Routine history and job detail use the existing `routines_runs` (`{items,
+Routine history and job detail use `schedules_history` with `runs: true` (`{runs,
 next_cursor}`) and `jobs_get` (`{job, details_available}`) reads with the routine/job's
-own scope. Reminder inventory is backed by the host's `owner_reminders_list`
-(`{reminders:[{reminder_id,revision,text,at,state}],next_cursor}`), read from the owner's
-shared `reminders` records and filtered to the exact scope; the dashboard does not call it
-directly.
+own scope. Reminder inventory is a host read of the owner's reminder rows and their
+schedules (`{reminders:[{reminder_id,revision,text,at,state}],next_cursor}`), filtered to the
+exact scope; the dashboard does not call it directly.
 
 Canonical Project source: `{type:"project", id:PROJECT_UUID,
 project_id:PROJECT_UUID}`. Chat drafts and workspace entries use

@@ -8,7 +8,7 @@ stored reference to a Task. A reference is either
   card bindings, and the extension receipts in ``TASK_RECEIPTS`` such as Paper's Outreach handoffs),
 * **historical** - an immutable payload, a message reference, a delivery, a checkpoint finding or a terminal job that names the
   old scope; these stay as written and remain navigable through the audited relocation resolver, or
-* **blocking** - an active binding this operation cannot carry without changing its meaning: pending approvals, queued or running jobs and routines, active delegated assignments and Overseer development bindings.
+* **blocking** - an active binding this operation cannot carry without changing its meaning: pending approvals, queued or running jobs and routines and Overseer development bindings.
 
 The move fails as a whole when any blocking binding exists. A foreign key that points at ``tasks`` and is not classified
 below with rows naming a moved Task is also a blocker, so a dependency added later can never be silently orphaned.
@@ -68,9 +68,17 @@ TYPED_REFERENCES = {
 # Task's current project. A table listed here that is not installed is skipped.
 TASK_RECEIPTS = ("outreach_handoffs",)
 ACTIVE_JOB_STATES = ("queued", "running", "applying", "waiting_signoff", "cancel_requested")
-ACTIVE_ASSIGNMENT_STATES = ("queued", "running", "waiting", "blocked", "paused")
 ACTIVE_SIGNOFF_STATES = ("pending", "approved")
 ACTIVE_ROUTINE_STATUSES = ("active", "paused")
+
+
+def state_sql(table, column):
+    """The SQL of a work table's state: a column, except a routine's status, which belongs to its script schedule."""
+    if table == "routines" and column == "status":
+        return '(SELECT s."status" FROM "schedules" s WHERE s."id" = "routines"."id")'
+    return f'"{column}"'
+
+
 MAXIMUM_ROWS = 5_000
 
 
@@ -323,7 +331,7 @@ class HostRelocation:
             if table not in tables:
                 return []
             selected = ", ".join(f'"{column}"' for column in columns)
-            rows = connection.execute(f'SELECT "id", {selected} FROM "{table}" WHERE "{state_column}" IN ' + marks(states)
+            rows = connection.execute(f'SELECT "id", {selected} FROM "{table}" WHERE {state_sql(table, state_column)} IN ' + marks(states)
                                       + " ORDER BY \"id\" LIMIT ?", (*states, MAXIMUM_ROWS + 1)).fetchall()
             if len(rows) > MAXIMUM_ROWS:
                 raise DomainError("result_too_large", f"Too many active {label} to check them for these Tasks; finish or cancel some first")
@@ -351,13 +359,6 @@ class HostRelocation:
                                                     ("routines", "status", ACTIVE_ROUTINE_STATUSES, "routines")):
             rows = active(table, state_column, states, ("project_id", "arguments_json"), label)
             report(table, label, [row["id"] for row in rows if mentions((decoded(row["arguments_json"]),), row["project_id"])])
-        label = "delegated assignments"
-        hits = []
-        for row in active("operational_assignments", "state", ACTIVE_ASSIGNMENT_STATES, ("project_id", "scope_json", "links_json", "plan_json"), label):
-            scope, links = decoded(row["scope_json"]) or {}, decoded(row["links_json"]) or {}
-            if mentions((scope, links, decoded(row["plan_json"])), row["project_id"]) or self.listed(row, scope, links, ids, source):
-                hits.append(row["id"])
-        report("operational_assignments", label, hits)
         if "overseer_development_tasks" in tables:
             rows = connection.execute("SELECT request_key, task_id, task_ref_json FROM overseer_development_tasks WHERE task_id IN "
                                       + marks(relocation.ids), relocation.ids).fetchall()
@@ -366,16 +367,6 @@ class HostRelocation:
             if count:
                 found.append(blocker("unsupported_binding", f"{count} Overseer development binding(s) point at these Tasks"))
         return found
-
-    @staticmethod
-    def listed(row, scope, links, ids, source):
-        """Whether an assignment lists a moved Task among its bare Task ids. The ids belong to the assignment's own reach: its
-        project, or for a Global assignment Global and the projects it may work in."""
-        reach = row["project_id"] == source or (row["project_id"] is None and source in (scope.get("allowed_project_ids") or ()))
-        if not reach:
-            return False
-        named = [*(links.get("tasks") or ()), *((scope.get("source_ids") or {}).get("tasks") or ()), *((scope.get("record_ids") or {}).get("tasks") or ())]
-        return any(isinstance(identity, str) and identity in ids for identity in named)
 
     # -- application -----------------------------------------------------------------------------------------------
 

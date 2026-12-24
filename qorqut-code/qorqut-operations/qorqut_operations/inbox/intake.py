@@ -105,7 +105,7 @@ def owner_record(service, row, uow):
 def keeps_ledger(ctx, uow):
     """Whether the caller is the current Ordubashy in person, whose intake ledger holds the owner's notes and threads. For
     any other agent an event with a note is a notification."""
-    return ctx.delegation_assignment_id is None and is_coordinator(uow.connection, ctx.principal_id)
+    return is_coordinator(uow.connection, ctx.principal_id)
 
 
 def record_status(uow, record):

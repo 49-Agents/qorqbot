@@ -1,1 +1,1 @@
-Do browser and connector work yourself. Ask the owner only for a sign-in you do not have or an approval he must give.
+Use a session for new browser work that needs an agent. Handle sign-in and owner approval yourself when the session asks. When a finished session reports browser use, close tabs that are no longer needed.

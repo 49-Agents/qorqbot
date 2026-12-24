@@ -22,7 +22,7 @@ class Caller(support.Caller):
     def authenticate(self, authorization):
         if authorization != CREDENTIAL:
             raise DomainError("unauthenticated", "Unknown credential")
-        return NS(principal=NS(id="agent", kind="agent"), delegation_binding_id=None, credential_id="credential")
+        return NS(principal=NS(id="agent", kind="agent"), credential_id="credential")
 
     def check_batch(self, actor):
         return actor

@@ -138,11 +138,15 @@ test('reply notifications: with replies on for desktop notifications a hidden ta
 });
 
 // ---------------------------------------------------------------- reminders
+// A due reminder as schedules_list returns it.
+const schedOf = r => ({id: r.reminder_id, revision: 2, status: 'paused', next_at: null, when: {kind: 'once', at: r.due_at, timezone: 'UTC'},
+  reminder: {reminder_id: r.reminder_id, recipient_id: 'owner', project_id: null, text: r.text, time_critical: r.time_critical === true,
+    linked_item: null, due: true, due_at: r.due_at, occurrence_id: r.occurrence_id}});
 function reminderPage(notify) {
   class Node { constructor() { this.style = {setProperty() {}}; this.classList = {add() {}, remove() {}}; this.isConnected = true; } addEventListener() {} setAttribute() {} appendChild() {} remove() {} }
   const p = page({notify, extra: {
     embeddedAgentPane: false, state: {session: {principal_id: 'owner'}, projects: []}, loadSession: async () => ({principal_id: 'owner', principal_kind: 'human', is_owner: true}),
-    post: async url => { p.requests.push(url); return {reminders: []}; }, api: async () => ({}), requestAnimationFrame() {}, $: () => new Node(), agentGlyph: () => ''}});
+    post: async url => { p.requests.push(url); return {schedules: []}; }, api: async () => ({}), requestAnimationFrame() {}, $: () => new Node(), agentGlyph: () => ''}});
   p.run('relative-time.js', 'reminders.js');
   return p;
 }
@@ -150,16 +154,16 @@ function reminderPage(notify) {
 test('reminders: a hidden tab with reminders off still polls every 30 seconds, for time-critical ones, and the return polls once', async () => {
   const p = reminderPage();
   await flush();
-  assert.equal(count(p, '/root/operations/reminders_list'), 1);
+  assert.equal(count(p, '/root/operations/schedules_list'), 1);
   await p.setHidden(true);
   p.requests.length = 0;
   await p.advance(120000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 4);
+  assert.equal(count(p, '/root/operations/schedules_list'), 4);
   p.requests.length = 0;
   await p.setHidden(false);
-  assert.equal(count(p, '/root/operations/reminders_list'), 1);
+  assert.equal(count(p, '/root/operations/schedules_list'), 1);
   await p.advance(30000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 2);
+  assert.equal(count(p, '/root/operations/schedules_list'), 2);
 });
 
 test('reminders: a hidden tab with reminders off shows and sounds only a time-critical reminder; the return shows the others', async () => {
@@ -168,7 +172,7 @@ test('reminders: a hidden tab with reminders off shows and sounds only a time-cr
     {reminder_id: 'b', state: 'due', occurrence_id: 'o2', text: 'In 5 min: Client call at 3:00 PM', due_at: '2026-12-14T14:55:00Z', time_critical: true}];
   const p = page({extra: {
     embeddedAgentPane: false, state: {session: {principal_id: 'owner'}, projects: []}, loadSession: async () => ({principal_id: 'owner'}),
-    post: async url => { p.requests.push(url); return {reminders: p.hiddenNow ? due : []}; }, api: async () => ({}),
+    post: async url => { p.requests.push(url); return {schedules: p.hiddenNow ? due.map(schedOf) : []}; }, api: async () => ({}),
     notify: note => notes.push(note), urgentAlert: {ring: alert => { rung.push(alert.key); return true; }},
     Date: class extends Date { static now() { return Date.parse('2026-12-14T14:55:00Z'); } }}});
   p.run('relative-time.js', 'reminders.js');
@@ -190,7 +194,7 @@ test('reminders: with reminders on for desktop notifications a hidden tab still 
   await p.setHidden(true);
   p.requests.length = 0;
   await p.advance(120000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 4);
+  assert.equal(count(p, '/root/operations/schedules_list'), 4);
 });
 
 // ---------------------------------------------------------------- signoff attention strip
@@ -338,7 +342,7 @@ test('after five minutes hidden reminders are polled every 30 s again', async ()
   const p = reminderPage();
   await flush(); await away(p);
   await p.advance(90000);
-  assert.equal(count(p, '/root/operations/reminders_list'), 3);
+  assert.equal(count(p, '/root/operations/schedules_list'), 3);
 });
 
 // ---------------------------------------------------------------- Context tab

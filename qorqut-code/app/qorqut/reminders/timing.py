@@ -1,12 +1,11 @@
 """Reminder time handling: one UTC stamp format, and the Routines calendar reused for every recurrence.
 
 Nothing here is a second calendar. Parsing, time zones, slot search and the latest-slot rule come from
-``qorqut_operations.background`` (``parse_cron``/``zone``/``next_slot`` and ``RoutineScheduler.due``); this module only
-skips repeated daylight-saving wall times when looking *forward*, exactly as ``RoutineScheduler.due`` does looking back."""
+``qorqut_operations.background`` (``parse_cron``/``zone``/``next_slot``); this module only
+skips repeated daylight-saving wall times when looking *forward*, exactly as ``prev_non_fold_slot`` does looking back."""
 from datetime import datetime, timedelta, timezone
 import functools
 
-from qorqut_operations.background.routines import RoutineScheduler
 from qorqut_operations.background.schedule import RoutineError, next_slot, parse_cron, zone
 from qorqut_operations.contracts import DomainError
 
@@ -70,8 +69,9 @@ def first_slot_after(schedule, name, after):
 
 
 def latest_slot(schedule, name, now):
-    """The latest calendar slot at or before ``now``: the Routines scheduler's own rule."""
+    """The latest calendar slot at or before ``now``: the rule scripts use too."""
     try:
-        return RoutineScheduler.due({"schedule": schedule, "timezone": name}, floor_minute(now))
+        from qorqut.schedules.timing import prev_non_fold_slot
+        return prev_non_fold_slot(schedule, floor_minute(now), name)
     except RoutineError as error:
         raise DomainError("validation_error", f"Invalid recurrence: {error}") from None

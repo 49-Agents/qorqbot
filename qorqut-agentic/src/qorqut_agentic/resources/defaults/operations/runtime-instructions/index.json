@@ -152,38 +152,9 @@
       "previous_source": "agents/attention_prompt.py"
     },
     {
-      "id": "attention-step-returned",
-      "path": "messages/attention-step-returned.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-step-waiting",
-      "path": "messages/attention-step-waiting.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "registered agents; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
       "id": "attention-team-available",
       "path": "messages/attention-team-available.md",
       "parameters": [],
-      "status": "conditional",
-      "trigger": "attention prompt",
-      "audience": "the configured coordinator; role/runtime conditions retained by the caller",
-      "previous_source": "agents/attention_prompt.py"
-    },
-    {
-      "id": "attention-team-awaiting",
-      "path": "messages/attention-team-awaiting.md",
-      "parameters": [
-        "COUNT"
-      ],
       "status": "conditional",
       "trigger": "attention prompt",
       "audience": "the configured coordinator; role/runtime conditions retained by the caller",
@@ -808,28 +779,6 @@
       "previous_source": "bootstrap/claude_session.py"
     },
     {
-      "id": "task-action-missing",
-      "path": "messages/task-action-missing.md",
-      "parameters": [],
-      "status": "conditional",
-      "trigger": "transport/mcp.py",
-      "audience": "configured Ordubashy",
-      "previous_source": "owner-approved Action recording change"
-    },
-    {
-      "id": "task-action-recorded",
-      "path": "messages/task-action-recorded.md",
-      "parameters": [
-        "ACTION_ID",
-        "PERFORMER",
-        "TEXT"
-      ],
-      "status": "conditional",
-      "trigger": "transport/mcp.py",
-      "audience": "configured Ordubashy",
-      "previous_source": "owner-approved Action recording change"
-    },
-    {
       "id": "tool-validation-recovery",
       "path": "messages/tool-validation-recovery.md",
       "parameters": [
@@ -850,6 +799,15 @@
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {
+      "id": "workspace-claude-session",
+      "path": "messages/workspace-claude-session.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared session",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
       "id": "workspace-code-roots",
       "path": "messages/workspace-code-roots.md",
       "parameters": [],
@@ -865,6 +823,15 @@
       "status": "conditional",
       "trigger": "trusted workspace preparation",
       "audience": "prepared native agent",
+      "previous_source": "bootstrap/preparation.py:build_projection"
+    },
+    {
+      "id": "workspace-agents-session",
+      "path": "messages/workspace-agents-session.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "trusted workspace preparation",
+      "audience": "prepared session",
       "previous_source": "bootstrap/preparation.py:build_projection"
     },
     {

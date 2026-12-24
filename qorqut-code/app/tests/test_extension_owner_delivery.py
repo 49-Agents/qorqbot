@@ -18,7 +18,7 @@ from qorqut.attention_queue import queue
 from qorqut.extensions import Extension, ExtensionSet
 from qorqut.reply_notifications import replies
 
-from private_thread_runtime import build_runtime
+from private_thread_runtime import build_runtime, fire_due, with_schedules
 
 CARD = {"id": "probe:1", "kind": "thread", "text": "A probe reply", "created_at": "2026-12-07T09:00:00.000000Z",
         "unread": True}
@@ -87,7 +87,7 @@ class OwnerDeliveryCase(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = runtime = build_runtime(Path(directory.name))
+        self.runtime = runtime = with_schedules(build_runtime(Path(directory.name)))
         self.addCleanup(runtime.database.close)
         self.probe = Probe()
         self.state = {"probe": False}
@@ -105,12 +105,13 @@ class OwnerDeliveryCase(unittest.TestCase):
     def reminder(self):
         """A reminder for the installation owner, due once the fixture's clock has moved on."""
         self.soon = datetime.now(timezone.utc) + timedelta(minutes=5)
-        return self.do("reminders_create", {"text": "A probe reminder",
-                                            "at": self.soon.strftime("%Y-%m-%dT%H:%M:%S.%fZ")})["reminder"]["reminder_id"]
+        return self.do("schedules_message_set", {
+            "shape": "reminder", "target": "owner", "text": "A probe reminder",
+            "when": {"kind": "once", "at": self.soon.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}})["schedule"]["id"]
 
     def due(self):
-        """Reconcile the reminders with the fixture's clock after the reminder's own time, and answer the pass."""
-        self.runtime.reminders.clock = lambda: self.soon + timedelta(minutes=5)
+        """The engine claims what is due after the reminder's own time, then the reminder pass publishes; answers that pass."""
+        fire_due(self.runtime, self.soon + timedelta(minutes=5))
         with self.runtime.database.transaction() as uow:
             return self.runtime.reminders.reconcile(uow)
 
@@ -120,7 +121,8 @@ class OwnerDeliveryCase(unittest.TestCase):
                 "SELECT id,receipt_json,retry_at FROM reminder_occurrences ORDER BY created_at")]
 
     def view(self, reminder_id):
-        return self.do("reminders_get", {"reminder_id": reminder_id})["reminder"]
+        schedule = self.do("schedules_get", {"schedule_id": reminder_id})["schedule"]
+        return {**schedule["reminder"], "state": "due" if schedule["reminder"]["due"] else "scheduled"}
 
     def card_ids(self):
         return {item["id"] for item in replies(self.runtime, self.runtime.owner)["items"]}

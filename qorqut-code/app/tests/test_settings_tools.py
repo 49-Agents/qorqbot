@@ -1,5 +1,4 @@
 """The owner's Settings page as tools: the coordinator reads and changes it through the functions behind the owner's routes."""
-from dataclasses import replace
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -56,12 +55,6 @@ class SettingsToolsTests(unittest.TestCase):
         for ctx in (self.runtime.worker, self.runtime.owner):
             self.assertEqual(self.refused(ctx, "settings_get", {}), "forbidden")
             self.assertEqual(self.refused(ctx, "settings_set", change), "forbidden")
-        delegated = replace(self.runtime.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                            delegation_generation=1)
-        with self.runtime.database.read() as uow:
-            with self.assertRaises(DomainError) as refusal:
-                self.tools.caller(delegated, uow)
-        self.assertEqual(refusal.exception.code, "forbidden")
         self.assertEqual(testing_mode(self.runtime.paths.runtime, self.owner), {"enabled": False})
 
     def test_among_agents_only_the_ordubashy_role_is_given_the_tools(self):
@@ -70,7 +63,7 @@ class SettingsToolsTests(unittest.TestCase):
             decide = lambda role, overrides=None: resolve_operation_policy(      # noqa: E731
                 name, {}, overrides or {}, registry, role_id=role, scope="global")
             self.assertEqual((decide("ordubashy").mode, decide("ordubashy", {name: "deny"}).mode), ("allow", "deny"))
-            for role in ("global-worker", "learning-applier", None):
+            for role in ("session", "learning-applier", None):
                 self.assertEqual((decide(role).mode, decide(role).provenance), ("deny", "owner_settings_ordubashy_only"), role)
                 self.assertEqual(decide(role, {name: "allow"}).mode, "deny", role)
 
@@ -167,7 +160,7 @@ class SettingsToolsTests(unittest.TestCase):
         @contextmanager
         def read():
             yield SimpleNamespace()
-        roles = {"a1": "ordubashy", "a2": "global-worker", "a3": "dev"}
+        roles = {"a1": "ordubashy", "a2": "session", "a3": "dev"}
         self.runtime.native_chat = SimpleNamespace(
             database=SimpleNamespace(read=read), managed=None,
             _target=lambda uow, principal, agent: {"agent_id": agent, "profile_json": json.dumps({"runtime": "claude-code", "role": {"id": roles[agent]}})})

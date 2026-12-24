@@ -57,9 +57,9 @@ class IdentityTests(unittest.TestCase):
                     self.assertEqual(identity_module.require_coordinator(uow), COORDINATOR)
 
     def test_another_role_is_never_the_coordinator(self):
-        configured, uow = self.check(global_profile("claude-code", role="global-worker"))
+        configured, uow = self.check(global_profile("claude-code", role="session"))
         self.assertIsNone(configured)
-        with mock.patch.object(identity_module, "active_global", return_value=global_profile("codex", role="global-worker")):
+        with mock.patch.object(identity_module, "active_global", return_value=global_profile("codex", role="session")):
             with self.assertRaisesRegex(DomainError, "not an active Ordubashy"):
                 identity_module.require_coordinator(uow)
 

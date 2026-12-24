@@ -55,7 +55,7 @@ def fixture(root, ext_id, *, needs=(), setup=False, delivery="downloadable", add
     data = yaml.safe_load(manifest.read_text())
     data["delivery"] = delivery
     data["requires"]["extensions"] = list(needs)
-    data["agents"] = {"allowed": ["ordubashy", "global-worker"], "on_after_setup": ["ordubashy"]}
+    data["agents"] = {"allowed": ["ordubashy", "session"], "on_after_setup": ["ordubashy"]}
     if not setup:
         data["setup"] = {"kind": "none"}
     manifest.write_text(yaml.safe_dump(data, sort_keys=False))

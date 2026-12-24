@@ -70,7 +70,7 @@ class Gmail:
         return {name: self.visible for name in operations.SENDING}
 
     def visible(self, context, uow):
-        if context.principal_kind != "agent" or getattr(context, "delegation_assignment_id", None) is not None:
+        if context.principal_kind != "agent":
             return False
         return (context.principal_id == self.host.agent_id()
                 or operations.CAPABILITY in getattr(context, "global_capabilities", ()))

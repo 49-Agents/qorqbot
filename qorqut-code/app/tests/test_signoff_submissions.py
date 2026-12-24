@@ -636,7 +636,7 @@ class SubmissionTests(unittest.TestCase):
 
     def test_agent_comment_is_not_promoted_to_owner_submission(self):
         signoff = self.posted(self.worker)
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         self.ok(self.app.invoke(peer,'signoffs_comment',{'scope':'global','signoff_id':signoff['id'],
             'text':'The owner said yes'}, {'idempotency_key':new_id()}))
         with self.db.read() as uow:
@@ -646,7 +646,7 @@ class SubmissionTests(unittest.TestCase):
         signoff = self.posted(self.worker)
         self.ok(self.submit(signoff,notes='A fresh request'))
         event = self.item(signoff['id'])
-        replacement = self.agent('global-worker')
+        replacement = self.agent('session')
         with self.db.transaction() as uow:
             uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.role.id','ordubashy') WHERE agent_id=?",(replacement.principal_id,))
             uow.connection.execute('UPDATE installation SET management_coordinator_id=? WHERE id=?',(replacement.principal_id,'service'))
@@ -661,7 +661,7 @@ class SubmissionTests(unittest.TestCase):
         signoff = self.posted(self.worker)
         self.ok(self.submit(signoff,notes='Request'))
         submission = self.read_submission(signoff)
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         # Fixture's resolver is made aware of the separate authenticated agent.
         original = self.policy.context_for
         self.policy.context_for = lambda principal_id,**kwargs: replace(peer,project_id=kwargs.get('project_id')) if principal_id==peer.principal_id else original(principal_id,**kwargs)
@@ -711,7 +711,7 @@ class SubmissionTests(unittest.TestCase):
 
     def test_the_owner_note_on_a_question_card_wakes_the_waiting_task(self):
         self.add_task('deferred', 'waiting', snoozed_until=FUTURE, title='Choose a route')
-        agent = self.agent('global-worker')
+        agent = self.agent('session')
         self.assign('deferred', agent)
         card = self.linked('deferred')
         before = self.task_row('deferred')
@@ -928,7 +928,7 @@ class SubmissionTests(unittest.TestCase):
         with self.db.transaction() as uow:
             current, stale = self.signoffs.submissions.context(self.worker,
                 {'scope':'global','signoff_id':signoff['id'],'submission_id':submission['id']},uow)
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         with self.db.transaction() as uow:
             uow.connection.execute('UPDATE signoff_submission_state SET claimed_by=?,generation=generation+1 '
                                    'WHERE submission_id=?',(peer.principal_id,submission['id']))

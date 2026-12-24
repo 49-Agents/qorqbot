@@ -485,6 +485,65 @@ class PluginPartTest(StoreCase):
             with self.assertRaises(RuntimeError):
                 found.sync(self.database, self.layer)
 
+    def place_helper(self):
+        """A second fine extension, ``helper``."""
+        helper = self.place(name="helper")
+        self.manifest(helper, lambda data: data.update(id="helper"))
+        shutil.move(helper / "plugin" / "skills" / "network", helper / "plugin" / "skills" / "helper")
+        skill = helper / "plugin" / "skills" / "helper" / "SKILL.md"
+        skill.write_text(skill.read_text().replace("qorqut-plugin-network", "qorqut-plugin-helper"))
+        (helper / "plugin" / "records.yaml").unlink()
+        return helper
+
+    def sync_with_root(self):
+        """A start that names the downloaded folder, as the service does."""
+        found = registry.ExtensionRegistry(self.discover(), changes=self.feed)
+        found.sync(self.database, self.layer, root=self.downloaded)
+        return found
+
+    def test_a_missing_downloaded_folder_refuses_the_start_and_keeps_everything(self):
+        self.start()
+        folder = self.place()
+        self.start()
+        row = self.row()
+        shutil.rmtree(self.downloaded)
+        with self.assertRaises(DomainError) as refused:
+            self.sync_with_root()
+        self.assertEqual(refused.exception.code, "extension_folder_missing")
+        self.assertIn(f"The extensions folder {self.downloaded} is missing", refused.exception.message)
+        self.assertIn("network", refused.exception.message)
+        self.assertEqual(self.row(), row)
+
+    def test_an_empty_downloaded_folder_with_two_registered_refuses_but_one_is_forgotten(self):
+        self.place()
+        second = self.place_helper()
+        self.start()
+        row = self.row()
+        shutil.rmtree(self.downloaded / "network")
+        shutil.rmtree(second)
+        with self.assertRaises(DomainError) as refused:
+            self.sync_with_root()
+        self.assertEqual(refused.exception.code, "extension_folder_missing")
+        self.assertIn("is empty", refused.exception.message)
+        self.assertEqual(self.row(), row)
+
+    def test_one_folder_removed_by_hand_is_forgotten_as_before(self):
+        folder = self.place()
+        second = self.place_helper()
+        self.start()
+        shutil.rmtree(folder)
+        found = self.sync_with_root()
+        self.assertIsNone(self.row())
+        self.assertIsNotNone(self.row("helper"))
+        self.assertEqual(found.package_ids(), frozenset({"helper"}))
+
+    def test_a_single_registered_extension_whose_folder_is_gone_is_forgotten_even_with_an_empty_folder(self):
+        folder = self.place()
+        self.start()
+        shutil.rmtree(folder)
+        self.sync_with_root()
+        self.assertIsNone(self.row())
+
     def test_a_start_stopped_between_the_layer_copy_and_the_row_is_put_right_by_the_next(self):
         self.place()
         self.crash(registry.ExtensionRegistry(self.discover(), changes=self.feed))

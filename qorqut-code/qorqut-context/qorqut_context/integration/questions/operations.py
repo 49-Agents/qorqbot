@@ -3,7 +3,7 @@
 Both are Global-scope tools for the installation owner and the current Learning Applier only. Their policy basis is the
 caller's current ``context_edit`` authorization (the host's policy rule, ``registration.question_rule``): there is no new capability, profile or
 role publication, and an explicit ``context_edit`` deny or revocation cannot be bypassed through these tools. Every handler
-re-authorizes that existing operation under the caller's refreshed identity and delegation, in the read, before the external
+re-authorizes that existing operation under the caller's refreshed identity, in the read, before the external
 effect and again in the applying transaction.
 
 A mutation follows the host's external-operation lifecycle: ``prepare`` validates and binds a request identity, ``external``
@@ -18,12 +18,10 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import replace
 import hashlib
 import sqlite3
 import threading
 
-from qorqut_context.integration import graph_edits as bindings
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.application.plans import PlanBuilder, schema
@@ -109,17 +107,7 @@ class QuestionAuthority:
 
     def current(self, ctx, uow):
         refreshed = self.application.policy.refresh_context(ctx, uow)
-        delegation = bindings.delegation_of(ctx)
-        carried = (refreshed.delegation_binding_id, refreshed.delegation_assignment_id, refreshed.delegation_generation)
-        if delegation is None:
-            if any(value is not None for value in carried):
-                raise DomainError("invalid_principal", "A direct caller's context cannot carry a delegation")
-            return refreshed
-        frozen = (delegation["binding_id"], delegation["assignment_id"], delegation["generation"])
-        if any(value is not None for value in carried) and carried != frozen:
-            raise DomainError("invalid_principal", "Context refresh cannot replace a delegated worker binding")
-        return replace(refreshed, delegation_binding_id=frozen[0], delegation_assignment_id=frozen[1],
-                       delegation_generation=frozen[2])
+        return refreshed
 
     def check(self, ctx, uow):
         current = self.current(ctx, uow)

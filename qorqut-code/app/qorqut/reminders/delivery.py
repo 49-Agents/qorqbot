@@ -61,7 +61,7 @@ def visible_payload(app, ctx, row, uow):
     recipient now; otherwise None. Manager rights over another recipient never make the notice visible, and a delegated
     assignment never receives its parent's reminders."""
     service, occurrence = getattr(app, "reminders", None), event_occurrence(row)
-    if service is None or occurrence is None or ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+    if service is None or occurrence is None or ctx.principal_kind != "agent":
         return None
     try:
         payload = service.visible_occurrence(ctx, uow, occurrence)

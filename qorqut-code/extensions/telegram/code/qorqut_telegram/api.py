@@ -97,7 +97,8 @@ class BotApi:
     def get_updates(self, offset, timeout, allowed_updates=ALLOWED_UPDATES): raise NotImplementedError
     def get_file(self, file_id): raise NotImplementedError
     def download_file(self, file_path, limit): raise NotImplementedError
-    def send_message(self, chat_id, text, reply_to_message_id=None, message_thread_id=None, reply_markup=None):
+    def send_message(self, chat_id, text, reply_to_message_id=None, message_thread_id=None, reply_markup=None,
+                     disable_notification=False):
         raise NotImplementedError
 
     def send_document(self, chat_id, filename, data, caption=None, message_thread_id=None, reply_to_message_id=None):
@@ -503,8 +504,11 @@ class HttpBotApi(BotApi):
             raise TelegramApiError("refused", "The file exceeds the download limit", local_code="too_large")
         return data
 
-    def send_message(self, chat_id, text, reply_to_message_id=None, message_thread_id=None, reply_markup=None):
+    def send_message(self, chat_id, text, reply_to_message_id=None, message_thread_id=None, reply_markup=None,
+                     disable_notification=False):
         params = {"chat_id": chat_id, "text": text, "link_preview_options": {"is_disabled": True}}
+        if disable_notification:
+            params["disable_notification"] = True
         if message_thread_id is not None:
             # A forum topic is always addressed explicitly: a missing thread would land in General.
             params["message_thread_id"] = message_thread_id

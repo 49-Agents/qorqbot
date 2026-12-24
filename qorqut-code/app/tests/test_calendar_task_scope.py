@@ -34,6 +34,7 @@ class ProjectTaskCalendarTests(Harness):
         with self.db.transaction() as uow:
             row = uow.connection.execute('SELECT profile_json FROM agent_profiles WHERE agent_id=?', (self.agent,)).fetchone()
             data = json.loads(row[0])
+            data['role']['id'] = 'session'  # A session with a calendar toolkit can use the calendar.
             data['scope']['global_capabilities'].append(CAPABILITY)
             uow.connection.execute('UPDATE agent_profiles SET profile_json=? WHERE agent_id=?', (json.dumps(data), self.agent))
         runtime = SimpleNamespace(database=self.db, application=self.app, registry=self.registry,

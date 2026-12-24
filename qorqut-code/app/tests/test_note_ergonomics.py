@@ -17,7 +17,7 @@ from qorqut_operations.contracts import InvocationContext, PolicyDecision, Princ
 from qorqut_operations.documents.library import SourceLibrary
 from qorqut_operations.documents.operations import DocumentSources
 from qorqut_operations.documents.store import DocumentStore
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.executor import PreparedFileExecutor
 from qorqut_operations.storage.files import FileApplier
@@ -50,7 +50,7 @@ class NoteErgonomicsTests(unittest.TestCase):
                 active=1, created_at=STAMP, updated_at=STAMP))
             uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=self.agent, principal_id=self.agent,
                 name='worker', workspace=str(self.root / 'agent'),
-                status='active', profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                status='active', profile_json={'status': 'active', 'role': {'id': SESSION_ROLE}, 'scope': {
                     'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}},
                 created_at=STAMP, updated_at=STAMP))
             uow.repository('projects').insert({'id': self.project, 'slug': 'launch', 'name': 'Launch',

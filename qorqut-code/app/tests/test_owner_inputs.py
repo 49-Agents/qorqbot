@@ -1,6 +1,5 @@
 """The conversation with the owner: the list of the owner's own messages over a period, and the search of both sides."""
 from contextlib import contextmanager
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -549,12 +548,7 @@ class OwnerInputsTests(unittest.TestCase):
             found = self.runtime.owner_inputs.addressed(self.runtime.coordinator, uow, since=at(9), until=at(13), ids=(early, "chat:" + "0" * 64))
             # Another agent gets its own chat, never the coordinator's chat, not even by id, and no private thread.
             own = self.runtime.owner_inputs.addressed(self.runtime.worker, uow, since=at(9), until=at(13), ids=(early,))
-            delegated = replace(self.runtime.worker, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                                delegation_generation=1)
-            with self.assertRaises(DomainError) as refusal:
-                self.runtime.owner_inputs.addressed(delegated, uow, since=at(9), until=at(13))
         self.assertEqual([(item["id"], item["channel"], item["text"]) for item in own], [(theirs, "chat", "Worker, clean the list.")])
-        self.assertEqual(refusal.exception.code, "forbidden")
         # Its own chat only, a message named by id from before the period, and a message without text keeps its place.
         self.assertEqual([(item["id"], item["channel"], item["text"], item["redacted"]) for item in found[:4]], [
             (early, "chat", "Send the contract.", False), (mine, "chat", "Chase the invoice.", False),
@@ -624,20 +618,16 @@ class OwnerInputsTests(unittest.TestCase):
         mine, offset = self.turn(self.worker, long, at(10), via="chat")
         self.answer(self.worker, offset, at(10, 5))
         hidden, _ = self.turn(self.worker, "secret-code-4417", at(11), redacted=True)
-        for role in ("global-worker", "learning-applier"):
+        for role in ("learning-applier",):
             self.role(role)
             self.assertEqual(self.read({"id": mine}, ctx=self.runtime.worker, operation="conversation_history_get")["item"], {
                 "id": mine, "at": at(10), "channel": "chat", "text": long, "chars": len(long), "truncated": False,
                 "redacted": False}, role)
         withheld = self.read({"id": hidden}, ctx=self.runtime.worker, operation="conversation_history_get")["item"]
         self.assertEqual((withheld["text"], withheld["redacted"]), (None, True))
-        delegated = replace(self.runtime.worker, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                            delegation_generation=1)
-        with self.runtime.database.read() as uow, self.assertRaises(DomainError) as refusal:
-            self.runtime.owner_inputs.get(delegated, {"id": mine}, None, uow)
-        self.assertEqual(refusal.exception.code, "forbidden")
 
     def test_a_worker_is_refused_every_other_message_and_not_told_whether_it_exists(self):
+        self.role("learning-applier")
         theirs, _ = self.turn(self.lead, "Send the contract.", at(9))
         create(self.runtime, "Did the supplier confirm?")
         with self.runtime.database.read() as uow:
@@ -657,12 +647,6 @@ class OwnerInputsTests(unittest.TestCase):
         self.role("watcher")
         mine, _ = self.turn(self.worker, "Watch the mail.", at(9), via="chat")
         self.assertEqual(self.refused(self.runtime.worker, "conversation_history_get", {"id": mine}), "forbidden")
-        delegated = replace(self.runtime.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                            delegation_generation=1)
-        with self.runtime.database.read() as uow:
-            with self.assertRaises(DomainError) as refusal:
-                self.runtime.owner_inputs.caller(delegated, uow)
-        self.assertEqual(refusal.exception.code, "forbidden")
 
     # ----- the search ------------------------------------------------------------------------------------------------
 
@@ -763,12 +747,12 @@ class OwnerInputsTests(unittest.TestCase):
             decide = lambda role, overrides=None: resolve_operation_policy(      # noqa: E731
                 name, {}, overrides or {}, registry, role_id=role, scope="global")
             self.assertEqual((decide("ordubashy").mode, decide("ordubashy", {name: "deny"}).mode), ("allow", "deny"))
-            for role in ("worker", None, *(("global-worker", "learning-applier") if name.endswith("search") else ())):
+            for role in ("worker", None, *(("learning-applier",) if name.endswith("search") else ())):
                 self.assertEqual((decide(role).mode, decide(role).provenance), ("deny", "conversation_history_ordubashy_only"), role)
                 # No override opens it to another role.
                 self.assertEqual(decide(role, {name: "allow"}).mode, "deny", role)
         # A worker may call the read by id; its handler limits it to the owner's messages in its own chat.
-        for role in ("global-worker", "learning-applier"):
+        for role in ("learning-applier",):
             self.assertEqual(resolve_operation_policy("conversation_history_get", {}, {}, registry, role_id=role, scope="global").mode,
                              "allow", role)
         # A worker that reached the handler all the same is refused there too.

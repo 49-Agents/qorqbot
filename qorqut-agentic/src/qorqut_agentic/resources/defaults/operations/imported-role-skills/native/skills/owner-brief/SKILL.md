@@ -75,9 +75,9 @@ and anything the owner marked private. Exclude credentials and unrelated materia
 and worker handoffs, use only a neutral pointer for withheld material, without private details, locators
 or excerpts. An Expert's access never establishes a worker's access.
 
-Only on owner-authorized assignment, use the shared 2,000-character `tasks_delegate` handoff for the
-worker-safe guide. Preserve the reading order, include accessible originals or a verified index and flag
-withheld material. Do not send a second assignment message.
+Only on owner-authorized assignment, pass the 20,000-character `brief` on `sessions_start` (with `task_ids` for
+linked Tasks) to start the session right away with the session-safe guide. Preserve the reading order, include accessible originals or a verified
+index and flag withheld material. Do not send a second assignment message.
 
 ## Submit and handle the answer
 

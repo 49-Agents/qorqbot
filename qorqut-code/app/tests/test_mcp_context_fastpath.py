@@ -75,8 +75,7 @@ def agent_ctx(*, project_id=None, allowed=(A, B), principal_id=AGENT):
     return InvocationContext(Principal(principal_id, 'agent'), project_id=project_id,
         allowed_project_ids=frozenset(allowed), profile_revision=3, policy_revision=3, source='mcp',
         session_registration_id='44444444-4444-4444-8444-444444444444', inbox_session_id='55555555-5555-4555-8555-555555555555',
-        inbox_generation=2, delegation_binding_id='66666666-6666-4666-8666-666666666666',
-        delegation_assignment_id='77777777-7777-4777-8777-777777777777', delegation_generation=4)
+        inbox_generation=2)
 
 
 class StartupInventoryContextTests(unittest.TestCase):
@@ -89,8 +88,7 @@ class StartupInventoryContextTests(unittest.TestCase):
         # Refreshed scope decides: B is revoked and not restored, C is newly granted.
         self.assertEqual(inventory.scopes, [None, A, C])
         self.assertEqual(inventory.legacy_binding, canonical_hash({'agent': AGENT, 'scopes': [None, A, C]}))
-        for field in ('request_id', 'source', 'session_registration_id', 'inbox_session_id', 'inbox_generation',
-                      'delegation_binding_id', 'delegation_assignment_id', 'delegation_generation'):
+        for field in ('request_id', 'source', 'session_registration_id', 'inbox_session_id', 'inbox_generation'):
             self.assertEqual(getattr(inventory.ctx, field), getattr(ctx, field), field)
 
     def test_revoked_selected_project_is_not_restored(self):
@@ -115,14 +113,12 @@ class StartupInventoryContextTests(unittest.TestCase):
         self.assertEqual(len(app.refreshed), 1)
         self.assertEqual(app.refreshed[0].principal_id, AGENT)
         self.assertEqual(inventory.ctx.principal_id, AGENT)
-        self.assertEqual(inventory.ctx.delegation_binding_id, None)
 
     def test_a_different_agent_identity_still_resolves_the_target_agent(self):
         app, resolver = App({A}), Resolver({A})
         inventory = StartupInventory(agent_context(app, resolver), agent_ctx(principal_id=OTHER_AGENT), AGENT, object())
         self.assertEqual(resolver.calls, [(Principal(AGENT, 'agent'), None)])
         self.assertEqual(inventory.ctx.principal_id, AGENT)
-        self.assertEqual(inventory.ctx.delegation_binding_id, None)
         self.assertEqual(inventory.scopes, [None, A])
 
     def test_pages_refresh_every_scope_and_return_the_same_shape(self):
@@ -133,7 +129,7 @@ class StartupInventoryContextTests(unittest.TestCase):
         # One refresh for construction, then one per queue and scope.
         self.assertEqual(len(app.refreshed), 1 + 2 * 3)
         self.assertEqual([item.project_id for item in app.refreshed[1:]], [None, A, C, None, A, C])
-        self.assertTrue(all(item.principal_id == AGENT and item.delegation_generation == 4 for _, item in app.reads))
+        self.assertTrue(all(item.principal_id == AGENT for _, item in app.reads))
         self.assertNotIn(B, [item.project_id for _, item in app.reads])
         self.assertEqual(set(page), {'agent_id', 'tasks', 'signoffs', 'inbox', 'unavailable', 'read_only',
                                      'complete', 'next_cursor', 'guidance'})

@@ -203,7 +203,7 @@ class InboxIntakeReadTests(unittest.TestCase):
                                present('inbox_list', {'status': 'ok', 'data': large}), new_id())
         self.assertEqual(shown['data']['input']['payload']['notes'], words * 10)
         self.assertEqual(self.states(), before)
-        other = self.agent('global-worker')
+        other = self.agent('session')
         result = self.app.invoke(other, 'inbox_list', {'scope': 'global', 'event_id': public})
         self.assertEqual(result.error['code'], 'not_found', result.error)
 

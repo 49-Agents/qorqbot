@@ -85,7 +85,7 @@ def signoff_scope(application, ctx, uow, identity):
     them, even from a Task in another project or in Global. Each candidate scope is judged as selecting it would be:
     the ``signoffs_get`` authority in that scope, then its visibility rules, and only a Signoff reviewed in exactly
     that scope counts. The caller's own scope is tried first, then Global, then its projects in order. A caller bound
-    to one scope (an owner session, a delegated worker) is offered that one alone, and a Signoff outside the caller's
+    to one scope (an owner session) is offered that one alone, and a Signoff outside the caller's
     reach is never named."""
     if not application.registry.known("signoffs_get"):
         return None

@@ -61,7 +61,7 @@ def at_global(app, ctx, uow):
 def watcher(app, ctx, uow):
     """The active Watcher in person, at Global: never the owner, another agent or a delegated identity."""
     ctx = at_global(app, ctx, uow)
-    if (ctx.principal_kind != 'agent' or ctx.delegation_assignment_id is not None
+    if (ctx.principal_kind != 'agent'
             or ctx.principal_id != active_role_holder(uow.connection, WATCHER_ROLE)):
         raise DomainError('forbidden', 'This tool belongs to the Watcher')
     return ctx

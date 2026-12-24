@@ -14,7 +14,6 @@ from qorqut_operations.crm import CATALOG_ENTRIES as CRM_ENTRIES
 from qorqut_operations.application.registry import CatalogEntry, OperationRegistry
 from qorqut_operations.inbox.catalog import BROADCAST_READ_ENTRIES, MUTATION_ENTRIES, READ_ENTRIES
 from qorqut_operations.relationships.operations import RELATIONSHIP_ENTRIES
-from qorqut_operations.routines.operations import ROUTINE_ENTRIES
 from qorqut_operations.signoffs.service import SIGNOFF_ENTRIES
 from qorqut_operations.tags import TAG_ENTRIES
 from qorqut_operations.tasks import TASK_ENTRIES
@@ -27,7 +26,7 @@ from qorqut.extensions import NO_EXTENSIONS
 # (``qorqut_context.integration.registration``). They are declared here once so every host registration can name them;
 # their handlers are installed with ``install_contribution`` when each service is constructed.
 # ``BUILTIN_CATALOG`` below holds only the host's own operations.
-ENGINE_ENTRIES = (*SIGNOFF_ENTRIES, *ROUTINE_ENTRIES, *RELATIONSHIP_ENTRIES, *TAG_ENTRIES, *TASK_ENTRIES, *ACTION_ENTRIES,
+ENGINE_ENTRIES = (*SIGNOFF_ENTRIES, *RELATIONSHIP_ENTRIES, *TAG_ENTRIES, *TASK_ENTRIES, *ACTION_ENTRIES,
                   *CRM_ENTRIES, *CONTEXT_ENTRIES)
 
 # Working memory and the agent plan files (``working_memory_get``/``working_memory_update``, ``plans_list``/``plans_get``/
@@ -62,7 +61,6 @@ context_document_update context_topics_create context_topics_move context_notes_
 context_notes_move context_people_create context_people_update context_people_affiliation_set context_people_merge
 assets_upload assets_update
 assets_delete learnings_extract
-agents_create
 agents_update agents_deactivate permissions_set plugins_enable plugins_disable
 project_config_update project_config_patch roles_publish plugins_publish shared_instructions_update
 """.split()
@@ -80,10 +78,6 @@ BUILTIN_CATALOG = (
     *(CatalogEntry(name, False, "read", frozenset({"dashboard"}), True)
       for name in ("document_history_get", "project_history_list")),
     CatalogEntry("learnings_decide", False, "records", frozenset({"mcp"})),
-    # Retired: viewbox_place has no handler installed, so it is never offered or callable; the owner's dashboard has no
-    # way to open a Viewbox board. The name stays declared because a role or saved profile may still name it, and a
-    # permission map that names an operation the registry does not know is refused as a whole.
-    CatalogEntry("viewbox_place", False, "records", frozenset({"mcp"})),
     # Retired the same way: the per-instruction Signoff tools. Agents file rules, corrections and lessons with
     # experience_observation_file instead; a role or saved permission map written before that may still name these.
     CatalogEntry("agentic_change_get", False, "read", frozenset({"mcp"})),
@@ -136,8 +130,6 @@ BUILTIN_CATALOG = (
         ("notes_move_to_project_preview", "read"), ("notes_move_to_project", "records"))),
     # One record's authorized activity: the Domain's local activity merged with its directly linked sources (host-owned).
     CatalogEntry("crm_activity_list", False, "read"),
-    # Narrow owner/Ordubashy read of the owner's stored Project reminders; the shared reminders_* operations own writes and delivery.
-    CatalogEntry("owner_reminders_list", False, "read", frozenset({"dashboard", "worker"})),
     *BROADCAST_READ_ENTRIES,
     CatalogEntry("learnings_intake_status", False, "read", frozenset({"dashboard", "worker"}), True),
     *(CatalogEntry(name, False, "read", frozenset({"mcp"})) for name in ("journal_entries_list", "journal_entry_get")),
@@ -154,12 +146,6 @@ BUILTIN_CATALOG = (
       ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")),
     CatalogEntry("calendar_event_invite", True, "compound", frozenset({"mcp"})),
     CatalogEntry("expert_message_send", True, "records", frozenset({"mcp"})),
-    # Legacy reminder alias remains available independently of an owner delivery connector.
-    CatalogEntry("owner_reminder", False, "records", frozenset({"mcp", "dashboard"})),
-    # Shared reminders for the owner, Ordubashy and other registered agents; owner_reminder and owner_reminders_list are thin wrappers.
-    *(CatalogEntry(name, False, kind, frozenset({"mcp", "dashboard", "worker"})) for name, kind in (
-        ("reminders_create", "records"), ("reminders_get", "read"), ("reminders_list", "read"), ("reminders_update", "records"),
-        ("reminders_snooze", "records"), ("reminders_dismiss", "records"), ("reminders_cancel", "records"))),
     *(CatalogEntry(name, True, "records", frozenset({"worker"})) for name in _WORKERS),
 )
 
@@ -172,8 +158,7 @@ project_create project_config_update project_config_patch project_move project_a
 notes_create notes_update notes_delete notes_move_to_project
 tables_create tables_update tables_rows_write tables_archive tables_move_to_project
 assets_upload assets_update assets_delete
-reminders_create reminders_update reminders_cancel
-agents_create agents_update agents_deactivate
+agents_update agents_deactivate
 permissions_set environment_set
 roles_publish shared_instructions_update
 plugins_enable plugins_disable plugins_publish

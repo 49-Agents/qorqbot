@@ -278,7 +278,7 @@ with `PYTHONPATH` pointing at this checkout; run from `qorqut-code/app/tests`):
   that call wrote (and how to read an earlier one with action `artifact`), and the leased path in one sentence (one command per
   call, `commands` refused, `renew`, `release`, `reconcile`). Cut: the native-subagent exception, `consumer_id` detail, the
   duplicated `observe` paragraph, lease renewal and reconcile detail, the legacy-assignment narrative.
-- Which skill is for whom: `managed-browser-control` is the skill of Ordubashy and the permanent workers, so the website
+- Which skill is for whom: `managed-browser-control` is the skill of Ordubashy and sessions, so the website
   sign-in procedure and the `agent_browser_manage` duties are only there. `ordubashy-browser-control`, despite its name, is
   the skill of the Learning Applier (`roles/imported-roles/native/roles/*/role.yaml`); it only tells the agent to ask Ordubashy
   to sign in. The `dialog-dismiss` / `dialog-accept` line, which only the managed skill had, is now in both.

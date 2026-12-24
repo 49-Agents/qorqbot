@@ -399,7 +399,7 @@ class HeldPolicy(Policy):
         self.runtime, self.granted = runtime, granted
 
     def resolve(self, ctx, descriptor, targets, uow):
-        role = "ordubashy" if ctx.principal_id in self.runtime.ordubashi else "global-worker"
+        role = "ordubashy" if ctx.principal_id in self.runtime.ordubashi else "session"
         if descriptor.name in (OPERATION, FILE_OPERATION):
             overrides = {descriptor.name: "signoff"} if self.granted else {}
             decision = policy(descriptor.name, {}, overrides, self.runtime.application.registry, role_id=role,

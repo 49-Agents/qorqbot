@@ -12,7 +12,7 @@ credential; entries are guidance.
   before saying it is available. A connector set up in another app or an earlier session is not proof.
 - **Managed browser.** Use browser-control with the account signed in for the owner. Login and
   verification follow its website sign-in: Ordubashy signs in and asks the owner for a password or
-  code it does not have; other agents ask Ordubashy. Consent is the owner's. Never write a password
+  code it does not have; other agents ask Ordubashy (a session with `session_report`, kind `question`). Consent is the owner's. Never write a password
   or code in these files.
 - **Native provider tools.** An optional provider package may add tools of its own. They count only
   when the package is installed, granted to you and visible in this session. Do not promise them

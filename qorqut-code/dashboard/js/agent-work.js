@@ -17,13 +17,11 @@ const agentWorkParked = task => task.status === 'waiting' || taskSnoozed(task);
 // The group a Task sits in: 'parked', or one of the four moving statuses. A status this view does not know counts as Open,
 // so no active Task is ever left out of every group.
 const agentWorkGroup = task => agentWorkParked(task) ? 'parked' : AGWORK_MOVING.includes(task.status) ? task.status : 'open';
-// A due date first (earliest first), then the queue rank (missing last), then the title.
+// A due date first (earliest first), then the title.
 function agentWorkCompare(a, b) {
   const x = a.task, y = b.task;
   if (!!x.due !== !!y.due) return x.due ? -1 : 1;
   if (x.due && y.due && x.due !== y.due) return x.due < y.due ? -1 : 1;
-  const rx = typeof x.queue_rank === 'number' ? x.queue_rank : Infinity, ry = typeof y.queue_rank === 'number' ? y.queue_rank : Infinity;
-  if (rx !== ry) return rx < ry ? -1 : 1;
   return String(x.title || '').localeCompare(String(y.title || ''));
 }
 function agentWorkRoutineCompare(a, b) {

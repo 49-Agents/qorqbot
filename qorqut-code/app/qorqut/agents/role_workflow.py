@@ -18,9 +18,11 @@ def for_ordubashy(text: str) -> str:
     return "".join(kept)
 
 
-def work_loop(agentic_view, *, ordubashy: bool) -> str:
+def work_loop(agentic_view, *, ordubashy: bool, session: bool = False) -> str:
     """The last section of AGENTS.md: the heading and the procedure, for Ordubashy without the paragraphs addressed to the other
-    agents."""
+    agents. A session has no work loop: its brief is its work, so it gets no section."""
+    if session:
+        return ""
     from qorqut.agentic.text import render
     text = render(agentic_view, "host", "app/qorqut/agentic/assets/role-workflow.md")
     return HEADING + "\n" + (for_ordubashy(text) if ordubashy else text).strip()

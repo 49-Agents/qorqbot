@@ -102,7 +102,7 @@ class InstallTest(unittest.TestCase):
 
     def test_before_install_it_has_no_service_and_shows_nothing(self):
         self.assertEqual(self.slack.services(), ())
-        self.assertFalse(self.slack.visible(NS(principal_kind="agent", delegation_assignment_id=None, principal_id="a"), None))
+        self.assertFalse(self.slack.visible(NS(principal_kind="agent", principal_id="a"), None))
         self.assertFalse(self.slack.sources()[0].event_visible(None, NS(), {"project_id": None}, None))
 
     def test_install_registers_the_tools_the_program_the_set_up_and_the_dormant_listener_service(self):
@@ -128,9 +128,9 @@ class InstallTest(unittest.TestCase):
                     reads.SEARCH: ("allow", "deny"), OPERATION: ("deny", "deny")}     # sending also needs the owner's grant
         for name, (ordubashy, worker) in expected.items():
             self.assertEqual(resolve_operation_policy(name, {}, {}, self.registry, role_id="ordubashy").mode, ordubashy, name)
-            self.assertEqual(resolve_operation_policy(name, {}, {}, self.registry, role_id="global-worker").mode, worker, name)
+            self.assertEqual(resolve_operation_policy(name, {}, {}, self.registry, role_id="session").mode, worker, name)
         self.assertEqual(resolve_operation_policy(OPERATION, {}, {OPERATION: "signoff"}, self.registry, role_id="ordubashy", scope="global").mode, "signoff")
-        self.assertEqual(resolve_operation_policy(OPERATION, {}, {OPERATION: "signoff"}, self.registry, role_id="global-worker", scope="global").mode, "deny")
+        self.assertEqual(resolve_operation_policy(OPERATION, {}, {OPERATION: "signoff"}, self.registry, role_id="session", scope="global").mode, "deny")
 
 
 if __name__ == "__main__":

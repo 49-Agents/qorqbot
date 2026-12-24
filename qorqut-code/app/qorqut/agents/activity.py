@@ -12,12 +12,10 @@ import uuid
 
 from qorqut.agents import roles
 from qorqut.agents.global_scope import active_global, effective_project_ids, global_profile_data
-from qorqut.agents.worker_access import is_worker, require_worker_manager
 from qorqut.composition.locations import agent_workspace_of
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.contracts import DomainError, Principal, plain
+from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.records.references import Ref, References
-from qorqut_operations.discussion import ThreadItem, can_follow, set_follow
 from qorqut_operations.application.plans import PAGE, UUID, PlanBuilder, apply_records, page, schema, timestamp, utc_clock
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.storage.database import labelled
@@ -31,10 +29,6 @@ STALE_SECONDS = 180
 UNREADABLE = frozenset({'forbidden', 'policy_denied', 'invalid_policy', 'not_found', 'operation_unavailable',
                         'project_archived'})
 WORK_STALE_SECONDS = 7200
-# A worker's one current assignment: authored summary and blocked reason together stay this short in words. The
-# legacy per-session items keep their character caps (checked when written); a worker item has no character cap beyond
-# the ordinary transport payload bounds, and needs a Task reference, text, or both.
-WORKER_WORD_LIMIT = 100
 LEGACY_TEXT_LIMIT = 300
 WORK_ITEM = schema({'project_id': {'anyOf': [UUID, {'type': 'null'}]},
     'task_id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
@@ -201,21 +195,11 @@ class AgentActivity:
             raise DomainError('validation_error', 'Current work supports up to ten items')
         return result, touched_before, touched_after
 
-    @staticmethod
-    def worker_text(item):
-        return [item.get(name, '').strip() for name in ('summary', 'blocked_reason')]
-
-    def validate_work_item(self, ctx, item, uow, builder=None, *, worker=False, asked=None):
-        """``asked`` is one declaration's answers by (project, operation), kept for its own loop over items in one unit
-        (no write happens between them), so items sharing a project ask each question once."""
-        if worker:
-            if not item.get('task_id') and not any(self.worker_text(item)):
-                raise DomainError('validation_error', 'Current work needs a Task reference or a short description')
-            if sum(len(text.split()) for text in self.worker_text(item)) > WORKER_WORD_LIMIT:
-                raise DomainError('validation_error', f'Current work text is limited to {WORKER_WORD_LIMIT} words')
-        elif not item.get('summary', '').strip():
+    def validate_work_item(self, ctx, item, uow, builder=None, *, asked=None):
+        """Check the work item and its source permissions in the caller's current transaction."""
+        if not item.get('summary', '').strip():
             raise DomainError('validation_error', 'Current work requires a short description')
-        elif any(len(item.get(name, '')) > LEGACY_TEXT_LIMIT for name in ('summary', 'blocked_reason')):
+        if any(len(item.get(name, '')) > LEGACY_TEXT_LIMIT for name in ('summary', 'blocked_reason')):
             raise DomainError('validation_error', f'Session work text is limited to {LEGACY_TEXT_LIMIT} characters')
         self.allowed(ctx, item['project_id'], 'agents_activity_list', uow, cache=asked)
         if item.get('task_id'):
@@ -250,9 +234,7 @@ class AgentActivity:
     def sample(self):
         from qorqut.bootstrap.activity_hook import safe_path, owner_alive, write_state
         with labelled(self.app.database, 'agents.activity.sample'), self.app.database.read() as u:
-            rows=u.connection.execute('SELECT s.*,w.work_reviewed_at AS assignment_reviewed_at '
-                'FROM agent_activity s JOIN agent_profiles a ON a.agent_id=s.agent_id '
-                'LEFT JOIN agent_current_work w ON w.agent_id=s.agent_id '
+            rows=u.connection.execute('SELECT s.* FROM agent_activity s JOIN agent_profiles a ON a.agent_id=s.agent_id '
                 "WHERE a.status='active'").fetchall()
         boot=_processes.boot_id_plain();namespace=_processes.namespace_id()
         observations=[]
@@ -296,7 +278,7 @@ class AgentActivity:
                     genuine_at = datetime.fromtimestamp(genuine['at'], tz=timezone.utc).isoformat()
                     genuine_tools.append((row['agent_id'], row['session_id'], row['registration_id'],
                                           genuine['tool_id'], genuine_at))
-                reviewed_at = row['assignment_reviewed_at'] or row['work_reviewed_at'] or row['work_updated_at']
+                reviewed_at = row['work_reviewed_at'] or row['work_updated_at']
                 updated=datetime.fromisoformat(reviewed_at).timestamp() if reviewed_at else None
                 feedback=path.with_name(row['session_id']+'.feedback.json')
                 if updated is not None:
@@ -331,86 +313,9 @@ class AgentActivity:
     def namespace_pids():
         return _processes.namespace_pids()  # A foreign namespace is not attestable from this native macOS host.
 
-    def worker_subject(self, ctx, args, uow):
-        """The worker whose single assignment this writes: the target a manager names, or the calling worker itself.
-        None means the caller keeps the per-session list of the other global agents."""
-        target = args.get('agent_id')
-        if target is not None and not (ctx.principal_kind == 'agent' and target == ctx.principal_id):
-            require_worker_manager(ctx, uow, target)
-            return target
-        if ctx.principal_kind == 'agent' and is_worker(uow.connection, ctx.principal_id):
-            return ctx.principal_id
-        return None
-
-    @staticmethod
-    def current_session(ctx, session_id, uow):
-        """A worker writes only from its current registered native session; a stale or superseded one is refused."""
-        row = uow.repository('agent_activity').get({'agent_id': ctx.principal_id, 'session_id': session_id}, required=True)
-        if ctx.session_registration_id is not None and ctx.session_registration_id != row['registration_id']:
-            raise DomainError('forbidden', 'Current work is written from your own registered session')
-        owner = uow.connection.execute('SELECT consumer_id FROM native_session_owners WHERE agent_id=?',
-            (ctx.principal_id,)).fetchone()
-        if owner and owner['consumer_id'] != session_id:
-            raise DomainError('inbox_session_superseded', 'A newer session owns this agent; write current work from it')
-        return row
-
-    def todo_board(self, uow, agent_id):
-        """The enrolled Todo board of this worker, or None while it keeps its own current-work record."""
-        attention = getattr(self.app, 'ordubashy_attention', None)
-        if attention is None:
-            return None
-        from qorqut.agents.attention import enrolled_board
-        return attention if enrolled_board(uow, agent_id) else None
-
-    def require_legacy_current_work(self, uow, subject):
-        """Once a worker adopted Todo, its focus is the one current assignment and no second list is authored."""
-        if self.todo_board(uow, subject) is not None:
-            raise DomainError('todo_focus_in_use', 'Your current work is your todo_focus now: use todo_get, '
-                'todo_add, todo_remove, attention_focus_set and attention_focus_clear. The old current-work record '
-                'stays stored for recovery and is no longer the assignment.')
-
-    def worker_write_state(self, ctx, args, subject, uow):
-        """The stored assignment row (None while absent, which reads as revision 0) after the caller and revision checks."""
-        if subject == ctx.principal_id:
-            if args.get('session_id') is None:
-                raise DomainError('validation_error', 'A worker updates its current work from its native session_id')
-            self.current_session(ctx, args['session_id'], uow)
-        elif args.get('session_id') is not None:
-            raise DomainError('validation_error', 'Update another worker with agent_id only; session_id is for your own session')
-        current = uow.repository('agent_current_work').get(subject)
-        if (current['revision'] if current else 0) != args['expected_work_revision']:
-            raise DomainError('revision_conflict', 'Read the current work revision before replacing it',
-                current_revision=current['revision'] if current else 0)
-        return current
-
-    def worker_items(self, args, current):
-        """The assignment left by this write plus the touched items to validate: zero or one, trimmed, never blank."""
-        stored = [current['item_json']] if current and current['item_json'] else []
-        if 'patch' in args:
-            items, touched_before, touched_after = self.patched_items(stored, args['patch'])
-        else:
-            items = touched_after = plain(args['items'])
-            touched_before = []
-        if len(items) > 1:
-            raise DomainError('validation_error', 'A worker has exactly one current assignment')
-        cleaned = [{**item, **{name: item[name].strip() for name in ('summary', 'blocked_reason') if name in item}}
-                   for item in items]
-        cleaned = [{name: value for name, value in item.items() if value != ''} for item in cleaned]
-        return cleaned, stored, [*touched_before, *touched_after]
-
-    def worker_check(self, ctx, args, items, stored, touched, uow, builder=None):
-        for item in touched:
-            self.validate_work_item(ctx, item, uow, builder, worker=True)
-        old = stored[0] if stored and stored[0].get('task_id') else None
-        if old and not args.get('replace_current') and items and (
-                (items[0]['project_id'], items[0].get('task_id')) != (old['project_id'], old['task_id'])):
-            raise DomainError('replace_current_required',
-                'Switching the current Task needs replace_current=true; the previous Task is not completed for you')
-
     def prepare(self, ctx, args, options, uow):
-        subject = self.worker_subject(ctx, args, uow)
-        if subject is not None:
-            return self.prepare_worker(ctx, args, uow, subject)
+        if args.get('agent_id') not in (None, ctx.principal_id):
+            raise DomainError('forbidden', 'Only agents declare their own current work')
         if ctx.principal_kind != 'agent':
             raise DomainError('forbidden', 'Only agents declare their own current work')
         if args.get('session_id') is None:
@@ -448,27 +353,9 @@ class AgentActivity:
         builder.record('agent_activity',key,row,values)
         return builder.build()
 
-    def prepare_worker(self, ctx, args, uow, subject):
-        ctx = task_context(ctx, args, uow)
-        self.require_legacy_current_work(uow, subject)
-        current = self.worker_write_state(ctx, args, subject, uow)
-        builder = PlanBuilder(ctx, 'agent_work_update', args, 'Update current work', clock=self.clock,
-            namespace=task_namespace(ctx, args), affected_scope={'kind': 'agent', 'agent_id': subject})
-        items, stored, touched = self.worker_items(args, current)
-        self.worker_check(ctx, args, items, stored, touched, uow, builder)
-        item = items[0] if items else None
-        values = {'item_json': item, 'work_reviewed_at': builder.at}
-        if current is None:
-            values |= {'agent_id': subject, 'work_updated_at': builder.at}
-        elif item != current['item_json']:
-            values['work_updated_at'] = builder.at
-        builder.record('agent_current_work', subject, current, values, project_id=None)
-        return builder.build()
-
     def apply(self, ctx, plan, uow):
-        subject = self.worker_subject(ctx, plan.arguments, uow)
-        if subject is not None:
-            return self.apply_worker(ctx, plan, uow, subject)
+        if ctx.principal_kind != 'agent' or plan.arguments.get('agent_id') not in (None, ctx.principal_id):
+            raise DomainError('forbidden', 'Only agents declare their own current work')
         ctx=task_context(ctx,plan.arguments,uow)
         # Recheck scope and source policy at application, including a delayed retry.
         key = {'agent_id': ctx.principal_id, 'session_id': plan.arguments['session_id']}
@@ -489,42 +376,6 @@ class AgentActivity:
         row = uow.repository('agent_activity').get({'agent_id':ctx.principal_id,'session_id':plan.arguments['session_id']})
         return {'session_id':row['session_id'],'work_revision':row['revision'],
                 'work_updated_at':row['work_updated_at'],'work_reviewed_at':row['work_reviewed_at']}
-
-    def apply_worker(self, ctx, plan, uow, subject):
-        args = plan.arguments
-        ctx = task_context(ctx, args, uow)
-        # Recheck the caller, session, revision and source policy at application, including a delayed retry.
-        self.require_legacy_current_work(uow, subject)
-        current = self.worker_write_state(ctx, args, subject, uow)
-        items, stored, touched = self.worker_items(args, current)
-        self.worker_check(ctx, args, items, stored, touched, uow)
-        apply_records(ctx, plan, uow)
-        self.follow_task(items, stored, uow)
-        if args.get('session_id') is not None:
-            self.mark_reviewed(subject, args['session_id'], uow)
-        row = uow.repository('agent_current_work').get(subject, required=True)
-        return {'agent_id': subject, 'session_id': args.get('session_id'), 'work_revision': row['revision'],
-                'work_updated_at': row['work_updated_at'], 'work_reviewed_at': row['work_reviewed_at']}
-
-    def follow_task(self, items, stored, uow):
-        """The configured Ordubashy follows the Task a worker newly takes up, when he may ordinarily read it, so its progress and
-        completion reach him. It is the explicit follow (overriding an earlier unfollow); clearing or switching never unfollows,
-        and an unchanged Task keeps his later choice."""
-        from qorqut.management.identity import configured_ordubashy
-        task = (items[0]['project_id'], items[0].get('task_id')) if items else None
-        ordubashy = configured_ordubashy(uow)
-        if not ordubashy or not task or not task[1] or (stored and task == (stored[0]['project_id'], stored[0].get('task_id'))):
-            return
-        thread = ThreadItem(task[0], 'task', task[1])
-        try:
-            reader = self.app.current_context(self.runtime.resolver.runtime_context(Principal(ordubashy, 'agent')), uow)
-            self.allowed(reader, task[0], 'tasks_get', uow)
-        except DomainError as error:
-            if error.code not in UNREADABLE:
-                raise
-            return
-        if can_follow(uow, thread, ordubashy):
-            set_follow(uow, thread, ordubashy, True)
 
     def mark_reviewed(self, agent_id, session_id, uow):
         """The session's checkpoint watermark: this turn's work declaration has now been looked at."""
@@ -591,9 +442,6 @@ class AgentActivity:
             ctx.project_id,'agents_activity_list',key=lambda r:(r['name'],r['agent_id']),reverse=False)
         now = self.clock()
         access={'cache':{},'scopes':scopes}
-        workers = {row['agent_id'] for row in selected if is_worker(uow.connection, row['agent_id'])}
-        assignments = {r['agent_id']: r for r in uow.connection.execute(
-            'SELECT * FROM agent_current_work WHERE agent_id IN (%s)' % ','.join('?' * len(workers)), tuple(workers))} if workers else {}
         agents=[]
         for row in selected:
             owner = uow.connection.execute('SELECT * FROM native_session_owners WHERE agent_id=?', (row['agent_id'],)).fetchone()
@@ -609,8 +457,7 @@ class AgentActivity:
                 raise DomainError('not_found', 'Current work session is unavailable')
             for session in session_rows:
                 state = self.observed_state(session, now)
-                # A worker's one assignment is current_work; the old session list is never a second assignment.
-                stored_items = [] if row['agent_id'] in workers else json.loads(session['items_json'])
+                stored_items = json.loads(session['items_json'])
                 stored_keys = work_item_keys(stored_items) if session_filter else None
                 items, item_keys = [], []
                 for index, item in enumerate(stored_items):
@@ -636,8 +483,6 @@ class AgentActivity:
                 'project_id':None,'project_slug':None,'project_name':'Global',
                 'state':state,'last_seen_at':max((x['last_seen_at'] for x in sessions if x['last_seen_at']),default=None),'sessions':sessions,
                 'inbox': nudge, 'availability': availability}
-            if row['agent_id'] in workers:
-                agent['current_work'] = self.current_work(ctx, row['agent_id'], assignments.get(row['agent_id']), uow, access, now)
             agents.append(agent)
         return {'agents':agents,'next_cursor':cursor,'as_of':timestamp(self.clock)}
 
@@ -703,51 +548,6 @@ class AgentActivity:
     def work_stale(reviewed_at, now):
         return not reviewed_at or (now - datetime.fromisoformat(reviewed_at)).total_seconds() > WORK_STALE_SECONDS
 
-    def current_work(self, ctx, agent_id, row, uow, access, now):
-        """A worker's one shared assignment (revision 0 and no item while none was ever written). The authored text is the
-        team's to read; the Task link, title, status and blockers appear only where the reader may read their source. An
-        adopted Todo board projects its focus and Intent here instead of asking for a second authored list."""
-        attention = self.todo_board(uow, agent_id)
-        if attention is not None:
-            return self.todo_current_work(ctx, attention, agent_id, uow, access)
-        stored = json.loads(row['item_json']) if row and row['item_json'] else None
-        item = None
-        if stored:
-            item = {'project_id': None, 'task_id': None, 'summary': stored.get('summary', ''),
-                'blocked_reason': stored.get('blocked_reason', ''), 'title': None, 'task_status': None,
-                'project_slug': None, 'project_name': None, 'blocked': bool(stored.get('blocked_reason')), 'blockers': []}
-            visible = self.work_item(ctx, stored, uow, access)
-            if visible is not None:
-                item.update(visible)
-        return {'revision': row['revision'] if row else 0, 'item': item,
-                'item_key': work_item_keys([stored])[0] if stored else None,
-                'updated_at': row['work_updated_at'] if row else None, 'reviewed_at': row['work_reviewed_at'] if row else None,
-                'stale': bool(stored and self.work_stale(row['work_reviewed_at'], now))}
-
-    def todo_current_work(self, ctx, attention, agent_id, uow, access):
-        """The one current assignment of an adopting worker: its declared focus, Intent and authorized Task.
-
-        A stored focus is a declaration, never observed execution; the session state above still reports presence. The
-        Task link, title, status and blockers appear only where the reader may read that source, and the old
-        ``agent_current_work`` record is never displayed once a focus was cleared."""
-        state = attention.state(uow, agent_id)
-        focus, task_ref, intent = state['focus_json'], state['work_task_json'], state['intent']
-        item = None
-        if focus and isinstance(task_ref, dict):
-            stored = {'project_id': task_ref['project_id'], 'task_id': task_ref['id'],
-                      'summary': intent, 'blocked_reason': ''}
-            try:
-                membership = attention.task_membership(uow, agent_id, task_ref)
-                task = attention.board_task(ctx, agent_id, task_ref, uow, lifecycle_only=True)
-                if membership and task['created_at'] == membership['task_created_at']:
-                    item = self.work_item(ctx, stored, uow, access)
-            except DomainError as error:
-                if error.code not in UNREADABLE:
-                    raise
-        return {'revision': state['revision'], 'source': 'todo', 'item': item, 'item_key': None,
-                'focus': focus if item else None, 'intent': intent if item else '',
-                'updated_at': state['updated_at'], 'reviewed_at': state['focus_started_at'], 'stale': False}
-
     def nudge(self, agent_id):
         """Where this agent's inbox notice stands (idle, pending, deferred, submitted, uncertain, stale, unavailable or unknown). It
         says nothing about whether the agent read anything, and carries no event, count or text."""
@@ -774,15 +574,9 @@ class AgentActivity:
         lines=['TEAM CURRENT WORK (observed sessions; descriptions are agent-reported):']
         material = []
         for agent in team:
-            if 'current_work' in agent:  # A worker's one assignment; its old session list is not shown.
-                item = agent['current_work']['item']
-                items = [item] if item else []
-                work = [(item['summary'] or item['title'] or item['blocked_reason'] or 'Task in progress') + (' (blocked)' if item['blocked'] else '')] if item else []
-                stale = agent['current_work']['stale']
-            else:
-                items = [item for session in agent['sessions'] for item in session['items']]
-                work=[i['summary'] + (' (blocked)' if i['blocked'] else '') for s in agent['sessions'] for i in s['items']]
-                stale = any(s['work_stale'] for s in agent['sessions'])
+            items = [item for session in agent['sessions'] for item in session['items']]
+            work=[i['summary'] + (' (blocked)' if i['blocked'] else '') for s in agent['sessions'] for i in s['items']]
+            stale = any(s['work_stale'] for s in agent['sessions'])
             material.append({'agent_id': agent['agent_id'], 'items': items})
             lines.append(f"{agent['project_name']} / {agent['name']} [{agent['agent_id']}]: {agent['state']}; "
                 + ('; '.join(work)[:220] or 'no current work declared') + f"; inbox {agent['inbox']['state']}; last seen {agent['last_seen_at'] or 'never'}"

@@ -97,13 +97,8 @@ defaults; `/api/project/<slug>/env` returns local `pairs` plus `inherited` Globa
 and POST replaces only local pairs. Removing an override restores inheritance.
 Responses are no-store and writes are atomic, mode 0600, with identity keys
 rejected. No secret values are stored in the database or committed to Git.
-A permanent worker receives no plugin when `agents_create` omits `plugins`;
-Ordubashy selects its plugins (`qorqut/agents/plugin_defaults.py` lists the
-supported pins). Other agents with project access receive the email
-toolkit as an exact pin of the newest published version with default config.
-Explicit `[]` opts out and an explicit plugin list remains the caller's exact
-selection. Seeding and project restore apply the same defaults;
-no separate `plugins_enable` approval is needed. An email grant sends only from its
+Bootstrap and project restore use the plugin defaults in
+`qorqut/agents/plugin_defaults.py`. An email grant sends only from its
 own mailbox list (Ordubashy: every registered mailbox).
 The model provider resolves explicit service configuration, Global defaults, then
 the selected project's overrides for each job. Managed sessions receive Global defaults only, and an

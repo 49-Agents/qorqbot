@@ -1,8 +1,106 @@
 """Task-read results answer the next decision by default; full detail stays the canonical record."""
+import asyncio
+from dataclasses import replace
 import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import PropertyMock, patch
+from uuid import uuid4
 
+from qorqut.composition.assembly import host_assembly
+from qorqut.service.changes import ChangeFeed
+from qorqut.transport import mcp
 from qorqut.transport.mcp_presentation import present, split_detail
+from qorqut_operations.application.engine import Application
+from qorqut_operations.application.registry import OperationRegistry
+from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal
+from qorqut_operations.items import ItemContribution, ItemResolver
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut_operations.storage.database import Database
+from qorqut_operations.tasks.operations import TASK_ENTRIES, TaskOperations
+
+from test_task_change_records import ports
+
+STAMP = "2026-11-10T12:00:00Z"
+
+
+class HarnessCaller:
+    """The transport's caller for whichever agent a test acts as."""
+    scope = "agent"
+
+    def __init__(self, contexts):
+        self.contexts = contexts
+
+    def exposes(self, descriptor):
+        return True
+
+    def check_operation(self, canonical_name):
+        pass
+
+    def validate_options(self, actor, canonical_name, options):
+        pass
+
+    def validate_arguments(self, actor, canonical_name, args):
+        pass
+
+    def identity(self, actor):
+        return (actor.principal.id,)
+
+    def invocation_context(self, actor, *, canonical_name, options, native_binding=None):
+        return replace(self.contexts[actor.principal.id], project_id=options.project_id,
+                       review_project_id=options.review_project_id)
+
+
+class TaskHarness(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.db = Database(Path(temporary.name) / "operations.sqlite3",
+                           assembly=host_assembly(ChangeFeed())).initialize_target()
+        self.addCleanup(self.db.close)
+        self.owner, self.lead, self.worker = (str(uuid4()) for _ in range(3))
+        agents = ((self.lead, "Ordubashy", ORDUBASHY_ROLE), (self.worker, "Scout", LEARNING_APPLIER_ROLE))
+        with self.db.transaction() as uow:
+            uow.repository("principals").insert(dict(id=self.owner, kind="human", display_name="Owner",
+                active=1, created_at=STAMP, updated_at=STAMP))
+            for identity, name, role in agents:
+                uow.repository("principals").insert(dict(id=identity, kind="agent", display_name=name,
+                    active=1, created_at=STAMP, updated_at=STAMP))
+                uow.repository("agent_profiles", project_id=None).insert(dict(agent_id=identity, principal_id=identity,
+                    name=name.lower(), workspace="/tmp/" + name.lower(),
+                    status="active", profile_json={"status": "active", "role": {"id": role}, "scope": {
+                        "kind": "ecosystem", "project_id": None, "global_capabilities": ["read_global_context"]}},
+                    created_at=STAMP, updated_at=STAMP))
+            uow.repository("installation").insert(dict(id="service", installation_id=str(uuid4()),
+                owner_principal_id=self.owner, management_coordinator_id=self.lead, created_at=STAMP, updated_at=STAMP))
+        self.contexts = {self.owner: InvocationContext(Principal(self.owner, "human"), allowed_project_ids=frozenset(),
+                                                       global_capabilities={"read_global_context"}, source="dashboard")}
+        for identity, _, _ in agents:
+            self.contexts[identity] = InvocationContext(Principal(identity, "agent"), allowed_project_ids=frozenset(),
+                global_capabilities={"read_global_context"}, profile_revision=1, source="mcp")
+        self.registry = OperationRegistry(TASK_ENTRIES)
+        self.app = Application(self.db, self.registry, policy=NS(resolve=lambda *a: PolicyDecision("allow", "test")))
+        noop = lambda *a, **k: None
+        lookup = NS(resource=noop, resolve=noop, relationship_item=noop, fingerprint=noop)
+        items = ItemResolver(self.app, [ItemContribution("test", ("task",), lookup)],
+                             candidates=NS(candidates=lambda *a: ()))
+        self.tasks = TaskOperations(self.app, items, ports=ports())
+        for descriptor in self.tasks.descriptors():
+            self.registry.register(descriptor)
+
+    def invoke(self, who, operation, arguments, project=None):
+        options = {"idempotency_key": str(uuid4()), **({"project_id": project} if project else {})}
+        return self.app.invoke(self.contexts[who], operation, {**arguments, **({} if project else {"scope": "global"})},
+                               options)
+
+    def ok(self, result):
+        self.assertEqual(result.status, "ok", result.to_dict())
+        return result.data["task"]
+
+    def task(self, project, title="Email the founding investors", who=None, **extra):
+        return self.ok(self.invoke(who or self.owner, "tasks_create", {"title": title, **extra}, project))
 
 
 def note(number, *, author="agent-1", name="Harbor", kind="agent", attribution=None, body=None):
@@ -36,9 +134,6 @@ def task(**overrides):
         "children": [child(number) for number in range(2, 9)], "children_has_more": False,
         "status_line": "Waiting on the key.", "next_step": "Harbor retries after the owner sends the key.",
         "note_count": 20, "notes_next_cursor": "cursor-1", "notes": [note(number) for number in range(1, 8)],
-        "plan": ["first", "second"], "plan_template": "template-1",
-        "plan_steps": [{"id": "s1", "text": "first", "state": "completed"},
-                       {"id": "s2", "text": "second", "state": "pending", "current": True}],
         "tags": ["billing"], "fields": {"budget": 10}, "kind": "request_to_owner",
         "overview": "Long maintained summary.", "outcomes": [{"id": "outcome-1"}],
         "related_tasks": [{"id": "task-9"}], "stalled": False,
@@ -64,7 +159,7 @@ class TaskGetPresentationTests(unittest.TestCase):
         self.assertEqual(shown["workers"], [{"id": "agent-1", "kind": "agent", "display_name": "Harbor"},
                                             {"id": "owner-1", "kind": "human", "display_name": "Robin"}])
         for key in ("tags", "fields", "overview", "blocks", "outcomes", "related_tasks", "stalled",
-                    "follow_up", "plan_steps", "plan_template", "snoozed"):
+                    "follow_up", "snoozed"):
             self.assertNotIn(key, shown)
 
     def test_notes_keep_the_newest_three_and_every_note_holding_the_owner_s_words(self):
@@ -90,19 +185,12 @@ class TaskGetPresentationTests(unittest.TestCase):
         self.assertEqual(shown["children_omitted"], 2)
         self.assertIn("tasks_list", shown["children_read"])
 
-    def test_the_plan_shows_the_current_step_and_its_counts(self):
-        shown = self.shown(task())
-
-        self.assertEqual(shown["plan"]["total"], 2)
-        self.assertEqual(shown["plan"]["states"], {"completed": 1, "pending": 1})
-        self.assertEqual(shown["plan"]["current"]["id"], "s2")
-
     def test_a_task_without_children_or_notes_does_not_invent_bounds(self):
         shown = self.shown(task(children=[], children_has_more=False, notes=[], note_count=0,
-                                notes_next_cursor=None, plan=[], plan_steps=None))
+                                notes_next_cursor=None))
 
         for key in ("children", "children_count", "children_read", "notes_omitted", "notes_omitted_read",
-                    "notes_next_cursor", "plan"):
+                    "notes_next_cursor"):
             self.assertNotIn(key, shown)
         self.assertEqual(shown["note_count"], 0)
 
@@ -112,6 +200,132 @@ class TaskGetPresentationTests(unittest.TestCase):
         shown = present("tasks_get", value, "full")
 
         self.assertIs(shown, value)
+
+
+class RegisteredTaskCaller(HarnessCaller, mcp.RegisteredAgentCaller):
+    """Use the same caller classification as agent Task timeline delivery."""
+
+
+class TaskReadIntegrationTests(TaskHarness):
+    def setUp(self):
+        super().setUp()
+        runtime = NS(database=self.db, registry=self.registry, application=self.app)
+        self.transport = mcp.MCPTransport(runtime, None, None, caller=RegisteredTaskCaller(self.contexts))
+        headers = NS(getlist=lambda name: [], get=lambda name, default=None: default)
+        request = NS(request=NS(headers=headers, scope={}), meta={})
+        patcher = patch.object(type(self.transport.server), "request_context", new_callable=PropertyMock,
+                               return_value=request)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def agent_read(self, operation, **arguments):
+        actor = NS(principal=self.contexts[self.lead].principal)
+        result = asyncio.run(self.transport._single_result(operation, arguments, actor))
+        self.assertEqual(result["status"], "ok", result)
+        return result["data"]
+
+    def commented_task(self):
+        made = self.task(None)
+        for text in ("First comment", "Second comment", "Third comment"):
+            self.ok(self.invoke(self.lead, "tasks_comment", {"task_id": made["id"], "text": text}))
+        return made
+
+    def test_agent_task_read_uses_a_pointer_unless_notes_are_requested(self):
+        made = self.commented_task()
+        expected = {"count": 3, "read_with": "tasks_notes_list",
+                    "about": "this Task's conversation, newest page first"}
+        for arguments in ({}, {"response_detail": "full"}, {"notes_limit": 0}):
+            with self.subTest(arguments=arguments):
+                shown = self.agent_read("tasks_get", task_id=made["id"], **arguments)["task"]
+                self.assertEqual(shown["notes"], expected)
+                self.assertNotIn("notes_next_cursor", shown)
+                self.assertNotIn("notes_omitted_read", shown)
+                for text in ("First comment", "Second comment", "Third comment"):
+                    self.assertNotIn(text, json.dumps(shown))
+
+        requested = self.agent_read("tasks_get", task_id=made["id"], notes_limit=2)["task"]
+        self.assertEqual([row["body"] for row in requested["notes"]], ["Third comment", "Second comment"])
+        self.assertTrue(requested["notes_next_cursor"])
+
+        empty = self.task(None, title="A Task without comments")
+        self.assertEqual(self.agent_read("tasks_get", task_id=empty["id"])["task"]["notes"]["count"], 0)
+
+    def test_owner_dashboard_read_still_gets_notes(self):
+        made = self.commented_task()
+        owner = self.ok(self.invoke(self.owner, "tasks_get", {"task_id": made["id"], "notes_limit": 10}))
+        self.assertEqual([row["body"] for row in owner["notes"]],
+                         ["Third comment", "Second comment", "First comment"])
+        self.assertEqual(owner["note_count"], 3)
+        self.assertIsNone(owner["notes_next_cursor"])
+
+    def test_notes_list_reads_the_newest_page_and_then_older_comments(self):
+        made = self.commented_task()
+        first = self.agent_read("tasks_notes_list", task_id=made["id"], limit=2)
+        self.assertEqual([row["body"] for row in first["notes"]], ["Second comment", "Third comment"])
+        self.assertTrue(first["next_cursor"])
+        older = self.agent_read("tasks_notes_list", task_id=made["id"], limit=2, cursor=first["next_cursor"])
+        self.assertEqual([row["body"] for row in older["notes"]], ["First comment"])
+        self.assertFalse(older.get("next_cursor"))
+
+    def test_agent_task_read_hides_settled_outcomes_until_requested(self):
+        made = self.task(None)
+        flag = mcp.tool_schema(self.registry, "tasks_get")["properties"]["include_settled_outcomes"]
+        self.assertEqual(flag, {"type": "boolean", "default": False,
+                                "description": "true also lists outcome checks already satisfied or waived"})
+        items = []
+        for key in ("confirmed", "waived", "open"):
+            updated = self.ok(self.invoke(self.lead, "tasks_outcome_add", {
+                "task_id": made["id"], "outcome_key": key, "description": "Verify " + key,
+                "source_ref": "submission:owner/clause:" + key, "evidence_key": "provider:" + key,
+                "evidence_requirement": "Inspect " + key, "next_actor_id": self.worker,
+                "next_check_at": "2099-01-01T00:00:00Z"}))
+            items.append(next(row for row in updated["outcomes"] if row["outcome_key"] == key))
+        for item, decision in zip(items[:2], ("confirm", "waive")):
+            self.ok(self.invoke(self.owner, "tasks_outcome_decide", {
+                "task_id": made["id"], "outcome_id": item["id"], "expected_outcome_revision": item["revision"],
+                "decision": decision, "reason": "Owner decided " + decision}))
+
+        pointer = {"count": 2, "read_with": "tasks_get(task_id, include_settled_outcomes=true)"}
+        for arguments in ({}, {"response_detail": "full"}, {"include_settled_outcomes": False}):
+            with self.subTest(arguments=arguments):
+                shown = self.agent_read("tasks_get", task_id=made["id"], **arguments)["task"]
+                self.assertEqual([(row["description"], row["state"]) for row in shown["outcomes"]],
+                                 [("Verify open", "open")])
+                self.assertEqual(shown["outcomes_settled"], pointer)
+        for arguments in ({}, {"response_detail": "full"}):
+            with self.subTest(include_settled_outcomes=True, arguments=arguments):
+                shown = self.agent_read("tasks_get", task_id=made["id"], include_settled_outcomes=True, **arguments)["task"]
+                self.assertEqual({row["state"] for row in shown["outcomes"]}, {"open", "satisfied", "waived"})
+                self.assertNotIn("outcomes_settled", shown)
+        owner = self.ok(self.invoke(self.owner, "tasks_get", {"task_id": made["id"], "notes_limit": 10}))
+        self.assertEqual({row["state"] for row in owner["outcomes"]}, {"open", "satisfied", "waived"})
+        owner_false = self.ok(self.invoke(self.owner, "tasks_get", {
+            "task_id": made["id"], "notes_limit": 10, "include_settled_outcomes": False}))
+        self.assertEqual(owner_false["outcomes"], owner["outcomes"])
+
+        self.ok(self.invoke(self.owner, "tasks_outcome_decide", {
+            "task_id": made["id"], "outcome_id": items[2]["id"], "expected_outcome_revision": items[2]["revision"],
+            "decision": "waive", "reason": "Owner waived the remaining result"}))
+        only_settled = self.agent_read("tasks_get", task_id=made["id"], response_detail="full")["task"]
+        self.assertEqual(only_settled["outcomes"], [])
+        self.assertEqual(only_settled["outcomes_settled"], {**pointer, "count": 3})
+
+    def test_outcome_report_followup_reads_the_verified_item(self):
+        made = self.task(None)
+        updated = self.ok(self.invoke(self.lead, "tasks_outcome_add", {
+            "task_id": made["id"], "outcome_key": "delivery", "description": "Verify delivery",
+            "source_ref": "submission:owner/clause:delivery", "evidence_key": "provider:delivery",
+            "evidence_requirement": "Read the delivery receipt", "next_actor_id": self.worker,
+            "next_check_at": "2099-01-01T00:00:00Z"}))
+        item = updated["outcomes"][0]
+        receipt = self.agent_read("tasks_outcome_report", task_id=made["id"], outcome_id=item["id"],
+                                  expected_outcome_revision=item["revision"], evidence_key=item["evidence_key"],
+                                  reference="Delivery receipt checked", label="verified", idempotency_key=str(uuid4()))
+        follow = receipt["task"]["next_read"]
+        self.assertTrue(follow["arguments"]["include_settled_outcomes"])
+        task = self.agent_read(follow["operation"], **follow["arguments"])["task"]
+        self.assertEqual([(row["state"], row["evidence_reference"]) for row in task["outcomes"]],
+                         [("satisfied", "Delivery receipt checked")])
 
 
 class TaskListPresentationTests(unittest.TestCase):

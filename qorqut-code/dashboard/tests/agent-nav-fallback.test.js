@@ -28,8 +28,8 @@ async function fixture({remembered='__qorqut_workspace_terminal__',link=null}={}
     window.saved=new Map([['ag:scope:global',remembered],['agent-nav:global','0']]);window.toasts=[];window.toast=text=>toasts.push(text);
     window.ls=(key,value)=>value===undefined?saved.get(key):saved.set(key,value);
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
-      {agent_id:'atlas',display_name:'Atlas',role:{id:'global-worker'},scope:{kind:'ecosystem'}}];
-    if(many)for(let i=0;i<40;i++)globalAgentProfiles.push({agent_id:'worker-'+i,display_name:'Worker '+i,role:{id:'global-worker'},scope:{kind:'ecosystem'}});
+      {agent_id:'atlas',display_name:'Atlas',role:{id:'session'},scope:{kind:'ecosystem'}}];
+    if(many)for(let i=0;i<40;i++)globalAgentProfiles.push({agent_id:'worker-'+i,display_name:'Worker '+i,role:{id:'session'},scope:{kind:'ecosystem'}});
     window.agentRole=agent=>agent?.role?.id || agent?.role_id || agent?.kind;
     window.primaryAgent=agent=>agent?.role?.id==='ordubashy';
     window.agentGlyph=(agent,size)=>'<svg data-profile="'+esc(agent.agent_id)+'" width="'+size+'" height="'+size+'" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="currentColor"/></svg>';

@@ -183,7 +183,7 @@ class AgenticInboxBridge:
 
     def visible_reference(self, ctx, row, uow):
         """A bounded reference only for the addressed current recipient and bound store."""
-        if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None
+        if (ctx.principal_kind != "agent"
                 or row["project_id"] is not None or row["event_type"] != EVENT_TYPE):
             return None
         try:

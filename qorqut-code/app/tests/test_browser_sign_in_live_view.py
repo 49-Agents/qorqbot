@@ -48,7 +48,7 @@ class LiveViewSignInTest(unittest.TestCase):
             directory = agent_browsers.agent_state(self.paths, name)
             directory.mkdir(parents=True)
             private_file(directory / "meta.json", {"mode": "managed", "managed": {"port": port}})
-        agents = [{"agent_id": agent, "name": name, "role": "global-worker"} for agent, name in NAMES.items()]
+        agents = [{"agent_id": agent, "name": name, "role": "session"} for agent, name in NAMES.items()]
         self.opened, self.ready = [], {"state": "ready"}
         def open_tab(port, url):
             self.opened.append((port, url))

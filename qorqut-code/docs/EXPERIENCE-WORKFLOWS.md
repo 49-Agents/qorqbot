@@ -90,7 +90,7 @@ A proposal also names the one target where its change lands, `target_kind` with,
 | `target_kind` | Where the change lands | `target_name` |
 | --- | --- | --- |
 | `core` | Qorqbot itself: the app's code and its built-in agentic layer (shared instructions, built-in roles and briefs, built-in skills, built-in tools: names, descriptions, logic) | left out |
-| `plugin` | An agent plugin listed on agent profiles, for example `email-management` or `agent-terminal-control`: its skills, tools or guidance | the plugin's id, from `plugins_list` |
+| `plugin` | An agent plugin listed on agent profiles, for example `email-management`: its skills, tools or guidance | the plugin's id, from `plugins_list` |
 | `extension` | An installed extension, for example `whatsapp`, `telegram`, `google`, `slack`, `treg` or `openrouter`: its tools, skills, code or settings | the extension's id, from `extensions_list` |
 
 A change that touches two places is two proposals. Filing is refused, with a message that says what is allowed, when the

@@ -1,8 +1,8 @@
 """Working the steps of a workflow run: the home the step runner needs, the step operations and the read of the steps.
 
 The engine run of a workflow run exists from the request (``operations.py``), under the host's actor (``engine.HOST_ACTOR``). The
-agent works it only through host operations, which go through the host's step runner (``agents/step_runner.py``) exactly as a
-Task's plan does, so a step's checks, notices, context and hooks behave the same:
+agent works it only through host operations, which go through the host's step runner (``agents/step_runner.py``), so a
+step's checks, notices, context and hooks work as follows:
 
 * ``workflow_step_done(run_id, step_id, note?, output?, evidence?)``: the run's agent marks a step done, or hands it in when
   its check is ``review``; Ordubashy or the owner (the lead) completes or approves it. ``output`` is any JSON value of at most
@@ -30,7 +30,7 @@ from qorqut_operations.application.plans import ref, timestamp
 from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.tasks.types import TARGET_LIMITS
 
-from qorqut.agents.step_runner import (AWAITING, FINISHED, Home, Sides, StepRunner, TASK_WORDS, hand, run_views, skip_warning,
+from qorqut.agents.step_runner import (AWAITING, FINISHED, Home, Sides, StepRunner, hand, run_views, skip_warning,
                                        unknown_outcome)
 from qorqut.management.identity import configured_ordubashy
 
@@ -95,10 +95,9 @@ DESCRIPTIONS = {
 }
 
 
-# What the step runner's refusals and notices say of a workflow run, in place of a Task's plan's phrases: a run has no project
-# folder and no other Task to go on with, and it is a run, not a plan.
-WORDS = {**TASK_WORDS,
-         'meanwhile': 'Go on with the other steps of this run, or wait',
+# What the step runner's refusals and notices say for a workflow run: a run has no project folder and no other Task
+# to go on with.
+WORDS = {'meanwhile': 'Go on with the other steps of this run, or wait',
          'folders': 'a file in your own agent folder',
          'not_in': 'is not in it',
          'release_named': 'Only the coordinator releases the step, by skipping it',

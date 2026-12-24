@@ -7,7 +7,7 @@ read_for: Browser work, such as opening a site, reading a page or acting on one 
 
 Use browser control when the owner explicitly asks for Chrome or a browser, or when work assigned to you needs one; the assignment is the request. Otherwise use search or HTTP tools. Permission for one task does not carry into others. Before sending or changing anything on a signed-in site, get the owner's approval in a Signoff. Do not register, purchase, post, message or change account settings unless the owner asked for that exact step.
 
-Website sign-in belongs to Ordubashy. A worker sends him the site and the Task. For Shared Chrome, Ordubashy uses
+Website sign-in belongs to Ordubashy. A worker sends him the site and the Task; a session says so in a `session_report` of kind `blocked` (or `question` when it can go on). For Shared Chrome, Ordubashy uses
 `website_sign_in` with action `open`. Ask the owner to sign in themselves using the returned tab reference in a browser-action
 Signoff. If the reply has no reference, point to the named agent's **Browser** view. After the owner answers, check the
 sign-in in Shared Chrome and tell the worker to continue. If

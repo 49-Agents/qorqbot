@@ -82,8 +82,7 @@ class WorkspaceTypeTests(StoreCase):
         with self.database.read() as uow:
             self.assertEqual([item["key"] for item in service.read_types(None, {"role_id": "ordubashy"}, uow)["types"]],
                              ["focus", "ext_content"])
-            self.assertEqual([item["key"] for item in service.read_types(None, {"role_id": "global-worker"}, uow)["types"]],
-                             ["focus"])
+            self.assertEqual(service.read_types(None, {"role_id": "session"}, uow)["types"], [])
             self.assertEqual(service.read_types(None, {"role_id": "learning-applier"}, uow)["types"], [])
 
     def test_a_service_without_the_provider_answers_the_types_it_always_did(self):

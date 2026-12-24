@@ -16,192 +16,185 @@ function chatFocusTitle(attention) {
   return focus?.label || attention?.task?.label || 'Focused';
 }
 
-function chatFocusPanelMount(composer, agentId, {agent, visible, onChange, workingTag}) {
+function sessionStartTime(createdAt) {
+  if (!createdAt) return '';
+  const when = new Date(createdAt);
+  if (!Number.isFinite(when.getTime())) return '';
+  const time = when.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  if (when.toDateString() === new Date().toDateString()) return time;
+  return `${when.toLocaleDateString([], {month: 'short', day: 'numeric'})}, ${time}`;
+}
+
+function sessionStartMs(item) {
+  const raw = item?.started_at || item?.created_at;
+  return raw ? Date.parse(raw) : NaN;
+}
+
+function sessionDuration(startMs, now = Date.now()) {
+  if (!Number.isFinite(startMs)) return '';
+  const minutes = Math.floor(Math.max(0, now - startMs) / 60000);
+  if (minutes < 1) return '<1 min';
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return rem ? `${hours} h ${rem} min` : `${hours} h`;
+}
+
+const LIVE_SESSION_STATES = new Set(['queued', 'starting', 'running', 'waiting']);
+
+// The session list replaces the focus projection in the existing composer strip.
+function chatSessionsPanelMount(composer, agentId, {agent, visible, onChange, workingTag, openSession}) {
   const panel = document.createElement('section');
-  panel.className = 'wfpanel'; panel.setAttribute('aria-label', 'Agent focus board');
-  panel.innerHTML = '<div class="wfpanel-context-row"><div class="gchat-context" tabindex="0" aria-label="Agent focus"><dl><dt class="wfpanel-focus-icon" aria-label="Focus"></dt><dd class="gchat-focus-label">Loading…</dd></dl></div></div>';
+  panel.className = 'wfpanel'; panel.setAttribute('aria-label', 'Sessions');
+  panel.innerHTML = '<div class="wfpanel-context-row"><div class="gchat-context" tabindex="0" aria-label="Sessions"><dl><dt class="wfpanel-focus-icon" aria-label="Ordubashy"></dt><dd class="gchat-focus-label">Sessions</dd></dl></div></div>';
   const contextRow = panel.querySelector('.wfpanel-context-row');
   const head = document.createElement('button');
   head.type = 'button'; head.className = 'quiet wfpanel-head';
   const chevron = document.createElement('span'); chevron.className = 'wfpanel-chevron'; chevron.innerHTML = WORKFLOW_PANEL_ICON;
   head.append(chevron); contextRow.append(head);
-  const expanded=document.createElement('div');expanded.className='wfpanel-expanded';expanded.tabIndex=0;
-  const intent=document.createElement('p');intent.className='gchat-focus-intent';intent.hidden=true;
-  const peers=document.createElement('section');peers.className='wfpanel-agents';peers.setAttribute('aria-label','Other agents');peers.hidden=true;
-  expanded.append(intent,peers);panel.append(expanded);
-  // One box: the focus strip sits inside the composer form, above any attachments and the text field.
+  const expanded = document.createElement('div'); expanded.className = 'wfpanel-expanded'; expanded.tabIndex = 0;
+  const sessions = document.createElement('section'); sessions.className = 'wfpanel-agents'; sessions.setAttribute('aria-label', 'Sessions');
+  expanded.append(sessions); panel.append(expanded);
   composer.prepend(panel);
+
   const mobile = matchMedia('(max-width: 700px)');
   const workingHost = workingTag.parentElement;
-  const role = profile => profile?.role?.id || profile?.role_id;
-  const supportsFocus = profile => ['ordubashy','global-worker'].includes(role(profile));
-  let primary = null, unsubscribe = () => {};
-  let open = true, disposed = false, last = 0, attention = null, loaded = false, focusError = false;
-  const active = () => !disposed && !mobile.matches && !document.hidden && visible();
-  // A worker chat must never put its own working dots beside Ordubashy's focus.
-  const placeWorkingTag = () => {
-    if (mobile.matches || primary?.agent_id !== agentId) workingHost.prepend(workingTag);
-    else contextRow.insertBefore(workingTag, head);
-    placeActivity();
-  };
-  // The chat's activity line (what the agent is doing, Stop) takes the focus intent's place while the agent works.
-  // Only in the chat of the agent whose focus this is; anywhere else it stays in its own block above the composer.
+  const primary = (agent?.role?.id || agent?.role_id) === 'ordubashy';
+  const identity = primary ? agent : {display_name: 'Ordubashy', role: {id: 'ordubashy'}};
+  panel.querySelector('.wfpanel-focus-icon').innerHTML = identityAvatar('agent', identity.display_name || identity.name || 'Ordubashy', identity);
+  let open = true, disposed = false, last = 0, version = 0, pending = false;
   let activityLine = null, activityHome = null;
+  const active = () => !disposed && !mobile.matches && !document.hidden && visible();
   const placeActivity = () => {
     if (!activityLine) return;
-    const here = !mobile.matches && primary?.agent_id === agentId;
+    const here = !mobile.matches && primary;
     if (here && activityLine.parentNode !== panel) panel.insertBefore(activityLine, expanded);
     else if (!here && activityLine.parentNode !== activityHome) activityHome.append(activityLine);
   };
-  // Keep the last model reading beside the active dots, or on the focus row between turns.
+  const placeWorkingTag = () => {
+    if (mobile.matches || !primary) workingHost.prepend(workingTag);
+    else contextRow.insertBefore(workingTag, head);
+    placeActivity();
+  };
   const meter = document.createElement('span');
   meter.className = 'wfpanel-usage';
   const thousands = count => Math.round(count / 1000).toLocaleString('en-US') + 'k';
   const paintUsage = usage => {
-    if (primary?.agent_id !== agentId || !Number.isSafeInteger(usage?.tokens) || usage.tokens <= 0
+    if (!primary || !Number.isSafeInteger(usage?.tokens) || usage.tokens <= 0
         || !Number.isSafeInteger(usage.window) || usage.window <= 0) {
-      meter.remove();
-      return;
+      meter.remove(); return;
     }
     const dots = activityLine && !activityLine.hidden && activityLine.querySelector('.mchat-dots');
     const anchor = dots || (!mobile.matches && workingTag);
     if (!anchor) { meter.remove(); return; }
-    const value = thousands(usage.tokens) + ' / ' + thousands(usage.window);
-    if (meter.textContent !== value) meter.textContent = value;
+    meter.textContent = thousands(usage.tokens) + ' / ' + thousands(usage.window);
     meter.title = 'Context used / model window (tokens)';
     if (anchor.nextElementSibling !== meter) anchor.after(meter);
   };
-  const activityShown = () => !!activityLine && activityLine.parentNode === panel && !activityLine.hidden;
-  const paintIntent = () => { intent.hidden = !intent.textContent || activityShown(); };
-  const show = () => { panel.hidden = false; };
-  let peerVersion=0,peerPending=null,peerAgents=[];
-  const peerData=new Map();
-  const paintPeers=()=>{
-    const scrollTop=expanded.scrollTop;
-    const focusedAgents=peerAgents.filter(agent=>{
-      const attention=peerData.get(agent.agent_id)?.attention;
-      return supportsFocus(agent) && attention?.state==='focused' && attention.focus && !attention.focus.unavailable;
-    });
-    peers.hidden=!focusedAgents.length;
-    peers.replaceChildren(...focusedAgents.map(agent=>{
-      const row=document.createElement('div');row.className='wfpanel-agent';row.dataset.agentId=agent.agent_id;
-      const data=peerData.get(agent.agent_id),attention=data?.attention;
-      const text=chatFocusTitle(attention);
-      const label=agent.display_name || agent.name || 'Agent';
-      row.innerHTML='<span class="wfpanel-agent-mark">'+identityAvatar('agent',label,agent)+'</span>';
-      const summary=document.createElement('span');summary.className='wfpanel-agent-summary';
-      const name=document.createElement('span');name.className='wfpanel-agent-name';name.textContent=label;
-      const focusText=document.createElement('span');focusText.className='wfpanel-agent-focus';focusText.textContent=String(text).replace(/\s+/g,' ').trim();
-      summary.append(name,document.createTextNode(' · '),focusText);row.append(summary);
-      row.setAttribute('aria-label',label+': '+focusText.textContent);return row;
-    }));
-    expanded.scrollTop=scrollTop;
-    onChange();
+  const paintDurations = () => {
+    if (!active() || !open) return;
+    const now = Date.now();
+    for (const el of sessions.querySelectorAll('.wfpanel-session-duration')) {
+      const startMs = Number(el.dataset.startedMs);
+      if (Number.isFinite(startMs)) el.textContent = sessionDuration(startMs, now);
+    }
   };
-  const refreshPeers=(force=false)=>{
-    if(!active() || !open && primary || typeof loadGlobalAgentProfiles!=='function')return Promise.resolve();
-    if(peerPending)return peerPending;
-    const version=++peerVersion,current=()=>version===peerVersion && active();
-    peerPending=(async()=>{
-      try {
-        const profiles=await loadGlobalAgentProfiles();if(!current())return;
-        const agents=profiles.filter(globalRosterAgent);
-        const changed=setPrimary(agents.find(agent=>role(agent)==='ordubashy') || null);
-        if(!primary){loaded=true;focusError=true;paint();}
-        // Selecting Ordubashy never changes which agent receives chat input.
-        const primaryRead=changed ? refreshPrimary(force) : Promise.resolve();
-        peerAgents=agents.filter(agent=>agent.agent_id!==primary?.agent_id);
-        const keep=new Set(peerAgents.map(agent=>agent.agent_id));
-        for(const id of peerData.keys())if(!keep.has(id))peerData.delete(id);
-        for(const agent of peerAgents){const cached=uiReads.peek(agentFocusKey(agent.agent_id));if(cached)peerData.set(agent.agent_id,cached);}
-        if(!open){await primaryRead;return;}
-        paintPeers();
-        const readable=peerAgents.filter(supportsFocus);
-        for(let i=0;i<readable.length;i+=3){
-          if(!current() || !open)break;
-          await Promise.all(readable.slice(i,i+3).map(async agent=>{
-            try {const data=await agentFocusRead(agent.agent_id,{force});if(current() && open)peerData.set(agent.agent_id,data);}
-            catch(error){if(current() && open && error?.name!=='AbortError')peerData.set(agent.agent_id,null);}
-          }));
-          if(current() && open)paintPeers();
-        }
-        await primaryRead;
-      } catch(error) {
-        if(current()){
-          if(!primary){loaded=true;focusError=true;paint();}
-          if(open){peers.hidden=false;peers.textContent='Agent focus unavailable';onChange();}
-        }
-      } finally {if(version===peerVersion)peerPending=null;}
-    })();return peerPending;
-  };
-
   const paint = () => {
-    const focus = attention?.focus, focused = attention?.state === 'focused' && focus && !focus.unavailable;
-    panel.querySelector('.gchat-focus-label').textContent = !loaded ? 'Loading…' : !primary ? 'Ordubashy unavailable' : focusError || focus?.unavailable ? 'Focus unavailable'
-      : focused ? chatFocusTitle(attention) : 'No focus set';
-    // A workflow's intent is already its title; it is not repeated below.
-    intent.textContent=focused && !focusError && focus.type!=='workflow' && typeof attention.intent==='string' ? attention.intent.trim() : '';
-    paintIntent();
     head.setAttribute('aria-expanded', String(open));
-    head.setAttribute('aria-label', (open ? 'Collapse' : 'Expand') + ' focus details');
+    head.setAttribute('aria-label', (open ? 'Collapse' : 'Expand') + ' sessions');
     panel.classList.toggle('wfpanel-collapsed', !open);
     expanded.hidden = !open;
-    show(); onChange();
+    panel.hidden = false;
+    if (open) paintDurations();
+    onChange();
   };
-  const receive = data => {
-    if (disposed) return;
-    attention = data?.attention || null; loaded = true; focusError = !data; paint();
-  };
-  const setPrimary = profile => {
-    const previous=primary?.agent_id;
-    primary=profile;
-    const identity=primary || {display_name:'Ordubashy',role:{id:'ordubashy'}};
-    panel.querySelector('.wfpanel-focus-icon').innerHTML=identityAvatar('agent',identity.display_name || identity.name || 'Ordubashy',identity);
-    placeWorkingTag();
-    if(previous===primary?.agent_id)return false;
-    unsubscribe();unsubscribe=()=>{};
-    attention=null;loaded=!primary;focusError=!primary;
-    if(primary){
-      const id=primary.agent_id;
-      unsubscribe=uiReads.subscribe(agentFocusKey(id),data=>{if(primary?.agent_id===id)receive(data);});
-      const cached=uiReads.peek(agentFocusKey(id));
-      if(cached)receive(cached);else paint();
-    }else paint();
-    return true;
-  };
-  const refreshPrimary = (force=false) => {
-    const id=primary?.agent_id;
-    if(!id)return Promise.resolve();
-    return agentFocusRead(id,{force}).then(
-      data=>{if(primary?.agent_id===id)receive(data);},
-      ()=>{if(primary?.agent_id===id)receive(null);});
+  const paintSessions = items => {
+    const scrollTop = expanded.scrollTop;
+    const date = item => Date.parse(item.created_at) || 0;
+    const ordered = items.filter(item => LIVE_SESSION_STATES.has(item.state)).sort((a, b) => date(b) - date(a));
+    if (!ordered.length) {
+      sessions.textContent = 'No active sessions';
+    } else {
+      const sep = () => {
+        const dot = document.createElement('span');
+        dot.className = 'wfpanel-session-sep'; dot.setAttribute('aria-hidden', 'true'); dot.textContent = ' · ';
+        return dot;
+      };
+      const now = Date.now();
+      sessions.replaceChildren(...ordered.map(item => {
+        const row = document.createElement('div'); row.className = 'wfpanel-agent'; row.dataset.sessionId = item.id;
+        const avatar = document.createElement('span'); avatar.className = 'wfpanel-agent-mark';
+        avatar.innerHTML = identityAvatar('agent', item.title || 'Session', {agent_id: item.id, seed: item.id}, item.title || 'Session');
+        const title = document.createElement('button'); title.type = 'button'; title.className = 'quiet wfpanel-session-title';
+        title.textContent = item.title; title.addEventListener('click', event => { event.stopPropagation(); openSession(item); });
+        const started = sessionStartTime(item.created_at);
+        const state = document.createElement('span');
+        state.className = 'wfpanel-session-state';
+        if (item.state === 'running') {
+          state.setAttribute('aria-label', 'running');
+          state.title = 'running';
+          state.innerHTML = '<span class="mchat-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+        } else {
+          state.textContent = item.state;
+        }
+        const startMs = sessionStartMs(item);
+        const durationText = sessionDuration(startMs, now);
+        const parts = [avatar, title, sep()];
+        if (started) {
+          const time = document.createElement('span'); time.className = 'wfpanel-session-time'; time.textContent = started;
+          parts.push(time, sep());
+        }
+        parts.push(state);
+        if (durationText) {
+          const duration = document.createElement('span');
+          duration.className = 'wfpanel-session-duration';
+          duration.dataset.startedMs = String(startMs);
+          duration.textContent = durationText;
+          parts.push(duration);
+        }
+        row.append(...parts);
+        return row;
+      }));
+    }
+    expanded.scrollTop = scrollTop;
+    onChange();
   };
   const refresh = (force = false) => {
-    if (!active() || !force && Date.now() - last < 12000) return Promise.resolve();
-    last = Date.now();
-    // Ordubashy can paint immediately while the other agent focus reads finish.
-    return Promise.all([
-      refreshPrimary(force), refreshPeers(force),
-    ]);
+    if (!active() || !open || pending || (!force && Date.now() - last < 12000)) return Promise.resolve();
+    last = Date.now(); pending = true;
+    const mine = ++version;
+    return api('/root/sessions?state=active').then(response => {
+      if (mine !== version || !active() || !open) return;
+      const items = coreData(response)?.sessions;
+      if (!Array.isArray(items)) throw Error('Invalid sessions response');
+      paintSessions(items);
+    }).catch(() => {
+      if (mine === version && active() && open) { sessions.textContent = 'Sessions unavailable'; onChange(); }
+    }).finally(() => { if (mine === version) pending = false; });
   };
-  setPrimary(role(agent)==='ordubashy' ? agent : null);
-  paint();
+  placeWorkingTag(); paint();
   panel.onclick = event => {
-    const selection=window.getSelection();
-    if(event.target.closest('.mchat-activity'))return;
-    if(!event.target.closest('.wfpanel-head') && selection && !selection.isCollapsed && panel.contains(selection.anchorNode))return;
-    open=!open;peerVersion++;peerPending=null;paint();if(open)void refreshPeers();
+    const selection = window.getSelection();
+    if (event.target.closest('.mchat-activity, .wfpanel-session-title')) return;
+    if (!event.target.closest('.wfpanel-head') && selection && !selection.isCollapsed && panel.contains(selection.anchorNode)) return;
+    open = !open; version++; pending = false; paint(); if (open) void refresh(true);
   };
   queueMicrotask(() => { void refresh(); });
   const timer = setInterval(() => { void refresh(); }, 12000);
-  const onVisible = () => { if (!document.hidden) void refresh(); };
+  const durationTimer = setInterval(paintDurations, 15000);
+  const onVisible = () => { if (!document.hidden) { paintDurations(); void refresh(); } };
   const onResize = () => { placeWorkingTag(); onChange(); if (!mobile.matches) void refresh(true); };
   document.addEventListener('visibilitychange', onVisible);
   mobile.addEventListener('change', onResize);
   return {
-    refresh, show,
+    refresh, show() { panel.hidden = false; },
     hostActivity(line) { if (disposed || activityLine === line) return; activityLine = line; activityHome = line.parentNode; placeActivity(); },
-    paintActivity(usage) { if (!disposed) { paintIntent(); paintUsage(usage); } },
-    dispose() { disposed = true; meter.remove(); if (activityLine && activityLine.parentNode === panel) activityHome.append(activityLine);peerVersion++; unsubscribe(); clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); mobile.removeEventListener('change', onResize); workingHost.prepend(workingTag); panel.remove(); },
+    paintActivity(usage) { if (!disposed) paintUsage(usage); },
+    dispose() {
+      disposed = true; version++; meter.remove();
+      if (activityLine && activityLine.parentNode === panel) activityHome.append(activityLine);
+      clearInterval(timer); clearInterval(durationTimer); document.removeEventListener('visibilitychange', onVisible); mobile.removeEventListener('change', onResize);
+      workingHost.prepend(workingTag); panel.remove();
+    },
   };
 }

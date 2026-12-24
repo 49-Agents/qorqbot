@@ -357,10 +357,8 @@ class InputRequests:
             proposer = uow.repository('principals').get(row['proposer_principal_id'])
             # The coordinator stands in for the owner over every agent's request: it sets the alert and withdraws a
             # request whose proposer is gone or idle, so a stale one cannot keep a Task waiting or block its move.
-            # Withdrawing is the coordinator's in person, never one of its delegated workers'.
             delegated = (self.is_ordubashy(ctx, uow) and proposer and proposer['kind'] == 'agent'
-                and (name == 'signoffs_attention_set'
-                     or name == 'signoffs_input_cancel' and not ctx.delegation_assignment_id))
+                and name in ('signoffs_attention_set', 'signoffs_input_cancel'))
             if not delegated:
                 raise DomainError('forbidden', 'Only the proposer, the owner or the coordinator can update this input request')
         if row['state'] != 'pending' or row['superseded_by_id']:

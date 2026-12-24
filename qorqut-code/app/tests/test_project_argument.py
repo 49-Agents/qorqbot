@@ -212,8 +212,7 @@ class MCPTests(Harness):
         # The scope options' public ids are read from the database.
         runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
-        self.actor = NS(principal=base.principal, registration_id=self.registration, credential_id=str(uuid4()),
-                        delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        self.actor = NS(principal=base.principal, registration_id=self.registration, credential_id=str(uuid4()))
 
     def shown(self, internal):
         """Agents over MCP are shown a record's public id, never its internal one."""

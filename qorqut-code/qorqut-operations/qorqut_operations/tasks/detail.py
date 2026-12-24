@@ -108,7 +108,7 @@ def scope_reads(uow, project_id, tasks, principal_id):
 
 
 def task_views(ctx, tasks, uow, now, lookup=None):
-    """The full view of each Task, in the order given, without comments (``tasks_get`` adds those)."""
+    """The full view of each Task, in the order given, without comments (``tasks_get`` can add those)."""
     lookup = lookup or Lookup(uow)
     scopes = {}
     for task in tasks:

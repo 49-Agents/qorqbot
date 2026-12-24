@@ -372,14 +372,8 @@ class InboxResolve:
                                               (ctx.principal_id, row["id"])).fetchone()[0]
         self.check_version(intake.version(row, None), args,
                            {**receipt, "event_state": "handled" if acknowledged else "open"})
-        self.unassigned(ctx, row, uow)
         self.acknowledge(ctx, row["id"], uow)
         return {**receipt, "event_state": "handled"}
-
-    def unassigned(self, ctx, row, uow):
-        if self.inbox.host.active_event_claim(ctx.principal_id, row["id"], uow):
-            raise DomainError("event_owned_by_assignment",
-                              "A live delegated assignment owns this event; the parent cannot acknowledge it")
 
     def acknowledge(self, ctx, event, uow):
         uow.connection.execute("UPDATE inbox_deliveries SET acknowledged_at=?,outcome=COALESCE(outcome,'') "
@@ -400,8 +394,6 @@ class InboxResolve:
         if "source" not in args:
             version = intake.version(row, record.found() if isinstance(record, Submitted) else None)
             self.check_version(version, args, self.receipt(record, uow))
-            if isinstance(record, Message):
-                self.unassigned(ctx, row, uow)
         complete = bool(args.get("complete"))
         if not entries and not (complete and record.found()["clauses"]):
             return self.offer(row, version, record, args, uow)
@@ -438,8 +430,7 @@ class InboxResolve:
             self.acknowledge(ctx, row["id"], uow)
             return
         for event, found in intake.events_of(self.inbox, ctx, record.source, uow):
-            if (intake.record_status(uow, found) == "handled"
-                    and not self.inbox.host.active_event_claim(ctx.principal_id, event["id"], uow)):
+            if intake.record_status(uow, found) == "handled":
                 self.acknowledge(ctx, event["id"], uow)
 
     def item(self, record, entry, uow):

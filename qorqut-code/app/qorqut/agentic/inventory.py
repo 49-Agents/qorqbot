@@ -14,11 +14,11 @@ from .support import ImportFailure, Source, absolute, decoded, digest, encoded, 
 
 
 SOURCE_IDS = {"host", "roles", "email", "content", "content-library", "paper", "fastmail", "telegram", "whatsapp"}
-ROLE_IDS = ("ordubashy", "global-worker", "learning-applier", "watcher")
+ROLE_IDS = ("ordubashy", "global-worker", "session", "learning-applier", "watcher")
 # Roles added after bindings were already witnessed. A source that does not ship one (the bytes an older retained update
 # witnessed) imports without it, so re-deriving that update's inventory gives the inventory it recorded. A binding built
 # now must still bind them: installation.REQUIRED_ROLES refuses a new import or managed-update target without them.
-LATER_ROLE_IDS = frozenset({"watcher"})
+LATER_ROLE_IDS = frozenset({"watcher", "session", "global-worker"})
 CONTENT_SKILLS = ("content-creation", "content-foundations", "content-gallery",
                   "content-demand-thinking", "pull-framework", "pull-framework-content")
 HOST_PYTHON = ("agents/role_workflow.py", "agents/cleanup_workflow.py", "agents/context.py", "agents/engineering.py", "inbox/defaults.py", "bootstrap/email_guidance.py")
@@ -738,9 +738,11 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
         for path in HOST_PYTHON:
             inv.attempt(source, inv.embedded, source, package, host_root + path)
         inv.binding(source, "host", package, [f"{package['id']}/{e['id']}" for e in package["entries"]], kind="builtin")
-        terminal = inv.package("imported-terminal-control", "agent-terminal-control", "agent-terminal-control" in selected)
-        # This native manifest deliberately uses app-relative paths.
-        inv.attempt(source, inv.native_manifest, source, terminal, "app/plugins/agent-terminal-control/plugin.yaml", base="app")
+        # Reproduce an older witnessed inventory when its source shipped this retired plugin.
+        terminal_manifest = "app/plugins/agent-terminal-control/plugin.yaml"
+        if inv.exists(source, terminal_manifest):
+            terminal = inv.package("imported-terminal-control", "agent-terminal-control", "agent-terminal-control" in selected)
+            inv.attempt(source, inv.native_manifest, source, terminal, terminal_manifest, base="app")
         template = package
         inv.attempt(source, inv.native_manifest, source, template, "app/templates/plugins/basic/plugin.yaml",
                     base="app/templates/plugins/basic", template=True)

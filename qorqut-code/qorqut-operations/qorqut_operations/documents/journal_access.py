@@ -9,7 +9,7 @@ JOURNAL_WRITES = frozenset({'journal_entry_create', 'journal_entry_update', 'jou
 
 
 def is_owner(ctx, uow):
-    return (ctx.principal_kind == "human" and not ctx.delegation_assignment_id
+    return (ctx.principal_kind == "human"
             and ctx.principal_id == installation_owner_id(uow))
 
 
@@ -25,7 +25,7 @@ def require_writer(ctx, uow, operation):
     from qorqut_operations.global_agents import is_coordinator
     if (operation in JOURNAL_WRITES and ctx.principal_kind == 'agent'
             and is_coordinator(uow.connection, ctx.principal_id)
-            and ctx.project_id is None and not ctx.delegation_assignment_id):
+            and ctx.project_id is None):
         return
     require_owner(ctx, uow)
 

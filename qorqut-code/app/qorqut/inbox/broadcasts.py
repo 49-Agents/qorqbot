@@ -10,7 +10,15 @@ from qorqut_operations.contracts import DomainError
 from qorqut_operations.inbox import BroadcastDispatch, Broadcasts as OperationsBroadcasts
 from qorqut.agents.contact import owner_directed_target
 from qorqut.agents.global_scope import active_global, global_profile_data, reaches_project
-from qorqut.management.identity import require_protected_control
+
+
+def _schedule_state(uow, broadcast_id: str) -> str | None:
+    """Read the owning unified schedule's status for ``broadcast_id``."""
+    row = uow.connection.execute(
+        "SELECT status FROM schedules WHERE id=? AND action_kind='message'",
+        (broadcast_id,),
+    ).fetchone()
+    return row['status'] if row is not None else None
 
 
 class Broadcasts(OperationsBroadcasts):
@@ -30,13 +38,8 @@ class BroadcastDispatcher:
     def engine(self):
         """The delivery engine over the current runtime, broadcasts, launch port and clock; it keeps nothing between calls."""
         return BroadcastDispatch(self.runtime.application, self.runtime.database, self.broadcasts,
-            require_authority=self.runtime.require_authority, require_protected_control=require_protected_control,
-            input_existing=self._input_existing, stopping=self.stop_event.is_set, clock=lambda: self.clock())
-
-    def _input_existing(self, project_id, recipient, message, *, key):
-        if not self.launch:
-            return {'state': 'unavailable', 'detail': 'The session input port is unavailable'}
-        return self.launch.input_existing(project_id, recipient, message, key=key)
+            require_authority=self.runtime.require_authority, stopping=self.stop_event.is_set, schedule_state=_schedule_state,
+            clock=lambda: self.clock())
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -54,10 +57,6 @@ class BroadcastDispatcher:
         if thread.is_alive():
             raise TimeoutError("Broadcast dispatcher is still draining")
         self.thread = None
-
-    @staticmethod
-    def _next(timing, now):
-        return BroadcastDispatch._next(timing, now)
 
     def tick(self):
         return self.engine.tick()

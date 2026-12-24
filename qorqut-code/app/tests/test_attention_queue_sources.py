@@ -20,7 +20,7 @@ from qorqut.reply_notifications import replies
 from qorqut.service.changes import ChangeFeed
 
 import test_signoff_queue_rows as rows
-from private_thread_runtime import create, reply, report_task
+from private_thread_runtime import create, fire_due, reply, report_task
 from test_attention_queue_revalidation import STAMP, Hooked, thread
 
 
@@ -40,19 +40,16 @@ class Reads(unittest.TestCase):
         thread(runtime, 'project', self.live, self.live)
         coordinator = runtime.coordinator.principal_id
         with runtime.database.transaction() as uow:
-            uow.connection.execute('INSERT INTO agent_viewbox_items(id,agent_id,canonical_link,link,title,created_at,placed_at,'
-                'placement_sequence) VALUES(?,?,?,?,?,?,?,1)', (new_id(), coordinator, 'https://e/1', 'https://e/1', 'Board item', STAMP, STAMP))
             uow.connection.execute('INSERT INTO native_replies(id,agent_id,provider,conversation_id,archive_id,identity_kind,identity_key,'
                 'completion_sequence,receipt_id,raw_offset,raw_length,completed_at,indexed_at,preview) VALUES(?,?,?,?,?,?,?,1,?,0,1,?,?,?)',
                 (new_id().replace('-', '') * 2, coordinator, 'claude', 'c', 'a', 'native_id', 'k', 'r', STAMP, STAMP, 'A finished reply'))
         at = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-        created = runtime.application.invoke(runtime.owner, 'reminders_create', {'text': 'Call back', 'at': at},
-                                              InvocationOptions(idempotency_key=new_id()))
+        created = runtime.application.invoke(runtime.owner, 'schedules_message_set',
+            {'shape': 'reminder', 'target': 'owner', 'text': 'Call back', 'when': {'kind': 'once', 'at': at}},
+            InvocationOptions(idempotency_key=new_id()))
         self.assertEqual(created.status, 'ok', plain(created.error))
         later = datetime.now(timezone.utc) + timedelta(minutes=10)
-        runtime.reminders.clock = lambda: later
-        with runtime.database.transaction() as uow:
-            self.assertEqual(runtime.reminders.reconcile(uow)['fired'], 1)
+        self.assertEqual(fire_due(runtime, later), 1)
 
     def tables(self):
         with self.runtime.database.read() as uow:
@@ -106,7 +103,7 @@ class DeclaredTablesTests(Reads):
                 seen = self.read_by(lambda: queue(self.runtime, self.owner))
                 self.assertEqual(seen - self.queue_tables, set())
                 self.assertEqual(('management_routing' in seen), present)
-                self.assertTrue({'signoffs', 'reminders', 'agent_viewbox_items', 'owner_conversation_messages', 'native_replies'} <= seen, seen)
+                self.assertTrue({'signoffs', 'reminders', 'owner_conversation_messages', 'native_replies'} <= seen, seen)
 
     def test_the_reply_notifications_read_only_declared_tables(self):
         for present in (False, True):

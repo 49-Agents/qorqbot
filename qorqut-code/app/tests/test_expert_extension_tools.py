@@ -310,7 +310,7 @@ class Authority:
     def policy_basis(self, ctx, uow):
         if identity.class_for(self.paths.expert_agents, ctx.principal_id):
             return AgentConfigResolver.policy_basis(self, ctx, uow)
-        role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "global-worker"
+        role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "session"
         from qorqut_operations.policy import AgentPolicyBasis
         return AgentPolicyBasis(defaults={}, overrides={}, role={"id": role}, revision=1)
 

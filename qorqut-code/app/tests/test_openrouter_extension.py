@@ -181,7 +181,7 @@ class StatusTest(Base):
                                                          project_id=None))
         self.refused("forbidden", self.status, context=NS(principal_kind="agent", principal_id="agent-1", principal=object(),
                                                          project_id="b1"))
-        self.profile.data["role"]["id"] = "global-worker"
+        self.profile.data["role"]["id"] = "session"
         self.refused("forbidden", self.status)
         self.profile.data.update(role={"id": "ordubashy"}, status="archived")
         self.refused("forbidden", self.status)

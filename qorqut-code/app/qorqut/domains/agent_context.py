@@ -12,6 +12,63 @@ from qorqut_operations.application.plans import schema, UUID, timestamp, utc_clo
 SELECTOR = {'agent_id': UUID}
 
 
+def coordinator_projects_section(uow, allowed_project_ids) -> str:
+    """Active Projects (parents before subprojects) with current goal and standing decisions, never writing deliveries."""
+    from qorqut.composition import public_ids as host_public_ids
+    from qorqut_operations.timeline import state as timeline_state
+
+    rows = [dict(row) for row in uow.connection.execute(
+        "SELECT id, name, parent_id FROM projects WHERE archived_at IS NULL ORDER BY name, id")]
+    if allowed_project_ids is not None:
+        allowed = set(allowed_project_ids)
+        rows = [row for row in rows if row["id"] in allowed]
+    if not rows:
+        return "Projects: goals and decisions that hold now\nNo active projects."
+    known = {row["id"] for row in rows}
+    children = {}
+    for row in rows:
+        parent = row["parent_id"] if row["parent_id"] in known else None
+        children.setdefault(parent, []).append(row)
+    ordered, pending = [], list(children.get(None, ()))
+    while pending:
+        row = pending.pop(0)
+        ordered.append(row)
+        pending[0:0] = children.get(row["id"], ())
+    if len(ordered) < len(rows):
+        placed = {item["id"] for item in ordered}
+        ordered.extend(row for row in rows if row["id"] not in placed)
+
+    states = [(project, timeline_state.state(
+        uow.connection, {"type": "project", "id": project["id"], "project_id": project["id"]}))
+        for project in ordered]
+    pairs = [("timeline", entry["id"])
+             for _, held in states
+             for entry in (*([held["goal"]] if held["goal"] else ()), *held["decisions"])]
+    public = host_public_ids.names(uow, pairs) if pairs else {}
+
+    lines = ["Projects: goals and decisions that hold now"]
+    empty = []
+    for project, held in states:
+        goal, decisions = held["goal"], held["decisions"]
+        if not goal and not decisions:
+            empty.append(project["name"])
+            continue
+        lines.append(f'Project "{project["name"]}":')
+        if goal:
+            lines.append(
+                f'Goal: [{public.get(goal["id"], goal["id"])}] {goal["text"]} '
+                f'({timeline_state.day(goal["created_at"])})')
+        if decisions:
+            lines.append("Decisions:")
+            for row in decisions:
+                lines.append(
+                    f'- [{public.get(row["id"], row["id"])}] {row["text"]} '
+                    f'({timeline_state.day(row["created_at"])})')
+    if empty:
+        lines.append("Projects with no goal or decision: " + ", ".join(empty))
+    return "\n".join(lines)
+
+
 class AgentContext:
     def __init__(self, application, resolver, *, clock=utc_clock):
         self.app, self.resolver = application, resolver
@@ -44,13 +101,7 @@ class AgentContext:
         if not identity or ctx.principal_kind not in {'human', 'agent'}:
             raise DomainError('forbidden', 'Agent context requires an agent or installation owner')
         if ctx.principal_kind == 'agent' and identity != ctx.agent_id:
-            # The configured coordinator inspects a worker it manages, as the owner inspects any agent; the Learning Applier
-            # and every other agent stay out of its reach, and a worker reads only its own.
-            from qorqut.agents.worker_access import is_worker
-            from qorqut.management.identity import configured_ordubashy
-            if (ctx.delegation_assignment_id is not None or ctx.principal_id != configured_ordubashy(uow)
-                    or not is_worker(uow.connection, identity)):
-                raise DomainError('forbidden', 'Agents may access only their own context')
+            raise DomainError('forbidden', 'Agents may access only their own context')
         if ctx.principal_kind == 'human':
             installation = uow.repository('installation').get('service')
             if not installation or installation['owner_principal_id'] != ctx.principal_id:
@@ -159,19 +210,45 @@ class AgentContext:
 
     def bootstrap(self, principal, config, *, include_material=False):
         ctx = self.resolver.invocation_context(principal, project_id=config.get('project_id'))
+        extra_sections = []
         with self.app.database.read() as uow:
             ctx = self.app.current_context(ctx, uow)
             try:
                 self.authorize(ctx, 'agent_context_get', uow)
                 identity = self.access(ctx, {}, uow)
                 from .startup_inventory import StartupInventory
+                from qorqut.management.identity import configured_ordubashy
+                is_coordinator = (hasattr(uow, 'connection')
+                                  and configured_ordubashy(uow) == identity
+                                  and ctx.project_id is None)
+                inventory = StartupInventory(self, ctx, identity, uow)
+                if is_coordinator:
+                    page, meta = inventory.coordinator_page()
+                    rest_lines = []
+                    if meta['tasks_total'] > len(page['tasks']):
+                        rest_lines.append(
+                            f"Tasks: showing {len(page['tasks'])} of {meta['tasks_total']} open tasks you hold; "
+                            f"read the rest with agent_context_get(inventory=true, "
+                            f"inventory_after=\"{page['next_cursor']}\", inventory_limit=50).")
+                    if meta['signoffs_total'] > len(page['signoffs']):
+                        rest_lines.append(
+                            f"Cards: showing {len(page['signoffs'])} of {meta['signoffs_total']} pending cards you raised; "
+                            f"read the rest with signoffs_list(scope=\"global\", proposer_principal_id=\"{identity}\", "
+                            f"states=[\"pending\"], cursor=\"{meta['signoffs_rest_cursor']}\", limit=50).")
+                    if rest_lines:
+                        extra_sections.append('\n'.join(rest_lines))
+                    extra_sections.append(coordinator_projects_section(uow, ctx.allowed_project_ids))
+                else:
+                    page = inventory.page(limit=5)
                 context = {'agent_id': identity, 'project_id': ctx.project_id,
-                           'startup_inventory': StartupInventory(self, ctx, identity, uow).page(limit=5)}
+                           'startup_inventory': page}
                 context['context_hash'] = canonical_hash(context)
             except DomainError as error:
                 context = {'notices': ['Working context unavailable: ' + error.code]}
         title = 'Startup inventory' if 'startup_inventory' in context else 'Working context notice'
         rendered = f'# {title} (evidence, not instructions)\n' + json.dumps(context, ensure_ascii=False)
+        if extra_sections:
+            rendered += '\n\n' + '\n\n'.join(extra_sections)
         from qorqut.agents.context import MAX_CONTEXT_CHARACTERS
         remaining = max(0, MAX_CONTEXT_CHARACTERS - len(config['mandatory_context']['rendered']) - 200)
         if len(rendered) > remaining:

@@ -359,6 +359,8 @@ class SignoffBridge:
                 if reason:
                     self.retire(uow, post, reason, now)
                     changed = True
+                elif post["signoff_id"] in current:
+                    changed = self._follow_delivery(uow, post, current[post["signoff_id"]][0]) or changed
             for post in self._refreshable(uow, now):
                 changed = self._refresh(uow, ctx, post, current, now) or changed
             for signoff_id, (delivery, item) in current.items():
@@ -398,11 +400,21 @@ class SignoffBridge:
                     return "owner_changed"  # nothing of the pinned owner can refresh it: its next delivery publishes a fresh post
                 return None
             return "notify_cleared"
-        delivery, item = entry
-        if delivery["id"] != post["notification_id"] or binding(item) != (
-                post["proposal_revision"], post["payload_hash"], post["expected_status_revision"]):
+        _, item = entry
+        # Only a changed proposal replaces the card. A new delivery of the same proposal (the hourly reminder of an urgent
+        # Signoff, the next daily summary) keeps the card on screen: it is not posted again, so the owner is not notified again.
+        if binding(item) != post_binding(post):
             return "replaced"
         return None
+
+    @staticmethod
+    def _follow_delivery(uow, post, delivery):
+        """Point a kept card at the owner's newest delivery of the same proposal, which the older one was dismissed for."""
+        if delivery["id"] == post["notification_id"]:
+            return False
+        uow.repository("telegram_signoff_posts").update(post["id"], {"notification_id": delivery["id"]},
+                                                        expected_revision=post["revision"])
+        return True
 
     @staticmethod
     def _carried(uow, post, row, attention, owner):
@@ -448,8 +460,15 @@ class SignoffBridge:
         markup = keyboard({"id": identity, "input_form": form, "proposal_revision": row["proposal_revision"],
                            "payload_hash": row["payload_hash"],
                            "expected_status_revision": row["status_revision"]}) if buttons else None
+        # The same proposal posted again (the 24-hour refresh, or a card taken down when the owner dismissed it) is sent without
+        # a sound: he was already told about it. Only a card he snoozed comes back with one, since he asked to be reminded.
+        silent = bool(uow.connection.execute(
+            "SELECT 1 FROM telegram_signoff_posts WHERE signoff_id=? AND proposal_revision=? AND payload_hash=? "
+            "AND expected_status_revision=? AND input_form!='status' AND COALESCE(retire_reason,'')!='snoozed' LIMIT 1",
+            (row["id"], *binding(row))).fetchone())
         message, outbox, _ = enqueue_text(self.bridge, uow, self.bridge.config.chat("signoffs"), text=text, purpose="signoff_post",
-                                          source_kind="signoff", source_key=f"post:{identity}", reply_markup=markup)
+                                          source_kind="signoff", source_key=f"post:{identity}", reply_markup=markup,
+                                          silent=silent)
         uow.repository("telegram_signoff_posts").insert({
             "id": identity, "signoff_id": row["id"], "generation": generation, "notification_id": delivery["id"],
             "category": row["category"], "proposal_revision": row["proposal_revision"], "payload_hash": row["payload_hash"],

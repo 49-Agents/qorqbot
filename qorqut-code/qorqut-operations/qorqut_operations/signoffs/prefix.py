@@ -109,8 +109,7 @@ def complete_signoff_id(operation, previous=None, *, timeline_filer=None):
                 if not visible(row, project):
                     continue
                 try:
-                    app.authorize(scoped, descriptor, (), uow, namespace=namespace,
-                                  arguments={**arguments, 'signoff_id': identity} if ctx.delegation_assignment_id else None)
+                    app.authorize(scoped, descriptor, (), uow, namespace=namespace)
                 except DomainError:
                     continue
                 candidates.append((identity, ' '.join(str(row['title'] or 'Untitled').splitlines())))

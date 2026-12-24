@@ -92,15 +92,11 @@ class OrdubashyOwnerParity(unittest.TestCase):
         self.assertNotIn('tags_create', self.defaults)
         allowed = self.decision('tags_create', 'global')
         self.assertEqual((allowed.mode, allowed.provenance), ('allow', 'ordubashy_owner_parity'))
-        for role in ('global-worker', 'learning-applier', None):
+        for role in ('session', 'learning-applier', None):
             self.assertEqual(self.decision('tags_create', 'global', role=role).mode, 'deny')
 
     def test_an_explicit_deny_still_wins(self):
         self.assertEqual(self.decision('tags_create', 'global', overrides={'tags_create': 'deny'}).mode, 'deny')
-
-    def test_routines_need_no_approval(self):
-        for name in ('routines_create', 'routines_update', 'routines_delete', 'routines_resume', 'routines_run'):
-            self.assertEqual(self.decision(name, 'global').mode, 'allow')
 
 
 if __name__ == '__main__':

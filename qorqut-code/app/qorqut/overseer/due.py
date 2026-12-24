@@ -1,4 +1,4 @@
-"""Durable scheduled extraction occurrences on the existing routine scheduler and inbox.
+"""Durable scheduled extraction occurrences on the schedule engine's script kind and the inbox.
 
 The bounded, model-free Global program ``overseer.extraction_due`` only records that its own scheduled job ran: it reads
 no experience, calls no model and starts no workflow. Its declared worker-only output derives one immutable occurrence
@@ -153,7 +153,7 @@ def occurrence_values(runtime, job, arguments, uow, *, job_id=None):
         "program_digest": program.definition["digest"],
         "routine_namespace": "global",
         "routine_id": routine_id,
-        "routine_revision": definition.get("routine_revision") or routine["revision"],
+        "routine_revision": definition.get("routine_revision") or _schedule_revision(uow, routine_id),
         "scheduled_slot": run["slot"],
         "missed_count": evidence["missed"],
         "missed_capped": 1 if evidence["capped"] else 0,
@@ -215,6 +215,12 @@ def _program(uow, runtime):
     return program, None
 
 
+def _schedule_revision(uow, routine_id):
+    """The revision of the routine's schedule: the definition's version the occurrence was made under."""
+    row = uow.connection.execute("SELECT revision FROM schedules WHERE id=?", (routine_id,)).fetchone()
+    return row[0] if row else 1
+
+
 def _routine_authority(runtime, uow, occurrence):
     """Whether this occurrence's recorded routine/program authority still matches, with one bounded reason code."""
     program, reason = _program(uow, runtime)
@@ -228,11 +234,12 @@ def _routine_authority(runtime, uow, occurrence):
     run = uow.connection.execute("SELECT * FROM routine_runs WHERE id=?", (occurrence["routine_run_id"],)).fetchone()
     if run is None or run["namespace"] != "global" or run["routine_id"] != occurrence["routine_id"]:
         return "routine_run_unavailable"
-    routine = uow.connection.execute("SELECT * FROM routines WHERE namespace='global' AND id=?",
+    routine = uow.connection.execute("SELECT r.*, s.status AS schedule_status FROM routines r "
+                                     "JOIN schedules s ON s.id = r.id WHERE r.namespace='global' AND r.id=?",
                                      (occurrence["routine_id"],)).fetchone()
-    if routine is None or json.loads(routine["metadata_json"]).get("retired"):
+    if routine is None or routine["schedule_status"] == "ended" or json.loads(routine["metadata_json"]).get("retired"):
         return "routine_unavailable"
-    if routine["status"] != "active":
+    if routine["schedule_status"] != "active":
         return "routine_inactive"
     if (routine["job_kind"] != PROGRAM or routine["target"] != "root" or routine["scope"] != "global"):
         return "routine_changed"

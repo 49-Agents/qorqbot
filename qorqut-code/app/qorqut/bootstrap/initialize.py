@@ -15,7 +15,7 @@ there is no reset, resume or force option, and nothing is retried.
 
 The instance is then built with the same production primitives the host-foundation checks use: the selected target store with its
 operations history, one human owner and the installation row, the packaged shared instructions, the ``ordubashy``,
-``global-worker``, ``learning-applier`` and ``watcher`` role sources published through the catalog, and only Ordubashy, the
+``session``, ``learning-applier`` and ``watcher`` role sources published through the catalog, and only Ordubashy, the
 Learning Applier and the Watcher registered, with Ordubashy as the management coordinator. No worker, project, conversation,
 routine or provider job is created and no service starts. ``config/`` (0700) receives the selected extension configuration, a
 random owner bootstrap token (its value is written only there, never printed or recorded) and the initialization receipt, each 0600.
@@ -62,13 +62,11 @@ MAX_JSON = 4 * 1024 * 1024
 # InstancePaths component -> (source component name in SOURCE-MANIFEST.json, subdirectory of its destination).
 COMPONENT_SOURCES = {"app": ("qorqut-code", "app"), "operations_engine": ("qorqut-operations", ""),
                      "context_engine": ("qorqut-context", ""), "dashboard": ("dashboard", ""), "roles": ("qorqut-agentic", "src/qorqut_agentic/resources/defaults")}
-# The authored role sources published into the catalog; all but the worker are registered as agents (the Watcher through
+# The authored role sources published into the catalog; sessions are not seeded as agents (the Watcher is created through
 # ``qorqut.watcher.seed.ensure_watcher``, which the offline release adoption step uses too).
-ROLES = ("ordubashy", "global-worker", "learning-applier", "watcher")
-# The plugins Ordubashy holds from the first start: email guidance, and the agent-control tools (status, start, restart, kill, ping,
-# execute_command) that the unreachable-agent alert tells him to use. Only he holds them; the policy refuses them to every other
-# role, and a worker created later receives only what Ordubashy grants it.
-ORDUBASHY_PLUGINS = ("email-management", "agent-terminal-control")
+ROLES = ("ordubashy", "session", "learning-applier", "watcher")
+# The plugins Ordubashy holds from the first start.
+ORDUBASHY_PLUGINS = ("email-management",)
 AGENTS = (("ordubashy", "ordubashy", "Ordubashy", runtime_seed('initial-ordubashy-assignment')),
           ("learning-applier", "learning-applier", "Learning Applier", runtime_seed('initial-learning-assignment')))
 # The shipped profile grants: the Overseer additionally reads its dedicated experience sources, which the ordinary
@@ -264,6 +262,7 @@ def seed_instance(paths: InstancePaths, workspace: Path, selection, owner_name: 
                                                    "created_at": now, "updated_at": now})
         runtime = build_runtime(workspace, paths=paths, database=database, extensions=selection, extension_code=False)
         context, created = owner_context(owner), {}
+        from qorqut.agents.internal_create import ensure_agent
         with runtime.owned_preparation():
             register_context_sources(database, paths)
             pins = {}
@@ -278,13 +277,10 @@ def seed_instance(paths: InstancePaths, workspace: Path, selection, owner_name: 
                 else:
                     plugin_pins.append(pin)
             for role, name, display_name, brief in AGENTS:
-                data = _ok(runtime.application.invoke(context, "agents_create", {
-                    "role": pins[role], "plugins": [{**pin, "config": {}} for pin in plugin_pins] if role == 'ordubashy' else [],
-                    "name": name, "display_name": display_name, "assignment_brief": brief,
-                    "scope": {"kind": "ecosystem",
-                              "global_capabilities": AGENT_CAPABILITIES[role]}},
-                    InvocationOptions(idempotency_key=f"initialize-{role}")), f"Registering {display_name}")
-                created[role] = data["agent_id"]
+                created[role] = ensure_agent(
+                    runtime, name=name, display_name=display_name, role=pins[role], assignment_brief=brief,
+                    plugins=[{**pin, "config": {}} for pin in plugin_pins] if role == 'ordubashy' else [],
+                    scope={"kind": "ecosystem", "global_capabilities": AGENT_CAPABILITIES[role]})
             _ok(runtime.application.invoke(context, "management_coordinator_set", {"coordinator_id": created["ordubashy"]},
                                            InvocationOptions(idempotency_key="initialize-coordinator")), "Selecting the coordinator")
             # The Watcher takes the coordinator's runtime, so it is registered once the coordinator is chosen. An existing

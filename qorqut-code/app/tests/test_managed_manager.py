@@ -353,6 +353,22 @@ class EnsureOpen(ManagerFixture):
         self.assertEqual((opened["state"], opened["session_id"], opened["started"], opened["host_pid"]), ("ready", SESSION, False, 4242))
         self.assertEqual((self.launcher.started, self.prepared), ([], []), "nothing is prepared or spawned for a running host")
 
+    def test_ensure_open_reports_whether_the_session_was_resumed_or_started_fresh(self):
+        fresh = self.manager.ensure_open(PROFILE, 30)
+        self.assertFalse(fresh["resumed"])
+        self.launcher.inspections.pop(AGENT, None)
+        self.resume = SESSION
+        resumed = self.manager.ensure_open(PROFILE, 30)
+        self.assertTrue(resumed["resumed"])
+        self.launcher.inspections.pop(AGENT, None)
+        explicit_new = self.manager.ensure_open(PROFILE, 30, new_conversation=True)
+        self.assertFalse(explicit_new["resumed"])
+        already_ready = verified()
+        already_ready.hello = {"resumed": True}
+        self.launcher.inspections[AGENT] = running(already_ready)
+        reused = self.manager.ensure_open(PROFILE, 5)
+        self.assertEqual((reused["started"], reused["resumed"]), (False, True))
+
     def test_a_missing_host_is_started_from_a_prepared_workspace(self):
         opened = self.manager.ensure_open(PROFILE, 30)
         self.assertTrue(opened["started"])

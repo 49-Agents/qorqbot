@@ -112,7 +112,7 @@ class AttachmentService:
     # ----- reads -----------------------------------------------------------------------------------------------------
 
     def _backend(self):
-        return getattr(getattr(self.runtime, "terminal_control", None), "backend", None)
+        return getattr(self.runtime, "terminal_backend", None)
 
     def _terminals(self) -> bool:
         return mode.is_terminal(getattr(self.runtime, "paths", None))

@@ -23,7 +23,7 @@ Global agents are untouched.
 Archived projects disappear from the active workspace menu, normal project
 discovery, personal project task aggregate and attention overview. Agents
 cannot bootstrap into or invoke project operations on them, and their
-project routines are skipped. They do not surface as active work. Existing conversations may retain references to them;
+project script schedules (routines) are paused with the reason "Its project is archived" and can be resumed if the project comes back. They do not surface as active work. Existing conversations may retain references to them;
 the current agent context explicitly identifies the active directory as authority.
 
 SQLite retains project records and profiles. Folders

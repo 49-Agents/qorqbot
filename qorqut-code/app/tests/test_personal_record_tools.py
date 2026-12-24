@@ -118,7 +118,7 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(self.decide("ordubashy").mode, "allow")
         self.assertEqual(self.decide("ordubashy", edit="deny").mode, "deny")
         self.assertEqual(self.decide("ordubashy", edit="signoff").mode, "deny")
-        self.assertEqual(self.decide("global-worker").mode, "deny")
+        self.assertEqual(self.decide("session").mode, "deny")
         self.assertEqual(self.decide("ordubashy", overrides={"personal_set": "deny"}).mode, "deny")
 
     def test_the_rule_decides_nothing_else(self):
@@ -129,8 +129,8 @@ class AuthorityTests(unittest.TestCase):
         registry, granted = builtin_registry(), {"personal_set": "allow", "context_edit": "allow"}
         decide = lambda name, defaults, role: resolve_operation_policy(      # noqa: E731
             name, defaults, {}, registry, role_id=role, scope="global").mode
-        self.assertEqual(decide("personal_get", {}, "global-worker"), "allow")
-        self.assertEqual(decide("personal_set", granted, "global-worker"), "deny")
+        self.assertEqual(decide("personal_get", {}, "session"), "allow")
+        self.assertEqual(decide("personal_set", granted, "session"), "deny")
         # Ordubashy needs no new grant: its existing context_edit authority is the grant.
         self.assertEqual(decide("personal_set", {"context_edit": "allow"}, "ordubashy"), "allow")
         # It still follows context_edit: a role that denies the edit denies this. A role that does not name the edit holds it
@@ -158,13 +158,13 @@ class BothToolsOnARealInstallationTests(unittest.TestCase):
         self.addCleanup(reader.close)
         coordinator = lambda uow: uow.connection.execute(        # noqa: E731
             "SELECT management_coordinator_id FROM installation WHERE id='service'").fetchone()[0]
-        edits = GraphEdits(runtime.application, GraphEditPorts(self.context), roles={"ordubashy", "global-worker"},
+        edits = GraphEdits(runtime.application, GraphEditPorts(self.context), roles={"ordubashy", "session"},
                            coordinator=coordinator)
         ContextSourceOperations(filing=None, clock=utc_clock, graph_edits=edits,
-                                instruct_roles={"ordubashy", "global-worker"}).register(runtime.application.registry)
+                                instruct_roles={"ordubashy", "session"}).register(runtime.application.registry)
         install_contribution(runtime.application.registry, shared_context_contribution(reader))
         self.lead = replace(runtime.coordinator, role_artifact_ref=role("ordubashy"))
-        self.worker = replace(runtime.worker, role_artifact_ref=role("global-worker"))
+        self.worker = replace(runtime.worker, role_artifact_ref=role("session"))
 
     def call(self, ctx, operation, arguments=None):
         return self.runtime.application.invoke(ctx, operation, arguments or {}, InvocationOptions(idempotency_key=new_id()))

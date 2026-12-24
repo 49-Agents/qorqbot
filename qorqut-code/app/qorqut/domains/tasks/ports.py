@@ -96,16 +96,13 @@ class HostNoteReferences:
 
 
 class HostBoards:
-    """Naming a permanent worker as a Task's Worker is the assignment: the same write lists the Task on that worker's
-    Todo (the board the application installs). An assembly without boards changes nothing."""
+    """The port that lists a Task on the Todo of each Worker it names. No agent keeps a Worker board now, so it changes nothing."""
 
     def __init__(self, application):
         self.application = application
 
     def workers_named(self, ctx, item, task, worker_ids, uow):
-        board = getattr(self.application, "ordubashy_attention", None)
-        if board is not None:
-            board.workers_named(ctx, item, task, worker_ids, uow)
+        return None
 
 
 # A delegated Task in one of these states is a result or a blocker Ordubashy answers for.
@@ -162,25 +159,8 @@ class HostRouting:
             required |= owners
         return required
 
-    @staticmethod
-    def oversight(uow, task, actor_id):
-        """Ordubashy answers for all work, whoever holds it: a Task that names a permanent worker as Worker routes to
-        him once it is done, cancelled or blocked, so a result or a blocker on delegated work cannot pass him by.
-        Progress on open delegated work stays with its followers and the worker's own reports."""
-        if task.get("status") not in OVERSIGHT_STATES:
-            return set()
-        coordinators = ordubashies(uow) - {actor_id}
-        if not coordinators:
-            return set()
-        from qorqut.agents.worker_access import is_worker
-
-        workers = task.get("worker_ids_json") or []
-        if isinstance(workers, str):
-            workers = json.loads(workers)
-        return coordinators if any(is_worker(uow.connection, worker) for worker in workers) else set()
-
     def routes(self, uow, project_id, task, actor_id, change=None):
-        required = self.mandatory(uow, project_id, task, actor_id) | self.oversight(uow, task, actor_id)
+        required = self.mandatory(uow, project_id, task, actor_id)
         if change is not None:
             required |= held_work(uow, task, change, actor_id)
         return required, related_subscribers(uow, project_id, "task", task["id"])

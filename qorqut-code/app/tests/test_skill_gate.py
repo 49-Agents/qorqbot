@@ -119,7 +119,7 @@ class MapTests(unittest.TestCase):
                                         skill("qorqut-described", None, "Read for `browser_turn` in the description."))
         found = policy.skill_gate_map(space.root, "claude-code")
         self.assertEqual(sorted(found), sorted([
-            ("browser_turn", "qorqut-role-browser-control"), ("reminders_*", "qorqut-role-reminders"),
+            ("browser_turn", "qorqut-role-browser-control"), ("schedules_message_*", "qorqut-role-reminders"),
             ("personal_get", "qorqut-role-personal-record"), ("personal_set", "qorqut-role-personal-record")]))
         listed = {name for name, _ in policy.discovery_entries(space.root, "claude-code")}
         self.assertTrue({name for _, name in found} <= listed)
@@ -159,7 +159,7 @@ class GateTests(unittest.TestCase):
         self.assertIn("Read the skill and check the schema before using the tool", rules)
         for name in ("ToolSearch", "Skill"):
             self.assertIsNone(hook.skill_gate(call(name), space.registration, now=1))
-        operation = Q + "reminders_create"
+        operation = Q + "schedules_message_set"
         hook.skill_gate_read({**read("qorqut-role-reminders"), "tool_name": "ToolSearch",
                               "tool_input": {"query": "select:" + operation}}, space.registration)
         self.assertIn("qorqut-role-reminders", reason(hook.skill_gate(call(operation), space.registration, now=2)))
@@ -210,7 +210,7 @@ class GateTests(unittest.TestCase):
     def test_a_prefixed_skill_name_counts_as_read(self):
         space = Workspace(self).install(REMINDERS)
         hook.skill_gate_read(read("project:qorqut-role-reminders"), space.registration)
-        self.assertIsNone(hook.skill_gate(call(Q + "reminders_create"), space.registration, now=1))
+        self.assertIsNone(hook.skill_gate(call(Q + "schedules_message_set"), space.registration, now=1))
 
     def test_a_failed_skill_call_or_another_tool_records_nothing(self):
         space = Workspace(self).install(BROWSER)
@@ -260,13 +260,13 @@ class GateTests(unittest.TestCase):
 
         self.assertIsNone(hook.skill_gate(batch("tasks_list", "inbox_list"), space.registration, now=1))
         self.assertEqual(space.record(), {})
-        text = reason(hook.skill_gate(batch("tasks_list", "reminders_create", "browser_turn"), space.registration, now=1))
-        self.assertIn("`reminders_create` is covered by the skill qorqut-role-reminders,", text)
+        text = reason(hook.skill_gate(batch("tasks_list", "schedules_message_set", "browser_turn"), space.registration, now=1))
+        self.assertIn("`schedules_message_set` is covered by the skill qorqut-role-reminders,", text)
         hook.skill_gate_read(read("qorqut-role-reminders"), space.registration)
-        text = reason(hook.skill_gate(batch("tasks_list", "reminders_create", "browser_turn"), space.registration, now=2))
+        text = reason(hook.skill_gate(batch("tasks_list", "schedules_message_set", "browser_turn"), space.registration, now=2))
         self.assertIn("`browser_turn` is covered by the skill qorqut-role-browser-control,", text)
         hook.skill_gate_read(read("qorqut-role-browser-control"), space.registration)
-        self.assertIsNone(hook.skill_gate(batch("tasks_list", "reminders_create", "browser_turn"), space.registration, now=3))
+        self.assertIsNone(hook.skill_gate(batch("tasks_list", "schedules_message_set", "browser_turn"), space.registration, now=3))
         for malformed in ({}, {"operations": "browser_turn"}, {"operations": [None, {"operation": 5}]}):
             with self.subTest(malformed=malformed):
                 self.assertIsNone(hook.skill_gate({**call(Q + "operations_batch"), "tool_input": malformed},
@@ -392,9 +392,9 @@ class FailOpenTests(unittest.TestCase):
 
     def test_a_skill_folder_change_is_seen_at_the_next_call(self):
         space = Workspace(self).install(BROWSER)
-        self.assertIsNone(hook.skill_gate(call(Q + "reminders_create"), space.registration, now=1))
+        self.assertIsNone(hook.skill_gate(call(Q + "schedules_message_set"), space.registration, now=1))
         space.install(REMINDERS)  # As a bootstrap skill refresh would.
-        self.assertIsNotNone(hook.skill_gate(call(Q + "reminders_create"), space.registration, now=2))
+        self.assertIsNotNone(hook.skill_gate(call(Q + "schedules_message_set"), space.registration, now=2))
 
 
 class StandaloneTests(unittest.TestCase):
@@ -442,13 +442,14 @@ class DefaultSkillTests(unittest.TestCase):
     """Every backticked tool in a default skill's `read_for` names a real Qorqut tool."""
 
     def known_tools(self):
-        from qorqut.agents import terminal_control
         from qorqut.composition import policy as composition
         from qorqut.composition.catalog import builtin_registry
         names = {entry.name for entry in builtin_registry().entries()}
         # Tools installed later by their own contributions, not declared in the built-in catalog.
-        names |= set(terminal_control.TOOLS) | composition.ORDUBASHY_SETTINGS
+        names |= composition.ORDUBASHY_SETTINGS
         names |= composition.EXPERIENCE_WORK | composition.EXPERIENCE_READS
+        names |= composition.SCHEDULES_SIGNOFF | composition.SCHEDULES_DIRECT
+        names |= composition.SESSION_MANAGER_OPERATIONS | {"session_report"}
         return names
 
     def test_every_token_matches_a_real_tool(self):

@@ -1,8 +1,8 @@
 """The operational inbox: the inbox service, event finalization, direct messages, broadcasts and related-work routing.
 
 The host supplies the facts and effects this module does not own: managed workers, private owner channels, integrated
-sources, Focus cards and delegated assignments (``InboxHost``), the routing of the captures it alone understands
-(``EventRouting``), who is directed to the owner, delegated worker bindings, the forwarding of an accepted message to its owner,
+sources and Focus cards (``InboxHost``), the routing of the captures it alone understands
+(``EventRouting``), who is directed to the owner, the forwarding of an accepted message to its owner,
 terminal delivery and input (``MessageHost``), and which agents are active globals (the ``Broadcasts``/``BroadcastDispatch``
 arguments). The selected extensions' source handlers are an explicit argument too. None of them has a default, so a module
 missing its host adapter fails when constructed rather than silently doing nothing. The schema, history and catalog declarations

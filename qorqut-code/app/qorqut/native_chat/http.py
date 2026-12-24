@@ -147,6 +147,11 @@ async def route(runtime, request, principal_id, parts, request_id):
         raise DomainError("not_found", "Chat endpoint is not registered")
     if request.method != "POST":
         raise DomainError("not_found", "Chat endpoint is not registered")
+    if not thread_upload:
+        # A session's conversation is read-only in the dashboard: only its manager talks to it (``sessions_send``).
+        from qorqut.sessions.view import require_not_session
+        if getattr(chat, 'database', None) is not None:
+            await run(partial(require_not_session, chat.database, agent_id))
     if tail == ["attachments"]:
         from .uploads import MAX_BYTES
         # Authorize before reading any bytes; the facade repeats the check at

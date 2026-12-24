@@ -170,10 +170,12 @@ structured outputs, errors, and recorded models; failure notifications use stabl
 run IDs. Stop targets the registered namespace and exact job/project, including
 older jobs whose immutable saved definitions omit presentation scope.
 
-- `routines_list` and `routines_runs`: `{items, next_cursor}`.
-- `routines_get`: `{routine}`; `routines_preview`: `{slots, timezone}`.
-- `routines_costs`: `{usd, runs, routines, projects}` with retained per-run calls.
-- Routine mutations: `{records, job_ids}`; CAS uses `options.expected_revision`.
+- `schedules_list` (kind script): `{schedules, next_cursor}`, each with its `routine` program view; `schedules_history` with
+  `runs: true`: `{runs, next_cursor}`.
+- `schedules_get`: `{schedule, recent_firings}`; `schedules_preview`: `{slots, timezone}`.
+- `schedules_script_costs`: `{usd, runs, routines, projects}` with retained per-run calls.
+- Script schedule mutations (`schedules_script_set`, `schedules_script_stop`, pause, remove, run now): `{schedule, ...}`; CAS uses
+  `expected_revision` (the schedule's revision).
 - `learnings_list`: `{items, counts, next_cursor}`; `learnings_get`: `{item, cores}`.
 - Owner learning review/edit: `{item}`; extraction: `{job_id, state}`.
 - `jobs_get`: `{job}`, selected project by default. Global jobs require explicit

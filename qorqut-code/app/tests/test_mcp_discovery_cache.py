@@ -86,9 +86,6 @@ class DiscoveryCacheTests(unittest.TestCase):
         plain = {'type': 'object', 'properties': {'a': {}}}
         self.assertIs(mcp.without_relay(plain), plain)
 
-    def test_a_delegated_caller_may_not_relay(self):
-        self.assertFalse(self.transport._may_relay(SimpleNamespace(delegation_assignment_id='a-1')))
-
     def test_cache_filters_copies_and_rebuilds(self):
         with patch.object(mcp, 'tool_schema', wraps=mcp.tool_schema) as schema:
             first = self.transport._discover_tools([row()])
@@ -161,7 +158,7 @@ class RegisteredCallerTests(unittest.TestCase):
             return SimpleNamespace(data={'tools': rows})
         caller = mcp.RegisteredAgentCaller(SimpleNamespace(
             resolver=SimpleNamespace(resolve_agent_config=resolve)), None)
-        actor = SimpleNamespace(principal='principal', delegation_assignment_id=None)
+        actor = SimpleNamespace(principal='principal')
         self.assertEqual(caller.inventory(actor), rows)
         self.assertIs(caller.check_batch(actor), actor)
         self.assertEqual(calls, [('principal', False), ('principal', False)])

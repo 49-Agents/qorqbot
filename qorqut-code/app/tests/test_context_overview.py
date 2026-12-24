@@ -179,7 +179,7 @@ class OwnerOnlyTests(unittest.TestCase):
         self.assertNotIn(reading_operations.DESCRIPTIONS["context_overview"], instruction_defaults().values())
         registry = builtin_registry()
         self.assertTrue(registry.metadata("context_overview").owner_only)
-        for agent in ("ordubashy", "global-worker", "learning-applier"):
+        for agent in ("ordubashy", "session", "learning-applier"):
             for scope in ("global", "project"):
                 decision = resolve_operation_policy("context_overview", {}, {}, registry, role_id=agent, scope=scope)
                 self.assertNotEqual(decision.mode, "allow", (agent, scope))
@@ -214,7 +214,7 @@ class ThroughTheApplicationTests(unittest.TestCase):
         self.assertEqual(result.status, "ok", plain(result.error))
         self.assertEqual(plain(result.data), self.reader.overview())
         lead = replace(self.runtime.coordinator, role_artifact_ref=role("ordubashy"))
-        worker = replace(self.runtime.worker, role_artifact_ref=role("global-worker"))
+        worker = replace(self.runtime.worker, role_artifact_ref=role("session"))
         for agent in (lead, worker, replace(worker, source="worker"), replace(worker, source="dashboard")):
             result = self.call(agent)
             self.assertEqual(result.status, "error", agent.source)

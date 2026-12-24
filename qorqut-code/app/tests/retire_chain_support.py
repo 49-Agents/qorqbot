@@ -97,10 +97,13 @@ def without_watcher(export):
     """Make the roles source older than the Watcher role: no role folder and no bundle entry for it."""
     roles = (export / destinations(export)["qorqut-agentic"]
              / "src/qorqut_agentic/resources/defaults/roles/imported-roles")
-    shutil.rmtree(roles / "native" / "roles" / "watcher")
+    # The session role came after the Watcher: a source older than the Watcher has neither.
+    for role in ("watcher", "session"):
+        shutil.rmtree(roles / "native" / "roles" / role)
     bundle = roles / "agentic.yaml"
     data = yaml.safe_load(bundle.read_text())
-    data["entries"] = [entry for entry in data["entries"] if not entry["path"].startswith("native/roles/watcher/")]
+    data["entries"] = [entry for entry in data["entries"]
+                       if not entry["path"].startswith(("native/roles/watcher/", "native/roles/session/"))]
     bundle.write_text(yaml.safe_dump(data, sort_keys=False))
 
 

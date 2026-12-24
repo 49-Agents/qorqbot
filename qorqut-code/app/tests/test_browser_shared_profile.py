@@ -279,7 +279,7 @@ class AuthorizationTest(SharedProfileTest):
                 ("qorqut.management.identity.configured_ordubashy", lambda _uow: ATLAS),
                 ("qorqut.management.identity.is_active_installation_owner", lambda _uow, principal, _kind: principal == "owner"),
                 ("qorqut.agents.global_scope.active_global",
-                 lambda _connection, agent: {"role": {"id": "ordubashy" if agent == ATLAS else "global-worker"}}),
+                 lambda _connection, agent: {"role": {"id": "ordubashy" if agent == ATLAS else "session"}}),
                 ("qorqut.browser.agent_browsers.agent_workspace_of", lambda _paths, agent, *_a: self.workspaces[agent])):
             patcher = mock.patch(target, value)
             patcher.start()

@@ -74,7 +74,6 @@ class Telegram(Extension):
     def install(self, runtime):
         from . import setup as setup_module
         from .bridge import TelegramBridge
-        from .legacy_reminders import legacy_admit
         from .operations import TelegramOperations
         self.runtime = runtime
         # Everything private is in the extension's own folder; the spool, the outbound media and the poller lock stay in
@@ -88,7 +87,6 @@ class Telegram(Extension):
         self.setup_tool = setup_module.SetUpTool(runtime.application, self.setup).register(runtime.registry)
         self.handler = setup_module.Handler(self.setup)
         self.bridge.admit_hooks['reminder_occurrence'] = self.notifications.admit
-        self.bridge.admit_hooks['owner_reminder'] = lambda uow, row: legacy_admit(runtime.reminders.legacy, uow, row)
 
     def services(self):
         if self.setup is None:

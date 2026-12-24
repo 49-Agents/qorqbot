@@ -15,7 +15,6 @@ from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import new_id, plain
 from qorqut_operations.signoffs.sources import source_key
 import test_research_spec_request as research
-from test_task_project_lookup import Delegation
 from test_timeline_delivery import Caller, Headers
 
 ANSWER = 'Private owner decision for this handoff'
@@ -32,7 +31,7 @@ class BriefReaders:
         research.ResearchSpecRequestTests.setUp(self)
         self.project_id = self.project if self.scoped else None
         self.source = {'type': 'task', 'id': 'project-work' if self.scoped else 'work', 'project_id': self.project_id}
-        self.worker = self.agent('global-worker')
+        self.worker = self.agent('session')
         self.brief = self.ok(self.call(self.coordinator, 'brief_submit',
             **self.payload(scope='project' if self.scoped else 'global')))['signoff']
         self.assertEqual(self.brief['review_project_id'], self.project_id)
@@ -61,28 +60,11 @@ class BriefReaders:
     def rotate(self):
         with self.db.transaction() as uow:
             uow.connection.execute("UPDATE agent_profiles SET name='former',workspace='former',"
-                "profile_json=json_set(profile_json,'$.role.id','global-worker') WHERE agent_id=?",
+                "profile_json=json_set(profile_json,'$.role.id','session') WHERE agent_id=?",
                 (self.coordinator.principal_id,))
         successor = self.agent('ordubashy')
         self.configure(successor)
         return successor
-
-    def delegate(self):
-        # A live assignment under the original principal, granted even this exact record.
-        delegation = Delegation(self.coordinator.principal_id, self.project_id,
-            ('signoffs_get', 'signoffs_list', 'signoffs_notes_list', 'signoffs_attention_set', 'signoffs_input_cancel'),
-            (self.source['id'],))
-        delegation.context_scoped_reads = {'signoffs_list'}
-        delegation.selector_kinds = lambda name: {'signoff_id': 'signoffs'}
-        scope = delegation.assignment_row['scope_json']
-        scope['kind'] = 'project' if self.scoped else 'global'
-        scope['record_ids']['signoffs'] = [self.brief['id']]
-        self.app.delegation = delegation
-        with self.db.transaction() as uow:
-            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_insert(profile_json,"
-                "'$.scope.global_capabilities[#]', 'manage_delegated_assignments') WHERE agent_id=?",
-                (self.coordinator.principal_id,))
-        return delegation.context(self.coordinator)
 
     def assert_private(self, result, *extra):
         for marker in (self.brief['id'], self.brief['title'], self.payload()['title'], self.payload()['owner_ask'],
@@ -102,13 +84,8 @@ class BriefReaders:
             'prefix': self.call(actor, 'signoffs_get', signoff_id=identity[:8]),
             'inferred': self.app.invoke(actor, 'signoffs_get', self.target),
         }
-        if actor.delegation_assignment_id:
-            # A missing record in a delegation with no explicit scope keeps the usual scope refusal.
-            inferred = queries.pop('inferred')
-            self.assert_private(inferred.to_dict())
-            self.assertEqual(inferred.error['code'], 'scope_required')
         lists = [self.call(actor, 'signoffs_list', responded=True, updated_after=0)]
-        if self.scoped and not actor.delegation_assignment_id:
+        if self.scoped:
             lists.append(self.app.invoke(actor, 'signoffs_list', {'scope': 'global'}))
         for name, result in queries.items():
             with self.subTest(read=name):
@@ -134,7 +111,7 @@ class BriefReaders:
         submission = self.answer(self.brief)
         self.reads(self.ctx, submission, True)
         self.reads(self.coordinator, submission, True)
-        for name, actor in [('worker', self.worker), ('delegate', self.delegate())]:
+        for name, actor in [('worker', self.worker)]:
             with self.subTest(actor=name):
                 self.reads(actor, submission, False)
         self.configure(None)
@@ -180,11 +157,7 @@ class BriefReaders:
         self.configure(None)
         self.refused(claim(), submission)
 
-    def test_pending_brief_is_not_mutable_by_a_successor_or_delegate(self):
-        delegate = self.delegate()
-        for name, args in [('signoffs_attention_set', {'attention': {'notify': False}}), ('signoffs_input_cancel', {})]:
-            with self.subTest(agent='delegate', operation=name):
-                self.refused(self.call(delegate, name, **self.target, **args))
+    def test_pending_brief_is_not_mutable_by_a_successor(self):
         successor = self.rotate()
         for actor in (self.coordinator, successor):
             for name, args in [('signoffs_attention_set', {'attention': {'notify': False}}), ('signoffs_input_cancel', {})]:
@@ -349,7 +322,7 @@ class OwnerBriefSubmittedVisibilityTests(unittest.TestCase):
         self.card = self.ok(self.submit())["signoff"]
 
     def test_owner_and_coordinator_only(self):
-        for caller in (self.ctx, self.coordinator, self.agent("global-worker")):
+        for caller in (self.ctx, self.coordinator, self.agent("session")):
             with self.subTest(caller=caller.principal_id):
                 allowed = caller in (self.ctx, self.coordinator)
                 detail = self.app.invoke(caller, "signoffs_get", {"scope": "global", "signoff_id": self.card["id"]})
@@ -359,9 +332,3 @@ class OwnerBriefSubmittedVisibilityTests(unittest.TestCase):
                     self.assertEqual(detail.error["code"], "not_found")
                 listing = self.ok(self.app.invoke(caller, "signoffs_list", {"scope": "global"}))
                 self.assertEqual(self.card["id"] in {row["id"] for row in listing["items"]}, allowed)
-
-    def test_delegated_coordinator_is_not_a_brief_reader(self):
-        delegated = replace(self.coordinator, delegation_assignment_id=new_id(),
-                            delegation_binding_id=new_id(), delegation_generation=1)
-        with self.db.read() as uow:
-            self.assertFalse(self.signoffs._brief_readable(delegated, uow))

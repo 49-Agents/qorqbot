@@ -42,7 +42,7 @@ class HeldPolicy(Policy):
 
     def resolve(self, ctx, descriptor, targets, uow):
         if descriptor.name in EXTENSION_DOWNLOADS:
-            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "global-worker"
+            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "session"
             mode = resolve_operation_policy(descriptor.name, {}, {}, self.runtime.application.registry, role_id=role,
                                             scope="global").mode
             return PolicyDecision(mode, "test", {"global_capability": descriptor.global_capability})
@@ -137,7 +137,7 @@ class PolicyTest(ToolsCase):
                                                       scope="global").mode, "signoff")
             self.assertEqual(resolve_operation_policy(name, {}, {name: "deny"}, rules, role_id="ordubashy",
                                                       scope="global").mode, "deny")
-            for role in ("global-worker", "learning-applier", "project-worker"):
+            for role in ("session", "learning-applier", "project-worker"):
                 self.assertEqual(resolve_operation_policy(name, {name: "allow"}, {}, rules, role_id=role,
                                                           scope="global").mode, "deny", role)
 
@@ -158,7 +158,7 @@ class ExtensionToolsTableTest(ToolsCase):
         rules = self.rt.application.registry
         register_step_three(rules, self.found)
         for name, modes in self.TABLE.items():
-            for role, mode in zip(("ordubashy", "learning-applier", "global-worker"), modes):
+            for role, mode in zip(("ordubashy", "learning-applier", "session"), modes):
                 for overrides in ({}, {name: "allow"}):
                     with self.subTest(name=name, role=role, overrides=overrides):
                         self.assertEqual(resolve_operation_policy(name, {}, overrides, rules, role_id=role,

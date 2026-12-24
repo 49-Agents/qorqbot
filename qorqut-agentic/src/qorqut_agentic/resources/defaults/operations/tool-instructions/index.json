@@ -42,11 +42,6 @@
       "line": 190
     },
     {
-      "id": "operations-establish-a-supported-global-agent-with-ecosystem-scope",
-      "source": "qorqut-code/app/qorqut/agents/operations.py",
-      "line": 207
-    },
-    {
       "id": "integration-inspect-a-scoped-background-job-the-initiating-agent",
       "source": "qorqut-code/app/qorqut/background/integration.py",
       "line": 119
@@ -377,11 +372,6 @@
       "line": 35
     },
     {
-      "id": "viewbox-show-the-owner-a-link-beside-this-session",
-      "source": "qorqut-code/app/qorqut/domains/viewbox.py",
-      "line": 197
-    },
-    {
       "id": "agent-context-pass-next-cursor-exactly-new-cursors-are",
       "source": "qorqut-code/app/qorqut/domains/agent_context.py",
       "line": 24
@@ -525,51 +515,6 @@
       "id": "owner-bootstrap-orientation-for-an-owner-directed-code-session",
       "source": "qorqut-code/app/qorqut/owner_bootstrap.py",
       "line": 72
-    },
-    {
-      "id": "legacy-when-to-remind-the-owner-include-a-timezone",
-      "source": "qorqut-code/app/qorqut/reminders/legacy.py",
-      "line": 35
-    },
-    {
-      "id": "legacy-short-alias-for-the-owner-s-own-one",
-      "source": "qorqut-code/app/qorqut/reminders/legacy.py",
-      "line": 41
-    },
-    {
-      "id": "legacy-owner-and-configured-ordubashy-read-of-the-owner",
-      "source": "qorqut-code/app/qorqut/reminders/legacy.py",
-      "line": 53
-    },
-    {
-      "id": "service-one-concise-sentence-the-recipient-will-read-when",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 48
-    },
-    {
-      "id": "service-a-time-with-its-timezone-offset-for-example",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 49
-    },
-    {
-      "id": "service-five-field-cron-minute-hour-day-of-month",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 51
-    },
-    {
-      "id": "service-iana-timezone-name-for-example-america-new-york",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 53
-    },
-    {
-      "id": "service-read-one-reminder-you-may-see-its-state",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 117
-    },
-    {
-      "id": "service-list-your-reminders-scheduled-and-due-by-default",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 122
     },
     {
       "id": "environment-retrieve-one-settings-value-by-key-including-private",
@@ -1270,31 +1215,6 @@
       "id": "focus-ask-the-owner-for-browser-input-on-the",
       "source": "qorqut-code/app/qorqut/inbox/focus.py",
       "line": 42
-    },
-    {
-      "id": "service-create-a-reminder-for-yourself-the-owner-and",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 98
-    },
-    {
-      "id": "service-change-a-reminder-using-its-current-revision-a",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 103
-    },
-    {
-      "id": "service-defer-a-scheduled-or-due-reminder-to-a",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 106
-    },
-    {
-      "id": "service-clear-the-current-due-occurrence-using-its-occurrence",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 109
-    },
-    {
-      "id": "service-stop-the-whole-reminder-or-series-and-discard",
-      "source": "qorqut-code/app/qorqut/reminders/service.py",
-      "line": 112
     },
     {
       "id": "init-present-a-permitted-workspace-to-its-renderer-with",

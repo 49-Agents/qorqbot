@@ -13,7 +13,7 @@ from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, InvocationOptions, plain
 from qorqut_operations.records.references import KINDS, Kind, Ref, References
 
-from test_task_project_lookup import Delegation, Harness, STAMP
+from test_task_project_lookup import Harness, STAMP
 
 REFERENCE = {'type': 'object'}
 SHAPES = References(
@@ -144,19 +144,11 @@ class ReferenceCompletionTests(Harness):
                          {'type': 'task', 'id': self.in_gamma})
         self.assertEqual(self.sent({'source': {'type': 'task', 'id': self.in_alpha}})['source']['project_id'], self.alpha)
 
-    def test_an_owner_session_and_a_delegated_worker_are_completed_only_with_their_bound_project(self):
+    def test_an_owner_session_is_completed_only_with_its_bound_project(self):
         session = replace(self.owner_ctx, source='mcp', project_id=self.alpha, owner_session_project_id=self.alpha)
-        delegation = Delegation(self.agent, self.alpha, ('tasks_get',), (self.in_alpha, self.in_beta))
-        self.app.delegation = delegation
-        # A worker that selected nothing is still tied to its assignment's project.
-        for label, bound in (('owner session', session), ('delegated worker', delegation.context(self.agent_ctx))):
-            for identity, expected in ((self.in_alpha, self.alpha), (self.in_beta, None)):
-                with self.subTest(caller=label, task=identity):
-                    self.assertEqual(self.complete({'item': {'type': 'task', 'id': identity}}, ctx=bound)['item']['project_id'],
-                                     expected)
-        self.app.delegation = None
-        unbound = self.complete({'item': {'type': 'task', 'id': self.in_alpha}}, ctx=delegation.context(self.agent_ctx))
-        self.assertIsNone(unbound['item']['project_id'])
+        for identity, expected in ((self.in_alpha, self.alpha), (self.in_beta, None)):
+            with self.subTest(task=identity):
+                self.assertEqual(self.complete({'item': {'type': 'task', 'id': identity}}, ctx=session)['item']['project_id'], expected)
 
     # -- the call is the explicit one --------------------------------------------------------------------------------
 
@@ -188,7 +180,7 @@ class ReferenceCompletionTests(Harness):
 class RecordKindTests(Harness):
     """Every kind of record whose id names it in the whole store is completed the same way, each by its own read rule."""
 
-    READS = ('actions_get', 'routines_get', 'context_items_get', 'context_get', 'notes_get')
+    READS = ('actions_get', 'schedules_get', 'context_items_get', 'context_get', 'notes_get')
 
     def setUp(self):
         super().setUp()
@@ -231,10 +223,10 @@ class RecordKindTests(Harness):
 
     def test_a_routine_and_an_entity_are_completed(self):
         routine, entity = str(uuid4()), str(uuid4())
-        self.insert('INSERT INTO routines(namespace,project_id,id,name,scope,target,schedule,timezone,status,job_kind,'
-                    'arguments_json,timeout_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                    self.beta, self.beta, routine, 'Weekly', 'project', 'agent', '0 9 * * 1', 'UTC', 'active', 'prompt', '{}',
-                    60, STAMP, STAMP)
+        self.insert('INSERT INTO routines(namespace,project_id,id,name,scope,target,job_kind,'
+                    'arguments_json,timeout_seconds,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                    self.beta, self.beta, routine, 'Weekly', 'project', 'agent', 'prompt', '{}',
+                    60, STAMP)
         self.insert('INSERT INTO context_entities(project_id,id,label,created_at,updated_at) VALUES(?,?,?,?,?)',
                     self.beta, entity, 'Acme', STAMP, STAMP)
         self.assertEqual((self.project_of('routine', routine), self.project_of('entity', entity)), (self.beta, self.beta))

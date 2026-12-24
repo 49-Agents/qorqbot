@@ -105,7 +105,7 @@ class Folder(Case):
         self.assertEqual(manifest.requires_qorqbot, contract.load_manifest(FOLDER.parent / "treg").requires_qorqbot)
         self.assertEqual(manifest.factory, "qorqut_google.extension:create")
         self.assertEqual((manifest.setup_kind, manifest.setup_sign_in, manifest.setup_fields), ("sign-in", False, ()))
-        self.assertEqual((manifest.agents_allowed, manifest.agents_on_after_setup), (("ordubashy", "global-worker"), ("ordubashy", "global-worker")))
+        self.assertEqual((manifest.agents_allowed, manifest.agents_on_after_setup), (("ordubashy", "session"), ("ordubashy",)))
         self.assertTrue((FOLDER / "plugin" / manifest.setup_guide).is_file())
         for name in ("README.md", "LICENSE", "RELEASE-LICENSES.json", "docs/CALENDAR.md", "code/pyproject.toml",
                      "plugin/skills/google/SKILL.md", "code/qorqut_google/extension.py", "code/qorqut_google/assets/gmail.js"):
@@ -244,7 +244,7 @@ class FreshTest(GoogleCase):
         self.assertNotIn("sign_in", card["setup"])
         guide = (FOLDER / "plugin" / "instructions" / "setup.md").read_text()
         self.assertEqual(card["setup"]["guide_intro"], " ".join(guide.strip().split("\n\n")[0].split()))
-        self.assertEqual({row["role"]: row["on"] for row in card["agents"]}, {"ordubashy": True, "global-worker": True})
+        self.assertEqual({row["role"]: row["on"] for row in card["agents"]}, {"ordubashy": True, "session": False})
 
     def test_nothing_of_google_counts_while_it_is_not_set_up(self):
         self.assertEqual(self.selection.mail_accounts(), ())
@@ -275,7 +275,7 @@ class ConnectedTest(GoogleCase):
         self.assertEqual(self.files(), ["connection.json"])
         self.assertEqual((self.engine.put, self.engine.deleted, self.google.seen), ([], [], []))
         self.assertTrue(self.found.is_on("google", self.base.coordinator.principal_id))
-        self.assertTrue(self.found.is_on("google", self.base.worker.principal_id))      # every worker, by the manifest's default
+        self.assertFalse(self.found.is_on("google", self.base.worker.principal_id))     # a session gets it only through a switch written at its start
 
     def test_the_mail_account_and_the_calendar_provider_count_while_ready(self):
         [account] = self.selection.mail_accounts()
@@ -405,7 +405,7 @@ class GatedPolicy(HeldPolicy):
 
     def resolve(self, ctx, descriptor, targets, uow):
         if ctx.principal_kind == "agent":
-            role = "ordubashy" if ctx.principal_id == self.case.base.coordinator.principal_id else "global-worker"
+            role = "ordubashy" if ctx.principal_id == self.case.base.coordinator.principal_id else "session"
             if not AgentConfigResolver.operation_available(NS(extensions=self.case.found), ctx, NS(role={"id": role}), descriptor, uow):
                 from qorqut_operations.contracts import PolicyDecision
                 return PolicyDecision("deny", "not_in_effect")
@@ -466,9 +466,9 @@ class SetUpToolsTest(GoogleCase):
                 self.assertEqual({self.gate(name) for name in self.GMAIL}, {status == "ready"})
 
     def test_a_role_the_manifest_allows_has_them_and_one_it_does_not_has_not(self):
-        self.assertTrue(self.gate("google_setup", agent=self.worker, role="global-worker", context=self.base.worker))
+        self.assertTrue(self.gate("google_setup", agent=self.worker, role="session", context=self.base.worker))
         self.assertFalse(self.gate("google_setup", agent=self.worker, role="learning-applier", context=self.base.worker))
-        self.assertFalse(self.gate("google_gmail_send", agent=self.worker, role="global-worker", context=self.base.worker))
+        self.assertFalse(self.gate("google_gmail_send", agent=self.worker, role="session", context=self.base.worker))
 
     def test_an_agent_switched_off_for_google_gets_neither_the_set_up_tools_nor_the_gmail_tools(self):
         for status in ("not_set_up", "ready"):
@@ -778,7 +778,7 @@ class SwitchesTest(GoogleCase):
                                    " WHERE agent_id=?", (self.coordinator,))
         self.mark()
         self.assertEqual(self.apply(), [])                                # no switch is recorded for anyone
-        self.assertTrue(self.found.is_on("google", self.worker))          # the worker is on by the manifest's default alone
+        self.assertFalse(self.found.is_on("google", self.worker))         # a session is on only by a switch, never by default
         self.assertEqual(self.files(), ["connection.json"])
 
     def test_without_the_marker_nothing_is_switched(self):

@@ -15,7 +15,7 @@ import uuid
 
 from qorqut_operations.contracts import DomainError
 from qorqut.agents.global_scope import active_global
-from qorqut.agents.roles import ORDUBASHY_ROLE, GLOBAL_WORKER_ROLE
+from qorqut.agents.roles import ORDUBASHY_ROLE, SESSION_ROLE
 from qorqut.management.identity import installation_owner
 from . import managed_chrome
 
@@ -85,7 +85,7 @@ def targets(runtime):
         result = []
         for row in rows:
             data = active_global(uow.connection, row["agent_id"])
-            if data and data["role"]["id"] in {ORDUBASHY_ROLE, GLOBAL_WORKER_ROLE}:
+            if data and data["role"]["id"] in {ORDUBASHY_ROLE, SESSION_ROLE}:
                 result.append({"agent_id": row["agent_id"], "name": row["display_name"],
                                "role": data["role"]["id"]})
     return owner, sorted(result, key=lambda item: (item["role"] != ORDUBASHY_ROLE, item["name"]))

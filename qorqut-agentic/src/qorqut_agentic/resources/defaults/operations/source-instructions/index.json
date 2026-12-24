@@ -204,7 +204,8 @@
     },
     {
       "source": "host",
-      "path": "app/qorqut/agentic/assets/viewbox-guidance.md"
+      "path": "app/qorqut/agentic/assets/viewbox-guidance.md",
+      "retired": true
     },
     {
       "source": "host",
@@ -238,23 +239,28 @@
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/config.schema.json"
+      "path": "app/plugins/agent-terminal-control/config.schema.json",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/plugin.yaml"
+      "path": "app/plugins/agent-terminal-control/plugin.yaml",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/rules.yaml"
+      "path": "app/plugins/agent-terminal-control/rules.yaml",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/skills/agent-terminal-control/SKILL.md"
+      "path": "app/plugins/agent-terminal-control/skills/agent-terminal-control/SKILL.md",
+      "retired": true
     },
     {
       "source": "host",
-      "path": "app/plugins/agent-terminal-control/tools.yaml"
+      "path": "app/plugins/agent-terminal-control/tools.yaml",
+      "retired": true
     },
     {
       "source": "host",

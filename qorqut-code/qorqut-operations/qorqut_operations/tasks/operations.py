@@ -52,14 +52,13 @@ from qorqut_operations.tasks.relocation import TaskRelocation, moved_location
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_operations.tasks.schema import CLOSED_STATES, PAUSED_STATES, STATES
 from qorqut_operations.tasks.snooze import reconcile_snoozes
-from qorqut_operations.tasks.types import (KIND_SCHEMA, NEXT_STEP_SCHEMA, PLAN_SCHEMA, POSITION_SCHEMA, PROFILE_SCHEMA, STATE_SCHEMA,
-                                           RECORD_TYPE_SCHEMA, STATUS_LINE_SCHEMA, TEMPLATE_SCHEMA, TYPES, apply_attributes, attributes,
-                                           queue_rank)
+from qorqut_operations.tasks.types import (KIND_SCHEMA, NEXT_STEP_SCHEMA, PROFILE_SCHEMA, STATE_SCHEMA,
+                                           RECORD_TYPE_SCHEMA, STATUS_LINE_SCHEMA, TYPES, apply_attributes, attributes)
 from qorqut_operations.team_channel import reject_owner_team_write
 
 TASK_READS = ("tasks_list", "tasks_get", "tasks_thread_get", "tasks_notes_list", "tasks_config_get", "assignees_list", "workers_list", "tasks_overview",
               "tasks_records_list", "tasks_associated_records")
-TASK_MUTATIONS = ("tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_delegate",
+TASK_MUTATIONS = ("tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete",
                   "tasks_config_update")
 TASK_FOLLOW = "tasks_follow"
 TASK_ENTRIES = (
@@ -120,19 +119,6 @@ class TaskOperations:
         # records that point at a Task (board entries, Focus cards, reminders) in step with it. A Task closed along with
         # its parent (``children: close``) is passed with ``carried=True``: it was not the write the caller made.
         self.on_change = None
-        # ``plan_steps(ctx, task, uow)``: the host's reading of where a Task's plan stands, one entry per step with its
-        # state, for ``tasks_get``. Without it a Task shows only the plan it was handed over with.
-        self.plan_steps = None
-        # ``plan_template(ref)``: the host's reading of a saved plan as its ordered step instructions, for a hand-over
-        # that names a template instead of writing the steps.
-        self.plan_template = None
-        # ``plan_guard(ctx, task, uow)``: the host's refusal of a caller who may not replace or remove the plan ``task``
-        # holds now. It is asked in every Task write that would change the stored plan, whatever operation carries it.
-        self.plan_guard = None
-        # ``plan_check(ctx, task, uow)``: the host's refusal of a plan that names entries of the instruction store it
-        # cannot resolve. ``task`` is the Task as this write leaves it. It is asked when a write sets a plan, in the stage
-        # that only reads, so the host may take the instruction store's lock; the plan was already checked for its shape.
-        self.plan_check = None
         # ``record_types``: the host's provider of the record types extensions add (see ``record_types``), asked at each
         # operation: ``active(uow)`` for what writes are judged against, ``for_caller(ctx, uow)`` for what
         # ``tasks_config_get`` lists. Without the host there are none.
@@ -189,6 +175,8 @@ class TaskOperations:
             "tasks_get": {"task_id": IDENTITY, "related_cursor": PAGE["cursor"],
                           "notes_limit": {"type": "integer", "minimum": 0, "maximum": 10, "default": 7,
                                           "description": instruction_text('operations-comments-per-page-newest-first-0-omits-them')},
+                          "include_settled_outcomes": {"type": "boolean", "default": False,
+                                                       "description": "true also lists outcome checks already satisfied or waived"},
                           "notes_cursor": PAGE["cursor"], "audience": AUDIENCE,
                           "include": {"type": "array", "uniqueItems": True, "maxItems": 2, "items": {"enum": ["actions", "signoffs"]},
                                       "description": instruction_text('operations-also-return-the-first-page-of-the-associated')}},
@@ -223,9 +211,6 @@ class TaskOperations:
             "tasks_comment": ({"task_id": IDENTITY, "text": BODY, **comment}, ("task_id", "text")),
             "tasks_complete": ({"task_id": IDENTITY, "status": {"enum": list(CLOSED_STATES)}, "note": TEXT, **comment,
                                 "children": lifecycle.CHILDREN, "result": lifecycle.RESULT}, ("task_id",)),
-            "tasks_delegate": ({"task_id": IDENTITY, "worker_id": UUID, "brief": TEXT, "note_refs": refs,
-                                "plan": PLAN_SCHEMA, "template": TEMPLATE_SCHEMA,
-                                "position": POSITION_SCHEMA}, ("task_id", "worker_id")),
             "tasks_config_update": ({"config": {"type": "object"}}, ("config",)),
         }
         for name, (properties, required) in mutations.items():
@@ -233,8 +218,6 @@ class TaskOperations:
             if name in {"tasks_create", "tasks_update"}:
                 options = {**common, "description": common["description"] +
                            instruction_text('operations-tags-are-ordinary-labels-that-group-work-they')}
-            if name == "tasks_delegate":
-                options = {**common, "description": lifecycle.DELEGATE}
             if name == "tasks_create":
                 options = {**options, "locate_scope": self.locate_parent}
             if "task_id" in properties:
@@ -443,8 +426,6 @@ class TaskOperations:
             task = self.require(ctx, uow, arguments["task_id"])
             detail = self.detail(ctx, task, uow, configuration["fields"], now, notes_page=arguments)
             detail.update(links.read(self, ctx, task, uow, arguments.get("related_cursor")))
-            if detail.get("plan") and self.plan_steps is not None:
-                detail["plan_steps"] = self.plan_steps(ctx, task, uow)
             if arguments.get("include"):
                 detail["associated"] = self.included(ctx, task, arguments, uow)
             return {"task": detail}
@@ -620,26 +601,6 @@ class TaskOperations:
             if arguments.get("result") is not None:
                 # The outcome is recorded once: it is the Task's status line.
                 edits["status_line"] = arguments["result"]
-        if operation == "tasks_delegate":
-            if before["status"] in CLOSED_STATES:
-                raise DomainError("validation_error", "This Task is closed; reopen it before delegating it")
-            # One recorded worker: the agent doing the work. The brief is the Task's own comment, so the hand-over and the
-            # work it describes are one record.
-            edits["worker_ids"] = [arguments["worker_id"]]
-            if "template" in arguments:
-                if "plan" in arguments:
-                    raise DomainError("validation_error", "Give a plan or a template, not both")
-                if self.plan_template is None:
-                    raise DomainError("operation_unavailable", "Plan templates are unavailable")
-                # The steps are copied now: the Task keeps the plan it was handed over with.
-                edits["plan"], edits["plan_template"] = self.plan_template(arguments["template"]), arguments["template"]
-            elif "plan" in arguments:
-                edits["plan"], edits["plan_template"] = arguments["plan"], None
-            # A new worker's queue takes the Task at the end unless told otherwise; handing it again to the same
-            # worker keeps its place unless a position is named.
-            if ("position" in arguments or events.workers({"row": before}) != [arguments["worker_id"]]
-                    or attributes(before)["queue_rank"] is None):
-                edits["queue_rank"] = queue_rank(arguments.get("position", "last"), builder.at)
         current = dict(before) if before else {
             "id": identity, "title": arguments["title"], "status": DEFAULT_STATE, "due": None, "fields_json": {}, "archived": False,
             "created_by": ctx.principal_id, "created_at": builder.at, "updated_at": builder.at, "kind": "ordinary", "parent_id": None,
@@ -673,14 +634,16 @@ class TaskOperations:
         record_type_edits(edits, before, types)
         states, states_row = customers.read(uow, ctx.project_id) if "customer_state" in edits else ([], None)
         apply_attributes(current, edits, states)
-        if before and self.plan_guard is not None and attributes(current)["plan"] != attributes(before)["plan"]:
-            self.plan_guard(ctx, before, uow)
-        if self.plan_check is not None and attributes(current)["plan"] and attributes(current)["plan"] != attributes(before or {})["plan"]:
-            self.plan_check(ctx, current, uow)
         if link_edit is not None:
             links.edit(self, ctx, current, identity, link_edit, uow, builder)
         for key, value in edits.items():
             current["fields_json" if key == "fields" else key] = value
+        # A session never closes a Task (it reports to its manager, who does): not on creation, not by an update.
+        if (current["status"] in CLOSED_STATES and (before is None or before["status"] not in CLOSED_STATES)
+                and ctx.principal_kind == "agent" and uow.connection.execute(
+                    "SELECT 1 FROM agent_profiles WHERE agent_id=? AND json_extract(profile_json,'$.role.id')='session'",
+                    (ctx.principal_id,)).fetchone()):
+            raise DomainError("forbidden", "Only the manager closes a Task; report to him with session_report")
         if current["status"] == "done" and (before is None or before["status"] != "done"):
             current["latest_completed_at"] = builder.at
         validate_task(current, fields, before, types=types)
@@ -767,14 +730,13 @@ class TaskOperations:
     def plan_comment(self, ctx, uow, builder, operation, arguments, identity, *, team_note=True):
         """The one discussion write of an operation: its comment, summary and typed references, with attribution."""
         plan_comment(ctx, uow, builder, ThreadItem(ctx.project_id, "task", identity),
-                     note=arguments.get({"tasks_comment": "text", "tasks_delegate": "brief"}.get(operation, "note"))
+                     note=arguments.get("text" if operation == "tasks_comment" else "note")
                      or (arguments.get("result") if operation == "tasks_complete" else None),
                      summary=arguments.get("summary"), refs=arguments.get("note_refs", []), relay=arguments.get("relay"),
                      resolve=lambda refs: self.note_refs(ctx, refs, uow, builder),
                      guard=(lambda: reject_owner_team_write(ctx, uow, operation)) if team_note else None,
                      operation_name="tasks_comment" if operation != "tasks_comment" else None,
-                     # A delegation brief is for the worker. What closes the work is its outcome, which the owner reads.
-                     for_owner=False if operation == "tasks_delegate" else arguments.get("for_owner"),
+                     for_owner=arguments.get("for_owner"),
                      outcome=operation == "tasks_complete")
 
     def validate_prepared(self, ctx, plan, uow):
@@ -801,8 +763,6 @@ class TaskOperations:
         proposed = {**current, **plain(task_change.values)} if task_change else current
         validate_task(proposed, fields, current, types=self.record_types.active(uow))
         worker_changes = plan.arguments.get("worker_ids") if plan.operation_name == "tasks_create" else plan.arguments.get("changes", {}).get("worker_ids")
-        if plan.operation_name == "tasks_delegate":
-            worker_changes = [plan.arguments["worker_id"]]
         if worker_changes is not None:
             for worker_id in worker_changes:
                 self.assignee(ctx, worker_id, uow, worker=True)
@@ -867,7 +827,7 @@ class TaskOperations:
             # A new Task's id is its public id: the registry row is written in the transaction that created the Task.
             register_public_id(uow.connection, identity)
         after = events.state(uow, ctx.project_id, identity)
-        event_id = self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages], emit=announce)
+        self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages], emit=announce)
         for child_id, earlier in carried.items():
             later = events.state(uow, ctx.project_id, child_id)
             events.record_change(uow, ctx.project_id, earlier, later, ctx.principal_id)
@@ -876,15 +836,7 @@ class TaskOperations:
         if plan.operation_name == "tasks_update" and "evidence" in plan.arguments:
             # After the changes and in their transaction: a refused change raised above, so nothing was saved.
             return progress.record(self, ctx, identity, plain(plan.arguments["evidence"]), uow)
-        result = self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})}, uow)
-        if plan.operation_name == "tasks_delegate":
-            worker_id = plan.arguments["worker_id"]
-            result["handoff"] = {"worker_id": worker_id, "state": "recorded"}
-            if event_id is not None and uow.connection.execute(
-                    "SELECT 1 FROM inbox_deliveries WHERE event_id=? AND agent_id=? AND required=1",
-                    (event_id, worker_id)).fetchone():
-                result["handoff"].update(state="queued", inbox_event_id=event_id)
-        return result
+        return self.read("tasks_get", ctx, {"task_id": identity, **({"scope": "global"} if ctx.project_id is None else {})}, uow)
 
     def announce(self, ctx, uow, plan, before, after, comments, *, emit=True, outcome_notice=None):
         """Follows, the thread's system entry and the one event of an operation, derived from the committed difference."""
@@ -911,9 +863,6 @@ class TaskOperations:
         event_id = None
         if kinds and emit:
             targets = events.assignment_targets(uow, before, after)
-            if plan.operation_name == "tasks_delegate":
-                # A revised hand-off to the same worker is still required inbox work.
-                targets.add(plan.arguments["worker_id"])
             event_id = events.announce(uow, self.ports.routing, ctx.project_id, row, ctx.principal_id, kinds,
                                        responsibility=bool({"created", "updated", "assignment_changed"} & set(kinds)),
                                        targets=targets | (outcome_notice['targets'] if outcome_notice else set()),

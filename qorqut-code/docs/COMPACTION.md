@@ -24,16 +24,18 @@ Paths are relative to `qorqut-code/app/qorqut/` unless they say otherwise.
 | The owner's messages | Quoted in their exact words from the records, each with a status the agent gave it. An agent gets the messages the owner sent to it; Ordubashy also gets the private owner threads. |
 | Where the agent stopped | Two or three lines the agent writes, plus the last messages word for word. |
 | Who holds which work | Ordubashy only: one paragraph he writes, plus the open Tasks each worker holds, from the records. |
-| The startup briefing (startup inventory, team current work, management intake) | Carried in the opening, composed when the opening is composed, in its own `<qorqut-startup-briefing>` block after the `<qorqut-handoff>` block. When it cannot be composed, is empty, or is longer than 20,000 characters, the block holds a fixed pointer text instead. |
+| The startup briefing (startup inventory, team current work, management intake) | Carried in the opening, composed when the opening is composed, in its own `<qorqut-startup-briefing>` block after the `<qorqut-handoff>` block. When it cannot be composed, is empty, or is longer than 80,000 characters, the block holds a fixed pointer text instead. |
 
-For an existing conversation, Qorqut's wake notice carries the same briefing block
-when the work state changed or the last delivered briefing is unknown. An owner
-Chat message opens the session as itself and carries no briefing.
+A wake that resumes an existing conversation carries no startup briefing (the
+inbox already delivers each new event). Only a new conversation carries the
+briefing block (whether opened by a wake when no conversation existed or with
+`new_conversation`, or by Qorqut's opening). An owner Chat message opens the
+session as itself and carries no briefing.
 
 No model writes a summary of the conversation.
 
 The owner's messages are quoted in their exact words. In the opening of Ordubashy
-and of a worker (`global-worker`, `learning-applier`) each one is cut at 3,000 characters (`MESSAGE_CAP`), and both sections of them
+and of the Learning Applier (`learning-applier`) each one is cut at 3,000 characters (`MESSAGE_CAP`), and both sections of them
 (listed, and arrived while filing), headings included, take at most 120,000
 characters (`OWNER_SECTION_CAP`). The newest are kept whole back to one point in
 time. Every older one is a line: time, ID, filed status and Task IDs, and with
@@ -73,7 +75,8 @@ nothing left out there is no line.
 ## When
 
 `native_chat/compaction.py` asks for the handoff when the context holds
-`limit()` tokens: 400,000 (`LIMIT_TOKENS`). A model whose own window is small
+`limit()` tokens: 520,000 (`ORDUBASHY_LIMIT_TOKENS`) for Ordubashy and 400,000
+(`LIMIT_TOKENS`) for every other agent and session. A model whose own window is small
 gets less: 70% of that window, or 45,000 tokens before its end, whichever
 comes first.
 
@@ -118,12 +121,11 @@ While blocked:
 - the failed session is closed (the agent stays on);
 - no wake, inbox notice or reminder opens the agent (`SessionOpener.wake` and
   `wakeable`). Pending items stay pending: none is dropped or acknowledged;
-- the agent's Chat shows, where a turn error shows, and `agent_terminal_status`
-  returns as `stopped_reason`: "This agent is stopped: its input is too large for
+- the agent's Chat shows, where a turn error shows: "This agent is stopped: its input is too large for
   its context. Start a new conversation or send a shorter message." No input is
   named, because nothing records which one did not fit;
-- Ordubashy gets one `context_blocked` inbox event per block, and the agent is
-  not also reported as `unreachable`. When Ordubashy is the blocked agent, the
+- Ordubashy gets one `context_blocked` inbox event per block (its repair text: stop a session and start a new one with a
+  brief that carries the work forward; the Watcher and the Learning Applier start fresh on their next run). When Ordubashy is the blocked agent, the
   Chat line is the owner's notice and nothing else is sent.
 
 Only these end a block, and each allows **one** fresh attempt. If the attempt
@@ -135,7 +137,7 @@ once.
 | A new owner message in Chat, a file upload or Telegram | The bounded opening; the message follows it, once. |
 | A comment, private message or Signoff answer the owner wrote to the agent after the block | The bounded opening; the item stays an ordinary inbox item. Told from the event's stored author and time, so an agent's relay does not count, and one item gives one attempt. |
 | The owner's `/compact` | The bounded opening, with the note given with it. No handoff is asked for. |
-| Ordubashy's `agent_terminal_start` or `agent_terminal_restart` | The bounded opening. |
+| Ordubashy's forced wake of the agent (a session he restarts) | The bounded opening. |
 | The owner's `/clear` or New conversation | The one they start at any other time. |
 
 The bounded opening is the opening of a recovery whose `cause` is `block_exit`.
@@ -186,7 +188,7 @@ not running is never read, started or woken.
 
 The replacement is not an input source. It never opens an agent the owner
 turned off, never turns one on or off, and a failure is neither paced nor
-counted towards the unreachable alert. It closes only the conversation it was
+counted as an open failure. It closes only the conversation it was
 asked to replace. If the fresh conversation cannot be started, the agent is
 left asleep with the closed conversation still selected, the controller tries
 twice more, and after that the next input resumes the closed conversation and
@@ -366,12 +368,13 @@ neither id.
 | `1` | This compaction, with the client's own left in place behind it. The client can still compact before a slow handoff finishes. |
 | unset or `only` (the default) | This compaction, and every agent's Claude session is started with `DISABLE_AUTO_COMPACT=1`, so the client never compacts on its own, neither at its limit nor while idle (checked in Claude Code 2.1.328). The client's own `/compact` remains available in Terminals mode; managed Chat's `/compact` asks Qorqbot for a handoff. |
 
-For every agent, preparation writes `autoCompactWindow: 460000` to the Claude
-launch settings in both Chat and Terminals modes. This gives Claude Code a
-60,000-token margin above Qorqbot's handoff limit when Claude's own automatic
-compaction is enabled. The client can reserve tokens within that window.
-This setting neither enables automatic compaction nor changes the model's
-actual capacity. It applies only to Qorqbot launches.
+Preparation writes `autoCompactWindow` to the Claude launch settings in both
+Chat and Terminals modes (`580000` for Ordubashy and `460000` for every other
+agent and session). This gives Claude Code a 60,000-token margin above
+Qorqbot's handoff limit when Claude's own automatic compaction is enabled. The
+client can reserve tokens within that window. This setting neither enables
+automatic compaction nor changes the model's actual capacity. It applies only to
+Qorqbot launches.
 
 The variable for `only` comes from the client table
 (`managed_runtime/clients.py`, `launch_environment`). The managed runtime asks
@@ -383,7 +386,7 @@ is started with `-c model_context_window=2000000` instead
 (`own_compaction_arguments`). Codex cuts the number back to the model's own
 maximum and compacts when the context reaches the lower of 90% of the window and
 the usable window it reports, so on OpenAI's models the reported window becomes
-828,400 and `limit()` stays 400,000. An earlier check on Codex 0.170.0
+828,400 and `limit()` stays 400,000 (520,000 for Ordubashy). An earlier check on Codex 0.170.0
 with the old 300,000-token limit and a 272,000-token model window ran twice
 (asked at 306,031 at the end of a turn and at 312,373 in the middle of one,
 filed, replaced, the cut job finished in the fresh conversation), the context
@@ -396,7 +399,7 @@ still compacts by itself; the driver sees the `contextCompaction` item, the host
 counts it in `status.client_compacted`, and the service logs one warning line
 naming the agent and the conversation. A compaction asked for with `/compact` is
 not counted. A model file that names no maximum gets the whole number, so
-`limit()` is 400,000 for it whatever the model can really hold. With `1` the
+`limit()` is 400,000 (520,000 for Ordubashy) for it whatever the model can really hold. With `1` the
 window is left as it is.
 
 The Codex driver reports the context size while a turn runs, each time it has

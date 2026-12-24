@@ -1378,7 +1378,23 @@ class ExtensionRegistry:
 
     # ----- recording at start --------------------------------------------------------------------------------------
 
-    def sync(self, database, layer):
+    def _refuse_lost_root(self, missing, root) -> None:
+        """Raise ``extension_folder_missing`` when the registered extensions without a folder (``missing``) mean the
+        downloaded folder ``root`` was lost, not that one extension was removed by hand."""
+        if not missing:
+            return
+        if root is not None and not Path(root).is_dir():
+            why = f"The extensions folder {root} is missing"
+        elif len(missing) >= 2 and not any(item.delivery == DOWNLOADABLE for item in self.found):
+            why = f"The extensions folder {root} is empty"
+        else:
+            return
+        raise DomainError("extension_folder_missing",
+                          f"{why}, but these extensions are registered: {', '.join(sorted(missing))}. Nothing was "
+                          "removed and the start is refused. Put the extension folders back "
+                          "(<instance>/extensions/<id>/ with its extension.yaml).")
+
+    def sync(self, database, layer, root=None):
         """Record what was found, after the store and the agentic layer are open. A fine extension gets its row (status
         ``ready`` when it needs no set-up, else ``not_set_up``) and its plugin part copied, or updated when the folder's
         part differs from the last copy. An extension whose folder is gone loses its row and its package. Layer text is
@@ -1389,7 +1405,12 @@ class ExtensionRegistry:
         Afterwards the subscribers are told, in one call, of every agent whose extensions in effect changed against what
         each row recorded as in effect (the last process's view): one an extension now is or no longer is in effect for
         (``plugin``), and one it stays in effect for while its package changed (``updated``). The rows then record what
-        is in effect now."""
+        is in effect now.
+
+        One case stops the start before anything is deleted: ``root`` (the downloaded extensions' folder) is missing, or it
+        holds no extension folder at all while two or more registered extensions have none. That is a moved or lost
+        folder, not a removal by hand, and starting would delete every such row, package and per-agent switch. A single
+        folder gone is a removal by hand and is forgotten as above."""
         self.database, self.layer = database, layer
         self._refusals, self._lingering, self._foreign = {}, {}, set()
         self._recorded = []
@@ -1397,6 +1418,7 @@ class ExtensionRegistry:
             rows = self._rows(uow.connection)
         before = {ext_id: (tuple(row["in_effect_json"]), row["package_revision"]) for ext_id, row in rows.items()}
         present = {item.id for item in self.found}
+        self._refuse_lost_root(set(rows) - present, root)
         self._pending.quiet = True
         try:
             for ext_id in sorted(set(rows) - present):

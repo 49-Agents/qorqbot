@@ -30,6 +30,7 @@ The rights of the folders do not depend on the caller's umask: the seeding runs 
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -466,7 +467,8 @@ def _verify_rebound(instance_root, old_roots):
         if not path.is_file():
             continue
         if path.name.endswith(".sqlite3"):
-            with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as connection:
+            # Closed here: the connection's own ``with`` does not close it, and one left open keeps the side files in place.
+            with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as connection:
                 left = _root_cells(connection, tuple((old, "") for old in old_roots))
             if left:
                 raise RuntimeError(f"{path} still names the template root in {len(left)} cells")

@@ -1,15 +1,12 @@
 """Codex file formats for the shared prepared agent configuration."""
 
-import tomllib
 from pathlib import Path
 
 import tomli_w
-from qorqut_operations.contracts import DomainError
-from qorqut_operations.storage import safe_io
-
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE, SUPPORTED_GLOBAL_ROLES
-from qorqut.agents.worker_models import LUNA_MODEL
+from qorqut.agents.roles import ORDUBASHY_ROLE, SUPPORTED_GLOBAL_ROLES
 from qorqut_agentic.behavior.instructions import BOOTSTRAP_BUDGET
+
+LUNA_MODEL = "gpt-6-luna"
 
 # Owner-chosen Codex startup defaults: (model, reasoning effort) by supported global role.
 ROLE_MODEL_DEFAULTS = {
@@ -23,28 +20,7 @@ def role_model_default(role_id):
     """The startup default of a supported global role; None for any other role."""
     if role_id not in SUPPORTED_GLOBAL_ROLES:
         return None
-    # A permanent worker starts with the model and effort Ordubashy starts with (only those two settings).
-    return ROLE_MODEL_DEFAULTS.get(ORDUBASHY_ROLE if role_id == GLOBAL_WORKER_ROLE else role_id)
-
-
-def persisted_model_settings(workspace):
-    """The (model, effort) a workspace's own Codex configuration already carries; a missing or unusable key is None.
-
-    Only these two keys are read: never credentials, server definitions or any other setting."""
-    try:
-        document = tomllib.loads(safe_io.read_bytes(Path(workspace) / ".codex/config.toml").decode())
-    except (OSError, ValueError, DomainError):
-        return None, None
-    values = (document.get("model"), document.get("model_reasoning_effort"))
-    return tuple(value if isinstance(value, str) and 0 < len(value) <= 128 and value.isprintable() else None for value in values)
-
-
-def worker_model_default(workspace, manager_workspace, fallback):
-    """A worker's startup model and effort, each key taking the first of: the worker's own persisted choice (kept across
-    re-preparation and conversion), the configured Ordubashy's persisted choice (inherited by a new worker), the runtime default."""
-    own = persisted_model_settings(workspace)
-    manager = persisted_model_settings(manager_workspace) if manager_workspace is not None else (None, None)
-    return tuple(own[index] or manager[index] or fallback[index] for index in range(2))
+    return ROLE_MODEL_DEFAULTS.get(ORDUBASHY_ROLE if role_id == 'session' else role_id)
 
 
 def add_activity_hooks(hooks, command, runtime):

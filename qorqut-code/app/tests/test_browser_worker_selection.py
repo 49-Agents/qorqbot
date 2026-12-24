@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE
+from qorqut.agents.roles import SESSION_ROLE, ORDUBASHY_ROLE
 from qorqut.bootstrap import browser
 from qorqut.browser import agent_browsers, operations, setup
 from qorqut.browser.access import BrowserAccess
@@ -22,8 +22,7 @@ COMPASS = "c3b2f6a1-3d58-4c0e-9a55-5f0e8f1f7c11"
 
 
 def actor(principal_id):
-    return SimpleNamespace(principal=SimpleNamespace(id=principal_id), registration_id="registration", credential_id="credential",
-                           delegation_assignment_id=None, delegation_generation=None, delegation_binding_id=None)
+    return SimpleNamespace(principal=SimpleNamespace(id=principal_id), registration_id="registration", credential_id="credential")
 
 
 class WorkerBrowserSelectionTest(unittest.TestCase):
@@ -43,8 +42,8 @@ class WorkerBrowserSelectionTest(unittest.TestCase):
                                   paths=SimpleNamespace(runtime=self.root, instance_root=self.root))
         self.access = BrowserAccess(runtime)
         self.workers = [{"agent_id": ORDUBASHY, "name": "Ordubashy", "role": ORDUBASHY_ROLE},
-                        {"agent_id": ATLAS, "name": "Atlas", "role": GLOBAL_WORKER_ROLE},
-                        {"agent_id": COMPASS, "name": "Compass", "role": GLOBAL_WORKER_ROLE}]
+                        {"agent_id": ATLAS, "name": "Atlas", "role": SESSION_ROLE},
+                        {"agent_id": COMPASS, "name": "Compass", "role": SESSION_ROLE}]
         self.resolved, self.locked, self.ran = [], [], []
 
         def authorize(caller):

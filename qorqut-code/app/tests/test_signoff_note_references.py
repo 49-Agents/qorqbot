@@ -21,7 +21,7 @@ from qorqut_operations.contracts import InvocationContext, PolicyDecision, Princ
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.records.lookup import RecordItems
 from qorqut_operations.records.vocabulary import ITEM_TYPES, RESOURCE_TYPES
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
 from qorqut_operations.signoffs.service import SignoffService
 from qorqut_operations.storage.database import Database
@@ -70,7 +70,7 @@ class SignoffNoteReferenceTests(unittest.TestCase):
                 active=1, created_at=STAMP, updated_at=STAMP))
             uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=self.agent, principal_id=self.agent,
                 name='ordubashy', workspace='/tmp/ordubashy', status='active',
-                profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                profile_json={'status': 'active', 'role': {'id': LEARNING_APPLIER_ROLE}, 'scope': {
                     'kind': 'ecosystem', 'project_id': None, 'global_capabilities': ['read_global_context']}},
                 created_at=STAMP, updated_at=STAMP))
             for project, name in ((self.alpha, 'Alpha'), (self.beta, 'Beta'), (self.gamma, 'Gamma')):

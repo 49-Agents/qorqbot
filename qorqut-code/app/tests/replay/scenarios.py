@@ -8,7 +8,7 @@ Each scenario is built from the installation's own ids, because a seeded install
 ``seeded`` callback receives the ``created`` record ``seeded_instance`` returned (``created["agents"][role]`` is the
 role's agent id), so a scenario's fake seed writes rows for the principals this installation really has.
 
-A scenario's role is one of the seeded roles: ``ordubashy`` (the manager), ``watcher`` or ``global-worker``.
+A scenario's role is one of the seeded roles: ``ordubashy`` (the manager), ``watcher`` or ``session``.
 """
 from __future__ import annotations
 

@@ -116,13 +116,13 @@ const attentionQueue=(()=>{
       await session.handle.close();
       if (!session.handle.isCurrent() && (!selected || selected === session)) {
         clearSelection(session);
-        // The next one of the same kind opens (oldest first, with its back button to the list); with none left, Focus and its notes show.
-        // Singles step among themselves.
+        // The next one of the same kind opens (the most recent one older than the one just closed, else the newest left, with its
+        // back button to the list); with none left, Focus and its notes show. Singles step among themselves.
         if (session.entry.kind === 'reminder') {
-          const item = listItems('reminders', session.host)[0];
+          const item = newestNext(listItems('reminders', session.host), session.entry.item, dueTime);
           if (item) await selectEntry(listEntry('reminders',item),session.host,'reminders');
         } else if (groupKinds.includes(kind)) {
-          const item = groupList(kind, session.host)[0];
+          const item = newestNext(groupList(kind, session.host), session.entry.item, createdTime);
           if (item) await selectEntry(listEntry(kind,item),session.host,kind);
         } else {
         const next = stepTo(order,index,undefined,session.host);
@@ -142,7 +142,7 @@ const attentionQueue=(()=>{
     whenIdle(()=>{
       if (selected!==session || session.resolved || session.entry.kind!=='signoff') return;
       const kind = signoffKind(session.entry.item);
-      const next = groupKinds.includes(kind) ? (item=>item&&{kind:'signoff',id:item.id,item})(groupList(kind, session.host).find(s=>s.id!==session.entry.id)) : stepTo(session.order,session.order.indexOf(session.key),session.key,session.host);
+      const next = groupKinds.includes(kind) ? (item=>item&&{kind:'signoff',id:item.id,item})(newestNext(groupList(kind, session.host), session.entry.item, createdTime)) : stepTo(session.order,session.order.indexOf(session.key),session.key,session.host);
       if (next?.kind==='signoff') sgPrefetch('scope:global',next.id,next.item.review_project_id??null);
     });
   }
@@ -160,7 +160,7 @@ const attentionQueue=(()=>{
     }
   }
   // The list behind a queue chip: a Focus surface with one row per pending Signoff of the kind, oldest first, repainted by paintSignoffs.
-  const groupOne={browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',brief:'Brief',reminders:'Reminder'};
+  const groupOne={browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',question:'Question',brief:'Brief',session:'Session',reminders:'Reminder'};
   // Compact ages for the list rows: Just now, 5m ago, 3h ago, 2d ago.
   const queueAge=s=>{const time=Date.parse(s.created_at);if(!Number.isFinite(time))return '';const m=Math.max(0,Math.floor((Date.now()-time)/60000));return m<1?'Just now':m<60?`${m}m ago`:m<1440?`${Math.floor(m/60)}h ago`:`${Math.floor(m/1440)}d ago`;};
   // Message and email rows show who the Signoff is to. The recipient comes from one read of each Signoff (its preview), cached by revision, at most four reads at once.
@@ -314,7 +314,7 @@ const attentionQueue=(()=>{
       const item = entry.item, mount = signoffMounts.get(host);
       if (entry.kind === 'reminder') return remindersOpenDetail(item,{onClose:hooks.onClose,onChange:(next,op)=>{
         if (next && (next.state !== 'due' || next.occurrence_id !== item.occurrence_id)) hooks.onResolved();
-        if (op !== 'reminders_get') void refreshSignoffs(false,['reminders']);
+        if (op !== 'schedules_get') void refreshSignoffs(false,['reminders']);
       }});
       if (mount?.opener) return mount.opener({type:'signoff',id:item.id,title:item.title,label:item.title,
         review_project_id:item.review_project_id??null,project_id:item.review_project_id??null,
@@ -350,7 +350,6 @@ const attentionQueue=(()=>{
     if(item.kind==='global' && item.agent_id)return JSON.stringify(['global',item.agent_id]);
     if(item.kind==='thread' && item.thread_id)return JSON.stringify(['thread',item.thread_id]);
     if(item.kind==='thread' && item.source?.id)return JSON.stringify(['thread',item.agent_id,item.source.type,item.source.project_id || item.project || null,item.source.id]);
-    if(item.kind==='viewbox')return JSON.stringify(['viewbox',item.agent_id,item.viewbox_item_id]);
     if(item.kind==='signoff')return JSON.stringify(['signoff',item.signoff_id]);
     return item.id;
   };
@@ -372,6 +371,7 @@ const attentionQueue=(()=>{
   }
   // Classify from operation metadata, never the editable title or Focus display name.
   const messageOperations=new Set(['telegram_send','telegram_send_file','agents_message_send']);
+  const sessionOperations=new Set(['sessions_start','schedules_session_set','sessions_type_save']);
   const signoffPaths={
     message:'M21 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4-.9L3 21l1.9-5.5a9 9 0 0 1-.9-4A8.5 8.5 0 0 1 12.5 3H13a8.5 8.5 0 0 1 8 8v.5Z',
     email:'M3 5h18v14H3zM3 5l9 7 9-7',
@@ -384,6 +384,8 @@ const attentionQueue=(()=>{
     learning:'M2 9l10-5 10 5-10 5L2 9ZM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5M22 9v6',
     // A rule an agent filed from the owner's words, for the owner to approve: the brain of Context's Learning section.
     rule:'M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18ZM12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18ZM15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4M17.6 6.5a3 3 0 0 0 .4-1.375M6.003 5.125A3 3 0 0 0 6.401 6.5M3.477 10.896a4 4 0 0 1 .585-.396M19.938 10.5a4 4 0 0 1 .585.396M6 18a4 4 0 0 1-1.967-.516M19.967 17.484A4 4 0 0 1 18 18',
+    // A session start, scheduled session creation, or agent type save (sessions_start, schedules_session_set, sessions_type_save): the Expert agents lightning bolt.
+    session:'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z',
   };
   // A Delta proposal's approval request is filed under a request key of its own (experience/operations.py REQUEST_PREFIX).
   const isDeltaProposal=s=>typeof s?.request_key==='string' && s.request_key.startsWith('agentic-delta-proposal:');
@@ -401,15 +403,16 @@ const attentionQueue=(()=>{
   const timelineIcon=()=>typeof T_VIEW_ICON==='object' ? (T_VIEW_ICON.timeline || '').replace('<svg ','<svg width="15" height="15" ') : '';
   // A browser action wears the browser icon the Chat tab card uses.
   const browserIcon=()=>typeof CHAT_VIEW_ICONS==='object' ? (CHAT_VIEW_ICONS.browser || '').replace('<svg ','<svg width="15" height="15" ') : '';
-  // A Signoff's kind, in classification order: filing, browser, read, learning, brief, question, request, rule, email, message, approval.
+  // A Signoff's kind, in classification order: filing, browser, read, learning, brief, question, request, rule, email, message, session, approval.
   const restKind=s=>toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : isBrief(s) ? 'brief' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
       || ['email.send','email.batch'].includes(s.platform?.submission?.tool) ? 'email'
-      : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message' : 'approval';
+      : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message'
+      : sessionOperations.has(s.operation_name) ? 'session' : 'approval';
   const signoffKind=s=>s.operation_name==='timeline_file' ? 'filing' : !toRead(s) && askKind(s)==='browser_action' ? 'browser' : restKind(s);
   const signoffIcon=s=>{
     if(s.operation_name==='timeline_file' && timelineIcon())return `<span class="attention-signoff" data-signoff-kind="filing" aria-hidden="true">${timelineIcon()}</span>`;
     if(!toRead(s) && askKind(s)==='browser_action' && browserIcon())return `<span class="attention-signoff" data-signoff-kind="browser" aria-hidden="true">${browserIcon()}</span>`;
-    if(s.operation_name==='expert_message_send')return `<span class="attention-signoff" data-signoff-kind="expert" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg></span>`;
+    if(s.operation_name==='expert_message_send')return `<span class="attention-signoff" data-signoff-kind="expert" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="${signoffPaths.session}"/></svg></span>`;
     const kind=restKind(s);
     // A question is the font's own bold "?"; every other kind is a drawn icon.
     const mark=kind==='question' ? '<text x="12" y="20" text-anchor="middle" font-family="Inter, system-ui, sans-serif" font-size="22" font-weight="600" fill="currentColor" stroke="none">?</text>' : `<path d="${signoffPaths[kind]}"/>`;
@@ -417,7 +420,6 @@ const attentionQueue=(()=>{
   };
   const icon=item=>item.kind==='signoff'
     ? signoffIcon(item)
-    : item.kind==='viewbox' ? '<span class="attention-viewbox" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3H6v18h12V7zM14 3v5h4M9 12h6M9 16h6"/></svg></span>'
     : typeof identityAvatar==='function' ? identityAvatar('agent',item.agent_name,{agent_id:item.agent_id,...(typeof globalAgentProfile==='function'?globalAgentProfile(item.agent_id):null),...item.presentation}) : '<span aria-hidden="true">✉</span>';
   const label=item=>item.kind==='signoff'?(toRead(item)?'Attention · ':askKind(item)==='question'?'Question · ':askKind(item)==='request'?'Request · ':askKind(item)==='browser_action'?'Browser · ':'Review · ')+item.title:item.agent_name+' · '+item.text;
   const button=item=>`<button type="button" class="attention-chip" data-attention-key="${esc(item.id)}" title="${esc(label(item))}\nRight-click to dismiss" aria-label="${esc(label(item))}">${icon(item)}<span class="attention-label">${esc(item.kind==='signoff'?item.title:item.text)}</span></button>`;
@@ -438,7 +440,7 @@ const attentionQueue=(()=>{
   const CALENDAR_SOON_MS=30*60000;
   const calendarSoon=now=>calendarRows.filter(row=>typeof row.event?.start==='string' && row.event.start.length!==10 && Date.parse(row.event.start)>now && Date.parse(row.event.start)-CALENDAR_SOON_MS<=now)
     .sort((a,b)=>Date.parse(a.event.start)-Date.parse(b.event.start))[0];
-  // agent-viewbox.js rewrites the launcher's aria-label and title on every repaint, so the event rides on aria-description and data attributes it never touches.
+  // The launcher repaints its label and title, so the event uses aria-description and separate data attributes.
   function paintCalendarDot(host,now){
     const launcher=host.closest?.('.agfocus-surfaces')?.querySelector?.('[data-focus-surface="calendar"]');
     if(!launcher)return;
@@ -452,9 +454,15 @@ const attentionQueue=(()=>{
   const isFiling=s=>s.operation_name==='timeline_file';
   // A pending Signoff that work is waiting on: its chip and its row carry a red frame.
   const signoffBlocking=s=>s?.state==='pending' && !!s.attention?.blocking;
-  // Seven kinds collapse into one queue chip with a count; the oldest (created_at, else list order) opens first and stepping follows it.
-  const groupKinds=['browser','message','email','learning','read','question','brief'];
-  const groupLabels={browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',brief:'Briefs',reminders:'Reminders'};
+  // Eight kinds collapse into one queue chip with a count; the list is oldest first, and after one is closed the next most recent opens.
+  const groupKinds=['browser','message','email','learning','read','question','brief','session'];
+  const groupLabels={browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',question:'Questions',brief:'Briefs',session:'Sessions',reminders:'Reminders'};
+  // After one is closed, the next to open is the most recent one older than it (walking down from newest), else the newest left.
+  const createdTime=s=>Date.parse(s?.created_at)||0;
+  const newestNext=(list,closed,time)=>{
+    const rest=list.filter(item=>(item.id??item.reminder_id)!==(closed?.id??closed?.reminder_id)).sort((a,b)=>time(b)-time(a));
+    const t=time(closed);return rest.find(item=>time(item)<=t)||rest[0];
+  };
   const groupList=(kind,host)=>{const at=s=>Date.parse(s.created_at);return shownSignoffs(host).filter(s=>signoffKind(s)===kind).sort((a,b)=>at(a)-at(b)||0);};
   const unconfirmed=()=>signoffsRemembered?' disabled data-unconfirmed="true"':'';
   const groupChip=(kind,list)=>{
@@ -803,13 +811,7 @@ const attentionQueue=(()=>{
     if(document.hidden || r.state!=='due' || !r.occurrence_id)return;
     void acknowledge([reminderKey(r)]);
   }
-  function viewboxViewed(item){
-    const key=item.attention_id;
-    if(document.hidden || !key)return;
-    void acknowledge([key]);
-  }
   async function open(item){
-    if(item.kind==='viewbox'){await agviewboxNavigate(item);return;}
     if(item.kind!=='signoff'){
       // Native/private read cursors clear the queue only after the conversation actually loads.
       // Legacy Telegram/capture entries have no read cursor: show their exact text before clearing.
@@ -864,7 +866,7 @@ const attentionQueue=(()=>{
   // Replies and other attention rows arrive as their own change kind; only the queue reads again, the chip sources do not.
   if(typeof onChange==='function')onChange(['attention'],null,()=>{if(mounts.size || signoffMounts.size)void refresh();});
   // signoffIcon: Chat's Signoff rows (signoffs.js sgChatMount) wear the same icon as the chips here.
-  return {discardCalendar,signoffViewed,signoffNotSaved,signoffDecided,openSignoff,forgetSignoffs,signoffIcon,reminderViewed,viewboxViewed,refresh,refreshSignoffs,paintSignoffs,
+  return {discardCalendar,signoffViewed,signoffNotSaved,signoffDecided,openSignoff,forgetSignoffs,signoffIcon,reminderViewed,refresh,refreshSignoffs,paintSignoffs,
     mountSignoffs(host,name,opener,filter){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener,filter:typeof filter==='function'?filter:null});host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',signoffContextMenu);armMinute();paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
       return ()=>{if(typeof calendarChanges!=='undefined')calendarChanges.delete(calendarListener);if(selected?.host===host)clearSelection(selected);signoffMounts.delete(host);host.removeEventListener('click',signoffClick);host.removeEventListener('contextmenu',signoffContextMenu);delete host._signoffHTML;if(!signoffMounts.size){clearTimeout(minuteTimer);for(const source of Object.values(sources))clearTimeout(source.timer);if(!mounts.size)clearTimeout(timer);}};},
     mount(host){mounts.add(host);host.addEventListener('click',clicks);host.addEventListener('contextmenu',dismiss);paint(host);void refresh(true);

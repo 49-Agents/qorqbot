@@ -109,7 +109,7 @@
   color:var(--fg-2); opacity:.6; line-height:1;
 }
 
-.agsplit.nav-off > .listcol .agent-broadcast,.agsplit.nav-off > .listcol .global-eyebrow{display:none}
+.agsplit.nav-off > .listcol .global-eyebrow{display:none}
 
 /* Restore navigation without reserving a sidebar column. */
 .agsplit.nav-off{position:relative}

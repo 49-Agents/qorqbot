@@ -1,9 +1,9 @@
 """Workflow runs: who may ask for one and who is given one, the two sessions, the queue and its gate, finishing, the close after a
 finished fresh run, schedules, and policy by role. The workflow engine is the real one over a synthetic package; the host's
 session opener is the fake of the experience tests, shared with the Learning Applier's runs through one driver."""
-from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 import json
 from pathlib import Path
 import tempfile
@@ -15,15 +15,19 @@ from qorqut_agentic.layer import AgenticLayer
 from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id
 
 from qorqut.agents.models import AgentProfile
-from qorqut.agents.operations import WORKER_DEFAULT_SCOPE, AgentOperations
 from qorqut.agents.resolver import effective_tool_policy
 from qorqut.managed_runtime.clients import TAKE_UP_WORK
-from qorqut.workflow_runs import inbox
+from qorqut.schedules.engine import ScheduleEngine
+from qorqut.instance_paths import InstancePaths
+from qorqut.sessions import store as session_store
+from qorqut.sessions.service import Sessions
+from qorqut.workflow_runs import access, inbox
 from qorqut.workflow_runs.engine import HOST_ACTOR
-from qorqut.workflow_runs.operations import WorkflowRunOperations
+from qorqut.workflow_runs.operations import WorkflowRunOperations, run_view
 from qorqut.workflow_runs.runs import STARTED_BEFORE, WorkflowRuns
 
 from test_experience import SUNDAY, ExperienceCase
+from test_sessions_core import FakeChat
 
 MANIFEST = """schema_version: 1
 id: run-flows
@@ -119,32 +123,86 @@ class RunCase(ExperienceCase):
         # The same driver as the Learning Applier's runs: an agent has one running run across both.
         self.workflows = WorkflowRuns(self.runtime, clock=lambda: self.now, monotonic=lambda: self.tick, driver=self.runs.driver,
                                       zone='UTC')
+        self.schedule_engine = ScheduleEngine(self.runtime, clock=lambda: self.now)
         self.operations = WorkflowRunOperations(self.runtime, clock=lambda: self.now, runs=self.workflows).register()
-        self.owner_ctx, self.lead_ctx, self.worker_ctx = self.runtime.owner, self.runtime.coordinator, self.runtime.worker
+        # A session's run reports through the sessions service; its conversation is the fake chat's (see test_sessions_core).
+        self.root = base
+        self.runtime.paths = InstancePaths(base / 'instance', {})
+        self.runtime.paths.operations.mkdir(parents=True, exist_ok=True)
+        (self.runtime.paths.operations / 'agents').mkdir(exist_ok=True)
+        # The same opener serves the Learning Applier's runs (replace) and a session's conversation (open).
+        self.chat = chat = FakeChat()
+        opener, applier_handle = self.opener, self.opener.handle
+        opener.open, opener.turn_on, opener.turn_off, opener.forget = chat.open, chat.opener.turn_on, chat.opener.turn_off, chat.opener.forget
+        opener.managed = NS(snapshot=chat.managed.snapshot, close=chat.managed.close, forget=chat.managed.forget,
+                            handle=lambda agent: chat.managed.handle(agent) or applier_handle(agent))
+        self.runtime.native_chat.arbiter, self.runtime.native_chat.locks = chat.arbiter, chat.locks
+        self.sessions = Sessions(self.runtime, clock=lambda: self.now, monotonic=lambda: self.tick,
+                                 spawn=lambda target, *args: target(*args), sleep=lambda seconds: setattr(self, 'tick', self.tick + seconds),
+                                 step_seconds=0).register()
+        self.manager = self.runtime.coordinator
+        known = {ctx.principal_id: ctx for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker, self.applier)}
+        previous = self.runtime.application.policy.context_for
+
+        def context_for(agent, **kwargs):
+            if agent not in known:
+                known[agent] = InvocationContext(Principal(agent, 'agent'), source='mcp', profile_revision=1,
+                                                 global_capabilities={'read_global_context'})
+            return known[agent]
+        self.runtime.application.policy.context_for = context_for
+        for target, replacement in (('qorqut.native_chat.store.active_profile', lambda conn, agent, *a, **k: {'agent_id': agent}),
+                                    ('qorqut.managed_runtime.options.write', lambda *a, **k: None)):
+            patcher = patch(target, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # A run is requested only for the Learning Applier, so it is the agent of these runs; the permanent workers (the host's
+        # worker and a second one) are the agents that can no longer be given one. A session's run is in test_session_workflows.
+        self.owner_ctx, self.lead_ctx, self.worker_ctx = self.runtime.owner, self.runtime.coordinator, self.applier
+        self.worker = self.applier.principal_id
+        self.permanent = self.runtime.worker
         self.other = self.second_worker()
 
     def second_worker(self):
-        """Another permanent worker: its profile has its own name and the same role as the first."""
+        """A session: the other agent a run may belong to. Its profile has the role ``session`` and it has a ``sessions`` row, as
+        ``Sessions.start`` makes them; its run is made by ``session_run`` (a request is for the Learning Applier alone)."""
         identity = new_id()
         with self.runtime.database.transaction() as uow:
-            uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': 'Second worker'})
+            uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': 'Second session'})
             uow.repository('agent_profiles', project_id=None).insert({
-                'agent_id': identity, 'principal_id': identity, 'name': 'second-worker', 'workspace': '/second-worker',
-                'status': 'active', 'profile_json': {'name': 'second-worker', 'status': 'active', 'role': {'id': 'global-worker'},
+                'agent_id': identity, 'principal_id': identity, 'name': 'second-session', 'workspace': '/second-session',
+                'status': 'active', 'profile_json': {'name': 'second-session', 'status': 'active', 'role': {'id': 'session'},
                                                      'runtime': 'claude-code',
                                                      'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
+            uow.connection.execute(
+                "INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,toolkits_json,client,model,folder,"
+                "created_at) VALUES(?,'general','Second session',?,'running','[]','{}','[]','claude','sonnet',?,'2026-11-22T03:00:00Z')",
+                (identity, self.lead, f'agents/general/sessions/{identity}'))
         return InvocationContext(Principal(identity, 'agent'), source='mcp', profile_revision=1, global_capabilities={'read_global_context'})
 
-    @staticmethod
-    def delegated(ctx):
-        """The same agent as a delegated identity: a subordinate bound to an assignment."""
-        return replace(ctx, delegation_assignment_id=new_id(), delegation_binding_id=new_id(), delegation_generation=1)
+    def session_run(self, workflow=PLAIN_REF, agent=None, *, running=True, **more):
+        """The run of a session, as ``Sessions.compose`` makes it with the session (queued, no engine run), its engine run started
+        by the outside pass, and, once the session's conversation is open, running."""
+        identity = new_id()
+        agent = agent or self.other.principal_id
+        with self.runtime.database.transaction() as uow:
+            uow.repository('workflow_runs').insert({
+                'id': identity, 'workflow_ref': workflow, 'description': '', 'agent_id': agent, 'session': 'fresh', 'state': 'queued',
+                'requested_by': self.lead, 'requested_kind': 'coordinator', 'schedule_id': None,
+                'arguments_json': more.get('arguments') or {}, 'engine_run_id': None, 'engine_settled_at': None,
+                'conversation_id': None, 'attempts': 0, 'queued_at': '2026-11-22T03:00:30.000000Z', 'started_at': None,
+                'seen_at': None, 'finished_at': None, 'closed_at': None, 'result_json': None})
+        self.step()
+        if running:
+            with self.runtime.database.transaction() as uow:
+                uow.connection.execute("UPDATE workflow_runs SET state='running',attempts=1,started_at=queued_at WHERE id=?", (identity,))
+        return run_view(self.record(identity))
 
     # ----- passes --------------------------------------------------------------------------------------------------------
 
     def due(self):
         with self.runtime.database.transaction() as uow:
-            return self.workflows.due(uow, force=True)
+            produced = [ref['workflow_run_id'] for ref in self.schedule_engine.pass_in_uow(uow) if 'workflow_run_id' in ref]
+            return produced + self.workflows.due(uow, force=True)
 
     def step(self, seconds=30):
         """One look of the backend at the engine runs of the queue, later."""
@@ -155,15 +213,30 @@ class RunCase(ExperienceCase):
 
     def request(self, workflow=PLAIN_REF, agent=None, *, ctx=None, **more):
         agent = agent or self.worker_ctx.principal_id
+        if agent == self.other.principal_id:
+            return self.session_run(workflow, agent, running=False, **more)
         return self.ok('workflow_run_request', {'workflow': workflow, 'agent_id': agent, **more}, ctx=ctx or self.owner_ctx)['run']
 
     def record(self, identity):
         with self.runtime.database.read() as uow:
             return uow.repository('workflow_runs').get(identity)
 
+    def session_row(self, identity):
+        with self.runtime.database.read() as uow:
+            return session_store.get(uow.connection, identity)
+
+    def ctx_of(self, identity):
+        return self.runtime.application.policy.context_for(identity)
+
+    def tickle(self, count=1):
+        for _ in range(count):
+            self.tick += 10
+            self.workflows.step()
+            self.sessions.step()
+
     def schedule(self, identity):
         with self.runtime.database.read() as uow:
-            return uow.repository('workflow_schedules').get(identity)
+            return uow.repository('schedules', project_id=None).get(identity)
 
     def runs_of(self, **where):
         clause = ' AND '.join(f'{name}=?' for name in where) or '1=1'
@@ -204,7 +277,11 @@ class RunCase(ExperienceCase):
     def started(self, workflow=PLAIN_REF, agent=None, **more):
         """A run asked for and started: in the agent's current conversation, or in a fresh one."""
         run = self.request(workflow, agent, **more)
-        if run['session'] == 'current':
+        if agent == self.other.principal_id:
+            self.step()
+            with self.runtime.database.transaction() as uow:
+                uow.connection.execute("UPDATE workflow_runs SET state='running',attempts=1,started_at=queued_at WHERE id=?", (run['id'],))
+        elif run['session'] == 'current':
             self.due()
         else:
             self.pass_()
@@ -216,11 +293,11 @@ class RunCase(ExperienceCase):
 class RequestTests(RunCase):
     def test_the_owner_and_ordubashy_ask_for_a_run_and_it_is_queued_with_its_engine_run_started(self):
         by_owner = self.request()
-        by_lead = self.request(PLAIN_REF, self.other.principal_id, ctx=self.lead_ctx)
+        by_lead = self.request(PLAIN_REF, ctx=self.lead_ctx)
         self.assertEqual((by_owner['requested_kind'], by_owner['requested_by'], by_owner['state'], by_owner['session']),
                          ('owner', self.owner, 'queued', 'current'))
         self.assertEqual((by_lead['requested_kind'], by_lead['requested_by'], by_lead['agent_id']),
-                         ('coordinator', self.lead, self.other.principal_id))
+                         ('coordinator', self.lead, self.worker))
         row = self.record(by_owner['id'])
         self.assertEqual((row['description'], row['workflow_ref'], row['attempts']), ("Two steps in the agent's own conversation.", PLAIN_REF, 0))
         engine = self.engine(by_owner['id'])
@@ -239,24 +316,27 @@ class RequestTests(RunCase):
         self.assertEqual(len(self.runs_of()), 1)
         self.assertEqual(self.layer.workflows.list()['total'], 1)
 
-    def test_a_worker_and_a_delegated_identity_cannot_ask_for_a_run(self):
+    def test_a_worker_cannot_ask_for_a_run(self):
         self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.worker}, ctx=self.worker_ctx, code='forbidden')
         self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.worker}, ctx=self.applier, code='forbidden')
-        delegated = self.delegated(self.lead_ctx)
-        result = self.call('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.worker}, ctx=delegated)
-        self.assertEqual(result.status, 'error')
         self.assertEqual(self.runs_of(), [])
 
-    def test_a_run_is_given_to_a_permanent_worker_or_the_learning_applier_and_never_to_ordubashy(self):
-        refused = self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.lead}, ctx=self.owner_ctx,
-                               says='Ordubashy cannot be given a workflow run')
-        self.assertEqual(refused['code'], 'validation_error')
-        self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.lead}, ctx=self.lead_ctx,
-                     says='Ordubashy cannot be given a workflow run')
+    def test_a_run_is_requested_for_the_learning_applier_alone_every_other_run_is_a_session(self):
+        self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.lead}, ctx=self.owner_ctx,
+                     says='A workflow run is a session')
+        self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.permanent.principal_id}, ctx=self.lead_ctx,
+                     says='sessions_start')
         self.refused('workflow_run_request', {'workflow': PLAIN_REF, 'agent_id': self.owner}, ctx=self.owner_ctx,
-                     says='Only an active permanent worker')
+                     says='Learning Applier')
         self.assertEqual(self.request(PLAIN_REF, self.applier.principal_id)['agent_id'], self.applier.principal_id)
         self.assertEqual(len(self.runs_of()), 1)
+
+    def test_what_may_work_a_run_is_a_session_or_the_learning_applier_and_never_ordubashy(self):
+        with self.runtime.database.read() as uow:
+            connection = uow.connection
+            self.assertIsNone(access.refusal(connection, self.worker))
+            self.assertIn('Ordubashy cannot be given', access.refusal(connection, self.lead))
+            self.assertIsNone(access.refusal(connection, self.other.principal_id))
 
     def test_an_unknown_workflow_and_one_that_is_not_a_workflow_are_refused_before_any_engine_run(self):
         self.refused('workflow_run_request', {'workflow': 'run-flows/missing', 'agent_id': self.worker}, ctx=self.owner_ctx,
@@ -333,11 +413,13 @@ class ReadingTests(RunCase):
     def test_the_list_is_for_requesters_newest_first_and_can_be_narrowed(self):
         first = self.request()
         self.now += timedelta(minutes=1)
-        second = self.request(PLAIN_REF, self.other.principal_id)
+        second = self.request()
         shown = self.ok('workflow_runs_list', ctx=self.lead_ctx)
         self.assertEqual(([run['id'] for run in shown['runs']], shown['counts']['queued'], shown['counts']['done']),
                          ([second['id'], first['id']], 2, 0))
-        self.assertEqual([run['id'] for run in self.ok('workflow_runs_list', {'agent_id': self.worker}, ctx=self.owner_ctx)['runs']], [first['id']])
+        self.assertEqual([run['id'] for run in self.ok('workflow_runs_list', {'agent_id': self.worker}, ctx=self.owner_ctx)['runs']],
+                         [second['id'], first['id']])
+        self.assertEqual(self.ok('workflow_runs_list', {'agent_id': self.lead}, ctx=self.owner_ctx)['runs'], [])
         self.assertEqual(self.ok('workflow_runs_list', {'state': 'done'}, ctx=self.owner_ctx)['runs'], [])
         self.refused('workflow_runs_list', ctx=self.worker_ctx, code='forbidden')
 
@@ -362,25 +444,23 @@ class CurrentSessionTests(RunCase):
 
     def test_an_agent_has_one_running_run_and_the_next_waits_until_it_ends(self):
         first, second = self.request(), self.request()
-        other = self.request(PLAIN_REF, self.other.principal_id)
-        self.assertEqual(sorted(self.due()), sorted([first['id'], other['id']]))
+        self.assertEqual(self.due(), [first['id']])
         self.assertEqual((self.record(first['id'])['state'], self.record(second['id'])['state']), ('running', 'queued'))
         self.complete(first['id'], 'first', 'second')
         self.ok('workflow_run_finish', {'run_id': first['id'], 'summary': 'Done.'}, ctx=self.worker_ctx)
         self.assertEqual(self.due(), [second['id']])
         told = [delivered[0][0] for _, _, delivered in self.events('workflow_run_assigned')]
-        self.assertEqual((sorted(told[:2]), told[2]), (sorted([self.worker, self.other.principal_id]), self.worker))
+        self.assertEqual(told, [self.worker, self.worker])
 
     def test_the_reconcile_pass_is_paced_to_once_a_minute_and_a_run_waits_for_its_engine_run(self):
         run = self.request()
         with self.runtime.database.transaction() as uow:
             self.assertEqual(self.workflows.due(uow), [run['id']])
-        other = self.request(PLAIN_REF, self.other.principal_id)
         with self.runtime.database.transaction() as uow:
             self.assertEqual(self.workflows.due(uow), [])          # paced: the last look was a moment ago
         self.tick += 61
         with self.runtime.database.transaction() as uow:
-            self.assertEqual(self.workflows.due(uow), [other['id']])
+            self.assertEqual(self.workflows.due(uow), [])          # the agent has a running run: the next waits
         # A run with no engine run is not given to anybody.
         waiting = self.request()
         with self.runtime.database.transaction() as uow:
@@ -421,15 +501,9 @@ class FreshSessionTests(RunCase):
         self.assertEqual(len(text), 7)
         self.assertNotIn(STARTED_BEFORE, text)
 
-    def test_a_fresh_run_waits_while_the_agent_has_a_task_in_progress_and_starts_when_it_has_none(self):
+    def test_a_task_in_progress_no_longer_holds_a_fresh_run_back(self):
         run = self.request(FRESH_REF)
-        task = self.give_task(self.worker)
-        self.pass_(); self.pass_()
-        self.assertEqual((self.opener.opened, self.record(run['id'])['state']), ([], 'queued'))
-        # A Task that is not in progress does not hold it back, nor does another agent's.
-        self.end_task(task)
-        self.give_task(self.worker, status='open')
-        self.give_task(self.other.principal_id)
+        self.give_task(self.worker)
         self.pass_(); self.pass_()
         self.assertEqual((len(self.opener.opened), self.record(run['id'])['state']), (1, 'running'))
 
@@ -523,7 +597,7 @@ class FinishTests(RunCase):
         self.ok('workflow_run_finish', {'run_id': run, 'summary': summary}, ctx=self.worker_ctx)
         (kind, text, delivered), = self.events('workflow_run_finished')
         self.assertEqual((kind, delivered), ('workflow_run_finished', [(self.lead, 1)]))
-        self.assertTrue(text.startswith(f'Workflow run finished: {PLAIN_REF} by agent. Wrote the pieces.'))
+        self.assertTrue(text.startswith(f'Workflow run finished: {PLAIN_REF} by Overseer. Wrote the pieces.'))
         self.assertLessEqual(len(text), 500)
         self.assertEqual(len(summary) > 500, True)
         # Finishing again finds nothing running, and nothing is told twice.
@@ -533,7 +607,7 @@ class FinishTests(RunCase):
     def test_only_the_runs_own_agent_finishes_it(self):
         run = self.started()
         self.complete(run, 'first', 'second')
-        for ctx in (self.other, self.applier):
+        for ctx in (self.other, self.permanent):
             self.refused('workflow_run_finish', {'run_id': run, 'summary': 'Done.'}, ctx=ctx, code='forbidden')
         # Ordubashy is allowed the tool by policy (a worker he creates holds it); the handler tells him in plain words that the run
         # is not his to finish and what he may do with it. The owner's dashboard is not offered the tool at all.
@@ -574,14 +648,10 @@ class AfterFinishTests(RunCase):
             self.pass_()
         self.assertEqual(len(self.opener.opened), opened + 1)
 
-    def test_nothing_is_replaced_while_the_agent_has_a_task_in_progress(self):
+    def test_a_task_in_progress_no_longer_holds_the_replacement_back(self):
         run = self.finished_fresh()
         opened = len(self.opener.opened)
-        task = self.give_task(self.worker)
-        for _ in range(3):
-            self.pass_()
-        self.assertEqual((len(self.opener.opened), self.record(run)['closed_at']), (opened, None))
-        self.end_task(task)
+        self.give_task(self.worker)
         self.pass_(); self.pass_()
         self.assertEqual((len(self.opener.opened), self.record(run)['closed_at'] is not None), (opened + 1, True))
 
@@ -650,179 +720,6 @@ class CancelTests(RunCase):
         self.assertEqual((self.engine(run['id'])['state'], self.record(run['id'])['engine_settled_at'] is not None), ('cancelled', True))
 
 
-class ScheduleTests(RunCase):
-    def make(self, workflow=PLAIN_REF, cron='0 3 * * *', **more):
-        return self.ok('workflow_schedule_set', {'workflow': workflow, 'agent_id': self.worker, 'cron': cron, **more},
-                       ctx=self.owner_ctx)['schedule']
-
-    def test_a_schedule_is_made_replaced_paused_and_removed_by_requesters_only(self):
-        made = self.make(timezone='Europe/Berlin')
-        self.assertEqual((made['status'], made['cron'], made['timezone'], made['last_slot'], made['created_by']),
-                         ('active', '0 3 * * *', 'Europe/Berlin', None, self.owner))
-        self.assertEqual(made['next_at'], '2026-11-23T02:00:00Z')            # 03:00 in Berlin is 02:00 UTC
-        replaced = self.ok('workflow_schedule_set', {'workflow': FRESH_REF, 'agent_id': self.other.principal_id, 'cron': '30 4 * * 1',
-                                                     'schedule_id': made['id']}, ctx=self.lead_ctx)['schedule']
-        self.assertEqual((replaced['id'], replaced['workflow'], replaced['agent_id'], replaced['cron'], replaced['timezone'],
-                          replaced['created_by']), (made['id'], FRESH_REF, self.other.principal_id, '30 4 * * 1', None, self.owner))
-        paused = self.ok('workflow_schedule_pause', {'schedule_id': made['id'], 'paused': True}, ctx=self.lead_ctx)['schedule']
-        self.assertEqual((paused['status'], paused['paused_reason'], 'next_at' in paused), ('paused', 'Paused by Ordubashy', False))
-        resumed = self.ok('workflow_schedule_pause', {'schedule_id': made['id'], 'paused': False}, ctx=self.owner_ctx)['schedule']
-        self.assertEqual((resumed['status'], resumed['paused_reason'], resumed['last_slot']), ('active', None, None))
-        self.assertEqual([item['id'] for item in self.ok('workflow_schedules_list', ctx=self.owner_ctx)['schedules']], [made['id']])
-        for operation, arguments in (('workflow_schedule_set', {'workflow': PLAIN_REF, 'agent_id': self.worker, 'cron': '0 3 * * *'}),
-                                     ('workflow_schedule_pause', {'schedule_id': made['id'], 'paused': True}),
-                                     ('workflow_schedule_remove', {'schedule_id': made['id']}), ('workflow_schedules_list', {})):
-            self.refused(operation, arguments, ctx=self.worker_ctx, code='forbidden')
-        self.assertEqual(self.ok('workflow_schedule_remove', {'schedule_id': made['id']}, ctx=self.owner_ctx), {'removed': made['id']})
-        self.assertEqual(self.ok('workflow_schedules_list', ctx=self.owner_ctx)['schedules'], [])
-        self.refused('workflow_schedule_remove', {'schedule_id': made['id']}, ctx=self.owner_ctx, code='not_found')
-
-    def test_a_schedule_is_held_to_the_same_checks_as_a_request_without_starting_an_engine_run(self):
-        self.refused('workflow_schedule_set', {'workflow': PLAIN_REF, 'agent_id': self.lead, 'cron': '0 3 * * *'}, ctx=self.owner_ctx,
-                     says='Ordubashy cannot be given')
-        self.refused('workflow_schedule_set', {'workflow': 'run-flows/missing', 'agent_id': self.worker, 'cron': '0 3 * * *'},
-                     ctx=self.owner_ctx, code='not_found')
-        self.refused('workflow_schedule_set', {'workflow': TOPIC_REF, 'agent_id': self.worker, 'cron': '0 3 * * *'},
-                     ctx=self.owner_ctx, says='topic (What is the topic?)')
-        self.refused('workflow_schedule_set', {'workflow': TOPIC_REF, 'agent_id': self.worker, 'cron': '0 3 * * *',
-                                               'arguments': {'topic': 5}}, ctx=self.owner_ctx, says='topic')
-        self.refused('workflow_schedule_set', {'workflow': TOPIC_REF, 'agent_id': self.worker, 'cron': '0 3 * * *',
-                                               'arguments': {'topic': 'cats', 'extra': 1}}, ctx=self.owner_ctx, says='takes no argument named extra')
-        self.refused('workflow_schedule_set', {'workflow': PLAIN_REF, 'agent_id': self.worker, 'cron': 'every day'}, ctx=self.owner_ctx,
-                     says='five fields')
-        self.refused('workflow_schedule_set', {'workflow': PLAIN_REF, 'agent_id': self.worker, 'cron': '0 3 * * *', 'timezone': 'Mars/Olympus'},
-                     ctx=self.owner_ctx, says='IANA')
-        self.refused('workflow_schedule_set', {'workflow': PLAIN_REF, 'agent_id': self.worker, 'cron': '0 3 * * *', 'schedule_id': 'none'},
-                     ctx=self.owner_ctx, code='not_found')
-        self.make(TOPIC_REF, arguments={'topic': 'cats'})
-        self.assertEqual(self.layer.workflows.list()['total'], 0)          # no engine run was started to check any of this
-
-    def test_a_schedule_looked_at_for_the_first_time_runs_only_a_time_that_has_just_passed(self):
-        self.now = SUNDAY.replace(hour=8)                                # five hours after the 03:00 time
-        old = self.make()
-        self.assertEqual(self.due(), [])
-        self.assertEqual((self.schedule(old['id'])['last_slot'], self.runs_of(schedule_id=old['id'])), ('2026-11-22T03:00:00.000000Z', []))
-        # Nothing runs for the time that was passed over, and the next time runs as usual.
-        self.assertEqual(self.due(), [])
-        self.now += timedelta(hours=19)                                  # Monday 03:00:30
-        queued, = self.due()
-        self.assertEqual((self.record(queued)['schedule_id'], self.schedule(old['id'])['last_slot']), (old['id'], '2026-11-23T03:00:00.000000Z'))
-
-    def test_the_first_look_within_an_hour_queues_a_run_with_no_engine_run_which_the_outside_pass_starts(self):
-        made = self.make()
-        queued, = self.due()
-        run = self.record(queued)
-        self.assertEqual((run['state'], run['requested_kind'], run['requested_by'], run['schedule_id'], run['engine_run_id'], run['session']),
-                         ('queued', 'schedule', None, made['id'], None, None))
-        self.assertEqual(self.schedule(made['id'])['last_slot'], '2026-11-22T03:00:00.000000Z')
-        # Nothing starts it until its engine run exists: the promotion skips it.
-        self.assertEqual(self.due(), [])
-        self.assertEqual(self.record(queued)['state'], 'queued')
-        self.step()
-        run = self.record(queued)
-        self.assertEqual((run['session'], run['description'], run['state'], self.engine(queued)['actor']),
-                         ('current', "Two steps in the agent's own conversation.", 'queued', HOST_ACTOR))
-        self.assertEqual(self.due(), [queued])
-        self.assertEqual(self.record(queued)['state'], 'running')
-
-    def test_a_scheduled_run_of_a_fresh_workflow_goes_through_the_driver_once_it_has_its_engine_run(self):
-        self.make(FRESH_REF)
-        queued, = self.due()
-        self.pass_(); self.pass_()
-        self.assertEqual((self.opener.opened, self.record(queued)['state']), ([], 'queued'))
-        self.step()
-        self.pass_(); self.pass_()
-        self.assertEqual((self.record(queued)['state'], self.opener.opened[0]['text'].splitlines()[4]), ('running', 'Requested by: a schedule'))
-
-    def test_only_the_latest_missed_time_runs_after_downtime_and_none_while_a_run_waits(self):
-        made = self.make()
-        self.due()
-        first, = self.runs_of(schedule_id=made['id'])
-        # Three days later: the service was down for the 03:00 of three days. One run is queued, for the latest.
-        self.now += timedelta(days=3, hours=12)
-        self.assertEqual(self.due(), [])                                 # the first run is still queued: no second one
-        self.assertEqual(self.schedule(made['id'])['last_slot'], '2026-11-25T03:00:00.000000Z')
-        self.step()
-        self.due()
-        self.complete(first['id'], 'first', 'second')
-        self.ok('workflow_run_finish', {'run_id': first['id'], 'summary': 'Done.'}, ctx=self.worker_ctx)
-        self.now += timedelta(days=3)                                    # down again for 28 to 30 November
-        later, = self.due()
-        self.assertEqual((len(self.runs_of(schedule_id=made['id'])), self.schedule(made['id'])['last_slot']),
-                         (2, '2026-11-28T03:00:00.000000Z'))
-        self.assertEqual(self.record(later)['queued_at'], '2026-11-28T15:00:30.000000Z')
-
-    def test_a_schedule_looks_at_the_zone_it_names_or_the_owner_s(self):
-        berlin = self.make(timezone='Europe/Berlin')                      # 03:00 in Berlin is 02:00 UTC: an hour before now
-        self.now = SUNDAY.replace(hour=2, minute=0, second=20)
-        self.assertEqual(len(self.due()), 1)
-        self.assertEqual(self.schedule(berlin['id'])['last_slot'], '2026-11-22T02:00:00.000000Z')
-        own = self.make()                                                 # no zone named: the runtime's zone, UTC here
-        self.now = SUNDAY.replace(hour=3, minute=0, second=20)
-        self.assertEqual(len(self.due()), 1)
-        self.assertEqual(self.schedule(own['id'])['last_slot'], '2026-11-22T03:00:00.000000Z')
-
-    def test_a_schedule_whose_workflow_the_engine_refuses_is_paused_with_the_reason_and_the_coordinator_told_once(self):
-        made = self.make()
-        with self.runtime.database.transaction() as uow:                 # the workflow was removed since the schedule was made
-            uow.connection.execute("UPDATE workflow_schedules SET workflow_ref='run-flows/gone' WHERE id=?", (made['id'],))
-        queued, = self.due()
-        self.step()
-        run = self.record(queued)
-        self.assertEqual((run['state'], run['result_json']['code'], 'run-flows/gone' in run['result_json']['reason']), ('abandoned', 'not_found', True))
-        paused = self.schedule(made['id'])
-        self.assertEqual((paused['status'], paused['paused_reason']), ('paused', run['result_json']['reason']))
-        (kind, summary, delivered), = self.events('workflow_schedule_paused')
-        self.assertEqual((kind, delivered, made['id'] in summary), ('workflow_schedule_paused', [(self.lead, 1)], True))
-        self.assertIn(run['result_json']['reason'], summary)
-        # Paused: nothing more is made, and the coordinator is not told again.
-        self.now += timedelta(days=1)
-        self.assertEqual(self.due(), [])
-        self.step()
-        self.assertEqual(len(self.events('workflow_schedule_paused')), 1)
-
-    def test_a_scheduled_run_whose_arguments_the_engine_now_refuses_is_abandoned_and_its_engine_run_is_not_left_waiting(self):
-        made = self.make(TOPIC_REF, arguments={'topic': 'cats'})
-        with self.runtime.database.transaction() as uow:                 # the arguments no longer fit (edited behind the schedule's back)
-            uow.connection.execute("UPDATE workflow_schedules SET arguments_json='{}' WHERE id=?", (made['id'],))
-        queued, = self.due()
-        self.step()
-        run = self.record(queued)
-        self.assertEqual((run['state'], 'topic (What is the topic?)' in run['result_json']['reason']), ('abandoned', True))
-        self.assertEqual(self.schedule(made['id'])['status'], 'paused')
-        engine, = self.layer.workflows.list()['runs']
-        self.assertEqual(engine['state'], 'cancelled')
-
-    def test_a_schedule_whose_agent_can_no_longer_be_given_a_run_is_paused_on_the_reconcile_pass(self):
-        made = self.make()
-        with self.runtime.database.transaction() as uow:
-            uow.connection.execute("UPDATE agent_profiles SET status='retired' WHERE agent_id=?", (self.worker,))
-        self.assertEqual(self.due(), [])
-        paused = self.schedule(made['id'])
-        self.assertEqual((paused['status'], paused['paused_reason']),
-                         ('paused', 'Only an active permanent worker or the Learning Applier can be given a workflow run'))
-        self.assertEqual(len(self.events('workflow_schedule_paused')), 1)
-        self.assertEqual(self.runs_of(), [])
-        self.refused('workflow_schedule_pause', {'schedule_id': made['id'], 'paused': False}, ctx=self.owner_ctx,
-                     says='cannot be resumed')
-
-    def test_a_schedule_with_an_unreadable_time_is_paused_and_does_not_stop_the_others(self):
-        broken, fine = self.make(), self.make(cron='0 3 * * *', arguments={})
-        with self.runtime.database.transaction() as uow:
-            uow.connection.execute("UPDATE workflow_schedules SET cron='* * * * 9' WHERE id=?", (broken['id'],))
-        self.assertEqual(len(self.due()), 1)
-        self.assertEqual((self.schedule(broken['id'])['status'], self.schedule(fine['id'])['status']), ('paused', 'active'))
-        self.assertEqual(self.record(self.runs_of()[0]['id'])['schedule_id'], fine['id'])
-
-    def test_a_removed_schedule_makes_no_more_runs_and_keeps_the_ones_it_made(self):
-        made = self.make()
-        queued, = self.due()
-        self.ok('workflow_schedule_remove', {'schedule_id': made['id']}, ctx=self.lead_ctx)
-        self.now += timedelta(days=1)
-        self.assertEqual(self.due(), [])
-        self.assertEqual(self.record(queued)['schedule_id'], made['id'])
-
-
 class PolicyTests(RunCase):
     def decision(self, name, role, *, defaults=None, overrides=None):
         from qorqut.composition.policy import resolve_operation_policy
@@ -835,20 +732,22 @@ class PolicyTests(RunCase):
                       if entry.name.startswith(('workflow_run', 'workflow_schedule', 'workflow_step'))}
         self.assertEqual(registered, WORKFLOW_RUN_REQUESTS | WORKFLOW_RUN_READS | WORKFLOW_RUN_FINISH | WORKFLOW_RUN_STEPS
                          | WORKFLOW_RUN_DECISIONS)
-        roles = ('ordubashy', 'global-worker', 'learning-applier', None)
+        # The old schedule tools are gone for good: the schedules' tools are ``schedules_*`` (test_schedules_tools).
+        self.assertFalse({name for name in (entry.name for entry in self.runtime.registry.entries())
+                          if name.startswith('workflow_schedule') or name == 'schedules_workflow_set'})
+        roles = ('ordubashy', 'session', 'learning-applier', None)
         for name in WORKFLOW_RUN_REQUESTS | WORKFLOW_RUN_DECISIONS:
             self.assertEqual([self.decision(name, role) for role in roles], ['allow', 'deny', 'deny', 'deny'], name)
         for name in WORKFLOW_RUN_READS | WORKFLOW_RUN_STEPS:
             self.assertEqual([self.decision(name, role) for role in roles], ['allow', 'allow', 'allow', 'deny'], name)
-        # Ordubashy is allowed the finish as he is allowed every other tool of a worker's, so that a worker he creates holds it.
+        # Ordubashy is allowed the finish as he is allowed every other tool of a session's, so that a session he starts holds it.
         for name in WORKFLOW_RUN_FINISH:
             self.assertEqual([self.decision(name, role) for role in roles], ['allow', 'allow', 'allow', 'deny'], name)
         # No role file and no override gives a tool to another role; a deny in either is respected.
-        self.assertEqual(self.decision('workflow_run_request', 'global-worker', overrides={'workflow_run_request': 'allow'}), 'deny')
+        self.assertEqual(self.decision('workflow_run_request', 'session', overrides={'workflow_run_request': 'allow'}), 'deny')
         self.assertEqual(self.decision('workflow_run_finish', None, defaults={'workflow_run_finish': 'allow'}), 'deny')
         self.assertEqual(self.decision('workflow_run_finish', 'ordubashy', overrides={'workflow_run_finish': 'deny'}), 'deny')
-        self.assertEqual(self.decision('workflow_run_get', 'global-worker', overrides={'workflow_run_get': 'deny'}), 'deny')
-        self.assertEqual(self.decision('workflow_schedule_set', 'ordubashy', defaults={'workflow_schedule_set': 'deny'}), 'deny')
+        self.assertEqual(self.decision('workflow_run_get', 'session', overrides={'workflow_run_get': 'deny'}), 'deny')
 
     # ----- creating a worker -----------------------------------------------------------------------------------------------
 
@@ -870,41 +769,28 @@ class PolicyTests(RunCase):
             'tool_policy': {'overrides': overrides or {}}, 'presentation': {}, 'created_at': '2026-12-05T10:00:00Z'},
             self.runtime.registry)
 
-    def creates(self, worker, *, manager_overrides=None):
-        """Ordubashy creates the global worker ``worker``: the check every ``agents_create`` makes of what he grants it, run against
-        the shipped roles and this registry. Raises what the creation would refuse with."""
-        roles = {name: self.role(name) for name in ('ordubashy', 'global-worker')}
-        manager = self.profile('ordubashy', ['read_global_context', 'manage_agentic_layer', 'manage_ecosystem_agents'], manager_overrides)
-        resolver = NS(registry=self.runtime.registry, catalog=NS(get=lambda kind, ref, **_: roles[ref['id']]),
-                      profile=lambda principal, connection=None: (manager, {}), extensions=None)
-        AgentOperations(resolver)._require_manager_authority(self.lead_ctx, 'agents_create', worker, None, NS(connection=None))
-        return roles, manager
-
     def workflow_run_modes(self, roles, profile):
         rows = effective_tool_policy(profile, roles[profile.data['role']['id']], self.runtime.registry)
         return {row['canonical_operation']: row['effective_mode'] for row in rows if row['available']
                 and row['canonical_operation'].startswith(('workflow_run', 'workflow_schedule', 'workflow_step'))}
 
-    def test_ordubashy_creates_a_worker_that_holds_no_deny_for_any_workflow_run_tool_it_is_allowed(self):
+    def test_ordubashy_starts_a_session_that_holds_no_deny_for_any_workflow_run_tool_it_is_allowed(self):
         # If workflow_run_finish were the worker's and not his, no worker could be created without a deny for it.
-        worker = self.profile('global-worker', WORKER_DEFAULT_SCOPE['global_capabilities'])
-        roles, manager = self.creates(worker)
-        self.assertEqual(worker.data['tool_policy']['overrides'], {})
-        held, given = self.workflow_run_modes(roles, manager), self.workflow_run_modes(roles, worker)
+        # A session is made with the manager's own modes as its ceiling (``sessions.grants.clamp``): what it is given is held by him.
+        roles = {name: self.role(name) for name in ('ordubashy', 'session')}
+        session = self.profile('session', ['read_global_context'])
+        manager = self.profile('ordubashy', ['read_global_context', 'manage_agentic_layer', 'manage_ecosystem_agents'])
+        held, given = self.workflow_run_modes(roles, manager), self.workflow_run_modes(roles, session)
+        self.assertEqual(session.data['tool_policy']['overrides'], {})
         self.assertEqual(set(given), {'workflow_run_get', 'workflow_step_done', 'workflow_run_supply', 'workflow_run_finish'})
         self.assertEqual({name: mode for name, mode in given.items() if mode != 'allow'}, {})
-        # Whatever the worker is allowed, he is allowed too.
         self.assertEqual({name: held.get(name) for name in given}, given)
-        # A tool he does not hold is one no worker he creates may be given: here finishing is denied to him by an override.
-        with self.assertRaises(DomainError) as refused:
-            self.creates(worker, manager_overrides={'workflow_run_finish': 'deny'})
-        self.assertEqual((refused.exception.code, list(refused.exception.details['operations'])), ('forbidden', ['workflow_run_finish']))
 
     def test_the_owner_reaches_the_requesters_tools_through_the_dashboard_and_the_agents_finish_is_mcp_only(self):
         for entry in self.runtime.registry.entries():
             if entry.name == 'workflow_run_finish':
                 self.assertEqual(set(entry.exposure), {'mcp'})
-            elif entry.name.startswith(('workflow_run', 'workflow_schedule', 'workflow_step')):
+            elif entry.name.startswith(('workflow_run', 'workflow_step')):
                 self.assertEqual(set(entry.exposure), {'mcp', 'dashboard'}, entry.name)
         from qorqut.transport import http
         text = Path(http.__file__).read_text(encoding='utf-8')
@@ -922,10 +808,8 @@ class InboxTests(RunCase):
         with self.runtime.database.read() as uow:
             event = uow.connection.execute("SELECT * FROM inbox_events WHERE source_type='workflow_runs'").fetchone()
             seen = lambda ctx: inbox.visible(ctx, event, uow)
-            self.assertEqual([seen(ctx) for ctx in (self.worker_ctx, self.other, self.lead_ctx, self.owner_ctx, self.applier)],
+            self.assertEqual([seen(ctx) for ctx in (self.worker_ctx, self.other, self.lead_ctx, self.owner_ctx, self.permanent)],
                              [True, False, False, False, False])
-            delegated = self.delegated(self.worker_ctx)
-            self.assertFalse(seen(delegated))
         self.assertEqual(self.record(run['id'])['state'], 'running')
 
     def test_the_host_inbox_asks_this_module_for_events_of_this_source(self):

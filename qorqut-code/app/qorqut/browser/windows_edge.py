@@ -121,10 +121,8 @@ class WindowsEdge:
         handle = body.get("handle")
         edge_handle = isinstance(handle, str) and handle.startswith("e")
         explicit = body.get("browser_id") == "windows-edge"
-        if actor.delegation_assignment_id is not None:
-            if explicit or edge_handle:
-                raise DomainError("forbidden", "This Edge tab is shared with its selected native agent.")
-            return None
+        # A tab is kept under the ID of the agent the owner shared it with. A session signs in as its own agent, so it never
+        # reaches a tab shared with the agent that started it; the owner can share a tab with a session itself.
         with self.lock:
             state = self.selections.get(agent)
             default_acquire = action == "acquire" and not handle and body.get("project_id") is None and self.preferred(agent)

@@ -62,10 +62,12 @@ signoffs, stories or tasks in the task's scope. Targets are checked when prepari
 and applying writes and again on reads. Inaccessible references reveal no identity
 or label. References are context, not approvals or implicit task dependencies.
 
-`tasks_get` returns a page of notes with `note_count` and `notes_next_cursor`; its compact default keeps the three newest
-plus every owner-word note and counts the rest in `notes_omitted`. `tasks_notes_list` pages older notes (each page
-chronological); cursors bind task, scope and principal. `tasks_list` omits history and its compact index rows carry no
-note count, so a growing timeline does not enlarge routine lists. Existing exports preserve all notes.
+An agent's `tasks_get` includes a note count and a pointer to `tasks_notes_list`, which pages the conversation (each page
+chronological); cursors bind task, scope and principal. Set `notes_limit` to a positive number to include a page of notes
+on the Task read. Agent Task reads list unsettled outcome checks and count settled checks, including in full detail;
+`include_settled_outcomes=true` lists all checks. Owner reads keep their existing notes and outcomes. `tasks_list` omits
+history and its compact index rows carry no note count, so a growing timeline does not enlarge routine lists.
+Existing exports preserve all notes.
 
 Existing `blocked_by` edges remain authoritative. Task details also expose `blocks`
 for unfinished dependent tasks. Adding/changing an edge informs relevant assignees;

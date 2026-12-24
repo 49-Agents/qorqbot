@@ -182,8 +182,7 @@ class _Reads:
         return None
 
     def reads_owner_conversations(self):
-        return (self.ctx.delegation_assignment_id is None
-                and self.ctx.principal_id in (configured_ordubashy(self.uow), installation_owner(self.uow)))
+        return self.ctx.principal_id in (configured_ordubashy(self.uow), installation_owner(self.uow))
 
     def by_agent(self, principal_id, at):
         """An agent's own words, no older than the owner's input."""
@@ -529,7 +528,7 @@ class ClauseRules:
         if item.kind == "answer":
             if item.pending_reply:
                 # A same-turn answer in direct chat, before its reply row exists.
-                current = (reads.input.source_kind == "owner_chat" and reads.ctx.delegation_assignment_id is None
+                current = (reads.input.source_kind == "owner_chat"
                            and reads.ctx.principal_id == configured_ordubashy(reads.uow))
                 return ACCEPTED if current else missing("reply_id")
             return ACCEPTED if _answered(reads, item.reply_id) else missing("reply_id")

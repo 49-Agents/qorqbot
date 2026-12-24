@@ -334,11 +334,33 @@ class ManifestTest(Case):
         self.assertFinding("'learning-applier'", "not in `agents.allowed`")
 
     def test_role_names_are_the_role_ids_qorqbot_has(self):
-        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "learning-applier", "global-worker"]))
+        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "learning-applier", "session"]))
         self.assertEqual(self.findings(), [])
         for role in ("learning_applier", "coordinator", "Ordubashy"):
             self.manifest(lambda d: d["agents"].update(allowed=[role]))
             self.assertFinding("`agents.allowed` names", repr(role), "not a role Qorqbot has")
+
+    def test_a_retired_role_id_is_ignored_and_the_rest_of_the_list_applies(self):
+        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "session", "global-worker"],
+                                                   on_after_setup=["ordubashy", "global-worker"]))
+        self.assertEqual(self.findings(), [])
+        manifest = contract.load_manifest(self.folder)
+        self.assertEqual((manifest.agents_allowed, manifest.agents_on_after_setup),
+                         (("ordubashy", "session"), ("ordubashy",)))
+        self.manifest(lambda d: d["agents"].update(allowed=["ordubashy", "session", "global-worker", "coordinator"]))
+        self.assertFinding("`agents.allowed` names 'coordinator'", "not a role Qorqbot has")
+
+    def test_an_installed_manifest_that_names_a_retired_role_stays_in_effect_for_ordubashy_and_session(self):
+        # A manifest written before the role was retired: it still lists `global-worker`.
+        real = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "sample-studio"
+        self.assertIn("global-worker", (real / "extension.yaml").read_text())
+        folder = self.root / "sample_studio_work"
+        shutil.copytree(real, folder)
+        manifest = contract.load_manifest(folder)
+        self.assertEqual(manifest.agents_allowed, ("ordubashy", "session"))
+        for role in ("ordubashy", "session"):
+            self.assertIn(role, manifest.agents_allowed)
+        self.assertNotIn("global-worker", manifest.agents_allowed)
 
     def test_on_after_setup_names_role_ids_qorqbot_has(self):
         self.manifest(lambda d: d["agents"].update(allowed=["ordubashy"], on_after_setup=["owner"]))

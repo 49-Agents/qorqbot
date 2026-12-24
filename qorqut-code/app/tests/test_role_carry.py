@@ -84,11 +84,11 @@ class CarriedRoleTest(unittest.TestCase):
         self.registry = builtin_registry()
 
     def test_a_known_old_role_keeps_the_owners_change_and_lets_the_rest_follow(self):
-        old = role(version="1.0.0", policy={"tasks_get": "allow", "notes_get": "allow", "reminders_list": "allow"},
+        old = role(version="1.0.0", policy={"tasks_get": "allow", "notes_get": "allow", "schedules_list": "allow"},
                    skills=[skill("reminders"), skill("environment")])
-        owner = role(version="1.0.5", policy={"tasks_get": "deny", "notes_get": "allow", "reminders_list": "allow"},
+        owner = role(version="1.0.5", policy={"tasks_get": "deny", "notes_get": "allow", "schedules_list": "allow"},
                      skills=[skill("reminders"), skill("environment"), skill("owner-journal")])
-        ours = role(version="1.2.0", policy={"tasks_get": "allow", "notes_get": "signoff", "reminders_list": "allow"},
+        ours = role(version="1.2.0", policy={"tasks_get": "allow", "notes_get": "signoff", "schedules_list": "allow"},
                     skills=[skill("reminders"), skill("environment")])
         result = role_carry.carried_role(old, owner, ours, self.registry,
                                          available_skills=[s["path"] for s in owner["skills"]])

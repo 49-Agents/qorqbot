@@ -15,10 +15,10 @@ from qorqut.service.changes import ChangeFeed
 from qorqut.transport import mcp
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
-from qorqut_operations.contracts import ArtifactRef, InvocationContext, OperationResult, PolicyDecision, Principal, plain
+from qorqut_operations.contracts import InvocationContext, OperationResult, PolicyDecision, Principal, plain
 from qorqut_operations.records import public_ids
 from qorqut_operations.items import ItemContribution, ItemResolver
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE
 from qorqut_operations.storage.database import Database
 from qorqut_operations.tasks.lookup import TaskLookup
 from qorqut_operations.tasks.operations import TASK_ENTRIES, TaskOperations
@@ -46,53 +46,6 @@ class AnyRecord:
         return True
 
 
-class Delegation:
-    """One live project assignment, as the host's delegation provider answers for it. Its record boundary names the
-    Tasks given and admits the comment's own writes; the assignment's project scope is what the tests exercise."""
-
-    worker_operations = frozenset()
-    context_scoped_reads = frozenset()
-
-    def __init__(self, principal, project_id, operations, task_ids):
-        self.binding_row = {'id': str(uuid4()), 'assignment_id': str(uuid4()), 'parent_principal_id': principal,
-                            'execution_generation': 1, 'revoked_at': None, 'credential_hash': 'h' * 64}
-        self.assignment_row = {'id': self.binding_row['assignment_id'], 'project_id': project_id,
-                               'allowed_operations_json': list(operations), 'links_json': {}, 'lease_id': str(uuid4()),
-                               'plan_revision': 1, 'scope_json': {'kind': 'project', 'record_ids': {
-                                   'tasks': list(task_ids), 'project_configs': ['tasks'], 'thread_messages': AnyRecord()}}}
-        self.actions = []
-
-    def binding(self, uow, binding_id):
-        return self.binding_row if binding_id == self.binding_row['id'] else None
-
-    def authenticate_binding(self, uow, credential_hash):
-        return self.binding_row
-
-    def assignment(self, uow, assignment_id):
-        return self.assignment_row if assignment_id == self.assignment_row['id'] else None
-
-    def supports_role(self, role):
-        return True
-
-    def required_capabilities(self, role):
-        return frozenset({'manage_delegated_assignments'})
-
-    def selector_kinds(self, operation_name):
-        return {'task_id': 'tasks'}
-
-    def thread_has_assignment_message(self, uow, thread_id, assignment_id):
-        return False
-
-    def record_committed_action(self, uow, assignment_id, **action):
-        self.actions.append(action)
-
-    def context(self, base):
-        return replace(base, delegation_binding_id=self.binding_row['id'],
-                       delegation_assignment_id=self.assignment_row['id'], delegation_generation=1,
-                       role_artifact_ref=ArtifactRef('ordubashy', '1.34.0', 'a' * 64),
-                       global_capabilities=base.global_capabilities | {'manage_delegated_assignments'})
-
-
 class Harness(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -112,7 +65,7 @@ class Harness(unittest.TestCase):
                 active=1, created_at=STAMP, updated_at=STAMP))
             uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=self.agent, principal_id=self.agent,
                 name='ordubashy', workspace='/tmp/ordubashy',
-                status='active', profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                status='active', profile_json={'status': 'active', 'role': {'id': LEARNING_APPLIER_ROLE}, 'scope': {
                     'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}},
                 created_at=STAMP, updated_at=STAMP))
             for project, name in ((self.alpha, 'Alpha'), (self.beta, 'Beta'), (self.gamma, 'Gamma')):
@@ -363,29 +316,6 @@ class TaskProjectLookupTests(Harness):
             self.assertEqual(refused.error['code'], 'not_found')
             self.assertNotIn('details', refused.error)
 
-    def test_a_delegated_worker_finds_its_task_in_its_assignment_project_only(self):
-        task, elsewhere = self.create(self.alpha), self.create(self.beta)
-        delegation = Delegation(self.agent, self.alpha, ('tasks_comment', 'tasks_get'), (task['id'], elsewhere['id']))
-        self.app.delegation = delegation
-        with self.db.transaction() as uow:
-            # The parent agent holds the capability to delegate; its worker acts under the parent's own profile.
-            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json, "
-                                   "'$.scope.global_capabilities', json('[\"read_global_context\",\"manage_delegated_assignments\"]')) "
-                                   "WHERE agent_id=?", (self.agent,))
-        worker = delegation.context(self.agent_ctx)
-        read = self.call('tasks_get', {'task_id': task['id'].upper()}, ctx=worker)
-        self.assertEqual((read.status, read.data['task']['project_id']), ('ok', self.alpha), read.to_dict())
-        written = self.call('tasks_comment', {'task_id': task['id'], 'text': 'From the worker.'}, ctx=worker)
-        self.assertEqual(written.status, 'ok', written.to_dict())
-        self.assertEqual(self.comments(task['id']), [(self.alpha, 'From the worker.')])
-        self.assertEqual([action['target_namespace'] for action in delegation.actions], ['project:' + self.alpha])
-        # A Task in another project is not looked for: the call keeps its own scope, which the assignment refuses, and
-        # the answer says nothing about where that Task is.
-        refused = self.call('tasks_comment', {'task_id': elsewhere['id'], 'text': 'Not mine.'}, ctx=worker)
-        self.assertEqual(refused.error['code'], 'forbidden', refused.to_dict())
-        self.assertNotIn('details', refused.error)
-        self.assertEqual(self.comments(elsewhere['id']), [])
-
     # -- tasks_get include ----------------------------------------------------------------------------------------
 
     def test_include_reports_every_refusal_and_keeps_the_task(self):
@@ -416,7 +346,7 @@ class TaskProjectLookupTests(Harness):
                  if 'task_id' in descriptor.input_schema.get('properties', {})}
         self.assertEqual(located, named | {'tasks_create'})
         self.assertEqual(named, {'tasks_get', 'tasks_thread_get', 'tasks_notes_list', 'tasks_associated_records',
-                                 'tasks_update', 'tasks_assign', 'tasks_comment', 'tasks_complete', 'tasks_delegate',
+                                 'tasks_update', 'tasks_assign', 'tasks_comment', 'tasks_complete',
                                  'tasks_follow',
                                  # The verified outcomes of a Task.
                                  'tasks_outcome_add', 'tasks_outcome_decide', 'tasks_outcome_report'})
@@ -489,8 +419,7 @@ class TransportLookupTests(Harness):
         # The scope options' public ids are read from the database.
         runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
-        self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()),
-                        delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()))
 
     def shown(self, internal):
         """Agents over MCP are shown a record's public id, never its internal one."""

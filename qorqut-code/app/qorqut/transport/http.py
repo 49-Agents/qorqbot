@@ -538,6 +538,29 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            if parts == ["root", "scheduled"] and request.method == "GET":
+                self.require_installation_owner(
+                    request, actor,
+                    headers="Scheduled view is for the owner's dashboard",
+                    others="Only the installation owner can read scheduled items",
+                )
+                from qorqut.scheduled_view import scheduled_view
+                data = await anyio.to_thread.run_sync(partial(scheduled_view, self.runtime))
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
+            if parts == ["root", "sessions"] and request.method == "GET":
+                self.require_installation_owner(
+                    request, actor,
+                    headers="Sessions are for the owner's dashboard",
+                    others="Only the installation owner can read sessions",
+                )
+                from qorqut.sessions.view import sessions_view
+                state = request.query_params.get("state", "all")
+                data = await anyio.to_thread.run_sync(partial(sessions_view, self.runtime, state))
+                result = response(OperationResult.ok(data, request_id=request_id))
+                result.headers["Cache-Control"] = "private, no-store"
+                return result
             if parts == ["root", "backup-notices"] and request.method in {"GET", "POST"}:
                 if request.headers.get("authorization") is not None:
                     raise DomainError("forbidden", "Backup notices are for the owner's dashboard")
@@ -822,10 +845,6 @@ class HTTPAPI:
                 if parts == ["root", "agents"] and request.method == "GET":
                     result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, "agents_list", {}))
                     return response(result)
-                if len(parts) == 4 and parts[1] == "agents" and parts[3] == "viewbox" and request.method == "GET":
-                    return await self.viewbox_board(request, context, parts[2], request_id)
-                if len(parts) == 5 and parts[1] == "agents" and parts[3:] == ["viewbox", "dismiss"] and request.method == "POST":
-                    return await self.viewbox_dismiss(request, context, parts[2], request_id)
                 if len(parts) == 4 and parts[1] == "agents" and parts[3] == "focus-layout" and request.method in {"GET", "POST"}:
                     return await self.focus_layout(request, context, parts[2], request_id)
                 if len(parts) == 4 and parts[1] == "agents" and parts[3] == "browser-surfaces" and request.method == "GET" and self.compatibility:
@@ -884,8 +903,6 @@ class HTTPAPI:
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.domains.archive.restore(context, args, options))
                 return response(result)
             if len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in {
-                    "broadcast_recipients", "broadcasts_list", "broadcasts_get", "broadcasts_create", "broadcasts_update",
-                    "broadcasts_pause", "broadcasts_resume", "broadcasts_cancel", "broadcasts_send_now",
                     "document_history_get", "files_link",
                     "management_coordinator_set", "management_list", "management_get", "management_resolve",
                     "dashboard_summary_get", "global_progress_get", "records_health", "records_reconcile",
@@ -896,19 +913,17 @@ class HTTPAPI:
                     "costs_overview",
                     "calendar_calendars_list", "calendar_events_list", "calendar_event_get",
                     "calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond",
-                    "owner_reminder", "reminders_create", "reminders_get", "reminders_list", "reminders_update", "reminders_snooze",
-                    "reminders_dismiss", "reminders_cancel",
                     "focus_get", "focus_present", "focus_edit", "focus_move", "focus_set_archived", "focus_reply", "signoffs_comment", "signoffs_notes_list", "tasks_thread_get", "crm_activity_list", "crm_activity_record",
                     "attention_get", "attention_add", "attention_remove", "todo_get", "todo_add", "todo_remove", "workers_list",
                     "workspace_types", "workspace_get",
                     "owner_conversation_get", "owner_conversation_send", "owner_conversation_mark_read", "owner_conversations_list", "owner_conversation_related", "owner_conversation_peers",
                     "timeline_view",
-                    # Project record reads and explicit links: the six project_* operations and the narrow reminder read.
+                    # Project record reads and explicit links: the six project_* operations.
                     # project_id is the six operations' own argument. The root route names the Project with it and
                     # scope=global; on a project route it must be the URL's project, and the engine refuses any target
                     # differing from the selected project.
                     "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
-                    "project_items_link", "project_items_unlink", "owner_reminders_list",
+                    "project_items_link", "project_items_unlink",
                     # Subprojects: the owner re-parents a Project from Global (no project route; the handler refuses one).
                     "project_move",
                     # Move to project: the source is the explicit source_project_id argument (null for Global), so the root
@@ -916,11 +931,11 @@ class HTTPAPI:
                     "tasks_move_targets", "tasks_move_to_project_preview", "tasks_move_to_project",
                     "tables_move_to_project_preview", "tables_move_to_project",
                     "notes_move_to_project_preview", "notes_move_to_project",
-                    # Parent-detail readers promised to the record pane: a routine's runs and a known job's own safe
-                    # result. Root reads a job from Global and a routine's runs from Global or, with no scope stated, from
+                    # Parent-detail readers promised to the record pane: a script schedule's runs (``schedules_history`` with
+                    # ``runs``) and a known job's own safe result. Root reads a job from Global and a routine's runs from Global or, with no scope stated, from
                     # the routine's own project; the project route reads its Project source. Both are normal
                     # reads through split_options, argument validation and policy, with no job browser or enumeration.
-                    "routines_runs", "jobs_get",
+                    "jobs_get",
                     # Global work: the eight neutral relationship operations that take the project-or-Global namespace, and the
                     # Task follow and Action discussion/follow and shared-tag operations. Each is the normal application call; Tags and
                     # Actions declare no scope input, so a caller passes none.
@@ -949,7 +964,10 @@ class HTTPAPI:
                     # (workflow_run_finish) is never here.
                     "workflow_run_request", "workflow_run_get", "workflow_runs_list", "workflow_run_cancel",
                     "workflow_step_done", "workflow_step_confirm", "workflow_step_skip", "workflow_run_supply",
-                    "workflow_schedule_set", "workflow_schedule_pause", "workflow_schedule_remove", "workflow_schedules_list",
+                    "schedules_session_set", "schedules_message_set", "schedules_message_snooze", "schedules_message_dismiss", "schedules_run_now", "schedules_pause", "schedules_remove",
+                    "schedules_list", "schedules_get", "schedules_history",
+                    # Script schedules (routines) are read here, never written: the dashboard keeps their reads only.
+                    "schedules_script_costs", "schedules_preview",
                     # The installed extensions: the owner's list, and switching one on or off for an agent.
                     "extensions_list", "extensions_switch"} and request.method == "POST":
                 context, _ = self.context(actor)
@@ -962,7 +980,7 @@ class HTTPAPI:
                     raise DomainError("forbidden", "This endpoint requires Global scope")
                 # A routine's runs are located from the routine id when no scope is stated; a stated scope must be Global.
                 if (parts[2] == "jobs_get" and args.get("scope") != "global") or (
-                        parts[2] == "routines_runs" and args.get("scope", "global") != "global"):
+                        parts[2] == "schedules_history" and args.get("runs") and args.get("scope", "global") != "global"):
                     raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
@@ -992,18 +1010,6 @@ class HTTPAPI:
                 result = await anyio.to_thread.run_sync(
                     lambda: self.runtime.application.invoke(context, "tasks_outcome_decide", args, options))
                 return response(result, statuses=self.statuses)
-            if parts == ["root", "operations", "agent_terminal_start"] and request.method == "POST":
-                # Chat's Start button in Terminals mode: the owner's own start of one Global agent, through the normal operation,
-                # policy and durable terminal dispatch. Only a single target is accepted here; batches stay with
-                # terminal_command_issue.
-                context, _ = self.context(actor)
-                self.require_terminals()
-                args, options = split_options(await read_json(request, limit=4096))
-                checked_fields(args, {"target_agent_id", "rationale"}, {"target_agent_id", "rationale"})
-                if options.project_id is not None or options.review_project_id is not None:
-                    raise DomainError("forbidden", "This endpoint requires Global scope")
-                result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
-                return response(result)
             if len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in {
                     "agents_message_send", "agents_messages_list", "agents_message_recipients"} and request.method == "POST":
                 context, _ = self.context(actor)
@@ -1125,7 +1131,7 @@ class HTTPAPI:
                             options = guard.check(request, tail[1], args, options)
                     if options.project_id is not None and options.project_id != context.project_id:
                         raise DomainError("forbidden", "The body cannot change the URL's selected project")
-                    if tail[1] in {"routines_runs", "jobs_get"} and args.get("scope") == "global":
+                    if (tail[1] == "jobs_get" or (tail[1] == "schedules_history" and args.get("runs"))) and args.get("scope") == "global":
                         raise DomainError("forbidden", "Global routines and jobs are read from the root route")
                     result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, tail[1], args, options))
                     return response(result, statuses=self.statuses)
@@ -1576,42 +1582,6 @@ class HTTPAPI:
         if route is None:
             raise DomainError("not_found", "Integration endpoint is not registered")
         return await route(self, request, actor, request.scope.get("qorqut.request_id", new_id()))
-
-    async def viewbox_board(self, request, context, agent_id, request_id):
-        """Owner-only bounded read of one agent's Viewbox board; conditional so a visible pane can refresh cheaply.
-
-        The private tokenless dashboard is the installation owner, so a bearer credential can never authorize this read:
-        any explicit ``Authorization`` header (agent, human, owner session, invalid or empty) is refused before the board is read.
-        """
-        if request.headers.get("authorization") is not None:
-            raise DomainError("forbidden", "The Viewbox board is for the owner's dashboard and takes no bearer credential")
-        from qorqut.viewbox_preferences import board_with_dismissals, revision
-        data = await anyio.to_thread.run_sync(partial(
-            board_with_dismissals, self.runtime.domains.viewbox, self.runtime.paths.runtime, context, agent_id))
-        # The owner's dismissals are part of what the pane shows, so they are part of the tag.
-        etag = f'W/"viewbox-{data["agent_id"]}-{data["revision"]}-{revision(data["dismissed_attention_ids"])}"'
-        candidates = {value.strip() for value in request.headers.get("if-none-match", "").split(",")}
-        if etag in candidates:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, no-store"})
-        result = response(OperationResult.ok(data, request_id=request_id))
-        result.headers["ETag"] = etag
-        result.headers["Cache-Control"] = "private, no-store"
-        return result
-
-    async def viewbox_dismiss(self, request, context, agent_id, request_id):
-        """Owner-only, idempotent: remember that one exact current placement is dismissed from the Focus queue.
-
-        Same bearer refusal as the board read. The board, its source and the viewed acknowledgements are untouched.
-        """
-        if request.headers.get("authorization") is not None:
-            raise DomainError("forbidden", "The Viewbox board is for the owner's dashboard and takes no bearer credential")
-        from qorqut.viewbox_preferences import dismiss
-        body = await read_json(request, limit=4096)
-        data = await anyio.to_thread.run_sync(partial(
-            dismiss, self.runtime.domains.viewbox, self.runtime.paths.runtime, context, agent_id, body))
-        result = response(OperationResult.ok(data, request_id=request_id))
-        result.headers["Cache-Control"] = "private, no-store"
-        return result
 
     async def focus_layout(self, request, context, agent_id, request_id):
         """Owner-only read or revision-checked save of one agent's personal Focus text blocks, plus the matching Focus card IDs.

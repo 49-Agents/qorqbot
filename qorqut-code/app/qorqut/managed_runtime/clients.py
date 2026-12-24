@@ -34,13 +34,20 @@ from pathlib import Path
 import tomllib
 
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE
+from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE
 
 CLAUDE, CODEX = "claude", "codex"
-# Keep the Claude Code fallback window above the shared handoff limit. Claude reserves some of this
+# Keep the Claude Code fallback window above each agent's handoff limit. Claude reserves some of this
 # window for its own work. Managed sessions disable its automatic compaction by default.
 HANDOFF_TOKENS = 400_000
+ORDUBASHY_HANDOFF_TOKENS = HANDOFF_TOKENS + 120_000
 CLAUDE_COMPACTION_SETTING = {"autoCompactWindow": HANDOFF_TOKENS + 60_000}
+ORDUBASHY_CLAUDE_COMPACTION_SETTING = {"autoCompactWindow": ORDUBASHY_HANDOFF_TOKENS + 60_000}
+
+
+def claude_compaction_setting(*, ordubashy=False) -> dict:
+    """The Claude Code ``autoCompactWindow`` fallback setting, kept above this agent's handoff limit."""
+    return dict(ORDUBASHY_CLAUDE_COMPACTION_SETTING if ordubashy else CLAUDE_COMPACTION_SETTING)
 # Claude Code's own memory (notes it keeps for itself under its configuration folder) is off in everything Qorqbot starts.
 CLAUDE_MEMORY_OFF = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 CLAUDE_MEMORY_SETTING = {"autoMemoryEnabled": False}
@@ -99,7 +106,7 @@ CODEX_WHOLE_INSTRUCTIONS = ("-c", f"project_doc_max_bytes={CODEX_PROJECT_DOC_MAX
 # compacts at 244,800. The same flow ran three times with a model served by another provider through a model file. Two
 # limits. A model whose maximum equals its window cannot be raised: it compacts by itself as before, and the driver reports
 # it. A model file that names no maximum gets the whole number (a reported window of 1,600,000), so ``limit`` is then
-# capped at HANDOFF_TOKENS whatever that model can really hold.
+# capped at HANDOFF_TOKENS (ORDUBASHY_HANDOFF_TOKENS for Ordubashy) whatever that model can really hold.
 CODEX_CONTEXT_WINDOW = 2_000_000
 CODEX_OWN_COMPACTION = ("-c", f"model_context_window={CODEX_CONTEXT_WINDOW}")
 CLIENTS = (CLAUDE, CODEX)
@@ -110,7 +117,7 @@ NAMES = {CLAUDE: "Claude Code", CODEX: "Codex"}
 CLAUDE_ROLE_DEFAULTS = {
     ORDUBASHY_ROLE: ("opus", "medium"),
     LEARNING_APPLIER_ROLE: ("fable", "medium"),
-    GLOBAL_WORKER_ROLE: ("sonnet", "high"),
+    "session": ("sonnet", "high"),
     WATCHER_ROLE: ("haiku", "medium"),
 }
 # What an agent is sent when it is started and nothing else is waiting for it (Ordubashy's start or restart of an agent, the

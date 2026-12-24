@@ -153,6 +153,24 @@ class LockHeldByStrangerTest(ShutdownTestCase):
 
 @unittest.skipUnless(sys.platform == "linux", "process tests run on Linux here")
 class LiveHostTest(ShutdownTestCase):
+    def test_deploy_closes_all_session_hosts_and_keeps_their_folders(self):
+        session_folders = [self.instance / "operations" / "agents" / "general" / "sessions" / name
+                           for name in ("one", "two")]
+        for folder in session_folders:
+            folder.mkdir(parents=True)
+            (folder / "BRIEF.md").write_text("Keep this session's work.\n")
+        manager, manager_state = self.start_host()
+        session_hosts = [self.start_host(folder=str(folder)) for folder in session_folders]
+        report = shutdown.shutdown(self.instance, 20)
+        self.assertTrue(report["ok"], report)
+        entries = self.entries(report)
+        for host, state in [(manager, manager_state), *session_hosts]:
+            self.assertEqual(entries[state.name]["result"], "closed")
+            wait_for(lambda: not layout.process_alive(host.host_pid, host.host_identity), 10, message="host gone")
+            self.assertFalse(layout.process_alive(host.claude_pid, host.claude_identity))
+        for folder in session_folders:
+            self.assertEqual((folder / "BRIEF.md").read_text(), "Keep this session's work.\n")
+
     def test_a_live_host_is_closed_gracefully_and_a_second_run_finds_nothing(self):
         first_host, first_state = self.start_host()
         second_host, second_state = self.start_host()

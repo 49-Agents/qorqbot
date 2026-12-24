@@ -45,11 +45,6 @@ def active_role_holders(connection, role: str) -> list[str]:
         if (data := global_profile_data(row)) is not None and data["role"]["id"] == role]
 
 
-def active_role_count(connection, role: str) -> int:
-    """How many active supported globals hold ``role`` right now."""
-    return len(active_role_holders(connection, role))
-
-
 def active_role_holder(connection, role: str) -> str | None:
     """The one active supported global holding ``role``, or None when none is registered.
 

@@ -194,13 +194,8 @@ class VisibilityTest(Base):
         self.assertEqual(self.pending(self.runtime.worker), [])
         self.assertEqual(len(self.pending(self.runtime.coordinator)), 1)
 
-    def test_not_visible_to_a_delegated_coordinator_or_after_unbinding(self):
-        from dataclasses import replace
+    def test_not_visible_after_unbinding(self):
         self.notes.message(event())
-        delegated = replace(self.runtime.coordinator, delegation_assignment_id=OTHER_ID, delegation_binding_id=OTHER_ID, delegation_generation=1)
-        with self.runtime.database.read() as uow:
-            row = uow.connection.execute("SELECT * FROM inbox_events WHERE source_type='slack_messages'").fetchone()
-            self.assertFalse(self.inbox.event_visible(delegated, row, uow))
         store.delete(self.runtime.paths.instance_root)
         self.assertEqual(self.pending(self.runtime.coordinator), [])
 

@@ -215,10 +215,8 @@ class SignoffService:
 
         The brief is stored as an ordinary input Signoff so its write and replay paths keep their normal
         authorization.  Its read projection is narrower: only the installation owner or the configured,
-        non-delegated coordinator may see the submitted owner words and source evidence.
+        coordinator may see the submitted owner words and source evidence.
         """
-        if context.delegation_assignment_id is not None:
-            return False
         installation = uow.connection.execute(
             "SELECT owner_principal_id FROM installation WHERE id='service'"
         ).fetchone()
@@ -249,7 +247,7 @@ class SignoffService:
         params=[*scope_params, *caps, *projects]
         # Apply the same audience before counting, paging or returning a saved response. The immutable
         # proposer identifies the original coordinator even when an old brief has no structured evidence.
-        if (context.principal_kind == "agent" and context.delegation_assignment_id is None
+        if (context.principal_kind == "agent"
                 and is_coordinator(uow.connection, context.principal_id)):
             clause += " AND (s.operation_name <> ? OR s.proposer_principal_id = ?)"
             params.extend((BRIEF_SUBMIT, context.principal_id))

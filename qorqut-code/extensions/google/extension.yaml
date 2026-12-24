@@ -15,5 +15,5 @@ setup:
   guide: instructions/setup.md
   tools: [google_setup_start, google_setup]
 agents:
-  allowed: [ordubashy, global-worker]
-  on_after_setup: [ordubashy, global-worker]
+  allowed: [ordubashy, session]
+  on_after_setup: [ordubashy]

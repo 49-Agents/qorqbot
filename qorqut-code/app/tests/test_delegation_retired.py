@@ -92,6 +92,13 @@ class RemovedPartsTest(unittest.TestCase):
         self.assertFalse(hasattr(handoff_worker, "main"))
         self.assertNotIn("durable_delegation", inspect.signature(workspace.documents).parameters)
 
+    def test_the_assignment_code_is_gone(self):
+        root = Path(preparation.__file__).parents[1]
+        for name in ("agents/operational_delegation.py", "composition/delegation.py"):
+            self.assertFalse((root / name).exists(), name)
+        from qorqut_operations.application import engine
+        self.assertNotIn("delegation", inspect.signature(engine.Application).parameters)
+
     def test_no_agent_route_for_delegation_remains(self):
         from qorqut.service import web
         self.assertNotIn("/api/agent/delegation", inspect.getsource(web))

@@ -1,9 +1,9 @@
-"""What a managed session needs from the service before its host starts, and the broadcast port into it.
+"""What a managed session needs from the service before its host starts.
 
-``prepare_managed`` prepares an agent's workspace and builds its launch environment (the managed runtime calls it on every open).
-``input_existing`` is the trusted broadcast port: one delivery through the shared input arbiter, never an open."""
+``prepare_managed`` prepares an agent's workspace and builds its launch environment (the managed runtime calls it on every open)."""
 
 from contextlib import nullcontext
+from threading import Lock
 
 from qorqut import agent_cli_launch
 from qorqut.agents.global_scope import active_global
@@ -21,6 +21,8 @@ class ManagedLaunch:
         self.global_environment = global_environment or (lambda: {})
         self.agent_environment = agent_environment
         self.version_provider = version_provider or installed_versions
+        self._versions = None
+        self._versions_lock = Lock()
         self.preparation = preparation
         if type(capture_transcripts) is not bool:
             raise ValueError("Transcript capture selection must be a boolean")
@@ -49,7 +51,12 @@ class ManagedLaunch:
 
     def prepare(self, agent_id, versions=None):
         """Write the agent's prepared workspace (instructions, settings, hooks, Codex configuration) for the installed CLIs."""
-        versions = versions or self.version_provider()
+        if versions is None:
+            with self._versions_lock:
+                if self._versions is None:
+                    found = self.version_provider()
+                    self._versions = {"claude-code": found} if isinstance(found, str) else dict(found)
+                versions = dict(self._versions)
         if isinstance(versions, str):
             versions = {"claude-code": versions}
         return self.preparation(self.runtime.resolver, Principal(agent_id, "agent"), endpoint=self.service_url, versions=versions,
@@ -70,33 +77,3 @@ class ManagedLaunch:
             self.prepare(agent_id)
             env = agent_cli_launch.session_environment(dict(self._environment(profile, None)))
             return {"workspace": str(agent_workspace(self.runtime.paths, agent_id)), "env": env}
-
-    def input_existing(self, project_id, agent_id, data, key=None):
-        """Trusted broadcast port: it has no owner check because the dispatcher has already persisted an authorized broadcast.
-        Only a session the shared arbiter can reach receives it (``key`` is the delivery's idempotency key)."""
-        if not isinstance(data, str) or len(data) > 65536:
-            raise DomainError("validation_error", "Broadcast input requires bounded text")
-        with self.runtime.database.read() as uow:
-            row = None if project_id is not None else uow.connection.execute(
-                "SELECT * FROM agent_profiles WHERE agent_id=? AND status='active'", (agent_id,)).fetchone()
-            if row is None or active_global(uow.connection, agent_id) is None:
-                return {"state": "unavailable", "detail": "Agent is unavailable"}
-        if key is None:
-            return {"state": "unavailable", "detail": "An agent is reached through its Chat session only"}
-        return self._native_input(agent_id, data, key)
-
-    def _native_input(self, agent_id, data, key):
-        """One broadcast delivery through the arbiter, reported in the dispatcher's vocabulary."""
-        from qorqut.native_chat.contracts import InputRequest, NativeChatError, STATE_FAILED, STATE_SUBMITTED, STATE_UNCERTAIN, TYPE_BROADCAST
-        try:
-            result = self.runtime.native_chat.arbiter.submit(InputRequest(agent_id, TYPE_BROADCAST, key, data))
-        except NativeChatError as error:
-            return {"state": "failed", "detail": error.message}
-        if result.state == STATE_SUBMITTED:
-            return {"state": "delivered", "evidence": result.evidence}
-        if result.state == STATE_UNCERTAIN:
-            return {"state": "uncertain", "detail": "The delivery outcome is uncertain"}
-        if result.state == STATE_FAILED:
-            return {"state": "failed", "detail": result.reason or "The delivery failed"}
-        # Rejected or deferred: nothing was delivered.
-        return {"state": "unavailable", "detail": result.reason or "No verified session is ready"}

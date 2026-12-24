@@ -32,7 +32,7 @@ MAX_RECORD = 96 * 1024 * 1024
 # (see RETIRED below).
 SOURCES = {"host": "qorqut-code", "roles": "qorqut-agentic", "email": "email-management",
            "content": "qorqut-content", "content-library": "content-library", "paper": "qorqut-paper", "fastmail": "qorqut-fastmail"}
-CORE = {"email-management", "agent-terminal-control"}
+CORE = {"email-management"}
 # The content and paper entries are retired-only data kept so a recorded binding that named them still re-verifies. Never
 # remove them while any binding records the id; only selecting them anew is refused (see RETIRED).
 OPTIONAL = {
@@ -269,9 +269,9 @@ def initialize_installation(paths, prepared):
 
 # Roles every stored binding has bound since the schema-2 layout. A stored record (the installed one, and every binding a
 # retained update witnessed) is verified against this set forever: a role added later must never be required of them.
-STORED_REQUIRED_ROLES = frozenset({"ordubashy", "global-worker", "learning-applier"})
+STORED_REQUIRED_ROLES = frozenset({"ordubashy", "learning-applier"})
 # Roles a binding built by this release (a fresh import or a managed update's target) must bind.
-REQUIRED_ROLES = STORED_REQUIRED_ROLES | {"watcher"}
+REQUIRED_ROLES = STORED_REQUIRED_ROLES | {"watcher", "session"}
 
 
 def _verify_inventory(inventory, selected, manifest_digest, *, required_roles=STORED_REQUIRED_ROLES):
@@ -314,7 +314,7 @@ def _verify_inventory(inventory, selected, manifest_digest, *, required_roles=ST
     packages = {p["id"]: p for p in inventory["packages"]}
     # Older bindings must remain verifiable for explicit updates and retained ancestry.
     # Fresh imports require the instruction libraries separately; active reads require their current catalog entries.
-    expected = {"imported-host-builtins", "imported-roles", "imported-email-management", "imported-terminal-control"}
+    expected = {"imported-host-builtins", "imported-roles", "imported-email-management"}
     if not expected <= packages.keys() or any(not packages[p]["native"]["enabled"] for p in expected):
         raise ValueError("Missing required active core packages")
     _verify_roles(inventory, required_roles)

@@ -1,4 +1,4 @@
-"""Safe reminder views: the shared operation shape, and the plain shape the legacy owner reminder tools return."""
+"""Safe reminder views: the one shape callers see (a joined reminder + schedule row, see ``service.ROWS``)."""
 import json
 
 
@@ -28,10 +28,3 @@ def record(row, *, names, link=None, link_available=True):
         "due_at": row["due_at"] if due else None, "next_at": upcoming,
         "created_at": row["created_at"], "updated_at": row["updated_at"],
     }
-
-
-def legacy(row):
-    """The plain shape of the retired Telegram-backed owner reminder tools; the id and revision are the shared ones."""
-    due = row["state"] == "due"
-    return {"reminder_id": row["id"], "revision": row["revision"], "text": row["text"],
-            "at": row["due_at"] if due else (row["next_at"] or row["due_at"]), "state": row["state"]}

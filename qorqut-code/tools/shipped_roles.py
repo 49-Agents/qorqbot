@@ -27,6 +27,7 @@ ROLE_FOLDERS = (
     "qorqut-roles/agent-roles/roles",
 )
 LIST_PATH = "qorqut-code/app/qorqut/migration/shipped_roles.json"
+RETIRED_ROLE_IDS = frozenset({"global-worker"})
 
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 ID_LINE = re.compile(r"^id: *([^'\"\s#]+) *$", re.MULTILINE)
@@ -94,9 +95,11 @@ def entries(repository, revision="HEAD"):
     sorted by id, version and hash. No entry is ever dropped."""
     roles = {}
     for role in listed_roles(Path(repository) / LIST_PATH):
-        roles.setdefault(role["sha256"], role)
+        if role["id"] not in RETIRED_ROLE_IDS:
+            roles.setdefault(role["sha256"], role)
     for role in history_roles(repository, revision) + working_tree_roles(repository):
-        roles.setdefault(role["sha256"], role)
+        if role["id"] not in RETIRED_ROLE_IDS:
+            roles.setdefault(role["sha256"], role)
     ordered = sorted(roles.values(), key=lambda role: (role["id"], tuple(int(part) for part in role["version"].split(".")), role["sha256"]))
     return {"schema_version": 1, "roles": ordered}
 

@@ -441,7 +441,7 @@ class FileSources:
     def _caller(self, ctx, uow):
         """The current context of an active Global agent acting as itself; never an owner or a delegated identity."""
         ctx = self.app.current_context(ctx, uow)
-        if ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+        if ctx.principal_kind != "agent":
             raise DomainError("forbidden", "File sources are limited to the active Global agents themselves")
         return ctx
 

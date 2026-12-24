@@ -101,12 +101,12 @@ class UniqueRecordIdTests(unittest.TestCase):
         self.refused(entity, (second, 'shared-entity', 'Label', STAMP, STAMP))
 
     def test_a_routine_id_is_refused_in_every_other_namespace(self):
-        routine = ('INSERT INTO routines(namespace,project_id,id,name,scope,target,schedule,timezone,status,job_kind,'
-                   'arguments_json,timeout_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        routine = ('INSERT INTO routines(namespace,project_id,id,name,scope,target,job_kind,'
+                   'arguments_json,timeout_seconds,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
 
         def values(scope):
             return (scope or 'global', scope, 'shared-routine', 'Routine', 'global' if scope is None else 'project', 'target',
-                    '0 9 * * *', 'UTC', 'active', 'kind', '{}', 60, STAMP, STAMP)
+                    'kind', '{}', 60, STAMP)
         self.check(routine, values)
 
     def test_a_learning_candidate_id_and_a_learning_run_id_are_refused_in_every_other_scope(self):

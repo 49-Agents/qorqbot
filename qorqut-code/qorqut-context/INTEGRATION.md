@@ -42,7 +42,7 @@ the old-to-new path map for anyone migrating code or notes that still use the fo
 | `qorqut_operations.context_usage` | `qorqut_context.integration.usage` (ledger, collector, operations) |
 | host `shared_context` driver, loop, reader, service | `qorqut_context.integration.driver`, `.loop`, `.reading`, `.service` |
 | host question store and operations | `qorqut_context.integration.questions` |
-| the four storage contributions and their authority, delegation, history and policy declarations | `qorqut_context.integration.registration` |
+| the four storage contributions and their authority, history and policy declarations | `qorqut_context.integration.registration` |
 
 The host composes `qorqut_context.integration.service.compose_context(application, locations, settings, *, instruct_roles,
 coordinator)` and `ContextServices`, supplies explicit `ContextLocations`, and remains the only owner that starts and stops the
@@ -254,13 +254,11 @@ is the selected owning namespace; nothing is authority here (not the path, the m
   max_content_bytes=None) -> Admission(input_id, reserved_event_id, plan_digest, expected_revision)` prepares the binding first and
   its input second as two records of the host adapter's plan (one transaction; the deferred FK closes the pair). It refuses text that
   is not exactly the JSON plan, a digest that is not the SHA-256 of the text's UTF-8 bytes, a base that is not the plan's
-  `expected_revision`, attribution that does not name the builder's caller or that carries a delegation other than the caller's
-  own authenticated one, a namespace other than the caller's selected scope and a
+  `expected_revision`, attribution that does not name the builder's caller or that carries a delegation (delegation is gone), a namespace other than the caller's selected scope and a
   reserved event ID any queue input, attempt or other reservation holds (`conflict`).
-* The attribution's `delegation` value is closed and required: `null` for a direct caller, otherwise exactly `{binding_id,
-  assignment_id, generation}` (two canonical UUIDs and a positive integer, on an agent principal) copied from the authenticated
-  `InvocationContext` by `delegation_of(ctx)`; no credential, hash, lease or decision is ever part of it. `admit`, the database
-  (a binding trigger) and every `load` enforce the shape, and `admit` also requires it to equal the builder's context.
+* The attribution's `delegation` value is required and is `null`: durable delegation is gone, and the key stays because the
+  stored shape (a binding trigger and every `load`) still checks it. A binding stored earlier with a delegation object still
+  reads, and its edit is refused when it is rechecked. `admit` refuses any other value.
 * The database refuses: a reserved-path input without its matching binding (the path, `add`, fixed metadata with exactly three
   fields, exactly five payload fields, the same submitter as the attribution, a null event ID and attempt zero); a binding for an
   input that already exists or for a non-GENERAL input; a reservation of an event ID some input or attempt used; an attempt or input

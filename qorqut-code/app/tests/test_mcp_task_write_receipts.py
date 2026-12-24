@@ -22,7 +22,6 @@ TASK = {
     "notes": [{"id": "note-new", "body": "Quotes requested.", "created_at": "2026-12-12T10:00:00Z"},
               {"id": "note-old", "body": "Started.", "created_at": "2026-12-11T10:00:00Z"}],
     "notes_next_cursor": "older", "note_count": 2,
-    "plan": ["Ask both for a quote", "Compare"], "plan_template": None, "queue_rank": 4.5,
     "overview": "Two quotes for the pilot order.", "status_line": "Waiting on the budget.",
     "next_step": "Approve the budget, then send Acme the brief.",
     "tags": ["buying"], "fields": {"quote_count": 0, "note": ""}, "archived": False,
@@ -58,7 +57,7 @@ class TaskWriteReceiptTests(unittest.TestCase):
             "unresolved_blockers": ["task-b2"], "next_step": "Send the brief."})
         # The record's history, holders and untouched fields are read back only in full detail.
         for dropped in ("title", "notes", "children", "blockers", "assignees", "workers", "overview",
-                        "status_line", "input_version", "note_count", "plan", "tags"):
+                        "status_line", "input_version", "note_count", "tags"):
             self.assertNotIn(dropped, data["task"])
 
     def test_a_create_receipt_names_the_new_task_its_project_and_holders(self):
@@ -90,24 +89,10 @@ class TaskWriteReceiptTests(unittest.TestCase):
         self.assertNotIn("note", data["task"])
         self.assertNotIn("note_count", data["task"])
 
-    def test_assign_and_delegate_receipts_say_who_holds_it_now(self):
+    def test_assign_receipt_says_who_holds_it_now(self):
         assigned = self.receipt("tasks_assign", {"task_id": TASK["id"], "assignee_ids": ["agent-b"]})
-        delegated = self.receipt("tasks_delegate", {"task_id": TASK["id"], "worker_id": "agent-b", "brief": "Ask both."},
-                                 handoff={"worker_id": "agent-b", "state": "queued", "inbox_event_id": 12})
 
         self.assertEqual(assigned["task"]["assignees"], [{"id": "agent-a", "kind": "agent", "name": "Scout"}])
-        self.assertEqual(delegated["task"]["workers"][0]["id"], "agent-b")
-        self.assertEqual(delegated["handoff"], {"worker_id": "agent-b", "state": "queued", "inbox_event_id": 12})
-
-    def test_a_delegation_that_states_a_plan_receipts_the_plan_it_stored(self):
-        handed = copy.deepcopy(TASK)
-        handed.update({"plan": ["Ask both for a quote", "Compare"], "plan_template": "Quote round"})
-        data = self.receipt("tasks_delegate", {"task_id": TASK["id"], "worker_id": "agent-b", "brief": "Ask both.",
-                                               "template": "Quote round"}, task=handed)
-
-        self.assertEqual(data["task"]["plan"], ["Ask both for a quote", "Compare"])
-        self.assertEqual(data["task"]["plan_template"], "Quote round")
-        self.assertEqual(data["task"]["workers"][0]["id"], "agent-b")
 
     def test_a_completion_receipt_gives_the_final_state_and_the_children_it_closed(self):
         closed = copy.deepcopy(TASK)
@@ -186,12 +171,6 @@ class TaskWriteReceiptTests(unittest.TestCase):
         data = self.receipt("tasks_update", {"task_id": TASK["id"], "changes": {"overview": "o" * 3000}}, task=long)
 
         self.assertEqual(data["task"]["overview"], {"characters": 3000, "read": "response_detail=full"})
-
-    def test_side_effects_besides_the_task_are_kept_whole(self):
-        data = self.receipt("tasks_delegate", {"task_id": TASK["id"], "worker_id": "agent-b", "brief": "Ask both."},
-                            handoff={"worker_id": "agent-b", "state": "recorded"})
-
-        self.assertEqual(data["handoff"], {"worker_id": "agent-b", "state": "recorded"})
 
     def test_an_idempotent_replay_presents_the_same_receipt(self):
         replay = value()

@@ -91,7 +91,7 @@ class Base(unittest.TestCase):
         self.client = FakeClient()
         self.extension = Treg(client=self.client)
         self.registry = Registry()
-        self.profile = NS(data={"role": {"id": "global-worker"}, "status": "active"}, scope=NS(kind="ecosystem"))
+        self.profile = NS(data={"role": {"id": "session"}, "status": "active"}, scope=NS(kind="ecosystem"))
         resolver = NS(profile=lambda principal, connection=None: (self.profile, None))
         # The paid-lookup door is core's; treg offers it its provider at install, and these tests never buy through it.
         self.door = PaidLookups(NS())
@@ -107,7 +107,7 @@ class Base(unittest.TestCase):
         self.folder.write("setup.json", json.dumps({"key": key}, sort_keys=True).encode())
 
     def invoke(self, name, args, *, worker=True, coordinator=None, context=None):
-        with mock.patch("qorqut.agents.worker_access.is_worker", return_value=worker), \
+        with mock.patch("qorqut.agents.session_access.is_session", return_value=worker), \
                 mock.patch("qorqut.management.ManagementService._coordinator", return_value=coordinator):
             return self.registry.descriptors[name].read(context or self.agent, args, None, NS(connection=None))
 
@@ -179,7 +179,7 @@ class AccessTest(Base):
         self.refused("forbidden", self.invoke, operations.SEARCH, {"query": "k"}, worker=False, coordinator="another-agent")
         self.profile.data["role"]["id"] = "learning-applier"
         self.refused("forbidden", self.invoke, operations.SEARCH, {"query": "k"}, worker=False)
-        self.profile.data.update(role={"id": "global-worker"}, status="archived")
+        self.profile.data.update(role={"id": "session"}, status="archived")
         self.refused("forbidden", self.invoke, operations.SEARCH, {"query": "k"})
         owner = NS(principal_kind="human", principal_id="owner", principal=object(), project_id=None)
         self.refused("forbidden", self.invoke, operations.SEARCH, {"query": "k"}, context=owner)

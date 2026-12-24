@@ -203,6 +203,16 @@ class TerminalProjection(Fixture):
         for terminal in (False, True):
             settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
             self.assertEqual(settings["autoCompactWindow"], 460_000)
+        for role in ("session", "learning-applier", "watcher"):
+            self.data["role"] = {"id": role}
+            for terminal in (False, True):
+                settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
+                self.assertEqual(settings["autoCompactWindow"], 460_000, (role, terminal))
+        self.data["role"] = {"id": "ordubashy"}
+        with mock.patch("qorqut.management.identity.configured_ordubashy", lambda uow: "agent-1"):
+            for terminal in (False, True):
+                settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
+                self.assertEqual(settings["autoCompactWindow"], 580_000, terminal)
 
     def test_the_launch_settings_switch_claude_codes_own_memory_off(self):
         settings = json.loads(self.build(False).files[".qorqut/claude-launch-settings.json"])

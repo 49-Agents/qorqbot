@@ -1,0 +1,247 @@
+'use strict';
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+let chromium;
+try { ({chromium}=require('playwright')); } catch (_) { /* Optional local browser dependency. */ }
+const executable=process.env.CHROME_PATH || chromium?.executablePath();
+const available=!!chromium && fs.existsSync(executable);
+const browserTest=(name,run)=>test(name,{skip:!available && 'Local Playwright Chromium is unavailable'},run);
+const root=path.join(__dirname,'..');
+const coreSource=fs.readFileSync(path.join(root,'js','core.js'),'utf8');
+const avatarHelpers=coreSource.slice(0,coreSource.indexOf('// Task/signoff scope identity:'));
+
+async function panelFixture({sessions,theme='dark',clock=false}={}) {
+  const browser=await chromium.launch({headless:true,executablePath:executable});
+  const page=await browser.newPage({viewport:{width:900,height:700},deviceScaleFactor:1});
+  if(clock)await page.clock.install();
+  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.setContent('<main id="pane" style="width:720px;padding:16px"><form class="gchat-composer"><textarea rows="1" placeholder="Message"></textarea></form></main>');
+  if(theme==='light')await page.evaluate(()=>{document.documentElement.dataset.theme='light';});
+  for(const file of ['app.css','css/theme-light.css','css/chat-view.css','css/workflow-panel.css','css/global-chat.css','css/managed-chat.css'])
+    await page.addStyleTag({path:path.join(root,file)});
+  await page.addScriptTag({content:avatarHelpers});
+  await page.evaluate(rows=>{
+    window.coreData=value=>value?.data ?? value;
+    window.requests=[];
+    window.api=async url=>{
+      requests.push(url);
+      if(url==='/root/sessions?state=active')return {data:{sessions:structuredClone(rows)}};
+      return {};
+    };
+  },sessions);
+  await page.addScriptTag({path:path.join(root,'js','workflow-panel.js')});
+  await page.evaluate(()=>{
+    const composer=document.querySelector('.gchat-composer');
+    const workingTag=document.createElement('span');
+    workingTag.className='gchat-working-tag';workingTag.hidden=true;
+    composer.append(workingTag);
+    window.opened=[];
+    window.panelCtrl=chatSessionsPanelMount(composer,'ord',{
+      agent:{agent_id:'ord',name:'Ordubashy',role:{id:'ordubashy'}},
+      visible:()=>true,onChange:()=>{},workingTag,openSession:item=>opened.push(item.id),
+    });
+  });
+  const liveCount=sessions.filter(item=>['queued','starting','running','waiting'].includes(item.state)).length;
+  if(liveCount>0){
+    await page.waitForFunction(count=>document.querySelectorAll('.wfpanel-agent').length===count,liveCount);
+  }else{
+    await page.waitForFunction(()=>document.querySelector('.wfpanel-agents')?.textContent==='No active sessions');
+  }
+  return {browser,page,errors};
+}
+
+browserTest('paintSessions hides ended/crashed rows, formats today vs older local times, keeps sort, and styles states',async()=>{
+  const now=new Date();
+  const todayAt=new Date(now.getTime()-12*60000);
+  const olderAt=new Date(now.getFullYear(),now.getMonth(),now.getDate()-2,9,15,0);
+  const oldestAt=new Date(now.getFullYear(),now.getMonth(),now.getDate()-3,16,5,0);
+  const startedRecently=new Date(now.getTime()-20000);
+  const sessions=[
+    {id:'s-ended',title:'weekly-report',state:'ended',created_at:todayAt.toISOString()},
+    {id:'s-crashed',title:'weekly-report',state:'crashed',created_at:todayAt.toISOString()},
+    {id:'s-waiting',title:'weekly-report',state:'waiting',created_at:olderAt.toISOString()},
+    {id:'s-queued',title:'weekly-report',state:'queued',created_at:oldestAt.toISOString(),started_at:startedRecently.toISOString()},
+    {id:'s-running',title:'weekly-report',state:'running',created_at:todayAt.toISOString()},
+  ];
+  const {browser,page,errors}=await panelFixture({sessions});
+  try {
+    const expectedToday=await page.evaluate(iso=>new Date(iso).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}),todayAt.toISOString());
+    const expectedOlder=await page.evaluate(iso=>{
+      const d=new Date(iso);
+      return `${d.toLocaleDateString([],{month:'short',day:'numeric'})}, ${d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}`;
+    },olderAt.toISOString());
+    const expectedOldest=await page.evaluate(iso=>{
+      const d=new Date(iso);
+      return `${d.toLocaleDateString([],{month:'short',day:'numeric'})}, ${d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}`;
+    },oldestAt.toISOString());
+
+    assert.deepEqual(await page.evaluate(()=>requests),['/root/sessions?state=active']);
+    assert.deepEqual(
+      await page.locator('.wfpanel-agent').evaluateAll(nodes=>nodes.map(n=>n.dataset.sessionId)),
+      ['s-running','s-waiting','s-queued'],
+    );
+    const rowTexts=await page.locator('.wfpanel-agent').allTextContents();
+    assert.equal(rowTexts[0].toLowerCase().includes('running'),false);
+    assert.match(rowTexts[0],new RegExp(`^weekly-report · ${expectedToday.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} · 12 min$`));
+    assert.match(rowTexts[1],new RegExp(`^weekly-report · ${expectedOlder.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} · waiting\\d+ h(?: \\d+ min)?$`));
+    assert.equal(rowTexts[2],`weekly-report · ${expectedOldest} · queued<1 min`);
+    assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state .mchat-dots i').count(),3);
+    assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state').getAttribute('aria-label'),'running');
+    assert.equal(await page.locator('[data-session-id="s-waiting"] .mchat-dots').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-queued"] .mchat-dots').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-crashed"]').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-ended"]').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-running"] .wfpanel-session-state.danger').count(),0);
+
+    const avatarsBefore=await page.locator('.wfpanel-agent .wfpanel-agent-mark svg.qorqbot-spirit').evaluateAll(nodes=>nodes.map(n=>n.outerHTML));
+    assert.equal(avatarsBefore.length,3);
+    assert.ok(new Set(avatarsBefore).size>1,'expected distinct faces across different session ids');
+    await page.evaluate(()=>panelCtrl.refresh(true));
+    await page.waitForFunction(()=>requests.length===2);
+    const avatarsAfter=await page.locator('.wfpanel-agent .wfpanel-agent-mark svg.qorqbot-spirit').evaluateAll(nodes=>nodes.map(n=>n.outerHTML));
+    assert.deepEqual(avatarsAfter,avatarsBefore);
+
+    const metrics=await page.evaluate(()=>{
+      const probe=colorVar=>{
+        const el=document.createElement('span');el.style.color=`var(${colorVar})`;
+        document.querySelector('.wfpanel').append(el);
+        const color=getComputedStyle(el).color;el.remove();return color;
+      };
+      const expected={fg:probe('--fg'),fg2:probe('--fg-2')};
+      const rows=[...document.querySelectorAll('.wfpanel-agent')].map(row=>{
+        const mark=row.querySelector('.wfpanel-agent-mark');
+        const title=row.querySelector('.wfpanel-session-title');
+        const time=row.querySelector('.wfpanel-session-time');
+        const state=row.querySelector('.wfpanel-session-state');
+        const duration=row.querySelector('.wfpanel-session-duration');
+        const rRect=row.getBoundingClientRect();
+        const mRect=mark.getBoundingClientRect();
+        const tRect=title.getBoundingClientRect();
+        const tmRect=time.getBoundingClientRect();
+        const sRect=state.getBoundingClientRect();
+        const dRect=duration.getBoundingClientRect();
+        return {
+          id:row.dataset.sessionId,
+          rowHeight:rRect.height,
+          rowRight:rRect.right,
+          titleFont:getComputedStyle(title).fontSize,
+          stateFont:getComputedStyle(state).fontSize,
+          durationFont:getComputedStyle(duration).fontSize,
+          durationRight:dRect.right,
+          stateRight:sRect.right,
+          topDelta:Math.max(Math.abs(tRect.top-sRect.top),Math.abs(tmRect.top-sRect.top),Math.abs(tRect.top-dRect.top),Math.abs(tRect.top-mRect.top)),
+          bottomDelta:Math.max(Math.abs(tRect.bottom-sRect.bottom),Math.abs(tmRect.bottom-sRect.bottom),Math.abs(tRect.bottom-dRect.bottom),Math.abs(tRect.bottom-mRect.bottom)),
+          stateColor:getComputedStyle(state).color,
+          durationColor:getComputedStyle(duration).color,
+        };
+      });
+      return {expected,rows};
+    });
+
+    for(const row of metrics.rows){
+      assert.equal(row.titleFont,row.stateFont);
+      assert.equal(row.titleFont,row.durationFont);
+      assert.ok(row.topDelta<=1,`expected aligned tops, got ${row.topDelta}`);
+      assert.ok(row.bottomDelta<=1,`expected aligned bottoms/baselines, got ${row.bottomDelta}`);
+      assert.ok(row.rowHeight<=25,`expected compact ~24px row, got ${row.rowHeight}`);
+      assert.ok(row.durationRight>row.stateRight,`expected duration right of state`);
+      assert.ok(Math.abs(row.rowRight-row.durationRight)<=1,`expected duration right-aligned in row`);
+      assert.equal(row.stateColor,metrics.expected.fg);
+      assert.equal(row.durationColor,metrics.expected.fg2);
+    }
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+browserTest('state colours use theme tokens in light mode too',async()=>{
+  const now=new Date().toISOString();
+  const sessions=[
+    {id:'s-waiting',title:'weekly-report',state:'waiting',created_at:now},
+    {id:'s-starting',title:'weekly-report',state:'starting',created_at:now},
+    {id:'s-crashed',title:'weekly-report',state:'crashed',created_at:now},
+    {id:'s-ended',title:'weekly-report',state:'ended',created_at:now},
+  ];
+  const {browser,page,errors}=await panelFixture({sessions,theme:'light'});
+  try {
+    const colors=await page.evaluate(()=>{
+      const probe=colorVar=>{
+        const el=document.createElement('span');el.style.color=`var(${colorVar})`;
+        document.querySelector('.wfpanel').append(el);
+        const color=getComputedStyle(el).color;el.remove();return color;
+      };
+      return {
+        fg:probe('--fg'),
+        waiting:getComputedStyle(document.querySelector('[data-session-id="s-waiting"] .wfpanel-session-state')).color,
+        starting:getComputedStyle(document.querySelector('[data-session-id="s-starting"] .wfpanel-session-state')).color,
+      };
+    });
+    assert.equal(colors.waiting,colors.fg);
+    assert.equal(colors.starting,colors.fg);
+    assert.equal(await page.locator('[data-session-id="s-crashed"]').count(),0);
+    assert.equal(await page.locator('[data-session-id="s-ended"]').count(),0);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+browserTest('paintSessions shows No active sessions when only ended or crashed sessions exist',async()=>{
+  const now=new Date().toISOString();
+  const sessions=[
+    {id:'s-crashed',title:'weekly-report',state:'crashed',created_at:now},
+    {id:'s-ended',title:'weekly-report',state:'ended',created_at:now},
+  ];
+  const {browser,page,errors}=await panelFixture({sessions});
+  try {
+    assert.equal(await page.locator('.wfpanel-agent').count(),0);
+    assert.equal(await page.locator('.wfpanel-agents').textContent(),'No active sessions');
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
+browserTest('durations format <1 min, min, h min from started_at else created_at and refresh without refetching',async()=>{
+  const base=Date.parse('2026-12-19T18:00:00Z');
+  const sessions=[
+    {id:'s-under',title:'Fresh',state:'running',started_at:new Date(base-45000).toISOString(),created_at:new Date(base-300000).toISOString()},
+    {id:'s-mins',title:'Twelve',state:'waiting',started_at:new Date(base-12*60000).toISOString(),created_at:new Date(base-25*60000).toISOString()},
+    {id:'s-hours',title:'Long',state:'queued',started_at:null,created_at:new Date(base-65*60000).toISOString()},
+  ];
+  const browser=await chromium.launch({headless:true,executablePath:executable});
+  const page=await browser.newPage({viewport:{width:900,height:700},deviceScaleFactor:1});
+  await page.clock.install({time:base});
+  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  try {
+    await page.setContent('<main id="pane" style="width:720px;padding:16px"><form class="gchat-composer"><textarea rows="1" placeholder="Message"></textarea></form></main>');
+    for(const file of ['app.css','css/theme-light.css','css/chat-view.css','css/workflow-panel.css','css/global-chat.css','css/managed-chat.css'])
+      await page.addStyleTag({path:path.join(root,file)});
+    await page.addScriptTag({content:avatarHelpers});
+    await page.evaluate(rows=>{
+      window.coreData=value=>value?.data ?? value;
+      window.requests=[];
+      window.api=async url=>{
+        requests.push(url);
+        if(url==='/root/sessions?state=active')return {data:{sessions:structuredClone(rows)}};
+        return {};
+      };
+    },sessions);
+    await page.addScriptTag({path:path.join(root,'js','workflow-panel.js')});
+    await page.evaluate(()=>{
+      const composer=document.querySelector('.gchat-composer');
+      const workingTag=document.createElement('span');
+      workingTag.className='gchat-working-tag';workingTag.hidden=true;
+      composer.append(workingTag);
+      window.panelCtrl=chatSessionsPanelMount(composer,'ord',{
+        agent:{agent_id:'ord',name:'Ordubashy',role:{id:'ordubashy'}},
+        visible:()=>true,onChange:()=>{},workingTag,openSession:()=>{},
+      });
+    });
+    await page.waitForFunction(()=>document.querySelectorAll('.wfpanel-agent').length===3);
+    assert.deepEqual(await page.locator('.wfpanel-session-duration').allTextContents(),['<1 min','12 min','1 h 5 min']);
+
+    // Keep any background refetch pending so only the local duration timer can update the rows.
+    await page.evaluate(()=>{window.api=async url=>{requests.push(url);return new Promise(()=>{});};});
+    await page.clock.runFor(30000);
+    assert.deepEqual(await page.locator('.wfpanel-session-duration').allTextContents(),['1 min','12 min','1 h 5 min']);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});

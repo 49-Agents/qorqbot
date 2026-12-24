@@ -156,11 +156,10 @@ function agentWorkspaceViews(scope, role) {
   if (role === 'ordubashy') return ['calendar', 'context_graph', 'journal'];
   return [];
 }
-// Ordubashy opens Focus and Learning Applier Context; a general worker opens its first allowed view.
+// Ordubashy opens Focus and Learning Applier Context.
 function agentWorkspaceDefault(p) {
   if (p.workspaceScope !== 'global') return null;
   if (p.workspaceRole === 'ordubashy') return 'focus';
-  if (p.workspaceRole === 'global-worker') return null;
   return agentWorkspaceViews(p.workspaceScope, p.workspaceRole)[0] || null;
 }
 

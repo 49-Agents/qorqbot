@@ -50,7 +50,7 @@ from qorqut_system import processes as _processes
 from . import account_errors
 from . import clients as table
 from . import mode as runtime_mode
-from . import models
+from . import models, session_models, session_timing
 from . import options as launch_options
 from . import state as layout
 from .client import HostUnavailable
@@ -268,11 +268,15 @@ class ManagedRuntime:
     preparation); ``launcher`` is the host launcher (default: the ``launcher`` module of this package)."""
 
     def __init__(self, runtime, *, launcher=None, prepare=None, resume=None, executable=None, clock=time.monotonic, sleep=time.sleep,
-                 idle_seconds=IDLE_SECONDS, max_opens=MAX_CONCURRENT_OPENS, ready=None, client_state=None):
+                 idle_seconds=IDLE_SECONDS, max_opens=MAX_CONCURRENT_OPENS, ready=None, client_state=None, session_row=None):
         self._runtime = runtime
         self.paths = getattr(runtime, "paths", None)
         self._launcher, self._prepare_override, self._resume_override = launcher, prepare, resume
         self._executable = executable
+        # ``session_row(agent_id) -> dict | None``: the stored session row (``client``, ``model``, ``effort``, ``started_at``) of an
+        # agent that is a session. Default: ``qorqut.sessions.store.get`` on the database.
+        self._session_row_source = session_row
+        self._timing = session_timing.StartTiming(lambda agent_id: (self._session_row(agent_id) or {}).get("started_at"))
         # ``ready(client)``: that CLI is installed and signed in. Asked only for an agent with no stored client (options.py).
         self._ready = ready
         # ``client_state()``: what each client's state is (``native_chat.client_state.states``), read once per open. Without it (and
@@ -326,10 +330,12 @@ class ManagedRuntime:
 
     @staticmethod
     def _record(found) -> dict:
+        hello = getattr(found, "hello", None)
+        resumed = hello.get("resumed") if isinstance(hello, dict) and isinstance(hello.get("resumed"), bool) else None
         return {"host_pid": found.host_pid, "host_identity": found.host_identity, "state": found.state,
                 "session_id": found.session_id, "transcript_path": found.transcript_path, "claude_pid": found.claude_pid,
                 "claude_identity": found.claude_identity, "instance": found.instance, "agent_id": found.agent_id,
-                "client": getattr(found, "agent_client", None)}
+                "client": getattr(found, "agent_client", None), "resumed": resumed}
 
     def _find(self, agent_id):
         """The agent's ``Host`` (running, or still starting), or None when none runs. Raises ``HostUnverified`` when a process
@@ -475,6 +481,7 @@ class ManagedRuntime:
                 break
         with self._guard:
             self._cursor[agent_id] = last
+        self._timing.feed(agent_id, events)
         return [event for event in events if not isinstance(event.get("seq"), int) or event["seq"] > since]
 
     def _store(self, agent_id, view, now, *, events=(), instance=None, reset=False):
@@ -528,8 +535,9 @@ class ManagedRuntime:
 
     def ensure_open(self, profile, timeout=OPEN_TIMEOUT, *, new_conversation=False) -> dict:
         """Make sure this managed agent has a ready host and return ``{"agent_id", "state", "session_id", "transcript_path",
-        "host_pid", "started"}`` (``started``: this call started it). Raises ``ManagedError``. ``timeout`` is the whole budget of this call, waiting for
-        another caller's open included.
+        "host_pid", "started"}`` (``started``: this call started it, plus ``"resumed"`` when known: True when an existing
+        conversation was resumed, False when a fresh conversation was started). Raises ``ManagedError``. ``timeout`` is the whole
+        budget of this call, waiting for another caller's open included.
 
         One open at a time per agent: a second concurrent caller waits for the first one's open and uses its host; it never
         prepares the workspace or starts anything itself. Across agents at most ``MAX_CONCURRENT_OPENS`` starts run at once; the
@@ -551,6 +559,15 @@ class ManagedRuntime:
     def _flight(self, agent_id):
         with self._guard:
             return self._flights.setdefault(agent_id, threading.Lock())
+
+    def forget(self, agent_id):
+        """Drop what is kept in memory for an agent that will not run again (a session that ended). Nothing is closed."""
+        with self._guard:
+            lock = self._flights.get(agent_id)
+            if lock is not None and not lock.locked():
+                del self._flights[agent_id]
+            for table in (self._views, self._viewed, self._cursor, self._events, self._activity_at, self._staged):
+                table.pop(agent_id, None)
 
     @contextmanager
     def _one_open(self, agent_id, deadline, *, error="open_timeout", message="The session did not become ready in time"):
@@ -618,8 +635,35 @@ class ManagedRuntime:
         from qorqut.native_chat import client_state
         return client_state.states()
 
+    def _session_row(self, agent_id):
+        if self._session_row_source is not None:
+            return self._session_row_source(agent_id)
+        database = getattr(self._runtime, "database", None)
+        if database is None:
+            return None
+        from qorqut.sessions import store as sessions_store
+        with database.read() as uow:
+            return sessions_store.get(uow.connection, agent_id)
+
+    def _session_choice(self, profile):
+        """For an agent of role ``session``: its model-list entry's launch choice (``session_models.launch_choice``), else None."""
+        if launch_options.profile_role(profile) != "session":
+            return None
+        row = self._session_row(profile["agent_id"])
+        if row is None:
+            raise ManagedError("session_unknown", "This session has no stored record")
+        instance = getattr(self.paths, "instance_root", None)
+        try:
+            return session_models.launch_choice(instance, row)
+        except DomainError as error:
+            raise ManagedError(error.code, str(error)) from None
+
     def client_for(self, profile, states=None) -> str:
-        """The effective client of this agent: its stored one, else the best ready one (``options.effective_client``)."""
+        """The effective client of this agent: its stored one, else the best ready one (``options.effective_client``). A session's
+        client is its model-list entry's."""
+        choice = self._session_choice(profile)
+        if choice is not None:
+            return choice["client"]
         if states is not None:
             ready = lambda client: (states.get(client) or {}).get("state") == "ready"  # noqa: E731
         else:
@@ -664,8 +708,12 @@ class ManagedRuntime:
             if host is not None and host.client is not None:
                 self._close_quietly(host, "now")
             raise ManagedError("resume_failed", "The selected conversation could not be resumed, so no session was opened")
-        return {"agent_id": agent_id, "state": "ready", "session_id": record.get("session_id"),
-                "transcript_path": record.get("transcript_path"), "host_pid": record.get("host_pid"), "started": started}
+        resumed = bool(resume) if started else record.get("resumed")
+        result = {"agent_id": agent_id, "state": "ready", "session_id": record.get("session_id"),
+                  "transcript_path": record.get("transcript_path"), "host_pid": record.get("host_pid"), "started": started}
+        if resumed is not None:
+            result["resumed"] = bool(resumed)
+        return result
 
     def _find_or_none(self, agent_id):
         try:
@@ -744,8 +792,13 @@ class ManagedRuntime:
         folders = [item for item in (agent_cli_launch.search_environment(env).get("PATH") or "").split(os.pathsep) if item]
         return path, folders
 
-    def _require_client(self, client, env, label="") -> str:
-        """The executable to run for ``client``, or ``cli_unavailable`` (nothing starts) in the owner's plain words."""
+    def _require_client(self, client, env, label="", command=None) -> str:
+        """The executable to run for ``client``, or ``cli_unavailable`` (nothing starts) in the owner's plain words. ``command`` is
+        a model-list wrapper (an executable file that ``exec``s into the client, so the process is the client's own)."""
+        if command:
+            if os.path.isabs(command) and os.path.isfile(command) and os.access(command, os.X_OK):
+                return command
+            raise ManagedError("cli_unavailable", "The launch command for this model is not an executable file")
         found, _searched = self._locate(client, env)
         if found:
             return found
@@ -761,7 +814,9 @@ class ManagedRuntime:
         item, name = table.entry(client), table.NAMES[client]
         # No usable client at all is said first and plainly: preparing a workspace for a client that cannot run refuses with a
         # preparation reason the owner cannot act on ("no installed agent CLI meets the baseline").
-        self._require_client(client, {}, self._label(profile))
+        choice = self._session_choice(profile)
+        command = choice["command"] if choice else None
+        self._require_client(client, {}, self._label(profile), command)
         prepared = self._prepared(agent_id)
         workspace, env = str(prepared["workspace"]), dict(prepared["env"])
         # The client runs as the owner's own command line would (their HOME, their sign-in), not with this service's private
@@ -770,10 +825,12 @@ class ManagedRuntime:
             env.setdefault(variable, value)
         # The client's own configuration folder must be the one its conversations were created in: a resume only finds its
         # conversation there, and the host passes the client nothing but this environment (``launch.json``).
+        if choice and choice["home"]:
+            env[CLIENT_HOME_VARIABLES[0] if client == table.CODEX else CLIENT_HOME_VARIABLES[1]] = choice["home"]
         for variable in CLIENT_HOME_VARIABLES:
             if variable not in env and os.environ.get(variable):
                 env[variable] = os.environ[variable]
-        found = self._require_client(client, env, self._label(profile))
+        found = self._require_client(client, env, self._label(profile), command)
         extra = agent_cli_launch.for_executable(item["provider"], found)
         args = list(extra["args"])
         args += table.always_arguments(client)
@@ -789,6 +846,10 @@ class ManagedRuntime:
         # for other roles).
         model = chosen.model if models.fits(client, chosen.model) else None
         model, effort = table.role_launch_choice(client, launch_options.profile_role(profile), model, chosen.effort)
+        if choice:
+            # A session's model and effort come from its row and its model-list entry, never from the agent's stored options. A
+            # wrapper entry has no model: the wrapper picks its own and no ``--model`` is passed.
+            model, effort = choice["model"], choice["effort"]
         args += table.allowed_tool_arguments(client, workspace)
         args += table.launch_arguments(client, model, effort, workspace)
         # The client is started with the owner's search PATH as well as the session's: a client that is a script

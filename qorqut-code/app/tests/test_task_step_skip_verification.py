@@ -1,14 +1,12 @@
-"""A coordinator's skip must not race an unfinished tool check, on a delegated Task and in the shared engine."""
-import json
+"""A coordinator's skip must not race an unfinished tool check in the shared engine."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import json
 from threading import Barrier, Event
 from unittest.mock import patch
-from uuid import uuid4
 
 from qorqut_agentic.errors import StateConflictError, VerificationBlockedError
 from qorqut_agentic.runtime import ExecutionResult
-from test_step_runner import VERIFY, RunnerFixture
 from test_workflow_step_model import LEAD, WORKER, StepModelCase
 from test_workflow_step_model import VERIFY as MODEL_VERIFY
 
@@ -59,155 +57,28 @@ def together(calls):
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-class SkipDuringVerificationTests(RunnerFixture):
-    def setUp(self):
-        super().setUp()
-        # A second step keeps the run open even if the first is skipped.
-        self.task1 = self.delegated([
-            {'text': 'Check', 'check': {'kind': 'tool', 'tool': VERIFY}, 'notify': 'done',
-             'hooks': {'done': [{'text': 'Checked.'}], 'skipped': [{'text': 'Bypassed.'}]}},
-            'Finish',
-        ])
-        self.original = self.stored(self.task1)
-
-    def snapshot(self, receipt):
-        task = self.stored(self.task1)
-        self.assertEqual((task['status'], task['revision']), (self.original['status'], self.original['revision']))
-        run = self.plans.run(task)
-        first, second = run['steps']
-        self.assertEqual((run['state'], second['id'], second['state'], second['attempts']),
-                         ('running', 's2', 'pending', []))
-        self.assertEqual(self.states(self.read(self.worker, self.task1)['plan_steps']), self.states(run['steps']))
-        self.assertEqual(len(first['attempts']), 1)
-        attempt = first['attempts'][0]
-        self.assertEqual((attempt['actor']['actor_id'], attempt['note']), (self.worker, 'Ready'))
-        self.assertEqual(self.verifier.calls, [attempt['invocation_id']])
-        with self.layer.workflows.ctx.store.reader() as conn:
-            rows = conn.execute('SELECT invocation_id, tool_ref, status, effect_state FROM invocations')
-            self.assertEqual([tuple(row) for row in rows], [(attempt['invocation_id'], VERIFY, *receipt)])
-        actor = (first['completed_by'] or {}).get('actor_id')
-        return {
-            'step': (first['state'], first['verification'], {self.worker: 'worker', self.lead: 'lead', None: None}[actor],
-                     first['completion_note']),
-            'attempt': attempt['status'],
-            'ready': [step['id'] for step in run['steps'] if step['ready']],
-            'events': [event['type'] for event in run['events'] if event['type'] != 'step_data'],
-            'hooks': [item['data']['event'] for item in first['data'] if item['kind'] == 'hook'],
-            'notices': [kind for kind, _, _ in self.events(self.task1)],
-        }
-
-    def skip(self, reason):
-        return self.step(self.lead, 'skip', self.task1, step_id='s1', reason=reason)
-
-    def check_step(self, passed, *, race):
-        self.verifier = PausedVerifier(passed)
-        self.plans.runner.runtimes = {'python': self.verifier}
-        pool = ThreadPoolExecutor(max_workers=1)
-        self.addCleanup(pool.shutdown, wait=False, cancel_futures=True)
-        done = pool.submit(self.step, self.worker, 'done', self.task1, step_id='s1', note='Ready')
-        try:
-            self.assertTrue(self.verifier.entered.wait(TIMEOUT), 'The verifier did not start')
-            before = self.snapshot(('in_flight', 'possible'))
-            self.assertEqual(before, {
-                'step': ('active', 'pending', None, None), 'attempt': 'verifying', 'ready': [],
-                'events': ['started', 'completion_attempted'], 'hooks': [], 'notices': [],
-            })
-            if race:
-                # Same action, fresh host requests. Both reach the plan while the verifier is held.
-                skips = [self.skip('No longer needed') for _ in range(2)]
-                held = self.snapshot(('in_flight', 'possible'))
-        finally:
-            self.verifier.release.set()
-            result = done.result(timeout=TIMEOUT)
-        answer = self.ok(result)
-        final = self.snapshot(('succeeded', 'completed'))
-        if race:
-            replies = [(reply.status, (reply.error or {}).get('code')) for reply in skips]
-            self.assertEqual(replies, [('error', 'validation_error')] * 2,
-                             f"During verification {held}, after release {final}, hint {answer.get('hint')!r}")
-            self.assertEqual(held, before)
-        if passed:
-            self.assertEqual(answer['next_step']['id'], 's2')
-            self.assertNotIn('hint', answer)
-            self.assertEqual(final, {
-                'step': ('completed', 'verified', 'worker', 'Ready'), 'attempt': 'verified', 'ready': ['s2'],
-                'events': ['started', 'completion_attempted', 'step_completed'],
-                'hooks': ['done'], 'notices': ['plan_step_done'],
-            })
-        else:
-            self.assertEqual(answer['next_step']['id'], 's1')
-            self.assertIn('s1', answer['hint'])
-            self.assertEqual(final, {
-                'step': ('active', 'failed', None, None), 'attempt': 'failed', 'ready': ['s1'],
-                'events': ['started', 'completion_attempted', 'verification_failed'], 'hooks': [], 'notices': [],
-            })
-            for _ in range(2):
-                self.ok(self.skip('Check waived after failure'))
-            self.assertEqual(self.snapshot(('succeeded', 'completed')), {
-                'step': ('skipped', 'failed', 'lead', 'Check waived after failure'), 'attempt': 'failed', 'ready': ['s2'],
-                'events': ['started', 'completion_attempted', 'verification_failed', 'step_skipped'],
-                'hooks': ['skipped'], 'notices': ['plan_step_note'],
-            })
-
-    def test_skip_is_refused_before_a_passing_verdict(self):
-        self.check_step(True, race=True)
-
-    def test_skip_is_refused_before_a_failing_verdict(self):
-        self.check_step(False, race=True)
-
-    def test_coordinator_can_skip_after_a_failed_verdict(self):
-        self.check_step(False, race=False)
-
-    # -- the same requests, made again ---------------------------------------------------------------------------------
-
-    def request(self, key):
-        """One skip request under a fixed request key, so that it can be repeated as the same request."""
-        return self.app.invoke(self.ctx(self.lead), 'tasks_step_skip',
-                               {'scope': 'global', 'task_id': self.task1['id'], 'step_id': 's1', 'reason': 'No longer needed'},
-                               {'idempotency_key': key, 'expected_revision': self.original['revision']})
-
-    def refuse_together(self, passed):
-        """Four concurrent skips while the verifier is held, two of them one request sent twice; answers their keys."""
-        self.verifier = PausedVerifier(passed)
-        self.plans.runner.runtimes = {'python': self.verifier}
-        keys = [str(uuid4()) for _ in range(3)]
-        keys.append(keys[0])
-        with held(self.verifier, lambda: self.step(self.worker, 'done', self.task1, step_id='s1', note='Ready')) as done:
-            before = self.snapshot(('in_flight', 'possible'))
-            for reply in together([lambda key=key: self.request(key) for key in keys]):
-                self.refused_as(reply, 'validation_error', 'is being verified')
-            self.assertEqual(self.snapshot(('in_flight', 'possible')), before)
-            self.verifier.release.set()
-            self.ok(done.result(timeout=TIMEOUT))
-        return keys
-
-    def test_refused_requests_apply_once_under_the_same_keys_after_a_failed_verdict(self):
-        keys = self.refuse_together(False)
-        self.assertEqual(self.snapshot(('succeeded', 'completed'))['step'], ('active', 'failed', None, None))
-        for reply in [*together([lambda key=key: self.request(key) for key in keys]), self.request(keys[0])]:
-            self.ok(reply)
-        self.assertEqual(self.snapshot(('succeeded', 'completed')), {
-            'step': ('skipped', 'failed', 'lead', 'No longer needed'), 'attempt': 'failed', 'ready': ['s2'],
-            'events': ['started', 'completion_attempted', 'verification_failed', 'step_skipped'],
-            'hooks': ['skipped'], 'notices': ['plan_step_note'],
-        })
-
-    def test_refused_requests_stay_refused_under_the_same_keys_after_a_passing_verdict(self):
-        keys = self.refuse_together(True)
-        verified = self.snapshot(('succeeded', 'completed'))
-        self.assertEqual(verified['step'], ('completed', 'verified', 'worker', 'Ready'))
-        for reply in together([lambda key=key: self.request(key) for key in keys]):
-            self.refused_as(reply, 'validation_error', 'already completed')
-        self.assertEqual(self.snapshot(('succeeded', 'completed')), verified)
-
-
 class EngineSkipDuringVerificationTests(StepModelCase):
     """The same rule on the shared engine, without a host: what is stored is compared row by row."""
 
     TABLES = ('runs', 'run_arguments', 'run_steps', 'run_attempts', 'run_events', 'workflow_ops', 'invocations')
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.layer.authoring.import_package(
+            {'actor_id': 'tests', 'actor_kind': 'host', 'reason': 'skip verification probe'}, 'skip-probe',
+            {'files': [
+                {'path': 'agentic.yaml', 'content': (
+                    "schema_version: 1\nid: skip-probe\nname: Skip probe\ndescription: Probe.\nentries:\n"
+                    "  - {id: probe, kind: workflow, description: Check then finish., when_to_use: Never., "
+                    "path: workflows/probe.yaml}\n")},
+                {'path': 'workflows/probe.yaml', 'content': (
+                    f"schema_version: 1\nid: probe\ndescription: Check then finish.\nsteps:\n"
+                    f"  - {{id: s1, instructions: Check, check: {{kind: tool, tool: {MODEL_VERIFY}}}}}\n"
+                    f"  - {{id: s2, instructions: Finish, depends_on: [s1]}}\n")}]})
+
     def setUp(self):
-        self.run_id = self.plan([{'instructions': 'Check', 'check': {'kind': 'tool', 'tool': MODEL_VERIFY}}, 'Finish'])['run_id']
+        self.run_id = self.start('skip-probe/probe')['run_id']
         self.attempt_op, self.skip_op = self.op(), self.op()
 
     def verifier(self, passed):

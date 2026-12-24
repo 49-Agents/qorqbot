@@ -22,7 +22,6 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import base64
 import json
-import uuid
 
 from qorqut_operations import local_time
 from qorqut_operations.actions import models
@@ -38,7 +37,6 @@ from qorqut_operations.application.plans import (DATE, IDENTITY, PAGE, TEXT, UNS
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
 from qorqut_operations.project_lifecycle import active_project_ids
 from qorqut_operations.contracts import DomainError, canonical_bytes, plain
-from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.conversations import SUMMARY, participants
 from qorqut_operations.discussion.events import emit_event
 from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state, followers
@@ -62,8 +60,6 @@ ACTION_ID = IDENTITY
 PROJECT_IDS = {"type": "array", "items": UUID, "maxItems": 50, "uniqueItems": True}
 RECORD_DESCRIPTION = (
     instruction_text('operations-record-one-atomic-completed-result-not-a-task') + models.SHARING)
-DELEGATION_DESCRIPTION = (
-    instruction_text('operations-optional-record-the-result-of-your-own-completed'))
 CORRECT_DESCRIPTION = (
     instruction_text('operations-correct-an-action-you-recorded-the-installation-owner'))
 WITHDRAW_DESCRIPTION = (
@@ -117,7 +113,7 @@ class ActionOperations:
         descriptors.append(OperationDescriptor("actions_record", schema({
             "text": models.ACTION_TEXT, "category": {"enum": list(CATEGORIES)}, "project_ids": PROJECT_IDS,
             "real_time": local_time.REAL_TIME_SCHEMA, "task_id": IDENTITY, "performed_by": UUID, "relay": RELAY, **optional,
-            "delegation_assignment_id": {**UUID, "description": DELEGATION_DESCRIPTION}, "rationale": TEXT}, ("text",)),
+            "rationale": TEXT}, ("text",)),
             **common, description=RECORD_DESCRIPTION, prepare=self.prepare_record, apply=self.apply,
             validate_targets=self.validate_record))
         changing = {**common, "resolve_namespace": change_namespace, "locate_scope": ActionLookup()}
@@ -145,35 +141,6 @@ class ActionOperations:
             return local_time.recorded_time(builder.at)
         return local_time.parse_real_time(real_time, self.clock)
 
-    def delegation(self, ctx, uow, args, category, projects):
-        """The verified assignment whose result this records, or None for the caller's own work."""
-        requested = args.get("delegation_assignment_id")
-        worker = ctx.delegation_assignment_id
-        if worker is not None and requested not in (None, worker):
-            raise DomainError("forbidden", "A delegated worker records only its own assignment's results")
-        identity = worker or requested
-        if identity is None:
-            return None
-        provider = self.application.delegation
-        assignment = provider.assignment(uow, identity) if provider is not None else None
-        # The coordinator controls every parent's assignment, so it also records the result of one another agent created.
-        if assignment is None or (assignment["parent_principal_id"] != ctx.principal_id
-                                  and (worker is not None or not is_coordinator(uow.connection, ctx.principal_id))):
-            raise DomainError("not_found", "Delegated assignment does not exist")
-        if worker is None:
-            if assignment["state"] != "completed" or not (assignment["result_json"] or {}).get("summary"):
-                raise DomainError("validation_error", "Only a completed assignment with a recorded result can be recorded",
-                                  field_errors={"delegation_assignment_id": "not completed"})
-            recorded = uow.connection.execute(
-                "SELECT 1 FROM action_logs WHERE json_extract(refs_json,'$.delegation_assignment')=? LIMIT 1", (assignment["id"],)).fetchone()
-            if recorded:
-                raise DomainError("conflict", "This assignment's result is already recorded")
-        scope = assignment["scope_json"]
-        allowed = {assignment["project_id"]} if scope.get("kind") == "project" else set(scope.get("allowed_project_ids", []))
-        if (scope.get("kind") == "project" and category != "project-operational") or not set(projects) <= allowed:
-            raise DomainError("forbidden", "The action is outside the delegated assignment's project scope")
-        return assignment
-
     @staticmethod
     def find(uow, action_id):
         return decode_row(uow.connection.execute("SELECT * FROM action_logs WHERE id=?", (action_id,)).fetchone())
@@ -181,14 +148,13 @@ class ActionOperations:
     def linked_task(self, ctx, uow, args):
         """The stored Task that ``task_id`` names, or ``None`` when the record links none.
 
-        A caller that records in its own project links a Task of that project, and a delegated worker one of the Action's
-        own scope, as before. The owner and a global agent record in Global whatever project the work was for, so their
+        A caller that records in its own project links a Task of that project. The owner and a global agent record in Global whatever project the work was for, so their
         Task is looked for in their whole reach (``TaskLookup.find``: Global, and every allowed project where they may read
         Tasks); nothing outside the reach is disclosed."""
         task_id = args.get("task_id")
         if not task_id:
             return None
-        if action_namespace(ctx, {}) != "global" or ctx.delegation_assignment_id is not None:
+        if action_namespace(ctx, {}) != "global":
             task = uow.repository("tasks", project_id=ctx.project_id).get(task_id)
             if task is None:
                 raise DomainError("validation_error", "Linked task does not exist in this action's workspace",
@@ -225,21 +191,11 @@ class ActionOperations:
         if task is not None:
             builder.expect(ref("tasks", task["id"], task["project_id"]), task)
             refs["task"] = task["id"]
-        assignment = self.delegation(ctx, uow, args, category, projects)
         performer, identity, provenance = UNSET, None, {"via": "actions_record"}
         if args.get("relay") is not None or args.get("performed_by") not in (None, ctx.principal_id):
             performer, reported = self.reported_performer(ctx, args, uow)
             provenance["relay"] = reported
             refs["reported_performer"] = performer
-        if assignment is not None:
-            # A delegated result: the worker has no principal of its own, so the performer is unknown, the caller is the
-            # recorder and the verified assignment is the provenance.
-            performer = None
-            generation = str(ctx.delegation_generation if ctx.delegation_assignment_id else assignment["execution_generation"])
-            refs.update(delegation_assignment=assignment["id"], delegation_generation=generation)
-            provenance["delegation_assignment"] = assignment["id"]
-            if ctx.delegation_assignment_id is None:
-                identity = str(uuid.uuid5(models.SOURCE_NAMESPACE, "delegation:" + assignment["id"]))
         new_action(builder, uow, text=text, category=category, projects=projects, origin=origin, refs=refs, performer=performer,
                    occurrence=self.occurrence(builder, args.get("real_time")), tags=args.get("tags", ()),
                    related=args.get("related_objects", ()), identity=identity, provenance=provenance)
@@ -247,10 +203,9 @@ class ActionOperations:
         return builder.build()
 
     def validate_record(self, ctx, plan, uow):
-        # Grants, project authorization, the linked Task's place and delegated provenance are rechecked at apply.
+        # Grants, project authorization and the linked Task's place are rechecked at apply.
         reader_scope(ctx, uow)
-        category, projects, _ = self.classified(ctx, uow, plan.arguments)
-        self.delegation(ctx, uow, plan.arguments, category, projects)
+        self.classified(ctx, uow, plan.arguments)
         if plan.arguments.get("relay") is not None or plan.arguments.get("performed_by") not in (None, ctx.principal_id):
             self.reported_performer(ctx, plan.arguments, uow)
 
@@ -259,8 +214,6 @@ class ActionOperations:
         relay = args.get("relay")
         if not relay or relay.get("kind") not in {"explicit_owner_statement", "agent_report"}:
             raise DomainError("validation_error", "Recording another performer's completed work requires their explicit statement or report")
-        if args.get("delegation_assignment_id") or ctx.delegation_assignment_id:
-            raise DomainError("validation_error", "Use either a reported performer or a verified delegated assignment")
         performer, reported = attribution(ctx, uow, relay)
         if args.get("performed_by", performer) != performer:
             raise DomainError("validation_error", "performed_by must match the reported speaker")

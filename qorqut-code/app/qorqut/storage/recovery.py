@@ -81,6 +81,14 @@ def _inside(path, base):
     return path == base or base in path.parents
 
 
+def _session_link(child):
+    """The owner's link ``agents/<type>/sessions/<name>`` to a session folder ``agents/<uuid>``: the folder is saved on its own."""
+    parent = child.parent
+    if parent.name != "sessions" or parent.parent.parent.name != "agents":
+        return False
+    return Path(os.path.realpath(child)).parent == Path(os.path.realpath(parent.parent.parent))
+
+
 def _walk(path, *, skip=SKIP_DIRECTORIES, top_skip=frozenset()):
     if path.is_symlink():
         raise DomainError("backup_incomplete", "Authored backup sources cannot be symbolic links",
@@ -98,6 +106,8 @@ def _walk(path, *, skip=SKIP_DIRECTORIES, top_skip=frozenset()):
         directories[:] = sorted(name for name in directories if name not in skip and name not in omitted)
         for name in [*directories, *sorted(names)]:
             child = Path(parent) / name
+            if child.is_symlink() and _session_link(child):
+                continue
             if child.is_symlink() or not (child.is_file() or child.is_dir()):
                 raise DomainError("backup_incomplete", "Authored backup sources contain a link or special file",
                                   details={"parts": [_DOCUMENTS]})

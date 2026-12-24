@@ -46,6 +46,20 @@ test('the pairing and leave guards cover Work', () => {
   assert.match(agents, /\['focus', 'explorer', 'work'\]\.includes\(_agpad\?\.view\)/);
 });
 
+test('agentWorkCompare sorts by due date then title and ignores legacy queue_rank', () => {
+  const context = vm.createContext({window: {}, T_VIEW_LABEL: {}, T_VIEW_ICON: {}, agentFilesIcon: () => ''});
+  vm.runInContext(read('js/agent-work.js'), context);
+  const rows = [
+    {task: {title: 'Zed', due: null, queue_rank: 0}},
+    {task: {title: 'Beta task', due: null}},
+    {task: {title: 'Due later', due: '2026-02-01', queue_rank: 9}},
+    {task: {title: 'Due early', due: '2026-01-01'}},
+    {task: {title: 'Global chore', due: null}},
+  ];
+  assert.deepEqual(rows.sort(context.agentWorkCompare).map(row => row.task.title),
+    ['Due early', 'Due later', 'Beta task', 'Global chore', 'Zed']);
+});
+
 // A synthetic layer: Global and two projects. Alpha holds every kind of row; Beta can be made to fail.
 async function fixture(browser, {paired = false} = {}) {
   const page = await browser.newPage({viewport: {width: 900, height: 700}});
@@ -77,18 +91,18 @@ async function fixture(browser, {paired = false} = {}) {
     window.conversationMount = host => { host.textContent = 'Thread'; return {expand() {}, collapse() {}, refresh() {}, canLeave: () => true, dispose() { host.replaceChildren(); }}; };
     window.menu = null;
     window.dropdown = (anchor, items, onPick, current) => { window.menu = {items, current, pick: onPick}; };
-    const task = (id, title, status = 'open', extra = {}) => ({id, title, status, task_type: 'task', due: null, queue_rank: null, worker_ids: [], workers: [], children: [], children_has_more: false, ...extra});
+    const task = (id, title, status = 'open', extra = {}) => ({id, title, status, task_type: 'task', due: null, worker_ids: [], workers: [], children: [], children_has_more: false, ...extra});
     const agent = {id: 'w1', kind: 'agent', display_name: 'Worker One', name: 'worker-one'};
     window.LAYER = {
       '': [task('g1', 'Global chore'), task('g2', 'Acme Ltd', 'open', {task_type: 'customer'}), task('g3', 'Reply to mail', 'open', {task_type: 'email'})],
       alpha: [
         task('a1', 'Launch plan', 'working', {task_type: 'story', status_line: 'On track', worker_ids: ['w1'], workers: [agent],
           children: [{id: 'a1a', title: 'Write copy', status: 'open', task_type: 'task'}, {id: 'a1b', title: 'Old draft', status: 'done', task_type: 'task'}, {id: 'a1c', title: 'Ship it', status: 'working', task_type: 'task'}]}),
-        task('a2', 'Fix billing', 'blocked', {queue_rank: 1}), task('a3', 'Sign the form', 'needs_input'),
+        task('a2', 'Fix billing', 'blocked'), task('a3', 'Sign the form', 'needs_input'),
         task('a4', 'Wait for vendor', 'waiting', {status_line: 'Vendor replies Monday'}),
         task('a5', 'Later thing', 'open', {snoozed_until: '2099-01-01T00:00:00Z'}),
         task('a6', 'Acme customer', 'open', {task_type: 'customer'}),
-        task('a7', 'Due early', 'open', {due: '2026-01-01'}), task('a8', 'Zed', 'open', {queue_rank: 2}),
+        task('a7', 'Due early', 'open', {due: '2026-01-01'}), task('a8', 'Zed', 'open', {queue_rank: 0}), // legacy queue_rank is ignored when sorting
       ],
       beta: [task('b1', 'Beta task')],
     };
@@ -153,7 +167,7 @@ test('groups, order, counts, leftovers and the second line', {skip: !available},
   await page.locator('[data-group="routines"]').waitFor();
   // Customer and email rows never show; waiting or snoozed rows only sit in the folded group.
   assert.deepEqual(await groups(page), ['needs_input:1', 'working:1', 'blocked:1', 'open:4', 'parked:2', 'routines:3']);
-  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Zed', 'Beta task', 'Global chore']);
+  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Beta task', 'Global chore', 'Zed']);
   assert.equal(await page.locator('[data-group="parked"] .agwork-row').count(), 0);
   assert.equal(await page.locator('text=Acme Ltd').count() + await page.locator('text=Acme customer').count() + await page.locator('text=Reply to mail').count(), 0);
   assert.equal(await page.locator('.agwork-scope-name').textContent(), 'All projects');
@@ -220,7 +234,7 @@ test('a finished row is left out, an unknown status counts as Open, and one proj
   });
   await mount(page);
   await page.locator('[data-group="routines"]').waitFor();
-  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Zed', 'Beta task', 'Global chore', 'Odd one']);
+  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Beta task', 'Global chore', 'Odd one', 'Zed']);
   assert.equal(await page.locator('text=Closed one').count(), 0);
   await page.click('[data-layout="board"]');
   assert.equal(await page.locator('.agwork-column[data-group="open"] .c').textContent(), '5');
@@ -285,7 +299,7 @@ test('the Board shows four columns with the same tasks, then the parked group an
   await page.click('[data-layout="board"]');
   assert.equal(await page.locator('[data-layout="board"]').getAttribute('aria-pressed'), 'true');
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.agwork-column')].map(node => `${node.dataset.group}:${node.querySelector('.c').textContent}`)), ['needs_input:1', 'working:1', 'blocked:1', 'open:4']);
-  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Zed', 'Beta task', 'Global chore']);
+  assert.deepEqual(await titles(page, 'open'), ['Due early', 'Beta task', 'Global chore', 'Zed']);
   assert.equal(await page.locator('.agwork-card').count(), 7);
   assert.equal(await page.locator('[data-task="alpha:a1"] .agwork-card-foot .task-chip').evaluate(node => node.tagName), 'SPAN');
   assert.equal(await page.locator('[data-group="parked"]').count(), 1);

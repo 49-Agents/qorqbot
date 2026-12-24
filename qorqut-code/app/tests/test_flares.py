@@ -38,6 +38,17 @@ class FlaresTests(ExperienceCase):
         session = replace(self.runtime.worker, inbox_session_id='native-session')
         self.assertEqual(self.raise_(ctx=session)['flare']['conversation_id'], 'native-session')
 
+    def test_raise_tags_a_message_schedule(self):
+        identity = new_id()
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO schedules(id,scope,name,created_by,created_at,updated_at,when_json,action_kind,action_ref_json,status) "
+                "VALUES(?,'global','Morning note',?,'now','now','{}','message','{}','active')",
+                (identity, self.runtime.worker.principal_id))
+        result = self.raise_({'items': [{'kind': 'broadcast', 'id': identity}]})
+        self.assertEqual((result['dropped'], result['flare']['items']),
+                         ([], [{'kind': 'broadcast', 'id': identity, 'title': 'Morning note'}]))
+
     def test_raise_names_a_signoff_by_its_id_or_public_id(self):
         signoff = self.proposed()[2]['approval_request']['signoff_id']
         title = 'Delta proposal 1: Check the record before reporting work as done'
@@ -121,18 +132,26 @@ class FlaresTests(ExperienceCase):
 
     def test_trace_item_matches_a_ref_value_for_other_kinds(self):
         with self.runtime.database.transaction() as uow:
-            uow.connection.execute("INSERT INTO reminders(id,creator_id,authority_principal_id,recipient_id,text,state,created_at,updated_at) "
-                                   "VALUES('rem',?,?,?,'A reminder','scheduled','now','now')",
-                                   (self.worker, self.worker, self.worker))
+            # A reminder after the reminders_schedules migration: the payload row and its message schedule share the id.
+            uow.connection.execute("INSERT INTO reminders(id,creator_id,authority_principal_id,recipient_id,text,created_at) "
+                                   "VALUES('rem',?,?,?,'A reminder','now')", (self.worker, self.worker, self.worker))
+            uow.connection.execute("INSERT INTO schedules(id,scope,name,created_by,created_at,updated_at,when_json,action_kind,"
+                                   "action_ref_json,status) VALUES('rem','global','A reminder',?,'now','now',"
+                                   "'{\"kind\":\"once\",\"at\":\"2030-01-01T00:00:00.000000Z\",\"timezone\":\"UTC\"}','message',"
+                                   "'{\"reminder_id\":\"rem\",\"target\":\"agent\"}','active')", (self.worker,))
         identity = self.raise_({'items': [{'kind': 'reminder', 'id': 'rem'}]})['flare']['id']
         conn = store.open_trace(self.runtime.paths.instance_root)
         self.addCleanup(conn.close)
         store.upsert(conn, [{'source': 'test:' + name, 'producer': 'transcript', 'kind': 'tool_call',
                              'ts': self.now, 'agent_id': self.worker, 'actor': 'agent', 'summary': name, 'refs': refs}
                             for name, refs in [('match', {'unusual_key': 'rem'}), ('substring', {'unusual_key': 'reminder'})]])
-        events = self.ok('flare_get', {'flare_id': identity})['items'][0]['events']
+        shown = self.ok('flare_get', {'flare_id': identity})['items'][0]
+        events = shown['events']
         self.assertEqual(len(events), 1)
         self.assertIn('match', events[0])
+        self.assertEqual(shown['title'], 'A reminder')
+        with self.runtime.database.read() as uow:
+            self.assertEqual(Flares.item(uow, 'reminder', 'rem'), {'title': 'A reminder', 'state': 'active'})
 
     def test_trace_paging_and_item_limit(self):
         with self.runtime.database.read() as uow:
@@ -175,7 +194,7 @@ class FlaresTests(ExperienceCase):
         from qorqut.composition.policy import resolve_operation_policy
         for name in ('flare_raise', 'flares_list', 'flare_get', 'flare_close'):
             actual = [resolve_operation_policy(name, {}, {}, self.runtime.registry, role_id=role, scope='global').mode
-                      for role in ('learning-applier', 'ordubashy', 'global-worker')]
+                      for role in ('learning-applier', 'ordubashy', 'session')]
             expected = {'flare_raise': ['allow', 'allow', 'allow'], 'flares_list': ['allow', 'allow', 'deny'],
                         'flare_get': ['allow', 'allow', 'deny'], 'flare_close': ['allow', 'deny', 'deny']}
             self.assertEqual(actual, expected[name])

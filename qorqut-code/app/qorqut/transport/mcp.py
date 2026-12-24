@@ -38,8 +38,7 @@ logger = logging.getLogger(__name__)
 
 SLOW_TOOL_MS = 250
 # The Task operations whose result tells the coordinator whether the done Task they name has its Action.
-CLOSURE_ACTION_HINTS = frozenset({"tasks_get", "tasks_update", "tasks_complete"})
-TIMELINE_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_delegate", "signoffs_input_create"})
+TIMELINE_WRITES = frozenset({"tasks_create", "tasks_update", "signoffs_input_create"})
 # The operation whose result tells the coordinator to check the item, and what is below it, for work his Action makes stale.
 STALE_CHECK_OPERATION = "actions_record"
 
@@ -421,6 +420,36 @@ def bounded_result(registry, name, value, request_id):
     return bounded
 
 
+def task_notes_pointer(value):
+    """Replace an agent Task read's omitted discussion with its count and the conversation read."""
+    data = value.get("data")
+    task = data.get("task") if isinstance(data, dict) else None
+    if value.get("status") != "ok" or not isinstance(task, dict):
+        return value
+    without_notes = {key: item for key, item in task.items()
+                     if key not in {"notes", "note_count", "notes_next_cursor", "notes_hidden",
+                                    "notes_omitted", "notes_omitted_read"}}
+    without_notes["notes"] = {"count": task.get("note_count", 0), "read_with": "tasks_notes_list",
+                              "about": "this Task's conversation, newest page first"}
+    return {**value, "data": {**data, "task": without_notes}}
+
+
+def unsettled_task_outcomes(value):
+    """Keep an agent Task read's unsettled outcomes and point to the settled ones."""
+    data = value.get("data")
+    task = data.get("task") if isinstance(data, dict) else None
+    outcomes = task.get("outcomes") if isinstance(task, dict) else None
+    if value.get("status") != "ok" or not isinstance(outcomes, list):
+        return value
+    unsettled = [row for row in outcomes if not isinstance(row, dict) or row.get("state") not in ("satisfied", "waived")]
+    count = len(outcomes) - len(unsettled)
+    if not count:
+        return value
+    task = {**task, "outcomes": unsettled, "outcomes_settled": {
+        "count": count, "read_with": "tasks_get(task_id, include_settled_outcomes=true)"}}
+    return {**value, "data": {**data, "task": task}}
+
+
 def tool_read(application, context, name, arguments):
     """One read's result exactly as the same call returns it through MCP, with no transport request behind it.
 
@@ -465,25 +494,10 @@ class RegisteredAgentCaller:
         return (actor.principal.id, actor.credential_id, actor.registration_id)
 
     def inventory(self, actor):
-        allowed = None
-        if actor.delegation_assignment_id:
-            with self.runtime.database.read() as uow:
-                assignment = uow.repository("operational_assignments").get(actor.delegation_assignment_id)
-                if (assignment is None or assignment["parent_principal_id"] != actor.principal.id
-                        or assignment["execution_generation"] != actor.delegation_generation
-                        or assignment["state"] != "running"):
-                    raise DomainError("unauthenticated", "Delegated worker assignment is no longer active")
-                from qorqut.agents.operational_delegation import WORKER_OPERATIONS
-                allowed = set(assignment["allowed_operations_json"]) | set(WORKER_OPERATIONS)
         try:
             config = self.runtime.resolver.resolve_agent_config(actor.principal, include_preparation=False).data
             rows = config["tools"]
-            visible = [row for row in rows if allowed is None or row["canonical_operation"] in allowed]
-            if allowed is not None and BROWSER_OPERATION in allowed and not any(
-                    row["canonical_operation"] == BROWSER_OPERATION for row in visible):
-                descriptor = self.runtime.registry.get(BROWSER_OPERATION)
-                visible.append({"canonical_operation": BROWSER_OPERATION, "exposed_aliases": [],
-                                "available": True, "description": descriptor.description})
+            visible = list(rows)
             skills = config.get("skills", ())
             if skills:
                 from qorqut_agentic.behavior.instructions import (ALWAYS_SKILLS, FIRST_CONVERSATION_SKILLS,
@@ -505,10 +519,6 @@ class RegisteredAgentCaller:
                         visible = [{**row, "skill_gate": covered} for row in visible]
             return visible
         except DomainError:
-            if allowed is not None:
-                # A delegated connection never receives the ordinary repair
-                # inventory, which would be an alternate path around its plan.
-                return []
             # A broken mandatory document must not hide the small repair
             # interface too. This cannot expose ordinary project tools.
             context = self.runtime.agent_context(actor.principal, diagnostic=True)
@@ -543,10 +553,6 @@ class RegisteredAgentCaller:
         context = self.runtime.agent_context(actor.principal, diagnostic=canonical_name in DIAGNOSTIC_OPERATIONS,
             project_id=options.project_id,
             session_registration_id=actor.registration_id, review_project_id=options.review_project_id)
-        if actor.delegation_binding_id:
-            context = replace(context, delegation_binding_id=actor.delegation_binding_id,
-                delegation_assignment_id=actor.delegation_assignment_id,
-                delegation_generation=actor.delegation_generation)
         if native_binding is not None:
             context = replace(context, inbox_session_id=native_binding[0], inbox_generation=native_binding[1])
         return context
@@ -568,8 +574,6 @@ class RegisteredAgentCaller:
                 raise ValueError
         except (ValueError, AttributeError):
             raise DomainError('inbox_generation_stale', 'This operation requires the calling Codex thread identity') from None
-        if actor.delegation_assignment_id or actor.delegation_binding_id:
-            raise DomainError('forbidden', 'Delegated identities cannot use this native session authority')
         with self.runtime.database.read() as uow:
             owner = uow.connection.execute(
                 'SELECT consumer_id,binding_json,generation,desired_state FROM native_session_owners WHERE agent_id=?',
@@ -584,8 +588,6 @@ class RegisteredAgentCaller:
         return thread, owner['generation']
 
     def check_batch(self, actor):
-        if actor.delegation_assignment_id:
-            raise DomainError("forbidden", "Delegated workers cannot execute batches")
         config = self.runtime.resolver.resolve_agent_config(actor.principal, include_preparation=False)
         if not any(row["canonical_operation"] == BATCH_NAME and row["available"] and row["effective_mode"] == "allow"
                    for row in config.data["tools"]):
@@ -716,8 +718,6 @@ class MCPTransport:
 
     def _may_relay(self, actor) -> bool:
         """Whether the caller is the configured Ordubashy in person, the one caller ``attribution`` lets relay."""
-        if getattr(actor, "delegation_assignment_id", None):
-            return False
         from qorqut_operations.global_agents import is_coordinator
         try:
             with self.runtime.database.read() as uow:
@@ -876,6 +876,10 @@ class MCPTransport:
             args, options = split_options(arguments, domain_fields=domain_fields, resolve=self._option_record)
             self.caller.validate_options(actor, canonical_name, options)
             self.caller.validate_arguments(actor, canonical_name, args)
+            notes_limit = args.get("notes_limit")
+            omit_task_notes = (canonical_name == "tasks_get" and isinstance(self.caller, RegisteredAgentCaller)
+                               and ("notes_limit" not in args or (type(notes_limit) is int and notes_limit == 0)))
+            read_args = {**args, "notes_limit": 0} if omit_task_notes else args
             requires_binding = (isinstance(self.caller, RegisteredAgentCaller)
                                 and canonical_name in (ATTENTION_SESSION_OPERATIONS | OVERSEER_SESSION_OPERATIONS))
             request_context = self.server.request_context if requires_binding else None
@@ -946,7 +950,7 @@ class MCPTransport:
                         value = self.runtime.browser_access.tool(actor, body["action"], body)
                         return OperationResult.ok(value, request_id=request_id)
                     effect_dispatched = descriptor.effect_kind != "read"
-                    return self.runtime.application.invoke(context, name, args, options)
+                    return self.runtime.application.invoke(context, name, read_args, options)
             result = await anyio.to_thread.run_sync(invoke)
             presentation_args = args
             if (canonical_name == "tasks_outcome_report" and result.status == "ok" and detail != "full"
@@ -956,8 +960,14 @@ class MCPTransport:
                     presentation_args = await anyio.to_thread.run_sync(written_outcome, self.runtime.database, args)
                 except Exception:
                     logger.exception("Outcome receipt lookup failed for %s", request_id)
-            presented = mcp_presentation.present(canonical_name, result.to_dict(), detail,
+            presentation_value = result.to_dict()
+            if (canonical_name == "tasks_get" and isinstance(self.caller, RegisteredAgentCaller)
+                    and args.get("include_settled_outcomes") is not True):
+                presentation_value = unsettled_task_outcomes(presentation_value)
+            presented = mcp_presentation.present(canonical_name, presentation_value, detail,
                 tool_names=tool_names, sections=sections, arguments=presentation_args)
+            if omit_task_notes:
+                presented = task_notes_pointer(presented)
             if canonical_name in {"tasks_update", "tasks_complete", "attention_add", "todo_add",
                                   "attention_focus_set"} and result.status == "ok":
                 # Guidance is optional presentation after commit, outside the
@@ -986,10 +996,7 @@ class MCPTransport:
                     "allowed_project_ids": sorted(context.allowed_project_ids),
                     "global_capabilities": sorted(context.global_capabilities),
                     "profile_revision": context.profile_revision, "policy_revision": context.policy_revision,
-                    "owner_session_project_id": context.owner_session_project_id,
-                    "delegation_binding_id": context.delegation_binding_id,
-                    "delegation_assignment_id": context.delegation_assignment_id,
-                    "delegation_generation": context.delegation_generation}
+                    "owner_session_project_id": context.owner_session_project_id}
                 presented = self.read_revalidation.present(requested=read_token, binding=binding,
                     canonical=result.to_dict(), presented=presented)
             if canonical_name == "tasks_get" and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
@@ -1010,8 +1017,6 @@ class MCPTransport:
                     logger.exception("Timeline delivery failed for %s", request_id)
             if canonical_name in TIMELINE_WRITES and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
                 presented = await self._write_timeline(presented, canonical_name, args, context, result, actor, request_id)
-            if canonical_name in CLOSURE_ACTION_HINTS and result.status == "ok":
-                presented = await self._closure_action_hint(presented, context, result, request_id)
             if canonical_name == STALE_CHECK_OPERATION and result.status == "ok":
                 presented = await self._stale_check_hint(presented, context, request_id)
             return await self._recoverable(presented, known_operation, name, renamed)
@@ -1067,26 +1072,6 @@ class MCPTransport:
         except Exception:
             logger.exception("Timeline delivery failed for %s", request_id)
         return presented
-
-    async def _closure_action_hint(self, presented, context, result, request_id):
-        """Tell the coordinator whether a done Task he read or wrote has its Action, after any hint already given.
-
-        Optional presentation after the call's own work, like the hints above: only a done Task is looked at, the
-        lookup is a few small reads off the event loop, and a failure leaves the result as it was."""
-        try:
-            task = result.data.get("task") if isinstance(result.data, Mapping) else None
-            if (not isinstance(task, Mapping) or task.get("status") != "done" or not isinstance(task.get("id"), str)
-                    or "project_id" not in task or context.principal_kind != "agent"):
-                return presented
-            from qorqut.domains.tasks.closure_actions import coordinator_hint
-            hint = await anyio.to_thread.run_sync(coordinator_hint, self.runtime, context, task)
-        except Exception:
-            logger.exception("Closure Action hint failed for %s", request_id)
-            return presented
-        if not hint:
-            return presented
-        earlier = presented.get("agent_hint")
-        return {**presented, "agent_hint": earlier + " " + hint if earlier else hint}
 
     async def _stale_check_hint(self, presented, context, request_id):
         """Tell the coordinator, after his own Action, to check the item he recorded on for work the Action makes stale.
@@ -1154,7 +1139,7 @@ class MCPTransport:
                 return self.caller.authenticate(authorization)
             actor = await anyio.to_thread.run_sync(admit)
             scope["qorqut.auth"] = actor
-            transport_identity = actor.delegation_binding_id or actor.credential_id
+            transport_identity = actor.credential_id
             scope["user"] = AuthenticatedUser(AccessToken(token=transport_identity, client_id=transport_identity,
                 scopes=[self.caller.scope], subject=actor.principal.id, claims={"iss": "qorqut"}))
             await self.manager.handle_request(scope, receive, send)

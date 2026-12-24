@@ -34,8 +34,7 @@ class RoleTextForOrdubashy(unittest.TestCase):
         def message(name):
             return (messages / (name + ".md")).read_text(encoding="utf-8")
         core = message("ordubashy-core")
-        worker = (root / "roles/imported-roles/native/roles/global-worker/BRIEF.md").read_text(encoding="utf-8")
-        self.assertNotIn("writing_style", core + worker)
+        self.assertNotIn("writing_style", core)
         self.assertIn("owner_directive_capture", core)
         self.assertIn("proposed_rule", core)
         self.assertIn("Only the Learning Applier publishes", core)
@@ -103,19 +102,17 @@ class DelegationRules(unittest.TestCase):
         resources = Path(__file__).resolve().parents[3] / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
         messages = resources / "operations/runtime-instructions/messages"
         core = " ".join((messages / "ordubashy-core.md").read_text(encoding="utf8").split())
-        self.assertIn("Choose freely among existing workers", core)
+        self.assertIn("Use sessions for new searches, comparisons and evidence gathering", core)
         self.assertIn("Run independent questions in parallel", core)
-        self.assertIn("keep the parent and existing assignments intact", core)
-        self.assertIn("Avoid repeating the worker's investigation yourself unless the evidence is insufficient or contradictory.", core)
+        self.assertNotIn("tasks_delegate", core)
+        self.assertNotIn("tasks_step_", core)
+        self.assertIn("sessions_start(task_ids)", core)
+        self.assertIn("session_report", core)
+        self.assertIn("checks the result and closes the Task", core)
+        self.assertIn("Start a session for new work", core)
         self.assertIn("submit the existing owner brief", core)
         self.assertIn("PDF, IP document, specification, website, codebase", core)
         self.assertIn("brief_submit", core)
-        worker = (resources / "roles/imported-roles/native/roles/global-worker/BRIEF.md").read_text(encoding="utf8")
-        self.assertIn("read-only information gathering", worker)
-        self.assertIn("established routines", worker)
-        self.assertIn("original source references", worker)
-        self.assertIn("Do not change source", worker)
-        self.assertNotIn("crm_entries_add", worker)
         for name in ("attention-board", "attention-continue", "attention-oversight", "operational-intake",
                      "initial-ordubashy-assignment", "workspace-team-delegation", "ordubashy-core"):
             reminder = (messages / (name + ".md")).read_text(encoding="utf8")

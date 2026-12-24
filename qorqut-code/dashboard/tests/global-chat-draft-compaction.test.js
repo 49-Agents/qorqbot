@@ -47,7 +47,7 @@ function chat(stores, state) {
   const make = new Function('api', 'view', 'agentGlyph', 'GLOBAL_CHAT_ACCEPTED', 'GLOBAL_CHAT_OPENING', 'GLOBAL_CHAT_HIDDEN', 'GLOBAL_CHAT_DRAFTS',
     'GLOBAL_CHAT_FILES', 'GLOBAL_CHAT_COMPOSER', 'GLOBAL_CHAT_INFLIGHT', 'GLOBAL_CHAT_SENDS', `
     ${moduleSource}
-    const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null;
+    const agentId = 'agent-1', base = '/root/agents/agent-1/chat', reads = {signal: null}, coreData = result => result.data, contextStatus = null, timelineBlock = null, readOnly = false;
     const agentRuntime = {canOpen: session => !!session?.managed};
     let session = null, conversation = null, inputs = [], older = null, shown, clears = 0, cursor = 0, lastRead = 0, composerScope = null;
     let stream = {}, readTimer = null, loading = false, again = false, generation = 0, reading = 0, olderBusy = false, alive = true;

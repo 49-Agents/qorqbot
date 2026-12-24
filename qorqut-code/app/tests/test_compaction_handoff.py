@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDecision, plain
 
-from qorqut.composition.delegation import HOST_REVIEW_EXCEPTIONS
+from qorqut.composition.review_exceptions import HOST_REVIEW_EXCEPTIONS
 from qorqut.composition.policy import resolve_operation_policy
 from qorqut.domains.compaction_handoff import CompactionHandoff, NAME
 
@@ -349,11 +349,9 @@ class CompactionHandoffTests(HandoffCase):
             'Task zzzzz: no Task has this id'])
         self.assertEqual((self.rows(), self.seen(self.pay)), ([], (None, [])))
 
-    def test_the_owner_and_a_delegated_identity_neither_file_nor_read_the_form(self):
+    def test_the_owner_neither_files_nor_reads_the_form(self):
         self.say('Pay the creators today.', 10)
-        delegated = replace(self.ctx(self.lead), delegation_binding_id=str(uuid4()), delegation_assignment_id=str(uuid4()),
-                            delegation_generation=1)
-        for who in (self.ctx(self.owner), delegated):
+        for who in (self.ctx(self.owner),):
             for operation, arguments in (('compaction_handoff_file', {'messages': [], 'stopped': STOPPED, 'workers': ''}),
                                          ('compaction_handoff_get', {})):
                 # The delegation is judged by the handler itself, as the engine's own refusal of it is not installed here.
@@ -363,7 +361,7 @@ class CompactionHandoffTests(HandoffCase):
         self.assertEqual(self.rows(), [])
 
     def test_every_role_may_call_both_tools(self):
-        for role in ('ordubashy', 'global-worker', 'learning-applier'):
+        for role in ('ordubashy', 'session', 'learning-applier'):
             for name in ('compaction_handoff_get', NAME):
                 self.assertEqual(resolve_operation_policy(name, {}, {}, self.registry, role_id=role, scope='global').mode, 'allow')
         for name in ('compaction_handoff_get', NAME):
@@ -636,7 +634,7 @@ class CompactionHandoffTests(HandoffCase):
     def test_the_opening_quotes_the_owner_and_points_at_the_tasks_the_filing_wrote(self):
         self.say('Pay the creators today.\nLiam first.', 10)
         self.say('And book the car in.', 20, thread=self.pay)
-        self.ok(self.invoke(self.lead, 'tasks_delegate', {'task_id': self.pay, 'worker_id': self.worker}))
+        self.ok(self.invoke(self.lead, 'tasks_update', {'task_id': self.pay, 'changes': {'worker_ids': [self.worker]}}))
         self.filed([{'id': 'm1', 'status': 'partly', 'note': 'Liam is paid; Sanzida is not.', 'task_id': self.pay, 'next_step': 'Lead pays Sanzida'},
                     {'id': 'm2', 'status': 'done', 'note': 'Booked for Friday.'}],
                    tasks=[{'task_id': self.car, 'note': 'The shop confirmed Friday 10:00.', 'next_step': 'Owner drops the car off Friday'}],

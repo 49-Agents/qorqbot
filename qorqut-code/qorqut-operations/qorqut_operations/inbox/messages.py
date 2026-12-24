@@ -1,9 +1,8 @@
 """Direct, scoped communication; messages never assign work or grant authority.
 
 The generic message flow lives here: validation order, the durable ``inbox_events``/``agent_messages``/``inbox_deliveries``
-writes, history pagination and the message view. Everything that depends on the host (owner-directed contacts, delegated
-worker bindings and their attribution, forwarding to the owner) is a
-named call on a required host adapter, made at the point the flow always made it. There is no default adapter."""
+writes, history pagination and the message view. Everything that depends on the host (owner-directed contacts, forwarding to the
+owner) is a named call on a required host adapter, made at the point the flow always made it. There is no default adapter."""
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
@@ -33,23 +32,14 @@ class MessageHost(Protocol):
     def owner_directed_target(self, ctx, identity, uow) -> bool:
         """Whether ``identity`` is directed to the owner and so unavailable as a message peer."""
 
-    def binding(self, ctx, uow):
-        """The caller's current delegated assignment (an opaque row), or None when it has none; refuses a stale binding."""
-
-    def validate_recipient(self, ctx, recipient, parent, binding, uow) -> None:
-        """Refuse a recipient or reply thread outside ``binding``; a no-op when ``binding`` is None."""
-
-    def attribution(self, ctx, parent, uow):
-        """``(assignment_id, generation, binding_id, plan_revision)`` stored on the new message."""
-
-    def history_scope(self, ctx, thread_id, uow):
-        """``(extra_clauses, parameters)`` that narrow the caller's history; empty when nothing narrows it."""
+    def validate_recipient(self, ctx, recipient, parent, uow) -> None:
+        """Refuse a recipient the caller may not message."""
 
     def forward_owner_message(self, uow, *, kind, source_id, sender_id, worker_id, body, accepted_at) -> None:
         """Forward an accepted message to its owner conversation in the same unit of work."""
 
 
-HOST_METHODS = ('owner_directed_target', 'binding', 'validate_recipient', 'attribution', 'history_scope', 'forward_owner_message')
+HOST_METHODS = ('owner_directed_target', 'validate_recipient', 'forward_owner_message')
 
 
 class Messages:
@@ -185,7 +175,6 @@ class Messages:
         normalize_summary(args.get('summary'))
         if not args['message'].strip():
             raise DomainError('validation_error', 'Message cannot be blank')
-        binding = self.host.binding(ctx, uow)
         parent, ignored, resolved = self.reply_parent(ctx, args, uow)
         if parent is not None:
             if self.collapsed(parent):
@@ -199,7 +188,7 @@ class Messages:
             recipient = args.get('to_agent_id') or self.reply_sender(ctx, resolved)
         if not recipient or recipient == ctx.principal_id:
             raise DomainError('validation_error', 'Choose another agent or provide a reply target')
-        self.host.validate_recipient(ctx, recipient, parent, binding, uow)
+        self.host.validate_recipient(ctx, recipient, parent, uow)
         # An optional host rule: the most characters this sender may send this recipient. Nothing is cut: a longer
         # message is refused whole, so the sender shortens it and the recipient never reads half of one.
         limit = getattr(self.host, 'message_limit', None)
@@ -226,10 +215,9 @@ class Messages:
         event_id = uow.connection.execute(
             'INSERT INTO inbox_events(project_id,source_type,source_id,actor_id,event_type,summary,created_at) VALUES(?,?,?,?,?,?,?)',
             (ctx.project_id, 'agent_messages', identity, ctx.principal_id, 'direct_message', args['message'][:160], now)).lastrowid
-        assignment_id, generation, binding_id, plan_revision = self.host.attribution(ctx, parent, uow)
-        uow.connection.execute('INSERT INTO agent_messages(id,event_id,project_id,sender_id,recipient_id,reply_to,thread_id,body,created_at,summary,delegation_assignment_id,delegation_generation,delegation_binding_id,delegation_plan_revision,current_sender_id,current_recipient_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        uow.connection.execute('INSERT INTO agent_messages(id,event_id,project_id,sender_id,recipient_id,reply_to,thread_id,body,created_at,summary,current_sender_id,current_recipient_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
             (identity, event_id, ctx.project_id, ctx.principal_id, peer.principal_id, parent['id'] if parent else None,
-             parent['thread_id'] if parent else identity, args['message'], now, normalize_summary(args.get('summary')), assignment_id, generation, binding_id, plan_revision, ctx.principal_id, peer.principal_id))
+             parent['thread_id'] if parent else identity, args['message'], now, normalize_summary(args.get('summary')), ctx.principal_id, peer.principal_id))
         if peer.principal_kind == 'agent':
             uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', (peer.principal_id, event_id))
             self.host.forward_owner_message(uow, kind='agent_message', source_id=identity, sender_id=ctx.principal_id,
@@ -247,17 +235,6 @@ class Messages:
         from qorqut_operations.conversations import author
         result.update(author({'created_by': row['sender_id'], 'author_id': result['author_id'],
                               'recorder_id': row['sender_id']}, uow))
-        for field in ('delegation_assignment_id', 'delegation_generation',
-                      'delegation_binding_id', 'delegation_plan_revision'):
-            result.pop(field, None)
-        if row['delegation_assignment_id'] is not None:
-            result['delegation_attribution'] = {
-                'assignment_id': row['delegation_assignment_id'],
-                'generation': row['delegation_generation'],
-                'binding_id': row['delegation_binding_id'],
-                'plan_revision': row['delegation_plan_revision'],
-                'worker_authored': row['delegation_binding_id'] is not None,
-            }
         for side in ('sender', 'recipient'):
             principal = uow.repository('principals').get(row[side + '_id'])
             result[side + '_name'] = principal['display_name'] if principal else 'Unavailable'
@@ -276,9 +253,6 @@ class Messages:
         limit, me, thread_id = args.get('limit', 20), ctx.principal_id, args.get('thread_id')
         clauses = ['project_id IS ?', '(current_sender_id=? OR current_recipient_id=?)', 'event_id>?']
         params = [ctx.project_id, me, me, args.get('after', 0)]
-        extra_clauses, extra_params = self.host.history_scope(ctx, thread_id, uow)
-        clauses += extra_clauses
-        params += extra_params
         if thread_id:
             clauses.append('thread_id=?'); params.append(thread_id)
         if args.get('counterpart_id'):
@@ -300,6 +274,8 @@ class Messages:
         projects.append({'project_id': project_id, 'project_slug': slug})
         for row in uow.connection.execute("SELECT agent_id,name,profile_json FROM agent_profiles WHERE status='active' AND agent_id!=? ORDER BY name,agent_id", (ctx.principal_id,)):
             role = json.loads(row['profile_json']).get('role', {}).get('id')
+            if role == 'session':
+                continue
             if args.get('role_id') and role != args['role_id']:
                 continue
             try:

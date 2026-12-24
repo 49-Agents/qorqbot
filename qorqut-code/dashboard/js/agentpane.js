@@ -1,6 +1,6 @@
 // Agent tasks use the drawer's shared task UI.
 // Task clicks open the existing drawer detail; project writes stay in tasks.js.
-const AGPAD_POLL_MS = 12000; // Shared poll cadence; the Viewbox reads at this interval.
+const AGPAD_POLL_MS = 12000; // Shared poll cadence.
 const AGENT_PANE_RATIO_KEY = "agent-pane-ratio";
 const AGENT_PANE_DEFAULT_RATIO = 1 / 2.15;
 const AGENT_PANE_MIN_CHAT = 260, AGENT_PANE_MIN_OVERVIEW = 240;
@@ -11,7 +11,7 @@ let _agpad = null;
 // declaration keeps Focus available when that read is unavailable.
 const WORKSPACE_BASE_VIEWS = new Set(["tasks", "globalTasks"]);
 const WORKSPACE_SEED = [
-  { key: "focus", display_name: "Focus", supported_roles: ["ordubashy", "global-worker"], renderer: "focus_board",
+  { key: "focus", display_name: "Focus", supported_roles: ["ordubashy"], renderer: "focus_board",
     presentation_actions: [] },
 ];
 // Renderers register themselves (core's Focus below, installed extensions through
@@ -129,20 +129,18 @@ function agpadWorkspaceView(view) { return !WORKSPACE_BASE_VIEWS.has(view); }
 // Project records and status/inbox delivery through the
 // backend the roster reads. The removed Todo board (attentionBoard) is retired the same way: a remembered or
 // linked selection opens Focus, where task links now open and the owner keeps todos as "-" lines in the notes.
-const AGPAD_RETIRED_PANE_VIEWS = new Set(["project", "campaign_review", "status", "inbox", "activity", "attentionBoard"]);
+const AGPAD_RETIRED_PANE_VIEWS = new Set(["project", "campaign_review", "status", "inbox", "activity", "attentionBoard", "viewbox"]);
 // Browser appears for any agent with a configured browser binding; the full
 // Desktop remains Ordubashy's alone (core also enforces this on the binding).
-// Viewbox is offered to registered agents except Learning Applier (the owner-only board is keyed by agent id).
 function agentPaneViewAllowed(roleId, view) {
   // The Context graph is for Ordubashy and the Learning Applier in every mode.
   if (view === "context_graph") return roleId === "ordubashy" || roleId === "learning-applier";
   // Testing mode only: Timeline, Journal, Files and Expert agents.
   if (view === "files" || view === "timeline" || view === "journal" || view === "expert_agents") return roleId === "ordubashy" && typeof testingModeEnabled === "function" && testingModeEnabled();
-  if (view === "explorer" || view === "work") return roleId === "ordubashy";
+  if (view === "explorer" || view === "work" || view === "scheduled") return roleId === "ordubashy";
   // Calendar only while a calendar is known to be connected (js/global-calendar.js); unknown or none hides it.
   if (view === "calendar" && !(typeof calendarConnection === "object" && calendarConnection.connected())) return false;
-  return view !== "threads" && !(view === "journal" && roleId !== "ordubashy") && !AGPAD_RETIRED_PANE_VIEWS.has(view)
-    && !(view === "viewbox" && roleId === "learning-applier");
+  return view !== "threads" && !(view === "journal" && roleId !== "ordubashy") && !AGPAD_RETIRED_PANE_VIEWS.has(view);
 }
 function agentPaneViews(scope, roleId, base = [], browser = false, agentId = null) {
   const leading = [], trailing = [];
@@ -154,26 +152,18 @@ function agentPaneViews(scope, roleId, base = [], browser = false, agentId = nul
   if (roleId === "learning-applier") leading.push("changes");
   if (browser || roleId === "ordubashy") leading.push("browser");
   if (roleId === "ordubashy") leading.push("desktop");
-  return [...new Set([...leading, ...base, ...personal.filter(view => ['calendar', 'context_graph', 'journal'].includes(view)), ...(roleId === "ordubashy" ? ["work", "explorer", "files", "expert_agents"] : []), ...(agentId ? ["viewbox"] : []), ...trailing])]
+  return [...new Set([...leading, ...base, ...personal.filter(view => ['calendar', 'context_graph', 'journal'].includes(view)), ...(roleId === "ordubashy" ? ["work", "explorer", "files", "expert_agents"] : []), ...(roleId === "ordubashy" ? ["scheduled"] : []), ...trailing])]
     .filter(view => agentPaneViewAllowed(roleId, view));
 }
-// The agent workspace app's compact header keeps Viewbox beside Focus; an embedded page has no header to arrange.
-function agpadPaneApp(p) { return !!document.body?.classList?.contains("agent-workspace-app"); }
 // The header shows one Browser entry for Ordubashy's Browser and Desktop modes.
-// For any agent with the Focus workspace, Browser, Desktop, Calendar and Viewbox are details of its Focus: the Focus strip opens them, so they have no header entries.
-const AGPAD_FOCUS_SURFACES = new Set(["browser", "desktop", "calendar", "viewbox"]);
+// For any agent with the Focus workspace, Browser, Desktop and Calendar open from the Focus strip.
+const AGPAD_FOCUS_SURFACES = new Set(["browser", "desktop", "calendar"]);
 function agpadFocusSurfaces(p) { return !!p.agentId && p.views.includes("focus"); }
 function agpadHeadViews(p) {
   const views = (agpadFocusSurfaces(p) ? p.views.filter(view => !AGPAD_FOCUS_SURFACES.has(view))
     : p.workspaceRole === "ordubashy" ? p.views.filter(view => view !== "desktop") : p.views)
     .filter(view => agentPaneViewAllowed(p.workspaceRole, view));
-  if (!agpadPaneApp(p)) return views;
-  const header = [...views];
-  if (header.includes("focus") && header.includes("viewbox")) {
-    header.splice(header.indexOf("viewbox"), 1);
-    header.splice(header.indexOf('focus') + 1, 0, "viewbox");
-  }
-  return header;
+  return views;
 }
 function agpadHeadActive(p, view) {
   if (agpadFocusSurfaces(p) && AGPAD_FOCUS_SURFACES.has(view)) return "focus";
@@ -211,7 +201,7 @@ function agpadWorkspaceViewsSync(p) {
   if (views.join("\u0000") === p.views.join("\u0000")) return;
   const before = agpadHeadViews(p).join("\u0000");
   p.views = views;
-  // A nested Browser/Desktop/Viewbox surface survives view changes that leave the Focus header as it was.
+  // A nested Browser/Desktop/Calendar surface survives view changes that leave the Focus header as it was.
   if (agpadFocusSurfaces(p) && p.view === "focus" && before === agpadHeadViews(p).join("\u0000")) return;
   agpadSetView(p, views.includes(p.view) ? p.view : views[0]);
 }
@@ -244,12 +234,12 @@ function agpadWorkspaceMount(p, view) {
   if (view === "work") { agentWorkMount(p); return; }
   if (view === "explorer") { agentExplorerMount(p); return; }
   if (view === "expert_agents") { expertAgentsMount(p); return; }
+  if (view === "scheduled") { scheduledMount(p); return; }
   if (view === "timeline" && p.workspaceRole === "ordubashy") { agentTimelineMount(p); return; }
   if (view === "changes" && p.workspaceRole === "learning-applier") { overseerMount(p); return; }
   if (typeof agentWorkspaceMount === 'function' && agentWorkspaceMount(p, view)) return;
   if (view === "desktop" && p.workspaceRole === "ordubashy") { agfocusDesktopMount(p); return; }
   if (view === "browser" && typeof agbrowserMount === "function") { agbrowserMount(p); return; }
-  if (view === "viewbox" && typeof agviewboxMount === "function") { agviewboxMount(p); return; }
   const type = workspaceType(view);
   if (type && p.workspaceRole && !type.supported_roles.includes(p.workspaceRole)) { workspaceUnsupportedMount(p, type); return; }
   const mount = workspaceRenderer(type);
@@ -327,7 +317,6 @@ function agpadRequestView(p, view) {
 }
 
 function agpadWorkspaceTick(p) {
-  if ((p.view === "viewbox" || p.surface?.kind === "viewbox") && typeof agviewboxTick === "function") agviewboxTick(p);
   for (const view of p.views) {
     const type = workspaceType(view);
     const tick = type && WORKSPACE_RENDERERS.get(type.renderer)?.tick;
@@ -530,7 +519,7 @@ function agpadAnimateContent(host) {
 function agpadSetView(p, view, leaveChecked = false) {
   if (_agpad !== p || !p.views.includes(view) || !agentPaneViewAllowed(p.workspaceRole, view)) return;
   if (agpadFocusSurfaces(p)) {
-    // Browser, Desktop and Viewbox items open inside the mounted Focus shell; Focus itself closes them.
+    // Browser, Desktop and Calendar open inside the mounted Focus shell; Focus itself closes them.
     if (AGPAD_FOCUS_SURFACES.has(view)) return agpadSurfaceRequest(p, view, leaveChecked);
     if (view === "focus" && p.view === "focus" && p.surface) return agpadSurfaceClose(p);
   }
@@ -582,7 +571,7 @@ function agpadSetView(p, view, leaveChecked = false) {
 }
 
 // ------------------------------------------------------------ Focus nested surfaces
-// For panes with Focus, Browser, Desktop and a Viewbox item render inside the mounted Focus shell, in place of the items list.
+// For panes with Focus, Browser, Desktop and Calendar render inside the mounted Focus shell.
 // The surface has its own mount context, so closing or switching it never touches the Focus workspace's own teardown.
 function agpadShownView(p) { return p.surface ? p.surface.kind : p.view; }
 
@@ -596,7 +585,7 @@ function agpadSurfaceRequest(p, kind, leaveChecked) {
 }
 
 // The expanded item's title beside its pill Close. Each mode is opened and closed from the persistent launcher row.
-const AGPAD_SURFACE_TITLE = {browser: "Browser", desktop: "Desktop", calendar: "Calendar", viewbox: "Viewbox"};
+const AGPAD_SURFACE_TITLE = {browser: "Browser", desktop: "Desktop", calendar: "Calendar"};
 async function agpadSurfaceOpen(p, kind) {
   return agpadSurfaceTransition(p, () => agpadSurfaceOpenNow(p, kind));
 }
@@ -630,7 +619,6 @@ async function agpadSurfaceOpenNow(p, kind) {
   agpadRememberView(p, kind);
   if (kind === "desktop") agfocusDesktopMount(p, surface.ctx);
   else if (kind === "browser" && typeof agbrowserMount === "function") agbrowserMount(p, false, surface.ctx);
-  else if (kind === "viewbox" && typeof agviewboxMount === "function") agviewboxMount(p, surface.ctx);
   else if (kind === "calendar" && typeof calendarMount === "function") {
     // The Calendar page, mounted natively like its old tab; its disposer stops its polling and listeners when the surface goes.
     const page = document.createElement("div");
@@ -711,7 +699,7 @@ async function agpadFocusCanLeave(p) {
 }
 
 function agpadSurfacePaint(p) {
-  p.focusSurfaces?.setActive(p.surface ? p.surface.kind : null, p.surface?.kind === "viewbox" ? p.vb?.selected?.id : null);
+  p.focusSurfaces?.setActive(p.surface ? p.surface.kind : null);
 }
 
 let focusExpansionGeneration = 0;
@@ -822,6 +810,7 @@ function agpadTick() {
   if (!agpadActive(p)) return;
   if (p.view === "timeline") agentTimelineTick(p);
   if (p.view === "expert_agents") expertAgentsTick(p);
+  if (p.view === "scheduled") scheduledTick(p);
   agpadWorkspaceTick(p);
   if (agpadWorkspaceView(p.view)) return;
   if (p.view === 'globalTasks') return;

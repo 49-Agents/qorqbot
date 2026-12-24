@@ -15,7 +15,7 @@ DEFAULTS = ROOT / "qorqut-agentic/src/qorqut_agentic/resources/defaults"
 SKILLS = DEFAULTS / "operations/imported-role-skills/native/skills"
 ROLES = DEFAULTS / "roles/imported-roles/native/roles"
 GET_SET_UP = "qorqut-role-get-set-up"
-WHERE = {"environment": {"ordubashy", "global-worker", "learning-applier"},
+WHERE = {"environment": {"ordubashy", "session", "learning-applier", "session"},
          "get-set-up": {"ordubashy"}}
 
 

@@ -1,9 +1,10 @@
-"""What the coordinator is asked after he records a decision or an Action: to check the item and everything under it.
+"""What the coordinator is asked after he records a decision, a new goal or an Action: to check the item and everything under it.
 
-When Ordubashy files a decision on a Task or a Project, or records an Action, the
-result tells him to look at the work that decision makes stale: open items in that item or below it that are no longer
-needed, or that go against it. Nothing is closed and nothing about the filing changes: the line is guidance, it rides in
-the result's ``check_stale`` key, and only the configured coordinator's own results carry it.
+When Ordubashy files a decision or a new goal on a Task or a Project, or records
+an Action, the result tells him to check that item and everything under it for the work it makes stale: open items in
+that item or below it that are no longer needed, or that go against it. Nothing is closed and nothing about the filing
+changes: the line is guidance, it rides in the result's ``check_stale`` key, and only the configured coordinator's own
+results carry it.
 
 The count beside the line is the open work below the item: Tasks with status open, working, waiting or blocked that are
 not archived, in the Project and every subproject below it (archived subprojects skipped), or below the Task through
@@ -57,7 +58,7 @@ def open_global(connection) -> int:
 
 def line(connection, item, name, *, what=DECISION) -> str:
     """The line for the item the coordinator just recorded on: a Project, a Task, or Global. ``what`` says what he
-    recorded (``a decision`` on a timeline, ``an Action``), and ``name`` is the item's title or name."""
+    recorded (``a decision`` or ``a new goal`` on a timeline, ``an Action``), and ``name`` is the item's title or name."""
     if item["type"] == "project":
         return PROJECT.format(what=what, name=name, count=open_in_project(connection, item["id"]))
     if item["type"] == "task":
@@ -65,23 +66,32 @@ def line(connection, item, name, *, what=DECISION) -> str:
     return GLOBAL.format(what=what, count=open_global(connection))
 
 
-def filed_a_decision(changes, filed) -> bool:
-    """True when a filing appended a decision: an ``add`` of kind decision, or an ``answer`` filed as one.
+def filed_what(changes, filed) -> str | None:
+    """The phrase for what a filing wrote: ``a decision``, ``a new goal``, ``a new goal and a decision``, or None.
 
-    A decision add that only repeated an entry already standing wrote nothing and is listed under ``filed['skipped']``,
-    so a filing of repeats alone asks for no check."""
+    A decision is an ``add`` of kind decision, or an ``answer`` filed as one; a new goal is an ``add`` of kind goal. An
+    add that only repeated an entry already standing wrote nothing and is listed under ``filed['skipped']``, so a filing
+    of repeats alone asks for no check."""
     repeats = [(row["kind"], _same(row["text"])) for row in filed["skipped"]]
+    goal = decision = False
     for change in changes:
         if change["action"] == "answer":
             if change["kind"] == "decision":
-                return True
-        elif change["action"] == "add" and change["kind"] == "decision":
-            key = ("decision", _same(change["text"]))
+                decision = True
+        elif change["action"] == "add" and change["kind"] in ("decision", "goal"):
+            key = (change["kind"], _same(change["text"]))
             if key in repeats:
                 repeats.remove(key)
                 continue
-            return True
-    return False
+            if change["kind"] == "goal":
+                goal = True
+            else:
+                decision = True
+    if goal and decision:
+        return "a new goal and a decision"
+    if goal:
+        return "a new goal"
+    return "a decision" if decision else None
 
 
 def _same(text):
@@ -113,7 +123,7 @@ def action_line(runtime, ctx, action):
     Read-only, after the call's own work: the caller is the configured coordinator in person, and the item is the
     Action's linked Task, else its Project, else Global."""
     with runtime.application.database.read() as uow:
-        if ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+        if ctx.principal_kind != "agent":
             return None
         if configured_ordubashy(uow) != ctx.principal_id:
             return None
@@ -121,5 +131,5 @@ def action_line(runtime, ctx, action):
         return line(uow.connection, item, name, what=ACTION) if item is not None else None
 
 
-__all__ = ["ACTION", "DECISION", "action_line", "filed_a_decision", "line", "open_below_task", "open_global",
+__all__ = ["ACTION", "DECISION", "action_line", "filed_what", "line", "open_below_task", "open_global",
            "open_in_project", "recorded_item"]

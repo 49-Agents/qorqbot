@@ -26,12 +26,6 @@
       "source_site": "app/qorqut/agents/engineering.py:SOFTWARE_OWNERSHIP_BOUNDARY"
     },
     {
-      "id": "viewbox-guidance",
-      "path": "app/qorqut/agentic/assets/viewbox-guidance.md",
-      "parameters": [],
-      "source_site": "app/qorqut/agents/context.py:VIEWBOX_GUIDANCE"
-    },
-    {
       "id": "files-link-guidance",
       "path": "app/qorqut/agentic/assets/files-link-guidance.md",
       "parameters": [],

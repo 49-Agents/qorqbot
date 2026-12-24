@@ -361,7 +361,7 @@ class FreshTest(WhatsAppCase):
         ordubashy = self.base.coordinator.principal_id
         for name in TOOLS:
             self.assertTrue(self.listed(ordubashy, tool=name), name)
-            self.assertFalse(self.listed(self.base.worker.principal_id, "global-worker", name), name)
+            self.assertFalse(self.listed(self.base.worker.principal_id, "session", name), name)
         self.assertEqual(self.card({"action": "refresh"}).json()["data"]["status"], "ready")
 
     def test_an_expired_pairing_goes_back_to_not_set_up_with_no_image_and_is_not_reconnected(self):

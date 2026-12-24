@@ -76,7 +76,7 @@ class Notes:
 
     def visible(self, ctx, row, uow) -> bool:
         """Only the bound, active, Global Ordubashy in person, and only for a Global event."""
-        return bool(row["project_id"] is None and ctx.principal_kind == "agent" and ctx.delegation_assignment_id is None
+        return bool(row["project_id"] is None and ctx.principal_kind == "agent"
                     and access.bound_agent(self.runtime.paths, uow) == ctx.principal_id)
 
     # -- names -------------------------------------------------------------------------------------------------------

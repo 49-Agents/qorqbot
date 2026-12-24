@@ -269,12 +269,15 @@ class RevisionTests(Harness):
         self.assertEqual(current['status'], 'ok', current)
 
     def test_task_writes_apply_without_a_revision(self):
+        # A session cannot close a Task; exercise the revision rule with a supported role that can.
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.role.id','learning-applier') "
+                                   "WHERE agent_id=?", (self.agent,))
         task = self.create()
         revision = task['revision']
         for operation, arguments in (
                 ('tasks_update', {'changes': {'due': '2026-12-01'}}),
                 ('tasks_assign', {'assignee_ids': [self.agent]}),
-                ('tasks_delegate', {'worker_id': self.agent, 'brief': 'Call the three candidates.'}),
                 ('tasks_comment', {'text': 'Called two.'}),
                 ('tasks_complete', {})):
             with self.subTest(operation=operation):
@@ -293,7 +296,6 @@ class RevisionTests(Harness):
         for operation, arguments in (
                 ('tasks_update', {'changes': {'due': '2026-12-01'}}),
                 ('tasks_assign', {'assignee_ids': [self.agent]}),
-                ('tasks_delegate', {'worker_id': self.agent}),
                 ('tasks_comment', {'text': 'Second.'}),
                 ('tasks_complete', {})):
             with self.subTest(operation=operation):
@@ -321,7 +323,7 @@ class RevisionTests(Harness):
         self.assertEqual(raised.exception.code, 'revision_conflict')
 
     def test_tool_schema_states_the_revision_rule_without_requiring_it(self):
-        for operation in ('tasks_update', 'tasks_complete', 'tasks_assign', 'tasks_delegate', 'tasks_comment',
+        for operation in ('tasks_update', 'tasks_complete', 'tasks_assign', 'tasks_comment',
                           'tasks_config_update'):
             tool = mcp.tool_schema(self.registry, operation)
             self.assertNotIn('expected_revision', tool['required'], operation)

@@ -17,7 +17,7 @@ visibility rules, judged for that one scope (``SignoffSources.readable``).
   exactly as it was.
 
 Nothing outside the caller's reach is disclosed. An owner session is bound to its project and is never looked up
-elsewhere. A delegated worker's call is looked up only in the one scope its assignment binds, a project or Global.
+elsewhere.
 """
 
 from __future__ import annotations
@@ -46,8 +46,6 @@ class SignoffLookup:
         if (not isinstance(signoff_id, str) or arguments.get("scope") == "global" or "review_project_id" in arguments
                 or ctx.owner_session_project_id is not None):
             return arguments, None
-        if ctx.delegation_assignment_id is not None:
-            return self.delegated(ctx, arguments, signoff_id, uow)
         if ctx.project_id is not None:
             return self.selected(ctx, arguments, signoff_id, uow), None
         if "scope" in arguments or ctx.review_project_id is not None:
@@ -95,20 +93,6 @@ class SignoffLookup:
             return arguments
         raise DomainError("not_found", f"Proposal is not in the selected review scope; it is in {view['project_name']}. "
                           "Call again with signoff_id alone, without project_id or scope", details={"signoff": view})
-
-    def delegated(self, ctx, arguments, signoff_id, uow):
-        """A delegated worker that selects nothing works in the one scope its assignment binds when the Signoff is
-        reviewed there; nothing else is looked at, so the worker learns nothing about other scopes and the operation and
-        the assignment's own scope check still decide."""
-        provider = self.service.app.delegation
-        if ctx.project_id is not None or "scope" in arguments or ctx.review_project_id is not None or provider is None:
-            return arguments, None
-        assignment = provider.assignment(uow, ctx.delegation_assignment_id)
-        found, project_id = self.place(signoff_id, uow)
-        if (assignment is None or not found or project_id != assignment["project_id"]
-                or self.view(ctx, signoff_id, project_id, uow) is None):
-            return arguments, None
-        return self.located(arguments, project_id)
 
 
 def reference_kind(service):

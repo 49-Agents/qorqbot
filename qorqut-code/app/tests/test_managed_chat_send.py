@@ -41,7 +41,7 @@ from qorqut_system import processes
 
 AGENT, OWNER = "agent-1", "owner-1"
 CONVERSATION = "11111111-1111-4111-8111-111111111111"
-WORKER = {"runtime": "claude-code", "role": {"id": "global-worker"}}
+WORKER = {"runtime": "claude-code", "role": {"id": "session"}}
 OPEN_VIEW = {"open": True, "state": "ready", "phase": "idle", "activity": None, "turn_started_at": None, "can_stop": False,
              "pending": [], "last_turn_status": None, "session_id": CONVERSATION}
 
@@ -242,7 +242,6 @@ class ChatCase(unittest.TestCase):
         self.chat._target = self.target
         for patcher in (mock.patch.object(chat_module, "require_protected_control", lambda uow, principal, kind, agents: None),
                         mock.patch.object(chat_module, "installation_owner", lambda uow: OWNER),
-                        mock.patch.object(arbiter_module, "forward_owner_message", mock.Mock()),
                         mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                         mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                         mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER),

@@ -21,7 +21,7 @@ and the target identity/validation model), the source map and what the host stil
 | `application.engine` | `Application`: the one authenticated invocation path, prepared-plan validation and application |
 | `application.registry`, `.catalog`, `.review` | Operation metadata/handlers; trusted catalog composition; review-scope exceptions |
 | `application.plans`, `.batches` | `PlanBuilder`, `apply_records`, paging/revision helpers; the `operations_batch` discovery contract |
-| `application.ports`, `.delegation` | Typed injected ports (`SignoffStager`, `FileExecutor`, `DelegationProvider`) and the delegated-worker checks |
+| `application.ports` | Typed injected ports (`SignoffStager`, `FileExecutor`) |
 | `policy.rules`, `.resolver` | Mode precedence with contributed `PolicyRules`; principal-aware `PolicyResolver` over an `AgentAuthority` port |
 | `storage.assembly`, `.specs`, `.core_schema` | Trusted schema/hook assembly with a freeze boundary; the engine-owned tables and DDL |
 | `storage.database`, `.repositories` | Explicit SQLite units of work, scoped repositories, revision CAS, snapshots |

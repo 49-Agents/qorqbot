@@ -70,7 +70,7 @@ points, not one proposal for each point.
     (shared instructions, built-in roles and briefs, built-in skills, built-in
     tools: names, descriptions, logic). `target_name` is left out.
   - `plugin`: an agent plugin listed on agent profiles (for example
-    `email-management`, `agent-terminal-control`): its skills, tools or
+    `email-management`): its skills, tools or
     guidance. `target_name` is its id from `plugins_list`.
   - `extension`: an installed extension (for example `whatsapp`, `telegram`,
     `google`, `slack`, `treg`, `openrouter`): its tools, skills,

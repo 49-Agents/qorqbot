@@ -22,6 +22,8 @@ owner parity allows them). The human-owner and worker constraints stay in the ev
 
 from __future__ import annotations
 
+import threading
+
 from qorqut_context.integration.registration import personal_rule, question_rule, shared_read_decision
 from qorqut_operations.contracts import DomainError, PolicyDecision
 from qorqut_operations.inbox.policy import INBOX_OPERATIONS
@@ -30,7 +32,7 @@ from qorqut_operations.projects.archive import archive_approval_rule
 from qorqut_operations.tables import GLOBAL_TABLE_OPERATIONS, global_tables
 
 from qorqut import spend_approval
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE, WORKER_ROLES
+from qorqut.agents.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, SESSION_ROLE, WATCHER_ROLE, WORKER_ROLES
 from qorqut.extensions import owner_sends_decision
 
 READS_AS_TASK = frozenset({"tasks_notes_list", "tasks_thread_get", "tasks_associated_records"})
@@ -117,8 +119,6 @@ WATCHER_OWNER_CONTACT = frozenset({"request_user_input"})
 # Reads the Watcher would get by Ordubashy's route while their handlers refuse it for its role whatever the arguments: it
 # does not see them, and its access stays as it is.
 WATCHER_HANDLER_REFUSED = frozenset({
-    # The sender, the owner or Ordubashy only, and the Watcher can never send a broadcast.
-    "broadcasts_get",
     # The owner or the configured Ordubashy only.
     "conversation_history_get", "conversation_history_search", "documents_health", "records_health", "work_review_get",
     "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
@@ -126,13 +126,13 @@ WATCHER_HANDLER_REFUSED = frozenset({
     "notes_move_to_project_preview", "owner_conversation_get", "tasks_records_list",
     # The configured Ordubashy only.
     "settings_get", "tasks_overview", "journal_entries_list", "journal_entry_get", "attention_workflow_context",
-    # The Todo board of Ordubashy and the permanent workers.
+    # The Todo board of Ordubashy.
     "attention_get", "todo_get",
     # The owner, Ordubashy and the Learning Applier only.
     "extensions_list", "experience_run_get", "experience_clusters_list", "experience_cluster_get",
     "agentic_delta_proposals_list", "agentic_delta_proposal_get", "flares_list", "flare_get",
     # Workflow runs: the owner, Ordubashy and the agents that can be given a run.
-    "workflow_run_get", "workflow_runs_list", "workflow_schedules_list",
+    "workflow_run_get", "workflow_runs_list",
     # The Learning Applier only.
     "overseer_application_get", "overseer_application_recovery_status", "overseer_delta_get", "overseer_deltas_list",
     "overseer_due_get", "overseer_due_list", "overseer_episode_get", "overseer_evidence_list",
@@ -144,16 +144,33 @@ WATCHER_HANDLER_REFUSED = frozenset({
 # the worker roles are protected: the coordinator keeps its own owner lever (an override may still narrow it), and the
 # Watcher is read-only by its own rule set, which decides every operation for that role before this one.
 WORKER_NOTE_OPERATIONS = frozenset({"notes_get", "notes_list", "notes_create", "notes_update", "notes_register"})
+WORKER_NOTE_ROLES = WORKER_ROLES | {SESSION_ROLE}
 # Workflow runs (``qorqut.workflow_runs``): the owner and Ordubashy ask for runs and keep schedules, the agent that was given
 # a run reads, works and finishes it.
-WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel", "workflow_schedule_set",
-                                   "workflow_schedule_pause", "workflow_schedule_remove", "workflow_schedules_list"})
+WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel"})
 WORKFLOW_RUN_READS = frozenset({"workflow_run_get"})
 WORKFLOW_RUN_FINISH = frozenset({"workflow_run_finish"})
 # Working a run's steps: the agent that was given it marks steps done and supplies arguments (so may Ordubashy, who then acts
 # as the lead); only Ordubashy confirms or skips a step. The owner reaches all four through the dashboard.
 WORKFLOW_RUN_STEPS = frozenset({"workflow_step_done", "workflow_run_supply"})
 WORKFLOW_RUN_DECISIONS = frozenset({"workflow_step_confirm", "workflow_step_skip"})
+# Unified schedules (``qorqut.schedules``): Ordubashy creates/edits session and script schedules via owner Signoff;
+# message schedules, pause/resume/remove (a to-read card for a session or script), run-now and reads are direct for Ordubashy
+# (handlers enforce per-kind authority).
+SCHEDULES_SIGNOFF = frozenset({"schedules_session_set", "schedules_script_set"})
+# Reminders are message schedules: create, edit, cancel and pause are Ordubashy's (and the owner's) alone, with no card; snooze and
+# dismiss also belong to the recipient (the handler checks who the recipient is). Sessions, the Learning Applier and the Watcher
+# have neither.
+SCHEDULES_RECIPIENT = frozenset({"schedules_message_snooze", "schedules_message_dismiss"})
+SCHEDULES_DIRECT = frozenset({
+    "schedules_message_set", "schedules_pause", "schedules_remove", "schedules_run_now",
+    "schedules_list", "schedules_get", "schedules_history", *SCHEDULES_RECIPIENT,
+    # Script schedules (routines): stop and costs are direct; a Global script also needs manage_global_routines (the handler checks).
+    "schedules_script_stop", "schedules_script_costs", "schedules_preview",
+})
+SCHEDULES_OPERATIONS = SCHEDULES_SIGNOFF | SCHEDULES_DIRECT
+# The Watcher reads reminder schedules only (shape reminder; its BRIEF checks that a promise is held); the handler refuses the rest.
+WATCHER_SCHEDULE_READS = frozenset({"schedules_list", "schedules_get"})
 
 
 # What reaches other people in the owner's name is proposed by the coordinator alone (``qorqut.extensions.owner_sends_decision``).
@@ -252,16 +269,36 @@ def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve)
 def _workflow_runs(name, defaults, overrides, registry, *, role_id, scope, resolve):
     # No role file names these tools and none can give them to another role; an explicit deny in a role file or an override
     # is still respected. Each handler proves the exact identity again, and a run is read and finished by its own agent only
-    # Ordubashy is allowed every tool a worker is, because no worker he creates may hold a tool beyond his own mode; the handler
-    # of ``workflow_run_finish`` still refuses him, since the run is not his.
+    # Ordubashy is allowed every tool a session or the Learning Applier is, because none he creates may hold a tool beyond his own
+    # mode; the handler of ``workflow_run_finish`` still refuses him, since the run is not his.
     roles = (ORDUBASHY_ROLE,) if name in WORKFLOW_RUN_REQUESTS | WORKFLOW_RUN_DECISIONS else (
-        (ORDUBASHY_ROLE, GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE)
+        (ORDUBASHY_ROLE, SESSION_ROLE, LEARNING_APPLIER_ROLE)
         if name in WORKFLOW_RUN_READS | WORKFLOW_RUN_STEPS | WORKFLOW_RUN_FINISH else None)
     if roles is None:
         return None
     if role_id not in roles or "deny" in (overrides.get(name), defaults.get(name)):
         return PolicyDecision("deny", "workflow_run_role")
     return PolicyDecision("allow", "workflow_run")
+
+
+def _schedules(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """Unified schedules rule for Ordubashy: session and script create/edit always require Signoff (overrides may deny
+    but never loosen); message schedules, pause/remove, run-now and reads are allowed unless explicitly denied. Other
+    roles receive no grant from this rule."""
+    if name in SCHEDULES_RECIPIENT:
+        if role_id is None or role_id in (SESSION_ROLE, LEARNING_APPLIER_ROLE, WATCHER_ROLE) or "deny" in (
+                overrides.get(name), defaults.get(name)):
+            return PolicyDecision("deny", "schedules_role_denied")
+        return PolicyDecision("allow", "schedules_recipient")
+    if name in {"schedules_message_set", "schedules_run_now"} and role_id != ORDUBASHY_ROLE:
+        return PolicyDecision("deny", "schedules_role_denied")
+    if name not in SCHEDULES_OPERATIONS or role_id != ORDUBASHY_ROLE:
+        return None
+    if "deny" in (overrides.get(name), defaults.get(name)):
+        return PolicyDecision("deny", "schedules_role_denied")
+    if name in SCHEDULES_SIGNOFF:
+        return PolicyDecision("signoff", "schedules_owner_approval")
+    return PolicyDecision("allow", "schedules_ordubashy")
 
 
 def _owner_approvals(name, defaults, overrides, registry, *, role_id, scope, resolve):
@@ -272,11 +309,6 @@ def _owner_approvals(name, defaults, overrides, registry, *, role_id, scope, res
         if role_id != ORDUBASHY_ROLE or overrides.get(name) == "deny":
             return PolicyDecision("deny", "browser_management_role")
         return PolicyDecision("allow", "browser_management_owner_authority")
-    if name.startswith("agent_terminal_"):
-        if role_id != ORDUBASHY_ROLE or overrides.get(name) == "deny":
-            return PolicyDecision("deny", "terminal_control_role")
-        # Owner standing authority: Ordubashy's lifecycle actions on workers need no Signoff.
-        return PolicyDecision("allow", "terminal_control_owner_authority")
     if name in EXTENSION_DOWNLOADS:
         # Installing, updating or removing a downloaded extension is the owner's decision: always held for his approval,
         # whatever an override says, and Ordubashy's alone to ask for. An explicit deny override is still respected.
@@ -304,7 +336,7 @@ def _worker_note_tools(name, defaults, overrides, registry, *, role_id, scope, r
     (or set through a path that does not validate it) no longer takes the tool away. An ``allow`` override is the grant
     itself and is untouched; a role that stops granting an operation is no longer protected here, and the ordinary
     precedence decides it again."""
-    if (name in WORKER_NOTE_OPERATIONS and role_id in WORKER_ROLES
+    if (name in WORKER_NOTE_OPERATIONS and role_id in WORKER_NOTE_ROLES
             and overrides.get(name) in ("deny", "signoff") and defaults.get(name) == "allow"):
         return PolicyDecision("allow", "worker_note_tools")
 
@@ -363,20 +395,9 @@ def _fallback_defaults(name, defaults, overrides, registry, *, role_id, scope, r
     if name in {"actions_follow", "actions_thread_get"}:
         # Following an Action and reading its discussion are decided by the Action read grant, as for Tasks.
         return resolve("actions_get")
-    if name == "tasks_delegate":
-        # Handing a Task to its worker is a Task update; an installed role needs no new grant for it.
-        return resolve("tasks_update")
-    if name in {"tasks_step_done", "tasks_step_add", "tasks_step_skip", "tasks_step_confirm"}:
-        # Working a Task's plan is progress on that Task: whoever may update Tasks may call these, and the handler
-        # then decides by the Task who may mark, add, skip or confirm a step.
-        return resolve("tasks_update")
     if name == "tags_list":
         # Listing the shared tag catalog follows the Task read grant; a tag never grants access to anything.
         return resolve("tasks_get")
-    if name == "owner_reminders_list" or name.startswith("reminders_"):
-        # The narrow Project reminder read and the shared reminder operations follow the existing owner_reminder grant until a
-        # role names them (an explicit deny on either name wins).
-        return resolve("owner_reminder")
     if name == "agents_icons_list":
         # Static metadata for choosing a worker icon; whoever may list agents may list the icons, with no role republish.
         return resolve("agents_list")
@@ -436,6 +457,11 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
         return PolicyDecision("deny", "watcher_no_owner_contact")
     if name in WATCHER_HANDLER_REFUSED:
         return PolicyDecision("deny", "watcher_handler_refused")
+    if name in SCHEDULES_OPERATIONS:
+        # The Watcher reads reminder schedules and nothing else of them (``ScheduleOperations.watcher_reader`` refuses the rest).
+        if name in WATCHER_SCHEDULE_READS:
+            return PolicyDecision("allow", "watcher_schedule_read")
+        return PolicyDecision("deny", "watcher_schedules_read_only")
     if name == spend_approval.OPERATION:
         # The owner's approval of a paid lookup has one deciding rule, and it is placed before this one.
         return None
@@ -455,6 +481,47 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
     return PolicyDecision("deny", "watcher_not_allowed")
 
 
+SESSION_MANAGER_OPERATIONS = frozenset({
+    'sessions_start', 'sessions_wait', 'sessions_send', 'sessions_stop', 'sessions_list', 'sessions_get',
+    'sessions_model_set', 'sessions_type_save', 'sessions_types_list',
+})
+SESSION_SIGNOFF_OPERATIONS = frozenset({'sessions_type_save'})
+_SESSION_GUARD = threading.local()
+
+
+SESSION_MESSAGE_REFUSAL = ("A session reports to its manager with session_report (done, question or blocked); "
+                           "it cannot send agent messages.")
+SESSION_MESSAGE_OPERATIONS = frozenset({"agents_message_send", "agents_messages_list", "agents_message_recipients"})
+
+
+def _sessions(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """Session management belongs to the coordinator; the session reports only for itself."""
+    if name in SESSION_MANAGER_OPERATIONS:
+        if role_id != ORDUBASHY_ROLE or 'deny' in (defaults.get(name), overrides.get(name)):
+            return PolicyDecision('deny', 'sessions_manager_only')
+        return PolicyDecision('signoff' if name in SESSION_SIGNOFF_OPERATIONS else 'allow', 'sessions_manager')
+    if name == 'session_report':
+        return PolicyDecision('allow' if role_id == SESSION_ROLE else 'deny', 'sessions_report_role')
+    if role_id == SESSION_ROLE:
+        if name in SESSION_MESSAGE_OPERATIONS:
+            return PolicyDecision('deny', 'sessions_restricted', {'refusal': SESSION_MESSAGE_REFUSAL})
+        if (name.startswith(('signoffs_', 'focus_', 'telegram_', 'agents_', 'todo_', 'schedules_message_', 'attention_focus_',
+                                  'broadcast'))
+                or name in {'inbox_subscribe', 'inbox_unsubscribe', 'tasks_complete', 'owner_conversation_send', 'owner_action_propose', 'management_route',
+                            'management_message_send', spend_approval.OPERATION}):
+            return PolicyDecision('deny', 'sessions_restricted')
+        # A session never raises an owner card: what would need a Signoff is denied.
+        if not getattr(_SESSION_GUARD, 'inside', False):
+            _SESSION_GUARD.inside = True
+            try:
+                decision = resolve(name, scope)
+            finally:
+                _SESSION_GUARD.inside = False
+            if decision.mode == 'signoff':
+                return PolicyDecision('deny', 'sessions_no_signoff')
+    return None
+
+
 def _expert(name, defaults, overrides, registry, *, role_id, scope, resolve):
     if role_id == 'expert':
         # The class's own map holds the mode each tool of its groups carries, from the tool's own declaration.
@@ -472,13 +539,13 @@ def _expert_send(name, defaults, overrides, registry, *, role_id, scope, resolve
 
 
 HOST_POLICY_RULES = PolicyRules(
-    # ``spend_approval.policy_rule`` is first: nothing may decide this name before it.
+    # The session restrictions precede approval so a session cannot raise an owner card.
     # The Watcher's rule set comes next, so for its role it decides before every role-keyed rule below (its point 5
     # reuses the coordinator's route, which those rules would otherwise refuse it).
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
     # ``_worker_note_tools`` holds the owner's note-tool grant above every worker's own override.
-    before_override=(spend_approval.policy_rule, _watcher, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
-                     _experience, _workflow_runs, _prerequisites, global_tables, archive_approval_rule,
+    before_override=(_sessions, spend_approval.policy_rule, _watcher, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
+                     _experience, _workflow_runs, _schedules, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _worker_note_tools, _context_questions, _personal_record),
     after_override=(_standing_defaults,),
     after_default=(_fallback_defaults, _ordubashy_parity),

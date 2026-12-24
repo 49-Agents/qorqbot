@@ -1,6 +1,6 @@
 """The receipt of a recorded Action asks the coordinator to check the item, and what is below it, for stale work.
 
-The fixture is the one that builds a coordinator caller (``test_task_closure_actions``), with the Action operations of the
+The fixture is the one that builds a coordinator caller (``task_harness``), with the Action operations of the
 coordinator's own ``actions_record`` over it and the MCP transport's single-call path around both.
 """
 import asyncio
@@ -13,7 +13,7 @@ from qorqut_context.integration.queue.queue import admit_action_revision
 
 from qorqut.transport import mcp
 
-from test_task_closure_actions import Caller, Harness
+from task_harness import Caller, Harness
 
 TEXT = 'Sent the order for chairs to the workshop.'
 

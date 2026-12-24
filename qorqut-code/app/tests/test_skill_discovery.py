@@ -43,12 +43,11 @@ ENVIRONMENT = SKILLS / "environment/SKILL.md"
 CALENDAR = SKILLS / "calendar/SKILL.md"
 CLEANUP = HOST / "qorqut/agents/skills/cleanup/SKILL.md"
 EMAIL = DEFAULTS / "operations/source-instructions/email/skills/email-management/SKILL.md"
-TERMINALS = HOST / "plugins/agent-terminal-control/skills/agent-terminal-control/SKILL.md"
 ORDUBASHY = yaml.safe_load((DEFAULTS / "roles/imported-roles/native/roles/ordubashy/role.yaml").read_text())
 
 
 def ordubashy_skills():
-    return [DEFAULTS / item["path"] for item in ORDUBASHY["skills"]] + [CLEANUP, EMAIL, TERMINALS]
+    return [DEFAULTS / item["path"] for item in ORDUBASHY["skills"]] + [CLEANUP, EMAIL]
 
 
 class DiscoverySectionTests(unittest.TestCase):
@@ -67,7 +66,7 @@ class DiscoverySectionTests(unittest.TestCase):
         found = lines(section)
         self.assertEqual(len(found), 3)
         self.assertIn("- Browser work, such as opening a site, reading a page or acting on one (`browser_turn`): read qorqut-role-browser-control.", found)
-        self.assertIn("- Reminders, whether creating, changing, snoozing or answering one (`reminders_*`): read qorqut-role-reminders.", found)
+        self.assertIn("- Reminders, whether answering or snoozing a due one, or (Ordubashy) setting or cancelling one (`schedules_message_*`): read qorqut-role-reminders.", found)
         self.assertTrue(any("`environment_*`" in line and line.endswith("read qorqut-role-environment.") for line in found))
         self.assertIn("When you are given a task of a kind listed here, or you want to work with something listed here", section)
         self.assertIn("with the Skill tool in Claude Code, or by opening `.agents/skills/<name>/SKILL.md` in Codex", section)

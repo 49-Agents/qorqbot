@@ -164,12 +164,10 @@ class PolicyAndHooksTests(Base):
     def test_a_held_mail_is_visible_to_the_bound_ordubashy_and_to_agents_holding_the_capability_only(self):
         bound = new_id()
         gmail = Gmail(FakeHost(agent=bound))
-        delegated = SimpleNamespace(principal_kind="agent", principal_id=bound, delegation_assignment_id=new_id(), global_capabilities=frozenset())
 
         self.assertTrue(gmail.visible(agent_context(capabilities=(), agent=bound), None))
         self.assertTrue(gmail.visible(agent_context(), None))
         self.assertFalse(gmail.visible(agent_context(capabilities=("read_global_context",)), None))
-        self.assertFalse(gmail.visible(delegated, None))
         self.assertFalse(gmail.visible(SimpleNamespace(principal_kind="human", principal_id=bound, global_capabilities=frozenset()), None))
 
     def test_the_host_accepts_the_hooks_and_they_collide_with_nothing_the_fastmail_extension_declares(self):
@@ -211,7 +209,7 @@ class AccessTests(Base):
         self.ops.runtime = self.rt
         with self.rt.database.read() as uow, \
                 mock.patch("qorqut.management.ManagementService._coordinator", return_value=coordinator), \
-                mock.patch("qorqut.agents.worker_access.is_worker", return_value=worker):
+                mock.patch("qorqut.agents.session_access.is_session", return_value=worker):
             return self.real_access(ctx, uow)
 
     def refused(self, ctx, **kwargs):
@@ -225,7 +223,7 @@ class AccessTests(Base):
 
     def test_a_granted_global_worker_passes_but_only_with_the_capability(self):
         agent = new_id()
-        profile = SimpleNamespace(data={"role": {"id": "global-worker"}, "status": "active"}, scope=SimpleNamespace(kind="ecosystem"))
+        profile = SimpleNamespace(data={"role": {"id": "session"}, "status": "active"}, scope=SimpleNamespace(kind="ecosystem"))
         self.check(agent_context(agent=agent), worker=True, profile=profile)
         self.refused(agent_context(capabilities=("read_global_context",), agent=agent), worker=True, profile=profile)
 

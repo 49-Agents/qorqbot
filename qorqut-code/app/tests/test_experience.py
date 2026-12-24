@@ -539,14 +539,14 @@ class PolicyTests(ExperienceCase):
         trace_tools = TRACE_READS - {'instruction_at'}
         self.assertEqual(registered, (EXPERIENCE_WORK - trace_tools) | EXPERIENCE_READS | EXPERIENCE_FILING | {EXPERIENCE_RULE_CHECK, 'flare_raise'})
         for name in EXPERIENCE_WORK - trace_tools:
-            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'global-worker', None)],
+            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'session', None)],
                              ['allow', 'deny', 'deny', 'deny'], name)
         for name in EXPERIENCE_READS:
-            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'global-worker', None)],
+            self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'session', None)],
                              ['allow', 'allow', 'deny', 'deny'], name)
         # No role file and no override gives a tool to another role; a deny in either is respected.
         self.assertEqual(self.decision('experience_tool_problems', 'ordubashy', overrides={'experience_tool_problems': 'allow'}), 'deny')
-        self.assertEqual(self.decision('experience_clusters_list', 'global-worker', defaults={'experience_clusters_list': 'allow'}), 'deny')
+        self.assertEqual(self.decision('experience_clusters_list', 'session', defaults={'experience_clusters_list': 'allow'}), 'deny')
         self.assertEqual(self.decision('experience_clusters_list', 'ordubashy', overrides={'experience_clusters_list': 'deny'}), 'deny')
         self.assertEqual(self.decision('experience_run_finish', 'learning-applier', defaults={'experience_run_finish': 'deny'}), 'deny')
 
@@ -563,7 +563,7 @@ class RetiredFilingTests(ExperienceCase):
     def test_every_agent_gets_the_exact_retirement_message_and_no_rows_are_created(self):
         from qorqut.composition.policy import resolve_operation_policy
         from qorqut.experience.operations import RETIRED_FILE
-        for role in ('global-worker', 'ordubashy', 'learning-applier', None):
+        for role in ('session', 'ordubashy', 'learning-applier', None):
             self.assertEqual(resolve_operation_policy('experience_observation_file', {}, {}, self.runtime.registry,
                                                       role_id=role, scope='global').mode, 'allow')
         for ctx in (self.runtime.worker, self.runtime.coordinator, self.applier):
@@ -581,7 +581,7 @@ class RetiredFilingTests(ExperienceCase):
         from qorqut.transport.mcp import RegisteredAgentCaller
         self.assertFalse(RegisteredAgentCaller.exposes(self.runtime.registry.get('experience_rule_check')))
         self.assertTrue(RegisteredAgentCaller.exposes(self.runtime.registry.get('experience_observation_file')))
-        for role in ('global-worker', 'ordubashy', 'learning-applier', None):
+        for role in ('ordubashy', 'learning-applier', None):
             self.assertEqual(resolve_operation_policy('experience_rule_check', {}, {}, self.runtime.registry,
                                                       role_id=role, scope='global').mode, 'signoff')
         self.refused('experience_rule_check', {'observation_id': 'old', 'text': 'A rule'}, ctx=self.runtime.worker,

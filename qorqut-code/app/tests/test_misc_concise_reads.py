@@ -79,11 +79,11 @@ def activity():
 
     return {"status": "ok", "data": {
         "agents": [
-            {"agent_id": "agent-1", "name": "atlas", "display_name": "atlas", "role_id": "global-worker",
+            {"agent_id": "agent-1", "name": "atlas", "display_name": "atlas", "role_id": "session",
              "project_id": None, "project_slug": None, "project_name": "Global", "state": "idle",
              "last_seen_at": "2026-12-05T10:00:00.000000Z", "sessions": [session(index) for index in range(5, 0, -1)],
              "inbox": {"state": "idle"}, "availability": "available"},
-            {"agent_id": "agent-2", "name": "folio", "display_name": "folio", "role_id": "global-worker",
+            {"agent_id": "agent-2", "name": "folio", "display_name": "folio", "role_id": "session",
              "project_id": None, "project_slug": None, "project_name": "Global", "state": "idle",
              "last_seen_at": "2026-12-02T10:00:00.000000Z", "sessions": [session(1)], "inbox": {"state": "idle"},
              "availability": "available"},

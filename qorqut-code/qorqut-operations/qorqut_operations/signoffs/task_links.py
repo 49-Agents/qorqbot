@@ -60,7 +60,7 @@ def linked_task(app, ctx, task_id, uow):
     details = {'task': {'id': stored, 'project_id': project_id, 'project_name': name}}
     if own is not None and project_id is not None:
         raise DomainError('forbidden', f'Task is in {name}. Rule: {RULE}', details=details)
-    if ctx.delegation_assignment_id or not is_coordinator(uow.connection, ctx.principal_id):
+    if not is_coordinator(uow.connection, ctx.principal_id):
         raise DomainError('forbidden', f'Task is in {name}. Only the current Ordubashy may link it from another scope. '
                           f'Rule: {RULE}', details=details)
     return LinkedTask(app, replace(ctx, project_id=project_id, review_project_id=project_id), stored, name)

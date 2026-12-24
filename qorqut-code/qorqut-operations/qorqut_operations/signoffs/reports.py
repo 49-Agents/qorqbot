@@ -68,8 +68,8 @@ class ReportTasks:
 
     def readable(self, ctx, project_id, uow):
         """Whether this caller may read Tasks in that scope, as any cross-scope reference decides it
-        (``records.references``): the scope is active and in its reach -- the one scope an owner session or a delegated
-        worker is bound to -- and its ``tasks_get`` authority is allowed there."""
+        (``records.references``): the scope is active and in its reach -- the one scope an owner session
+        is bound to -- and its ``tasks_get`` authority is allowed there."""
         if ctx is None:
             return False
         bound, only = _bound(self.service.app, ctx, uow)

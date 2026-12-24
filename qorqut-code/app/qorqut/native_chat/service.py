@@ -87,6 +87,12 @@ class NativeBackend:
     def wake(self) -> None:
         self._wake.set()
 
+    def forget(self, agent_id: str) -> None:
+        """Drop what the backend keeps in memory for an agent that will not run again (a session that ended)."""
+        for table in (self._bumped, self._blocked, self._working):
+            table.pop(agent_id, None)
+        self._owed.discard(agent_id)
+
     def _watch(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -110,6 +116,7 @@ class NativeBackend:
         with labelled(self.database, 'native_chat.service.run_once'), self.database.read() as uow:
             agents = store.observed_agents(uow.connection, self.runtime.paths)
             open_agents = {row["agent_id"] for row in store.open_sessions(uow.connection)}
+        pass_started, observed_count = time.monotonic(), 0
         for profile in agents:
             if self._stop_event.is_set():
                 return
@@ -117,12 +124,16 @@ class NativeBackend:
             if profile["agent_id"] not in open_agents and not any(
                     os.path.lexists(Path(profile["workspace"]) / name) for name in (MARKER, BINDING)):
                 continue
+            observed_count += 1
             try:
                 self.observe(profile)
             except DomainError:
                 raise
             except Exception:
                 LOG.debug("Native Chat observation deferred for %s", profile["agent_id"], exc_info=True)
+        # The time of the observation loop with this many live agents (sessions run in numbers): one line when 8 or more were observed.
+        if observed_count >= 8:
+            LOG.info("chat_capture_pass observed=%d ms=%d", observed_count, round((time.monotonic() - pass_started) * 1000))
         self.finish_ended()
         retention = getattr(self.runtime, 'overseer_retention', None)
         if retention is not None:
@@ -164,6 +175,12 @@ class NativeBackend:
         watcher = getattr(self.runtime, 'watcher', None)
         if watcher is not None:
             watcher.runs.step()
+        # Sessions (``sessions/service.py``): opens queued sessions up to the cap, watches the live ones. Paced, never a wait.
+        sessions = getattr(self.runtime, 'sessions', None)
+        if sessions is not None:
+            with self.session_work.unless_held("chat-pass") as admitted:
+                if admitted:
+                    sessions.step()
 
     def undeliver_ineligible(self) -> None:
         """Settle the waiting inputs of every recipient that is no longer an operating supported global as ``undelivered``

@@ -4,9 +4,8 @@ A call repeated with its key is answered from the saved reply. That reply carrie
 texts, so it is returned only to a caller who may still take the action on the run. A caller who has lost that access is
 answered exactly as a new call would be. A repeat never runs the action, the check tool or a hook again.
 
-The loss tested is the one the supported operations can leave a caller with: the coordinator becomes a global worker
-(``agents_update``) and another coordinator is set up and configured (``agents_create``, ``management_coordinator_set``).
-The rows those operations change are written here directly. The host's role rule for these operations is applied, and
+The loss tested is a coordinator changing role and another coordinator being configured. The rows are written here
+directly. The host's role rule for these operations is applied, and
 contexts are refreshed from the stored profile inside a call, as the host's ``refresh_context`` does."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -139,7 +138,7 @@ class SavedReplyCase(StepCase):
         deputy = new_id()
         with self.runtime.database.transaction() as uow:
             _, data = self.profile(uow, self.lead)
-            data['role'] = {'id': 'global-worker'}
+            data['role'] = {'id': 'watcher'}
             uow.connection.execute('UPDATE agent_profiles SET profile_json=?, revision=revision+1 WHERE agent_id=?',
                                    (json.dumps(data), self.lead))
             uow.repository('principals').insert({'id': deputy, 'kind': 'agent', 'display_name': 'Deputy'})
@@ -182,10 +181,10 @@ class LostAccessTests(SavedReplyCase):
         self.assertEqual(self.effects(run), before)
 
     def test_done_gives_a_former_coordinator_no_saved_reply(self):
-        self.lose_and_repeat(DONE, 'forbidden')
+        self.lose_and_repeat(DONE, 'policy_denied')
 
     def test_supply_gives_a_former_coordinator_no_saved_reply(self):
-        self.lose_and_repeat(SUPPLY, 'forbidden')
+        self.lose_and_repeat(SUPPLY, 'policy_denied')
 
     def test_confirm_stays_refused_to_a_former_coordinator(self):
         self.lose_and_repeat(CONFIRM, 'policy_denied')
@@ -249,7 +248,7 @@ class SecondLookupTests(SavedReplyCase):
 
     def assert_lost(self, operation):
         run, arguments, _, outer = self.overlap(operation, self.coordinator_becomes_a_worker)
-        self.assert_refused(outer, 'forbidden')
+        self.assert_refused(outer, 'policy_denied')
         before = self.effects(run)
         self.assertEqual(outer, self.send('lead', operation, arguments))
         self.assertEqual(self.effects(run), before)

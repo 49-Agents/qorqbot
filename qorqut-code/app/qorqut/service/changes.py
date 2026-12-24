@@ -92,7 +92,7 @@ RELATIONSHIP_ENDPOINT_KIND = {
 # Coarse tables (handoff 4.2) have no capture trigger, so there is no row to
 # inspect -- only the acting operation's name, via OBSERVATION. Matched by
 # prefix against this codebase's actual operation-naming convention
-# (`routines_*`/`routine_*`, `jobs_*`/`job_*`, `learnings_*`/`learning_*`;
+# (`schedules_script_*`/`routine_*`, `jobs_*`/`job_*`, `learnings_*`/`learning_*`;
 # confirmed against the registered operation names in
 # `qorqut/domains/routines`, `qorqut/domains/learnings`). `agent_messages`,
 # the inbox tables and `focus_cards` are coarse-only with no declared kind for
@@ -112,7 +112,7 @@ RELATIONSHIP_ENDPOINT_KIND = {
 # `/me/attention` route already depends on "signoffs" for the trigger-covered
 # part of the same read.
 COARSE_KIND_BY_OPERATION_PREFIX = (
-    (("routine", "job"), "jobs_routines"),
+    (("routine", "job", "schedules_script", "schedules_run_now", "schedule_engine"), "jobs_routines"),
     (("learning",), "learnings"),
     (("signoffs_notification",), "signoffs"),
     # The owner's settings live in files and other services, not tables: the coordinator's change bumps this kind, and the

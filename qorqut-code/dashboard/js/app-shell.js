@@ -20,9 +20,36 @@
     return;
   }
 
+  const AUTO_RELOAD_WINDOW_MS = 15 * 1000;
+  const VISIBILITY_CHECK_AFTER_MS = 60 * 1000;
+  const RELOAD_GENERATION_KEY = 'qorqbot.shellReloadedGeneration';
+  const INTERACTION_EVENTS = ['keydown', 'pointerdown', 'input'];
+
+  let loadedAt = Date.now();
+  let interacted = false;
+  const markInteracted = () => {
+    interacted = true;
+    for (const type of INTERACTION_EVENTS) {
+      document.removeEventListener(type, markInteracted, true);
+    }
+  };
+  for (const type of INTERACTION_EVENTS) {
+    document.addEventListener(type, markInteracted, {capture: true, passive: true, once: true});
+  }
+
+  const claimAutoReload = generation => {
+    if (typeof generation !== 'string' || !generation) return false;
+    try {
+      if (sessionStorage.getItem(RELOAD_GENERATION_KEY) === generation) return false;
+      sessionStorage.setItem(RELOAD_GENERATION_KEY, generation);
+      return sessionStorage.getItem(RELOAD_GENERATION_KEY) === generation;
+    } catch (_) {
+      return false;
+    }
+  };
+
   let shown = false;
-  navigator.serviceWorker.addEventListener('message', event => {
-    if (!event.data || event.data.type !== 'shell-updated') return;
+  const showUpdateCard = () => {
     // The app's one remaining notification card, shown once: later checks in this page have nothing new to say.
     if (shown || typeof notify !== 'function') return;
     shown = true;
@@ -30,14 +57,21 @@
       {label: 'Reload', run: () => location.reload()},
       {label: 'Later', run: () => {}},
     ]});
+  };
+
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (!event.data || event.data.type !== 'shell-updated') return;
+    if (Date.now() - loadedAt < AUTO_RELOAD_WINDOW_MS && !interacted && claimAutoReload(event.data.generation)) {
+      location.reload();
+      return;
+    }
+    showUpdateCard();
   });
 
   navigator.serviceWorker.register('/sw.js', {scope: '/', updateViaCache: 'none'}).catch(() => {});
 
-  let checked = false;
   const check = () => {
-    if (checked) return;
-    checked = true;
+    if (shown) return;
     navigator.serviceWorker.ready
       .then(async registration => {
         // Pick up a replaced sw.js, notably the retiring worker, before asking for the shell update check.
@@ -46,7 +80,25 @@
       })
       .catch(() => {});
   };
+
+  let initialScheduled = false;
+  const scheduleInitialCheck = () => {
+    if (initialScheduled) return;
+    initialScheduled = true;
+    window.setTimeout(check, 2000);
+  };
+
   // Idle after the load: the app's own requests have settled, so the check's revalidation does not compete with them.
-  if (document.readyState === 'complete') window.setTimeout(check, 2000);
-  else window.addEventListener('load', () => window.setTimeout(check, 2000), {once: true});
+  if (document.readyState === 'complete') {
+    scheduleInitialCheck();
+  } else {
+    window.addEventListener('load', () => {
+      loadedAt = Date.now();
+      scheduleInitialCheck();
+    }, {once: true});
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && Date.now() - loadedAt > VISIBILITY_CHECK_AFTER_MS) check();
+  });
 })();

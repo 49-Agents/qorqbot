@@ -549,7 +549,7 @@ class DeliveryTests(Fixture):
             'Project "Example project": unchanged since 14:02; timeline_get reads it again',
             'Task "Plan the cards": unchanged since 14:02; timeline_get reads it again'])
 
-    def test_an_update_and_a_delegation_carry_the_chain(self):
+    def test_an_update_carries_the_chain(self):
         self.project_filed()
         task = self.in_project('Plan the cards')
         self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', 'Harlow replied.')
@@ -557,10 +557,6 @@ class DeliveryTests(Fixture):
         updated = self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}})
         self.assertIn('Reusable cards for every shop.', updated['data']['timeline'])
         self.assertIn('Harlow replied.', updated['data']['timeline'])
-        self.conversation(SECOND)
-        delegated = self.call('tasks_delegate', {'task_id': task['id'], 'worker_id': self.lead, 'brief': 'Please draft.'})
-        self.assertIn('Reusable cards for every shop.', delegated['data']['timeline'])
-        self.assertIn('Harlow replied.', delegated['data']['timeline'])
 
     def test_a_card_carries_the_chain_of_its_task_or_the_levels_of_its_project_and_nothing_without_a_source(self):
         self.stub_card()

@@ -8,7 +8,7 @@ const agfocusTextHost=()=>typeof focusJournal!=='undefined'?focusJournal:typeof 
 
 function agfocusQueueMount(p,queue) {
   // An agent with Focus gets launchers and the attention queue in one row; other agents keep their views and queue.
-  p.focusSurfaces=agpadFocusSurfaces(p) && typeof agviewboxSurfacesMount==='function'?agviewboxSurfacesMount(p,queue):null;
+  p.focusSurfaces=agpadFocusSurfaces(p) && typeof agfocusSurfacesMount==='function'?agfocusSurfacesMount(p,queue):null;
   const strip=p.focusSurfaces;
   const disposeAttention=strip?()=>{strip.dispose();if(p.focusSurfaces===strip)p.focusSurfaces=null;}
     :typeof attentionQueue!=='undefined'?attentionQueue.mount(queue):()=>{};
@@ -23,7 +23,7 @@ function agfocusQueueMount(p,queue) {
 
 function agfocusMount(p) {
   const body = $('#agpad-body', p.el);
-  body.innerHTML = `<div class="agfocus"><p class="agfocus-error" role="alert" hidden></p><section class="attention-queue" aria-label="New attention"></section><section class="agfocus-surface" aria-label="Browser, Desktop or Viewbox" hidden><div class="agfocus-surface-bar"><button type="button" class="quiet agfocus-close" data-surface-close aria-label="Close"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span>Close</span></button><span class="agfocus-surface-title"></span></div><div class="agfocus-surface-body"></div></section><div class="agfocus-layout"><div class="agfocus-notes"></div><aside class="agfocus-dock" aria-label="Selected record" hidden><div class="agfocus-dock-content"></div></aside></div></div>`;
+  body.innerHTML = `<div class="agfocus"><p class="agfocus-error" role="alert" hidden></p><section class="attention-queue" aria-label="New attention"></section><section class="agfocus-surface" aria-label="Browser, Desktop or Calendar" hidden><div class="agfocus-surface-bar"><button type="button" class="quiet agfocus-close" data-surface-close aria-label="Close"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg><span>Close</span></button><span class="agfocus-surface-title"></span></div><div class="agfocus-surface-body"></div></section><div class="agfocus-layout"><div class="agfocus-notes"></div><aside class="agfocus-dock" aria-label="Selected record" hidden><div class="agfocus-dock-content"></div></aside></div></div>`;
   const board = $('.agfocus', body);
   p.focusMount = board;
   const disposeQueue=agfocusQueueMount(p,board.querySelector('.attention-queue'));

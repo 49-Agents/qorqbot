@@ -603,7 +603,7 @@ class TodoSummaryTests(unittest.TestCase):
         agent = replace(self.ctx, principal=Principal(coordinator, 'agent'), source='mcp', profile_revision=1)
         self.policy.context_for = lambda identity, **_: agent if identity == coordinator else self.ctx
         with self.db.transaction() as uow:
-            for identity, role in ((coordinator, 'ordubashy'), (self.worker, 'global-worker')):
+            for identity, role in ((coordinator, 'ordubashy'), (self.worker, 'session')):
                 uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': role})
                 uow.repository('agent_profiles', project_id=None).insert({'agent_id': identity, 'principal_id': identity,
                     'name': role, 'workspace': role, 'profile_json': {'status': 'active', 'role': {'id': role},
@@ -655,6 +655,13 @@ class TodoSummaryTests(unittest.TestCase):
             uow.connection.execute("UPDATE tasks SET worker_ids_json='[]' WHERE id='later'")
         last = self.invoke('todo_get', {'projection': 'summary'})['items'][-1]['task']
         self.assertEqual((last['worker_ids'], last['workers'], last['user_needed']), ([], [], False))
+
+    def test_legacy_queue_rank_is_ignored_when_ordering(self):
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE tasks SET fields_json=? WHERE id='project-work'",
+                                   (json.dumps({'$task': {'queue_rank': -5}}),))
+        items = self.invoke('attention_get', {'projection': 'summary'})['items']
+        self.assertEqual([item['task']['id'] for item in items], ['work', 'project-work', 'later'])
 
     def test_no_summary_lookups_for_focus_detail_or_unreadable_tasks(self):
         with patch('qorqut.agents.attention.People') as people:

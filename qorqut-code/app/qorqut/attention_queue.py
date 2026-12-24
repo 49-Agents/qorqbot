@@ -8,22 +8,21 @@ from pathlib import Path
 
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks, private_files
-from qorqut.agents.global_scope import active_global
 from qorqut.extensions import Extension
 from qorqut.management.identity import installation_owner
 from qorqut.reply_notifications import (ATTENTION_TABLES, COMMUNICATION_TABLES, ITEM_TABLES, _hook_tables, hook_tables, replies,
                                         source_version)
-from qorqut.domains.viewbox import BOARD_LIMIT, attention_key
 from qorqut.service.changes import ATTENTION_KIND
 
 
 # Every table ``queue`` reads itself, beside the ones the reply items it lists read (``reply_notifications.ITEM_TABLES``): who the
 # owner is and what they may reach, the agents' boards and profiles, the Signoffs and the management routes that take some of
-# them off the owner, and the reminders. A test runs the queue under SQLite's authorizer and fails when it reads a table that is
+# them off the owner, and the reminders (a reminder is due while its schedule has not ended and an occurrence is open: its schedule
+# row and its occurrences' close reasons are read too, so a firing, a dismissal or a cancel moves the tag). A test runs the queue under SQLite's authorizer and fails when it reads a table that is
 # in neither set.
 TABLES = frozenset({
     'installation', 'principals', 'agent_profiles', 'projects',
-    'agent_viewbox_items', 'signoffs', 'management_routing', 'reminders',
+    'signoffs', 'management_routing', 'reminders', 'schedules', 'reminder_occurrences',
 })
 
 
@@ -211,21 +210,6 @@ def queue(runtime, ctx, change=None, *, owner=None):
             raise DomainError('validation_error', 'Supply viewed or unviewed attention IDs or recent discarded calendar keys')
     candidates = list(replies(runtime, ctx, owner=owner)['items'])
     with runtime.database.read() as uow:
-        # Match the visible history of each current supported global; listing a board does not mark it read. Boards of
-        # other registrations stay readable to the owner but raise no attention.
-        placements = uow.connection.execute("""SELECT * FROM (
-            SELECT v.*, a.profile_json, ROW_NUMBER() OVER (
-                PARTITION BY v.agent_id ORDER BY v.placement_sequence DESC) AS board_rank
-            FROM agent_viewbox_items v JOIN agent_profiles a ON a.agent_id=v.agent_id
-            WHERE a.status='active'
-        ) WHERE board_rank<=?""", (BOARD_LIMIT,)).fetchall()
-        current = {agent: active_global(uow.connection, agent) is not None for agent in {row['agent_id'] for row in placements}}
-        for row in (row for row in placements if current[row['agent_id']]):
-            profile = json.loads(row['profile_json'])
-            candidates.append({'id': attention_key(row), 'kind': 'viewbox', 'agent_id': row['agent_id'],
-                'agent_name': profile.get('display_name') or profile.get('name') or 'Agent',
-                'viewbox_item_id': row['id'], 'title': row['title'], 'text': row['title'],
-                'created_at': row['placed_at'], 'placement_sequence': row['placement_sequence'], 'unread': True})
         # One read of every candidate agent's profile; a candidate with no agent, or whose agent has no profile, gets none.
         agent_ids = sorted({item['agent_id'] for item in candidates if item.get('agent_id')})
         profiles = {row[0]: json.loads(row[1]) for row in uow.connection.execute(
@@ -238,7 +222,7 @@ def queue(runtime, ctx, change=None, *, owner=None):
         signoffs = runtime.signoffs.notifications.queue_rows(ctx, uow)
         # Reuse the reminder reader's scope and recipient checks. Each recurrence
         # and edit gets its own read marker; viewing never dismisses the reminder.
-        runtime.application.authorize(ctx, runtime.application.registry.get('reminders_list'), (), uow, namespace='global')
+        runtime.application.authorize(ctx, runtime.application.registry.get('schedules_list'), (), uow, namespace='global')
         for row in runtime.reminders.due_for_queue(ctx, uow):
             candidates.append({'id': reminder_key(row), 'kind': 'reminder', 'reminder_id': row['reminder_id'],
                 'title': row['text'], 'text': row['text'], 'created_at': row['updated_at']})
@@ -257,14 +241,12 @@ def queue(runtime, ctx, change=None, *, owner=None):
                   [x for x in (change or {}).get('unviewed', []) if x in allowed])
     gone = discarded(runtime.paths.runtime, ctx.principal_id, (change or {}).get('discarded', []))
     groups = {}
-    order = lambda item: (item['created_at'] or '', item.get('placement_sequence', 0), item['id'])
+    order = lambda item: (item['created_at'] or '', item['id'])
     for item in sorted(candidates, key=order):
         if item['id'] in seen or item.get('unread') is False:
             continue
         source = item.get('source', {})
-        if item['kind'] == 'viewbox':
-            group = ('viewbox', item['viewbox_item_id'])
-        elif item['kind'] == 'reminder':
+        if item['kind'] == 'reminder':
             group = ('reminder', item['reminder_id'])
         else:
             group = (item['kind'], item.get('agent_id'), bool(item.get('chat')), source.get('type'), source.get('project_id'), source.get('id')) if item['kind'] != 'signoff' else ('signoff', item['signoff_id'])

@@ -16,5 +16,5 @@ setup:
     - {id: api_token, label: Fastmail API token, secret: true}
   guide: instructions/setup.md
 agents:
-  allowed: [ordubashy, global-worker]
+  allowed: [ordubashy, session]
   on_after_setup: [ordubashy]

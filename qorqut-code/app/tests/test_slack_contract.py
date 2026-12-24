@@ -463,7 +463,7 @@ class SwitchTest(SlackCase):
             with self.base.database.read() as uow:
                 return [name for name in TOOLS if contract_tools_in_effect(self.found, profile, connection=uow.connection)(name)]
         self.assertEqual(listed(self.coordinator, "ordubashy"), list(TOOLS))
-        self.assertEqual(listed(self.worker, "global-worker"), [])
+        self.assertEqual(listed(self.worker, "session"), [])
         self.switch(self.coordinator, False)
         wait_for(self, lambda: not self.running(), "the listener to stop")
         self.assertEqual(listed(self.coordinator, "ordubashy"), [])

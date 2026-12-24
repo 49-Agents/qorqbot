@@ -53,14 +53,23 @@ const aicon = (name, colorHex, sizePx) => `<svg class="ai" width="${sizePx}" hei
 // with black eyes and mustache; role colors are presentation only and saved agent identity and
 // icon settings are untouched.
 const QORQBOT_AGENT_COLORS = {ordubashy:'#ffffff', 'learning-applier':'#9063c8'};
+const TINY_SPIRIT_PALETTE = ['#448bc6', '#4b9b75', '#ba7253', '#8e70b6', '#529697'];
+const TINY_SPIRIT_BODIES = [
+  '<path d="M12 2 C6 1 2 6 2 12 C2 18 6 22 12 22 C19 22 22 17 22 11 C22 5 18 1 12 2 Z"/>',
+  '<path d="M12 1 C6 1 3 6 3 13 V18 Q3 22 7 22 H17 Q21 22 21 18 V13 C21 6 18 1 12 1 Z"/>',
+  '<rect x="1" y="4" width="22" height="16" rx="8"/>'
+];
+function qorqbotSeedHash(key) {
+  let hash = 2166136261;
+  for (const char of String(key ?? '')) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619) >>> 0;
+  return hash;
+}
 function qorqbotAgentColor(m) {
   const role=m?.role?.id || m?.role_id || m?.kind;
   if(QORQBOT_AGENT_COLORS[role])return QORQBOT_AGENT_COLORS[role];
-  if(role!=='global-worker')return null;
-  const palette=['#448bc6','#4b9b75','#ba7253','#8e70b6','#529697'];
-  const key=String(m?.agent_id || m?.id || m?.principal_id || m?.display_name || m?.name || 'worker');
-  let hash=0;for(const char of key)hash=(hash*31+char.charCodeAt(0))>>>0;
-  return palette[hash%palette.length];
+  if(m?.seed == null && role!=='session' && role!=='global-worker')return null;
+  const key=m?.seed ?? m?.agent_id ?? m?.id ?? m?.principal_id ?? m?.display_name ?? m?.name ?? 'worker';
+  return TINY_SPIRIT_PALETTE[qorqbotSeedHash(key)%TINY_SPIRIT_PALETTE.length];
 }
 // The round silhouette and classic mustache, in the original face's coordinate space.
 const QORQBOT_BODIES = {
@@ -115,33 +124,28 @@ function qorqbotAgentGlyph(color,size,variant={body:'round',mustache:'classic'})
     </g>
   </svg>`;
 }
-// Tiny Spirits: the original non-primary nav artwork, shared by every agent surface. The stored
-// registration ID selects the body and colour; catalog icon/colour fields never reach the markup.
-const TINY_SPIRIT_BODIES = [
-  '<path d="M12 2 C6 1 2 6 2 12 C2 18 6 22 12 22 C19 22 22 17 22 11 C22 5 18 1 12 2 Z"/>',
-  '<path d="M12 1 C6 1 3 6 3 13 V18 Q3 22 7 22 H17 Q21 22 21 18 V13 C21 6 18 1 12 1 Z"/>',
-  '<rect x="1" y="4" width="22" height="16" rx="8"/>'
-];
 function tinySpiritGlyph(meta, size = 18) {
   const color = qorqbotAgentColor(meta) || '#448bc6';
-  let hash = 0;
-  for (const char of String(meta?.agent_id)) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  const body = TINY_SPIRIT_BODIES[hash % 3], px = Number(size) || 18;
-  return `<svg class="ai qorqbot-agent qorqbot-spirit" width="${px}" height="${px}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      <g fill="${color}">${body}</g><g fill="#fff">
-      <g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="8.5" cy="12" rx="1.4" ry="2.6"/></g></g>
-      <g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="15.5" cy="12" rx="1.4" ry="2.6"/></g></g>
-      </g></svg>`;
+  const key = meta?.seed ?? meta?.agent_id ?? meta?.id ?? '';
+  const body = TINY_SPIRIT_BODIES[qorqbotSeedHash(key) % TINY_SPIRIT_BODIES.length];
+  const px = Number(size) || 18;
+  return `<svg class="ai qorqbot-agent qorqbot-spirit" width="${px}" height="${px}" viewBox="0 0 24 24" aria-hidden="true" focusable="false">` +
+      `<g fill="${color}">${body}</g><g fill="#fff">` +
+      `<g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="8.5" cy="12" rx="1.4" ry="2.6"/></g></g>` +
+      `<g class="qorqbot-gaze"><g class="qorqbot-eye"><ellipse cx="15.5" cy="12" rx="1.4" ry="2.6"/></g></g>` +
+      `</g></svg>`;
 }
 const agentRole = m => m?.role?.id || m?.role_id || m?.kind;
 const primaryAgent = m => ['ordubashy', 'learning-applier'].includes(agentRole(m));
-const agentGlyph = (m, size) => {
+const agentGlyph = (m, size, seed) => {
   // Profile presentation is authoritative; callers may carry only an ID or stale activity metadata.
   const saved = globalAgentProfile(m?.agent_id || m?.principal_id);
-  m = {...m, ...m?.presentation, ...saved};
+  m = {...m, ...m?.presentation, ...saved, ...(seed != null ? {seed} : null)};
   const roleId = agentRole(m);
-  if (roleId === 'global-worker') return tinySpiritGlyph(m, size);
   if (roleId === 'watcher') return qorqbotWatcherGlyph(size);
+  if (roleId === 'session' || roleId === 'global-worker' || (m?.seed != null && !QORQBOT_AGENT_COLORS[roleId])) {
+    return tinySpiritGlyph(m, size);
+  }
   const mascotColor=qorqbotAgentColor(m);
   if(mascotColor)return qorqbotAgentGlyph(mascotColor,size,qorqbotAgentVariant(m));
   const icon = m?.icon || null;

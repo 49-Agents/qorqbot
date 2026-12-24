@@ -49,8 +49,8 @@ class HealthFixture(unittest.TestCase):
             uow.repository('projects').insert({'id': cls.beta, 'name': 'Beta', 'slug': 'beta',
                                                'workspace': str(cls.operations / 'projects' / 'beta'),
                                                'archived_at': '2026-11-01T00:00:00Z'})
-            for agent, role in ((cls.agent_id, 'global-worker'), (cls.second_agent, 'global-worker'),
-                                (cls.retired_agent, 'global-worker')):
+            for agent, role in ((cls.agent_id, 'session'), (cls.second_agent, 'session'),
+                                (cls.retired_agent, 'session')):
                 uow.repository('agent_profiles', project_id=None).insert({'agent_id': agent, 'principal_id': agent,
                     'name': agent, 'workspace': str(cls.operations / 'agents' / agent), 'status': 'active',
                     'profile_json': {'status': 'active', 'role': {'id': role},

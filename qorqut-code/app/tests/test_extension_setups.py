@@ -779,7 +779,7 @@ class GatedServiceTest(KeyedCase):
             "INSERT INTO principals(id,kind,display_name,created_at,updated_at) VALUES(?,'agent','w','now','now')", (worker,)))
         self.write(lambda uow: uow.connection.execute(
             "INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,created_at,updated_at) "
-            "VALUES(?,?,?,?,?,'now','now')", (worker, worker, "worker", "/w/worker", json.dumps({"role": {"id": "global-worker"}}))))
+            "VALUES(?,?,?,?,?,'now','now')", (worker, worker, "worker", "/w/worker", json.dumps({"role": {"id": "session"}}))))
         self.write(lambda uow: self.found.switch("keyed", worker, True, uow=uow))
         self.assertEqual(self.inner.events[2:], ["start"])
         self.status("needs_attention")

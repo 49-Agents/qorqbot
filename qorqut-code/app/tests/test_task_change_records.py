@@ -15,7 +15,7 @@ from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal
 from qorqut_operations.inbox.service import ENTRY_TEXT, InboxService
 from qorqut_operations.items import ItemContribution, ItemResolver
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.storage.database import Database
 from qorqut_operations.tasks import events
@@ -53,7 +53,7 @@ class TaskChangeRecordTests(unittest.TestCase):
                     active=1, created_at=stamp, updated_at=stamp))
                 uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=identity, principal_id=identity,
                     name=name.lower(), workspace='/tmp/' + name.lower(),
-                    status='active', profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                    status='active', profile_json={'status': 'active', 'role': {'id': SESSION_ROLE}, 'scope': {
                         'kind': 'ecosystem', 'project_id': None, 'global_capabilities': ['read_global_context']}},
                     created_at=stamp, updated_at=stamp))
         self.ctx = InvocationContext(Principal(self.owner, 'human'), global_capabilities={'read_global_context'})

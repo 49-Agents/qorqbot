@@ -130,7 +130,7 @@ See [CI and release preparation](CI-AND-RELEASES.md) for wheel cache controls an
 Instance configuration lives outside the source and the prepared output, in the instance root created by Stage 4:
 private files with mode 0600 and credential values referenced by file, never placed in a manifest, command line,
 document or repository. `app/package-sources.json` maps the retained roles (`qorqut-agentic/src/qorqut_agentic/resources/defaults`),
-`agent-terminal-control` (`qorqut-code/app`) and ordinary email management (`dependencies/email-management`) to
+ordinary email management (`dependencies/email-management`) to
 paths relative to the installation workspace, which is `prepared/src`; the initializer uses that workspace and
 needs no copy of the map.
 
@@ -253,7 +253,7 @@ so; remove it yourself and start again.
 
 **What it creates**, using the same production primitives as the host-foundation checks: the instance directory
 with its operations history and database (every directory 0700, every file 0600; nothing group- or world-readable), one human owner principal and the installation row,
-the packaged shared instructions, the `ordubashy`, `global-worker` and `learning-applier` role sources published
+the packaged shared instructions, the `ordubashy`, `session` and `learning-applier` role sources published
 through the catalog, exactly two registered agents, Ordubashy and the Learning Applier, with Ordubashy as the
 management coordinator, and the system worker principals for the registered background programs. No project, conversation, routine, job, provider connection or native product agent is created,
 and nothing is contacted.
@@ -313,29 +313,31 @@ due requests retain their own explicit authorization and target-conversation rul
 Initialization registers the system worker identities for every program, including
 `overseer.extraction_due`; it creates no routine, project, conversation, job or schedule slot. A scheduled
 extraction exists only after the owner selects a saved conversation, a schedule and a timezone and creates one
-Global/root routine through the existing routine operations. No startup or read path creates one.
+Global/root script schedule through the existing schedule operations. No startup or read path creates one.
 
 The owner first has a saved continuing Overseer conversation with the active `learning-applier` agent (the same
 chat must have the current `read_agent_experience` and `manage_agentic_layer` profile grants). Placeholders below
 are owner-selected values; the agent id and conversation id are the installed Overseer identity and that saved
-chat, not values this guide chooses. `"status": "paused"` saves the definition without activation; changing it to
-`"active"` is the owner's explicit scheduling decision.
+chat, not values this guide chooses. A script schedule that is paused is saved without activation; resuming it (`schedules_pause` with `paused: false`) is the owner's
+explicit scheduling decision.
 
 ```json
-{"operation": "routines_create",
- "arguments": {"scope": "global", "definition": {
+{"operation": "schedules_script_set",
+ "arguments": {"scope": "global",
    "name": "<owner-visible name>",
-   "schedule": "<owner cron, e.g. 0 9 * * *>",
-   "timezone": "<owner IANA zone>",
-   "status": "paused",
+   "when": {"kind": "cron", "cron": "<owner cron, e.g. 0 9 * * *>", "timezone": "<owner IANA zone>"},
    "program": "overseer.extraction_due",
    "target": "root",
-   "arguments": {"agent_id": "<OVERSEER_AGENT_ID>", "conversation_id": "<SAVED_CONVERSATION_ID>"}}},
+   "why": "<why this runs>",
+   "arguments": {"agent_id": "<OVERSEER_AGENT_ID>", "conversation_id": "<SAVED_CONVERSATION_ID>"}},
  "options": {"idempotency_key": "<owner operation id>"}}
 ```
 
-Use `routines_update` with the current `expected_revision` to adopt a different schedule, timezone, active state
-or target; `routines_pause`, `routines_resume`, `routines_preview` and `routines_runs` are the same existing
+The schedule is created active; a new time never runs at once (the first run is the next slot). To keep it from running
+until the owner decides, call `schedules_pause` with `paused: true` right after creating it.
+
+Use `schedules_script_set` with `schedule_id` and the current `expected_revision` to adopt a different schedule, timezone
+or target; `schedules_pause`, `schedules_preview` and `schedules_history` (with `runs: true`) are the same existing
 operations. A time-only edit keeps the recorded occurrence admissible; pausing or retargeting the routine blocks
 it, and an old reference cannot start work until the owner restores matching authority. At the selected slot the
 existing scheduler runs the bounded, model-free program, which records one occurrence (missed slots coalesce into

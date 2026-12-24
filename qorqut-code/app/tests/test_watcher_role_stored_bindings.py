@@ -17,7 +17,7 @@ def _inventory(roles):
 
 
 class StoredBindingRoles(unittest.TestCase):
-    OLD = ("ordubashy", "global-worker", "learning-applier")
+    OLD = ("ordubashy", "learning-applier")
 
     def check(self, roles, **kwargs):
         try:
@@ -31,7 +31,7 @@ class StoredBindingRoles(unittest.TestCase):
 
     def test_a_binding_built_now_must_bind_the_watcher(self):
         self.assertEqual(self.check(self.OLD, required_roles=installation.REQUIRED_ROLES), "Missing required role bindings")
-        self.assertNotEqual(self.check(self.OLD + ("watcher",), required_roles=installation.REQUIRED_ROLES),
+        self.assertNotEqual(self.check(self.OLD + ("watcher", "session"), required_roles=installation.REQUIRED_ROLES),
                             "Missing required role bindings")
 
     def test_new_bindings_are_checked_with_the_watcher_and_stored_ones_without(self):
@@ -46,7 +46,7 @@ class StoredBindingRoles(unittest.TestCase):
         self.assertNotIn("required_roles", inspect.getsource(installation._validate_binding))
 
     def test_the_stored_set_never_grows(self):
-        self.assertEqual(installation.STORED_REQUIRED_ROLES, frozenset(self.OLD))
+        self.assertEqual(installation.STORED_REQUIRED_ROLES, frozenset(self.OLD))   # global-worker was dropped with the role
 
 
 if __name__ == "__main__":

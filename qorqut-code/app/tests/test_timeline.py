@@ -275,11 +275,6 @@ class TimelineTests(Fixture):
         change = [{'action': 'add', 'kind': 'fact', 'text': 'x'}]
         self.assertEqual(self.code(self.file(self.worker, self.item, change)), 'forbidden')
         self.assertEqual(self.code(self.file(self.owner, self.item, change)), 'forbidden')
-        delegated = replace(self.ctx(self.lead), delegation_binding_id=str(uuid4()), delegation_assignment_id=str(uuid4()),
-                            delegation_generation=1)
-        result = self.app.invoke(delegated, 'timeline_file', {'scope': 'global', 'item': self.item, 'changes': change},
-                                 {'idempotency_key': str(uuid4())})
-        self.assertEqual(self.code(result), 'forbidden')
         dashboard = replace(self.ctx(self.lead), source='dashboard')
         self.assertEqual(self.code(self.app.invoke(dashboard, 'timeline_file', {'scope': 'global', 'item': self.item, 'changes': change},
                                                    {'idempotency_key': str(uuid4())})), 'forbidden')
@@ -504,17 +499,39 @@ class TimelineTests(Fixture):
                          'or below it (its subprojects, their Tasks and subtasks) is stale under it: no longer needed, or '
                          'going against it. Close or change those. Open items below it now: 3 Tasks.')
 
-    def test_a_filing_without_a_decision_asks_for_no_stale_check(self):
-        for number, kind in enumerate(('goal', 'fact', 'progress')):
+    def test_a_filing_without_a_decision_or_a_goal_asks_for_no_stale_check(self):
+        for number, kind in enumerate(('fact', 'progress')):
             self.assertNotIn('check_stale', self.filed(self.item, [{'action': 'add', 'kind': kind, 'text': f'{kind} {number}.'}]))
         entry = self.add('fact', 'The hold was cleared.')
         self.assertNotIn('check_stale', self.filed(self.item, [{'action': 'remove', 'entry_id': entry}]))
+
+    def test_a_goal_on_a_project_asks_for_the_open_work_below_it(self):
+        result = self.filed(self.project, [{'action': 'add', 'kind': 'goal', 'text': 'Furnish the new office.'}])
+        self.assertEqual(result['check_stale'],
+                         'You recorded a new goal on Project "Example project". Check now whether any open item in this '
+                         'Project or below it (its subprojects, their Tasks and subtasks) is stale under it: no longer '
+                         'needed, or going against it. Close or change those. Open items below it now: 0 Tasks.')
+
+    def test_a_goal_and_a_decision_in_one_filing_ask_once_for_a_new_goal_and_a_decision(self):
+        result = self.filed(self.item, [{'action': 'add', 'kind': 'goal', 'text': 'Pay every creator.'},
+                                        {'action': 'add', 'kind': 'decision', 'text': 'One provider only.'}])
+        self.assertEqual(result['check_stale'],
+                         'You recorded a new goal and a decision on Task "Pay creators". Check now whether this Task '
+                         'or any open subtask below it is stale under it: no longer needed, or going against it. Close '
+                         'or change those. Open subtasks below it now: 0.')
 
     def test_a_decision_that_only_repeats_what_stands_asks_for_no_stale_check(self):
         first = self.filed(self.project, [{'action': 'add', 'kind': 'decision', 'text': 'Done with all the suppliers.'}])
         self.assertIn('check_stale', first)
         again = self.filed(self.project, [{'action': 'add', 'kind': 'decision', 'text': 'done with all  the suppliers.'}])
         self.assertEqual([row['kind'] for row in again['filed']['skipped']], ['decision'])
+        self.assertNotIn('check_stale', again)
+
+    def test_a_goal_that_only_repeats_what_stands_asks_for_no_stale_check(self):
+        first = self.filed(self.project, [{'action': 'add', 'kind': 'goal', 'text': 'Furnish the new office.'}])
+        self.assertIn('check_stale', first)
+        again = self.filed(self.project, [{'action': 'add', 'kind': 'goal', 'text': 'furnish the  new office.'}])
+        self.assertEqual([row['kind'] for row in again['filed']['skipped']], ['goal'])
         self.assertNotIn('check_stale', again)
 
     def test_a_decision_on_a_task_counts_the_open_subtasks_below_it(self):

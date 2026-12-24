@@ -587,7 +587,7 @@ class OperationTests(test_experience.ExperienceCase):
         self.assertIn('instruction_at', {entry.name for entry in self.runtime.registry.entries()})
         from qorqut.composition.policy import EXPERIENCE_WORK, resolve_operation_policy
         self.assertIn('instruction_at', EXPERIENCE_WORK)
-        for role, mode in (('learning-applier', 'allow'), ('ordubashy', 'deny'), ('global-worker', 'deny'), (None, 'deny')):
+        for role, mode in (('learning-applier', 'allow'), ('ordubashy', 'deny'), ('session', 'deny'), (None, 'deny')):
             self.assertEqual(resolve_operation_policy('instruction_at', {}, {}, self.runtime.registry, role_id=role, scope='global').mode,
                              mode, role)
 

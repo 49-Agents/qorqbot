@@ -10,8 +10,7 @@ full reference.
   operation's own checks answer a project that does not hold the record;
 * a reference without the key gets the project that holds the record, when that project is active, in the caller's
   reach and one where the caller may use the kind's read operation: the caller could have named that project itself. An
-  owner session is completed only with the project it is bound to and a delegated worker only with the project of its
-  assignment;
+  owner session is completed only with the project it is bound to;
 * in any other case (an unknown id, a record in Global, a project out of reach or archived, a kind that is not looked
   up) the reference gets ``null``, the Global scope, or stays without the key where the operation reads a missing key
   its own way (``absent="keep"``). Nothing says where a record is or whether it exists.
@@ -72,7 +71,7 @@ KINDS = {
     "table": Kind("data_tables", "tables_get"),
     "signoff": Kind("signoffs", "signoffs_get", scope_column="review_project_id"),
     "action": Kind("action_logs", "actions_get", visible=_linked),
-    "routine": Kind("routines", "routines_get"),
+    "routine": Kind("routines", "schedules_get"),
     "entity": Kind("context_entities", "context_items_get"),
     "person": _document("person"),
     "topic": _document("topic"),
@@ -115,15 +114,11 @@ def _each(value, path):
 
 
 def _bound(application, ctx, uow):
-    """``(bound, project_id)``: whether the caller is tied to one scope (an owner session to its project, a delegated
-    worker to its assignment's), and that scope's project."""
+    """``(bound, project_id)``: whether the caller is tied to one scope (an owner session to its project), and that scope's
+    project."""
     if ctx.owner_session_project_id is not None:
         return True, ctx.owner_session_project_id
-    if ctx.delegation_assignment_id is None:
-        return False, None
-    provider = application.delegation
-    assignment = provider.assignment(uow, ctx.delegation_assignment_id) if provider is not None else None
-    return True, assignment["project_id"] if assignment else None
+    return False, None
 
 
 class References:

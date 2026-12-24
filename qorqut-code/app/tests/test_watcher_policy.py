@@ -35,6 +35,8 @@ DECLARED.update({'watcher_run_get': 'read', 'watcher_promises_list': 'read', 'wa
                  'conversation_history_search': 'read', 'conversation_history_get': 'read',
                  'settings_get': 'read', 'extensions_list': 'read'})
 DECLARED.update({name: 'read' for name in WATCHER_HANDLER_REFUSED})
+DECLARED.update({name: 'read' if name in ('schedules_list', 'schedules_get', 'schedules_history') else 'records'
+                 for name in policy.SCHEDULES_OPERATIONS})
 
 
 def registry(*, spend=False, plugin=None):
@@ -63,7 +65,7 @@ class WatcherPolicy(unittest.TestCase):
         self.assertEqual(WATCHER_WORK, frozenset({'watcher_run_get', 'watcher_promises_list', 'watcher_report_send'}))
         for name in sorted(WATCHER_WORK):
             self.assertEqual(self.decision(name).mode, 'allow', name)
-            for role in ('ordubashy', 'learning-applier', 'global-worker', None):
+            for role in ('ordubashy', 'learning-applier', 'session', None):
                 for defaults, overrides in (({}, {}), ({}, {name: 'allow'}), ({name: 'allow'}, {})):
                     self.assertEqual(self.decision(name, role, defaults=defaults, overrides=overrides).mode, 'deny',
                                      (name, role, defaults, overrides))
@@ -74,7 +76,7 @@ class WatcherPolicy(unittest.TestCase):
                 continue
             self.assertEqual(self.decision(entry.name).mode, 'deny', entry.name)
         # A role file or profile override cannot widen it either.
-        for name in ('tasks_create', 'agents_create', 'management_message_send', 'tables_create'):
+        for name in ('tasks_create', 'management_message_send', 'tables_create'):
             self.assertEqual(self.decision(name, defaults={name: 'allow'}, overrides={name: 'allow'}).mode, 'deny', name)
 
     def test_a_plugins_tool_is_refused(self):
@@ -88,7 +90,7 @@ class WatcherPolicy(unittest.TestCase):
         self.assertEqual(TRACE_READS, frozenset({'trace_overview', 'trace_read', 'trace_open', 'trace_search', 'instruction_at'}))
         for name in sorted(TRACE_READS):
             self.assertEqual(self.decision(name).mode, 'allow', name)
-        for role in ('ordubashy', 'global-worker', None):
+        for role in ('ordubashy', 'session', None):
             self.assertEqual(self.decision('trace_read', role).mode, 'deny', role)
 
     def test_a_read_ordubashy_may_read_is_allowed(self):
@@ -106,6 +108,13 @@ class WatcherPolicy(unittest.TestCase):
                     self.assertEqual(self.decision(name, 'ordubashy', scope=scope), listed, (name, scope))
                     # Taking a name off the list is all it takes to give the Watcher the read.
                     self.assertEqual(self.decision(name, scope=scope).mode, 'allow', (name, scope))
+
+    def test_the_watcher_gets_only_the_two_schedule_reads(self):
+        # Policy lets schedules_list and schedules_get through; ScheduleOperations.watcher_reader narrows them to reminder
+        # schedules (test_watcher_together). Every other schedules tool is denied.
+        for name in sorted(policy.SCHEDULES_OPERATIONS):
+            expected = 'allow' if name in ('schedules_list', 'schedules_get') else 'deny'
+            self.assertEqual(self.decision(name).mode, expected, name)
 
     def test_a_withheld_or_owner_only_or_dashboard_read_is_denied(self):
         for name in sorted(ORDUBASHY_WITHHELD):
@@ -126,9 +135,10 @@ class WatcherPolicy(unittest.TestCase):
 
     def test_its_rule_decides_before_the_role_keyed_rules(self):
         # Its point 5 reuses the coordinator's route, which these rules would otherwise refuse it: the rule must come
-        # first, straight after the spend-approval rule that is first of all.
+        # first, straight after the session restrictions (which decide the spend-approval rule's Signoff into a denial for a
+        # session) and the spend-approval rule.
         rules = HOST_POLICY_RULES.before_override
-        self.assertEqual((rules[0], rules[1]), (spend_approval.policy_rule, policy._watcher))
+        self.assertEqual((rules[0], rules[1], rules[2]), (policy._sessions, spend_approval.policy_rule, policy._watcher))
         for later in (policy._owner_sends, policy._extension_policy, policy._user_input, policy._ordubashy_reads,
                       policy._experience):
             self.assertGreater(rules.index(later), rules.index(policy._watcher), later)

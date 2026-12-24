@@ -52,7 +52,7 @@ class BrowserSetupTest(unittest.TestCase):
         # Setup starts the download of Qorqbot's own Chrome; here it is recorded, never run.
         patch = mock.patch.object(setup.managed_chrome, 'start')
         self.chrome_download = patch.start(); self.addCleanup(patch.stop)
-        role = {'lead': 'ordubashy', 'worker': 'global-worker', 'learning': 'learning-applier'}
+        role = {'lead': 'ordubashy', 'worker': 'session', 'learning': 'learning-applier'}
         patch = mock.patch.object(setup, 'active_global', side_effect=lambda _db, agent: {'role': {'id': role[agent]}} if agent in role else None)
         patch.start(); self.addCleanup(patch.stop)
 
@@ -464,7 +464,7 @@ class OwnerAuthorizationTest(unittest.TestCase):
         self.manager = AgentBrowserManager.__new__(AgentBrowserManager)
         self.manager.runtime = SimpleNamespace(application=self.application, database=SimpleNamespace(read=Read),
                                                registry=mock.Mock(), paths=SimpleNamespace())
-        role = {'lead': 'ordubashy', 'atlas': 'global-worker', 'scout': 'global-worker', 'learning': 'learning-applier'}
+        role = {'lead': 'ordubashy', 'atlas': 'session', 'scout': 'session', 'learning': 'learning-applier'}
         self.patch('qorqut.agents.global_scope.active_global', side_effect=lambda _db, agent: {'role': {'id': role[agent]}})
         self.patch('qorqut.browser.agent_browsers.agent_workspace_of', side_effect=lambda _paths, agent, *_: Path('/agents') / agent)
         self.owner = self.patch('qorqut.management.identity.is_active_installation_owner', return_value=True)

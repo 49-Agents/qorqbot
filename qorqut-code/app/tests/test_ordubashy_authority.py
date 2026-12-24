@@ -242,7 +242,7 @@ class AuthorityTests(Fixture):
     def test_provider_and_recovery_are_held_for_every_initiator(self):
         service, program = self.background()
         initiators = (self.lead, self.owner, self.add_actor('agent', 'watcher'),
-                      self.add_actor('agent', 'learning-applier'))
+                      self.worker)  # The fixture already has the Learning Applier.
         self.enable()
         for initiator in initiators:
             for state, result in [('queued', None), ('running', {'dispatch_intent': {'provider_key': 'stable'}})]:

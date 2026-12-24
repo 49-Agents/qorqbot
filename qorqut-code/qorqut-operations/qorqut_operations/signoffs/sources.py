@@ -127,7 +127,7 @@ class SignoffSources:
         elif ctx.principal_kind == 'human':
             self.service._context(ctx, uow, owner=True)
         elif row['proposer_principal_id'] != ctx.principal_id and (
-                ctx.delegation_assignment_id or not is_coordinator(uow.connection, ctx.principal_id)):
+                not is_coordinator(uow.connection, ctx.principal_id)):
             # The coordinator removes any agent's dependency, as the owner does: a record must not stay waiting on a
             # request whose proposer no longer acts.
             raise DomainError('forbidden', 'Only the proposer, the owner or the coordinator can remove this dependency')

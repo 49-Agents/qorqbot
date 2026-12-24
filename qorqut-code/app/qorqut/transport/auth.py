@@ -80,9 +80,6 @@ class AuthenticatedPrincipal:
     integration_id: str | None = None
     integration_slug: str | None = None
     project_ids: frozenset[str] = frozenset()
-    delegation_binding_id: str | None = None
-    delegation_assignment_id: str | None = None
-    delegation_generation: int | None = None
 
 
 class Authentication:
@@ -163,20 +160,6 @@ class Authentication:
             raise DomainError("unauthenticated", "Invalid scoped agent credential")
         digest = hashlib.sha256(token.encode()).hexdigest()
         with self.database.read() as uow:
-            # Assignment credentials are independent of ordinary agent tokens.
-            # A revoked/stale matching delegation row fails closed rather than
-            # falling through to another credential class.
-            from qorqut.agents.operational_delegation import OperationalDelegation
-            binding = OperationalDelegation.authenticate_binding(uow, digest,
-                now=datetime.fromtimestamp(self.clock(), timezone.utc).isoformat().replace("+00:00", "Z"))
-            if binding is not None:
-                return AuthenticatedPrincipal(
-                    Principal(binding["parent_principal_id"], "agent", binding["display_name"]),
-                    registration_id=binding["registration_id"],
-                    delegation_binding_id=binding["id"],
-                    delegation_assignment_id=binding["assignment_id"],
-                    delegation_generation=binding["execution_generation"],
-                )
             row = uow.connection.execute(_AGENT_CREDENTIAL + "c.token_hash=?", (digest,)).fetchone()
             registration = _current_agent_registration(uow.connection, row, self.clock())
             return AuthenticatedPrincipal(Principal(row["principal_id"], "agent", row["display_name"]), row["id"], registration)

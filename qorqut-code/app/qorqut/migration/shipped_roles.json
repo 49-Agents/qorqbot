@@ -2,181 +2,6 @@
   "schema_version": 1,
   "roles": [
     {
-      "id": "global-worker",
-      "version": "1.7.1",
-      "sha256": "sha256:2aa234417f28b17564e8a7cc7a3cb6ba2321c4882af972fe79d601ed1b61c304"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.7.1",
-      "sha256": "sha256:4d489a00ed60e8f78adc7b15de2b2df9869be18219a657f641dac2d51e9cb31a"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.8.0",
-      "sha256": "sha256:72c82efc6e65c72699c8d29329050d2b4e24552bad18f826e54c14a58cfcb733"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.8.0",
-      "sha256": "sha256:9321079292cd01b2cc38f28a6ad195bd388e44b2caf2aa6f3411f4388c517bc9"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.8.0",
-      "sha256": "sha256:e8414e6d26a516876b75e24bba625e226d60e7ab2dbb3fe2cf7ee51642ae8f9e"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.9.0",
-      "sha256": "sha256:b1387f9331e5b3bd8bf4d7b8ea2d1a59d8e7b033a66be19fac1b3bd7b5b1340c"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.9.0",
-      "sha256": "sha256:c36e064f2b560a24c1e1c9c59a071dcac016c164a773dc96fd42ee4fd08208dc"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.10.0",
-      "sha256": "sha256:fa11675283e583c1c169bbb593e8bfd0064edd7a32b51ebbeba246be57a57e20"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.11.0",
-      "sha256": "sha256:aa65da22ec65f1a8109b2e35d5d36d18f0e606c266f620a933eb00a7391ac5ac"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.12.0",
-      "sha256": "sha256:594a6f8368e60d38ea17c853ef7632596f02dcc984177a4d905b575d4ca6c85d"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.13.0",
-      "sha256": "sha256:80a8dac01a44fb9e9fd0cfa1b0a056fa5d3f3a5acd8b7f45b4cf6aa3544bfced"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.13.0",
-      "sha256": "sha256:f3dee9a3fc057143e9d4a14eddeead146d55360a445e88d8f824b08cf2d7ef14"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.14.0",
-      "sha256": "sha256:60962dc449a855ddf28b5214588534199e426724a96f8f47c06d53b536991ab8"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.14.0",
-      "sha256": "sha256:c01058dba7721a4c8d26196ef8b87207f965476b036ff332376b46c59cacb843"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.15.0",
-      "sha256": "sha256:a377a86d8c9e5c87d0857fae76b4ca059446236cf57e0d8e23c90c6e7e1247f4"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.16.0",
-      "sha256": "sha256:19c45531ae555d14495c8dbfda3eea63ce7f9a62ff07af1bf611b0b8d1b49c51"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.17.0",
-      "sha256": "sha256:80a2ea9304dd526e1df113a2f3938dbf197cc624d8d99deaaaf69af4d9d2aa9f"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.17.0",
-      "sha256": "sha256:da91b9e40b13d79117430304e3cb022cb569b5fd746d58fd281a445b905ed2d0"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.18.0",
-      "sha256": "sha256:5184a413515f07ea58b2b1b69260e64b5055409ea499fff68eb1da315309a49f"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.19.0",
-      "sha256": "sha256:9de3f206eae2fc27ef7e303c5442974dbbd1f86555ad4e6d52485bf13fa4ccf2"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.20.0",
-      "sha256": "sha256:f2db54afe468a4c7877ecb4175fb3aa6288eb63d9dfa3ff70ffeee343bac44be"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.20.1",
-      "sha256": "sha256:312d42730d369f819680018db5dfd8a01bf501afcff59e73cc56654737dd6998"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.21.0",
-      "sha256": "sha256:fde621a2e59a4ec1c30e3a70ff0b348efc60c54971328d32014541daf882fb92"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.22.0",
-      "sha256": "sha256:b9e7efe29c1b38acce3d1b7f4cee7294925f7708a9fe94063a0dbbd978708cdf"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.23.0",
-      "sha256": "sha256:d5bad5e2c9f679c182c5efa8b514b09730894bd8675aeb52189ffd5be034238b"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.24.0",
-      "sha256": "sha256:89c9a0038019d8d0dce8a5cf8604a96cbcd1c753d99d78006e9bb44a9fa210e6"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.25.0",
-      "sha256": "sha256:276a3f0ca7efa89cb96717a0b36b7595a6f491b0da1bc8f9d0271c3bf09eab70"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.26.0",
-      "sha256": "sha256:08b6f80b8ca9c6fa2888dbc8de8a15d8ece74b13aa5e01117d304646cab60056"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.26.1",
-      "sha256": "sha256:2f609296f5aeaacb126ead73c2be488a5a85ce96c390603caddcfbf16e641dbf"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.27.0",
-      "sha256": "sha256:471bf8b5c78eb7603e603b04870eda223dfa744b5f72ff2626c52201aeec07a8"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.28.0",
-      "sha256": "sha256:309218ff29524f5ac5cd5d2c620ebc62aab7b4754348eb06a709d55c7b348e00"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.28.0",
-      "sha256": "sha256:4aa70ad78e252104538fdb1e473961a640ec9b4bd5efa76a29d490b3ca851366"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.29.0",
-      "sha256": "sha256:eed61bf4a641c01e78c98e0aa436516db948092722a831efe514445921cd49a8"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.30.0",
-      "sha256": "sha256:fa117ac00f6d700c01294975d034bb2437c4b184c005481a5115183ce1a6bce2"
-    },
-    {
-      "id": "global-worker",
-      "version": "1.31.0",
-      "sha256": "sha256:e6ed2f411c1f406e95bbac5b1fab1680b599069b9ef2d4f747c5acb5c684c0ba"
-    },
-    {
       "id": "learning-applier",
       "version": "1.17.2",
       "sha256": "sha256:36ea4489b7d7fd871a202764637be4503f3793a18ed546c6e7b2e70cab3787fa"
@@ -360,6 +185,26 @@
       "id": "learning-applier",
       "version": "1.38.0",
       "sha256": "sha256:97c5c2c344901a86f274b424700052ee8c8c244c6c7ef47b753923bdc6a8a37c"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.38.1",
+      "sha256": "sha256:543f17b921bc6869809675b6f39d2717eb9fb28167bcda78b5f80f1ed04f2072"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.39.0",
+      "sha256": "sha256:352fc882971de21809df7a0b81f9685123b2dba7ea78e1a935c96c8116c26515"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.40.0",
+      "sha256": "sha256:dc5961b6828f4608264d2e145d21e49b613d7586ecff043e2902ef805047a691"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.41.0",
+      "sha256": "sha256:30f1ee4f0bc0428d3cc45663a47c048b521ffd31b9fe595b8b99eeb7d06e14ba"
     },
     {
       "id": "ordubashy",
@@ -647,6 +492,121 @@
       "sha256": "sha256:d4c5f024606b41e63a54ae59610e9d46ffdeac1a546714ae072de55f2e658bfb"
     },
     {
+      "id": "ordubashy",
+      "version": "1.116.0",
+      "sha256": "sha256:19052afb40b7957a549b1f22aad42a0ee4d111ff81cc31fed6c00b7d02538f47"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.116.0",
+      "sha256": "sha256:918e5713a823291f5b34e4d3d4089dc82513504abad08b1d7217b9c52398e5da"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.117.0",
+      "sha256": "sha256:d75e666a82f3365a071c30f552a92a2b7795d7aaf104c766b35837c0ddd0448d"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.118.0",
+      "sha256": "sha256:614d6baeead30ead34c89cb11222f36d05b43c380f12537a29c22a7c930a4ba5"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.119.0",
+      "sha256": "sha256:b52e3686f7f467fd972f594f67f974efbbb69714e142e0b4df3954bb2d5d3fb6"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.120.0",
+      "sha256": "sha256:99c9107ce83a4e19ad3309ff3acf070bdc82d08ca8723b83e1486ac584d28742"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.120.0",
+      "sha256": "sha256:cbe8c05c5e0221bc179a29d65d3be4b7f89ff41cdb043d62f860cbeaaa5bd562"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.120.0",
+      "sha256": "sha256:f70f1ff579f5d74637c09c224a7d3a7215a6b7ced5c442ee97064d86a59fe213"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.121.0",
+      "sha256": "sha256:085feb20a863ee83623de29afc36b3139fc3c2462b4cb4d74eb4fa6fa456439f"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.121.0",
+      "sha256": "sha256:140bbbd595a2d014f5d1b885df275075684c1e016fd53cffb125613d73d8606a"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.122.0",
+      "sha256": "sha256:991ae867e28e7bcd1482b03cab1b2bf38a967737b8b4f04a5519cd9912c64cc4"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.123.0",
+      "sha256": "sha256:cb4a9d4d7b17a3f852753b4090c3803b7ada031252c3423ea72f6c411f7648a2"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.124.0",
+      "sha256": "sha256:030dfd837c20cfe489e3963e7207a79b1a476542d7caf44181ac497c383ce873"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.125.0",
+      "sha256": "sha256:60da2aad4fec89b87750e09adcbf9f67d0c63e92f3a1b7323fe57beee30bc6c6"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.126.0",
+      "sha256": "sha256:aee63e553b2f970c093883c865b4028ffda0ce1644353b4ad5de0c6d81f8c585"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.127.0",
+      "sha256": "sha256:d03337b67fad901c0c539ab409b91f53a96d37eed2375a2a96d5a0a34c42a643"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.128.0",
+      "sha256": "sha256:3c41158d4e8ea4da2d2236ef95a7b4150bbfbc24c48d6762ab927acfcdd72b11"
+    },
+    {
+      "id": "session",
+      "version": "1.0.0",
+      "sha256": "sha256:1be6b0027a7172d9801d59e0687930449e692d21d5ea27869661b6c0a087861a"
+    },
+    {
+      "id": "session",
+      "version": "1.0.0",
+      "sha256": "sha256:e556f0b19b930d445e8aee023a7028c1e165909d15469b10de833174b0e1081b"
+    },
+    {
+      "id": "session",
+      "version": "1.0.0",
+      "sha256": "sha256:edb0e330dd63e33fcf00ad388ad85fdc31f68adec3926c54f9b96c58022b77f5"
+    },
+    {
+      "id": "session",
+      "version": "1.0.1",
+      "sha256": "sha256:9920b15009d2307e7fefeec2aebaeda75f4546a909f9f465d53de4e8636a614e"
+    },
+    {
+      "id": "session",
+      "version": "1.0.2",
+      "sha256": "sha256:74d199ba1cb831e16ca5c711a4af0db16ebba6b198e07b94a2a008cd98df749c"
+    },
+    {
+      "id": "session",
+      "version": "1.0.3",
+      "sha256": "sha256:491789378b700c9e7329b09cd61788d0bd8acec6789645a5ee099a12256b5d75"
+    },
+    {
       "id": "watcher",
       "version": "1.0.0",
       "sha256": "sha256:9d873ff616e10ce3f5d42b63a687aba9e7210905f177b1d0b9d35380f8f1e5d0"
@@ -655,6 +615,11 @@
       "id": "watcher",
       "version": "1.0.0",
       "sha256": "sha256:e24948ed550d0d8a32b3937f4b25dd3f382b3942ee92b506cd6f6d9fe8d6cbf3"
+    },
+    {
+      "id": "watcher",
+      "version": "1.0.1",
+      "sha256": "sha256:774b2e2cc3c10b21e6ef7fcf1887e5debb15b34df265d4586393acbae635e6db"
     }
   ]
 }

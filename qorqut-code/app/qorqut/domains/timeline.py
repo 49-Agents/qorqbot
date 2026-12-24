@@ -65,9 +65,9 @@ FILE_DESCRIPTION = (
     "fits and keep what you file true. The result is a receipt: the ids it wrote (an add that repeated what already stands is "
     "listed under filed.skipped with the entry it stands as), the item's new revision and how much now stands. Read what holds "
     "now, with the entry ids, with timeline_get; response_detail=full returns the whole state and text. When the standing state "
-    "passes about 3,000 characters the receipt asks you to remove what no longer holds. When a decision is filed, the "
-    "receipt's check_stale asks you to check the item and everything under it for stale work. The filing is applied at "
-    "once, without the owner's review.")
+    "passes about 3,000 characters the receipt asks you to remove what no longer holds. When a decision or a new goal "
+    "is filed, the receipt's check_stale asks you to check the item and everything under it for stale work. The filing "
+    "is applied at once, without the owner's review.")
 ANSWER_DESCRIPTION = (
     "Coordinator write. Files the owner's answer to one of your question Signoffs on a timeline, at once and without review, "
     "since the words are the owner's: signoff_id is the answered question (signoffs_input_create, now answered), kind is "
@@ -247,7 +247,7 @@ class Timeline:
         current = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         if current.principal_kind == "human":
             return current.principal_id == installation_owner(uow)
-        return current.delegation_assignment_id is None and current.principal_id == configured_ordubashy(uow)
+        return current.principal_id == configured_ordubashy(uow)
 
     @staticmethod
     def links(item, uow, titles=True, *, briefs=()):
@@ -321,7 +321,7 @@ class Timeline:
     def filer(self, ctx, uow):
         """The coordinator in person: never a delegated identity, never another agent or the owner's dashboard."""
         current = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
-        if current.delegation_assignment_id is not None or current.principal_kind != "agent":
+        if current.principal_kind != "agent":
             raise DomainError("forbidden", "Only the configured coordinator in person files on a timeline")
         self.permit(current.principal_id, uow)
         return current
@@ -457,10 +457,11 @@ class Timeline:
         further = self.further_reading(item, uow, briefs=briefs)
         result = {"item": held["item"], "revision": held["revision"], "filed": made, "state": held,
                   "text": timeline_state.render(held, title, further, self.state_names(uow, held))}
-        # Only the configured coordinator files (``permit`` above); when the filing recorded a decision, the receipt asks
-        # him to check the item and everything under it for the work that decision makes stale.
-        if stale_check.filed_a_decision(args["changes"], made):
-            result["check_stale"] = stale_check.line(uow.connection, item, title)
+        # Only the configured coordinator files (``permit`` above); when the filing recorded a decision or a new goal, the
+        # receipt asks him to check the item and everything under it for the work that makes stale.
+        what = stale_check.filed_what(args["changes"], made)
+        if what:
+            result["check_stale"] = stale_check.line(uow.connection, item, title, what=what)
         size = timeline_state.standing_size(held, title)
         if size > timeline_state.WARNING_CHARACTERS:
             result["warning"] = (f"This item's standing state is now {size} characters; about {timeline_state.WARNING_CHARACTERS} "

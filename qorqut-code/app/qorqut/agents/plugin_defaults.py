@@ -1,5 +1,5 @@
 """Supported default-grant plugins, as exact newest published pins with their default configs.
-Add a future default plugin to DEFAULT_PLUGINS (and DEFAULT_PLUGIN_ROLES). Ordubashy selects the plugins a permanent worker holds."""
+Add a future default plugin to DEFAULT_PLUGINS (and DEFAULT_PLUGIN_ROLES). Ordubashy selects the plugins a session holds."""
 
 from __future__ import annotations
 

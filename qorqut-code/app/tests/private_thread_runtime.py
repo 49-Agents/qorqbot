@@ -20,6 +20,7 @@ from qorqut.composition.catalog import builtin_registry
 from qorqut.inbox.private_conversations import PrivateConversations
 from qorqut.extensions import NO_EXTENSIONS
 from qorqut.reminders.service import ReminderService
+from qorqut.schedules.operations import ScheduleOperations
 from qorqut.service.changes import ChangeFeed
 from qorqut.signoffs.ports import HostExecution, HostPeers, HostReferences, HostTasks, PrivateSignoffVisibility
 
@@ -62,7 +63,7 @@ def build_runtime(tmp_path):
             uow.repository('principals').insert({'id': identity, 'kind': kind, 'display_name': kind})
         uow.repository('installation').insert({'id': 'service', 'installation_id': new_id(),
             'owner_principal_id': owner, 'management_coordinator_id': coordinator})
-        for identity, role in ((coordinator, 'ordubashy'), (worker, 'global-worker')):
+        for identity, role in ((coordinator, 'ordubashy'), (worker, 'session')):
             uow.repository('agent_profiles', project_id=None).insert({'agent_id': identity, 'principal_id': identity,
                 'name': role, 'workspace': str(tmp_path / role), 'status': 'active',
                 'profile_json': {'name': role, 'status': 'active', 'role': {'id': role}, 'runtime': 'claude-code',
@@ -80,6 +81,26 @@ def build_runtime(tmp_path):
     runtime.owner = InvocationContext(Principal(owner, 'human'), source='dashboard', global_capabilities={'read_global_context'})
     runtime.coordinator = InvocationContext(Principal(coordinator, 'agent'), source='mcp', profile_revision=1, global_capabilities={'read_global_context'})
     runtime.worker = InvocationContext(Principal(worker, 'agent'), source='mcp', profile_revision=1, global_capabilities={'read_global_context'})
+    return runtime
+
+
+def fire_due(runtime, now):
+    """Let the schedule engine claim every reminder slot due at ``now`` (the first pass stores the slots, the next ones fire them);
+    returns how many reminders have an open occurrence afterwards. Reminders are message schedules: the reminder pass only publishes."""
+    from qorqut.schedules.engine import ScheduleEngine
+    runtime.reminders.clock = lambda: now
+    engine = ScheduleEngine(runtime, clock=lambda: now, interval=2.0)
+    for _ in range(3):
+        engine.tick()
+    with runtime.database.read() as uow:
+        return uow.connection.execute("SELECT COUNT(*) FROM reminders WHERE current_occurrence_id IS NOT NULL").fetchone()[0]
+
+
+def with_schedules(runtime):
+    """Register the ``schedules_*`` tools on a runtime of this fixture: reminders are message schedules, set, snoozed and
+    dismissed through them. (The workflow-run fixtures register them with their own operations; do not call this for those.)"""
+    runtime.registry = runtime.application.registry
+    runtime.schedules = ScheduleOperations(runtime, runs=SimpleNamespace(engine=None, zone='UTC')).register()
     return runtime
 
 

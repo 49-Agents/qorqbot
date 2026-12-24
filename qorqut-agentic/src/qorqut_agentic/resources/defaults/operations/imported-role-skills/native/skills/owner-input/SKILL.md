@@ -177,7 +177,7 @@ AI-written text) do not change this: say nothing about them unless he asks.
 `form.kind: acknowledge` is the attention Signoff, shown to the owner under **For
 your attention**. It asks the owner nothing: it puts an answer, a report or a document
 in front of them and records that they read it. Only Ordubashy can post one. A worker
-with a report or document the owner must see hands it to Ordubashy, with the file,
+with a report or document the owner must see hands it to Ordubashy (a session in a `session_report`, naming the file in `output`), with the file,
 the Task it belongs to and the reason the owner needs it.
 
 `report_task` names the real Task the answer or report belongs to, in its Project

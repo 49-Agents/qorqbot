@@ -68,7 +68,7 @@ class UserInput:
     def caller(self, ctx, uow):
         """The configured Ordubashy or currently registered and capable Overseer."""
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
-        if ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+        if ctx.principal_kind != "agent":
             raise DomainError("forbidden", "request_user_input is limited to the configured Ordubashy agent")
         if configured_ordubashy(uow) != ctx.principal_id:
             from qorqut.overseer.authority import current_overseer

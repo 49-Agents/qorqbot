@@ -13,23 +13,19 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE
+from qorqut.agents.roles import SESSION_ROLE, ORDUBASHY_ROLE
 from qorqut.bootstrap import browser
 from qorqut.browser import agent_browsers, setup
 from qorqut.browser.access import BrowserAccess
-from qorqut.browser.handles import _compact
 
 ORDUBASHY = "0a6f3c52-9d1e-4b7a-8c35-2f4e6d8b1a90"
 ATLAS = "8fdca155-2f3b-4735-800f-41624c6d26cc"
-ASSIGNMENT = "5d2e7c1a-6b30-4f9e-8a41-0c7d9e3b2f18"
 TURN = "e41b0a37-52c8-4d6f-9b13-7a8c0d5e2f64"
 FOLDER = "work/browser/qorqut-test"       # where the runner keeps one session's files, under the handle's folder
 
 
-def actor(principal_id, *, assignment=None):
-    return SimpleNamespace(principal=SimpleNamespace(id=principal_id), registration_id="registration", credential_id="credential",
-                           delegation_assignment_id=assignment, delegation_generation=1 if assignment else None,
-                           delegation_binding_id=None)
+def actor(principal_id):
+    return SimpleNamespace(principal=SimpleNamespace(id=principal_id), registration_id="registration", credential_id="credential")
 
 
 def write(path, text):
@@ -151,7 +147,7 @@ class SelectedWorkerArtifactsTest(Folder):
 
     def test_the_listing_is_the_same_for_a_selected_workers_browser(self):
         workers = [{"agent_id": ORDUBASHY, "name": "Ordubashy", "role": ORDUBASHY_ROLE},
-                   {"agent_id": ATLAS, "name": "Atlas", "role": GLOBAL_WORKER_ROLE}]
+                   {"agent_id": ATLAS, "name": "Atlas", "role": SESSION_ROLE}]
         for owner, name, value in ((self.access, "authorize_ordubashy", lambda _caller: None),
                                    (self.access.targets, "registry", lambda: None),
                                    (setup, "targets", lambda _runtime: ("owner", workers))):
@@ -169,59 +165,6 @@ class SelectedWorkerArtifactsTest(Folder):
         reply = command(lambda directory: write(directory / "shot.png", "12345"))
         self.assertEqual(self.listed(reply), [FOLDER + "/shot.png"])
         self.assertEqual(reply["artifacts"][0]["artifact_handle"], f"browser-artifact:{ORDUBASHY}:{handle}:{FOLDER}/shot.png")
-
-
-class LeasedArtifactsTest(Folder):
-    """A delegated assignment's command, which keeps its durable record, lists files the same way."""
-
-    def setUp(self):
-        super().setUp()
-
-        class Turns:
-            clock = staticmethod(lambda: 0)
-            _timestamp = staticmethod(lambda _value: 0)
-
-            def begin_action(self, _uow, _turn_id, *, action_id, **_arguments):
-                return {"action_id": action_id, "state": "running"}, True
-
-            def settle_action(self, _uow, _turn_id, *, action_id, state, **_arguments):
-                return {"action_id": action_id, "state": state}
-
-            def _compact(self, _uow, row):
-                return {"id": row["id"], "state": row["state"]}
-        self.access.turns = Turns()
-
-    def command(self, *effects):
-        self.effects.extend(effects)
-        return self.access._leased_command(actor(ATLAS, assignment=ASSIGNMENT), {"command": ["click", "e1"], "action_id": f"a{time.time_ns()}"},
-                                           turn_id=TURN, lease_id="lease", requester=ASSIGNMENT, generation=1,
-                                           browser_key="configured:" + ATLAS, owner_id=ASSIGNMENT)
-
-    def folder(self):
-        return self.root / "browser-turns" / ASSIGNMENT / TURN / FOLDER
-
-    def test_a_command_that_writes_nothing_leaves_no_artifacts_in_the_compact_reply(self):
-        write(self.folder() / "older.txt", "from long ago")
-        reply = self.command()
-        self.assertEqual(reply["artifacts"], [])
-        self.assertNotIn("artifacts", _compact(reply, "b0123456789ab", operation="command"))
-
-    def test_a_command_that_writes_a_file_returns_exactly_that_file(self):
-        write(self.folder() / "older.txt", "from long ago")
-        reply = self.command(lambda directory: write(directory / "shot.png", "12345"))
-        self.assertEqual(reply["artifacts"], [{
-            "artifact_handle": f"browser-artifact:{ASSIGNMENT}:{TURN}:{FOLDER}/shot.png",
-            "artifact_path": FOLDER + "/shot.png", "mime_type": "image/png", "size": 5}])
-
-    def test_a_changed_file_is_listed_bookkeeping_is_not_and_an_old_file_stays_readable(self):
-        first = self.command(lambda directory: (write(directory / "old.txt", "kept text"), write(directory / "page.txt", "one")))
-        self.assertEqual(self.listed(first), [FOLDER + "/old.txt", FOLDER + "/page.txt"])
-        changed = self.command(lambda directory: (write(directory / "page.txt", "three"),
-                                                  write(directory / "observation-0123456789abcdef.meta.json", "{}")))
-        self.assertEqual(self.listed(changed), [FOLDER + "/page.txt"])
-        self.assertEqual(self.command()["artifacts"], [])
-        read = self.access._read_artifact(ASSIGNMENT, TURN, {"artifact_handle": first["artifacts"][0]["artifact_handle"]})
-        self.assertEqual(read["content"], "kept text")
 
 
 if __name__ == "__main__":

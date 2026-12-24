@@ -43,10 +43,11 @@ class AuthorityMoved(Exception):
 
 def enqueue_text(bridge, uow, chat, *, text, purpose, source_kind, source_key, part="main", agent_id=None,
                  reply_to=None, request=None, producer_id=None, sensitive=False, next_attempt_at=None, event=None,
-                 reply_markup=None):
+                 reply_markup=None, silent=False):
     """Store an outbound message and its outbox entry once per (source_kind, source_key, part).
 
     ``reply_markup`` is an inline keyboard sent with the message (a Signoff card's buttons), and nothing else.
+    ``silent`` sends it without a notification sound (Telegram's ``disable_notification``).
     Returns ``(message_row, outbox_row, created)``. A repeated call returns the first rows unchanged.
     """
     existing = store.outbox_by_source(uow, source_kind, source_key, part)
@@ -66,7 +67,8 @@ def enqueue_text(bridge, uow, chat, *, text, purpose, source_kind, source_key, p
                                request=request, sensitive=sensitive)
     state = store.get_state(uow)
     generation = state["config_generation"] if state else 1
-    payload = {"text": text, **({"reply_markup": reply_markup} if reply_markup is not None else {})}
+    payload = {"text": text, **({"reply_markup": reply_markup} if reply_markup is not None else {}),
+               **({"silent": True} if silent else {})}
     outbox, created = store.enqueue(uow, chat, generation, config.binding_fingerprint(), source_kind=source_kind,
                                     source_key=source_key, part=part, payload=payload, now=now,
                                     message_id=row["id"], agent_id=agent_id, producer_id=producer_id,
@@ -317,8 +319,9 @@ class Dispatcher:
                 raise self._unsupported("An agent attachment must be a document or a photo")
             return self._send_agent_file(description)
         if kind == "text":
+            quiet = {"disable_notification": True} if payload.get("silent") else {}
             return api.send_message(description["chat_id"], payload["text"], description.get("reply_to"),
-                                    reply_markup=payload.get("reply_markup"), **topic)
+                                    reply_markup=payload.get("reply_markup"), **topic, **quiet)
         if kind == "edit":
             if payload.get("clear_markup"):
                 # Removing a card's buttons: the text stays exactly as it is.

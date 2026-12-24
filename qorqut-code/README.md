@@ -58,12 +58,12 @@ The host composes the following retained capabilities. Each links to its contrac
   through `/api/root/notes`.
 - **Operations.** [Tasks and work groups](docs/v1.2/PARENT_TASKS_HOST.md) (a work group is a parent Task),
   [Global tasks](docs/GLOBAL-TASKS.md), [personal taskbox](docs/PERSONAL-TASKBOX.md), [task snoozing](docs/TASK-SNOOZING.md),
-  [a delegated Task's plan and the step runner](docs/TASK-PLANS.md), [workflow runs](docs/WORKFLOW-RUNS.md) (a saved workflow
-  worked by an agent, in its conversation or a fresh one, through the same step runner),
+  [workflow runs](docs/WORKFLOW-RUNS.md) (a saved workflow worked by an agent, in its conversation or a fresh one,
+  through the host's step runner),
   [completed Actions](docs/ACTIONS.md) (operational time is America/Puerto_Rico, labelled "San Juan time"),
-  [broadcasts](docs/BROADCASTS.md) and [shared reminders](docs/REMINDERS.md): one-off and recurring reminders for the owner,
-  Ordubashy and other registered agents through the `reminders_*` operations (the `owner_reminder` tool remains as an
-  owner-targeted alias).
+  [broadcasts](docs/BROADCASTS.md) and [shared reminders](docs/REMINDERS.md): one-off and recurring reminders for the owner
+  and registered agents, set by Ordubashy and the owner as message schedules (`schedules_message_set` with
+  `shape: "reminder"`) and snoozed or dismissed with `schedules_message_snooze` / `schedules_message_dismiss`.
 - **Authorization, Signoffs and routines.** Owner review of prepared plans, input requests and routines,
   [Signoff input notifications](docs/SIGNOFF-INPUT-NOTIFICATIONS.md),
   [Global review routing](docs/agent-platform/05-GLOBAL-SCOPE-AND-REVIEW.md) and

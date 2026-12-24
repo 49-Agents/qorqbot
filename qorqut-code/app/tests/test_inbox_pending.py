@@ -86,7 +86,7 @@ class PendingInboxTests(unittest.TestCase):
         self.assertEqual(rest['items'][-1:], page['items'][2:])
         self.assertTrue(all(item in page['items'][:2] for item in rest['items'][:-1]) and len(rest['items']) <= 2)
         empty = {'items': [], 'next_cursor': None}
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         with self.db.read() as uow:
             event = uow.connection.execute('SELECT * FROM inbox_events WHERE id=?', (historical,)).fetchone()
             self.assertTrue(self.inbox.event_visible(peer, event, uow))  # Read access alone isn't a delivery.

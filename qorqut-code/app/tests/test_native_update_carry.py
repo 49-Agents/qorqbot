@@ -1,5 +1,5 @@
 """Offline native update against an installed instruction layer and store."""
-from contextlib import closing, redirect_stderr, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stderr, redirect_stdout
 import gc
 import hashlib
 import importlib.util
@@ -23,7 +23,7 @@ from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
 from qorqut.bootstrap import native_update_carry as module
 from qorqut.bootstrap.initialize import RECEIPT
 from qorqut.extensions import NO_EXTENSIONS
-from qorqut.migration import upgrade
+from qorqut.migration import retire_permanent_workers, upgrade
 from qorqut.service.ownership import InstanceOwnership
 from qorqut.source_snapshot import component_digest, validate_export
 from qorqut_agentic import AgenticLayer
@@ -222,6 +222,53 @@ class CarryFixture(unittest.TestCase):
 class RealCarryTests(CarryFixture):
     HAS_PRIOR_UPDATE = True
 
+    def test_worker_is_retired_before_instruction_and_package_adoption(self):
+        worker = '5a6b7c8d-0000-4000-8000-000000000011'
+        folder = self.paths.agent_workspace(worker)
+        folder.mkdir(parents=True)
+        (folder / 'work.txt').write_text('Retain this work')
+        self.addCleanup(shutil.rmtree, self.paths.instance_root / 'archive', True)
+        owner = InstanceOwnership(self.paths).acquire()
+        try:
+            with closing(sqlite3.connect(self.paths.database, isolation_level=None)) as connection:
+                upgrade.revert(connection, NO_EXTENSIONS, to='session_schedules', discard_rows=True)
+                connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
+                                   "VALUES(?,'agent','Former worker','now','now')", (worker,))
+                connection.execute("INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,status,profile_json,created_at,updated_at) "
+                                   "VALUES(?,?,?,?,'active',?,'now','now')",
+                                   (worker, worker, 'former-worker', str(folder), json.dumps({
+                                       'role': {'id': 'global-worker'}, 'scope': {'kind': 'ecosystem'}, 'status': 'active'})))
+        finally:
+            owner.release()
+
+        adopt = module._adopt
+        def check_retired(*args):
+            with closing(sqlite3.connect(self.paths.database)) as connection:
+                self.assertEqual(connection.execute('SELECT status FROM agent_profiles WHERE agent_id=?', (worker,)).fetchone(),
+                                 ('retired',))
+            return adopt(*args)
+
+        with mock.patch.object(module, '_adopt', side_effect=check_retired):
+            status, lines = self.cli('apply')
+        self.assertEqual(status, 0, lines)
+        self.assertEqual([item['step'] for item in lines[:-1]], ['database', 'instructions', 'agents', 'verify'])
+        # The update can still be taken back, so the folder moves only at the first start of the new version.
+        self.assertEqual((folder / 'work.txt').read_text(), 'Retain this work')
+        with closing(sqlite3.connect(self.paths.database)) as connection:
+            store = mock.Mock(read=lambda: nullcontext(mock.Mock(connection=connection)))
+            self.assertEqual(retire_permanent_workers.finish_moves_at_start(store, self.paths), [])
+        self.assertFalse(folder.exists())
+        archived = list((self.paths.instance_root / 'archive').glob('permanent-workers-*/folders/*/work.txt'))
+        self.assertEqual([path.read_text() for path in archived], ['Retain this work'])
+        with closing(sqlite3.connect(self.paths.database)) as connection:
+            coordinator = connection.execute("SELECT management_coordinator_id FROM installation WHERE id='service'").fetchone()[0]
+            summary = connection.execute("SELECT summary FROM inbox_events WHERE event_type='workers_retired'").fetchone()[0]
+        copies = list((self.paths.agent_workspace(coordinator) / 'work').glob('permanent-workers-*-HANDOVER.md'))
+        self.assertEqual(len(copies), 1)
+        self.addCleanup(copies[0].unlink, missing_ok=True)
+        self.assertIn(str(copies[0]), summary)
+        self.assertIn('former-worker', copies[0].read_text())
+
     def test_upgrade_and_restore_open_with_real_identity_checks(self):
         self.base_store()
         original = (self.paths.agentic_root / MANAGED).read_bytes()
@@ -315,9 +362,8 @@ class ExtensionSettingTests(CarryFixture):
 
     def test_a_setting_for_a_tool_of_an_extension_passes_the_agents_step(self):
         self.make_tables()
-        # Ordubashy as an earlier version left him: without a plugin that the step adds, and with the owner's setting.
+        # Ordubashy with the owner's setting for a tool of an extension.
         profile = self.profile()
-        profile['plugins'] = [plugin for plugin in profile['plugins'] if plugin['id'] != 'agent-terminal-control']
         profile['tool_policy'].setdefault('overrides', {})['whatsapp_send'] = 'signoff'
         self.store(profile)
         # Without the code Ordubashy cannot be started: the step stops, also when there is nothing to change in his profile.
@@ -325,9 +371,8 @@ class ExtensionSettingTests(CarryFixture):
         with self.without_code(), self.assertRaisesRegex(module.Refused, stopped):
             self.adopt()
         self.assertEqual(self.profile(), profile)
-        self.assertEqual([item['name'] for item in self.adopt()['profiles']], ['ordubashy'])
+        self.assertEqual(self.adopt()['profiles'], [])
         after = self.profile()
-        self.assertIn('agent-terminal-control', {plugin['id'] for plugin in after['plugins']})
         self.assertEqual(after['tool_policy'], profile['tool_policy'])
         # The whole update ends with the same sentence, and the updater shows it to the owner.
         log = io.StringIO()
@@ -341,7 +386,6 @@ class ExtensionSettingTests(CarryFixture):
     def test_the_same_setting_of_another_agent_is_named_and_the_step_goes_on(self):
         self.make_tables()
         profile, helper = self.profile(), self.profile('learning-applier')
-        profile['plugins'] = [plugin for plugin in profile['plugins'] if plugin['id'] != 'agent-terminal-control']
         helper['tool_policy'].setdefault('overrides', {})['whatsapp_send'] = 'signoff'
         self.store(profile)
         self.store(helper)
@@ -350,7 +394,7 @@ class ExtensionSettingTests(CarryFixture):
         named, = done['named']
         self.assertRegex(named, r'^The agent learning-applier cannot be started with this release: .*whatsapp_send.*\. '
                                 r'The update went on\.$')
-        self.assertEqual([item['name'] for item in done['profiles']], ['ordubashy'])
+        self.assertEqual(done['profiles'], [])
         self.assertEqual(self.profile('learning-applier'), helper)
 
     def test_the_log_of_the_update_names_what_stayed_of_an_owners_role(self):

@@ -15,7 +15,7 @@ from qorqut_operations.contracts import InvocationOptions, new_id, plain
 from qorqut.attention_queue import queue
 from qorqut.management.service import MANAGED_INPUT_SQL
 
-from private_thread_runtime import build_runtime, create, invoke, report_task
+from private_thread_runtime import build_runtime, create, invoke, report_task, with_schedules
 from test_attention_queue_revalidation import project
 
 SHOWN = ('id', 'proposal_revision', 'payload_hash', 'title', 'category', 'review_project_id', 'project_slug', 'created_at')
@@ -31,7 +31,7 @@ class QueueRowsTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = runtime = build_runtime(Path(directory.name))
+        self.runtime = runtime = with_schedules(build_runtime(Path(directory.name)))
         self.addCleanup(runtime.database.close)
         self.notifications = runtime.signoffs.notifications
         self.question = create(runtime, title='A question')

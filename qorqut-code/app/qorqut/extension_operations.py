@@ -139,14 +139,13 @@ class ExtensionOperations:
         app = getattr(self.runtime, "application", None)
         if app is not None:
             ctx = app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
-        if ctx.delegation_assignment_id is None:
-            if ctx.principal_kind == "human" and ctx.principal_id == installation_owner(uow):
-                return "owner"
-            if ctx.principal_kind == "agent" and ctx.principal_id == configured_ordubashy(uow):
-                return "ordubashy"
-            if (reading and ctx.principal_kind == "agent"
-                    and ctx.principal_id == active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)):
-                return "applier"
+        if ctx.principal_kind == "human" and ctx.principal_id == installation_owner(uow):
+            return "owner"
+        if ctx.principal_kind == "agent" and ctx.principal_id == configured_ordubashy(uow):
+            return "ordubashy"
+        if (reading and ctx.principal_kind == "agent"
+                and ctx.principal_id == active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)):
+            return "applier"
         raise DomainError("forbidden", "Extensions are managed by the owner and Ordubashy.")
 
     # ----- the list ----------------------------------------------------------------------------------------------------

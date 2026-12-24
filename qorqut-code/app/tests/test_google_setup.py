@@ -695,24 +695,15 @@ class SetupTest(Base):
         self.setup.approve(AGENT, "h3")
         self.assertEqual(self.setup.status()["state"], "approved")
 
-    def test_every_active_global_worker_gets_gmail_but_not_the_calendar_and_loses_gmail_with_ordubashy(self):
-        self.host.global_workers = lambda: ("worker-1", "worker-2", AGENT)       # Ordubashy named twice is granted once
+    def test_only_ordubashy_is_granted_gmail_and_calendar_and_loses_gmail_on_disconnect(self):
         self.finished()
-        both, gmail = ("manage_gmail", "manage_calendar"), ("manage_gmail",)
-        self.assertEqual(self.host.grants, [(AGENT, both), ("worker-1", gmail), ("worker-2", gmail)])
+        both = ("manage_gmail", "manage_calendar")
+        self.assertEqual(self.host.grants, [(AGENT, both)])
         self.host.grants.clear()
-        self.setup.repair(AGENT)                                                 # status: a worker made since gets it too
-        self.assertEqual(self.host.grants, [(AGENT, both), ("worker-1", gmail), ("worker-2", gmail)])
+        self.setup.repair(AGENT)
+        self.assertEqual(self.host.grants, [(AGENT, both)])
         self.setup.disconnect()
-        self.assertEqual(self.host.revokes, [(AGENT, ("manage_gmail",)), ("worker-1", ("manage_gmail",)),
-                                             ("worker-2", ("manage_gmail",))])
-
-    def test_a_host_that_cannot_name_the_workers_still_grants_ordubashy(self):
-        def fails():
-            raise RuntimeError("no list")
-        self.host.global_workers = fails
-        self.finished()
-        self.assertEqual(self.host.grants, [(AGENT, ("manage_gmail", "manage_calendar"))])
+        self.assertEqual(self.host.revokes, [(AGENT, ("manage_gmail",))])
 
     def test_disconnect_takes_back_gmail_access_and_retires_the_program_worker_but_not_the_calendar_grant(self):
         self.finished()
@@ -875,12 +866,10 @@ class AccessTest(unittest.TestCase):
             return setup.SetupTool(app, NS()).caller(ctx, NS())
 
     def test_only_the_configured_global_ordubashy_in_person(self):
-        from dataclasses import replace
         from qorqut_operations.contracts import InvocationContext, Principal
         agent = InvocationContext(Principal(AGENT, "agent"), source="mcp")
         self.assertEqual(self.caller(agent), AGENT)
         for refused in (InvocationContext(Principal(OTHER, "agent"), source="mcp"),
-                        replace(agent, delegation_assignment_id=OTHER, delegation_binding_id=OTHER, delegation_generation=1),
                         InvocationContext(Principal(AGENT, "human"), source="dashboard")):
             with self.assertRaises(DomainError) as caught:
                 self.caller(refused)
@@ -906,7 +895,7 @@ class AccessTest(unittest.TestCase):
         from qorqut.composition.catalog import builtin_registry
         from qorqut_google.extension import create
         registry = builtin_registry(ExtensionSet((create(),)))
-        for role, start, tool in (("ordubashy", "signoff", "allow"), ("global-worker", "deny", "deny"), ("learning-applier", "deny", "deny")):
+        for role, start, tool in (("ordubashy", "signoff", "allow"), ("session", "deny", "deny"), ("learning-applier", "deny", "deny")):
             self.assertEqual(resolve_operation_policy(text.START_TOOL, {}, {}, registry, role_id=role, scope="global").mode, start, role)
             self.assertEqual(resolve_operation_policy(text.SETUP_TOOL, {}, {}, registry, role_id=role, scope="global").mode, tool, role)
         self.assertEqual(resolve_operation_policy(text.START_TOOL, {}, {text.START_TOOL: "allow"}, registry, role_id="ordubashy",

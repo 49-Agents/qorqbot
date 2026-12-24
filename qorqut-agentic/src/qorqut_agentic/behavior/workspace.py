@@ -3,13 +3,14 @@
 
 def documents(instructions, *, display_name, agent_id, software_boundary, extension_orientations,
               ordubashy, code_roots, delegate_operations, inbox_available,
-              guidance="", rules="", context="", skills="", work_loop=""):
+              guidance="", rules="", context="", skills="", work_loop="", session=False):
     """The two files a client loads from the agent's folder.
 
     ``AGENTS.md`` is the one start file for both clients. It holds, in this order: the workspace text (identity, orientation,
     delegation, software boundary, code roots and the connection ``guidance``), the managed ``rules``, the startup
     ``context``, the always-loaded ``skills`` and, last, the ``work_loop``. ``CLAUDE.md`` is Claude Code's own opening
-    paragraph and the inbox guidance, and imports it."""
+    paragraph and the inbox guidance, and imports it. A ``session`` gets its own opening paragraphs: it has no work loop and
+    no inbox guidance."""
     inbox_guidance = instructions.render('workspace-inbox') if inbox_available else ""
     orientation = instructions.render('workspace-identity', DISPLAY_NAME=display_name, AGENT_ID=agent_id)
     # Full work orientation already includes this policy. Preserve it for minimal preparations.
@@ -29,8 +30,8 @@ def documents(instructions, *, display_name, agent_id, software_boundary, extens
                       + instructions.render('workspace-delegation-summary'))
         if delegate_operations:
             delegation += instructions.render('workspace-native-subagents')
-    workspace = instructions.render('workspace-agents') + delegation + '\n' + policy + '\n' + orientation + guidance
+    workspace = instructions.render('workspace-agents-session' if session else 'workspace-agents') + delegation + '\n' + policy + '\n' + orientation + guidance
     return {
-        'CLAUDE.md': (instructions.render('workspace-claude') + inbox_guidance).encode(),
+        'CLAUDE.md': (instructions.render('workspace-claude-session' if session else 'workspace-claude') + inbox_guidance).encode(),
         'AGENTS.md': "\n\n".join(filter(None, (workspace, rules, context, skills, work_loop))).encode(),
     }

@@ -16,8 +16,8 @@ KINDS = {
     # A Signoff has no title column: its title is the one its card shows, from the stored preview.
     'signoff': ('signoffs', "json_extract(preview_json, '$.title')", 'state'), 'task': ('tasks', 'title', 'status'),
     'project': ('projects', 'name', 'archived_at'), 'action': ('action_logs', 'action_text', 'withdrawn'),
-    'table': ('data_tables', 'title', 'archived'), 'reminder': ('reminders', 'text', 'state'),
-    'broadcast': ('broadcasts', 'name', 'status'), 'document': ('documents', 'path', 'availability'),
+    'table': ('data_tables', 'title', 'archived'), 'reminder': ('reminders', 'text', "(SELECT s.status FROM schedules s WHERE s.id = reminders.id)"),
+    'broadcast': ('schedules', 'name', 'status'), 'document': ('documents', 'path', 'availability'),
 }
 RAISED = 'Flare raised. Nothing else to do: carry on with your work.'
 # The fixed title of a service-raised flare for notes an agent's activity hook found written as plain files.

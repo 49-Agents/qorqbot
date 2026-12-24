@@ -1,40 +1,43 @@
 # Shared reminders
 
-One transport-independent reminder service in the host (`app/qorqut/reminders/`) serves the installation owner, the
-configured Ordubashy and other registered agents. It replaces the Telegram-backed `owner_reminder` store. The service owns the
-schema, permissions, recurrence, snooze, dismissal and the bounded due pass; it never sends anything itself. Delivery is the
-separate `ReminderDelivery` adapter (`reminders/delivery.py`), which writes the existing agent inbox event, or the outbox row
-of the owner's transport, inside the same transaction. The one owner transport is the built-in Telegram extension's, and it
-counts only while Telegram is ready: an owner reminder of an installation that has not set Telegram up stays pending and
-visible, exactly as on an installation that never had it (`owner_transport_not_installed`).
+A reminder is a **message schedule** of the unified scheduler. The reminder service (`app/qorqut/reminders/`) keeps the
+reminder's payload (text, recipient, creator, authority, link, `time_critical`, the current due occurrence) and its delivery,
+snooze and dismiss history; the schedule engine (`app/qorqut/schedules/`) owns its timing and status (`when_json`, `next_at`,
+active, paused, ended). The reminder and its schedule share one id. The engine only claims an occurrence when the time comes;
+the reminder pass then publishes it. The service never sends anything itself. Delivery is the separate `ReminderDelivery`
+adapter (`reminders/delivery.py`), which writes the existing agent inbox event, or the outbox row of the owner's transport,
+inside the same transaction. The one owner transport is the built-in Telegram extension's, and it counts only while Telegram is
+ready: an owner reminder of an installation that has not set Telegram up stays pending and visible
+(`owner_transport_not_installed`).
 
 ## Operations
 
-All are ordinary operations (MCP, worker and the owner HTTP `POST /root/operations/<name>`; project routes use the existing
-scoped dispatch). Writes take the standard idempotency key.
+All are ordinary `schedules_*` operations (MCP and the owner HTTP `POST /root/operations/<name>`). Writes take the standard
+idempotency key. **There are no cards for reminders.** The earlier `reminders_*` tools, `owner_reminder` and
+`owner_reminders_list` are gone with no wrapper (`retired_operations.REMOVED`).
 
-| Operation | Arguments | Result |
+| Operation | Arguments | Who |
 | --- | --- | --- |
-| `reminders_create` | `text` (1-240), `recipient_id` (default caller), `at` **or** `recurrence {schedule, timezone}`, `time_critical`, `linked_item {type,id}` | `{reminder}` |
-| `reminders_get` | `reminder_id` | `{reminder}` |
-| `reminders_list` | `recipient_id`, `all_recipients`, `all_scopes`, `states[]` (scheduled/due/dismissed/cancelled), `cursor`, `limit` ≤ 100 | `{reminders, next_cursor}` |
-| `reminders_update` | `reminder_id`, `revision`, any of `text`, `recipient_id`, `at`, `recurrence`, `time_critical`, `linked_item` | `{reminder}` |
-| `reminders_snooze` | `reminder_id`, `revision`, `at` (future, with offset) | `{reminder}` |
-| `reminders_dismiss` | `reminder_id`, `revision`, `occurrence_id` (the current due one) | `{reminder}` |
-| `reminders_cancel` | `reminder_id`, `revision` | `{reminder}` |
+| `schedules_message_set` with `shape: "reminder"` | `target` (`owner`/`agent`), `recipient_id` (agent only), `text` (1-240), `time_critical`, `linked_item {type,id}`, `when` (`once` at, or `cron` + timezone); to edit add `schedule_id` and `expected_revision` | Ordubashy, owner |
+| `schedules_message_snooze` | `reminder_id`, `until` (future, with offset) | recipient, Ordubashy, owner |
+| `schedules_message_dismiss` | `reminder_id`, optional `occurrence_id` (the occurrence the caller saw: a stale one is refused with `invalid_transition` and nothing is closed; the owner's Done button always sends it) | recipient, Ordubashy, owner |
+| `schedules_remove` | `schedule_id` (the reminder id): cancels the reminder or series | Ordubashy, owner |
+| `schedules_pause` | `schedule_id`, `paused`: pause or resume (resume keeps the cursor) | Ordubashy, owner |
+| `schedules_list` / `schedules_get` / `schedules_history` | `shape: "reminder"`, `recipient_id` and `due: true` (an open occurrence on a schedule that has not ended) filters on the list | Ordubashy, owner (the Watcher reads reminders at Global only) |
 
-The view carries `reminder_id, revision, text, recipient_id/recipient_name, creator_id/creator_name, project_id, at, state,
-recurrence, time_critical, linked_item, link_available, occurrence_id, due_at, next_at, created_at, updated_at`. `at` is the due
-time while due, otherwise the next scheduled time. `occurrence_id`/`due_at` are set only while `state` is `due`.
+A reminder schedule's view carries a `reminder` block: `reminder_id, target, recipient_id, creator_id, project_id, text,
+time_critical, linked_item, due, due_at, occurrence_id`. The Project inventory reads the owner's reminder of one scope straight
+from its row and schedule (a host read, no tool).
 
 ## Who may do what
 
-* The **installation owner** and the **configured Ordubashy** manage every reminder and may name any valid recipient.
-* **Any other registered agent** creates, reads, edits, snoozes, dismisses and cancels only reminders addressed to itself,
-  whoever created them. It may not name another recipient, list `all_recipients`, or read another agent's reminder.
-* Humans other than the owner, system principals and delegated identities cannot use the operations at all. The engine's
-  normal tool policy applies on top (`reminders_*` follow the existing `owner_reminder` grant until a role names them; an
-  explicit deny on either wins). Generic routines are not granted anything.
+* The **installation owner** and the **configured Ordubashy** create, edit, cancel, pause and resume every reminder and may
+  name any valid recipient. Nobody else does: another agent that needs a reminder asks Ordubashy.
+* The **recipient** (the owner, or an agent for its own reminder) snoozes and dismisses it, as do Ordubashy and the owner. The
+  owner's dashboard keeps exactly these two buttons.
+* **Sessions never receive a reminder**, and neither does the Watcher; the Learning Applier has no reminder tool at all.
+* Humans other than the owner, system principals and delegated identities cannot use the operations. The engine's normal tool
+  policy applies on top (an explicit deny wins).
 * A **valid recipient** is the active owner, or an active agent that can act in the reminder's scope (a Global reminder needs
   an active Global agent; a project reminder needs an agent allowed in that project).
 * A `linked_item` must be readable by both the person making the change and the recipient when it is set. A read shows the
@@ -48,7 +51,7 @@ time while due, otherwise the next scheduled time. `occurrence_id`/`due_at` are 
   carries it.
 * **Delivery gate.** An occurrence is deliverable only while all of these hold: it is still the reminder's current due
   occurrence, the recipient is still a valid recipient, the authorizing principal is still the owner, Ordubashy, or the
-  recipient agent itself and `reminders_create` is not denied for it, and the saved linked item (if any) is readable by both the
+  recipient agent itself and `schedules_message_set` is not denied for it, and the saved linked item (if any) is readable by both the
   authorizing principal and the recipient through the existing item resolver (failing closed when it cannot be resolved).
   `current_occurrence` (publish and Telegram admission) and `visible_occurrence` (reading the inbox event) apply the same rule.
   When it fails the due reminder and its pending delivery are kept, nothing is sent and nothing is dismissed or retried, and
@@ -56,37 +59,45 @@ time while due, otherwise the next scheduled time. `occurrence_id`/`due_at` are 
   The owner can still see and cancel the reminder.
 * **Replay.** A saved result of a reminder write is returned again only while the caller is still permitted the operation, still
   reaches the saved reminder (an agent no longer reaches one readdressed away from it) and can still read the linked item the
-  saved view carried; otherwise the replay is refused. The same holds for the legacy `owner_reminder` replay, which also
-  rechecks the owner/Ordubashy identity.
+  saved view carried; otherwise the replay is refused.
+
+**Owner dashboard.** The dashboard only reads reminders, apart from the owner's own Snooze and Dismiss. It has no create, edit or
+cancel control: the owner asks Ordubashy. It lists what is due with one `schedules_list` call (`shape: "reminder"`, `due: true`,
+`recipient_id` = the owner, from Global so every scope is read) every 30 seconds, reads one with `schedules_get`, and writes only
+`schedules_message_snooze` (`reminder_id`, `until`: the notification's "In 1 hour" and "Tomorrow", and the detail's presets) and
+`schedules_message_dismiss` (`reminder_id`, `occurrence_id`: "Done" and Dismiss). A due time-critical reminder still shows its
+card until it is handled and rings and notifies the desktop. A write that may not have arrived is kept in memory and offered for
+retry with the same request key. The Scheduled tab reads reminders from the `schedules` and `reminders` tables; history is each
+`reminder_occurrences` row once, plus engine firings that did not claim.
+
+**Scope.** The shared `schedules_*` tools take an optional `scope` (`global` default, or `project`); a project-scoped reminder or broadcast belongs to that project. Session schedules stay Global and are refused from a project.
+
+**Agents have no filtered read.** An agent cannot list or read its own reminders; a due reminder reaches it as an inbox event carrying the reminder id, which is all `schedules_message_snooze` and `schedules_message_dismiss` need.
 
 ## Lifecycle
 
-* A reminder is one row with a stable `reminder_id`, an optimistic `revision` and a durable `next_at` boundary. Every
-  occurrence is an immutable row with its own `occurrence_id` and at most one delivery receipt.
-* **One-off** (`at`, with offset, in the future) fires once. **Recurring** (`recurrence`) uses the existing Routines calendar:
-  `background.schedule` parsing, `ZoneInfo` and `next_slot`, and the same latest-slot and repeated-wall-time (fold) rules as
-  `RoutineScheduler.due`. There is no second cron parser. The first boundary is the first future slot at creation or edit.
-* One card is kept per repeating reminder: if a new slot arrives while the previous occurrence is still due, the older one is
-  superseded. After downtime only the **latest** eligible occurrence is created; older slots are skipped.
-* **Snooze** defers to a future time, suppresses repeats before it, issues a new occurrence at that time and then resumes the
-  original calendar after it. **Dismiss** clears the current occurrence only (a repeating reminder stays enabled; a one-off is
-  finished) and never completes a linked task. **Cancel** stops the whole series. Reading, opening or acknowledging a notice
-  never dismisses it.
-* An edit that changes the time, recurrence or recipient discards the pending delivery (the old occurrence is closed and a new
-  boundary is set; a recipient change on a due reminder re-delivers to the new recipient). A text, link or `time_critical` edit
-  does not create a duplicate occurrence. A null `recurrence` makes a repeating reminder one-off and needs `at`; a stray `at`
-  next to a recurrence is ignored. Use snooze, not `at`, to defer a repeating reminder. An update that sends only `text`,
-  `time_critical` or `linked_item` keeps the active due occurrence; a client should omit unchanged schedule fields, because
-  a time sent with an update is validated as a real reschedule and must be in the future.
-* `revision` also changes when a reminder becomes due, so a stale tile gets `revision_conflict` instead of dismissing a newer
-  repeat; dismiss additionally needs the current `occurrence_id`.
+* A reminder is one payload row plus one `schedules` row with the same id. Every occurrence is an immutable
+  `reminder_occurrences` row with its own `occurrence_id` and at most one delivery receipt. The schedule's `revision` is the
+  one a client sends as `expected_revision` when it edits.
+* **One-off** (`once` at, with offset, in the future) fires once, then waits as a paused schedule (reason `finished`) with its
+  occurrence open until it is dismissed (schedule ended) or snoozed (schedule active again). **Recurring** (`cron` +
+  timezone) uses the scheduler's cron rules and repeated-wall-time (fold) handling; there is no second parser. The first
+  boundary is the first future slot at creation or edit.
+* One occurrence is kept per repeating reminder: if a new slot arrives while the previous one is still due, the older one is
+  superseded. After downtime only the **latest** eligible occurrence is created.
+* **Snooze** defers to a future time, closes the current occurrence and fires again at that time as a normal due slot; a
+  repeating reminder then resumes its calendar. **Dismiss** clears the current occurrence only (a repeating reminder stays
+  active; a one-off ends) and never completes a linked task. **Cancel** (`schedules_remove`) ends the whole series. Reading,
+  opening or acknowledging a notice never dismisses it.
+* An edit that changes the time, recurrence or recipient discards the pending delivery (the old occurrence is closed); a text,
+  link or `time_critical` edit creates no duplicate occurrence.
 
 ## The due pass
 
-`ReminderService.reconcile(uow)` is called by the inbox reconcile hook (about every 3 seconds, in its write transaction, after
-the Task snoozes). Due delivery uses two indexed probes (`reminders_due`, `reminder_occurrences_pending`). A pass is bounded to 20
-due boundaries, 5 publishes per recipient, 25 publishes and about 1.5 seconds. Each reminder and each publish runs in a
-savepoint, so one failing row is deferred (10 minutes for a due boundary, 30 seconds doubling to 15 minutes for delivery) and
+`ReminderService.reconcile(uow)` publishes pending occurrences; it no longer selects due reminders (the schedule engine claims them). It is called by the inbox reconcile hook (about every 3 seconds, in its write transaction, after
+the Task snoozes). Delivery uses the indexed probe `reminder_occurrences_pending`. A pass is bounded to
+5 publishes per recipient, 25 publishes and about 1.5 seconds. Each publish runs in a
+savepoint, so one failing row is deferred (30 seconds doubling to 15 minutes) and
 never aborts the others or the rest of the hook. Fair per-recipient batching keeps one unconfigured recipient from starving
 the rest. `delivery.publish(uow, payload)` returning `None` keeps the occurrence pending (for example Telegram is not set
 up, so the owner has no transport); a receipt (`{kind:'inbox',event_id}` or `{kind:'telegram',outbox_id}`) is stored once and
@@ -107,9 +118,9 @@ The instruction is to close only the agent's completed-work tabs, preserve owner
 authorized controls, skip stopped or busy browsers, save safe URLs and log results. Browser permissions remain unchanged.
 There is no blanket tab-age rule, browser restart, cookie clearing or deterministic tab-closing job.
 
-Edit, snooze or **cancel** the reminder through the existing reminder controls. Cancel is the persistent opt-out for that
-agent; dismissal clears only today's occurrence. To re-enable a cancelled series, use `reminders_update` with its current
-revision and a changed recurrence. An edited reminder is never silently restored to the default. If a series is intentionally
+Snooze or dismiss the reminder, or ask Ordubashy to **cancel** it (`schedules_remove`). Cancel is the persistent opt-out for that
+agent; dismissal clears only today's occurrence. To re-enable a cancelled series, ask Ordubashy to create it again with
+`schedules_message_set`. An edited reminder is never silently restored to the default. If a series is intentionally
 repurposed or readdressed, enrollment still counts as
 handled, so a replacement is not forced on the original agent. Inactive agents receive nothing under the existing recipient
 gate; retiring and reactivating an agent does not erase its cancellation.
@@ -130,10 +141,8 @@ Ordubashy should honor cancelled cleanup reminders rather than recreating them d
 The enrollment table and its retention triggers are part of the target schema. Enrollment links, like reminders, are
 private operational state and excluded from general Git history.
 
-## Legacy compatibility
+## Removed tools
 
-`owner_reminder` (schedule/list/update/cancel) and `owner_reminders_list` keep their arguments and plain results but are thin
-wrappers: the target is always the installation owner, mutation needs the owner or the configured Ordubashy, and an update keeps
-its `reminder_id`. Each call is also authorized as the matching shared operation (`reminders_create`, `_list`, `_update`,
-`_cancel`), so an explicit deny there is not bypassed; with no explicit grant that operation follows the `owner_reminder` grant. The Project inventory and reader project owner reminders from the new table. A legacy Telegram outbox row
-that was imported is cancelled at admission; one that was never imported keeps the old creator recheck and sends once.
+`reminders_create/get/list/update/snooze/dismiss/cancel`, `owner_reminder` and `owner_reminders_list` are in
+`retired_operations.REMOVED`: a saved override naming one is read without it, a role file naming one is skipped, and an upgrade
+is never refused. A queued legacy Telegram outbox row is admitted by the `reminders_schedules` migration.

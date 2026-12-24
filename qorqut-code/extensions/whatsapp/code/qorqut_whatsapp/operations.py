@@ -92,7 +92,7 @@ def require_bound_ordubashy(app, ctx, uow, binding_settings, *, subject, not_set
     opens the fixed refusal and ``not_set_up`` is the fixed answer when there is no binding. Returns the settings."""
     ctx = app.current_context(ctx, uow)
     refused = DomainError("forbidden", subject + " is limited to the configured Global Ordubashy")
-    if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None
+    if (ctx.principal_kind != "agent"
             or ctx.project_id is not None):
         raise refused
     settings = binding_settings()

@@ -469,7 +469,6 @@ class ManagedBindingTests(unittest.TestCase):
         self.arbiter = InputArbiter(self.runtime, self.probe, self.registry, self.adapter)
         self.profile = profile()
         for patcher in (mock.patch.object(InputArbiter, "_profile", lambda arbiter, agent_id: self.profile),
-                        mock.patch.object(arbiter_module, "forward_owner_message", mock.Mock()),
                         mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                         mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                         mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER)):

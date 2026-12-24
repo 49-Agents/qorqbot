@@ -43,11 +43,9 @@ from .listener import LIFETIME, Listener
 LOG = logging.getLogger(__name__)
 
 # What finishing gives the bound Ordubashy: the Gmail tools' own capability and the Calendar capability the calendar tools
-# use with the same key. Every active global worker gets the Gmail one alike, so none depends on a separate grant; the
-# calendar stays Ordubashy's, and a worker asks him for a calendar change. An explicit "deny" the owner put on a tool in the
-# agent's settings is never touched.
+# use with the same key. Sessions are never granted automatically: they get the toolkit through the switches written at
+# their start. An explicit "deny" the owner put on a tool in the agent's settings is never touched.
 GRANTS = ("manage_gmail", "manage_calendar")
-WORKER_GRANTS = ("manage_gmail",)
 ACTIONS = ("status", "connect", "finish", "disconnect")
 MAX_FIELD = 2048
 
@@ -386,19 +384,14 @@ class Setup:
                         *self._grants(agent_id))
 
     def _holders(self, agent_id) -> tuple:
-        """The agents Gmail access is given to and taken back from: the bound Ordubashy and every active global worker. A
-        host that cannot name the workers (or fails to) leaves Ordubashy alone, as before."""
-        try:
-            workers = tuple(self.host.global_workers())
-        except Exception:  # noqa: BLE001 - the grant to Ordubashy never waits on the list of workers
-            workers = ()
-        return tuple(dict.fromkeys((agent_id, *workers)))
+        """The agents Gmail access is given to and taken back from: the bound Ordubashy only. A session gets the Google
+        toolkit through the switches written when it starts, never through an automatic grant."""
+        return (agent_id,)
 
     def _grants(self, agent_id) -> tuple:
-        """One grant step for each holder (Ordubashy's ``GRANTS``, a worker's ``WORKER_GRANTS``), so a grant that fails stops
-        no other and the next ``status`` makes it again."""
+        """One grant step for each holder, so a grant that fails stops no other and the next ``status`` makes it again."""
         return tuple(("The Google access grant was not made yet",
-                      lambda holder=holder: self.host.grant(holder, GRANTS if holder == agent_id else WORKER_GRANTS))
+                      lambda holder=holder: self.host.grant(holder, GRANTS))
                      for holder in self._holders(agent_id))
 
     # -- disconnect ----------------------------------------------------------------------------------------------------------------
@@ -428,8 +421,7 @@ class Setup:
             store.clear_calendar_only(self.folder)
             self.failure = None
             if record is not None:
-                # Gmail access goes with the connection: the capability on the Ordubashy it was bound to and on every active
-                # global worker (the Calendar one is core and may have been given apart) and the program's worker.
+                # Gmail access goes with the connection: the capability on the Ordubashy it was bound to (the Calendar one is core and may have been given apart) and the program's worker.
                 self._steps(*(("The Google access was not taken back", lambda holder=holder: self.host.revoke(holder, (GRANTS[0],)))
                               for holder in self._holders(record["agent_id"])),
                             ("The Google program worker was not set inactive", lambda: self.host.retire_worker()))
@@ -490,13 +482,6 @@ class RuntimeHost:
         from qorqut.management.identity import configured_ordubashy
         with self.runtime.database.read() as uow:
             return configured_ordubashy(uow)
-
-    def global_workers(self) -> tuple:
-        """The ids of the active global workers, in a stable order."""
-        from qorqut.agents.worker_access import is_worker
-        with self.runtime.database.read() as uow:
-            ids = [row[0] for row in uow.connection.execute("SELECT agent_id FROM agent_profiles ORDER BY agent_id")]
-            return tuple(agent_id for agent_id in ids if is_worker(uow.connection, agent_id))
 
     def register_worker(self, reactivate=False):
         """The maintenance step the Gmail tools' durable program needs (missing system workers are created; with ``reactivate``
@@ -604,7 +589,7 @@ class _Caller:
         from qorqut.management.identity import configured_ordubashy
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         coordinator = configured_ordubashy(uow)
-        if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None or ctx.project_id is not None
+        if (ctx.principal_kind != "agent" or ctx.project_id is not None
                 or not coordinator or ctx.principal_id != coordinator):
             raise DomainError("forbidden", text.ONLY_ORDUBASHY)
         return ctx.principal_id

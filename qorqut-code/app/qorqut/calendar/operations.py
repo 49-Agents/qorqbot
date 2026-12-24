@@ -15,7 +15,7 @@ from qorqut_operations.application.plans import IDENTITY, PlanBuilder, schema, t
 from qorqut_operations.tasks import links as task_links
 from qorqut_operations.tasks.lookup import TaskLookup
 from qorqut_operations.tasks.outcomes import open_outcome_warnings
-from qorqut.agents.worker_access import is_worker
+from qorqut.agents.session_access import is_session
 from qorqut.composition import outbound_attempt_service as attempts
 from qorqut_system import private_files
 
@@ -159,9 +159,9 @@ class CalendarOperations:
             from qorqut.management import ManagementService
             coordinator = profile.data["role"]["id"] == "ordubashy" and ManagementService._coordinator(uow) == ctx.principal_id
             if (profile.data["status"] == "active"
-                    and (coordinator or is_worker(uow.connection, ctx.principal_id))):
+                    and (coordinator or is_session(uow.connection, ctx.principal_id))):
                 return
-        raise DomainError("forbidden", "Private calendars belong to the owner, configured Ordubashy and granted global workers")
+        raise DomainError("forbidden", "Private calendars belong to the owner, configured Ordubashy and sessions started with the calendar toolkit")
 
     def register(self):
         descriptions = {

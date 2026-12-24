@@ -21,6 +21,7 @@ from qorqut.domains.timeline import Timeline
 from qorqut.inbox.private_conversations import PrivateConversations, source_key
 from qorqut.inbox.service import InboxService
 from qorqut.reminders.service import ReminderService
+from qorqut.schedules.operations import ScheduleOperations
 from qorqut.transport import mcp, mcp_presentation
 from qorqut_operations.application.plans import utc_clock
 from qorqut_operations.application.registry import OperationRegistry
@@ -120,6 +121,7 @@ class PublicSurfaceTests(TransportCase, fixture.Fixture):
                      paths=NS(runtime=None))
         Timeline(runtime).register()
         ReminderService(runtime).register()
+        ScheduleOperations(runtime, runs=NS(engine=None, zone='UTC')).register()
         self.client = transport(self.db, self.registry, self.app, self.ctx(self.lead))
         self.actor = NS(principal=NS(id=self.lead, kind='agent'))
         # A Task that arrived with a caller's own id (stored Task ids are mixed: five characters, UUIDs and imported ids).
@@ -186,12 +188,14 @@ class PublicSurfaceTests(TransportCase, fixture.Fixture):
         self.assertEqual(filed['filed']['closed'], [public[self.question]])
 
     def test_a_reminder_read_shows_public_ids_only(self):
-        made = self.call('reminders_create', {'text': 'Pay the invoice', 'recipient_id': self.lead,
-                                              'at': '2099-01-20T09:00:00.000000Z', 'idempotency_key': str(uuid4())})
+        made = self.call('schedules_message_set', {'shape': 'reminder', 'target': 'agent', 'text': 'Pay the invoice',
+                                                   'recipient_id': self.lead,
+                                                   'when': {'kind': 'once', 'at': '2099-01-20T09:00:00.000000Z'},
+                                                   'idempotency_key': str(uuid4())})
         self.assertEqual((made['status'], made.get('error')), ('ok', None), made)
         reminder = self.stored('SELECT id FROM reminders')[0][0]
 
-        result = self.call('reminders_list', {})
+        result = self.call('schedules_list', {'shape': 'reminder'})
 
         public = self.names([('record', reminder)])
         self.assert_public_only(result, [reminder, self.lead], shown=[public[reminder]])
@@ -414,7 +418,7 @@ class MessageSurfaceTests(TransportCase, unittest.TestCase):
         self.assertEqual(reply['data']['submission']['id'], item['submission_id'])
 
     def test_the_message_list_shows_public_ids_only(self):
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         sent_message = self.call('agents_message_send', {'scope': 'global', 'idempotency_key': new_id(),
                                                          'to_agent_id': peer.principal_id,
                                                          'summary': 'The date', 'message': 'Friday the 13th.'})

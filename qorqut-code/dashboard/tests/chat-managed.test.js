@@ -431,7 +431,7 @@ const between = (from, to) => {
 function statusParts({session, entries = 0, inputs = 0, viewing = true, local = false, sending = false}) {
   const body = between('  const hasHistory = ', '  // ---- slash commands') + between('  function emptyState() {', '  // ---- managed runtime') + between('  const sessionLineText = ', '  // One repaint');
   return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'earlier', 'shownInChat',
-    `${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
+    `const readOnly = false; ${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
     new Map(Array.from({length: entries}, (_, i) => [`e${i}`, {id: `e${i}`, speaker: 'user'}])), {length: inputs}, local,
     {has: () => sending}, 'scope', {has: () => false}, 'agent-1', [], () => true);
 }
@@ -480,7 +480,7 @@ test('a closed or off composer is enabled and its message goes without a binding
   const admitSource = between('  let freshChoice = null;', '  function takeInput');
   const make = session => (...args) => new Function('session', 'viewingLive', 'pairedHost', 'finished', 'agentRuntime', 'base', 'post', 'coreData',
     'managedBar', 'live', 'view', 'submit',
-    `${canSendSource}${admitSource}; return {canSend, admit};`)(...args, null, () => true, {getDraft: () => ''}, async () => {});
+    `const readOnly = false; ${canSendSource}${admitSource}; return {canSend, admit};`)(...args, null, () => true, {getDraft: () => ''}, async () => {});
   const posts = [];
   const post = async (url, body) => { posts.push([url, body]); return {data: {}}; };
   const closed = make()(closedSession(), () => false, null, false, runtime, '/root/agents/a/chat', post, r => r.data);
@@ -692,7 +692,7 @@ function shell({session}) {
   const cleanups = [], banners = [], loads = [], sent = [];
   const state = {session, finished: false};
   const sync = new Function('agentRuntime', 'label', 'sessionLine', 'liveBinding', 'paintSession', 'load', 'showBanner', 'cleanups', 'coreData', 'post', 'base', 'state', 'contextStatus', 'view',
-    `const viewingLive = () => true; let managedBar = null; let conversationMenu = null; let session = state.session; let finished = false;
+    `const readOnly = false; const viewingLive = () => true; let managedBar = null; let conversationMenu = null; let session = state.session; let finished = false;
      ${between('  const runtimeSend =', '  // The session line says what the empty')}
      return {syncManaged, bar: () => managedBar, set: value => { session = value; }, finish: () => { finished = true; }};`)(
     runtime, 'Ada', sessionLine, () => state.session?.binding, () => {}, () => loads.push(1), t => banners.push(t), cleanups, r => r, async (url, body) => { sent.push([url, body]); return {}; }, '/chat', state, null, null);

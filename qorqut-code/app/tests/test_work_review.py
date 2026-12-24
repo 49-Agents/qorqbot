@@ -1,5 +1,4 @@
 """What the records say was done over a period, set beside the owner's own messages for the same period."""
-from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -242,11 +241,6 @@ class WorkReviewTests(unittest.TestCase):
         refused = self.runtime.application.invoke(self.runtime.worker, "work_review_get", {"scope": "global"},
                                                   InvocationOptions(idempotency_key=new_id()))
         self.assertEqual(plain(refused.error)["code"], "forbidden")
-        delegated = replace(self.runtime.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                            delegation_generation=1)
-        with self.runtime.database.read() as uow, self.assertRaises(DomainError) as refusal:
-            self.runtime.work_review.read(delegated, {"scope": "global"}, InvocationOptions(), uow)
-        self.assertEqual(refusal.exception.code, "forbidden")
 
 
 if __name__ == "__main__":

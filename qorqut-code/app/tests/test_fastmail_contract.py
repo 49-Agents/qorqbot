@@ -131,7 +131,7 @@ class Folder(Case):
         self.assertEqual((manifest.setup_kind, manifest.setup_sign_in, [(item.id, item.label, item.secret) for item in manifest.setup_fields]),
                          ("key", False, [("api_token", "Fastmail API token", True)]))
         self.assertEqual(manifest.setup_tools, ())
-        self.assertEqual((manifest.agents_allowed, manifest.agents_on_after_setup), (("ordubashy", "global-worker"), ("ordubashy",)))
+        self.assertEqual((manifest.agents_allowed, manifest.agents_on_after_setup), (("ordubashy", "session"), ("ordubashy",)))
         self.assertTrue((FOLDER / "plugin" / manifest.setup_guide).is_file())
 
     def test_the_folder_holds_the_contract_files_and_none_of_the_old_ones(self):
@@ -317,7 +317,7 @@ class FreshTest(FastmailCase):
         self.assertEqual((card["id"], card["kind"], card["status"], card["can_set_up"]), ("fastmail", "contract", "not_set_up", True))
         self.assertEqual(card["setup"]["kind"], "key")
         self.assertEqual([(item["id"], item["secret"]) for item in card["setup"]["fields"]], [("api_token", True)])
-        self.assertEqual({row["role"]: row["on"] for row in card["agents"]}, {"ordubashy": True, "global-worker": False})
+        self.assertEqual({row["role"]: row["on"] for row in card["agents"]}, {"ordubashy": True, "session": False})
 
     def test_nothing_of_fastmail_counts_while_it_is_not_set_up(self):
         self.assertEqual(self.selection.mail_accounts(), ())

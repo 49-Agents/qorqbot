@@ -190,8 +190,7 @@ class PublicIdInputTests(unittest.TestCase):
             return replace(self.ctx, project_id=project_id, review_project_id=review_project_id)
         runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         transport = mcp.MCPTransport(runtime, None, None)
-        actor = NS(principal=Principal(self.owner, 'human'), registration_id=None, credential_id=str(uuid4()),
-                   delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        actor = NS(principal=Principal(self.owner, 'human'), registration_id=None, credential_id=str(uuid4()))
         read = asyncio.run(transport._single_result('reading_agent', {'agent_id': str(uuid4()), 'project_id': named},
                                                     actor))
         self.assertEqual(read['status'], 'ok', read)

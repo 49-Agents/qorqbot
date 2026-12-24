@@ -754,7 +754,7 @@ async function main() {
 }
 
 watchEditKeys();
-// A Files or Viewbox frame can be reused to open a different page.
+// A Files frame can be reused to open a different page.
 window.addEventListener("pagehide", () => window.frameElement?.removeAttribute("data-native-pdf"));
 window.addEventListener("pageshow", event => {
   if (event.persisted && state.payload?.kind === "pdf") window.frameElement?.setAttribute("data-native-pdf", "");

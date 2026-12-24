@@ -201,11 +201,21 @@ test('deciding a Signoff opens the next one of the same kind; deciding the last 
   const r=rig([kinds.approval('a1',0),kinds.message('m1',10),kinds.message('m2',20),kinds.email('e1',30)]);await tick();await tick();
   await r.click({signoffGroup:'message'});await r.clickRow('m1');
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
-  assert.deepEqual(r.opened,['m1','m2'],'the next message opens at once, oldest first');
+  assert.deepEqual(r.opened,['m1','m2'],'the next message opens at once: none is older, so the newest left');
   assert.equal(r.current().actions.length,1,'with the back button to the list');
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
   assert.equal(r.current(),null,'with none left, Focus (the notes) shows');assert.deepEqual(r.opened,['m1','m2'],'it does not move on to another kind');
   assert.equal(r.group('message'),undefined);assert.ok(r.group('email'));
+  r.dispose();
+});
+
+test('closing the newest of a kind opens the next most recent one, not the oldest', async()=>{
+  const r=rig([kinds.message('m1',10),kinds.message('m2',20),kinds.message('m3',30)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});await r.clickRow('m3');
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['m3','m2']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['m3','m2','m1']);
   r.dispose();
 });
 
@@ -355,5 +365,45 @@ test('right-click on a Signoff row clears its notification, and sets it again on
   const e=r.rightClickRow('m1');await tick();await tick();assert.equal(e.prevented,true);
   assert.match(r.row('m1'),/data-unread="false"/);assert.match(r.row('m2'),/data-unread="true"/,'only that row');
   r.rightClickRow('m1');await tick();await tick();assert.match(r.row('m1'),/data-unread="true"/);
+  r.dispose();
+});
+
+test('sessions_start, schedules_session_set, and sessions_type_save wear the lightning icon and group into one Sessions chip', async()=>{
+  const zapPath='M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z';
+  const r=rig([
+    sig('a1',{},1),
+    sig('s3',{operation_name:'schedules_session_set'},30),
+    sig('s1',{operation_name:'sessions_start'},10),
+    sig('s2',{operation_name:'sessions_start'},20),
+    sig('s4',{operation_name:'sessions_type_save'},35),
+    sig('x1',{operation_name:'expert_message_send'},40),
+  ]);
+  await tick();await tick();
+  const order=r.chips().map(c=>c.match(/data-signoff-(?:group|key)="([^"]+)"/)[1]);
+  assert.deepEqual(order,['a1','x1','session']);
+  const chip=r.group('session');
+  assert.ok(chip);
+  assert.match(chip,/data-signoff-kind="session"/);
+  assert.ok(chip.includes(`<path d="${zapPath}"/>`),'session chip wears the lightning icon');
+  assert.match(chip,/focus-group-count">4</);
+  assert.match(chip,/aria-label="Sessions · 4/);
+  await r.click({signoffGroup:'session'});
+  assert.equal(r.current().title,'Sessions · 4');
+  assert.deepEqual(r.rows(),['s1','s2','s3','s4']);
+  assert.match(r.row('s1'),/aria-label="Session: s1/);
+  assert.match(r.row('s3'),/data-signoff-kind="session"/);
+  assert.match(r.row('s4'),/data-signoff-kind="session"/);
+  await r.clickRow('s3');
+  assert.deepEqual(r.opened,['s3']);
+  assert.equal(r.current().actions[0].textContent,'← Sessions');
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['s3','s2']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['s3','s2','s1']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['s3','s2','s1','s4']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.equal(r.current(),null);
+  assert.equal(r.group('session'),undefined);
   r.dispose();
 });

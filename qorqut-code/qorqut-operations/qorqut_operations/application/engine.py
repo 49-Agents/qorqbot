@@ -9,12 +9,11 @@ import json
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
     OperationResult, PolicyDecision, canonical_hash, plain)
 from qorqut_operations.global_agents import effective_project_ids, global_profile
-from qorqut_operations.project_lifecycle import owner_may_act
+from qorqut_operations.project_lifecycle import is_archived_project, is_installation_owner, owner_may_act
 from qorqut_operations.records import public_inputs, receipt_ids
 from qorqut_operations.storage.directory_layout import ACTION as DIRECTORY_ACTION
 from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts, file_application_id
 from qorqut_operations.authority import AuthorityGate, AuthorityLedger, worker_claim
-from .delegation import authorize_delegation, creation_groups
 from .registry import OperationRegistry
 from .review import ReviewScopeException, review_scope
 
@@ -28,17 +27,13 @@ class ApprovalBinding:
 class Application:
     def __init__(self, database, registry: OperationRegistry, *, policy=None, signoffs=None,
                  context_resolver=None, file_executor=None, writer_admission=None,
-                 delegation=None, review_exceptions=(), delegated_creation_groups=(), authority_adapters=()):
+                 review_exceptions=(), authority_adapters=()):
         self.database, self.registry = database, registry
         self.authority = AuthorityGate(database, authority_adapters)
         self.policy, self.signoffs = policy, signoffs
         self.context_resolver, self.file_executor = context_resolver, file_executor
         self.writer_admission = writer_admission
-        # Typed trusted ports. Delegated execution is refused without a provider.
-        self.delegation = delegation
         self.review_exceptions = tuple(review_exceptions)
-        # Typed trusted contributions: the only operations whose complete new-record group an assignment need not name.
-        self.delegated_creation_groups = creation_groups(delegated_creation_groups)
         if any(type(exception) is not ReviewScopeException for exception in self.review_exceptions):
             raise TypeError("Review exceptions are typed contributions made by trusted assembly code")
         self._target_resolvers = {}
@@ -92,16 +87,6 @@ class Application:
                 and (current.owner_session_project_id not in current.allowed_project_ids
                      or current.project_id not in (None, current.owner_session_project_id))):
             raise DomainError("invalid_principal", "Owner-session provenance is outside its bound project")
-        trusted_binding = (context.delegation_binding_id, context.delegation_assignment_id,
-                           context.delegation_generation)
-        refreshed_binding = (current.delegation_binding_id, current.delegation_assignment_id,
-                             current.delegation_generation)
-        if any(value is not None for value in refreshed_binding) and refreshed_binding != trusted_binding:
-            raise DomainError("invalid_principal", "Context refresh cannot replace a delegated worker binding")
-        if any(value is not None for value in trusted_binding):
-            current = replace(current, delegation_binding_id=context.delegation_binding_id,
-                delegation_assignment_id=context.delegation_assignment_id,
-                delegation_generation=context.delegation_generation)
         if (current.inbox_session_id, current.inbox_generation) != (context.inbox_session_id, context.inbox_generation):
             current = replace(current, inbox_session_id=context.inbox_session_id, inbox_generation=context.inbox_generation)
         actor = uow.repository("principals").get(current.principal_id)
@@ -240,9 +225,6 @@ class Application:
         return namespace
 
     def authorize(self, context, descriptor, targets, uow, *, namespace=None, arguments=None):
-        if context.delegation_assignment_id is not None:
-            self.authorize_delegation(context, descriptor, targets, uow,
-                namespace=namespace, arguments=arguments)
         owner_session_route = (context.owner_session_project_id is not None
                                and getattr(descriptor, "owner_session", False))
         if owner_session_route and context.project_id != context.owner_session_project_id:
@@ -278,11 +260,6 @@ class Application:
         # Also covers composed effects and trusted transport bridges that authorize before their own dispatch.
         self.authority.guard(context, descriptor, uow)
         return decision
-
-    def authorize_delegation(self, context, descriptor, targets, uow, *, namespace=None, arguments=None):
-        """Intersect live parent authority with one exact saved assignment binding."""
-        return authorize_delegation(self.delegation, context, descriptor, targets, uow,
-                                    namespace=namespace, arguments=arguments, creation_groups=self.delegated_creation_groups)
 
     @staticmethod
     def ensure_writes_open(uow):
@@ -351,7 +328,16 @@ class Application:
                 "operations": {name: {"mode": decision.mode, "provenance": decision.provenance,
                                       "binding": plain(decision.binding)} for name, decision in decisions.items()}}
 
-    def _scope_plan(self, context, plan):
+    @staticmethod
+    def _owner_keeps(context, resource, uow, descriptor) -> bool:
+        """Only for an operation that declares ``owner_reaches_archived``: the installation owner may name a record of an ARCHIVED
+        project (to keep or release it). Archived projects stay out of every other operation's reach."""
+        return (descriptor is not None and descriptor.owner_reaches_archived
+                and uow is not None and context.principal_kind == "human" and resource.project_id is not None
+                and is_installation_owner(uow.connection, context.principal_id)
+                and is_archived_project(uow.connection, resource.project_id))
+
+    def _scope_plan(self, context, plan, uow=None, descriptor=None):
         references = {target.resource for target in plan.expected_targets}
         written = {change.resource for change in plan.changes}
         if len(references) != len(plan.expected_targets):
@@ -365,7 +351,7 @@ class Application:
             raise DomainError("invalid_plan", "A file can have only one exact prepared effect")
         for resource in references:
             if resource.project_id is not None:
-                if (resource.project_id not in context.allowed_project_ids
+                if ((not self._owner_keeps(context, resource, uow, descriptor) and resource.project_id not in context.allowed_project_ids)
                         or (resource in written and plan.target_namespace != "global"
                             and resource.project_id != context.project_id)):
                     raise DomainError("forbidden", "Prepared target is outside the selected project")
@@ -499,7 +485,7 @@ class Application:
         if (plan.principal_id != context.principal_id or descriptor.version != plan.operation_version
                 or self.namespace(context, descriptor, plan.arguments) != plan.target_namespace):
             raise DomainError("invalid_plan", "Prepared change is not bound to this caller and operation version")
-        self._scope_plan(context, plan)
+        self._scope_plan(context, plan, uow, descriptor)
         if plan.encoding_version == 2 and plan.review_scope != self._review_scope(context, plan):
             raise DomainError("invalid_plan", "Prepared review destination differs from target ownership")
         descriptor.validate(plan.arguments)
@@ -592,8 +578,7 @@ class Application:
                 # sends) selects that project for the whole invocation.
                 options = replace(options, project_id=namespace.removeprefix("project:"))
                 context = self._options_context(context, options)
-            self.authorize(context, descriptor, (), uow, namespace=namespace,
-                           arguments=arguments if context.delegation_assignment_id is not None else None)
+            self.authorize(context, descriptor, (), uow, namespace=namespace)
             self.authority.guard(context, descriptor, uow, arguments=arguments)
             if descriptor.effect_kind == "read":
                 if descriptor.read_outside is None:
@@ -609,19 +594,14 @@ class Application:
                                                  options.idempotency_key, self.result(context, replay))
                 pending = (self.file_executor.pending(context, descriptor, options, input_hash, uow, namespace=namespace)
                            if self.file_executor and hasattr(self.file_executor, "pending") else None)
-                if context.delegation_assignment_id is not None and pending is not None:
-                    raise DomainError("forbidden", "Delegated operations cannot resume out-of-transaction file effects")
                 if pending is None:
                     plan = descriptor.prepare(context, arguments, options, uow)
                     if (not isinstance(plan, ChangeSet) or plan.operation_name != descriptor.name
                             or plan.operation_version != descriptor.version or plan.principal_id != context.principal_id
                             or plan.target_namespace != namespace or canonical_hash(plan.arguments) != canonical_hash(arguments)):
                         raise DomainError("invalid_plan", "Prepare handler returned an incorrectly bound change set")
-                    self._scope_plan(context, plan)
+                    self._scope_plan(context, plan, uow, descriptor)
                     self.authority.guard(context, descriptor, uow, plan=plan)
-                    if (context.delegation_assignment_id is not None
-                            and any(change.kind == "file" for change in plan.changes)):
-                        raise DomainError("forbidden", "Delegated workers are limited to transactionally receipted record effects")
                     decisions = self._decisions(context, descriptor, plan.expected_targets, plan.changes, uow, namespace=namespace)
                     needs_signoff = (descriptor.signoff_category == "platform_action"
                         or any(decision.mode == "signoff" for decision in decisions.values())
@@ -685,21 +665,4 @@ class Application:
             receipts.save(context.principal_id, namespace, descriptor.name, options.idempotency_key, input_hash, result)
             receipt_ids.register_receipt_id(uow.connection, self.registry, descriptor.name, result, receipt_ids.direct_target(
                 context.principal_id, namespace, descriptor.name, options.idempotency_key))
-            if context.delegation_assignment_id is not None:
-                if self.delegation is None:
-                    raise DomainError("forbidden", "Delegated execution is not installed")
-                if descriptor.name not in self.delegation.worker_operations:
-                    assignment = self.delegation.assignment(uow, context.delegation_assignment_id)
-                    if assignment is None:
-                        raise DomainError("forbidden", "Delegated assignment is missing")
-                    self.delegation.record_committed_action(uow, context.delegation_assignment_id,
-                        actor_principal_id=context.principal_id,
-                        generation=context.delegation_generation,
-                        lease_id=assignment["lease_id"],
-                        target_namespace=namespace, action_key=options.idempotency_key,
-                        operation_name=descriptor.name, payload_hash=input_hash,
-                        delegation_binding_id=context.delegation_binding_id,
-                        plan_revision=assignment["plan_revision"],
-                        effect_ref={"target_namespace": namespace, "operation_name": descriptor.name,
-                                    "input_hash": input_hash})
             return self._with_receipt_id(uow.connection, context, namespace, descriptor, options.idempotency_key, result)

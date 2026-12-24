@@ -67,7 +67,7 @@ class SubmissionTaskFollowups:
 
     def context(self, ctx, args, uow):
         ctx, submission = self.service.submissions.context(ctx, args, uow)
-        if ctx.delegation_assignment_id or not is_coordinator(uow.connection, ctx.principal_id):
+        if not is_coordinator(uow.connection, ctx.principal_id):
             raise DomainError('forbidden', 'Only the current addressed Ordubashy may track owner intake')
         if submission['principal_kind'] != 'human' or submission['principal_role'] not in ('owner', 'project_owner'):
             raise DomainError('forbidden', 'A follow-up requires authenticated owner source provenance')

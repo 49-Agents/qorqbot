@@ -16,12 +16,9 @@ function rtSuspend() {
 const RT_ICONS = {
   active: lnSvg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
   logs: lnSvg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/>'),
-  play: lnSvg('<path d="m9 5 11 7-11 7Z"/>'),
-  more: lnSvg('<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>'),
 };
 const rtMoney = n => '$' + Number(n || 0).toFixed(4);
 const rtEndpoint = (global, project = state.project) => global ? '/root/routines' : `/project/${encodeURIComponent(project)}/routines`;
-const rtResult = result => { const data = coreData(result); return data; };
 const rtKey = row => row.key || `${row.scope}/${row.location || ''}/${row.id}`;
 function rtScope(scope) {
   const info = LN_SCOPE_BY_KEY[scope] || LN_SCOPE_BY_KEY.project;
@@ -94,13 +91,12 @@ function rtChart(row){
   return `<svg class="global-spark rtchart" viewBox="0 0 244 70" role="img" aria-label="Successful runs per hour over the last 48 hours; red dots show failures"><path class="global-spark-grid" d="M22 64H240"/><polyline class="global-spark-line" points="${points.map(p=>p.x+','+p.y).join(' ')}"/>${slots.map((slot,i)=>`<circle class="${slot.failed?'rt-failure':'global-spark-point'}" cx="${points[i].x}" cy="${points[i].y}" r="${slot.failed?3:2}"><title>${esc(slot.hour)}: ${slot.succeeded} succeeded, ${slot.failed} failed</title></circle>`).join('')}</svg>`;
 }
 function rtRoutineRow(row) {
-  const next = row.status === 'paused' ? 'Paused' : row.scheduling_available === false ? row.scheduling_unavailable_reason || 'Scheduling unavailable' : rtNext(row.next);
+  const next = row.status === 'paused' ? (row.paused_reason ? 'Paused · ' + row.paused_reason : 'Paused') : row.scheduling_available === false ? row.scheduling_unavailable_reason || 'Scheduling unavailable' : rtNext(row.next);
   const current = rtData.current && rtData.current.key === row.key;
   return `<article class="rtrow" data-key="${esc(rtKey(row))}">
     ${rtScope(row.scope)}<button class="rttitle" data-action="detail" title="${esc(row.name)}">${esc(row.name)}</button>
     <div class="rtmeta" title="${esc(next)}">${current ? '<span class="rtok">Running</span><span class="sep">·</span>' : ''}${esc(next)}</div>
-    <div class="rtchart-wrap">${rtChart(row)}</div><div class="rtrowactions"><button class="jricon" data-action="run" aria-label="Run ${esc(row.name)} now" title="${esc(row.unavailable_reason || 'Run now')}" ${!rtData.enabled || row.available === false ? 'disabled' : ''}>${RT_ICONS.play}</button>
-    <button class="jricon" data-action="more" aria-label="Actions for ${esc(row.name)}" title="Routine actions">${RT_ICONS.more}</button></div></article>`;
+    <div class="rtchart-wrap">${rtChart(row)}</div></article>`;
 }
 function rtRunRow(run, index) {
   const costTitle = (run.scope === 'global' ? 'Total for this global run' : 'Cost of this project run') + (rtCostNote(run) ? ' · ' + rtCostNote(run) : '');
@@ -130,9 +126,8 @@ function rtRender() {
   const problem = rtError || rtData && rtData.error || isLog && rtRuns && rtRuns.error;
   body.innerHTML = `<div class="rtworkspace"><section class="rtcontent"><header class="jrhhead"><div class="rttoggle" role="group" aria-label="Routines view">
     <button class="jricon ${!isLog?'on':''}" data-page="active" aria-label="Routines" aria-pressed="${!isLog}">${RT_ICONS.active}</button>
-    <button class="jricon ${isLog?'on':''}" data-page="logs" aria-label="Recent runs" aria-pressed="${isLog}">${RT_ICONS.logs}</button></div>
-    ${`<button class="btn" id="rtnew" ${!rtData || rtGlobal() && !rtData.root ? 'disabled' : ''}>${ICO_PLUS}New routine</button>`}</header>
-    ${!isLog ? `<div class="rttoolbar"><span class="rtmuted" title="${esc(rtData && rtData.last_sweep || '')}">${esc(status)}</span>${current ? '<button class="btn quiet" id="rtkill">Stop run</button>' : ''}${paused ? `<label class="rtpaused"><input id="rtpaused" type="checkbox" ${rtShowPaused ? 'checked' : ''}>Show paused</label>` : ''}</div>` : ''}
+    <button class="jricon ${isLog?'on':''}" data-page="logs" aria-label="Recent runs" aria-pressed="${isLog}">${RT_ICONS.logs}</button></div></header>
+    ${!isLog ? `<div class="rttoolbar"><span class="rtmuted" title="${esc(rtData && rtData.last_sweep || '')}">${esc(status)}</span>${paused ? `<label class="rtpaused"><input id="rtpaused" type="checkbox" ${rtShowPaused ? 'checked' : ''}>Show paused</label>` : ''}</div>` : ''}
     ${problem ? `<p class="rtfail" role="alert">${esc(problem)} <button class="btn quiet" id="rtretry">Retry</button></p>` : ''}
     <div class="rtlist">${!rtData ? (rtError ? '' : '<p class="jrfaint jrfaint-pad">Loading routines…</p>') : isLog ? (logs.length ? logs.map(rtRunRow).join('') : '<p class="jrfaint jrfaint-pad">No runs yet.</p>') : (visible.length ? visible.map(rtRoutineRow).join('') : '<p class="jrfaint jrfaint-pad">No active routines.</p>')}</div>
     ${!isLog && rtData && (rtData.invalid || []).length ? `<details class="mkchain rtissues"><summary>${rtData.invalid.length} invalid definitions</summary>${rtData.invalid.map(x => `<p class="rtfail">${esc(x.routine_id || x.file)}: ${esc(x.error)}</p>`).join('')}</details>` : ''}
@@ -141,66 +136,23 @@ function rtRender() {
   body.querySelectorAll('.rtrow[data-key]').forEach(el => el.onclick = e => {
     const button = e.target.closest('[data-action]'); if (!button) return;
     const row = rows.find(r => rtKey(r) === el.dataset.key); if (!row) return;
-    if (button.dataset.action === 'more') return rtMenu(button, row);
     if (button.dataset.action === 'detail') return rtDetail(row);
-    rtAction(button.dataset.action, row);
   });
   body.querySelectorAll('.rtrunrow').forEach(el => el.onclick = () => rtRunDetail(logs[Number(el.dataset.run)]));
   const retry = $('#rtretry'); if (retry) retry.onclick = rtRefresh;
-  const add = $('#rtnew'), show = $('#rtpaused'), kill = $('#rtkill');
-  if (add) add.onclick = () => rtOpenForm();
+  const show = $('#rtpaused');
   if (show) show.onchange = () => { rtShowPaused = show.checked; rtRender(); };
-  if (kill) kill.onclick = () => rtStop(current, kill);
-}
-async function rtStop(current, button) {
-  const project = rtContextProject(), definition = current.definition_ref_json || {};
-  if (!current.id || !definition.routine_id) return;
-  button.disabled = true;
-  try {
-    rtResult(await post(rtEndpoint(definition.scope === 'global', project), {op:'stop', id:definition.routine_id,
-      job_id:current.id, ...(current.project_id ? {target_project_id:current.project_id} : {})}));
-    notify({text:'Stop requested',sub:definition.routine_id});
-    if (rtContextProject() === project) { rtGeneration++; rtRefresh(); }
-  } catch (error) { notify({text:error.message,color:'var(--danger)'}); }
-  finally { button.disabled = false; }
-}
-function rtMenu(button, row) {
-  dropdown(button, [{value:'edit',label:'Edit routine'}, {value:row.status === 'paused' ? 'resume' : 'pause',label:row.status === 'paused' ? 'Resume' : 'Pause'}, {value:'rm',label:'Delete routine'}], action => rtAction(action, row));
-}
-function rtNotify(text, row, error = false, project = state.project) {
-  notify({text, sub:row.scope === 'global' ? 'Global' : project, ...(error ? {color:'var(--danger)'} : {})});
-}
-async function rtAction(action, row) {
-  const project = rtContextProject();
-  if (action === 'edit') return rtOpenForm(row);
-  if (action === 'rm') {
-    rtDialog = modal({title:'Delete routine?', body:`<p>${esc(row.name)}</p><p class="rtmuted">Past runs remain in the log.</p>`, actions:[
-      {label:'Cancel',onClick:close=>close()},
-      {label:'Delete',primary:true,onClick:async close=>{ close(); await rtWrite('rm',row,project); }},
-    ]});
-    return;
-  }
-  if (action !== 'run') return rtWrite(action, row, project);
-  return rtWrite('run', row, project);
-}
-async function rtWrite(op, row, project) {
-  try {
-    rtResult(await post(rtEndpoint(row.scope === 'global', project), {op,id:row.id,expected_revision:row.revision}));
-    rtNotify(op === 'run' ? `Queued ${row.name}` : op === 'rm' ? 'Routine deleted' : op === 'pause' ? 'Routine paused' : 'Routine resumed', row, false, project);
-  } catch (error) { rtNotify(error.message, row, true, project); }
-  if (project === rtContextProject()) { rtGeneration++; rtRefresh(); }
 }
 function rtDetail(row) {
   const fields = [
     ['Next scheduled',row.status === 'paused' ? 'Paused' : rtTime(row.next,row.zone)],
     ['Program',row.program], ['Arguments',JSON.stringify(row.arguments || {})],
     ['Timeout',row.timeout + ' seconds'], ['Target',{root:'Global','each-project':'Each project',project:'This project'}[row.target || 'project'] || row.target],
+    ...(row.paused_reason && row.status === 'paused' ? [['Paused because',row.paused_reason]] : []),
     ...(row.scheduling_available === false ? [['Scheduling',row.scheduling_unavailable_reason || 'Unavailable']] : []),
   ];
   rtDialog = modal({title:esc(row.name),width:620,body:`<div class="tdetail rtdetail"><div class="rtscope">${rtScope(row.scope)}</div><div class="flds">${fields.map(([label,value])=>`<span class="k">${label}</span><span class="v">${esc(value)}</span>`).join('')}</div><p>${esc(row.why)}</p></div>`,actions:[
     {label:'Close',onClick:close=>close()},
-    {label:'Edit',onClick:close=>{close();rtOpenForm(row);}},
-    ...(rtData.enabled && row.available !== false ? [{label:'Run now',primary:true,onClick:close=>{close();rtAction('run',row);}}] : []),
   ]});
 }
 function rtRunDetail(run) {
@@ -211,102 +163,6 @@ function rtRunDetail(run) {
     <div class="flds"><span class="k">Started</span><span class="v">${esc(rtTime(run.start,run.zone))}</span><span class="k">Duration</span><span class="v">${esc(run.seconds)} seconds</span>${models ? `<span class="k">Model</span><span class="v">${esc(models)}</span>` : ''}</div>
     ${rtCostNote(run) ? `<p class="rtmuted">${rtCostNote(run)}</p>` : ''}
     ${(run.runs || []).map(x=>`<details class="mkchain rtoutput" ${(run.runs || []).length === 1 ? 'open' : ''}><summary>${esc(x.slug === 'root' ? 'Global' : x.slug)} · ${rtRunState({...x,running:['queued','running','applying','waiting_signoff','cancel_requested'].includes(x.state)})}${x.rc != null ? ' · rc ' + esc(x.rc) : ''}</summary><pre>${esc(x.stdout_tail || 'No additional output.')}${x.stderr_tail ? '\n\nError: ' + esc(x.stderr_tail) : ''}${x.git_error ? '\nCommit error: ' + esc(x.git_error) : ''}</pre></details>`).join('')}</div>`,actions:[{label:'Close',onClick:close=>close()}]});
-}
-function rtFormHTML(row = {}) {
-  const input = (key,label,value,extra='') => `<label>${label}<input class="inp" name="${key}" value="${esc(String(value == null ? '' : value))}" ${extra}></label>`;
-  return `<form id="rtform" class="rtform"><div class="rtscopepick"><span class="rtmuted">Scope</span>${(rtGlobal() ? ['global'] : ['project','global']).map(scope=>`<button type="button" class="lnscope ${scope === (row.scope || 'project') ? 'on' : ''}" data-scope="${scope}" title="${esc(LN_SCOPE_BY_KEY[scope].label)}" aria-label="${esc(LN_SCOPE_BY_KEY[scope].label)}" ${(row.id && scope !== row.scope) || (scope === 'global' && !rtData.root) ? 'disabled' : ''}>${LN_SCOPE_BY_KEY[scope].ico}</button>`).join('')}</div><div class="rtfields">
-    ${input('name','Name',row.name,'required maxlength="80"')}
-    <label>Program<select class="inp" name="program" required></select></label>
-    <div id="rtarguments" class="rtwide rtarguments"></div><p id="rtprogramerror" class="rtwide rtfail" role="status"></p>
-    ${input('when','Schedule',row.when || '17 4 * * *','required')}${input('tz','Timezone',row.tz || 'UTC','required')}
-    <div id="rtpreview" class="rtwide rtmuted" aria-live="polite">Checking next scheduled times…</div>
-    <label id="rttarget" ${row.scope !== 'global' ? 'hidden' : ''}>Run in<select class="inp" name="target"><option value="each-project" ${row.target !== 'root' ? 'selected' : ''}>Each project</option><option value="root" ${row.target === 'root' ? 'selected' : ''}>Global</option></select></label>
-    ${input('timeout','Timeout (seconds)',row.timeout || 900,'type="number" min="60" max="7200" required')}
-    <label class="rtwide">Why<textarea class="inp" name="why" required>${esc(row.why || '')}</textarea></label></div><p id="rterror" class="rtfail" role="alert"></p></form>`;
-}
-function rtOpenForm(row = null) {
-  const draft = {scope:row && row.scope || (rtGlobal() ? 'global' : 'project'),project:rtContextProject(),key:rtContextKey()};
-  const save = async (close, el) => {
-    const form = el.querySelector('#rtform'); if (!form.reportValidity()) return;
-    const data = new FormData(form);
-    if (rtContextKey() !== draft.key) { form.querySelector('#rterror').textContent = 'The review context changed. Reopen this form.'; return; }
-    let argumentsValue;
-    try { argumentsValue = rtReadArguments(form); } catch (error) { form.querySelector('#rterror').textContent = error.message; return; }
-    const program = (rtData.programs || []).find(p => p.id === data.get('program'));
-    if (!program || program.unavailable_reason) { form.querySelector('#rterror').textContent = program && program.unavailable_reason || 'Select an available program.'; return; }
-    const definition = {name:data.get('name'),program:program.id,arguments:argumentsValue,schedule:data.get('when'),timezone:data.get('tz'),
-      timeout_seconds:Number(data.get('timeout')),why:data.get('why'),status:row && row.status || 'active',
-      target:draft.scope === 'global' ? data.get('target') : 'project'};
-    const payload = {op:row ? 'set' : 'add',definition,
-      ...(row ? {id:row.id,expected_revision:row.revision} : {})};
-    const button = el.querySelector('.mfoot .primary'); button.disabled = true;
-    try {
-      const result = await post(rtEndpoint(draft.scope === 'global',draft.project),payload);
-      rtResult(result);
-      close(); rtNotify('Routine saved',{scope:draft.scope},false,draft.project);
-      if (draft.key === rtContextKey()) { rtGeneration++; rtRefresh(); }
-    } catch (error) {
-      form.querySelector('#rterror').textContent = error.message || 'Could not save routine. Please try again.';
-    } finally { button.disabled = false; }
-  };
-  rtDialog = modal({title:row ? 'Edit routine' : 'New routine',width:640,body:rtFormHTML(row || {scope:draft.scope}),actions:[{label:'Cancel',onClick:close=>close()},{label:'Save routine',primary:true,onClick:save}],onOpen:el=>{
-    const form = el.querySelector('#rtform');
-    const preview = () => rtPreview(form,draft.scope === 'global',draft.project);
-    const programs = () => rtProgramChoices(form, draft.scope, row);
-    programs();
-    form.elements.program.onchange = () => rtArgumentFields(form, {});
-    form.elements.target.onchange = programs;
-    for (const name of ['when','tz']) form.elements[name].oninput = () => { clearTimeout(rtPreviewTimer); rtPreviewTimer = setTimeout(preview,300); };
-    form.querySelectorAll('[data-scope]').forEach(button=>button.onclick=()=>{
-      draft.scope=button.dataset.scope;form.querySelectorAll('[data-scope]').forEach(b=>b.classList.toggle('on',b===button));form.querySelector('#rttarget').hidden=draft.scope!=='global';programs();preview();
-    });
-    form.onsubmit = e => { e.preventDefault(); el.querySelector('.mfoot .primary').click(); };
-    preview();
-  }});
-}
-async function rtPreview(form, global, project) {
-  const generation = ++rtPreviewGeneration;
-  const q = new URLSearchParams({when:form.elements.when.value,tz:form.elements.tz.value});
-  try {
-    const result = await api(rtEndpoint(global,project) + '/next?' + q);
-    if (generation !== rtPreviewGeneration || !form.isConnected || project !== rtContextProject()) return;
-    form.querySelector('#rtpreview').textContent = result.error || (result.next || []).map(x=>x.local).join(' · ');
-  } catch (error) { if (form.isConnected) form.querySelector('#rtpreview').textContent = error.message; }
-}
-
-function rtProgramChoices(form, scope, row) {
-  const target = scope === 'global' && form.elements.target.value === 'root' ? 'global' : 'project';
-  const selected = form.elements.program.value || row && row.program;
-  const programs = (rtData.programs || []).filter(p => (p.scope_kinds || []).includes(target));
-  form.elements.program.innerHTML = '<option value="">Select a program</option>' + programs.map(p=>`<option value="${esc(p.id)}" ${p.id === selected ? 'selected' : ''}>${esc(p.id)}${p.unavailable_reason ? ' (unavailable)' : ''}</option>`).join('');
-  rtArgumentFields(form, row && form.elements.program.value === row.program ? row.arguments || {} : {});
-}
-function rtArgumentFields(form, values) {
-  const program = (rtData.programs || []).find(p => p.id === form.elements.program.value);
-  const schema = program && program.input_schema || {};
-  form.querySelector('#rtprogramerror').textContent = program && program.unavailable_reason || '';
-  form.querySelector('#rtarguments').innerHTML = Object.entries(schema.properties || {}).map(([key, field]) => {
-    const required = (schema.required || []).includes(key), value = values[key] ?? field.default ?? '';
-    const type = Array.isArray(field.type) ? field.type.find(t => t !== 'null') : field.type;
-    const attrs = `data-argument="${esc(key)}" data-type="${esc(type || 'json')}" ${required && type !== 'boolean' ? 'required' : ''}`;
-    const label = esc(field.title || key.replace(/_/g, ' '));
-    if (type === 'boolean') return `<label class="rtcheck"><input type="checkbox" ${attrs} ${value === true ? 'checked' : ''}>${label}</label>`;
-    if (field.enum) return `<label>${label}<select class="inp" ${attrs}>${required ? '' : '<option value=""></option>'}${field.enum.map(v=>`<option value="${esc(v)}" ${String(v) === String(value) ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>`;
-    if (['integer','number','string'].includes(type)) return `<label>${label}<input class="inp" ${attrs} type="${type === 'string' ? 'text' : 'number'}" value="${esc(value)}" ${type === 'integer' ? 'step="1"' : type === 'number' ? 'step="any"' : ''} ${field.minimum != null ? `min="${Number(field.minimum)}"` : ''} ${field.maximum != null ? `max="${Number(field.maximum)}"` : ''} ${field.maxLength ? `maxlength="${Number(field.maxLength)}"` : ''}></label>`;
-    return `<label class="rtwide">${label}<textarea class="inp" ${attrs} spellcheck="false">${esc(value === '' ? '' : JSON.stringify(value, null, 2))}</textarea></label>`;
-  }).join('');
-}
-function rtReadArguments(form) {
-  const result = {};
-  form.querySelectorAll('[data-argument]').forEach(input => {
-    const key = input.dataset.argument, type = input.dataset.type;
-    if (type === 'boolean') { result[key] = input.checked; return; }
-    if (input.value === '' && !input.required) return;
-    if (type === 'integer' || type === 'number') { result[key] = Number(input.value); return; }
-    if (type === 'string') { result[key] = input.value; return; }
-    try { result[key] = JSON.parse(input.value); } catch (_) { throw new Error(`${key.replace(/_/g, ' ')} must be valid JSON.`); }
-  });
-  return result;
 }
 function rtFailureToasts(rows) {
   let prior;

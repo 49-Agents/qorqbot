@@ -115,7 +115,7 @@ class HeldPolicy(Policy):
 
     def resolve(self, ctx, descriptor, targets, uow):
         if descriptor.name in (text.START_TOOL, text.SETUP_TOOL):
-            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "global-worker"
+            role = "ordubashy" if ctx.principal_id == self.runtime.coordinator.principal_id else "session"
             mode = resolve_operation_policy(descriptor.name, {}, {}, self.runtime.application.registry, role_id=role, scope="global").mode
             return PolicyDecision(mode, "test", {"global_capability": descriptor.global_capability})
         return super().resolve(ctx, descriptor, targets, uow)

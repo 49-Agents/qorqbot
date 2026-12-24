@@ -33,9 +33,9 @@ def worker_claim(context):
     """Server-authenticated executor identity; swapping executor/session is not reapproval."""
     return dict(principal_id=context.principal_id, profile_revision=context.profile_revision,
                 session_registration_id=context.session_registration_id,
-                delegation_binding_id=context.delegation_binding_id,
-                delegation_assignment_id=context.delegation_assignment_id,
-                delegation_generation=context.delegation_generation)
+                # The three delegation keys stay in the stored claim (always null): a grant written before the removal
+                # compares the claim byte for byte, and must still match.
+                delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
 
 
 def manifest_for_plan(plan):
@@ -187,9 +187,9 @@ class TaskTitleAdapter(TransactionalAdapter):
     @staticmethod
     def supports_context(context):
         # The trusted Signoff worker acts as the same currently authorized
-        # global agent, not as a reattached terminal or delegated session.
+        # global agent, not as a reattached terminal.
         return (context.principal_kind == 'agent' and context.project_id is None
-                and context.delegation_assignment_id is None and context.job_id is None
+                and context.job_id is None
                 and context.initiated_by_principal_id is None)
 
     @staticmethod
@@ -237,11 +237,11 @@ class AuthorityGate:
     def governed(self, context, uow):
         if context.principal_kind == 'human' or self.rollout(uow) is None:
             return False
-        governed = context.principal_kind == 'system' or context.delegation_assignment_id is not None
+        governed = context.principal_kind == 'system'
         if context.principal_kind == 'agent':
             profile = global_profile(uow.connection, context.principal_id)
             role = ((profile or {}).get('profile', {}).get('role') or {}).get('id')
-            governed = governed or role in ('ordubashy', 'global-worker')
+            governed = governed or role in ('ordubashy', 'session')
         return bool(governed)
 
     def guard_job(self, uow):

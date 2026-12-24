@@ -14,8 +14,8 @@ session holds. This table is the one place that says which old name is which too
 Only these names are in the table. Nothing else was renamed: the program ``gmail.account_mutation``, the capability
 ``manage_gmail`` and the mail kind ``gmail`` keep their names.
 
-``REMOVED`` is the other kind of retired name: the tools of extensions that are no longer part of the application (the
-Cloudflare helper, the Content sessions and the durable delegation tools). Such a tool has no new name; an agent profile saved before the removal may
+``REMOVED`` is the other kind of retired name: tools no longer part of the application, including the Cloudflare helper,
+Content sessions, durable delegation tools, old schedule tools and ``agents_create``. Such a tool has no new name; an agent profile saved before the removal may
 still hold a per-tool setting for it, and ``without_removed`` reads the profile without that setting."""
 
 from __future__ import annotations
@@ -44,7 +44,29 @@ _DELEGATION = ("delegated_assignments_create", "delegated_assignment_get", "dele
                "delegated_assignments_control", "delegated_assignments_revise", "delegated_assignment_checkpoint",
                "delegated_assignment_events_claim", "delegated_assignment_event_settle")
 
-REMOVED = frozenset({*_CLOUDFLARE, *_CONTENT, *_DELEGATION})
+# These schedule tools took worker arguments and returned workflow schedules; the session tools have different contracts.
+_WORKFLOW_SCHEDULES = ("workflow_schedule_set", "workflow_schedule_pause", "workflow_schedule_remove",
+                       "workflow_schedules_list", "schedules_workflow_set")
+
+# Broadcast tools used a different contract from the unified message schedules.
+_BROADCASTS = ("broadcasts_create", "broadcasts_update", "broadcasts_pause", "broadcasts_resume", "broadcasts_cancel",
+               "broadcasts_send_now", "broadcasts_list", "broadcasts_get", "broadcast_recipients")
+_TERMINAL_CONTROL = ("agent_terminal_status", "agent_terminal_start", "agent_terminal_restart", "agent_terminal_kill",
+                     "agent_terminal_ping", "agent_terminal_execute_command", "terminal_command_issue")
+
+# Reminder tools: reminders are message schedules (schedules_message_set with shape "reminder").
+_REMINDERS = ("reminders_create", "reminders_get", "reminders_list", "reminders_update", "reminders_snooze",
+              "reminders_dismiss", "reminders_cancel", "owner_reminder", "owner_reminders_list")
+
+# Routine tools: routines are script schedules (``schedules_script_set``, ``schedules_pause``, ``schedules_remove``, ``schedules_run_now``,
+# ``schedules_script_stop``, ``schedules_script_costs``, ``schedules_list``/``schedules_get``/``schedules_history``, ``schedules_preview``).
+# The shapes changed, so these are removed, not renamed: no old-name wrapper.
+_ROUTINES = ("routines_list", "routines_get", "routines_preview", "routines_runs", "routines_costs", "routines_create",
+             "routines_update", "routines_delete", "routines_pause", "routines_resume", "routines_run", "routines_stop")
+_TASK_PLANS = ("tasks_delegate", "tasks_step_done", "tasks_step_add", "tasks_step_skip", "tasks_step_confirm")
+
+REMOVED = frozenset({*_CLOUDFLARE, *_CONTENT, *_DELEGATION, *_WORKFLOW_SCHEDULES, *_TERMINAL_CONTROL, *_BROADCASTS, *_REMINDERS, *_ROUTINES,
+                     *_TASK_PLANS, "viewbox_place", "agents_create"})
 _LOGGER = logging.getLogger(__name__)
 _LOGGED: set[str] = set()
 _LOGGED_LOCK = threading.Lock()

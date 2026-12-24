@@ -2,8 +2,7 @@
 
 A membership belongs to its Table's scope while the Task keeps its source scope, so every read switches to the Task's
 scope and asks the installed policy whether the caller may currently use ``tasks_get`` there, for that exact Task: a
-delegated worker's assignment names the Task records it may read, and the same selector a direct ``tasks_get`` carries is
-checked here, so one permitted Task never opens another. Linking, pinning or membership grants nothing: an unavailable Task
+installed policy may allow one Task and not another, and that is checked here, so one permitted Task never opens another. Linking, pinning or membership grants nothing: an unavailable Task
 is reported without identity, labels, values or counts, and the answer is recomputed on every read.
 """
 
@@ -60,12 +59,10 @@ class RecordAccess:
     def authorize(self, ctx, project_id, task_id, uow):
         """The caller's Task-scoped context, or the error that makes this exact Task unavailable to them.
 
-        A delegated call is authorized with the selector a direct ``tasks_get`` of the Task would carry, so the assignment's
-        record boundary applies to the Task itself and not only to its scope."""
+        The Task's own scope is asked, as a direct ``tasks_get`` of it would be."""
         scoped, args, namespace = self.scoped(ctx, project_id, uow)
         application = self.crm.application
-        decision = application.authorize(scoped, application.registry.get("tasks_get"), (), uow, namespace=namespace,
-                                         arguments={"task_id": task_id, **args} if scoped.delegation_assignment_id is not None else None)
+        decision = application.authorize(scoped, application.registry.get("tasks_get"), (), uow, namespace=namespace)
         if decision.mode != "allow":
             raise DomainError("policy_denied", "Reading Tasks in this scope is not permitted")
         return scoped, args, namespace
@@ -98,16 +95,14 @@ class RecordAccess:
     def source_readable(self, ctx, project_id, table_id, uow, cache: ScopeCache):
         """Whether the caller may read this Table's discussion now: the Table and its thread, each for this exact Table.
 
-        Both are authorized in the Table's own scope with the ``table_id`` selector a direct call carries, so a delegated
-        assignment's record boundary applies to the Table too."""
+        Both are authorized in the Table's own scope."""
         key = (project_id, table_id)
         if key not in cache.threads:
             try:
-                scoped, arguments = self.table_scoped(ctx, project_id, uow)
+                scoped, _ = self.table_scoped(ctx, project_id, uow)
                 application = self.crm.application
-                selector = {**arguments, "table_id": table_id} if scoped.delegation_assignment_id is not None else None
-                allowed = all(application.authorize(scoped, application.registry.get(name), (), uow, namespace=namespace_of(project_id),
-                                                    arguments=selector).mode == "allow" for name in ("tables_get", "tables_thread_get"))
+                allowed = all(application.authorize(scoped, application.registry.get(name), (), uow, namespace=namespace_of(project_id)
+                                                    ).mode == "allow" for name in ("tables_get", "tables_thread_get"))
             except DomainError as error:
                 if error.code not in HIDDEN:
                     raise
