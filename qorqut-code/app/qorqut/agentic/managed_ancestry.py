@@ -11,7 +11,7 @@ from qorqut.private_files import read_private_file
 from qorqut_agentic.store import Store, _verify_layout
 from qorqut_system import private_files
 from qorqut_agentic.changes import package_ids_of
-from . import managed_binding, managed_feed, managed_files, managed_git, managed_intent, managed_journal, managed_verified
+from . import managed_binding, managed_feed, managed_files, managed_fold, managed_git, managed_intent, managed_journal, managed_verified
 from . import layout_git
 from .installation import MAX_RECORD, _validate_binding
 from .layout_activation import _validate_completed_record
@@ -239,6 +239,8 @@ def _verify_chain(paths, record, raw, evidence, layout_intents, layout_verified,
                 or meta.get('instance_id') != initial.get('instance_id') or not meta.get('initialized_at')):
             raise _conflict('Managed runtime identity differs')
     cumulative = len(raw)
+    fold = managed_fold.load(paths)
+    reached = False
     # Offline and read-only callers prove everything afresh and leave no cache behind.
     known = None if offline_read_only else managed_verified.load(paths)
     if known is not None and 'managed_upgrade' in record:
@@ -264,6 +266,16 @@ def _verify_chain(paths, record, raw, evidence, layout_intents, layout_verified,
         if not isinstance(pd, str) or not re.fullmatch(r'[0-9a-f]{64}', pd):
             raise _conflict('Malformed managed ancestry plan digest')
         if pd in used:
+            raise _conflict('Duplicate managed ancestry node')
+        if fold is not None and current_hash == fold['tip_sha256']:
+            # Everything older is folded: only its recorded facts and current-state checks remain (managed_fold).
+            raw, record, counted = managed_fold.check(paths, fold, record, initial, offline_read_only=offline_read_only)
+            cumulative += counted
+            if cumulative > MAX_INTENT_BYTES:
+                raise _conflict('Managed ancestry exceeds cumulative evidence bound')
+            partial, reached = False, True
+            break
+        if fold is not None and any(node['plan_digest'] == pd for node in fold['nodes']):
             raise _conflict('Duplicate managed ancestry node')
         metadata = record['managed_upgrade']
         pair = evidence.get(pd, {})
@@ -317,6 +329,8 @@ def _verify_chain(paths, record, raw, evidence, layout_intents, layout_verified,
                     managed_verified.remember(paths, key, fact)
         used.add(pd)
         raw, checked_hash = prior_raw, metadata['prior_binding_sha256']
+    if fold is not None and not reached:
+        raise _conflict('Managed ancestry fold is not in the binding ancestry')
     if partial:
         record = json.loads(raw, object_pairs_hook=_unique)
     if set(evidence) != used:

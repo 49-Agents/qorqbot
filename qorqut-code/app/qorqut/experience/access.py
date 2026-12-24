@@ -23,6 +23,11 @@ def applier(app, ctx, uow):
     return ctx
 
 
+def is_applier(uow, ctx):
+    """Whether ``ctx`` is the active Learning Applier; unlike ``applier`` it refuses nobody."""
+    return ctx.principal_kind == 'agent' and ctx.principal_id == active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)
+
+
 def filer(app, ctx, uow):
     """Any agent, at Global. Whoever does the work may file a point about how agents work for the Learning Applier's
     review; the owner does not file here, since everything the owner writes reaches the extraction by itself."""

@@ -87,14 +87,16 @@ class OwnerInputDeferred(Exception):
         self.reason = reason
 
 
-def start_flags(paths, agent_id) -> str:
-    """The agent's stored model and effort as the words a typed Claude Code start command ends with (leading space), else ''.
+def start_flags(paths, profile) -> str:
+    """The agent's model and effort as the words a typed Claude Code start command ends with (leading space), else ''.
 
     The same flags and checks the managed Claude driver gets (``clients.launch_arguments``, ``models.fits``): a stored model of the
-    other client's family is not passed, an effort Claude does not take is dropped, and each word is quoted for the shell."""
-    chosen = options.read(paths, agent_id)
+    other client's family is not passed, an effort Claude does not take is dropped, what the owner has not stored starts at the
+    default of the agent's role (``clients.role_launch_choice``), and each word is quoted for the shell."""
+    chosen = options.read(paths, profile['agent_id'])
     model = chosen.model if models.fits(clients.CLAUDE, chosen.model) else None
-    return ''.join(' ' + shlex.quote(word) for word in clients.launch_arguments(clients.CLAUDE, model, chosen.effort))
+    model, effort = clients.role_launch_choice(clients.CLAUDE, options.profile_role(profile), model, chosen.effort)
+    return ''.join(' ' + shlex.quote(word) for word in clients.launch_arguments(clients.CLAUDE, model, effort))
 
 
 class AgentTerminalBackend:
@@ -487,8 +489,8 @@ class AgentTerminalBackend:
             return 'Startup command submitted; readiness/work is not confirmed', False
         client = launcher
         name = CLIENT_NAMES[client]
-        # The stored model and effort ride on the command, as they do for a managed session.
-        broker.submit_input(session, client + start_flags(self.runtime.paths, row['agent_id']))
+        # The model and effort ride on the command, as they do for a managed session.
+        broker.submit_input(session, client + start_flags(self.runtime.paths, row))
         self.wait_ready(row, client)
         broker.submit_input(session, clients.TAKE_UP_WORK)
         self.sleep(.2)

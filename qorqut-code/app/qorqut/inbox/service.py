@@ -87,6 +87,10 @@ class HostInbox:
             installation = uow.repository('installation').get('service')
             return bool(installation and installation['management_coordinator_id'] == ctx.principal_id
                         and uow.connection.execute('SELECT 1 FROM context_inputs WHERE id=?', (row['source_id'],)).fetchone())
+        if row['source_type'] == 'workflow_runs':
+            # A workflow run's notice is seen by the agent it was required for (the run's agent, or the coordinator).
+            from qorqut.workflow_runs.inbox import visible
+            return visible(ctx, row, uow)
         if row['source_type'] == 'reminders':
             # The notice follows its occurrence: only the recipient, only while the occurrence is current and its link is
             # readable by that recipient now. Manager read rights never make another recipient's reminder visible, and

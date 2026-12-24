@@ -127,6 +127,15 @@ private registration and adds `Stop` and `SessionEnd` command hooks only when
 enabled. Changing the flag back to false takes effect when the agent is prepared
 again; old copies are not deleted. Every prepared agent ignores `sessions/` in Git.
 
+Thinking summaries are **on by default for every managed Claude Code agent**: the session is started with
+`--thinking-display summarized`, which makes the API return a short summary of each thinking block, and the session file the
+Trace reads then holds its text. Without it the models Qorqbot runs return the block empty. The service
+`QORQUT_SHOW_THINKING_SUMMARIES` setting accepts `true` or `false`; any other value stops the service at start. With `false` the
+client is started without the argument. A change takes effect when an agent's session next starts. Checked on Claude Code 2.1.329
+with claude-sonnet-5-5, one run each, started the way the managed runtime starts it: `showThinkingSummaries` in the launch
+settings gave an empty thinking block; `--thinking-display summarized` gave text (462 characters). Agents run in Terminals mode
+are not started with the argument.
+
 `bootstrap.transcript_snapshot` checks the registration opt-in before inspecting
 the supplied transcript path. It requires the exact prepared cwd, matching safe
 session ID/filename and own-session Claude message records. It takes one bounded

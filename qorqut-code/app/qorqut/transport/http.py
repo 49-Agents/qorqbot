@@ -850,6 +850,12 @@ class HTTPAPI:
                     # proposal is approved or rejected through its Signoff, never here.
                     "experience_run_get", "experience_run_request", "experience_clusters_list", "experience_cluster_get",
                     "agentic_delta_proposals_list", "agentic_delta_proposal_get",
+                    # Workflow runs as the owner sees and asks for them: the runs, the schedules, and the writes that ask for or
+                    # cancel a run, work its steps (the owner is the lead) and keep a schedule. The agent's own tool
+                    # (workflow_run_finish) is never here.
+                    "workflow_run_request", "workflow_run_get", "workflow_runs_list", "workflow_run_cancel",
+                    "workflow_step_done", "workflow_step_confirm", "workflow_step_skip", "workflow_run_supply",
+                    "workflow_schedule_set", "workflow_schedule_pause", "workflow_schedule_remove", "workflow_schedules_list",
                     # The installed extensions: the owner's list, and switching one on or off for an agent.
                     "extensions_list", "extensions_switch"} and request.method == "POST":
                 context, _ = self.context(actor)

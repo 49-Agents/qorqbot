@@ -773,12 +773,16 @@ class ManagedRuntime:
         own_compaction = self._own_compaction(agent_id)
         args += table.own_compaction_arguments(client, own_compaction)
         args += table.settings_arguments(client, workspace)
+        args += table.thinking_arguments(client)
         chosen = launch_options.read(self.paths, agent_id)
         # A stored model of the other client's family (left by an earlier client change, or written by the cutover tool) would make
-        # the client refuse to start: it is not passed, the client's own default applies, and the stored value is left for the owner.
+        # the client refuse to start: it is not passed, the default of the agent's role (else the client's own) applies, and the stored
+        # value is left for the owner. What the owner has not chosen starts at the default of the agent's role (none for Codex and
+        # for other roles).
         model = chosen.model if models.fits(client, chosen.model) else None
+        model, effort = table.role_launch_choice(client, launch_options.profile_role(profile), model, chosen.effort)
         args += table.allowed_tool_arguments(client, workspace)
-        args += table.launch_arguments(client, model, chosen.effort, workspace)
+        args += table.launch_arguments(client, model, effort, workspace)
         # The client is started with the owner's search PATH as well as the session's: a client that is a script
         # (``#!/usr/bin/env node``, an npm install) finds its interpreter where the owner's terminal does, not only where this
         # service does. The programs a self-contained installation ships come first, then the folders the session names.
@@ -787,7 +791,7 @@ class ManagedRuntime:
         spec = {"agent_id": agent_id, "folder": workspace, "executable": found, "args": args, "env": {**env, **extra["env"]},
                 "resume_session_id": resume,
                 "idle_seconds": self._idle, "client": client, "driver": table.driver(client),
-                "permission_mode": table.permission_mode(client, workspace), "model": model, "effort": chosen.effort}
+                "permission_mode": table.permission_mode(client, workspace), "model": model, "effort": effort}
         ready = table.ready_seconds(client)
         if ready is not None:
             spec["ready_seconds"] = ready

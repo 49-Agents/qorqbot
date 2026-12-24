@@ -91,6 +91,10 @@ BUILTIN_CATALOG = (
     # threads stay on their records; a role or saved permission map written before the removal may still name these.
     *(CatalogEntry(name, False, "records", frozenset({"dashboard", "worker"}))
       for name in ("side_chats_create", "side_chats_rename", "side_chats_close")),
+    # Retired the same way: the Learning Applier's report of the owner's conversations and the tool that opened one entry of
+    # it. The Trace (trace_overview, trace_read, trace_open, trace_search) replaces them; a role or saved permission map may
+    # still name the old tools.
+    *(CatalogEntry(name, False, "read", frozenset({"mcp"})) for name in ("experience_conversations", "experience_message_get")),
     CatalogEntry("thread_pins_list", False, "read", frozenset({"mcp"})),
     CatalogEntry("thread_pins_set", False, "records", frozenset({"mcp"})),
     CatalogEntry("focus_get", False, "read", frozenset({"dashboard"})),

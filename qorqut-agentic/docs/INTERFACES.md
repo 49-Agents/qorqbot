@@ -239,7 +239,13 @@ Tool tests execute only on an explicit call.
 
 Workflow mutators/get return `{run: ...}`; mutators also return `operation_id`.
 The run view includes run/workflow IDs and revision, state, arguments, steps,
-ready steps, argument requests and events. `list` returns `{runs,total}`.
+ready steps, argument requests and events. It also returns the workflow's `run`
+block (`{session, add?, add_ref?}`, session `current` by default), `output_schema`
+and `output_description` (each `null` when the workflow has none) and the recorded
+`output` and `output_summary` (`null` and `""` until recorded). Each step returns `check`, `notify`, `context` as declared, `hooks` and
+its recorded `data` (`[{kind, data, at, actor}]`); each ready step also returns its
+resolved `context`. Steps of a saved workflow and of a plan carry the same fields;
+see [workflows](WORKFLOWS.md). `list` returns `{runs,total}`.
 Arguments map names to `{value,source,note?,confirmed?}`. `derive` needs a note;
 `confirm_default` requires explicit `confirmed:true`. Definitions/instructions
 are frozen for each run. Same operation ID and request replay the stored result;

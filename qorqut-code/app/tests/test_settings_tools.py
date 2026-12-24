@@ -186,6 +186,26 @@ class SettingsToolsTests(unittest.TestCase):
         self.assertEqual((read["about"]["version"], read["about"]["account"]), ("1.6.0", {"signed_in": True}))
         self.assertIn("environment_set", read["environment"])
 
+    def test_the_agent_rows_carry_the_default_that_applies_when_nothing_is_stored(self):
+        from contextlib import contextmanager
+        import json
+        from qorqut.managed_runtime import options
+
+        @contextmanager
+        def read():
+            yield SimpleNamespace()
+        roles = {"a1": "ordubashy", "a2": "global-worker", "a3": "dev"}
+        self.runtime.native_chat = SimpleNamespace(
+            database=SimpleNamespace(read=read), managed=None,
+            _target=lambda uow, principal, agent: {"agent_id": agent, "profile_json": json.dumps({"runtime": "claude-code", "role": {"id": roles[agent]}})})
+        options.write(self.runtime.paths, "a2", effort="low")
+        with patch.object(SettingsTools, "_roster", return_value=[("a1", "Ordubashy"), ("a2", "Worker"), ("a3", "Dev")]), \
+                patch("qorqut.managed_runtime.options.clients_ready", return_value={"claude": {"ready": True}, "codex": {"ready": False}}), \
+                patch("qorqut.owner_settings.agent_clients_view", return_value={}):
+            rows = invoke(self.runtime, "settings_get", ctx=self.runtime.coordinator)["agents"]["agents"]
+        self.assertEqual([(row["name"], row["model"], row["effort"], row["default_model"], row["default_effort"]) for row in rows],
+                         [("Ordubashy", None, None, "opus", "medium"), ("Worker", None, "low", "sonnet", "high"), ("Dev", None, None, None, None)])
+
     def test_values_are_checked_before_anything_runs(self):
         self.assertEqual(set(SHAPES), set(SETTINGS))
         for setting, value in (("testing_mode", {"enabled": "yes"}), ("testing_mode", {}), ("appearance", {}),

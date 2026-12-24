@@ -1,6 +1,6 @@
 # Project creation
 
-`project_create` creates one local project, with an empty `code` folder, at the owner's request. A project is a named
+`project_create` creates one local project, with an empty `code` folder, when Ordubashy decides the work needs one; the owner's approval is not needed. A project is a named
 container for work: Tasks, documents, tables, assets, routines and its own Settings. Creating one
 does not set anything else up.
 

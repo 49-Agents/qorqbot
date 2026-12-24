@@ -5,12 +5,20 @@ transactions serialize progress; verifier execution takes place outside them.
 The host remains responsible for authorization and human confirmation.
 
 A plan run has no catalog entry: the host hands over an ordered list of step
-instructions (``start_plan``). Its steps run one after another, a step may be
-added while it runs (``add_step``) and a step may be skipped with a recorded
-reason (``skip_step``). A skipped step counts as finished for the order of the
-steps and for the end of the run. A plan step may carry host-defined metadata,
-which is stored and returned but never read here, and it may be handed in for
-review (``submit_step``) and then confirmed or sent back (``review_step``).
+instructions (``start_plan``). Its steps run one after another and a step may be
+added while it runs (``add_step``). A step of any run may be skipped with a
+recorded reason (``skip_step``); a skipped step counts as finished for the order
+of the steps and for the end of the run. A plan step may carry host-defined
+metadata, which is stored and returned but never read here. A step of any run may
+be handed in for review (``submit_step``) and then confirmed or sent back
+(``review_step``).
+
+One step model serves saved workflows and plans: a step may carry ``check``,
+``notify``, ``context`` and ``hooks`` besides its text. The engine freezes what they
+name when the run starts and returns them in the run view; the host acts on them.
+It records what it is told about a step (``record_step_data``), runs a package
+tool for a step's context or hook (``run_step_tool``) and records the run's
+result (``set_output``).
 """
 from __future__ import annotations
 
@@ -24,7 +32,8 @@ from .errors import (AgenticError, InvalidRequestError, NotFoundError,
                      OperationConflictError, StateConflictError, UnavailableError,
                      ValidationFailedError, VerificationBlockedError)
 from .files import DiskSource
-from .schemas import validate_instance
+from .schemas import STEP_FIELD_SCHEMAS, TEXT_REF_KINDS, schema_issues, validate_instance
+from .steps import TOOL, ancestors, frozen_ref_uses, step_issues, tool_check, workflow_ref_uses
 from .tools import Tools
 from .util import check_operation_id, dumps, is_ref, json_digest, loads, new_id, sha256_hex
 
@@ -39,6 +48,12 @@ PLAN_TEXT_LIMIT = 4000
 PLAN_META_LIMIT = 2000
 # ``run_steps.verification`` of a plan step whose submitted work waits for its reviewer.
 AWAITING_REVIEW = "awaiting_review"
+# What a host may record against a step, how much of it, and the runs that take it.
+STEP_DATA_KINDS = ("context", "hook")
+STEP_DATA_LIMIT = 64000
+STEP_DATA_RUN_STATES = ("running", "completed")
+# The longest summary that goes with a run's output.
+OUTPUT_SUMMARY_LIMIT = 4000
 
 
 class Workflows:
@@ -61,19 +76,62 @@ class Workflows:
             if not available:
                 raise UnavailableError(f"workflow {ref} is unavailable", details={"diagnostics": diagnostics})
             definition = loads(dumps(entry.definition))
-            for step in definition["steps"]:
-                if "instruction_ref" in step:
-                    instruction = catalog.get(step["instruction_ref"])
-                    data = catalog.source.read(instruction.root_path)
-                    if data is None or sha256_hex(data) != instruction.revision:
-                        raise StateConflictError("instruction changed while taking workflow snapshot")
-                    step["instructions"] = data.decode("utf-8")
-                    step["instruction_revision"] = instruction.revision
-                if "verifier" in step:
-                    tool = self.tools.locate(catalog, step["verifier"], selection)
-                    step["verifier_revision"] = tool.revision
-                    step["verifier_code_revision"] = tool.code_revision
+            self._freeze(catalog, selection, definition)
             return entry.revision, definition
+
+    def _locate_text(self, catalog, ref, selection):
+        """The catalog entry a text reference names, which must exist, be a text kind and be available."""
+        entry = catalog.get(ref)
+        if entry is None:
+            raise NotFoundError(f"no valid catalog entry {ref!r}", details={"ref": ref})
+        if entry.kind not in TEXT_REF_KINDS:
+            raise InvalidRequestError(f"{ref} is a {entry.kind}, not a text entry", details={"ref": ref})
+        available, diagnostics = catalog.availability(entry, selection)
+        if not available:
+            raise UnavailableError(f"{ref} is unavailable: {'; '.join(diagnostics)}",
+                                   details={"ref": ref, "diagnostics": diagnostics})
+        return entry
+
+    def _read_text(self, catalog, entry):
+        data = catalog.source.read(entry.root_path)
+        if data is None or sha256_hex(data) != entry.revision:
+            raise StateConflictError("instruction changed while taking workflow snapshot")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InvalidRequestError(f"{entry.ref} is not text", details={"ref": entry.ref}) from exc
+
+    def _freeze(self, catalog, selection, snapshot):
+        """Freeze, in ``snapshot``, what its steps and its run name.
+
+        A step's instruction text and tool check are frozen on the step itself. The texts its context, hooks and run
+        refer to are frozen under ``texts`` with their revisions, and the tools its context and hooks call are pinned
+        under ``tools`` with their definition and code revisions. A tool check is kept in both of its spellings
+        (``verifier`` and ``check``), so a step reads the same whichever way it was written.
+        """
+        texts, tools = snapshot.setdefault("texts", {}), snapshot.setdefault("tools", {})
+        for step in snapshot["steps"]:
+            if "instruction_ref" in step:
+                step["instructions"] = self._read_text(catalog, catalog.get(step["instruction_ref"]))
+                step["instruction_revision"] = catalog.get(step["instruction_ref"]).revision
+            tool = tool_check(step)
+            if tool is not None:
+                pinned = self.tools.locate(catalog, tool, selection)
+                step["verifier"] = tool
+                step["check"] = {"kind": "tool", "tool": tool}
+                step["verifier_revision"] = pinned.revision
+                step["verifier_code_revision"] = pinned.code_revision
+        for ref, expected, _ in frozen_ref_uses(snapshot):
+            if expected == TOOL:
+                if ref not in tools:
+                    pinned = self.tools.locate(catalog, ref, selection)
+                    tools[ref] = {"revision": pinned.revision, "code_revision": pinned.code_revision}
+            elif ref not in texts:
+                entry = self._locate_text(catalog, ref, selection)
+                texts[ref] = {"revision": entry.revision, "text": self._read_text(catalog, entry)}
+        for key in ("texts", "tools"):
+            if not snapshot[key]:
+                del snapshot[key]
 
     @staticmethod
     def _run(conn, run_id):
@@ -136,6 +194,16 @@ class Workflows:
         values = {name: item["value"] for name, item in arguments.items()}
         states = {step["step_id"]: dict(step) for step in
                   conn.execute("SELECT * FROM run_steps WHERE run_id = ?", (run_id,))}
+        events = [{"ordinal": event["ordinal"], "at": event["at"], "type": event["type"],
+                   "actor": loads(event["actor"]), "payload": loads(event["payload"])}
+                  for event in conn.execute("SELECT * FROM run_events WHERE run_id = ? ORDER BY ordinal", (run_id,))]
+        records: dict[str, list] = {}
+        for event in events:
+            if event["type"] == "step_data":
+                payload = event["payload"]
+                records.setdefault(payload["step_id"], []).append(
+                    {"kind": payload["kind"], "data": payload["data"], "at": event["at"], "actor": event["actor"]})
+        texts = snapshot.get("texts", {})
         # ask_before_start always gates the whole run, even if its field names a step.
         missing_global = [arg for arg in snapshot.get("arguments", []) if arg["name"] not in arguments
                           and ("step" not in arg or arg["acquisition"] == "ask_before_start")]
@@ -171,6 +239,15 @@ class Workflows:
                 step["added"] = True
             if snapshot.get("plan") is True and "meta" in definition:
                 step["meta"] = definition["meta"]
+            # A run started before steps could say ``check`` has only its ``verifier``, which is a tool check.
+            step["check"] = definition.get("check") or (
+                {"kind": "tool", "tool": definition["verifier"]} if "verifier" in definition else None)
+            step["notify"] = definition.get("notify")
+            step["context"] = definition.get("context", [])
+            step["hooks"] = {event: [{**action, "text": texts[action["text_ref"]]["text"]} if "text_ref" in action
+                                  else dict(action) for action in actions]
+                          for event, actions in (definition.get("hooks") or {}).items()}
+            step["data"] = records.get(step["id"], [])
             step["attempts"] = []
             for attempt in conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND step_id = ? ORDER BY attempt_id",
                                         (run_id, step["id"])):
@@ -189,19 +266,52 @@ class Workflows:
             if step["ready"]:
                 ready.append({"step_id": step["id"], "instructions": step["instructions"], "arguments": values})
             steps.append(step)
+        # Another step's output is read once every step's fields are decoded: a step may come before what it follows.
+        by_id = {step["id"]: step for step in steps}
+        for item in ready:
+            item["context"] = self._context(snapshot, by_id[item["step_id"]], by_id)
         state = row["control"]
         if state == "running" and missing_global:
             state = "waiting_arguments"
+        block = snapshot.get("run") or {}
+        added = {"add": block["add"]} if "add" in block else (
+            {"add": texts[block["add_ref"]]["text"], "add_ref": block["add_ref"]} if "add_ref" in block else {})
+        recorded = next((event for event in reversed(events) if event["type"] == "output_recorded"), None)
         return {"run_id": row["run_id"], "workflow_ref": row["workflow_ref"],
                 "workflow_revision": row["workflow_revision"], "state": state, "actor": loads(row["actor"]),
                 "selection": loads(row["selection"]),
                 "created_at": row["created_at"], "updated_at": row["updated_at"],
                 "completed_at": row["completed_at"], "cancelled_at": row["cancelled_at"],
+                "run": {"session": block.get("session", "current"), **added},
+                "output_schema": snapshot["output"]["schema"] if "output" in snapshot else None,
+                "output_description": snapshot.get("output", {}).get("description"),
+                "output": recorded["payload"]["output"] if recorded else None,
+                "output_summary": recorded["payload"]["summary"] if recorded else "",
                 "arguments": arguments, "steps": steps, "ready_steps": ready,
                 "argument_requests": requests if state not in {"completed", "cancelled"} else [],
-                "events": [{"ordinal": event["ordinal"], "at": event["at"], "type": event["type"],
-                            "actor": loads(event["actor"]), "payload": loads(event["payload"])}
-                           for event in conn.execute("SELECT * FROM run_events WHERE run_id = ? ORDER BY ordinal", (run_id,))]}
+                "events": events}
+
+    @staticmethod
+    def _context(snapshot, step, by_id):
+        """A ready step's context as it stands: the frozen text, the finished step's note and output, the tool's record."""
+        items = []
+        for index, item in enumerate(step["context"]):
+            if "ref" in item:
+                items.append({"source": "ref", "ref": item["ref"], "text": snapshot["texts"][item["ref"]]["text"]})
+            elif "from_step" in item:
+                source = by_id[item["from_step"]]
+                items.append({"source": "step", "step_id": item["from_step"], "note": source["completion_note"],
+                              "output": source["output"]})
+            else:
+                latest = next((record["data"] for record in reversed(step["data"])
+                               if record["kind"] == "context" and record["data"].get("index") == index), None)
+                entry = {"source": "tool", "tool": item["tool"], "state": "pending"}
+                if latest is not None and "error" in latest:
+                    entry.update(state="failed", error=latest["error"])
+                elif latest is not None:
+                    entry.update(state="recorded", value=latest.get("value"))
+                items.append(entry)
+        return items
 
     def get(self, run_id):
         with self.ctx.store.reader() as conn:
@@ -332,13 +442,36 @@ class Workflows:
                                       details={"field": "meta"})
         return loads(text) or None
 
+    @staticmethod
+    def _plan_fields(item):
+        """The step fields (``check``, ``notify``, ``context``, ``hooks``) among ``item``'s keys, checked as a workflow step's."""
+        fields = {name: item[name] for name in STEP_FIELD_SCHEMAS if name in item}
+        problems = schema_issues(fields, {"type": "object", "properties": STEP_FIELD_SCHEMAS})
+        if problems:
+            raise InvalidRequestError(f"a step's fields are not valid: {problems[0]}",
+                                      details={"field": "steps", "issues": problems})
+        return fields
+
     def _plan_item(self, item):
-        """One entry of ``start_plan``: the instruction text alone, or ``{instructions, meta}``."""
+        """One entry of ``start_plan``: the instruction text alone, or an object with the text, ``meta`` and step fields."""
         if isinstance(item, dict):
-            if "instructions" not in item or set(item) - {"instructions", "meta"}:
-                raise InvalidRequestError("a step is text or {instructions, meta}", details={"field": "steps"})
-            return self._plan_text(item["instructions"], "steps"), self._plan_meta(item.get("meta"))
-        return self._plan_text(item, "steps"), None
+            if "instructions" not in item or set(item) - {"instructions", "meta", *STEP_FIELD_SCHEMAS}:
+                raise InvalidRequestError("a step is text or {instructions, meta, check, notify, context, hooks}",
+                                          details={"field": "steps"})
+            return self._plan_text(item["instructions"], "steps"), self._plan_meta(item.get("meta")), self._plan_fields(item)
+        return self._plan_text(item, "steps"), None, {}
+
+    def _pin_plan(self, snapshot, selection):
+        """Freeze what a plan's steps refer to. A plan may name only entries it can use; anything else is invalid."""
+        if not workflow_ref_uses(snapshot):
+            return
+        with self.ctx.store.lock(exclusive=False):
+            self.ctx.require_no_recovery()
+            catalog = load_catalog(DiskSource(self.ctx.tree))
+            try:
+                self._freeze(catalog, selection, snapshot)
+            except (NotFoundError, UnavailableError) as exc:
+                raise InvalidRequestError(exc.message, details=exc.details) from exc
 
     def plan_template(self, ref, selection=None):
         """A saved workflow as an ordered list of step instructions, for a host that hands it over as a plan.
@@ -365,12 +498,42 @@ class Workflows:
             raise InvalidRequestError(f"{ref} has more than {PLAN_STEP_LIMIT} steps", details={"ref": ref})
         return {"ref": ref, "revision": revision, "steps": texts}
 
-    def start_plan(self, steps, actor, origin, operation_id):
+    def _plan_parts(self, steps):
+        """What a list of plan step items says, checked: their texts, their metadata, their fields and the steps as a
+        plan run stores them (ids ``s1``, ``s2``, ..., each depending on the one before)."""
+        items = [self._plan_item(item) for item in steps]
+        texts, metas, fields = [item[0] for item in items], [item[1] for item in items], [item[2] for item in items]
+        for number, declared in enumerate(fields, 1):
+            problems = step_issues(f"s{number}", declared, {f"s{before}" for before in range(1, number)})
+            if problems:
+                raise InvalidRequestError(problems[0], details={"field": "steps"})
+        definition = [
+            {"id": f"s{number}", "instructions": text, **({"depends_on": [f"s{number - 1}"]} if number > 1 else {}),
+             **({"meta": meta} if meta else {}), **declared}
+            for number, (text, meta, declared) in enumerate(items, 1)]
+        return texts, metas, fields, definition
+
+    def check_plan(self, steps, selection=None):
+        """Check a list of plan step items as ``start_plan`` would, and start nothing.
+
+        The items are validated and the entries they name are looked up in the catalog under ``selection``, with the
+        same rules and the same refusals as ``start_plan``: an item that is not valid, or a reference that is missing,
+        of the wrong kind or outside the selection, is an ``invalid_request``. Nothing is written or frozen. A host
+        uses it to refuse a plan when it is written, rather than when its first step is worked.
+        """
+        if not isinstance(steps, list) or not 1 <= len(steps) <= PLAN_STEP_LIMIT:
+            raise InvalidRequestError(f"a plan holds 1-{PLAN_STEP_LIMIT} steps", details={"field": "steps"})
+        chosen = Selection.from_value(selection)
+        self._pin_plan({"plan": True, "steps": self._plan_parts(steps)[3]}, chosen)
+
+    def start_plan(self, steps, actor, origin, operation_id, selection=None):
         """Start a run from an ordered list of step instructions; each step waits for the one before it.
 
         A step is its instruction text, or ``{"instructions": text, "meta": object}`` to carry host-defined metadata.
-        ``origin`` names what the plan belongs to (the host's record) and is only stored. The operation ID is the
-        host's key for the run: a repeated call with the same steps returns the same run.
+        It may also carry ``check``, ``notify``, ``context`` and ``hooks``, written as in a saved workflow; the entries
+        they name are looked up in the catalog under ``selection`` and frozen, and a plan that names an entry it cannot
+        use is an invalid request. ``origin`` names what the plan belongs to (the host's record) and is only stored.
+        The operation ID is the host's key for the run: a repeated call with the same steps returns the same run.
         """
         actor = normalize_actor(actor)
         check_operation_id(operation_id)
@@ -378,19 +541,19 @@ class Workflows:
             raise InvalidRequestError("origin must be a string of 1-500 characters", details={"field": "origin"})
         if not isinstance(steps, list) or not 1 <= len(steps) <= PLAN_STEP_LIMIT:
             raise InvalidRequestError(f"a plan holds 1-{PLAN_STEP_LIMIT} steps", details={"field": "steps"})
-        items = [self._plan_item(item) for item in steps]
-        texts, metas = [text for text, _ in items], [meta for _, meta in items]
-        definition = {"plan": True, "origin": origin, "steps": [
-            {"id": f"s{number}", "instructions": text, **({"depends_on": [f"s{number - 1}"]} if number > 1 else {}),
-             **({"meta": meta} if meta else {})}
-            for number, (text, meta) in enumerate(items, 1)]}
-        # A plan without metadata keeps the fingerprint and revision it had before steps could carry any.
+        chosen = Selection.from_value(selection)
+        texts, metas, fields, steps_definition = self._plan_parts(steps)
+        definition = {"plan": True, "origin": origin, "steps": steps_definition}
+        # A plan of text and metadata alone keeps the fingerprint and revision it had before steps had fields.
         fingerprint = self._fingerprint("start_plan", actor, origin=origin, steps=texts,
-                                        **({"meta": metas} if any(metas) else {}))
+                                        **({"meta": metas} if any(metas) else {}),
+                                        **({"step_fields": fields} if any(fields) else {}),
+                                        **({"selection": chosen.to_dict()} if selection is not None else {}))
         with self.ctx.store.reader() as conn:
             existing = self._op(conn, "start", operation_id, fingerprint)
             if existing is not None:
                 return loads(existing["result"])
+        self._pin_plan(definition, chosen)
         run_id, now = new_id("run"), self.ctx.now()
         self.ctx.require_no_check_mutation()
         with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
@@ -401,7 +564,7 @@ class Workflows:
             conn.execute("INSERT INTO runs(run_id, workflow_ref, workflow_revision, created_at, updated_at, actor, "
                          "control, selection, snapshot) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?)",
                          (run_id, PLAN_REF, json_digest(definition), now, now, dumps(actor),
-                          dumps(Selection.from_value(None).to_dict()), dumps(definition)))
+                          dumps(chosen.to_dict()), dumps(definition)))
             for step in definition["steps"]:
                 conn.execute("INSERT INTO run_steps(run_id, step_id, state, verification) VALUES (?, ?, 'pending', 'none')",
                              (run_id, step["id"]))
@@ -423,22 +586,39 @@ class Workflows:
     def _plan_snapshot(run):
         snapshot = loads(run["snapshot"])
         if snapshot.get("plan") is not True:
-            raise StateConflictError("only a plan run takes added, skipped, submitted or reviewed steps")
+            raise StateConflictError("only a plan run takes added steps")
         return snapshot
 
-    def add_step(self, run_id, instructions, actor, operation_id, after=None, meta=None):
+    def add_step(self, run_id, instructions, actor, operation_id, after=None, meta=None, *, check=None, notify=None,
+                 context=None, hooks=None, selection=None):
         """Add one step to a running plan, right after ``after`` (default: after the last step).
 
         The step that followed ``after`` now follows the new one, so it must not have started yet. ``meta`` is the
-        step's host-defined metadata, as in ``start_plan``.
+        step's host-defined metadata, and ``check``, ``notify``, ``context`` and ``hooks`` its fields, as in
+        ``start_plan``. What they name is looked up in the catalog under ``selection``, or under the run's own
+        selection when none is given; ``context`` may take a step the new one comes after.
         """
         actor = normalize_actor(actor)
         text = self._plan_text(instructions, "instructions")
         if after is not None and not isinstance(after, str):
             raise InvalidRequestError("after must name a step", details={"field": "after"})
         meta = self._plan_meta(meta)
+        given = {"check": check, "notify": notify, "context": context, "hooks": hooks}
+        fields = self._plan_fields({name: value for name, value in given.items() if value is not None})
+        chosen = Selection.from_value(selection) if selection is not None else None
         fingerprint = self._fingerprint("add_step", actor, run_id=run_id, instructions=text, after=after,
-                                        **({"meta": meta} if meta else {}))
+                                        **({"meta": meta} if meta else {}), **({"step_fields": fields} if fields else {}),
+                                        **({"selection": chosen.to_dict()} if chosen is not None else {}))
+        body = {**({"meta": meta} if meta else {}), **fields}
+        pins = {"steps": [body]}
+        if workflow_ref_uses(pins):
+            with self.ctx.store.reader() as conn:
+                conn.execute("BEGIN")
+                run = self._run(conn, run_id)
+                existing = self._op(conn, run_id, operation_id, fingerprint)
+            if existing is not None:
+                return loads(existing["result"])
+            self._pin_plan(pins, chosen if chosen is not None else Selection.from_value(loads(run["selection"])))
         with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
             self.ctx.guard_overseer_admission(conn, run_id=run_id)
             run = self._run(conn, run_id)
@@ -463,11 +643,17 @@ class Workflows:
                     raise StateConflictError("a step can only be added before work that has not started",
                                              details={"step_id": follower["id"]})
             # Step IDs are never reused: the next number is one more than every step the run has ever held.
-            new = {"id": f"s{len(steps) + 1}", "instructions": text, "depends_on": [anchor], "added": True,
-                   **({"meta": meta} if meta else {})}
+            new = {"id": f"s{len(steps) + 1}", "instructions": text, "depends_on": [anchor], "added": True, **body}
+            graph = {step["id"]: list(step.get("depends_on", [])) for step in steps}
+            problems = step_issues(new["id"], fields, {anchor} | ancestors(graph, anchor))
+            if problems:
+                raise InvalidRequestError(problems[0], details={"field": "context"})
             if follower is not None:
                 follower["depends_on"] = [new["id"]]
             steps.insert(index + 1, new)
+            for key in ("texts", "tools"):
+                for ref, frozen in pins.get(key, {}).items():
+                    snapshot.setdefault(key, {}).setdefault(ref, frozen)
             self._reserve(conn, run_id, operation_id, fingerprint)
             conn.execute("UPDATE runs SET snapshot = ? WHERE run_id = ?", (dumps(snapshot), run_id))
             conn.execute("INSERT INTO run_steps(run_id, step_id, state, verification) VALUES (?, ?, 'pending', 'none')",
@@ -477,7 +663,7 @@ class Workflows:
             return self._result(conn, run_id, run_id, operation_id)
 
     def skip_step(self, run_id, step_id, actor, operation_id, reason):
-        """Close one unfinished step of a running plan without doing it; the reason and who decided are recorded."""
+        """Close one unfinished step of a running run without doing it; the reason and who decided are recorded."""
         actor = normalize_actor(actor)
         text = self._plan_text(reason, "reason")
         fingerprint = self._fingerprint("skip_step", actor, run_id=run_id, step_id=step_id, reason=text)
@@ -488,7 +674,7 @@ class Workflows:
             if op is not None:
                 return loads(op["result"])
             self._progress_allowed(run)
-            self._step(self._plan_snapshot(run), step_id)
+            self._step(loads(run["snapshot"]), step_id)
             state, verification = conn.execute("SELECT state, verification FROM run_steps WHERE run_id = ? AND step_id = ?",
                                                (run_id, step_id)).fetchone()
             if state in FINISHED_STEP_STATES:
@@ -509,7 +695,7 @@ class Workflows:
             return self._result(conn, run_id, run_id, operation_id)
 
     def submit_step(self, run_id, step_id, actor, operation_id, note="", output=None):
-        """Hand in one step of a running plan for review. The step stays unfinished until ``review_step`` passes it.
+        """Hand in one step of a running run for review. The step stays unfinished until ``review_step`` passes it.
 
         The note and output are kept on an attempt with status ``submitted``; who may submit is the host's decision.
         """
@@ -524,7 +710,7 @@ class Workflows:
             if op is not None:
                 return loads(op["result"])
             self._progress_allowed(run)
-            self._step(self._plan_snapshot(run), step_id)
+            self._step(loads(run["snapshot"]), step_id)
             step = conn.execute("SELECT state, verification FROM run_steps WHERE run_id = ? AND step_id = ?",
                                 (run_id, step_id)).fetchone()
             if step["state"] in FINISHED_STEP_STATES:
@@ -544,7 +730,7 @@ class Workflows:
             return self._result(conn, run_id, run_id, operation_id)
 
     def review_step(self, run_id, step_id, actor, operation_id, passed, feedback=""):
-        """Decide on a submitted plan step: pass it, which completes it, or send it back with feedback.
+        """Decide on a submitted step: pass it, which completes it, or send it back with feedback.
 
         A passed step is completed with the submitted note and output, by the reviewer; the submitter stays on the
         attempt. A step sent back is unfinished and ready again. Who may review is the host's decision.
@@ -567,7 +753,7 @@ class Workflows:
             if op is not None:
                 return loads(op["result"])
             self._progress_allowed(run)
-            self._step(self._plan_snapshot(run), step_id)
+            self._step(loads(run["snapshot"]), step_id)
             attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND step_id = ? AND status = 'submitted' "
                                    "ORDER BY attempt_id DESC LIMIT 1", (run_id, step_id)).fetchone()
             verification = conn.execute("SELECT verification FROM run_steps WHERE run_id = ? AND step_id = ?",
@@ -591,6 +777,199 @@ class Workflows:
             else:
                 conn.execute("UPDATE run_steps SET verification = 'rejected' WHERE run_id = ? AND step_id = ?",
                              (run_id, step_id))
+            return self._result(conn, run_id, run_id, operation_id)
+
+    # -- step data, tools run for a step, and the run's output -----------------------
+
+    @staticmethod
+    def _data_allowed(run):
+        if run["control"] not in STEP_DATA_RUN_STATES:
+            raise StateConflictError(f"run is {run['control']}; nothing is recorded for its steps")
+
+    def record_step_data(self, run_id, step_id, actor, operation_id, kind, data):
+        """Record what the host did or learned for a step: its ``context`` or one of its ``hook`` actions.
+
+        ``data`` is a JSON object of at most 64,000 serialized characters. It is appended as the event ``step_data``
+        and returned with the step, in order. Any step may take data, finished or not, while the run is running or
+        completed. The step's own state never changes.
+        """
+        actor = normalize_actor(actor)
+        if kind not in STEP_DATA_KINDS:
+            raise InvalidRequestError(f"kind must be one of {list(STEP_DATA_KINDS)}", details={"field": "kind"})
+        if not isinstance(data, dict):
+            raise InvalidRequestError("data must be an object", details={"field": "data"})
+        try:
+            text = dumps(data)
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequestError(f"data must contain JSON values: {exc}", details={"field": "data"}) from exc
+        if len(text) > STEP_DATA_LIMIT:
+            raise InvalidRequestError(f"data must serialize to at most {STEP_DATA_LIMIT} characters",
+                                      details={"field": "data"})
+        fingerprint = self._fingerprint("record_step_data", actor, run_id=run_id, step_id=step_id, data_kind=kind,
+                                        data=data)
+        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
+            self.ctx.guard_overseer_admission(conn, run_id=run_id)
+            run = self._run(conn, run_id)
+            op = self._op(conn, run_id, operation_id, fingerprint)
+            if op is not None:
+                return loads(op["result"])
+            self._data_allowed(run)
+            self._step(loads(run["snapshot"]), step_id)
+            self._reserve(conn, run_id, operation_id, fingerprint)
+            self._event(conn, run_id, "step_data", actor,
+                        {"operation_id": operation_id, "step_id": step_id, "kind": kind, "data": data})
+            return self._result(conn, run_id, run_id, operation_id)
+
+    @staticmethod
+    def _tool_place(where):
+        """Where a step names the tool to run: ``{"context": index}`` or ``{"hook": event, "action": index}``."""
+        def index(value):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise InvalidRequestError("an index is a nonnegative integer", details={"field": "where"})
+            return value
+        if isinstance(where, dict) and set(where) == {"context"}:
+            return {"context": index(where["context"])}
+        if isinstance(where, dict) and set(where) == {"hook", "action"} and isinstance(where["hook"], str):
+            return {"hook": where["hook"], "action": index(where["action"])}
+        raise InvalidRequestError("where is {context: index} or {hook: event, action: index}", details={"field": "where"})
+
+    @staticmethod
+    def _tool_named(definition, where):
+        """The tool a step's context source or hook action names, and why it is called."""
+        if "context" in where:
+            items = definition.get("context", [])
+            item = items[where["context"]] if where["context"] < len(items) else {}
+            purpose = "context"
+        else:
+            actions = (definition.get("hooks") or {}).get(where["hook"], [])
+            item = actions[where["action"]] if where["action"] < len(actions) else {}
+            purpose = "hook"
+        if "tool" not in item:
+            raise InvalidRequestError("where does not name a tool of the step", details={"field": "where"})
+        return item["tool"], purpose
+
+    def _tool_input(self, conn, run_id, snapshot, definition, purpose, event):
+        """What a tool is handed for a step: the run's arguments, this step's output and every finished step's before it."""
+        rows = {row["step_id"]: row for row in conn.execute("SELECT * FROM run_steps WHERE run_id = ?", (run_id,))}
+        graph = {step["id"]: list(step.get("depends_on", [])) for step in snapshot["steps"]}
+        before = ancestors(graph, definition["id"])
+        given = {"run_id": run_id, "step_id": definition["id"], "purpose": purpose,
+                 **({"event": event} if event is not None else {}),
+                 "arguments": {row["name"]: loads(row["value"]) for row in conn.execute(
+                     "SELECT name, value FROM run_arguments WHERE run_id = ? ORDER BY name", (run_id,))}}
+        own = rows[definition["id"]]
+        output = loads(own["output"]) if own["state"] == "completed" else None
+        if output is None:
+            attempt = conn.execute("SELECT output FROM run_attempts WHERE run_id = ? AND step_id = ? "
+                                   "ORDER BY attempt_id DESC LIMIT 1", (run_id, definition["id"])).fetchone()
+            output = loads(attempt["output"]) if attempt is not None else None
+        if output is not None:
+            given["output"] = output
+        given["outputs"] = {step["id"]: loads(rows[step["id"]]["output"]) for step in snapshot["steps"]
+                            if step["id"] in before and rows[step["id"]]["state"] in FINISHED_STEP_STATES}
+        return given
+
+    def run_step_tool(self, run_id, step_id, actor, operation_id, where):
+        """Run a package tool a step names, for its context or one of its hooks, and record what it answered.
+
+        ``where`` is ``{"context": index}`` or ``{"hook": event, "action": index}`` and must name a tool of the step. The
+        tool is the one pinned when the run started. It is handed the run's arguments, the step's output when it has
+        one and the output of each finished step before it (see ``_tool_input``). What it answered, or how it failed, is
+        recorded with ``step_data``; a failing tool never raises and never changes a step's state. A repeated call under
+        the same operation ID returns the stored result and does not run the tool again.
+        """
+        actor = normalize_actor(actor)
+        where = self._tool_place(where)
+        fingerprint = self._fingerprint("run_step_tool", actor, run_id=run_id, step_id=step_id, where=where)
+        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
+            self.ctx.guard_overseer_admission(conn, run_id=run_id)
+            run = self._run(conn, run_id)
+            op = self._op(conn, run_id, operation_id, fingerprint)
+            if op is not None and op["result"] is not None:
+                return loads(op["result"])
+            self._data_allowed(run)
+            snapshot = loads(run["snapshot"])
+            definition = self._step(snapshot, step_id)
+            ref, purpose = self._tool_named(definition, where)
+            pinned = snapshot.get("tools", {}).get(ref)
+            if pinned is None:
+                raise StateConflictError(f"the run holds no pinned tool {ref!r}", details={"ref": ref})
+            event = where.get("hook")
+            tool_input = self._tool_input(conn, run_id, snapshot, definition, purpose, event)
+            selection = loads(run["selection"])
+            if op is None:
+                self._reserve(conn, run_id, operation_id, fingerprint)
+        invocation_id = "wt-" + json_digest([run_id, operation_id])
+        receipt, error = None, None
+        try:
+            try:
+                # A retry reads the receipt first: the input may have moved on since, and the tool must not run again.
+                receipt = self.tools.receipt(invocation_id, actor=actor, selection=selection)["receipt"]
+            except NotFoundError:
+                receipt = self.tools.invoke(ref, tool_input, invocation_id, actor, selection,
+                                            expected_definition_revision=pinned["revision"],
+                                            expected_code_revision=pinned["code_revision"])["receipt"]
+        except AgenticError as exc:
+            error = {"code": exc.code, "message": exc.message}
+        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
+            self.ctx.guard_overseer_admission(conn, run_id=run_id)
+            run = self._run(conn, run_id)
+            op = conn.execute("SELECT * FROM workflow_ops WHERE scope = ? AND operation_id = ?",
+                              (run_id, operation_id)).fetchone()
+            if op["result"] is not None:
+                return loads(op["result"])
+            if receipt is not None and receipt["status"] == "in_flight":
+                # Another call still owns this invocation; keep the reservation.
+                return {"run": self._view(conn, run_id), "operation_id": operation_id}
+            self._data_allowed(run)
+            if error is None and receipt["status"] == "succeeded":
+                answer = {"value": receipt["output"]}
+            elif error is None:
+                message = (receipt.get("diagnostics") or {}).get("message") or f"tool receipt is {receipt['status']}"
+                answer = {"error": {"code": receipt["failure_code"] or receipt["status"], "message": message}}
+            else:
+                answer = {"error": error}
+            where_record = {"index": where["context"]} if "context" in where else {"event": where["hook"],
+                                                                                      "action": where["action"]}
+            data = {**where_record, "tool": ref, **answer}
+            if len(dumps(data)) > STEP_DATA_LIMIT:
+                data = {**where_record, "tool": ref, "error": {
+                    "code": "limit_exceeded", "message": f"the tool's answer exceeds {STEP_DATA_LIMIT} characters"}}
+            self._event(conn, run_id, "step_data", actor,
+                        {"operation_id": operation_id, "step_id": step_id, "kind": purpose, "data": data})
+            return self._result(conn, run_id, run_id, operation_id)
+
+    def set_output(self, run_id, actor, operation_id, output, summary=""):
+        """Record the result of a finished run, once. It must match the workflow's output schema, when it has one.
+
+        ``summary`` is plain text of at most 4000 characters that goes with it. The run must be completed: every step
+        completed or skipped. A plan run has no schema and takes any JSON value.
+        """
+        actor = normalize_actor(actor)
+        if not isinstance(summary, str) or len(summary) > OUTPUT_SUMMARY_LIMIT:
+            raise InvalidRequestError(f"summary must be text of at most {OUTPUT_SUMMARY_LIMIT} characters",
+                                      details={"field": "summary"})
+        fingerprint = self._fingerprint("set_output", actor, run_id=run_id, output=output, summary=summary)
+        with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
+            self.ctx.guard_overseer_admission(conn, run_id=run_id)
+            run = self._run(conn, run_id)
+            op = self._op(conn, run_id, operation_id, fingerprint)
+            if op is not None:
+                return loads(op["result"])
+            if run["control"] != "completed":
+                raise StateConflictError(f"run is {run['control']}; its output is recorded when it is completed")
+            if conn.execute("SELECT 1 FROM run_events WHERE run_id = ? AND type = 'output_recorded'",
+                            (run_id,)).fetchone() is not None:
+                raise StateConflictError("the output of this run is already recorded")
+            snapshot = loads(run["snapshot"])
+            if "output" in snapshot:
+                problems = validate_instance(output, snapshot["output"]["schema"])
+                if problems:
+                    raise InvalidRequestError(f"output does not match the workflow's output schema: {problems[0]}",
+                                              details={"field": "output", "issues": problems})
+            self._reserve(conn, run_id, operation_id, fingerprint)
+            self._event(conn, run_id, "output_recorded", actor,
+                        {"operation_id": operation_id, "output": output, "summary": summary})
             return self._result(conn, run_id, run_id, operation_id)
 
     def _write_arguments(self, conn, run_id, records):

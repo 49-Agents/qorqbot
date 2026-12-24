@@ -690,6 +690,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # The Learning Applier's scheduled workflows: queue a run whose time has come, and let a delta proposal follow an
         # approval the Signoff observer missed (and a rule its card's edit or rejection). Starting a run is the native Chat backend's pass (``experience/runs.py``).
         isolated(uow, "Experience runs due", lambda: runtime.experience.runs.due(uow))
+        # Workflow runs: queue the run a schedule makes due and give a waiting run in an agent's current conversation to its
+        # agent. Database work only; the engine calls are the backend pass's (``workflow_runs/runs.py``).
+        isolated(uow, "Workflow runs due", lambda: runtime.workflow_runs.due(uow))
         isolated(uow, "Delta proposal decisions", lambda: settle_proposals(uow))
         isolated(uow, "Rule check decisions", lambda: settle_checks(uow))
         # The daily Action digest: once a local day is over (00:15 in the installation's time zone), its recorded Actions
@@ -742,10 +745,22 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # native Chat backend's pass and does nothing unless QORQUT_OWN_COMPACTION is set.
     from qorqut.native_chat.compaction import CompactionController
     runtime.compaction = CompactionController(runtime)
+    # The Trace's indexing step (``trace/indexer.py``): the transcripts of every agent, then the records, on the same pass; it
+    # derives events into its own file.
+    from qorqut.trace.indexer import TraceIndexer
+    runtime.trace = TraceIndexer(runtime)
     # The Learning Applier's two scheduled workflows (the daily experience extraction and the weekly review and application):
     # their tools, the queue of runs, and the delta proposals that follow the owner's choice on their approval requests.
     from qorqut.experience.operations import Experience
     signoff_domains.observe(Experience(runtime).register().signoff_updated)
+    # The Trace, the one ordered record of what every agent saw and did: the Learning Applier's four read tools over it.
+    from qorqut.trace.tools import Trace
+    Trace(runtime).register()
+
+    # Runs of saved workflows by agents, asked for by the owner or Ordubashy or made by a schedule, in the agent's own
+    # conversation or a fresh one. Its fresh runs go through the driver the experience runs use, so it follows them.
+    from qorqut.workflow_runs.operations import register as register_workflow_runs
+    register_workflow_runs(runtime)
     # The six Project record operations: one existing Project's inventory, item reads and explicit cross-scope links.
     from qorqut.domains.projects import ProjectRecords
     runtime.projects = ProjectRecords(application, domains.items).register(registry)

@@ -150,6 +150,9 @@ function overseerMount(p) {
     append(first);
   }
   const proposalLine = x => `Delta proposal ${x.number}: ${x.title} · ${STATES[x.state] || x.state}`;
+  // Where a delta proposal's change lands: core, a plugin or an extension, with its id. None on a proposal filed before targets existed.
+  const targetText = x => x.target_kind ? (x.target_name ? `${x.target_kind} · ${x.target_name}` : x.target_kind) : '';
+  const targetHtml = x => targetText(x) ? `<span class="overseer-target" data-target-kind="${e(x.target_kind)}">${e(targetText(x))}</span>` : '';
   // The owner's check of a rule an agent filed from the owner's words (no mark: no check was asked).
   const CHECKS = {unchecked: 'not checked by you', approved: 'approved by you', rejected: 'rejected by you'};
   const checkMark = o => CHECKS[o.owner_check] ? ` · <span class="overseer-check" data-owner-check="${e(o.owner_check)}">${e(CHECKS[o.owner_check])}</span>` : '';
@@ -162,15 +165,18 @@ function overseerMount(p) {
       box.innerHTML = '<h2>Delta proposals</h2><p class="overseer-notice">What the Learning Applier proposes to change in the agentic layer, from the observations of its daily experience extraction. You approve or reject each one in its approval request.</p>';
       choices(box, 'State', [['', `All ${total}`], ...Object.entries(STATES).map(([id, label]) => [id, `${label} ${counts[id] ?? 0}`])], filter || '', id => proposals(id || undefined));
       if (!first.proposals?.length) box.insertAdjacentHTML('beforeend', '<p>No delta proposals here.</p>');
-      more(box, first, 'proposals', cursor => op('agentic_delta_proposals_list', args(cursor)), (area, x) => area.append(button(
-        `${proposalLine(x)}\naddresses ${count(x.addresses.observations, 'observation')} and ${count(x.addresses.clusters, 'cluster')} · filed ${when(x.created_at)}${x.needs_revision ? ' · the Learning Applier has to revise it and ask again' : ''}`, () => proposal(x.id))));
+      more(box, first, 'proposals', cursor => op('agentic_delta_proposals_list', args(cursor)), (area, x) => {
+        const row = button(`${proposalLine(x)}\naddresses ${count(x.addresses.observations, 'observation')} and ${count(x.addresses.clusters, 'cluster')} · filed ${when(x.created_at)}${x.needs_revision ? ' · the Learning Applier has to revise it and ask again' : ''}`, () => proposal(x.id));
+        row.insertAdjacentHTML('afterbegin', targetHtml(x) ? targetHtml(x) + ' ' : '');
+        area.append(row);
+      });
     });
   }
   function proposal(id) {
     selected = {kind: 'proposal', id};
     run('proposals', 'Delta proposal', () => op('agentic_delta_proposal_get', {proposal_id: id}), (box, data) => {
       const x = data.proposal, request = x.approval_request || {};
-      box.innerHTML = `<h2>Delta proposal ${e(x.number)}: ${e(x.title)}</h2><p><strong>${e(STATES[x.state] || x.state)}</strong> · filed ${e(when(x.created_at))}${x.decided_at ? ' · decided ' + e(when(x.decided_at)) : ''}${x.needs_revision ? '\nIts approval request was answered in words without a choice, or was withdrawn. The Learning Applier has to revise the proposal and ask again.' : ''}</p><div data-request></div><h3>Thread</h3><p class="overseer-notice">Talk about this proposal here. Ordubashy answers in the thread, and the Learning Applier reads what was said when it revises the proposal.</p><div data-thread></div><details${request.signoff_id ? '' : ' open'}><summary>Problem and proposed change, as recorded</summary><h3>Problem</h3><p>${e(x.problem)}</p><h3>Proposed change</h3><p>${e(x.change)}</p></details><h3>Addresses</h3><div class="overseer-list" data-addresses></div><h3>What was said</h3><div data-said></div>`;
+      box.innerHTML = `<h2>Delta proposal ${e(x.number)}: ${e(x.title)}</h2><p><strong>${e(STATES[x.state] || x.state)}</strong>${targetHtml(x) ? ' · ' + targetHtml(x) : ''} · filed ${e(when(x.created_at))}${x.decided_at ? ' · decided ' + e(when(x.decided_at)) : ''}${x.needs_revision ? '\nIts approval request was answered in words without a choice, or was withdrawn. The Learning Applier has to revise the proposal and ask again.' : ''}</p><div data-request></div><h3>Thread</h3><p class="overseer-notice">Talk about this proposal here. Ordubashy answers in the thread, and the Learning Applier reads what was said when it revises the proposal.</p><div data-thread></div><details${request.signoff_id ? '' : ' open'}><summary>Problem and proposed change, as recorded</summary><h3>Problem</h3><p>${e(x.problem)}</p><h3>Proposed change</h3><p>${e(x.change)}</p></details><h3>Addresses</h3><div class="overseer-list" data-addresses></div><h3>What was said</h3><div data-said></div>`;
       // The approval request and its thread are shown here, so the owner decides and talks without leaving the proposal.
       if (request.signoff_id) {
         const node = document.createElement('div'); box.querySelector('[data-request]').append(node);

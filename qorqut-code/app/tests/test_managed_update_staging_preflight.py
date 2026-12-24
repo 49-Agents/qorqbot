@@ -71,6 +71,7 @@ class Harness(unittest.TestCase):
         self.patch(module.managed_intent, "_retained_plan", return_value=self.plan)
         self.patch(module, "normalize_attribution", return_value=ATTRIBUTION)
         self.patch(module, "Store")
+        self.patch(module.managed_fold, "fold")
         self.effects = {name: self.patch(owner, name) for owner, name in (
             (module, "read_binding_bytes"), (module, "_provision_before"), (module, "retain_prior_binding"),
             (module, "_publish_intent"), (module.managed_journal, "write"), (module, "_new_journal"),

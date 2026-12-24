@@ -209,7 +209,7 @@ class SettingsTools:
             for agent_id, name in self._roster():
                 view = self._try(lambda: launch_options.view(chat, self.runtime, owner, agent_id, ready=ready))
                 rows.append({"agent_id": agent_id, "name": name, **{key: view.get(key) for key in (
-                    "client", "model", "effort", "effective_client", "session_open", "unavailable") if key in view}})
+                    "client", "model", "effort", "default_model", "default_effort", "effective_client", "session_open", "unavailable") if key in view}})
             return rows
 
         return {"run_mode": self._try(run_mode), "clients": self._try(clients), "folder_trust": self._try(trust),

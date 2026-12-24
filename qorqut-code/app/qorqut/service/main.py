@@ -120,6 +120,8 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     from qorqut_operations.background.programs import ProgramRegistry
 
     capture_transcripts = transcript_capture_configuration(capture_transcripts)
+    from qorqut.managed_runtime.clients import show_thinking_summaries
+    show_thinking_summaries()  # a typing mistake in QORQUT_SHOW_THINKING_SUMMARIES stops the start, not every agent's preparation
     programs = ProgramRegistry()
     runtime = build_runtime(workspace, paths=paths, database=database, job_programs=programs, context=context,
                             extensions=extensions, make_tables=make_tables)

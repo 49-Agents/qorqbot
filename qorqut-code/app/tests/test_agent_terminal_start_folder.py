@@ -136,7 +136,7 @@ class StartFolderTest(Fixture):
         self.assertIn("first message submitted", message)
         self.assertTrue(self.trust_written())
         self.assertIn(("send-keys", "-t", "%1", "C-u"), self.broker.tmux_calls)
-        self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
+        self.assertEqual(self.broker.typed, ["claude --model opus --effort medium", clients.TAKE_UP_WORK])
         self.assertEqual(self.resumed, [("ordubashy", None)])
         self.assertEqual(self.opened, ["ordubashy"])
         # Observed before trust is recorded and again at the last moment.
@@ -148,7 +148,7 @@ class StartFolderTest(Fixture):
                 self.broker, self.cwd_calls = Broker(), []
                 backend = self.backend([SHELL, SHELL, CLIENT], [here], workspace=workspace)
                 self.assertIn("first message submitted", self.start(backend))
-                self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
+                self.assertEqual(self.broker.typed, ["claude --model opus --effort medium", clients.TAKE_UP_WORK])
 
     def test_a_selected_conversation_is_resumed_only_after_the_checks_and_nothing_else_is_typed(self):
         self.resume_result = "Claude resume of the selected conversation submitted"

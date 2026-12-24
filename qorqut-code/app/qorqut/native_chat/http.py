@@ -19,8 +19,8 @@ Every agent runs as a headless session (see ``managed_runtime``). All routes are
 
 * ``POST   .../use-other-product`` ``{client?}`` -> the options view plus ``previous_client``, ``restarted``, ``continued``: move this
   agent to the other product (or to ``client``), restart its open session on it and send it a notice (``account_switch.py``).
-* ``GET/POST .../options``  ``{client?, model?, effort?}`` -> ``{client, model, effort, effective_client, clients, session_open}``: the
-  agent's launch options (``launch_options.py``); a change of ``client`` while a session is open is refused ``session_open``.
+* ``GET/POST .../options``  ``{client?, model?, effort?}`` -> ``{client, model, effort, default_model, default_effort, effective_client, clients,
+  session_open}``: the agent's launch options (``launch_options.py``); a change of ``client`` while a session is open is refused ``session_open``.
 
 ``GET .../commands`` marks the commands a terminal alone can show ``unavailable``, and the ``changed`` stream event carries
 ``managed`` (the session summary).

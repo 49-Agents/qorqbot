@@ -71,6 +71,8 @@ def discover(paths):
     if not os.path.lexists(directory):
         return {}
     require_private_directory(directory)
+    from . import managed_fold
+    skipped = managed_fold.folded(paths)
     result = {}
     with os.scandir(directory) as stream:
         entries = list(stream)
@@ -84,6 +86,8 @@ def discover(paths):
         match = _NAME.fullmatch(entry.name)
         if not match:
             raise _conflict('Unknown managed evidence path')
+        if match.group(2) in skipped:
+            continue
         result.setdefault(match.group(2), {})[match.group(1)] = Path(directory) / entry.name
     if any('intent' not in item for item in result.values()):
         raise _conflict('Managed journal lacks its intent')

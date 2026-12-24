@@ -880,6 +880,48 @@ class WorkflowTest(Case):
         self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", verifier="crm/check")))
         self.assertFinding("step 'start'", "`verifier` 'crm/check'")
 
+    # What a step's fields and the run block name is held to the same rule: only this extension's own entries.
+    OTHER = {
+        "check tool": ("crm/check", {"check": {"kind": "tool", "tool": "crm/check"}}),
+        "context ref": ("crm/note", {"context": [{"ref": "crm/note"}]}),
+        "context tool": ("crm/look", {"context": [{"tool": "crm/look"}]}),
+        "hooks text_ref": ("crm/note", {"hooks": {"done": [{"text_ref": "crm/note"}]}}),
+        "hooks tool": ("crm/say", {"hooks": {"started": [{"tool": "crm/say"}]}}),
+    }
+
+    def test_the_references_of_step_fields_outside_the_generated_package_are_findings(self):
+        for key, (ref, fields) in self.OTHER.items():
+            with self.subTest(key=key):
+                self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", **fields)))
+                self.assertFinding("step 'start'", f"`{key}` {ref!r}", "'network/' followed by")
+
+    def test_every_reference_inside_the_extension_passes_whatever_field_names_it(self):
+        own = {"check": {"kind": "tool", "tool": "network/network"},
+               "context": [{"ref": "network/network"}, {"tool": "network/first-use"}],
+               "hooks": {"done": [{"text_ref": "network/network"}, {"tool": "network/first-use"}, {"notify": "agent"}]}}
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", **own)))
+        self.assertEqual(contract._workflow_findings(self.folder / "plugin", "network"), [])
+
+    def test_each_outside_reference_of_one_step_is_reported_on_its_own(self):
+        fields = {"check": {"kind": "tool", "tool": "crm/check"}, "context": [{"ref": "network/network"}, {"ref": "crm/note"}],
+                  "hooks": {"done": [{"tool": "crm/say"}]}}
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump(self.step(instructions="x", **fields)))
+        found = contract._workflow_findings(self.folder / "plugin", "network")
+        self.assertEqual(len(found), 3, found)
+        self.assertFinding("`check tool` 'crm/check'", found=found)
+        self.assertFinding("`context ref` 'crm/note'", found=found)
+        self.assertFinding("`hooks tool` 'crm/say'", found=found)
+
+    def test_the_text_a_run_adds_may_name_only_the_extensions_own_entries(self):
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump({**WORKFLOW, "run": {"session": "fresh", "add_ref": "network/network"}}))
+        self.assertEqual(contract._workflow_findings(self.folder / "plugin", "network"), [])
+        for ref in ("crm/note", "network/nowhere", "other/network"):
+            self.write("plugin/workflows/first-use.yaml", yaml.safe_dump({**WORKFLOW, "run": {"add_ref": ref}}))
+            self.assertFinding("first-use.yaml", "`run`", f"`add_ref` {ref!r}", "'network/' followed by")
+        # A run block that adds plain text names nothing.
+        self.write("plugin/workflows/first-use.yaml", yaml.safe_dump({**WORKFLOW, "run": {"session": "fresh", "add": "Be brief."}}))
+        self.assertEqual(contract._workflow_findings(self.folder / "plugin", "network"), [])
+
 
 class PackageTest(Case):
     def test_example_loads_in_the_agentic_layer(self):

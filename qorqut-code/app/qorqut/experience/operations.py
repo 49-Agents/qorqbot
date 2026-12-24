@@ -1,13 +1,14 @@
 """The tools of the Learning Applier's two workflows.
 
-Experience extraction (every day): the agent reads the tool-call reports (``experience_tool_problems``,
-``experience_tool_patterns``) and the report of conversations (``experience_conversations``) of the run's period, and
-files what went wrong with ``experience_observations_submit``. An observation states an issue, a complaint or a problem,
+Experience extraction (every day): the agent reads the Trace (``trace_overview``, ``trace_read``, ``trace_open``,
+``trace_search``, ``instruction_at``) over the run's period, with the tool-call reports (``experience_tool_problems``,
+``experience_tool_patterns``) as optional helpers, and files what went wrong with ``experience_observations_submit``. An observation states an issue, a complaint or a problem,
 never a change to make. Each is filed under a cluster the agent picks or names, so a problem filed many times ranks high
 (``experience_clusters_list``).
 
 Review and application (every week): the agent reads the clusters and their observations and files solution proposals
-with ``agentic_delta_proposal_submit``, each naming the observations and clusters it addresses. A proposal is
+with ``agentic_delta_proposal_submit``, each naming the observations and clusters it addresses and the one target where
+its change lands: Qorqbot itself (``core``), an agent plugin or an installed extension. A proposal is
 ``waiting_for_approval`` until the owner decides its approval request: a Signoff with the choices Approve and Reject,
 created in the same transaction as the proposal. That Signoff is where the owner reads the proposal, and its thread is
 where the owner talks about it. Choosing sets the proposal ``approved`` or ``rejected`` (``signoff_updated``). An answer
@@ -29,6 +30,14 @@ decision on its own Signoff does. A rule a delta proposal already names is marke
 answer the rule stays in the queue, marked not checked. The operation is the host's own: no agent is offered it as a tool,
 and it is always held for the owner.
 
+Every observation also says what kind of problem it is and where it can be seen. Its class (``class``, the slug of a row
+of ``experience_classes``) is required of the extraction, and a slug that is not a class is refused with the existing slugs listed. The
+Learning Applier adds a class with ``experience_class_add`` when none fits and reads the classes with their counts through
+``experience_classes_list``. An extraction's observations name their class and their events (``events``, the ids of Trace
+events), both required. What an agent files itself names a class only if it wants to: without one the class is taken from
+``kind`` (the three kinds that have a class of the same name, ``KIND_CLASSES``) or left empty, so an agent that files as it
+always did is never refused. ``kind`` is unchanged: the class is an addition to it.
+
 Every other write tool belongs to the active Learning Applier in person; the lists are also read by the owner and
 Ordubashy.
 """
@@ -37,17 +46,21 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta
 import logging
+import re
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, ref, schema, timestamp, utc_clock
 from qorqut_operations.contracts import (DomainError, FieldChange, InvocationOptions, PreparedChange, PreviewResource,
                                          StructuredPreview, new_id, plain)
 
-from . import conversations, tools
-from .access import applier, filer, reader
+from qorqut.trace import instructions as trace_instructions
+
+from . import tools
+from .access import applier, filer, is_applier, reader
 from .runs import EXTRACTION, REVIEW, TITLES, Runs
-from .schema import (APPROVED, CHECK_APPROVED, CHECK_REJECTED, CLUSTERS, LINKS, OBSERVATION_KINDS, OBSERVATIONS, PROPOSALS,
-                     PROPOSAL_STATES, REJECTED, RUNS, UNCHECKED, WAITING)
+from .schema import (APPROVED, CHECK_APPROVED, CHECK_REJECTED, CLASSES, CLUSTERS, CORE, EXTENSION, KIND_CLASSES, LINKS,
+                     OBSERVATION_KINDS, OBSERVATIONS, PLUGIN, PROPOSALS, PROPOSAL_STATES, REJECTED, RUNS, SEED_CLASSES,
+                     TARGET_KINDS, UNCHECKED, WAITING)
 
 LOG = logging.getLogger(__name__)
 
@@ -78,12 +91,28 @@ RULE_RESOURCE = 'experience_rule'
 RULE_TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000, 'pattern': r'\S'}
 EXPLANATION_LIMIT = 8000
 RECENT = timedelta(days=30)
+LAST_WEEK = timedelta(days=7)
 
 GLOBAL = {'scope': {'const': 'global'}}
 IDENTITY = {'type': 'string', 'minLength': 1, 'maxLength': 100}
 LIMIT = {'type': 'integer', 'minimum': 1, 'maximum': 200}
 CURSOR = {'type': 'string', 'pattern': '^[0-9]{1,7}$'}
 IDS = {'type': 'array', 'items': IDENTITY, 'maxItems': 200, 'uniqueItems': True}
+# A Trace event's id: the first 32 hex characters of a sha256 (``docs/TRACE.md``, section 1).
+EVENT_ID = {'type': 'string', 'pattern': '^[0-9a-f]{32}$'}
+EVENTS_TEXT = ('The Trace events that show it: their ids, as printed on the lines of trace_read, trace_search and trace_open.')
+CLASS_SLUG = {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': r'\S', 'description': (
+    'The slug of the class that fits this observation, one of the existing classes. An unknown slug is refused, with the '
+    'existing ones listed.')}
+CLASS_SLUG_OPTIONAL = {**CLASS_SLUG, 'description': (
+    'The slug of the class that fits this point, one of the existing classes. Optional: left out, it is taken from kind '
+    '(owner_complaint, agent_failure and tool_problem have a class of the same name; tool_pattern and other have none). '
+    'Given, it must exist: an unknown slug is refused, with the existing ones listed.')}
+EVENTS_REQUIRED = {'type': 'array', 'items': EVENT_ID, 'minItems': 1, 'maxItems': 200, 'uniqueItems': True,
+                   'description': EVENTS_TEXT + ' At least one.'}
+EVENTS_OPTIONAL = {'type': 'array', 'items': EVENT_ID, 'maxItems': 200, 'uniqueItems': True, 'description': EVENTS_TEXT}
+NEW_CLASS = {'label': {'type': 'string', 'minLength': 3, 'maxLength': 200, 'pattern': r'\S'},
+             'definition': {'type': 'string', 'minLength': 10, 'maxLength': 1000, 'pattern': r'\S'}}
 EVIDENCE = schema({'ref': {'type': 'string', 'minLength': 1, 'maxLength': 300},
                    'quote': {'type': 'string', 'minLength': 1, 'maxLength': 600}}, ('ref',))
 NEW_CLUSTER = schema({'label': {'type': 'string', 'minLength': 3, 'maxLength': 200, 'pattern': r'\S'},
@@ -94,10 +123,27 @@ OBSERVATION = schema({
     'subject': {'type': 'string', 'minLength': 1, 'maxLength': 200, 'pattern': r'\S'},
     'occurred_at': {'type': 'string', 'minLength': 10, 'maxLength': 40},
     'evidence': {'type': 'array', 'items': EVIDENCE, 'minItems': 1, 'maxItems': 12},
-    'cluster_id': IDENTITY, 'new_cluster': NEW_CLUSTER}, ('text', 'kind', 'subject', 'evidence'))
+    'class': CLASS_SLUG, 'events': EVENTS_REQUIRED,
+    'cluster_id': IDENTITY, 'new_cluster': NEW_CLUSTER}, ('text', 'kind', 'subject', 'evidence', 'class', 'events'))
 TITLE = {'type': 'string', 'minLength': 3, 'maxLength': 150, 'pattern': r'\S'}
 PROBLEM = {'type': 'string', 'minLength': 10, 'maxLength': 2000}
 CHANGE = {'type': 'string', 'minLength': 10, 'maxLength': 4000}
+# Where a proposal's change lands; the same three kinds are explained in the tool description and in the delta-proposals skill.
+TARGET_KIND = {'enum': list(TARGET_KINDS), 'description': (
+    'Where the change lands, one target per proposal. core: Qorqbot itself, the app\'s code and its built-in agentic layer '
+    '(shared instructions, built-in roles and briefs, built-in skills, built-in tools: names, descriptions, logic). plugin: an '
+    'agent plugin listed on agent profiles (for example email-management or agent-terminal-control): its skills, tools or '
+    'guidance. extension: an installed extension (for example whatsapp, telegram, google, slack, treg or '
+    'openrouter): its tools, skills, code or settings.')}
+TARGET_NAME = {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': r'\S', 'description': (
+    'The id of the plugin (plugins_list) or the extension (extensions_list) the change lands in. Required for plugin and '
+    'extension, refused for core.')}
+
+# What a class is, said once for every tool that mentions one.
+CLASS_MEANING = ('A class says what kind of problem an observation is, for example an owner complaint, an agent failure or a tool '
+                 'problem, so that the kinds can be counted and compared from week to week. It is not a cluster: a cluster '
+                 'groups the observations of one same problem, a class groups the observations of one kind of problem.')
+SEEDED_SLUGS = ', '.join(slug for slug, _, _ in SEED_CLASSES)
 
 DESCRIPTIONS = {
     'experience_run_get': (
@@ -109,20 +155,7 @@ DESCRIPTIONS = {
         'agent is idle. A run of that kind that is already waiting is moved to now instead of a second one being queued.'),
     'experience_run_finish': (
         'Learning Applier only. End the running workflow run: run_id, and summary (a few plain lines on what was read and what '
-        'was filed). An experience extraction also gives conversations_end: the end_token on the last page of '
-        'experience_conversations, which is there only once the report has been read to its end. Call it once, as the last '
-        'step; the next run starts in a fresh conversation.'),
-    'experience_conversations': (
-        'Learning Applier only. The report of conversations of one extraction run: everything the owner wrote and decided in '
-        'the run\'s period in one timeline, with what was answered in the same places: the owner\'s chat with every agent, the '
-        'private threads, the owner\'s notes, and the Signoff decisions. Each entry has a time, who wrote it, where, an id and '
-        'how to open the record. Nothing is summarised: the owner\'s words are whole, and a long agent reply is cut with the '
-        'id that reads the rest (experience_message_get). The report comes in pages: pass next_cursor as cursor until a page '
-        'has end_token instead. Read every page in full.'),
-    'experience_message_get': (
-        'Learning Applier only. One entry of the report of conversations with its whole text: id is the entry\'s id (chat:..., '
-        'reply:..., thread:..., task-note:..., signoff-note:..., focus-note:...). A Signoff decision is opened with '
-        'signoffs_get instead.'),
+        'was filed). Call it once, as the last step; the next run starts in a fresh conversation.'),
     'experience_tool_problems': (
         'Learning Applier only. The tool calls that failed in one extraction run\'s period, read from every agent\'s '
         'conversations: the failures grouped by what the error says, most frequent first, each with its count, the agents it '
@@ -138,10 +171,12 @@ DESCRIPTIONS = {
         'last 30 days, how many no waiting or approved delta proposal addresses yet, and the delta proposals linked to it. '
         'Read it before filing observations, to file under an existing cluster where one states the same problem.'),
     'experience_cluster_get': (
-        'One cluster with its observations, newest first: each observation\'s id, kind, subject, text, evidence and the delta '
-        'proposals that address it. A rule an agent filed from the owner\'s words also has owner_check: approved (the owner '
-        'checked the wording on a card and approved it; the text is the owner\'s if the owner edited it), unchecked (the owner '
-        'has not answered the card) or rejected (the owner rejected it after a delta proposal had named it). Pages with cursor.'),
+        'One cluster with its observations, newest first: each observation\'s id, kind, class (the slug of its class; none on an '
+        'observation filed before classes existed whose kind gave none), subject, text, evidence, events (the ids of the Trace '
+        'events that show it) and the delta proposals that address it. A rule an agent filed from the owner\'s words also has '
+        'owner_check: approved (the owner checked the wording on a card and approved it; the text is the owner\'s if the owner '
+        'edited it), unchecked (the owner has not answered the card) or rejected (the owner rejected it after a delta proposal '
+        'had named it). Pages with cursor.'),
     'experience_observations_submit': (
         'Learning Applier only, in a running experience extraction. File observations: issues, complaints and problems seen in '
         'the period, one each. An observation says what went wrong, to whom or by whom, in plain words, for example "Ordubashy '
@@ -152,7 +187,23 @@ DESCRIPTIONS = {
         'evidence (where it was seen: ref is an entry id of the report or a tool-call group, quote the exact words where '
         'there are any), optionally occurred_at, and its cluster: cluster_id of an existing cluster that states the same '
         'problem (experience_clusters_list), or new_cluster with a label that states the problem in one line and a short '
-        'description. File the same problem seen twice as two observations under one cluster: the count is the rank.'),
+        'description. File the same problem seen twice as two observations under one cluster: the count is the rank. Each also '
+        'has class, the slug of the class that fits it (experience_classes_list; ' + CLASS_MEANING + ' An unknown slug is refused '
+        'with the existing slugs listed; when none fits, add a class with experience_class_add and file again), and events, the '
+        'ids of the Trace events that show it (the ids on the lines of trace_read, trace_search and trace_open), at least one. '
+        'class and events are in addition to kind: kind works as before.'),
+    'experience_classes_list': (
+        'Learning Applier only. The classes an observation can have, each with its slug, label and definition, how many observations '
+        'have it, how many of those were filed in the last 7 days and in the last 30 days, and who made it; also how many '
+        'observations have no class (those filed before classes existed whose kind gave none). ' + CLASS_MEANING + ' Read it '
+        'before filing observations, to file each under the class that fits. Pages with cursor. Changes nothing.'),
+    'experience_class_add': (
+        'Learning Applier only. Add a class: label (a short name for the kind of problem, for example "Owner not asked first") and '
+        'definition (one or two plain sentences that say what an observation of this class is, so that anyone can tell whether an '
+        'observation belongs to it). ' + CLASS_MEANING + ' The slug is made from the label, in lowercase with underscores, and is '
+        'what observations name in class. Add a class only when none of the existing ones fits: read experience_classes_list '
+        'first. A label that exists already, or differs from an existing one only in capitals and spacing, or a label that gives '
+        'an existing slug, is refused. Returns the new class.'),
     'experience_observation_file': (
         'Any agent. Files one point about how agents work for the Learning Applier\'s review, at once and with no Signoff: a '
         'rule or correction the owner gave on how work is done ("never send emails without a Signoff"), a lesson from a '
@@ -164,7 +215,12 @@ DESCRIPTIONS = {
         'when the owner said it; name no file or instruction to edit. kind is owner_complaint (the owner said it: a rule, a '
         'correction or a complaint), agent_failure (a lesson from a mistake, yours or another agent\'s), tool_problem (a tool '
         'failed, misled or needed a workaround), tool_pattern (the same manual steps again and again) or other. subject is '
-        'who or what it is about: an agent\'s name, a tool, or "all agents". evidence is optional, up to twelve {ref, quote}: '
+        'who or what it is about: an agent\'s name, a tool, or "all agents". class is optional: the slug of the class that fits. ' + CLASS_MEANING
+        + ' Left out, the class is taken from kind (owner_complaint, agent_failure and tool_problem have a class of the same '
+        'name; tool_pattern and other have none), which is right for most points. Give one to say more: the classes at the start '
+        'are ' + SEEDED_SLUGS + '; the Learning Applier adds more, so a slug that does not exist is refused with the current ones '
+        'listed. You do not add classes. events is optional: the ids of the Trace events that show it, when you have them. '
+        'evidence is optional, up to twelve {ref, quote}: '
         'where it was seen (ref: a Task id, a Signoff id or the link to a message) and the exact words. Each point is filed '
         'once. A rule from the owner (owner_complaint) also puts a card before the owner to check its wording: do not ask the '
         'owner about it in chat as well, and follow the rule from then on.'),
@@ -175,28 +231,45 @@ DESCRIPTIONS = {
     'agentic_delta_proposal_submit': (
         'Learning Applier only, in a running review and application. File one agentic layer delta proposal: a solution '
         'proposal for the owner to approve or reject. title; problem (what goes wrong, from the observations); change (what to '
-        'change in the agentic layer: which instruction, skill, tool, tool name or description, and how); observation_ids and '
-        'cluster_ids (everything this proposal applies to, fixes, addresses or adjusts; at least one); optionally replaces_id '
-        '(an earlier proposal this one replaces after it was rejected). ' + INTERN + ' Filing creates the approval request '
-        'the owner decides; the proposal is waiting_for_approval until then.'),
+        'change at the target: which instruction, skill, tool, tool name or description, and how); target_kind and target_name '
+        '(where the change lands: core is Qorqbot itself, the app\'s code and its built-in agentic layer, meaning shared '
+        'instructions, built-in roles and briefs, built-in skills and built-in tools with their names, descriptions and logic, '
+        'and takes no target_name; plugin is an agent plugin listed on agent profiles, for example email-management or '
+        'agent-terminal-control, with its skills, tools or guidance, and target_name is its id from plugins_list; extension is '
+        'an installed extension, for example whatsapp, telegram, google, slack, treg or openrouter, with its '
+        'tools, skills, code or settings, and target_name is its id from extensions_list; one target per proposal, so a change '
+        'that touches two places is two proposals); observation_ids and cluster_ids (everything this proposal applies to, '
+        'fixes, addresses or adjusts; at least one); optionally replaces_id (an earlier proposal this one replaces after it '
+        'was rejected). ' + INTERN + ' Filing creates the approval request the owner decides; the proposal is '
+        'waiting_for_approval until then.'),
     'agentic_delta_proposal_revise': (
         'Learning Applier only. Change a delta proposal that is still waiting_for_approval, after the owner asked for a change '
-        'in its thread or answered its request in words without choosing: any of title, problem, change, observation_ids, '
-        'cluster_ids (a list given replaces the links of that kind), and note (what changed and why, shown to the owner). The '
-        'open approval request is withdrawn and a new one filed. An approved or rejected proposal is not revised.'),
+        'in its thread or answered its request in words without choosing: any of title, problem, change, target_kind and '
+        'target_name (as when filing: giving target_kind names the whole target again, giving only target_name changes the '
+        'name within the kind the proposal has; a proposal filed before targets existed has none, so its revision names one), '
+        'observation_ids, cluster_ids (a list given replaces the links of that kind), and note (what changed and why, shown to '
+        'the owner). The open approval request is withdrawn and a new one filed. An approved or rejected proposal is not '
+        'revised.'),
     'agentic_delta_proposals_list': (
         'The agentic layer delta proposals, newest first, optionally of one state (waiting_for_approval, approved, rejected): '
-        'number, title, state, what each addresses in counts, and whether its approval request is open.'),
+        'number, title, state, target_kind and target_name (where its change lands: core, plugin or extension, and which one; '
+        'none on a proposal filed before targets existed), what each addresses in counts, and whether its approval request '
+        'is open.'),
     'agentic_delta_proposal_get': (
-        'One agentic layer delta proposal in full: its problem and change, the observations and clusters it addresses, its '
-        'state, and what the owner said about it: the decision, the notes on its approval requests and the messages of their '
-        'threads.'),
+        'One agentic layer delta proposal in full: its target_kind and target_name, its problem and change, the observations '
+        'and clusters it addresses, its state, and what the owner said about it: the decision, the notes on its approval '
+        'requests and the messages of their threads.'),
 }
 
 
 def fold(text: str) -> str:
     """The key two cluster labels share: SQLite's ``lower()``, which folds ASCII letters only."""
     return ''.join(character.lower() if character.isascii() else character for character in ' '.join(text.split()))
+
+
+def slug_of(label: str) -> str:
+    """A class's slug: the words of its label (letters and digits) in lowercase, joined by single underscores."""
+    return '_'.join(re.findall(r'[^\W_]+', label.lower()))
 
 
 def offset_of(args) -> int:
@@ -206,6 +279,12 @@ def offset_of(args) -> int:
 def page(rows, offset, limit):
     """``rows`` holds one more than ``limit`` when another page follows."""
     return {'next_cursor': str(offset + limit)} if len(rows) > limit else {}
+
+
+def target_label(kind, name):
+    """A proposal's target as the owner reads it: ``core``, ``plugin · email-management``, ``extension · whatsapp``; ``None``
+    for a proposal filed before targets existed."""
+    return None if kind is None else kind if name is None else f'{kind} · {name}'
 
 
 def run_view(run):
@@ -240,33 +319,33 @@ class Experience:
         read('experience_run_get', {}, (), self.run_get, shared)
         write('experience_run_request', {'kind': {'enum': [EXTRACTION, REVIEW]}}, ('kind',), self.request_prepare,
               self.request_apply, shared)
-        write('experience_run_finish', {'run_id': IDENTITY, 'summary': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
-                                        'conversations_end': {'type': 'string', 'maxLength': 100}},
+        write('experience_run_finish', {'run_id': IDENTITY, 'summary': {'type': 'string', 'minLength': 1, 'maxLength': 4000}},
               ('run_id', 'summary'), self.finish_prepare, self.finish_apply)
-        read('experience_conversations', {'run_id': IDENTITY, 'cursor': CURSOR}, ('run_id',), self.conversations_read, agent)
-        read('experience_message_get', {'id': {'type': 'string', 'minLength': 6, 'maxLength': 200}}, ('id',),
-             self.message_read, agent)
         read('experience_tool_problems', {'run_id': IDENTITY, 'limit': LIMIT}, ('run_id',), self.tool_problems, agent)
         read('experience_tool_patterns', {'run_id': IDENTITY, 'limit': LIMIT}, ('run_id',), self.tool_patterns, agent)
         read('experience_clusters_list', {'order': {'enum': ['count', 'unaddressed', 'recent']}, 'limit': LIMIT, 'cursor': CURSOR},
              (), self.clusters_list, shared)
         read('experience_cluster_get', {'cluster_id': IDENTITY, 'limit': LIMIT, 'cursor': CURSOR}, ('cluster_id',),
              self.cluster_get, shared)
+        read('experience_classes_list', {'limit': LIMIT, 'cursor': CURSOR}, (), self.classes_list, agent)
+        write('experience_class_add', NEW_CLASS, ('label', 'definition'), self.class_prepare, self.class_apply)
         write('experience_observations_submit',
               {'run_id': IDENTITY, 'observations': {'type': 'array', 'items': OBSERVATION, 'minItems': 1, 'maxItems': 50}},
               ('run_id', 'observations'), self.observations_prepare, self.observations_apply)
         write('experience_observation_file',
               {'kind': {'enum': list(OBSERVATION_KINDS)}, 'subject': OBSERVATION['properties']['subject'],
                'text': OBSERVATION['properties']['text'], 'occurred_at': OBSERVATION['properties']['occurred_at'],
-               'evidence': {'type': 'array', 'items': EVIDENCE, 'maxItems': 12}},
+               'evidence': {'type': 'array', 'items': EVIDENCE, 'maxItems': 12}, 'class': CLASS_SLUG_OPTIONAL,
+               'events': EVENTS_OPTIONAL},
               ('kind', 'subject', 'text'), self.file_prepare, self.file_apply)
         write('agentic_delta_proposal_submit',
-              {'run_id': IDENTITY, 'title': TITLE, 'problem': PROBLEM, 'change': CHANGE, 'observation_ids': IDS,
-               'cluster_ids': IDS, 'replaces_id': IDENTITY}, ('run_id', 'title', 'problem', 'change'),
-              self.proposal_prepare, self.proposal_apply)
+              {'run_id': IDENTITY, 'title': TITLE, 'problem': PROBLEM, 'change': CHANGE, 'target_kind': TARGET_KIND,
+               'target_name': TARGET_NAME, 'observation_ids': IDS, 'cluster_ids': IDS, 'replaces_id': IDENTITY},
+              ('run_id', 'title', 'problem', 'change', 'target_kind'), self.proposal_prepare, self.proposal_apply)
         write('agentic_delta_proposal_revise',
-              {'proposal_id': IDENTITY, 'title': TITLE, 'problem': PROBLEM, 'change': CHANGE, 'observation_ids': IDS,
-               'cluster_ids': IDS, 'note': {'type': 'string', 'minLength': 1, 'maxLength': 1000}}, ('proposal_id',),
+              {'proposal_id': IDENTITY, 'title': TITLE, 'problem': PROBLEM, 'change': CHANGE, 'target_kind': TARGET_KIND,
+               'target_name': TARGET_NAME, 'observation_ids': IDS, 'cluster_ids': IDS,
+               'note': {'type': 'string', 'minLength': 1, 'maxLength': 1000}}, ('proposal_id',),
               self.revise_prepare, self.revise_apply)
         # The owner's check of a rule: a held operation whose one editable field is the rule's text. It is offered to no
         # agent (``composition.policy.HOST_STAGED_OPERATIONS``); only the filing stages it, in its own transaction.
@@ -279,6 +358,7 @@ class Experience:
         read('agentic_delta_proposals_list', {'state': {'enum': list(PROPOSAL_STATES)}, 'limit': LIMIT, 'cursor': CURSOR}, (),
              self.proposals_list, shared)
         read('agentic_delta_proposal_get', {'proposal_id': IDENTITY}, ('proposal_id',), self.proposal_get, shared)
+        trace_instructions.register(self)       # instruction_at: the Trace's lookup of past instruction texts
         self.runtime.experience = self
         return self
 
@@ -362,10 +442,6 @@ class Experience:
         ctx = applier(self.app, ctx, uow)
         run = self.run(uow, args['run_id'])
         run = self.own_run(ctx, uow, run['id'], run['kind'])
-        if run['kind'] == EXTRACTION and args.get('conversations_end') != conversations.end_token(run):
-            raise DomainError('validation_error', 'An experience extraction is finished only after the report of conversations '
-                              'was read to its end: read experience_conversations page by page and pass the end_token of its '
-                              'last page as conversations_end')
         builder = self.builder(ctx, 'experience_run_finish', args, 'Finish the workflow run')
         builder.record(RUNS, run['id'], run, {'state': 'done', 'finished_at': builder.at,
                                               'result_json': {'summary': args['summary'], **self.progress(uow, run)}},
@@ -381,15 +457,6 @@ class Experience:
             f"SELECT COUNT(*) FROM {RUNS} WHERE state='queued'").fetchone()[0]}
 
     # ----- the reports of an extraction -----------------------------------------------------------------------------------
-
-    def conversations_read(self, ctx, args, options, uow):
-        applier(self.app, ctx, uow)
-        run = self.extraction(uow, args['run_id'])
-        return conversations.Report(self.runtime, uow, run, zone=self.runs.zone).page(offset_of(args))
-
-    def message_read(self, ctx, args, options, uow):
-        applier(self.app, ctx, uow)
-        return conversations.message(self.runtime, uow, args['id'])
 
     def tool_problems(self, ctx, args, options, uow):
         applier(self.app, ctx, uow)
@@ -437,6 +504,88 @@ class Experience:
                              for number, row in enumerate(rows[:limit], 1)],
                 'clusters_total': total[0], 'observations_total': total[1], **page(rows, offset, limit)}
 
+    # ----- classes --------------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def class_slug(uow, class_id):
+        """The slug of a class id, or ``None`` for an observation that has no class."""
+        found = uow.connection.execute(f'SELECT slug FROM {CLASSES} WHERE id=?', (class_id,)).fetchone() if class_id else None
+        return found['slug'] if found else None
+
+    @staticmethod
+    def class_named(uow, slug):
+        """The class with this slug, or ``None``."""
+        found = uow.connection.execute(f'SELECT id, slug, label, definition FROM {CLASSES} WHERE slug=?', (slug.strip(),)).fetchone()
+        return dict(found) if found else None
+
+    @staticmethod
+    def class_choices(uow, ctx):
+        """What follows a refused class slug: the existing slugs, and how a new class is made. Only the Learning Applier can
+        make one, so another agent is told to choose among the existing ones."""
+        existing = ', '.join(row['slug'] for row in uow.connection.execute(f'SELECT slug FROM {CLASSES} ORDER BY created_at, slug'))
+        how = ('If none of them fits, add a class with experience_class_add (label and definition), then file again.'
+               if is_applier(uow, ctx) else
+               'Choose the one that fits best. Only the Learning Applier adds a class, with experience_class_add.')
+        return f'The existing classes: {existing}. {how}'
+
+    def class_rows(self, uow, where='', params=(), limit=None, offset=0):
+        week, month = timestamp(lambda: self.clock() - LAST_WEEK), timestamp(lambda: self.clock() - RECENT)
+        sql = (f"SELECT k.id, k.slug, k.label, k.definition, k.created_by, k.created_at, COUNT(o.id) AS observations, "
+               f"COALESCE(SUM(o.created_at>=?),0) AS observations_last_7_days, "
+               f"COALESCE(SUM(o.created_at>=?),0) AS observations_last_30_days "
+               f"FROM {CLASSES} k LEFT JOIN {OBSERVATIONS} o ON o.class_id=k.id {where} GROUP BY k.id "
+               f"ORDER BY observations DESC, k.created_at, k.slug")
+        values = [week, month, *params]
+        if limit is not None:
+            sql += ' LIMIT ? OFFSET ?'
+            values += [limit + 1, offset]
+        rows = []
+        for row in uow.connection.execute(sql, values):
+            name = uow.connection.execute('SELECT display_name FROM principals WHERE id=?', (row['created_by'],)).fetchone()
+            rows.append({**dict(row), 'created_by': (name['display_name'] if name else None) or row['created_by']})
+        return rows
+
+    def classes_list(self, ctx, args, options, uow):
+        applier(self.app, ctx, uow)
+        limit, offset = args.get('limit', 100), offset_of(args)
+        rows = self.class_rows(uow, limit=limit, offset=offset)
+        total = uow.connection.execute(
+            f'SELECT (SELECT COUNT(*) FROM {CLASSES}), (SELECT COUNT(*) FROM {OBSERVATIONS}), '
+            f'(SELECT COUNT(*) FROM {OBSERVATIONS} WHERE class_id IS NULL)').fetchone()
+        return {'classes': [{**row, 'rank': offset + number} for number, row in enumerate(rows[:limit], 1)],
+                'classes_total': total[0], 'observations_total': total[1], 'observations_without_class': total[2],
+                **page(rows, offset, limit)}
+
+    @staticmethod
+    def check_class(uow, label):
+        """Refuse a label whose slug, or whose words in other capitals and spacing, an existing class has already."""
+        slug, key = slug_of(label), fold(label)
+        if not slug:
+            raise DomainError('validation_error', 'The class was not added. The label needs at least one letter or digit.')
+        for row in uow.connection.execute(f'SELECT slug, label FROM {CLASSES} ORDER BY created_at, slug'):
+            if row['slug'] == slug or fold(row['label']) == key:
+                raise DomainError('validation_error', f'The class was not added. The class "{row["label"]}" (slug {row["slug"]}) '
+                                  f'exists already{"" if fold(row["label"]) == key else " and has the slug this label gives"}: '
+                                  'file under it, or choose a label that differs from it in more than capitals and spacing.')
+        return slug
+
+    def class_prepare(self, ctx, args, options, uow):
+        ctx = applier(self.app, ctx, uow)
+        label, definition = ' '.join(args['label'].split()), args['definition'].strip()
+        slug = self.check_class(uow, label)
+        builder = self.builder(ctx, 'experience_class_add', args, 'Add an observation class')
+        identity = new_id()
+        builder.record(CLASSES, identity, None, {
+            'id': identity, 'slug': slug, 'label': label, 'definition': definition, 'created_by': ctx.principal_id,
+            'created_at': builder.at}, label=label)
+        return builder.build()
+
+    def class_apply(self, ctx, plan, uow):
+        ctx = applier(self.app, ctx, uow)
+        self.check_class(uow, ' '.join(plain(plan.arguments)['label'].split()))
+        row = apply_records(ctx, plan, uow)[0]
+        return {'class': self.class_rows(uow, where='WHERE k.id=?', params=(row['id'],))[0]}
+
     def observation_view(self, uow, row):
         addressed = [dict(found) for found in uow.connection.execute(
             f"SELECT DISTINCT p.id, p.number, p.state FROM {PROPOSALS} p JOIN {LINKS} l ON l.proposal_id=p.id "
@@ -444,8 +593,9 @@ class Experience:
             f"AND p.created_at>=?) ORDER BY p.number", (row['id'], row['cluster_id'], row['created_at']))]
         name = uow.connection.execute('SELECT display_name FROM principals WHERE id=?', (row['created_by'],)).fetchone()
         # ``run_id`` is null for what an agent filed itself (``experience_observation_file``); ``filed_by`` names that agent.
-        view = {'id': row['id'], 'cluster_id': row['cluster_id'], 'kind': row['kind'], 'subject': row['subject'],
-                'text': row['text'], 'evidence': row['evidence_json'], 'occurred_at': row['occurred_at'],
+        view = {'id': row['id'], 'cluster_id': row['cluster_id'], 'kind': row['kind'], 'class': self.class_slug(uow, row['class_id']),
+                'subject': row['subject'], 'text': row['text'], 'evidence': row['evidence_json'], 'events': row['events_json'],
+                'occurred_at': row['occurred_at'],
                 'filed_at': row['created_at'], 'filed_by': (name['display_name'] if name else None) or row['created_by'],
                 'run_id': row['run_id'], 'delta_proposals': addressed}
         if row.get('owner_check'):
@@ -470,8 +620,13 @@ class Experience:
         ctx = applier(self.app, ctx, uow)
         run = self.own_run(ctx, uow, args['run_id'], EXTRACTION)
         builder = self.builder(ctx, 'experience_observations_submit', args, 'File observations')
-        problems, created = [], {}
+        problems, created, unknown_class = [], {}, False
         for number, item in enumerate(args['observations'], 1):
+            found = self.class_named(uow, item['class'])
+            if found is None:
+                unknown_class = True
+                problems.append(f'Observation {number}: no class has the slug "{item["class"].strip()}".')
+                continue
             if ('cluster_id' in item) == ('new_cluster' in item):
                 problems.append(f'Observation {number} names either cluster_id or new_cluster, exactly one of them.')
                 continue
@@ -500,8 +655,10 @@ class Experience:
             builder.record(OBSERVATIONS, identity, None, {
                 'id': identity, 'run_id': run['id'], 'cluster_id': cluster, 'kind': item['kind'],
                 'subject': ' '.join(item['subject'].split()), 'text': item['text'].strip(), 'evidence_json': item['evidence'],
-                'occurred_at': item.get('occurred_at'), 'created_by': ctx.principal_id, 'created_at': builder.at},
-                label=item['subject'])
+                'occurred_at': item.get('occurred_at'), 'created_by': ctx.principal_id, 'created_at': builder.at,
+                'class_id': found['id'], 'events_json': item['events']}, label=item['subject'])
+        if unknown_class:
+            problems.append(self.class_choices(uow, ctx))
         if problems:
             raise DomainError('validation_error', 'Nothing was filed. ' + ' '.join(problems), details={'problems': problems})
         return builder.build()
@@ -517,8 +674,8 @@ class Experience:
                 found = self.cluster_rows(uow, where='WHERE c.id=?', params=(row['cluster_id'],))[0]
                 clusters[row['cluster_id']] = {'id': found['id'], 'label': found['label'], 'observations': found['observations']}
         return {'filed': sum(kind == OBSERVATIONS for kind, _ in made),
-                'observations': [{'id': row['id'], 'subject': row['subject'], 'cluster': clusters[row['cluster_id']]}
-                                 for kind, row in made if kind == OBSERVATIONS],
+                'observations': [{'id': row['id'], 'subject': row['subject'], 'class': self.class_slug(uow, row['class_id']),
+                                  'cluster': clusters[row['cluster_id']]} for kind, row in made if kind == OBSERVATIONS],
                 'new_clusters': [{'id': row['id'], 'label': row['label']} for kind, row in made if kind == CLUSTERS]}
 
     # ----- what agents file themselves ------------------------------------------------------------------------------------
@@ -534,6 +691,14 @@ class Experience:
     def file_prepare(self, ctx, args, options, uow):
         ctx = filer(self.app, ctx, uow)
         subject, text = ' '.join(args['subject'].split()), args['text'].strip()
+        # A class that is named must exist. Left out, it is the class of the kind's own name where there is one, else none.
+        if args.get('class') is None:
+            found = self.class_named(uow, KIND_CLASSES[args['kind']]) if args['kind'] in KIND_CLASSES else None
+        else:
+            found = self.class_named(uow, args['class'])
+            if found is None:
+                raise DomainError('validation_error', f'Nothing was filed. No class has the slug "{args["class"].strip()}". '
+                                                      + self.class_choices(uow, ctx))
         if args.get('occurred_at'):
             try:
                 datetime.fromisoformat(args['occurred_at'].replace('Z', '+00:00'))
@@ -555,7 +720,8 @@ class Experience:
         builder.record(OBSERVATIONS, identity, None, {
             'id': identity, 'run_id': None, 'cluster_id': cluster, 'kind': args['kind'], 'subject': subject, 'text': text,
             'evidence_json': args.get('evidence', []), 'occurred_at': args.get('occurred_at'),
-            'created_by': ctx.principal_id, 'created_at': builder.at,
+            'created_by': ctx.principal_id, 'created_at': builder.at, 'class_id': found['id'] if found else None,
+            'events_json': args.get('events', []),
             'owner_check': UNCHECKED if args['kind'] == OWNER_RULE else None}, label=subject)
         return builder.build()
 
@@ -563,7 +729,8 @@ class Experience:
         ctx = filer(self.app, ctx, uow)
         rows = apply_records(ctx, plan, uow)
         row = next(row for change, row in zip(plan.changes, rows) if change.resource.resource_type == OBSERVATIONS)
-        filed = {'id': row['id'], 'kind': row['kind'], 'subject': row['subject'], 'filed_at': row['created_at']}
+        filed = {'id': row['id'], 'kind': row['kind'], 'class': self.class_slug(uow, row['class_id']), 'subject': row['subject'],
+                 'filed_at': row['created_at']}
         if row['kind'] != OWNER_RULE:
             return {'filed': filed, 'note': FILED_NOTE}
         signoff = self.check_request(ctx, row, uow)
@@ -709,6 +876,47 @@ class Experience:
         if problems:
             raise DomainError('validation_error', 'The proposal was not filed. ' + ' '.join(problems), details={'problems': problems})
 
+    def known_plugins(self, uow):
+        """The ids of the plugins of this installation: what ``plugins_list`` offers."""
+        return {row['artifact_id'] for row in uow.connection.execute("SELECT artifact_id FROM artifacts WHERE kind='plugin'")}
+
+    def known_extensions(self, uow):
+        """The ids of the installed extensions: the owner's startup selection and every extension folder found at start."""
+        found = set(getattr(getattr(self.runtime, 'selection', None), 'ids', ()) or ())
+        registry = getattr(self.runtime, 'extension_registry', None)
+        if registry is not None:
+            found |= {item.id for item in registry.list(connection=uow.connection) if item.folder is not None}
+        return found
+
+    def check_target(self, uow, kind, name):
+        """Refuse a target that is not one of the three kinds with the name each needs, or that names a plugin or extension
+        this installation does not have; the message says what is allowed."""
+        problems = []
+        if kind not in TARGET_KINDS:
+            problems.append('A delta proposal names where its change lands: target_kind is core, plugin or extension.')
+        elif kind == CORE:
+            if name is not None:
+                problems.append('The target core is Qorqbot itself and takes no target_name: leave target_name out. A change in '
+                                'a plugin or an extension is a proposal of its own.')
+        elif name is None:
+            problems.append(f'The target {kind} needs target_name, the id of the {kind}.')
+        else:
+            extensions = self.known_extensions(uow)
+            # An extension's own plugin part is listed with the plugins; it belongs to the extension, so it is not a plugin.
+            plugins = self.known_plugins(uow) - extensions
+            known, other = (plugins, extensions) if kind == PLUGIN else (extensions, plugins)
+            if name not in known:
+                listed = (f'The {kind}s of this installation: {", ".join(sorted(known))}.' if known
+                          else f'This installation has no {kind}s.')
+                elsewhere = ''
+                if name in other:
+                    wrong, right = ('an extension', EXTENSION) if kind == PLUGIN else ('a plugin', PLUGIN)
+                    elsewhere = f' "{name}" is {wrong}: use target_kind {right}.'
+                problems.append(f'No {kind} has the id "{name}". {listed}{elsewhere}')
+        if problems:
+            raise DomainError('validation_error', 'The proposal was not filed. ' + ' '.join(problems),
+                              details={'problems': problems})
+
     def request_of(self, uow, proposal):
         """The proposal's latest approval request as a decoded Signoff row, or ``None``."""
         return uow.repository('signoffs', project_id=None).get(proposal['signoff_id']) if proposal['signoff_id'] else None
@@ -738,7 +946,9 @@ class Experience:
                 'or reject it here. To ask for a change, write in this request\'s thread instead: the proposal stays waiting, and '
                 'the Learning Applier revises it in its next review.')
         # Plain headings: a Signoff's explanation is shown as written, not as Markdown.
-        parts = [head, *([f'What changed in this revision\n{note}'] if note else []), f'Problem\n{proposal["problem"]}',
+        target = target_label(proposal['target_kind'], proposal['target_name'])
+        parts = [*([f'Target: {target}'] if target else []), head, *([f'What changed in this revision\n{note}'] if note else []),
+                 f'Problem\n{proposal["problem"]}',
                  f'Proposed change\n{proposal["change"]}', 'Addresses\n']
         text = '\n\n'.join(parts)
         text += self.addresses(uow, links, EXPLANATION_LIMIT - len(text))
@@ -771,6 +981,7 @@ class Experience:
         run = self.own_run(ctx, uow, args['run_id'], REVIEW)
         observations, clusters = args.get('observation_ids', []), args.get('cluster_ids', [])
         self.check_links(uow, observations, clusters)
+        self.check_target(uow, args['target_kind'], args.get('target_name'))
         if args.get('replaces_id'):
             replaced = uow.repository(PROPOSALS).get(args['replaces_id'])
             if replaced is None:
@@ -784,6 +995,7 @@ class Experience:
         builder.record(PROPOSALS, identity, None, {
             'id': identity, 'number': number, 'run_id': run['id'], 'replaces_id': args.get('replaces_id'),
             'title': ' '.join(args['title'].split()), 'problem': args['problem'].strip(), 'change': args['change'].strip(),
+            'target_kind': args['target_kind'], 'target_name': args.get('target_name'),
             'state': WAITING, 'signoff_id': None, 'requests': 0, 'decided_at': None, 'decided_by': None,
             'created_by': ctx.principal_id, 'created_at': builder.at, 'updated_at': builder.at},
             label=f'Delta proposal {number}')
@@ -823,10 +1035,15 @@ class Experience:
         links = self.links_of(uow, proposal['id'])
         wanted = {'observation': args.get('observation_ids', links['observation']), 'cluster': args.get('cluster_ids', links['cluster'])}
         self.check_links(uow, wanted['observation'], wanted['cluster'])
+        # Naming the kind names the whole target; naming only the name keeps the kind the proposal has.
+        kind = args['target_kind'] if 'target_kind' in args else proposal['target_kind']
+        name = args.get('target_name') if 'target_kind' in args else args.get('target_name', proposal['target_name'])
+        self.check_target(uow, kind, name)
         changes = {key: value for key, value in (('title', ' '.join(args['title'].split()) if 'title' in args else None),
                                                   ('problem', args.get('problem', '').strip() or None),
                                                   ('change', args.get('change', '').strip() or None))
                    if value is not None and value != proposal[key]}
+        changes.update({key: value for key, value in (('target_kind', kind), ('target_name', name)) if value != proposal[key]})
         same_links = all(sorted(wanted[kind]) == links[kind] for kind in links)
         request = self.request_of(uow, proposal)
         if not changes and same_links and request is not None and request['state'] == 'pending':
@@ -904,6 +1121,7 @@ class Experience:
         view = {'id': row['id'], 'number': row['number'], 'title': row['title'], 'state': row['state'],
                 'created_at': row['created_at'], 'updated_at': row['updated_at'], 'decided_at': row['decided_at'],
                 'replaces_id': row['replaces_id'], 'run_id': row['run_id'],
+                'target_kind': row['target_kind'], 'target_name': row['target_name'],
                 'addresses': {'observations': len(links['observation']), 'clusters': len(links['cluster'])},
                 'approval_request': {'signoff_id': row['signoff_id'], 'state': request['state'] if request else None,
                                      'open': open_request, 'requests_filed': row['requests']},

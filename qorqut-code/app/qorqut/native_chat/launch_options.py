@@ -5,8 +5,11 @@
 ``GET  /api/root/agents/<id>/chat/models``    -> ``{client, models}`` the models and efforts the agent's client reports
                                                 (``managed_runtime.model_catalog``); ``models`` is ``[]`` when it could not be asked
 
-The view is ``{client, model, effort, effective_client, clients: {claude: {ready}, codex: {ready}}, session_open}``: ``client``,
-``model`` and ``effort`` are what is stored (``null`` = not set), ``effective_client`` is the client an open would use now
+The view is ``{client, model, effort, default_model, default_effort, effective_client, clients: {claude: {ready}, codex: {ready}},
+session_open}``: ``client``, ``model`` and ``effort`` are what is stored (``null`` = not set), ``default_model`` and ``default_effort``
+are what the session starts with for a field that is not stored (the default of the agent's role on the client an open would use:
+Claude Code's ``managed_runtime.clients.role_defaults``, Codex's ``bootstrap.codex_config.role_model_default``; ``null`` when there is
+none), ``effective_client`` is the client an open would use now
 (``managed_runtime.options.effective_client``), ``clients`` says which CLIs are installed and signed in, ``session_open`` whether
 the agent's session is open (a host is running for it, or one claims to and cannot be verified).
 
@@ -27,7 +30,8 @@ from contextlib import nullcontext
 
 from qorqut_operations.contracts import DomainError
 
-from qorqut.managed_runtime import mode, models, options as stored
+from qorqut.bootstrap import codex_config
+from qorqut.managed_runtime import clients, mode, models, options as stored
 
 FIELDS = stored.FIELDS
 
@@ -56,13 +60,23 @@ def _label(profile: dict) -> str:
         return ""
 
 
+def _role_defaults(client: str, profile: dict):
+    """``(model, effort)`` the agent's role starts on when nothing is stored: the client's own table of role defaults."""
+    role = stored.profile_role(profile)
+    if client == clients.CODEX:
+        return codex_config.role_model_default(role) or (None, None)
+    return clients.role_defaults(client, role)
+
+
 def _view(chat, runtime, profile: dict, agent_id: str, *, ready=None, applied=False) -> dict:
     ready = ready or stored.ready_function()
     options = stored.read(runtime.paths, agent_id)
     effective = stored.effective_client(runtime.paths, agent_id, profile, ready)
     # ``model_fits``: the stored model can be used by the client an open would use (a model of the other client's family is
-    # not passed to it: the client's own default applies until the owner picks one). ``suggestions``: names offered per client.
-    return {**options.public(), "effective_client": effective, "model_fits": models.fits(effective, options.model),
+    # not passed to it: the default of the agent's role, else the client's own, applies until the owner picks one). ``suggestions``: names offered per client.
+    default_model, default_effort = _role_defaults(effective, profile)
+    return {**options.public(), "default_model": default_model, "default_effort": default_effort,
+            "effective_client": effective, "model_fits": models.fits(effective, options.model),
             "clients": {name: {"ready": bool(ready(name))} for name in ("claude", "codex")},
             "suggestions": {name: list(models.SUGGESTIONS[name]) for name in ("claude", "codex")},
             "session_open": False if mode.is_terminal(runtime.paths) else _session_open(getattr(chat, "managed", None), agent_id),

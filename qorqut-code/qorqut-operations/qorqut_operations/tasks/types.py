@@ -15,9 +15,11 @@ action. Both are single lines stored only while they hold something.
 
 A delegated Task may carry a ``plan``: the ordered step instructions its worker follows. The Task holds the plan as it
 was handed over; where the work stands on it is the host's reading (see ``TaskOperations.plan_steps``).
-A step is its instruction text, or ``{text, notify, check}`` when it carries a notify tag (tell the coordinator when the
-step starts, is done, or both) or a check (what finishes it besides the worker's word). A step with neither is stored as
-the plain text, so a plan without tags is stored exactly as before steps could carry any.
+A step is its instruction text, or ``{text, notify, check, context, hooks}`` when it carries any of them: a notify tag (tell
+the coordinator when the step starts, is done, or both), a check (what finishes it besides the worker's word), context (up
+to eight sources handed over with the step) or hooks (actions run when something happens to the step). The rules for these
+four are the workflow engine's, restated here. A step with none is stored as the plain text, so a plan without them is
+stored exactly as before steps could carry any.
 ``queue_rank`` orders a worker's open Tasks: lower comes first, and a Task without one sorts as zero.
 ``plan_template`` names the saved plan the steps were copied from at hand-over, when there was one; the Task's own plan
 is what is worked, so later changes to the template never reach it.
@@ -29,6 +31,8 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime
+import json
+import re
 import unicodedata
 
 from qorqut_operations import owner_text
@@ -79,10 +83,27 @@ RECORD_TYPE_SCHEMA = {"anyOf": [{"type": "string", "pattern": TYPE_ID.pattern}, 
                       "description": "A record type an extension adds, by its id from tasks_config_get record_types. It sets "
                                      "task_type to the type's base. Its extra fields go in fields, together with the Task's "
                                      "other custom fields, because fields is replaced as a whole. Null clears it."}
+# The fields a plan step may carry beside its text, in the order the engine names them.
+STEP_FIELDS = ("notify", "check", "context", "hooks")
 NOTIFY_TAGS = ("start", "done", "both")
-# What finishes a step besides the worker's word, and the one field that may name the check's target.
-CHECK_TARGETS = {"review": None, "signoff": "signoff_id", "task": "task_id", "file": "path"}
+# What finishes a step besides the worker's word, and the one field that may name the check's target. A ``tool`` check
+# names a package tool, ``package-id/entry-id``: the engine runs it when the step is marked done.
+CHECK_TARGETS = {"review": None, "signoff": "signoff_id", "task": "task_id", "file": "path", "tool": "tool"}
 TARGET_LIMITS = {"signoff_id": 100, "task_id": 100, "path": 1000}
+# A reference to an entry of the instruction store, as the workflow engine writes it (restated, as the other limits are).
+REF = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}")
+REF_PATTERN = REF.pattern
+# The step id the engine gives a plan's step by its place: ``s1``, ``s2``, ...
+STEP_ID = re.compile(r"s([1-9][0-9]*)")
+CONTEXT_LIMIT = 8
+CONTEXT_KINDS = ("ref", "from_step", "tool")
+HOOK_EVENTS = ("started", "done", "submitted", "approved", "returned", "skipped")
+HOOK_ACTIONS = ("text", "text_ref", "tool", "notify")
+HOOK_RECIPIENTS = ("coordinator", "agent", "starter")
+HOOK_ACTION_LIMIT = 5
+HOOK_TEXT_LIMIT = 4000
+# One step with all its fields, serialized.
+STEP_OBJECT_LIMIT = 4000
 NOTIFY_SCHEMA = {"enum": list(NOTIFY_TAGS),
                  "description": "Tell the coordinator about this step: start (when it becomes the step in hand), done (when "
                                 "it is finished) or both. Left out, nobody is told. The start of the first step is the "
@@ -91,22 +112,55 @@ NOTIFY_SCHEMA = {"enum": list(NOTIFY_TAGS),
 CHECK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["kind"],
                 "properties": {"kind": {"enum": list(CHECK_TARGETS)},
                                **{name: {"type": "string", "minLength": 1, "maxLength": limit}
-                                  for name, limit in TARGET_LIMITS.items()}},
+                                  for name, limit in TARGET_LIMITS.items()},
+                               "tool": {"type": "string", "pattern": REF_PATTERN}},
                 "description": "What finishes this step besides the worker saying so. review: the coordinator confirms it. "
                                "signoff: the owner has responded to the Signoff signoff_id (approved or answered it, "
                                "whatever the answer says; a rejected or cancelled one never passes). task: another Task, "
                                "task_id, is done. file: the file at path exists in the worker's own agent folder or the "
-                               "Task's project folder and is not empty. Name only the field of the chosen kind; left out, "
-                               "the worker names it as evidence when marking the step done."}
+                               "Task's project folder and is not empty. tool: the package tool named in tool, "
+                               "package-id/entry-id, is run when the worker marks the step done and must pass it; its "
+                               "feedback comes back to the worker when it does not. Name only the field of the chosen kind; "
+                               "left out, the worker names it as evidence when marking the step done (not for tool, which "
+                               "always names its tool)."}
+CONTEXT_SCHEMA = {"type": "array", "minItems": 1, "maxItems": CONTEXT_LIMIT,
+                  "items": {"type": "object", "additionalProperties": False, "minProperties": 1, "maxProperties": 1,
+                            "properties": {"ref": {"type": "string", "pattern": REF_PATTERN},
+                                           "from_step": {"type": "string", "pattern": STEP_ID.pattern},
+                                           "tool": {"type": "string", "pattern": REF_PATTERN}}},
+                  "description": f"What is handed over with the step when it becomes the step in hand, up to {CONTEXT_LIMIT} "
+                                 "sources, each one of: ref (a saved text of the instruction store, package-id/entry-id, "
+                                 "frozen when the plan starts), from_step (an earlier step of this plan, s1, s2, ...: its note "
+                                 "and output), tool (a package tool, package-id/entry-id, run once when the step becomes "
+                                 "the step in hand; its answer is the context)."}
+HOOKS_SCHEMA = {"type": "object", "additionalProperties": False,
+                "properties": {event: {"type": "array", "minItems": 1, "maxItems": HOOK_ACTION_LIMIT,
+                                       "items": {"type": "object", "additionalProperties": False, "minProperties": 1,
+                                                 "maxProperties": 1,
+                                                 "properties": {"text": {"type": "string", "minLength": 1,
+                                                                         "maxLength": HOOK_TEXT_LIMIT},
+                                                                "text_ref": {"type": "string", "pattern": REF_PATTERN},
+                                                                "tool": {"type": "string", "pattern": REF_PATTERN},
+                                                                "notify": {"enum": list(HOOK_RECIPIENTS)}}}}
+                               for event in HOOK_EVENTS},
+                "description": "Actions run when something happens to the step, by event: started (it became the step in "
+                               "hand), done, submitted (handed in for review), approved, returned (sent back) or skipped. "
+                               f"Each event takes up to {HOOK_ACTION_LIMIT} actions, run in order, each one of: text (up to "
+                               f"{HOOK_TEXT_LIMIT} characters, handed to the worker), text_ref (a saved text, "
+                               "package-id/entry-id, handed to the worker), tool (a package tool; when it answers an object "
+                               "with a text, that text is handed to the worker) or notify (coordinator, agent or starter: "
+                               "that principal gets an inbox note). An action that fails is recorded and never stops the "
+                               "step."}
 PLAN_STEP_SCHEMA = {"anyOf": [
     {"type": "string", "minLength": 1, "maxLength": PLAN_TEXT_LIMIT},
     {"type": "object", "additionalProperties": False, "required": ["text"],
      "properties": {"text": {"type": "string", "minLength": 1, "maxLength": PLAN_TEXT_LIMIT},
-                    "notify": NOTIFY_SCHEMA, "check": CHECK_SCHEMA}}]}
+                    "notify": NOTIFY_SCHEMA, "check": CHECK_SCHEMA, "context": CONTEXT_SCHEMA, "hooks": HOOKS_SCHEMA}}]}
 PLAN_SCHEMA = {"type": "array", "maxItems": PLAN_STEP_LIMIT, "items": PLAN_STEP_SCHEMA,
                "description": f"The steps the worker follows, in order: at most {PLAN_STEP_LIMIT}, each one instruction of at "
                               f"most {PLAN_TEXT_LIMIT} characters, including where to stop and ask. A step is its text, or "
-                              "{text, notify, check} to have the coordinator told about it or to say what finishes it. "
+                              "{text, notify, check, context, hooks} to have the coordinator told about it, to say what finishes it, "
+                              "to hand sources over with it or to run actions when something happens to it. "
                               "Leave the plan out for a quick Task that needs only the brief. Replaces an earlier plan as a "
                               "whole; an empty list removes it. While the earlier plan has an unfinished step with a check, "
                               "only the coordinator or the owner replaces or removes it."}
@@ -151,6 +205,12 @@ def normalize_check(value):
     if extra:
         allowed = f"takes only {target} besides its kind" if target else "takes nothing besides its kind"
         raise DomainError("validation_error", f"A {kind} check {allowed}; remove {', '.join(map(str, extra))}")
+    if kind == "tool":
+        # A tool check always names its tool: nothing the worker says when marking the step done could.
+        named = value["tool"].strip() if isinstance(value.get("tool"), str) else ""
+        if not REF.fullmatch(named):
+            raise DomainError("validation_error", "A tool check names its tool as package-id/entry-id")
+        return {"kind": kind, "tool": named}
     if target is None or value.get(target) is None:
         return {"kind": kind}
     named = value[target].strip() if isinstance(value[target], str) else ""
@@ -159,15 +219,82 @@ def normalize_check(value):
     return {"kind": kind, target: named}
 
 
-def normalize_step(step):
-    """One plan step in its stored form: the plain text, or ``{text, notify, check}`` when it carries a tag."""
+def reference(value, what):
+    """A reference to an entry of the instruction store, as written; refuses any other text with what it was for."""
+    named = value.strip() if isinstance(value, str) else ""
+    if not REF.fullmatch(named):
+        raise DomainError("validation_error", f"{what} names an entry as package-id/entry-id")
+    return named
+
+
+def normalize_context(value, position=None):
+    """A step's context in its stored form: a list of one-source objects; refuses any other shape with the reason.
+
+    ``position`` is the step's place in its plan, counted from one: a ``from_step`` must then name an earlier step by the
+    id the engine gives it (``s1`` is the first). Without it, only the shape of the id is checked."""
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= CONTEXT_LIMIT:
+        raise DomainError("validation_error", f"A step's context is a list of 1 to {CONTEXT_LIMIT} sources")
+    stored = []
+    for item in value:
+        if not isinstance(item, Mapping) or len(item) != 1 or next(iter(item)) not in CONTEXT_KINDS:
+            raise DomainError("validation_error", "Each context source is one of " + ", ".join("{%s}" % kind for kind in CONTEXT_KINDS))
+        kind, source = next(iter(item.items()))
+        if kind == "from_step":
+            named = source.strip() if isinstance(source, str) else ""
+            found = STEP_ID.fullmatch(named)
+            if not found:
+                raise DomainError("validation_error", "A context from_step names a step of the plan as s1, s2, and so on")
+            if position is not None and int(found.group(1)) >= position:
+                raise DomainError("validation_error", f"A context from_step names an earlier step; {named} does not come "
+                                                      f"before step s{position}")
+            stored.append({kind: named})
+        else:
+            stored.append({kind: reference(source, f"A context {kind}")})
+    return stored
+
+
+def normalize_hooks(value):
+    """A step's hooks in their stored form: events with their actions, in order; refuses any other shape with the reason."""
+    if not isinstance(value, Mapping):
+        raise DomainError("validation_error", "A step's hooks are {event: [action, ...]}")
+    stored = {}
+    for event, actions in value.items():
+        if event not in HOOK_EVENTS:
+            raise DomainError("validation_error", f"A hook event is one of {', '.join(HOOK_EVENTS)}; remove {event}")
+        if not isinstance(actions, (list, tuple)) or not 1 <= len(actions) <= HOOK_ACTION_LIMIT:
+            raise DomainError("validation_error", f"The {event} hook is a list of 1 to {HOOK_ACTION_LIMIT} actions")
+        items = []
+        for action in actions:
+            if not isinstance(action, Mapping) or len(action) != 1 or next(iter(action)) not in HOOK_ACTIONS:
+                raise DomainError("validation_error", "A hook action is one of " + ", ".join("{%s}" % kind for kind in HOOK_ACTIONS))
+            kind, source = next(iter(action.items()))
+            if kind == "text":
+                text = source.strip() if isinstance(source, str) else ""
+                if not text or len(text) > HOOK_TEXT_LIMIT:
+                    raise DomainError("validation_error", f"A hook text is 1 to {HOOK_TEXT_LIMIT} characters")
+                items.append({kind: text})
+            elif kind == "notify":
+                if source not in HOOK_RECIPIENTS:
+                    raise DomainError("validation_error", "A hook notify names " + ", ".join(HOOK_RECIPIENTS))
+                items.append({kind: source})
+            else:
+                items.append({kind: reference(source, f"A hook {kind}")})
+        stored[event] = items
+    return stored
+
+
+def normalize_step(step, position=None):
+    """One plan step in its stored form: the plain text, or ``{text, notify, check, context, hooks}`` when it carries any.
+
+    ``position`` is the step's place in its plan, counted from one, when it is known (see ``normalize_context``). A whole
+    step, with every field, serializes to at most ``STEP_OBJECT_LIMIT`` characters."""
     if isinstance(step, str):
         return step.strip()
     if not isinstance(step, Mapping):
         return step
-    extra = sorted(set(step) - {"text", "notify", "check"})
+    extra = sorted(set(step) - {"text", *STEP_FIELDS})
     if extra or not isinstance(step.get("text"), str):
-        raise DomainError("validation_error", "A plan step is its text, or {text, notify, check}"
+        raise DomainError("validation_error", "A plan step is its text, or {text, " + ", ".join(STEP_FIELDS) + "}"
                                               + (f"; remove {', '.join(map(str, extra))}" if extra else ""))
     stored = {"text": step["text"].strip()}
     if step.get("notify") is not None:
@@ -176,6 +303,17 @@ def normalize_step(step):
         stored["notify"] = step["notify"]
     if step.get("check") is not None:
         stored["check"] = normalize_check(step["check"])
+    # An empty list of sources or set of hooks says nothing, so it is stored as nothing.
+    if step.get("context"):
+        stored["context"] = normalize_context(step["context"], position)
+    elif step.get("context") is not None and not isinstance(step["context"], (list, tuple)):
+        raise DomainError("validation_error", f"A step's context is a list of 1 to {CONTEXT_LIMIT} sources")
+    if step.get("hooks"):
+        stored["hooks"] = normalize_hooks(step["hooks"])
+    elif step.get("hooks") is not None and not isinstance(step["hooks"], Mapping):
+        raise DomainError("validation_error", "A step's hooks are {event: [action, ...]}")
+    if len(json.dumps(stored, ensure_ascii=False, separators=(",", ":"))) > STEP_OBJECT_LIMIT:
+        raise DomainError("validation_error", f"A plan step with all its fields is at most {STEP_OBJECT_LIMIT} characters")
     return stored if len(stored) > 1 else stored["text"]
 
 
@@ -187,6 +325,11 @@ def step_text(step):
 def step_tags(step):
     """The notify tag and check of a stored plan step, holding only what the step carries."""
     return {} if isinstance(step, str) else {name: deepcopy(step[name]) for name in ("notify", "check") if name in step}
+
+
+def step_fields(step):
+    """The notify tag, check, context and hooks of a stored plan step, holding only what the step carries."""
+    return {} if isinstance(step, str) else {name: deepcopy(step[name]) for name in STEP_FIELDS if name in step}
 
 
 def attributes(task):
@@ -214,7 +357,7 @@ def apply_attributes(current, edits, states=()):
         if isinstance(given.get(name), str):
             values[name] = normalize_state(given[name])
     if isinstance(given.get("plan"), (list, tuple)):
-        values["plan"] = [normalize_step(step) for step in given["plan"]]
+        values["plan"] = [normalize_step(step, number) for number, step in enumerate(given["plan"], 1)]
     if values["status_line"] != attributes(current)["status_line"]:
         # Checked when the line changes, so a Task whose older line predates the rule can still be written.
         problem = owner_text.problem(values["status_line"])
@@ -271,11 +414,11 @@ def validate_plan(values):
     plan, rank, template = values["plan"], values["queue_rank"], values["plan_template"]
     if not isinstance(plan, list) or len(plan) > PLAN_STEP_LIMIT:
         raise DomainError("validation_error", f"A plan is at most {PLAN_STEP_LIMIT} steps")
-    for step in plan:
+    for number, step in enumerate(plan, 1):
         if isinstance(step, Mapping):
-            # A tagged step is stored only in its normalized form; a step without tags is stored as its text.
-            if "text" not in step or len(step) < 2 or normalize_step(step) != step:
-                raise DomainError("validation_error", "A plan step is its text, or {text, notify, check}")
+            # A step with fields is stored only in its normalized form; a step without any is stored as its text.
+            if "text" not in step or len(step) < 2 or normalize_step(step, number) != step:
+                raise DomainError("validation_error", "A plan step is its text, or {text, " + ", ".join(STEP_FIELDS) + "}")
         text = step_text(step) if isinstance(step, (str, Mapping)) else None
         if not isinstance(text, str) or not text or text != text.strip() or len(text) > PLAN_TEXT_LIMIT:
             raise DomainError("validation_error", f"A plan is at most {PLAN_STEP_LIMIT} steps, each one instruction of at most "

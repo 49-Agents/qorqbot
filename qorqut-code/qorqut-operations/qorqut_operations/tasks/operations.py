@@ -121,6 +121,10 @@ class TaskOperations:
         # ``plan_guard(ctx, task, uow)``: the host's refusal of a caller who may not replace or remove the plan ``task``
         # holds now. It is asked in every Task write that would change the stored plan, whatever operation carries it.
         self.plan_guard = None
+        # ``plan_check(ctx, task, uow)``: the host's refusal of a plan that names entries of the instruction store it
+        # cannot resolve. ``task`` is the Task as this write leaves it. It is asked when a write sets a plan, in the stage
+        # that only reads, so the host may take the instruction store's lock; the plan was already checked for its shape.
+        self.plan_check = None
         # ``record_types``: the host's provider of the record types extensions add (see ``record_types``), asked at each
         # operation: ``active(uow)`` for what writes are judged against, ``for_caller(ctx, uow)`` for what
         # ``tasks_config_get`` lists. Without the host there are none.
@@ -625,6 +629,8 @@ class TaskOperations:
         apply_attributes(current, edits, states)
         if before and self.plan_guard is not None and attributes(current)["plan"] != attributes(before)["plan"]:
             self.plan_guard(ctx, before, uow)
+        if self.plan_check is not None and attributes(current)["plan"] and attributes(current)["plan"] != attributes(before or {})["plan"]:
+            self.plan_check(ctx, current, uow)
         if link_edit is not None:
             links.edit(self, ctx, current, identity, link_edit, uow, builder)
         for key, value in edits.items():

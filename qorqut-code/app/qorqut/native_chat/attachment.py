@@ -311,16 +311,16 @@ class AttachmentService:
             return (f"{CLIENT_NAMES[chosen.provider]} resume of the selected conversation submitted; "
                     "readiness is not confirmed and no role was bootstrapped")
 
-    def _command(self, chosen, shell_pid: int) -> str:
+    def _command(self, chosen, shell_pid: int, profile: dict) -> str:
         """The one exact resume command, after checking the capability of the executable the pane's shell will really run. The
-        agent's stored model and effort are appended, as for every start Qorqbot types."""
+        agent's model and effort are appended, as for every start Qorqbot types."""
         conversation = chosen.conversation_id
         if not UUID.fullmatch(conversation):
             raise DomainError("invalid_transition", "The selected conversation id is not resumable")
         executable = effective_executable("claude", shell_pid)
         if not features.probe(executable).get("resume"):
             raise DomainError("unsupported_runtime", "The installed Claude Code does not document --resume")
-        return f"claude --resume {conversation}" + start_flags(self.runtime.paths, chosen.agent_id)
+        return f"claude --resume {conversation}" + start_flags(self.runtime.paths, profile)
 
     def _launch(self, profile: dict, chosen, authorized: str) -> None:
         """Type the one exact resume command. Caller holds the agent's lock. The selection and the pane are re-read at the last
@@ -334,7 +334,7 @@ class AttachmentService:
         first = backend.pane_observation(profile, client)
         if first["state"] != "present" or first["kind"] != "shell":
             raise DomainError("invalid_transition", "The terminal is not an idle shell")
-        command = self._command(chosen, first["pane_pid"])
+        command = self._command(chosen, first["pane_pid"], profile)
         self._recheck(profile, authorized, first)
         code, _ = broker.tmux("send-keys", "-t", first["pane_id"], "C-u")
         if code:

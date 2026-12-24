@@ -1,4 +1,5 @@
 """The local channel: listen, connect, who connected, and the control token."""
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -122,6 +123,17 @@ class Channel(unittest.TestCase):
         self.assertTrue(self.path.exists())
         second = channel.listen(self.path)
         second.close()
+
+    @unittest.skipIf(sys.platform == "win32", "a Windows channel is a named pipe, not a file that can be left behind")
+    def test_a_socket_somebody_still_listens_on_is_never_taken_over(self):
+        first = channel.listen(self.path)
+        self.addCleanup(first.close)
+        with self.assertRaises(OSError) as raised:
+            channel.listen(self.path)
+        self.assertEqual(raised.exception.errno, errno.EADDRINUSE)
+        self.assertTrue(self.path.is_socket())
+        client = channel.connect(self.path, timeout=2)                 # the first listener still has its path
+        client.close()
 
     @unittest.skipIf(places.channel_path_limit() is None, "this system has no channel path limit")
     def test_a_path_too_long_is_refused(self):

@@ -705,6 +705,23 @@ class ReviewTests(PlanFixture):
         self.refused(self.step(self.lead, 'confirm', task, step_id='s2', approved=False, feedback='No'), 'already completed')
         self.ok(self.step(self.worker, 'done', task, step_id='s3'))
 
+    def test_a_long_feedback_has_the_room_in_the_notice_and_a_cut_one_says_where_it_is_in_full(self):
+        task = self.reviewed()
+        self.ok(self.step(self.worker, 'done', task, step_id='s2', note='They accept 400.'))
+        feedback = ' '.join(f'Point {number} of the feedback.' for number in range(1, 31))
+        self.assertTrue(500 < len(feedback) <= 1000, len(feedback))
+        self.ok(self.step(self.lead, 'confirm', task, step_id='s2', approved=False, feedback=feedback))
+        kind, summary, who = self.told(task)[1]
+        self.assertEqual((kind, who), ('plan_step_returned', [self.worker]))
+        # The feedback comes first after the step's name and the step's text is left out; the notice ends with where to read all of it.
+        self.assertTrue(summary.startswith('Step s2 of "Make the offer" was sent back. Feedback: Point 1 of the feedback. Point 2 '), summary)
+        self.assertTrue(summary.endswith('… Fix it and mark the step done again. The feedback is cut short; tasks_get shows it in full.'),
+                        summary)
+        self.assertNotIn('Agree the price', summary)
+        self.assertTrue(490 < len(summary) <= 500, len(summary))
+        # It is the tool the notice names that shows the whole of it.
+        self.assertEqual(self.read(self.worker, task)['plan_steps'][1]['feedback'], feedback)
+
     def test_sent_back_handed_in_again_and_approved(self):
         task = self.reviewed()
         self.ok(self.step(self.worker, 'done', task, step_id='s2', note='They accept 400.'))
@@ -713,7 +730,7 @@ class ReviewTests(PlanFixture):
         self.assertEqual(back['plan_steps'][1], {'id': 's2', 'text': 'Agree the price', 'state': 'active', 'check': 'review',
                                                  'feedback': 'Get it in writing.', 'current': True})
         self.assertEqual(back['next_step']['id'], 's2')
-        self.assertEqual(self.told(task)[1], ('plan_step_returned', 'Step s2 of "Make the offer" was sent back: Agree the price. '
+        self.assertEqual(self.told(task)[1], ('plan_step_returned', 'Step s2 of "Make the offer" was sent back. '
                                               'Feedback: Get it in writing. Fix it and mark the step done again.', [self.worker]))
         self.assertEqual(self.read(self.worker, task)['plan_steps'][1]['feedback'], 'Get it in writing.')
         self.refused(self.step(self.lead, 'confirm', task, step_id='s2', approved=True), 'does not wait for confirmation')
@@ -1050,7 +1067,8 @@ class CheckTests(PlanFixture):
     def test_a_check_is_looked_up_even_when_the_step_before_finishes_meanwhile(self):
         asked = self.question()
         task = self.planned('Ordered', plan=['First', {'text': 'Pay', 'check': {'kind': 'signoff', 'signoff_id': asked['id']}}, 'Third'])
-        workflows = self.layer.workflows
+        # The step runner works the plan run on a layer of its own, so that is where the other call lands in between.
+        workflows = self.plans.runner.workflows()
         read, calls = workflows.plan_run, []
 
         def plan_run(key):
