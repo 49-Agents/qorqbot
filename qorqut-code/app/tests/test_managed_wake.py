@@ -7,11 +7,13 @@ process is ``test_managed_end_to_end``.
 """
 
 from pathlib import Path
+import json
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut.composition.compactions import SCHEMA as COMPACTION_SCHEMA
 
 from qorqut.agents import activity as activity_module
 from qorqut.bootstrap import compaction_opening
@@ -27,6 +29,9 @@ from test_managed_chat_send import AGENT, CONVERSATION, OPEN_VIEW, OWNER, ChatCa
 class WakeCase(ChatCase):
     def setUp(self):
         super().setUp()
+        for statement in COMPACTION_SCHEMA:
+            self.db.connection.execute(statement)
+        self.runtime.compaction_handoff = SimpleNamespace(rows=self.handoff)
         self.opener = self.chat.opener
         self.opener._spawn = lambda target, *args: target(*args)  # inline: the wake is finished when the call returns
         self.addCleanup(FAILURES._streaks.clear) if hasattr(FAILURES, "_streaks") else None
@@ -34,6 +39,21 @@ class WakeCase(ChatCase):
         self.delivered = []
         self.adapter.submit = self.submit
         self.adapter.name = "managed"
+
+    @staticmethod
+    def handoff(uow, agent_id):
+        def newest(where):
+            found = uow.connection.execute(
+                f"SELECT * FROM compactions WHERE agent_id=? AND opened_at IS {where} "
+                "ORDER BY requested_at DESC,rowid DESC LIMIT 1", (agent_id,)).fetchone()
+            if found is None:
+                return None
+            result = dict(found)
+            for field in ("request_json", "filing_json", "opened_json"):
+                if result.get(field):
+                    result[field] = json.loads(result[field])
+            return result
+        return newest("NULL"), newest("NOT NULL")
 
     def submit(self, profile, session, text, **options):
         from qorqut.native_chat.contracts import OwnerInputOutcome
@@ -517,12 +537,20 @@ class SourceTests(WakeCase):
         workspace = Path(self.profile()["workspace"])
         (workspace / ".qorqut").mkdir(parents=True)
         compaction_opening.stage(workspace, "handoff", "previous-conversation", "Open the new conversation")
+        self.db.connection.execute(
+            "INSERT INTO compactions(id,agent_id,reason,requested_at,request_json,listed_from,listed_until) "
+            "VALUES('handoff',?,'owner','now',?,'now','now')",
+            (AGENT, json.dumps({"session_id": "previous-conversation"})))
+        self.db.connection.commit()
         return workspace
 
     def accept_opening(self, workspace):
         marker = compaction_opening.staged(workspace, "handoff")
         self.assertTrue(compaction_opening.release(workspace, marker, CONVERSATION))
         compaction_opening.publish(workspace, "handoff", CONVERSATION)
+        self.db.connection.execute("UPDATE compactions SET opened_at='opened',opened_json=? WHERE id='handoff'",
+                                   (json.dumps({"closed": "previous-conversation", "session": CONVERSATION}),))
+        self.db.connection.commit()
 
     def test_bound_chat_input_and_nudge_wait_for_the_handoff_then_deliver(self):
         pin = self.open()
@@ -531,7 +559,7 @@ class SourceTests(WakeCase):
         workspace = self.stage_opening()
         text = "Keep this owner message for the new conversation."
         result = self.chat.send(OWNER, AGENT, text, "key-after-opening", pin)
-        self.assertEqual(result["input"]["state"], "waiting")
+        self.assertEqual((result["held"], result["input"]["state"]), (True, "held"))
         self.assertFalse(self.arbiter.dispatch(AGENT))
         nudge = self.request(TYPE_NUDGE, "nudge-after-opening")
         before = self.arbiter.submit(nudge)
@@ -539,6 +567,7 @@ class SourceTests(WakeCase):
         self.assertEqual(self.delivered, [])
 
         self.accept_opening(workspace)
+        self.chat.release_held(self.profile())
         self.assertTrue(self.arbiter.dispatch(AGENT))
         self.assertFalse(self.arbiter.dispatch(AGENT))
         self.assertEqual(self.delivered, [text])
@@ -551,14 +580,15 @@ class SourceTests(WakeCase):
         compaction_opening.pause(workspace, "handoff")
         text = "Send this after compaction."
         key = "key-pinless-after-opening"
-        with self.assertRaises(DomainError) as refused:
-            self.chat.send(OWNER, AGENT, text, key)
-        self.assertEqual((refused.exception.code, refused.exception.retryable), ("binding_not_ready", True))
+        held = self.chat.send(OWNER, AGENT, text, key)
+        self.assertEqual((held["held"], held["input"]["state"], held["created"]), (True, "held", True))
         self.assertFalse(compaction_opening.staged(workspace, "handoff")["paused"])
         self.assertEqual((self.inputs(), self.managed.opened, self.delivered), (0, [], []))
 
         self.bring_up()
         self.accept_opening(workspace)
+        self.registry.reconcile(self.profile(), self.probe.observe(self.profile()))
+        self.chat.release_held(self.profile())
         result = self.chat.send(OWNER, AGENT, text, key)
         self.assertEqual(result["input"]["state"], "waiting")
         self.assertTrue(self.arbiter.dispatch(AGENT))
@@ -570,15 +600,15 @@ class SourceTests(WakeCase):
         marker = compaction_opening.staged(workspace, "handoff")
         self.assertTrue(compaction_opening.release(workspace, marker, CONVERSATION))
         compaction_opening.pause(workspace, "handoff")
-        with self.assertRaises(DomainError) as refused:
-            self.chat.send(OWNER, AGENT, "Try again", "key-uncertain-retry")
-        self.assertEqual(refused.exception.code, "resume_failed")
+        held = self.chat.send(OWNER, AGENT, "Try again", "key-uncertain-retry")
+        self.assertEqual((held["held"], held["input"]["state"]), (True, "held"))
         self.assertTrue(compaction_opening.staged(workspace, "handoff")["paused"])
         self.assertEqual((self.inputs(), self.managed.opened), (0, []))
 
         result = self.chat.send(OWNER, AGENT, "Start a new conversation", "key-uncertain-new", new_conversation=True)
         self.assertIsNone(compaction_opening.staged(workspace, "handoff"))
         self.assertEqual(result["input"]["state"], "waiting")
+        self.assertEqual(self.db.count("native_held_inputs"), 1)
 
     def test_new_chat_clears_a_paused_opening_that_was_never_received(self):
         self.owner_row()
@@ -597,9 +627,8 @@ class SourceTests(WakeCase):
         self.owner_row()
         workspace = self.stage_opening()
         compaction_opening.pause(workspace, "handoff")
-        with self.assertRaises(DomainError) as refused:
-            self.chat.send(OWNER, AGENT, "Try again", "key-never-received-retry")
-        self.assertEqual((refused.exception.code, refused.exception.retryable), ("binding_not_ready", True))
+        held = self.chat.send(OWNER, AGENT, "Try again", "key-never-received-retry")
+        self.assertEqual((held["held"], held["input"]["state"]), (True, "held"))
         marker = compaction_opening.staged(workspace, "handoff")
         self.assertFalse(marker["paused"])
         self.assertEqual((self.inputs(), self.managed.opened), (0, []))

@@ -430,10 +430,10 @@ const between = (from, to) => {
 };
 function statusParts({session, entries = 0, inputs = 0, viewing = true, local = false, sending = false}) {
   const body = between('  const hasHistory = ', '  // ---- slash commands') + between('  function emptyState() {', '  // ---- managed runtime') + between('  const sessionLineText = ', '  // One repaint');
-  return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'earlier', 'shownInChat',
+  return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'earlier', 'held', 'shownInChat',
     `const readOnly = false; ${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
     new Map(Array.from({length: entries}, (_, i) => [`e${i}`, {id: `e${i}`, speaker: 'user'}])), {length: inputs}, local,
-    {has: () => sending}, 'scope', {has: () => false}, 'agent-1', [], () => true);
+    {has: () => sending}, 'scope', {has: () => false}, 'agent-1', [], [], () => true);
 }
 // What the owner reads in each state: the session line, the empty state in the middle of the pane, and the composer's placeholder.
 function wording(options) {
@@ -660,7 +660,7 @@ test('the refusal words and which refusals are only "not yet"', () => {
 });
 
 test('the real submit sends a closed agent’s message with no pin, and a live agent’s with its pin; an unavailable command is refused first', async () => {
-  const submitSource = between('  async function submit(text) {', '  // A definitely undelivered input is resent');
+  const submitSource = between('  const COMPACTION_PIN_RACE =', '  function takeInput(item)') + between('  async function submit(text) {', '  // A definitely undelivered input is resent');
   const run = async (session, binding) => {
     const admitted = [], banners = [];
     const names = ['composerScope', 'selectedFiles', 'canSend', 'session', 'slashCommands', 'commandCatalog', 'label', 'showBanner', 'GLOBAL_CHAT_SENDS', 'GLOBAL_CHAT_INFLIGHT',

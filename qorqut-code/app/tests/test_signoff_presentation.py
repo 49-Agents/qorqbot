@@ -94,7 +94,38 @@ class GetTest(unittest.TestCase):
             self.assertNotIn(key, shown)
         self.assertEqual(shown["review_scope"], value["review_scope"])
         self.assertEqual((shown["created_at"], shown["updated_at"]), (value["created_at"], value["updated_at"]))
-        self.assertEqual(present("signoffs_get", envelope(value), "full")["data"]["signoff"], value)
+        expected = {**value, "preview": {"title": "Plan the workshop", "same_as_signoff": ["input", "explanation"]}}
+        self.assertEqual(present("signoffs_get", envelope(value), "full")["data"]["signoff"], expected)
+
+    def test_full_read_leaves_out_exact_copies_of_the_form_from_preview(self):
+        draft = {"revision": 2, "values": {"body": "text"}}
+        history = {"items": [draft], "next_before": None}
+        submission = {"id": "u1", "payload": {"answers": []}}
+        value = signoff(draft_review=draft, draft_history=history)
+        value["preview"]["replaces_id"] = "s0"
+        saved = envelope(value, submission=submission)
+        snapshot = copy.deepcopy(saved)
+        full = present("signoffs_get", saved, "full")["data"]
+        self.assertEqual(saved, snapshot)
+        self.assertEqual(full["signoff"]["input"], value["input"])
+        self.assertEqual(full["signoff"]["preview"],
+                         {"title": "Plan the workshop", "replaces_id": "s0",
+                          "same_as_signoff": ["input", "explanation"]})
+        self.assertEqual(full["signoff"]["decision"], value["decision"])
+        self.assertEqual(full["signoff"]["draft_review"], draft)
+        self.assertEqual(full["signoff"]["draft_history"], history)
+        self.assertEqual(full["submission"], submission)
+
+    def test_full_read_keeps_preview_input_when_it_differs_from_signoff_input(self):
+        other_form = {**question_form(), "explanation": "Different explanation."}
+        value = signoff(preview={"title": "Plan the workshop", "explanation": other_form["explanation"],
+                                 "input": other_form})
+        saved = envelope(value)
+        snapshot = copy.deepcopy(saved)
+        full_signoff = present("signoffs_get", saved, "full")["data"]["signoff"]
+        self.assertEqual(saved, snapshot)
+        self.assertEqual(full_signoff["preview"], value["preview"])
+        self.assertNotIn("same_as_signoff", full_signoff["preview"])
 
     def test_the_question_text_and_choice_labels_are_kept_and_schema_detail_is_not(self):
         shown = self.compact(signoff())["input"]
@@ -137,7 +168,8 @@ class GetTest(unittest.TestCase):
         self.assertNotIn("input", shown)
         preview = shown["preview"]
         self.assertEqual(preview["change_count"], 2)
-        self.assertEqual(preview["changes"][0]["fields"], ["title", "status"])
+        self.assertEqual(preview["changes"][0]["fields"],
+                         [{"path": "title", "after": "New"}, {"path": "status", "after": "done"}])
         self.assertEqual(preview["changes"][0]["resource_type"], "task")
         self.assertEqual(preview["changes"][1]["changed_lines"], 4)
         self.assertEqual(preview["effects"], ["Marks the task done."])
@@ -160,8 +192,58 @@ class GetTest(unittest.TestCase):
         self.assertEqual(shown["draft_review"], draft)
         self.assertEqual(shown["draft_history"], {"count": 2, "next_before": 1,
                                                   "read": "response_detail=full for the saved versions"})
-        self.assertEqual([[field["id"] for field in shown["input"]["draft_fields"]]], [["body"]])
-        self.assertNotIn("value", shown["input"]["draft_fields"][0])
+        self.assertEqual(shown["input"]["draft_fields"], [{"id": "body", "label": "Reply", "value": "mine"}])
+
+    def test_structured_field_values_are_bounded_at_three_hundred_characters(self):
+        long_text = "a" * 2500
+        short_dict = {"chat_name": "Ops", "count": 2}
+        long_dict = {"text": "b" * 320}
+        fields = [
+            {"path": "unchanged", "before": "same", "after": "same"},
+            "ignored-non-dict",
+            {"path": "short_str", "before": "", "after": "x" * 300},
+            {"path": "long_str", "before": "", "after": long_text},
+            {"path": "cleared", "before": "2026-12-20", "after": None},
+            {"path": "short_dict", "before": {}, "after": short_dict},
+            {"path": "long_dict", "before": {}, "after": long_dict},
+            {"path": "flag", "before": False, "after": True},
+            {"path": "count", "before": 1, "after": 2},
+            {"path": "extra1", "before": 0, "after": 1},
+            {"path": "extra2", "before": 0, "after": 2},
+        ]
+        proposal = signoff(category="internal_change", input_kind=None, input=None,
+                           preview={"title": "Bounded", "changes": [
+                               {"kind": "structured", "resource": {"label": "Msg"}, "fields": fields}]})
+        shown_fields = self.compact(proposal)["preview"]["changes"][0]["fields"]
+        self.assertEqual(shown_fields, [
+            {"path": "short_str", "after": "x" * 300},
+            {"path": "long_str", "after": "a" * 300, "after_cut": {"characters": 2500, "read": "response_detail=full"}},
+            {"path": "cleared", "after": None},
+            {"path": "short_dict", "after": short_dict},
+            {"path": "long_dict", "after": {"characters": len('{"text":"' + "b" * 320 + '"}'),
+                                            "read": "response_detail=full"}},
+            {"path": "flag", "after": True},
+            {"path": "count", "after": 2},
+            {"path": "extra1", "after": 1},
+            "+1 more",
+        ])
+
+    def test_draft_field_values_are_bounded_and_explanation_keeps_up_to_1500_chars(self):
+        explanation = "e" * 1200
+        long_draft = "d" * 420
+        shown = self.compact(signoff(input={
+            "kind": "draft_review", "title": "Reply", "explanation": explanation,
+            "draft_fields": [
+                {"id": "recipient", "label": "To", "value": "alice@example.com"},
+                {"id": "body", "label": "Body", "value": long_draft},
+            ]}))
+        self.assertEqual(shown["input"]["explanation"], explanation)
+        self.assertNotIn("explanation_cut", shown["input"])
+        self.assertEqual(shown["input"]["draft_fields"], [
+            {"id": "recipient", "label": "To", "value": "alice@example.com"},
+            {"id": "body", "label": "Body", "value": "d" * 300,
+             "value_cut": {"characters": 420, "read": "response_detail=full"}},
+        ])
 
     def test_an_owner_submission_is_read_with_every_answer_field(self):
         submission = {"schema_version": 1, "id": "u1", "input_kind": "response",
@@ -278,13 +360,13 @@ class ReceiptTest(unittest.TestCase):
                        "compact")["data"]
 
     def test_a_created_request_answers_its_identity_state_scope_and_report_task(self):
-        for name in ("signoffs_input_create", "brief_submit"):
-            data = self.receipt(name)
-            self.assertEqual(set(data["signoff"]), {"id", "title", "state", "review_scope"})
-            self.assertEqual(data["signoff"]["state"], "answered")
-            self.assertEqual(data["link"]["id"], "l1")
-            full = present(name, envelope(signoff()), "full")["data"]["signoff"]
-            self.assertEqual(full["proposal_revision"], 2)
+        name = "signoffs_input_create"
+        data = self.receipt(name)
+        self.assertEqual(set(data["signoff"]), {"id", "title", "state", "review_scope"})
+        self.assertEqual(data["signoff"]["state"], "answered")
+        self.assertEqual(data["link"]["id"], "l1")
+        full = present(name, envelope(signoff()), "full")["data"]["signoff"]
+        self.assertEqual(full["proposal_revision"], 2)
 
     def test_a_completion_write_is_already_a_receipt(self):
         # The documented receipt: identity, binding revisions, decision/execution states, the decision message and

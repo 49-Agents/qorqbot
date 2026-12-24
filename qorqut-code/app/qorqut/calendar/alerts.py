@@ -4,8 +4,9 @@ A background read (one daemon thread, at most every ``FETCH_SECONDS``) asks ever
 events around now and keeps the answer in memory. It never writes. The inbox reconcile pass calls ``apply`` inside its
 write unit, and that turns the latest read into reminders: a one-off, time-critical reminder to the installation owner at
 each lead time still ahead (a one-off ``message`` schedule plus its reminder payload, made through the reminder service: no
-card). Its id comes from the event, its start and the lead, so a pass that runs twice, or a later
-read of the same event, makes one reminder. The reminders are delivered like any other owner reminder: the owner's
+card). Its id comes from the event's start, its title and the lead, not from the connection or calendar it was read from,
+so a pass that runs twice, a later read of the same event, or the same event seen through two connections (a Google
+calendar that Fastmail also shows) makes one reminder. The reminders are delivered like any other owner reminder: the owner's
 transport (Telegram), the Focus bell and the dashboard's alert sound.
 
 A reminder whose event was cancelled, declined, moved or deleted is cancelled, and so is one whose event has started
@@ -73,11 +74,10 @@ def alerts(read):
         start = event_start(event.get("start"))
         if start is None or event.get("status") == "cancelled" or declined(event, read["addresses"]):
             continue
-        identity = event.get("id") or event.get("uid")
-        if not isinstance(identity, str) or not identity:
-            continue
-        key = "|".join((str(event.get("connection_id")), str(event.get("calendar_id")), identity, timing.stamp(start)))
         title = " ".join(str(event.get("title") or "").split()) or "Untitled event"
+        # One reminder per start and title: copies of one event read through several connections or calendars carry
+        # different ids, and two reminders with the same time and text tell the owner nothing more than one.
+        key = "|".join((timing.stamp(start), title.casefold()))
         for lead in LEADS:
             text = f"In {lead} min: {title} at {clock_text(start)}"
             wanted[str(uuid.uuid5(NAMESPACE, f"{key}|{lead}"))] = {

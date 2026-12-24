@@ -888,8 +888,7 @@ class AgentTest(StoreCase):
             self.write(switch)
             self.assertEqual((len(queued), restarted), (1, []))
             self.assertEqual(queued.pop()(), {ORDUBASHY: "restarted"})
-            self.assertEqual(restarted, [(ORDUBASHY, extension_restart.NOTICE.format(
-                changes="The extension Network was switched on for you."))])
+            self.assertEqual(restarted, [(ORDUBASHY, None)])
             self.on(other)
             self.assertEqual(len(queued), 1)
             self.assertEqual(queued.pop()(), {other: "not_open"})
@@ -920,22 +919,17 @@ class AgentTest(StoreCase):
             self.addCleanup(patch.stop)
         return sent
 
-    def notice(self, *sentences):
-        from qorqut.native_chat.extension_restart import NOTICE
-        return NOTICE.format(changes=" ".join(sentences))
-
     def test_a_status_change_into_or_out_of_ready_restarts_the_agents_it_is_on_for(self):
         sent = self.restarts(self.found)
         self.on()
         sent.clear()
         self.write(lambda uow: self.found.set_status("network", "not_set_up", uow=uow))
-        self.assertEqual(sent, {ORDUBASHY: [self.notice("The extension Network is no longer in effect for you.")]})
+        self.assertEqual(sent, {ORDUBASHY: [None]})
         # A change that keeps it out of ready restarts nobody.
         self.write(lambda uow: self.found.set_status("network", "setting_up", uow=uow))
         self.assertEqual(len(sent[ORDUBASHY]), 1)
         self.write(lambda uow: self.found.set_status("network", "ready", uow=uow))
-        self.assertEqual(sent, {ORDUBASHY: [self.notice("The extension Network is no longer in effect for you."),
-                                            self.notice("The extension Network is now in effect for you.")]})
+        self.assertEqual(sent, {ORDUBASHY: [None, None]})
 
     def test_a_change_at_start_restarts_the_open_sessions_once_released(self):
         from qorqut.native_chat import extension_restart
@@ -951,7 +945,7 @@ class AgentTest(StoreCase):
             [restarts] = [callback.__self__ for callback in found._subscribers]
             self.assertIsInstance(restarts, extension_restart.ExtensionRestarts)
             restarts.release()
-            self.assertEqual(sent, {ORDUBASHY: [self.notice(sentence)]} if sentence else {}, sentence)
+            self.assertEqual(sent, {ORDUBASHY: [None]} if sentence else {}, sentence)
         start("The extension Network was taken out of use because it cannot run on this computer.", app_version="1.6.1")
         start("The extension Network is now in effect for you.")
         self.bump(folder)

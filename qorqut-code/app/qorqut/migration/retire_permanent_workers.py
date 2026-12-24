@@ -171,10 +171,10 @@ def inspect(connection, *, include_counts=False):
             "(s.proposer_agent_id IN (SELECT value FROM json_each(?)) OR s.proposer_principal_id IN (SELECT value FROM json_each(?))) ORDER BY s.id",
             (identities, identities))
     if 'signoffs' in present:
-        from qorqut.retired_operations import REMOVED
+        from qorqut.migration.session_schedules import CLOSED_ON_UPGRADE
         result['removed_tool_cards'] = connection.execute(
-            f"SELECT count(*) FROM signoffs WHERE state='pending' AND operation_name IN ({','.join('?' for _ in REMOVED)})",
-            tuple(sorted(REMOVED))).fetchone()[0]
+            f"SELECT count(*) FROM signoffs WHERE state='pending' AND operation_name IN ({','.join('?' for _ in CLOSED_ON_UPGRADE)})",
+            tuple(sorted(CLOSED_ON_UPGRADE))).fetchone()[0]
     if 'agent_profiles' in present:
         result['terminal_pins'] = connection.execute(
             "SELECT count(*) FROM agent_profiles WHERE EXISTS (SELECT 1 FROM json_each(json_extract(profile_json,'$.plugins')) p "

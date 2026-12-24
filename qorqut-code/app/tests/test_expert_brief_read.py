@@ -11,7 +11,6 @@ from qorqut.transport.expert_mcp import ExpertSessionCaller
 from qorqut.transport.mcp import MCPTransport
 from qorqut.transport.mcp_presentation import RESULT_CHARACTER_BUDGET
 from qorqut_operations.contracts import DomainError, new_id
-from qorqut_operations.signoffs.owner_brief import form_for
 from qorqut_operations.signoffs.service import BRIEF_PAGE_CHARACTERS
 import test_expert_mcp as expert
 import test_research_spec_request as briefs
@@ -21,7 +20,7 @@ import test_signoff_sources as sources
 class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
     agent = briefs.ResearchSpecRequestTests.agent
     payload = briefs.ResearchSpecRequestTests.payload
-    submit = briefs.ResearchSpecRequestTests.submit
+    historical = briefs.ResearchSpecRequestTests.historical
     ok = briefs.ResearchSpecRequestTests.ok
     invoke = sources.SignoffSourceTests.invoke
 
@@ -30,7 +29,7 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
         # Reuse the Expert HTTP client against the real Signoff operations in the isolated owner fixture.
         self.client = expert.Harness()
         runtime = NS(database=self.db, registry=self.registry, application=self.app, policy=self.policy,
-                     resolver=expert.Resolver(["signoffs_get", "brief_submit", "tasks_create"]),
+                     resolver=expert.Resolver(["signoffs_get", "tasks_create"]),
                      require_authority=lambda: None, timeline_delivery=expert.Delivery())
         auth = Authentication(self.db, NS(runtime=self.root / "runtime"))
         self.client.bearer = "Bearer " + credentials.issue(self.db, expert.SESSION, expert.CLASS)
@@ -48,10 +47,9 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
 
     def long_card(self, excerpt, **changes):
         args = self.payload(request_key=new_id(), **changes)
-        args["sources"] = [dict(args["sources"][0], label=f"Call {i}", access="excerpt_in_brief",
-                                excerpt=excerpt) for i in range(4)]
-        args["summary"] += "x" * (20_000 - len(form_for(args)["explanation"]))
-        card = self.ok(self.submit(args))["signoff"]
+        text = briefs.FROZEN_TEXT + "\n" + excerpt * 4
+        text += "x" * (20_000 - len(text))
+        card = self.historical(args, text=text)["signoff"]
         self.assertEqual(len(card["input"]["explanation"]), 20_000)
         return card
 
@@ -90,9 +88,9 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_answered_project_brief_keeps_original_text_and_a_final_literal_uuid(self):
         args = self.payload(scope="project", source={"type": "task", "id": "project-work", "project_id": self.project})
         literal = new_id()
-        args["missing_sources"][-1] += " " + literal
-        args["summary"] += "x" * (BRIEF_PAGE_CHARACTERS + len(literal) - len(form_for(args)["explanation"]))
-        card = self.ok(self.submit(args))["signoff"]
+        text = briefs.FROZEN_TEXT
+        text += "x" * (BRIEF_PAGE_CHARACTERS - len(text)) + literal
+        card = self.historical(args, text=text)["signoff"]
         async with self.client.session() as post:
             full = await self.read(post, card["id"], response_detail="text")
             self.assertNotIn("result_cut", full)
@@ -102,16 +100,22 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
             cursor = first["data"]["brief_page"]["next_cursor"]
             self.ok(self.signoffs.respond(self.ctx, card["id"], proposal_revision=card["proposal_revision"],
                 payload_hash=card["payload_hash"], expected_status_revision=card["status_revision"],
-                idempotency_key=new_id(), notes="Additional decision. " * 300))
+                idempotency_key=new_id(), notes="Additional decision."))
             last = await self.read(post, card["id"], response_detail="text", brief_cursor=cursor)
             page = last["data"]["brief_page"]
             self.assertEqual((page["state"], page["brief_text"], page["next_cursor"]), ("answered", literal, None))
+            answered = await self.read(post, card["id"], response_detail="text")
+            self.assertEqual(answered["data"]["signoff"]["decision"]["notes"], "Additional decision.")
             await self.reconstruct(post, returned["id"], "compact", card["input"]["explanation"])
 
     async def test_bad_cursors_unrelated_cards_and_unauthorized_readers(self):
         a, b = self.long_card("A" * 4200), self.long_card("B" * 4200)
         question = sources.SignoffSourceTests.create(self)["signoff"]
         async with self.client.session() as post:
+            listed = await post({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+            names = {item["name"] for item in listed.json()["result"]["tools"]}
+            self.assertIn("signoffs_get", names)
+            self.assertNotIn("brief_submit", names)
             result = await self.read(post, a["id"], brief_cursor="start")
             cursor = result["data"]["brief_page"]["next_cursor"]
             missing = await self.read(post, a["id"][:8], brief_cursor="start")
@@ -121,9 +125,9 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
                     (a["id"], {"brief_cursor": "start", "draft_history_before": 1})]:
                 bad = await self.read(post, identity, **extra)
                 self.assertEqual(bad["error"]["code"], "validation_error")
-            for operation in ("brief_submit", "tasks_create"):
+            for operation, code in (("brief_submit", "operation_unavailable"), ("tasks_create", "forbidden")):
                 denied = await post(self.client.call(operation))
-                self.assertEqual(self.client.wire(denied)["error"]["code"], "forbidden")
+                self.assertEqual(self.client.wire(denied)["error"]["code"], code)
         worker = self.agent("session")
         for caller, code in ((worker, "not_found"), (self.coordinator, "validation_error")):
             denied = self.app.invoke(caller, "signoffs_get", {"signoff_id": a["id"], "scope": "global",
@@ -134,7 +138,7 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
         original = self.long_card("A" * 4200)
         self.ok(self.app.invoke(self.coordinator, "signoffs_input_cancel",
                                 {"scope": "global", "signoff_id": original["id"]}, {"idempotency_key": new_id()}))
-        replacement = self.ok(self.submit(self.payload(request_key="revision-2", summary="New evidence")))["signoff"]
+        replacement = self.historical(self.payload(request_key="revision-2"), text="Saved replacement evidence.")["signoff"]
         async with self.client.session() as post:
             first = await self.read(post, original["id"], brief_cursor="start")
             page = first["data"]["brief_page"]

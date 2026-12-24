@@ -13,9 +13,30 @@ test('something to read has its own group, one Acknowledge button, Markdown text
   assert.ok(match,'Fixture must report a result');
   const out=JSON.parse(match[1].replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&'));
   assert.equal(out.error,undefined,JSON.stringify(out));
-  for(const name of ['reportRows','dailyRows','ownGroup','markdown','oneButton','noAnswerField','commentBox','questionUnchanged','acknowledged','onePost','commentSent','inlineCard','disposed']) assert.equal(out[name],true,name);
+  for(const name of ['reportRows','dailyRows','readingView','ownGroup','markdown','oneButton','noAnswerField','commentBox','questionUnchanged','acknowledged','onePost','commentSent','inlineCard','disposed']) assert.equal(out[name],true,name);
   // Acknowledging says nothing: the request is the binding alone.
   assert.equal(out.payload.id,'report');
   assert.equal(out.payload.action,'respond');
   assert.deepEqual(Object.keys(out.payload.body).sort(),['expected_status_revision','idempotency_key','payload_hash','proposal_revision']);
+  // Historical brief_submit input Signoffs open in the ordinary detail view without Copy for Expert.
+  assert.equal(out.noCopyHelper,true);
+  assert.equal(out.histPending.noCopy,true);
+  assert.equal(out.histPending.title,'Pending guide');
+  assert.equal(out.histPending.itemStatus,'Waiting');
+  assert.equal(out.histPending.hasMarkdownHeading,true);
+  assert.equal(out.histPending.hasMarkdownStrong,true);
+  assert.equal(out.histPending.hasAnswerInput,true);
+  assert.deepEqual(out.histPending.buttons,['Talk first','Send']);
+  assert.equal(out.histAnswered.noCopy,true);
+  assert.equal(out.histAnswered.title,'Answered guide');
+  assert.equal(out.histAnswered.statusTag,'Answered');
+  assert.equal(out.histAnswered.hasMarkdownHeading,true);
+  assert.equal(out.histAnswered.hasSafeLink,true);
+  assert.match(out.histAnswered.savedResponse,/Use a session\./);
+  assert.deepEqual(out.histAnswered.buttons,[]);
+  assert.equal(out.histCancelled.noCopy,true);
+  assert.equal(out.histCancelled.title,'Cancelled guide');
+  assert.equal(out.histCancelled.statusTag,'Withdrawn');
+  assert.equal(out.histCancelled.previewText,'No longer needed.');
+  assert.deepEqual(out.histCancelled.buttons,[]);
 });

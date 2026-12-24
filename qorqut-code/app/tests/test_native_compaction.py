@@ -3,10 +3,12 @@ not, how the conversation is replaced, and how a flow continues after the servic
 its storage are real; the managed session and the opener are stand-ins."""
 import contextlib
 import json
+import sqlite3
 import tempfile
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
+import unittest
 from unittest import mock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -1492,3 +1494,97 @@ class NativeCompactionTests(HandoffCase):
         self.assertTrue(tail.endswith('step 29 ' + 'z' * 900))
         self.assertNotIn('step 17 ', tail)
         self.assertEqual(transcript_tail('/nonexistent/rollout.jsonl', 'codex'), '')
+
+
+class ResumeCutNoteTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = Path(self.folder.name) / 'conversation.jsonl'
+        self.database = NS(connection=sqlite3.connect(':memory:'))
+        self.database.connection.row_factory = sqlite3.Row
+        self.database.connection.executescript('''
+            CREATE TABLE native_sessions (agent_id TEXT, provider TEXT, conversation_id TEXT, generation INTEGER,
+                ended_at TEXT, transcript_path TEXT);
+            CREATE TABLE native_captures (agent_id TEXT, provider TEXT, conversation_id TEXT, transcript_path TEXT);
+        ''')
+        database = self.database
+
+        @contextlib.contextmanager
+        def read():
+            yield NS(connection=database.connection)
+
+        self.database.read = read
+        stopped = ("The user doesn't want to proceed with this tool use. STOP what you are doing and wait for the user to tell "
+                   "you how to proceed.")
+        self.records = [
+            {'type': 'assistant', 'timestamp': '2026-12-20T11:05:10.000Z',
+             'message': {'content': [{'type': 'tool_use', 'id': 'call-1', 'name': 'inbox_list', 'input': {}}]}},
+            {'type': 'user', 'timestamp': '2026-12-20T11:05:21.000Z',
+             'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'call-1', 'is_error': True, 'content': stopped}]}},
+            {'type': 'user', 'timestamp': '2026-12-20T11:05:22.000Z',
+             'message': {'content': '[Request interrupted by user for tool use]'}},
+        ]
+
+    def session(self, ended_at):
+        connection = self.database.connection
+        connection.execute('DELETE FROM native_sessions')
+        if ended_at is not None:
+            connection.execute('INSERT INTO native_sessions VALUES (?,?,?,?,?,?)',
+                               ('agent-1', 'claude', 'conversation-1', 1, ended_at, str(self.path)))
+        connection.commit()
+
+    def note(self):
+        self.path.write_text(''.join(json.dumps(record) + '\n' for record in self.records))
+        return compaction.resume_cut_note(self.database, 'agent-1', 'conversation-1')
+
+    def test_only_a_stopped_call_followed_by_a_nearby_process_end_gets_the_note(self):
+        self.session('2026-12-20T11:05:29.000Z')
+        note = self.note()
+        self.assertEqual(note, compaction.RESUME_CUT_NOTE.format(time='11:05', tool_clause=', during the call inbox_list'))
+
+        base = list(self.records)
+        self.records = [{'type': 'user', 'timestamp': '2026-12-20T11:05:22.000Z',
+                         'message': {'content': '[Request interrupted by user]'}}]
+        self.assertEqual(self.note(), compaction.RESUME_CUT_NOTE.format(time='11:05', tool_clause=''))
+
+        self.records = base
+        self.records.extend([
+            {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'No response requested.'}]}},
+            {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': 'later'}},
+            {'type': 'user', 'message': {'content': '<qorqut-handoff-notice>internal</qorqut-handoff-notice>'}},
+        ])
+        self.assertEqual(self.note(), note)
+
+        self.records = base + [
+            {'type': 'user', 'origin': {'kind': 'system'},
+             'message': {'content': '<qorqut-system-input id="m1" type="wake">Take up your work.</qorqut-system-input>'}}
+        ]
+        self.assertIsNone(self.note())
+
+        self.session('2026-12-20T11:10:21.000Z')
+        self.records = base
+        self.assertIsNone(self.note())
+
+        self.session('2026-12-20T11:05:29.000Z')
+        self.records.append({'type': 'user', 'origin': {'kind': 'human'}, 'message': {'content': 'Keep going.'}})
+        self.assertIsNone(self.note())
+
+        self.session(None)
+        self.assertIsNone(self.note())
+
+    def test_a_codex_turn_abort_gets_the_same_note(self):
+        self.records = [
+            {'type': 'session_meta', 'timestamp': '2026-12-20T11:05:10.000Z',
+             'payload': {'id': 'conversation-1', 'model_provider': 'openai'}},
+            {'type': 'event_msg', 'timestamp': '2026-12-20T11:05:21.000Z',
+             'payload': {'type': 'turn_aborted', 'turn_id': 'turn-1'}},
+        ]
+        self.session('2026-12-20T11:05:29.000Z')
+        self.database.connection.execute("UPDATE native_sessions SET provider='codex'")
+        note = self.note()
+        self.assertEqual(note, compaction.RESUME_CUT_NOTE.format(time='11:05', tool_clause=''))
+
+        self.records.insert(1, {'type': 'response_item', 'timestamp': '2026-12-20T11:05:20.000Z',
+                                'payload': {'type': 'function_call', 'call_id': 'call-1', 'name': 'tasks_get', 'arguments': '{}'}})
+        self.assertEqual(self.note(), compaction.RESUME_CUT_NOTE.format(time='11:05', tool_clause=', during the call tasks_get'))

@@ -226,10 +226,6 @@ class HostVisibility:
             return set()
         # This port is used only for automatic announcements. Explicit inbox
         # reads and acknowledgements retain the inbox's normal authorization.
-        from qorqut.agents.attention import enrolled_board
-        attention = (self.inbox.app.ordubashy_attention
-                     if enrolled_board(uow, agent_id) else None)
-        focused = bool(attention and attention.state(uow, agent_id).get('focus_json'))
         granted: set[int] = set()
         source_visibility = {}
         for row in events:
@@ -247,7 +243,7 @@ class HostVisibility:
                         source_visibility[key] = visible
                 else:
                     visible = source_visibility[key]
-                if visible and (not focused or attention.related_event(uow, agent_id, row)):
+                if visible:
                     granted.add(row["id"])
             except DomainError:
                 LOG.debug("Inbox event %s is not provably visible to %s", row["id"], agent_id, exc_info=True)

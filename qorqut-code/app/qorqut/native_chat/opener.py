@@ -489,18 +489,22 @@ class SessionOpener:
                 raise DomainError("not_replaced", "The closed conversation was opened again", retryable=True)
             return fresh
 
+    # Sent first by every restart: the client records a step the restart cut off as stopped by the user.
+    RESTART_NOTICE = ("<qorqut-restart-notice>\nCarry on with what you were doing, and redo that step if it's still "
+                      "needed. This notice needs no other reply.\n</qorqut-restart-notice>")
+
     @_counted("restart")
     def restart(self, profile: dict, text: str | None, key: str, *, between=None, close_seconds: float = 45.0) -> str:
         """Close the agent's open session, run ``between()`` (a change that needs no session open, such as its client), and open it
         again, resuming the conversation the agent's client can resume (a conversation of the other client cannot be: the
-        agent then starts a fresh one). ``text`` is delivered to the new session as its first message
-        (None: nothing is sent); the host keeps one copy of a message uuid, so a retry with the same ``key`` sends it once.
-        Returns the new session's binding id.
+        agent then starts a fresh one). The first message is ``RESTART_NOTICE``, followed by ``text`` when given; the host keeps
+        one copy of a message uuid, so a retry with the same ``key`` sends it once. Returns the new session's binding id.
 
         The owner accepts that a restart interrupts the turn that runs (the close is graceful: it stops the turn and ends the
-        client). Used when the account of a product changed (``account_switch.py``). Like ``replace``: all of it runs under the
-        agent's flight, so no wake or owner open starts a session in between; an agent that is off or paused is refused
-        (``agent_off``) and never turned on; no failure is paced or counted. ``DomainError`` when the session was not restarted."""
+        client). Used for every restart Qorqbot makes: a sign-in change (``account_switch.py``), an extension change
+        (``extension_restart.py``), a Google or WhatsApp link. Like ``replace``: all of it runs under the agent's flight, so no
+        wake or owner open starts a session in between; an agent that is off or paused is refused (``agent_off``) and never
+        turned on; no failure is paced or counted. ``DomainError`` when the session was not restarted."""
         agent_id, managed = profile["agent_id"], self.managed
         if managed is None:
             raise DomainError("managed_unavailable", "This agent's session is not open")
@@ -523,9 +527,9 @@ class SessionOpener:
             if between is not None:
                 between()
             deadline = self._clock() + total
-            binding = self._bound(profile, text, key, False, deadline, total)
-            if text is not None:
-                managed.send_first(agent_id, text, managed.first_message_uuid(agent_id, key, text), deadline)
+            message = self.RESTART_NOTICE if text is None else self.RESTART_NOTICE + "\n" + text
+            binding = self._bound(profile, message, key, False, deadline, total)
+            managed.send_first(agent_id, message, managed.first_message_uuid(agent_id, key, message), deadline)
             return binding
 
     def admitted(self):

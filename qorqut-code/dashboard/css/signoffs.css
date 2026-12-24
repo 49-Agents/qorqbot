@@ -114,6 +114,26 @@
 .sg-report th, .sg-report td { padding:3px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
 .sg-report th { font-weight:600; border-bottom-color:var(--line-2); white-space:nowrap; }
 .sg-inline .sg-report { margin:0 0 6px; font-size:12px; color:var(--fg-2); }
+/* Focus shrinks its helper paragraphs; a report's paragraphs keep the report's size, the same as its lists. */
+.agfocus .sg-report p { font-size:inherit; }
+/* A report read on its own in the Focus review: one text size in a centred column, light headings, lists of names as tables. */
+.sg-report.sg-read { max-width:720px; margin:0 auto 16px; font:400 14px/1.7 var(--sans); color:var(--fg); }
+.sg-read p { margin:0 0 .8em; }
+.sg-read strong { font-weight:500; }
+.sg-read .gc-heading, .sg-read .sg-read-heading { margin:1.7em 0 .5em; font-size:15px; font-weight:400; color:var(--fg); }
+.sg-read .gc-heading strong, .sg-read .sg-read-heading strong, .sg-read-quote strong { font-weight:inherit; }
+.sg-read-note { color:var(--fg-2); font-size:13px; }
+.sg-read blockquote, .sg-read .sg-read-quote { margin:0 0 1.2em; padding:0 0 0 12px; border-left:2px solid var(--line-2); border-radius:0; color:var(--fg-2); font-style:italic; }
+.sg-read ul, .sg-read ol { padding-left:1.3em; }
+.sg-read li + li { margin-top:.25em; }
+.sg-read-table, .sg-read .gc-table-wrap table { width:100%; margin:0 0 1em; border-collapse:collapse; }
+.sg-read-table td, .sg-read .gc-table-wrap th, .sg-read .gc-table-wrap td { padding:8px 14px 8px 0; border:0; border-top:1px solid var(--line); vertical-align:top; text-align:left; }
+.sg-read-table tr:last-child td, .sg-read .gc-table-wrap tr:last-child td { border-bottom:1px solid var(--line); }
+.sg-read-table td:first-child { width:28%; color:var(--fg); }
+.sg-read-table td + td, .sg-read .gc-table-wrap td { color:color-mix(in srgb, var(--fg) 72%, transparent); }
+.sg-read-table td + td::first-letter { text-transform:uppercase; }
+.sg-read-table tr:hover td, .sg-read .gc-table-wrap tr:hover td { background:none; }
+.sg-read .gc-table-wrap th { font-weight:400; color:var(--fg-2); white-space:normal; }
 .sg-rows:not(:empty) + .sg-foreign:not(:empty) { margin-top:16px; }
 
 .sg-priority-tag { display:inline-flex; width:max-content; max-width:100%; align-items:center; padding:3px 7px; border:1px solid rgba(255,69,58,.3); border-radius:999px; background:rgba(255,69,58,.08); color:#FF453A; font-size:10px; font-weight:600; line-height:1.2; white-space:nowrap; }
@@ -482,14 +502,6 @@
 .sg-cal-guest{padding:3px 10px;border:1px solid var(--line-2);border-radius:999px;font-size:12.5px;color:var(--fg);overflow-wrap:anywhere}
 .sg-cal-about{font-size:13.5px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
 .sg-cal .sg-gate-rows{padding-top:12px;border-top:1px solid var(--line);font-size:13px}
-
-.sg-expert-copy:empty { display: none; }
-.sg-expert-copy:not(:empty) { margin: 0 0 12px; }
-.sg-expert-copy-status { margin-left: 8px; font-size: 12px; color: var(--fg-2); }
-/* Copy for Expert takes the accent color, as on the brief's list row. `button.sg-command:not(.btn)` outranks Focus's general
-   bordered-button rule (app.css `.agfocus button:not(.btn)`), hover included. */
-.sg .sg-expert-copy button.sg-command:not(.btn), .sg .sg-expert-copy button.sg-command:not(.btn):hover { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
-.sg-expert-copy-text:not([hidden]) { display: block; box-sizing: border-box; width: 100%; min-height: 6em; margin-top: 8px; }
 
 /* Focus reports use the same Markdown and footer as other acknowledgments. */
 .sg-focus .sg-report.sg-brief { container-type:inline-size; max-width:980px; margin:0 auto 20px; }

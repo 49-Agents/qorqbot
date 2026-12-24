@@ -49,6 +49,7 @@ AGENT_ROWS = {
     'machine_registrations': 'principal_id=?',
     'compactions': 'agent_id=?',
     'timeline_deliveries': 'agent_id=?',
+    'inbox_conversation_deliveries': 'agent_id=?',
     'agent_activity': 'agent_id=?',
     'agent_checkpoint_findings': 'agent_id=?',
     'agent_attention': 'agent_id=?',

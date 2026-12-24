@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from qorqut.agents.attention import Attention
-from qorqut.agents.attention_delivery import AttentionRuntime, HookClaims, clock_advice
+from qorqut.agents.attention_delivery import AttentionRuntime, clock_advice
 from qorqut.composition.attention import SCHEMA
 from qorqut.instance_paths import InstancePaths
 from qorqut_operations.application.registry import OperationRegistry
@@ -77,16 +77,22 @@ class AttentionTests(unittest.TestCase):
         patch('qorqut.management.identity.configured_ordubashy', return_value='coordinator').start()
 
     def agent(self, agent):
-        self.conn.execute('INSERT INTO agent_attention(agent_id,focus_json,focus_generation,focus_started_at,updated_at) '
-                          'VALUES(?,?,1,?,?)', (agent, json.dumps({'type': 'task', 'id': 'task'}), EARLIER, EARLIER))
+        self.conn.execute('INSERT INTO agent_attention(agent_id,focus_generation,updated_at) VALUES(?,1,?)', (agent, EARLIER))
         self.conn.execute('INSERT INTO native_session_owners VALUES(?,?,1)', (agent, 'session-' + agent))
         self.conn.execute('INSERT INTO agent_activity VALUES(?,?,?)', (agent, 'session-' + agent, 'reg-' + agent))
+
+    def due(self, agent):
+        self.conn.execute("UPDATE agent_attention SET board_mode='normal',board_due_at=? WHERE agent_id=?",
+                          (EARLIER, agent))
+        self.conn.execute("INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,"
+                          "state,created_at,updated_at) VALUES(?,?,'board_normal',1,0,?,?,'pending',?,?)",
+                          (str(uuid4()), agent, EARLIER, EARLIER, EARLIER, EARLIER))
 
     def expired(self, agent, sequence, begun=False):
         identifier = f'{agent}-{sequence}'
         self.conn.execute('INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,'
             'state,route,claim_token,claim_consumer_id,claim_binding_generation,claim_expires_at,emission_started_at,'
-            'created_at,updated_at) VALUES(?,?,\'focus\',1,?,?,?,\'claimed\',\'hook\',?,?,1,?,?,?,?)',
+            'created_at,updated_at) VALUES(?,?,\'board_normal\',1,?,?,?,\'claimed\',\'hook\',?,?,1,?,?,?,?)',
             (identifier, agent, sequence, EARLIER, EARLIER, 'token-' + identifier, 'session-' + agent,
              EARLIER, EARLIER if begun else None, EARLIER, EARLIER))
 
@@ -106,33 +112,19 @@ class AttentionTests(unittest.TestCase):
         self.database.connection = self.conn = connection
         self.addCleanup(connection.close)
 
-        def render(*_):
+        def render(*_, **__):
             # This is a separate connection to the same real SQLite database.
             # Before the fix, the reminder claim still held its writer lock.
             with closing(sqlite3.connect(path, timeout=.05)) as other:
                 other.execute("INSERT INTO independent_write VALUES ('unblocked')")
                 other.commit()
-            return 'Current task reminder'
+            message = 'Current task reminder'
+            return (message, 'board-key') if __.get('with_board_key') else message
         self.delivery._text = render
-
-    def test_hook_rendering_does_not_hold_database_writer(self):
-        self.agent('first')
-        self.independent_writer_renderer()
-        claim = self.delivery.hook_claim('first', 'reg-first', 'session-first')
-        self.assertEqual(claim['text'], 'Current task reminder')
-        self.assertEqual(self.conn.execute('SELECT count(*) FROM independent_write').fetchone()[0], 1)
-
-    def test_claim_invalidated_during_render_cannot_begin_emission(self):
-        self.agent('first')
-        def render(*_):
-            self.conn.execute("UPDATE attention_reminders SET state='cancelled' WHERE agent_id='first'")
-            return 'Superseded reminder'
-        self.delivery._text = render
-        claim = self.delivery.hook_claim('first', 'reg-first', 'session-first')
-        self.assertFalse(self.delivery.hook_begin('first', 'reg-first', claim))
 
     def test_chat_rendering_does_not_hold_database_writer(self):
         self.agent('first')
+        self.due('first')
         self.expired('first', 1)
         self.conn.execute("UPDATE attention_reminders SET state='pending',route=NULL,claim_token=NULL,"
                           "claim_consumer_id=NULL,claim_binding_generation=NULL,claim_expires_at=NULL")
@@ -146,7 +138,7 @@ class AttentionTests(unittest.TestCase):
         chat.registry = NS(reconcile=Mock(return_value=NS(live=True, session=session)))
         chat.arbiter.admit_nudge = Mock(return_value={})
         self.delivery._settle_chat = Mock()
-        advice = {'chat_eligible': True, 'kind': 'focus', 'due_at': EARLIER, 'reminder_sequence': 1}
+        advice = {'chat_eligible': True, 'kind': 'board_normal', 'due_at': EARLIER, 'reminder_sequence': 1}
         with patch('qorqut.agents.attention_delivery.clock_advice', return_value=advice), \
                 patch('qorqut.native_chat.store.waiting_inputs', return_value=[]), \
                 patch('qorqut.native_chat.store.live_session', return_value=session), \
@@ -157,6 +149,7 @@ class AttentionTests(unittest.TestCase):
 
     def test_hook_only_reconciles_requesting_board_and_its_expired_claims(self):
         self.agent('requesting')
+        self.due('requesting')
         self.expired('requesting', 10)
         self.expired('requesting', 11, begun=True)
         for index in range(60):
@@ -166,7 +159,7 @@ class AttentionTests(unittest.TestCase):
             self.expired(agent, 11, begun=True)
         before = [dict(row) for row in self.conn.execute("SELECT * FROM agent_attention WHERE agent_id<>'requesting'")]
         claim = self.delivery.hook_claim('requesting', 'reg-requesting', 'session-requesting')
-        self.assertEqual(claim['text'], 'Current task reminder')
+        self.assertIsNone(claim)
         self.assertEqual(self.row('requesting-10')['state'], 'pending')
         self.assertEqual(self.row('requesting-11')['state'], 'uncertain')
         self.assertEqual(self.conn.execute("SELECT count(*) FROM attention_reminders WHERE agent_id<>'requesting' "
@@ -194,7 +187,7 @@ class AttentionTests(unittest.TestCase):
         # timed duty shares, on every pass. It is now rolled back and skipped alone.
         for agent in ('broken', 'idle'):
             self.agent(agent)
-        self.conn.execute('UPDATE agent_attention SET focus_json=NULL,focus_generation=2,focus_started_at=NULL')
+        self.conn.execute('UPDATE agent_attention SET focus_generation=2')
         self.conn.commit()
 
         def mode(_uow, agent):
@@ -216,7 +209,7 @@ class AttentionTests(unittest.TestCase):
 
     def test_background_pass_still_stops_when_writes_are_closed(self):
         self.agent('first')
-        self.conn.execute('UPDATE agent_attention SET focus_json=NULL,focus_generation=2,focus_started_at=NULL')
+        self.conn.execute('UPDATE agent_attention SET focus_generation=2')
         self.attention.board_mode = Mock(side_effect=DomainError('maintenance', 'Writes are unavailable'))
         with patch('qorqut.agents.attention.enrolled_boards', return_value=['first']):
             with self.assertRaises(DomainError):
@@ -231,9 +224,10 @@ class AttentionTests(unittest.TestCase):
             self.conn.execute('INSERT INTO attention_memberships(id,agent_id,task_project_id,task_id,task_created_at,'
                               'created_at) VALUES(?,?,?,?,?,?)', (identifier, agent, project, task, EARLIER, EARLIER))
         work = json.dumps({'type': 'task', 'id': 'one', 'project_id': 'acme'})
-        self.conn.execute("UPDATE agent_attention SET work_task_json=? WHERE agent_id='first'", (work,))
-        self.conn.execute("UPDATE agent_attention SET work_task_json=? WHERE agent_id='second'",
-                          (json.dumps({'type': 'task', 'id': 'one', 'project_id': 'other'}),))
+        other_work = json.dumps({'type': 'task', 'id': 'one', 'project_id': 'other'})
+        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='first'", (work, work))
+        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='second'",
+                          (other_work, other_work))
         self.conn.execute('INSERT INTO attention_workflows(agent_id,run_id,consumer_id,work_task_json,workflow_ref,'
                           "workflow_name,updated_at) VALUES('first','run','session-first',?,'ref','Example',?)", (work, EARLIER))
         before = {row['agent_id']: row['revision'] for row in self.conn.execute('SELECT * FROM agent_attention')}
@@ -246,10 +240,11 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(history, [(identifier, agent, 'acme', task, 'owner', 'removed', 'Project archived')
                                    for identifier, agent, project, task in entries if project == 'acme'])
         first, second = (self.attention.state(NS(connection=self.conn), agent) for agent in ('first', 'second'))
-        self.assertEqual((first['focus_json'], first['work_task_json']), (None, None))     # its focus was on that project
-        self.assertIsNotNone(second['focus_json'])                                         # a focus elsewhere is kept
         self.assertTrue(all(state['revision'] > before[state['agent_id']] for state in (first, second)))
-        self.assertIsNotNone(self.conn.execute("SELECT detached_at FROM attention_workflows WHERE run_id='run'").fetchone()[0])
+        legacy = self.conn.execute("SELECT agent_id,focus_json,work_task_json FROM agent_attention ORDER BY agent_id").fetchall()
+        self.assertEqual([tuple(row) for row in legacy], [
+            ('first', work, work), ('second', other_work, other_work)])
+        self.assertIsNone(self.conn.execute("SELECT detached_at FROM attention_workflows WHERE run_id='run'").fetchone()[0])
         with self.database.transaction() as uow:
             self.assertEqual(self.attention.release_project(uow, 'acme', 'owner'), 0)   # nothing left to remove
 
@@ -262,49 +257,147 @@ class AttentionTests(unittest.TestCase):
         self.attention.board_mode.assert_not_called()
         # The clock was not advanced and no occurrence recorded for a caller that is not this board's session.
         self.assertEqual(self.conn.execute('SELECT count(*) FROM attention_reminders').fetchone()[0], 0)
-        self.assertIsNone(self.conn.execute("SELECT focus_due_at FROM agent_attention WHERE agent_id='first'").fetchone()[0])
+        self.assertIsNone(self.conn.execute("SELECT board_due_at FROM agent_attention WHERE agent_id='first'").fetchone()[0])
 
-    def test_begun_expired_claim_settles_exactly_once_from_durable_receipt(self):
+    def chat_session(self, agent):
+        if 'desired_state' not in {row[1] for row in self.conn.execute('PRAGMA table_info(native_session_owners)')}:
+            self.conn.execute("ALTER TABLE native_session_owners ADD COLUMN desired_state TEXT DEFAULT 'running'")
+            self.conn.executescript('''
+                CREATE TABLE native_sessions (id TEXT, agent_id TEXT, conversation_id TEXT, generation INTEGER, ended_at TEXT);
+                CREATE TABLE native_inputs (id TEXT, agent_id TEXT, source_key TEXT, state TEXT, reason TEXT,
+                    evidence_json TEXT, attempt INTEGER, sequence INTEGER, settled_at TEXT, updated_at TEXT);
+            ''')
+        session = {'id': 'binding-' + agent, 'conversation_id': 'session-' + agent}
+        self.conn.execute('INSERT INTO native_sessions VALUES(?,?,?,1,NULL)',
+                          (session['id'], agent, session['conversation_id']))
+        chat = self.runtime.native_chat
+        chat.probe = NS(observe=Mock(return_value=object()))
+        chat.registry = NS(reconcile=Mock(return_value=NS(live=True, session=session)))
+        return session
+
+    def test_due_board_reminder_is_not_claimed_by_hook_and_stays_available_to_chat(self):
         self.agent('first')
-        claim = self.delivery.hook_claim('first', 'reg-first', 'session-first')
-        delivered = Mock()
-        claims = HookClaims(lambda *_: True, delivered)
-        with self.database.transaction() as uow:
-            self.assertTrue(claims.begin(uow, claim, NOW))
-            claims.recover_expired(uow, '2026-11-09T12:02:00Z', agent_id='first')
-            receipt = {**claim, 'delivered_at': NOW}
-            self.assertFalse(claims.settle(uow, {**receipt, 'claim_token': 'different'}, '2026-11-09T12:03:00Z'))
-            self.assertTrue(claims.settle(uow, receipt, '2026-11-09T12:03:00Z'))
-            self.assertTrue(claims.settle(uow, receipt, '2026-11-09T12:04:00Z'))
-        delivered.assert_called_once()
+        self.due('first')
+        session = self.chat_session('first')
+        board_key = ['board-key']
+        self.delivery._text = lambda *_, with_board_key=False, **__: (
+            ('Current task reminder', board_key[0]) if with_board_key else 'Current task reminder')
+        sent = []
+        def admit(agent, source_key, text, expected_binding=None, metadata=None, on_checkpoint=None):
+            if on_checkpoint:
+                on_checkpoint()
+            sent.append((agent, source_key, text, expected_binding))
+            self.conn.execute('INSERT INTO native_inputs VALUES(?,?,?,?,?,?,?,?,?,?)',
+                              (str(uuid4()), agent, source_key, 'submitted', None, None, 1, 1, self.delivery._now(), self.delivery._now()))
+            return {}
+        self.runtime.native_chat.arbiter.admit_nudge = Mock(side_effect=admit)
+        self.assertIsNone(self.delivery.hook_claim('first', 'reg-first', 'session-first'))
+        rows = [dict(row) for row in self.conn.execute("SELECT id,state,route FROM attention_reminders WHERE agent_id='first'")]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['state'], rows[0]['route']), ('pending', None))
+        self.delivery.send_due({'agent_id': 'first'})
+        self.assertEqual(sent, [('first', 'attention:' + rows[0]['id'], 'Current task reminder', session['id'])])
+        self.assertEqual(self.row(rows[0]['id'])['state'], 'submitted')
+        self.assertEqual(self.attention.state(NS(connection=self.conn), 'first')['board_reminded_key'], 'board-key')
+        # An unchanged board is not reminded again by chat or hook.
+        self.assertIsNone(self.delivery.hook_claim('first', 'reg-first', 'session-first'))
+        self.delivery.send_due({'agent_id': 'first'})
+        self.assertEqual(len(sent), 1)
+
+    def test_legacy_focus_receipt_does_not_advance_board_clock(self):
+        self.agent('first')
+        self.due('first')
+        session = self.chat_session('first')
+        self.conn.execute('CREATE TABLE agent_profiles(agent_id TEXT PRIMARY KEY, status TEXT)')
+        self.conn.execute("INSERT INTO agent_profiles VALUES('first', 'active')")
+        legacy_id, token = str(uuid4()), str(uuid4())
+        legacy_claim = {'id': legacy_id, 'claim_token': token, 'claim_consumer_id': 'session-first',
+                        'claim_binding_generation': 1, 'focus_generation': 1, 'revision': 2}
+        self.conn.execute(
+            "INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,state,"
+            "route,claim_token,claim_consumer_id,claim_binding_generation,claim_expires_at,emission_started_at,"
+            "created_at,updated_at,revision) VALUES(?,'first','focus',1,0,?,?,'claimed','hook',?,?,1,?,?,?, ?,2)",
+            (legacy_id, EARLIER, EARLIER, token, 'session-first', NOW, EARLIER, EARLIER, EARLIER))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        paths = InstancePaths(Path(directory.name) / 'instance', {})
+        receipts = paths.agent_workspace('first') / '.qorqut' / 'attention-receipts'
+        receipts.mkdir(parents=True, mode=0o700)
+        receipt_path = receipts / f'{legacy_id}-{token}.json'
+        receipt_path.write_text(json.dumps({**legacy_claim, 'registration_id': 'reg-first', 'delivered_at': NOW}))
+        receipt_path.chmod(0o600)
+        self.runtime.paths = paths
+        self.assertTrue(self.delivery.hook_settle('first', 'reg-first', legacy_claim))
+        self.assertEqual(self.row(legacy_id)['state'], 'submitted')
+        state = self.attention.state(NS(connection=self.conn), 'first')
+        self.assertEqual(state['reminder_sequence'], 0)
+        self.assertEqual(state['board_due_at'], EARLIER)
+        # The pending board_normal row at sequence 0 stays claimable by chat.
+        self.delivery._text = lambda *_, with_board_key=False, **__: (
+            ('Current task reminder', 'board-key') if with_board_key else 'Current task reminder')
+        sent = []
+        def admit(agent, source_key, text, expected_binding=None, metadata=None, on_checkpoint=None):
+            if on_checkpoint:
+                on_checkpoint()
+            sent.append(source_key)
+            self.conn.execute('INSERT INTO native_inputs VALUES(?,?,?,?,?,?,?,?,?,?)',
+                              (str(uuid4()), agent, source_key, 'submitted', None, None, 1, 1, NOW, NOW))
+            return {}
+        self.runtime.native_chat.arbiter.admit_nudge = Mock(side_effect=admit)
+        self.delivery.send_due({'agent_id': 'first'})
+        board_row = self.conn.execute("SELECT id,sequence,state FROM attention_reminders WHERE agent_id='first' "
+                                      "AND kind='board_normal'").fetchone()
+        self.assertEqual(sent, ['attention:' + board_row['id']])
+        self.assertEqual((board_row['sequence'], board_row['state']), (0, 'submitted'))
 
     def test_an_unconfirmed_reminder_counts_as_not_sent_and_is_sent_again(self):
-        # A reminder handed to a session that ended before confirming it stays uncertain. It used to keep its place
-        # for ever, so no later reminder was recorded until the focus changed.
+        # A reminder whose chat submission stays uncertain counts as not sent when the board still owes a reminder.
         self.agent('first')
-        claim = self.delivery.hook_claim('first', 'reg-first', 'session-first')
-        self.assertTrue(self.delivery.hook_begin('first', 'reg-first', claim))
-        first = self.row(claim['id'])
-        self.delivery._now = lambda: '2026-11-09T12:02:00.000000Z'              # the claim expired a minute ago
+        self.due('first')
+        self.chat_session('first')
+        board_key = ['board-key-1']
+        self.delivery._text = lambda *_, with_board_key=False, **__: (
+            ('Current task reminder', board_key[0]) if with_board_key else 'Current task reminder')
+        outcome = ['uncertain']
+        sent = []
+        def admit(agent, source_key, text, expected_binding=None, metadata=None, on_checkpoint=None):
+            if on_checkpoint:
+                on_checkpoint()
+            sent.append(source_key)
+            self.conn.execute('INSERT INTO native_inputs VALUES(?,?,?,?,?,?,?,?,?,?)',
+                              (str(uuid4()), agent, source_key, outcome[0], 'transport_uncertain', None, 1,
+                               len(sent), self.delivery._now(), self.delivery._now()))
+            return {}
+        self.runtime.native_chat.arbiter.admit_nudge = Mock(side_effect=admit)
+        self.delivery.send_due({'agent_id': 'first'})
+        first_id = sent[0].removeprefix('attention:')
+        first = self.row(first_id)
+        self.assertEqual(first['state'], 'uncertain')
+        board_key[0] = 'board-key-2'
+        self.delivery._now = lambda: '2026-11-09T12:02:00.000000Z'
         with patch('qorqut.agents.attention.enrolled_boards', return_value=['first']):
             with self.database.transaction() as uow:
                 self.delivery.reconcile(uow)
                 self.delivery.reconcile(uow)                                    # a second pass changes nothing
-        self.assertEqual(self.row(claim['id'])['state'], 'uncertain')            # kept as the record of what happened
+        self.assertEqual(self.row(first_id)['state'], 'uncertain')              # kept as the record of what happened
         uow = NS(connection=self.conn)
         self.assertEqual(self.attention.state(uow, 'first')['reminder_sequence'], first['sequence'] + 1)
         following = [dict(row) for row in self.conn.execute(
-            "SELECT state,due_at FROM attention_reminders WHERE agent_id='first' AND sequence>?", (first['sequence'],))]
-        # Still owed from the same moment, so it goes out at the next opportunity rather than an interval later.
-        self.assertEqual(following, [{'state': 'pending', 'due_at': first['due_at']}])
-        again = self.delivery.hook_claim('first', 'reg-first', 'session-first')
-        self.assertEqual(again['text'], 'Current task reminder')
-        self.assertNotEqual(again['id'], claim['id'])
+            "SELECT id,state,due_at FROM attention_reminders WHERE agent_id='first' AND sequence>?", (first['sequence'],))]
+        # The next board occurrence follows its normal three-minute interval.
+        self.assertEqual([(row['state'], row['due_at']) for row in following],
+                         [('pending', '2026-11-09T12:05:00.000000Z')])
         # A confirmation of the first one that arrives late is recorded and moves nothing.
-        self.assertTrue(self.delivery.hooks.settle(uow, {**claim, 'delivered_at': NOW}, '2026-11-09T12:03:00.000000Z'))
-        self.assertEqual(self.row(claim['id'])['state'], 'submitted')
-        self.assertEqual(self.attention.state(uow, 'first')['reminder_sequence'], first['sequence'] + 1)
-        self.assertEqual(self.row(again['id'])['state'], 'claimed')
+        self.conn.execute("UPDATE native_inputs SET state='submitted',settled_at=? WHERE source_key=?",
+                          (NOW, 'attention:' + first_id))
+        self.delivery._now = lambda: '2026-11-09T12:05:00.000000Z'
+        outcome[0] = 'submitted'
+        self.delivery.send_due({'agent_id': 'first'})
+        self.assertEqual(len(sent), 2)
+        self.assertNotEqual(sent[1], sent[0])
+        self.assertEqual(self.row(first_id)['state'], 'submitted')
+        self.assertEqual(self.row(following[0]['id'])['state'], 'submitted')
+        self.assertEqual(self.attention.state(uow, 'first')['reminder_sequence'], first['sequence'] + 2)
 
     def test_a_claim_whose_receipt_is_missing_settles_nothing(self):
         # The begin writes a receipt file and the settle reads it back. A receipt that is gone (or a claim that never
@@ -316,7 +409,7 @@ class AttentionTests(unittest.TestCase):
         self.conn.execute(
             "INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,state,"
             "claim_token,claim_consumer_id,claim_binding_generation,claim_expires_at,created_at,updated_at) "
-            "VALUES(?,?,'focus',1,1,?,?,'claimed',?,?,1,?,?,?)",
+            "VALUES(?,?,'board_normal',1,1,?,?,'claimed',?,?,1,?,?,?)",
             (claim['id'], 'first', EARLIER, EARLIER, claim['claim_token'], 'session-first', EARLIER, EARLIER, EARLIER))
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -341,251 +434,68 @@ class AttentionTests(unittest.TestCase):
                                      event='agent_activity', event_at=NOW), event)
         self.assertEqual(self.conn.total_changes, before)
         delivered = clock_advice(uow, 'first', self.attention, NOW,
-                                 event='delivered', delivered_kind='focus')
+                                 event='delivered', delivered_kind='board_normal')
         self.assertEqual(delivered['reminder_sequence'], first['reminder_sequence'] + 1)
-        self.assertEqual(self.attention.state(uow, 'first')['focus_due_at'], delivered['focus_due_at'])
+        self.assertEqual(self.attention.state(uow, 'first')['board_due_at'], delivered['board_due_at'])
 
-    def test_board_mode_is_derived_only_for_an_unfocused_board(self):
-        # Deriving the mode authorizes and reads every Task on the board. A Focused board's clock takes nothing from
-        # it, so it is not derived; the mode stored meanwhile may be out of date, and leaving focus must not trust it.
+    def test_legacy_focus_pointer_does_not_suppress_board_reminders(self):
         self.agent('first')
-        self.conn.execute("UPDATE agent_attention SET board_mode='reassess' WHERE agent_id='first'")
+        legacy = json.dumps({'type': 'task', 'id': 'old-task'})
+        self.conn.execute("UPDATE agent_attention SET focus_json=?,board_mode='reassess' WHERE agent_id='first'", (legacy,))
         uow = NS(connection=self.conn)
-        focused = clock_advice(uow, 'first', self.attention, NOW)
-        self.assertEqual((focused['kind'], focused['board_due_at']), ('focus', None))
-        self.attention.board_mode.assert_not_called()
-        self.assertEqual(self.attention.state(uow, 'first')['board_mode'], 'reassess')
-        self.conn.execute("UPDATE agent_attention SET focus_json=NULL,focus_generation=2,focus_started_at=NULL "
-                          "WHERE agent_id='first'")
-        unfocused = clock_advice(uow, 'first', self.attention, NOW)
+        advice = clock_advice(uow, 'first', self.attention, NOW)
+        self.assertEqual((advice['kind'], advice['board_mode']), ('board_normal', 'normal'))
+        self.assertEqual(advice['board_due_at'], '2026-11-09T12:03:00.000000Z')
         self.attention.board_mode.assert_called_once_with(uow, 'first')
-        self.assertEqual((unfocused['kind'], unfocused['board_mode']), ('board_normal', 'normal'))
-        self.assertEqual(unfocused['board_due_at'], '2026-11-09T12:03:00.000000Z')   # armed from now, in the real mode
-        self.assertEqual(self.attention.state(uow, 'first')['board_mode'], 'normal')
+        self.assertEqual(tuple(self.conn.execute("SELECT focus_json,focus_generation FROM agent_attention WHERE agent_id='first'").fetchone()),
+                         (legacy, 1))
+        with patch('qorqut.agents.attention.enrolled_board', return_value=True):
+            self.delivery.reconcile_board(uow, 'first', NOW)
+        kinds = [row[0] for row in self.conn.execute("SELECT kind FROM attention_reminders WHERE agent_id='first'")]
+        self.assertEqual(kinds, ['board_normal'])
 
-    def test_claim_checks_the_deadline_before_establishing_authority(self):
-        # Both must hold for a claim. The deadline is a few reads; authority resolves policy and reads the Task.
-        self.agent('first')
-        self.attention.reminder_eligible = Mock(return_value=True)
-        uow = NS(connection=self.conn)
-        self.delivery.reconcile_board(uow, 'first', NOW)
-        row = self.conn.execute("SELECT * FROM attention_reminders WHERE agent_id='first'").fetchone()
-        self.assertFalse(self.delivery._hook_eligible(uow, row, 'session-first', 1, '2026-11-09T11:04:00.000000Z'))
-        self.attention.reminder_eligible.assert_not_called()
-        self.assertTrue(self.delivery._hook_eligible(uow, row, 'session-first', 1, NOW))
-        self.attention.reminder_eligible.assert_called_once()
-        self.attention.reminder_eligible.return_value = False
-        self.assertFalse(self.delivery._hook_eligible(uow, row, 'session-first', 1, NOW))
-        with patch('qorqut.agents.attention.enrolled_board', return_value=False):
-            before = self.conn.total_changes
-            self.assertFalse(self.delivery._hook_eligible(uow, row, 'session-first', 1, NOW))
-            self.assertEqual(self.conn.total_changes, before)       # a board that is gone has no clock to advance
 
-    def test_a_task_written_as_paused_clears_a_plain_focus_on_it(self):
-        task = {'type': 'task', 'id': 'one', 'project_id': 'acme'}
-        for agent in ('first', 'second', 'third'):
-            self.agent(agent)
-        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='first'",
-                          (json.dumps(task), json.dumps(task)))
-        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='second'",
-                          (json.dumps({'type': 'workflow', 'id': 'run', 'project_id': None}), json.dumps(task)))
-        other = json.dumps({'type': 'task', 'id': 'two', 'project_id': 'acme'})
-        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='third'", (other, other))
-        row = {'id': 'one', 'project_id': 'acme', 'created_at': EARLIER, 'worker_ids_json': '[]', 'archived': 0}
-        uow = NS(connection=self.conn)
-        focus = lambda agent: self.attention.state(uow, agent)['focus_json']
-        with self.database.transaction() as uow:
-            self.attention.follow_task(uow, None, {'row': {**row, 'status': 'working'}}, 'first')
-        self.assertEqual(focus('first'), task)                           # a Task being worked keeps its focus
-        for status in ('waiting', 'blocked', 'needs_input'):
-            self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='first'",
-                              (json.dumps(task), json.dumps(task)))
-            with self.database.transaction() as uow:
-                self.attention.follow_task(uow, None, {'row': {**row, 'status': status}}, 'first')
-            self.assertIsNone(focus('first'), status)
-        self.assertEqual(focus('second')['type'], 'workflow')            # a workflow focus keeps its own rules
-        self.assertEqual(focus('third')['id'], 'two')                    # a focus on another Task is untouched
 
-    def test_a_task_needing_input_cannot_take_a_plain_task_focus(self):
-        task = {'type': 'task', 'id': 'one', 'project_id': 'acme'}
-        self.agent('first')
-        attention = self.attention
-        ctx = NS(principal_kind='agent', principal_id='first')
-        attention.context = lambda *_: (ctx, 'first')
-        stored = {'created_at': EARLIER, 'archived': False, 'status': 'working'}
-        attention.board_task = lambda *_a, **_k: stored
-        attention.task_membership = lambda *_: {'task_created_at': EARLIER}
-        attention.board_context = Mock()
-        attention.resolve = Mock()
-        patch('qorqut.agents.attention.configured_ordubashy', return_value='coordinator').start()
-        uow = NS(connection=self.conn)
-        validate = lambda focus: attention.validate('attention_focus_set', ctx, {'focus': focus, 'task': task}, uow)
-        validate(task)                                                   # a Task being worked takes focus
-        for status in ('blocked', 'waiting'):
-            stored['status'] = status
-            validate(task)
-        stored['status'] = 'needs_input'
-        for requests, message in (
-                ([], 'This Task needs input: it waits for the owner\'s answer on a request you cannot read. '
-                     'It can be worked on again when that is answered.'),
-                ([{'title': 'Choose a date'}], 'This Task needs input: it waits for the owner\'s answer on "Choose a date". '
-                                              'It can be worked on again when that is answered.'),
-                ([{'title': 'Choose a date'}, {'title': 'Confirm details'}, {'unavailable': True}],
-                 'This Task needs input: it waits for the owner\'s answer on "Choose a date" and 2 more. '
-                 'It can be worked on again when that is answered.'),
-                ([{'unavailable': True}], 'This Task needs input: it waits for the owner\'s answer on a request you cannot read. '
-                                          'It can be worked on again when that is answered.')):
-            stored['input_requests'] = requests
-            with self.assertRaises(DomainError) as raised:
-                validate(task)
-            self.assertEqual(raised.exception.code, 'validation_error')
-            self.assertEqual(str(raised.exception), message)
 
-    def test_focus_tools_offer_optional_revision_and_explain_their_behavior(self):
-        descriptors = {}
-        self.runtime.application.registry = NS(register=lambda desc: descriptors.update({desc.name: desc}),
-                                               get=lambda name: descriptors[name])
-        self.runtime.application.signoffs = None
-        self.attention.register()
-        for name in ('attention_focus_set', 'attention_focus_clear'):
-            self.assertNotIn('expected_revision', descriptors[name].input_schema['required'])
-        self.assertEqual(descriptors['attention_focus_set'].description,
-            'Point your todo_focus at the Task you are working on: pass the same Task reference as focus and task. '
-            'An open, waiting or blocked Task is marked working in the same write; a Task that needs input cannot take a '
-            'focus until its request is answered. expected_revision is optional: when given, the call is refused only if '
-            'your own todo_focus changed since that revision.')
-        self.assertEqual(descriptors['attention_focus_clear'].description,
-            'Clear your todo_focus. expected_revision is optional: when given, the call is refused only if your own '
-            'todo_focus changed since that revision.')
 
-    def test_focus_revisions_track_pointer_changes_not_unrelated_board_writes(self):
-        self.agent('first')
-        self.conn.execute("UPDATE agent_attention SET focus_json=NULL,focus_generation=0 WHERE agent_id='first'")
-        task = {'type': 'task', 'id': 'one', 'project_id': None}
-        stored = {'created_at': EARLIER, 'archived': False, 'status': 'working'}
-        ctx = NS(principal_kind='agent', principal_id='first')
-        attention = self.attention
-        attention.context = lambda *_: (ctx, 'first')
-        attention.board_task = lambda *_a, **_k: stored
-        attention.task_membership = lambda *_: {'task_created_at': EARLIER}
-        attention.board_context = Mock()
-        attention.resolve = Mock()
-        attention.start_work = Mock()
-        uow = NS(connection=self.conn)
-        attention.read = lambda *_: attention.state(uow, 'first')
-        patch('qorqut.agents.attention.configured_ordubashy', return_value='coordinator').start()
-        patch('qorqut.agents.attention.board_agent', return_value=True).start()
-        def apply(operation, **args):
-            return attention.apply(ctx, NS(operation_name=operation, arguments=args), uow)
-        first = apply('attention_focus_set', focus=task, task=task)
-        self.assertEqual(first['focus_revision'], first['revision'])
-        read_revision = first['revision']
-        other = {'id': 'other', 'project_id': None, 'created_at': EARLIER, 'archived': 0, 'status': 'open'}
-        attention.follow_task(uow, {'row': {**other, 'worker_ids_json': '[]'}},
-                              {'row': {**other, 'worker_ids_json': '["first"]'}}, 'second')
-        same = apply('attention_focus_set', focus=task, task=task, intent='Continue', expected_revision=read_revision)
-        self.assertGreater(same['revision'], read_revision)
-        self.assertEqual(same['focus_revision'], read_revision)
-        cleared = apply('attention_focus_clear', expected_revision=read_revision)
-        self.assertEqual(cleared['focus_revision'], cleared['revision'])
-        with self.assertRaises(DomainError) as raised:
-            apply('attention_focus_set', focus=task, task=task, expected_revision=read_revision)
-        self.assertEqual(raised.exception.code, 'revision_conflict')
-        self.assertEqual(str(raised.exception), 'Your todo_focus changed since you last read your Todo; reread it')
-        self.assertEqual(raised.exception.to_dict()['current_revision'], cleared['revision'])
-        apply('attention_focus_set', focus=task, task=task)
-        apply('attention_focus_clear')
 
-    def test_a_pause_clears_focus_and_invalidates_a_stale_focus_write(self):
-        self.agent('first')
-        task = {'type': 'task', 'id': 'one', 'project_id': None}
-        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=?,revision=7 WHERE agent_id='first'",
-                          (json.dumps(task), json.dumps(task)))
-        uow = NS(connection=self.conn)
-        row = {'id': 'one', 'project_id': None, 'created_at': EARLIER, 'worker_ids_json': '[]',
-               'archived': 0, 'status': 'waiting'}
-        self.attention.follow_task(uow, None, {'row': row}, 'second')
-        state = self.attention.state(uow, 'first')
-        self.assertIsNone(state['focus_json'])
-        self.assertEqual(state['focus_revision'], state['revision'])
-        ctx = NS(principal_kind='agent', principal_id='first')
-        self.attention.context = lambda *_: (ctx, 'first')
-        with self.assertRaises(DomainError) as raised:
-            self.attention.validate('attention_focus_set', ctx, {'focus': task, 'task': task, 'expected_revision': 7}, uow)
-        self.assertEqual(raised.exception.code, 'revision_conflict')
-
-    def test_focusing_open_waiting_or_blocked_marks_only_status_working(self):
-        ref = {'type': 'task', 'id': 'one', 'project_id': None}
-        uow = NS(connection=self.conn)
-        ctx = NS(principal_kind='agent', principal_id='first')
-        for status in ('open', 'waiting', 'blocked'):
-            with self.subTest(status=status):
-                stored = {'status': status, 'revision': 3, 'snoozed_until': 'later', 'due': 'later', 'blocked_by': ['other']}
-                self.attention.task = Mock(return_value=stored)
-                self.attention.write_task = Mock()
-                self.attention.start_work(ctx, uow, ref)
-                self.attention.write_task.assert_called_once_with(ctx, uow, ref, 3, {'status': 'working'})
 
     def test_a_parked_board_reminder_never_requests_a_wake(self):
         self.agent('first')
         uow = NS(connection=self.conn)
-        for kind in ('board_reassess', 'board_normal', 'focus'):
+        for kind in ('board_reassess', 'board_normal'):
             self.conn.execute("INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,"
                 "state,created_at,updated_at) VALUES(?,'first',?,1,0,?,?,'pending',?,?)", (kind, kind, EARLIER, EARLIER, EARLIER, EARLIER))
             advice = {'chat_eligible': True, 'kind': kind, 'due_at': EARLIER, 'reminder_sequence': 0}
             with self.subTest(kind=kind), patch('qorqut.agents.attention_delivery.clock_advice', return_value=advice):
                 self.assertEqual(self.delivery._due_for_chat(uow, 'first', NOW), kind != 'board_reassess')
 
-    def test_a_manager_clears_a_boards_stale_focus_but_never_sets_it(self):
-        self.agent('first')
-        attention = self.attention
-        manager = NS(principal_kind='agent', principal_id='coordinator')
-        attention.context = lambda *_: (manager, 'first')
-        uow = NS(connection=self.conn)
-        task = {'type': 'task', 'id': 'task', 'project_id': None}
-        # The focus stays the board agent's own declaration; a manager only lifts one a stopped worker left behind.
-        for operation, arguments in (('attention_focus_set', {'focus': task, 'task': task}),
-                                     ('attention_workflow_update', {'run_id': 'run', 'state': 'ready'})):
-            with self.assertRaises(DomainError) as raised:
-                attention.validate(operation, manager, arguments, uow)
-            self.assertEqual(raised.exception.code, 'forbidden')
-        attention.validate('attention_focus_clear', manager, {}, uow)
-        attention.read = Mock(return_value={})                          # the returned board is not what is tested
-        attention.apply(manager, NS(operation_name='attention_focus_clear', arguments={}), uow)
-        self.assertIsNone(self.conn.execute("SELECT focus_json FROM agent_attention WHERE agent_id='first'").fetchone()[0])
 
-    def test_a_snoozed_focused_task_holds_its_focus_reminder(self):
-        task = {'type': 'task', 'id': 'task', 'project_id': None}
-        self.agent('first')
-        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=? WHERE agent_id='first'",
-                          (json.dumps(task), json.dumps(task)))
-        self.conn.execute('ALTER TABLE native_session_owners ADD COLUMN desired_state TEXT')
-        self.conn.execute('ALTER TABLE native_session_owners ADD COLUMN binding_json TEXT')
-        self.conn.execute("UPDATE native_session_owners SET binding_json=? WHERE agent_id='first'", (json.dumps(
-            {'registration_id': 'reg-first', 'agent_id': 'first', 'session_id': 'session-first', 'workspace': 'w'}),))
-        registration = {'principal_id': 'first', 'workspace': 'w'}
-        uow = NS(connection=self.conn, repository=lambda _name: NS(get=lambda _id: registration))
-        attention = self.attention
-        attention.clock = lambda: datetime(2026, 11, 9, 12, tzinfo=timezone.utc)
-        attention.inbox.resolver = NS(runtime_context=lambda principal: principal)
-        attention.inbox.context = lambda ctx, _uow: NS(principal=ctx)
-        attention.inbox.session_owner = lambda *_: None
-        self.runtime.application.registry = NS(get=lambda name: name)
-        self.runtime.application.policy = NS(resolve=lambda *_: NS(mode='allow'))
-        attention.board_context = Mock()
-        attention.resolve = Mock()
-        work = {'snoozed_until': None}
-        attention.authorized_task = Mock(side_effect=lambda *_: {'task': work})
-        patch('qorqut.agents.attention.configured_ordubashy', return_value='coordinator').start()
-        patch('qorqut.agents.attention.replace', side_effect=lambda ctx, **_: ctx).start()
-        patch('qorqut.agents.attention.Principal', side_effect=lambda *args: args).start()
-        eligible = lambda kind='focus': Attention.reminder_eligible(attention, uow, 'first', consumer_id='session-first',
-            binding_generation=1, focus_generation=1, kind=kind)
-        self.assertTrue(eligible())
-        work['snoozed_until'] = '2026-11-09T13:00:00.000000Z'
-        self.assertFalse(eligible())                                     # held until the snooze ends
-        work['snoozed_until'] = '2026-11-09T11:59:00.000000Z'
-        self.assertTrue(eligible())                                      # an expired snooze no longer holds it
+
+
+class NoticeVisibilityTests(unittest.TestCase):
+    def test_visible_notices_are_not_filtered_by_a_legacy_focus_pointer(self):
+        from qorqut.native_chat.nudges import HostVisibility
+        attention = NS(state=Mock(return_value={'focus_json': {'type': 'task', 'id': 'old-task'}}),
+                       related_event=Mock(return_value=False))
+        ctx = NS(project_id=None)
+        inbox = NS(
+            resolver=NS(runtime_context=lambda principal: principal),
+            context=lambda *_: ctx,
+            app=NS(registry=NS(get=lambda _name: object()),
+                   policy=NS(resolve=lambda *_: NS(mode='allow')),
+                   ordubashy_attention=attention),
+            event_visible=Mock(side_effect=lambda _ctx, row, _uow: row['id'] == 1),
+        )
+        events = [
+            {'id': 1, 'project_id': None, 'source_type': 'tasks', 'source_id': 'visible', 'event_type': 'updated',
+             'visibility_json': '{}'},
+            {'id': 2, 'project_id': None, 'source_type': 'documents', 'source_id': 'hidden', 'event_type': 'updated',
+             'visibility_json': '{}'},
+        ]
+        self.assertEqual(HostVisibility(inbox).authorized(NS(), str(uuid4()), events), {1})
+        attention.state.assert_not_called()
+        attention.related_event.assert_not_called()
 
 
 class TodoSummaryTests(unittest.TestCase):
@@ -663,13 +573,16 @@ class TodoSummaryTests(unittest.TestCase):
         items = self.invoke('attention_get', {'projection': 'summary'})['items']
         self.assertEqual([item['task']['id'] for item in items], ['work', 'project-work', 'later'])
 
-    def test_no_summary_lookups_for_focus_detail_or_unreadable_tasks(self):
+    def test_detail_and_unreadable_tasks_do_not_load_summary_workers(self):
         with patch('qorqut.agents.attention.People') as people:
-            self.assertEqual(self.invoke('attention_get', {'projection': 'focus'})['items'], [])
+            detail = self.invoke('attention_get', {'projection': 'detail', 'limit': 1})
+            self.assertEqual(len(detail['items']), 1)
             self.assertEqual(len(self.invoke('todo_get', {})['items']), 3)
             self.policy.modes['tasks_get'] = 'deny'
             self.assertEqual(self.invoke('todo_get', {'projection': 'summary'})['items'], [])
             people.assert_not_called()
+            projection = self.app.registry.get('attention_get').input_schema['properties']['projection']['enum']
+            self.assertEqual(tuple(projection), ('detail', 'summary'))
 
 
 class TodoReceiptTests(unittest.TestCase):

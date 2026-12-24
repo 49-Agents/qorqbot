@@ -3,8 +3,8 @@
 A Task read through the agent tools carries the state of each Project level (the root Project down to the Task's own
 Project, for a Task in a subproject), each parent Task and the Task itself. A level
 this conversation already received at the same revision is replaced by one line that says since when. The record
-(``timeline_deliveries``) is kept per agent and conversation; the conversation's start hook empties it when its context is
-sent again (startup, clear, compact, fork) or the session is recovering, and a resume keeps it. A conversation that cannot be
+(``timeline_deliveries``) is kept per agent and conversation; only a new context (startup, clear, compact, fork) empties
+it, while a recovering session or resume is the same conversation and keeps its record. A conversation that cannot be
 identified gets every level in full and nothing is recorded. Global has no timeline, so nothing of it is sent: not with a
 Task read and not in the start-up briefing.
 """
@@ -33,21 +33,24 @@ class TimelineDelivery:
         self.timeline = getattr(runtime, "timeline", None)
 
     def start(self, agent_id, conversation_id, event, last_effective_config_id):
-        """The conversation's start hook reported ``event``. A new context (startup, clear, compact, fork) or a recovering
-        session (a prompt that sends no earlier configuration) holds nothing of what earlier Task reads sent, so its record
-        goes; a resume and an ordinary prompt keep it. A reset also drops the agent's rows older than 30 days, so conversations
-        that never come back do not leave their record behind for good."""
-        if event in RESET_EVENTS or (event == "prompt" and last_effective_config_id is None):
+        """The conversation's start hook reported ``event``. Only a new context (startup, clear, compact, fork) empties the
+        record; a resume, an ordinary prompt, or a recovering session is the same conversation and keeps its record. A reset
+        also drops the agent's rows older than 30 days, so conversations that never come back do not leave their record behind
+        for good."""
+        if event in RESET_EVENTS:
             self.reset(agent_id, conversation_id)
             cutoff = (datetime.fromisoformat(timestamp().replace("Z", "+00:00")) - RETENTION).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             with self.database.transaction() as uow:
                 Application.ensure_writes_open(uow)
                 uow.connection.execute("DELETE FROM timeline_deliveries WHERE agent_id=? AND delivered_at<?", (agent_id, cutoff))
+                uow.connection.execute("DELETE FROM inbox_conversation_deliveries WHERE agent_id=? AND delivered_at<?", (agent_id, cutoff))
 
     def reset(self, agent_id, conversation_id):
         with self.database.transaction() as uow:
             Application.ensure_writes_open(uow)
             uow.connection.execute("DELETE FROM timeline_deliveries WHERE agent_id=? AND conversation_id=?",
+                                   (agent_id, conversation_id))
+            uow.connection.execute("DELETE FROM inbox_conversation_deliveries WHERE agent_id=? AND conversation_id=?",
                                    (agent_id, conversation_id))
 
     @staticmethod

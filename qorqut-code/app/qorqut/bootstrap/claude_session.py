@@ -198,6 +198,8 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     # intake reminder goes with each owner prompt.
     first = response.get('first_conversation')
     first = first.strip() if isinstance(first, str) and len(first) <= 1000 else ''
+    resume_cut = response.get('resume_cut_note')
+    resume_cut = resume_cut.strip() if isinstance(resume_cut, str) and len(resume_cut) <= 1000 else ''
     intake = instructions.render("operational-intake") if coordinator and remind else ''
     hook_limit = CLAUDE_HOOK_LIMIT if runtime == "claude-code" else BOOTSTRAP_BUDGET
     message = owner_turn and owner_extension
@@ -225,7 +227,7 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         # While the owner is new, the get-set-up skill is loaded with the line, as it always was.
         skill = render_skills(instructions, workspace, runtime, names=FIRST_CONVERSATION_SKILLS) if coordinator and first else ''
         inventory = bootstrap_environment_context(response.get("environment"), instructions=instructions, max_chars=2400)
-        context = '\n\n'.join(filter(None, (first, skill, setup, inventory)))
+        context = '\n\n'.join(filter(None, (resume_cut, first, skill, setup, inventory)))
         # The start texts of the agent's extensions follow Qorqbot's own: what does not fit the hook's room goes to a file.
         context = extension_texts(response, "start", context, hook_limit, instructions, workspace, client)
         if len(context) > BOOTSTRAP_BUDGET:

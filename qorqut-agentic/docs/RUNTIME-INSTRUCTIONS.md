@@ -14,7 +14,7 @@ All supplier text lives under `qorqut_agentic/resources/defaults/`:
 | Role responsibilities | `roles/imported-roles` | Mandatory configuration |
 | Role skills | `operations/imported-role-skills` | Selected skills; nine configured skills load at startup |
 | Owner preferences | `user-preferences` | Mandatory configuration |
-| Startup, workspace, inbox, Attention, delegation and recovery messages | `operations/runtime-instructions` | Current catalog or prepared native-hook snapshot |
+| Startup, workspace, inbox, board reminder, delegation and recovery messages | `operations/runtime-instructions` | Current catalog or prepared native-hook snapshot |
 | Native tool descriptions, schema help and response guidance | `operations/tool-instructions` | Tool discovery, configuration inventory and exact schema reads |
 | Shared fragments, workspace skills, terminal and email packages, connector guidance, and initial document seeds | `operations/source-instructions` | Existing native catalog destinations and bindings |
 | Agentic management and Overseer | `operations/agentic-management`, `overseer` | Authorized management and selected procedures |
@@ -62,7 +62,7 @@ The `qorqut_agentic.behavior` modules own:
 - `workspace`: prepared Claude and Codex instruction composition and delegation branches.
 - `instructions`: template rendering, recovery selection, skill selection and budgets,
   and the activity-reminder condition.
-- `attention` and `attention_clock`: reminder wording, presentation, timing and deferral.
+- `attention` and `attention_clock`: board reminder wording, presentation, timing and deferral.
 - `completion`: review eligibility, finding closure and correction formatting.
 - `sources`, `seeds` and `tool_help`: supplier aliases, initial seeds and tool wording.
 

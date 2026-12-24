@@ -73,6 +73,15 @@ an entire email chain into a note or invent a link from an internet Message-ID.
 
 ## Delivery and receipts
 
+When an earlier send is in question, start with the **same sending account**, its Signoff and queued job/request ID.
+If the earlier record supplied a provider message ID, read that exact message in the same account, regardless of which folder
+contains it; compare the sender, recipients, subject and available attachment details with the approved message. Retain the
+record reference and the receipt's actual state. A generic Sent-folder search that finds nothing, a stale draft, or an unrelated
+rejected Signoff does not negate an earlier receipt or prove that nothing was sent. If the original cannot be verified, report
+it as unconfirmed; do not silently resend or create a fresh send attempt. Ask the owner how to proceed if uncertainty remains.
+A provider submission or sender-side copy does not by itself prove recipient delivery, and similar messages with different
+attachment metadata are not proof of identical files.
+
 - The Signoff shows the send's progress: queued, sending, reconciling, submitted, failed or
   unconfirmed. Submitted means Fastmail accepted the message for sending: tell the owner it was sent.
   It does not show that the recipient received it, so never say it was delivered or received. If the
@@ -84,9 +93,9 @@ an entire email chain into a note or invent a link from an internet Message-ID.
 - The engine records its intent before a single dispatch, and a timeout, restart or lost response never
   dispatches the action again. A `prepared` or `uncertain` receipt keeps the job pending, and the
   receipt is read again every 15 seconds. After eight attempts the job ends as `external_unconfirmed`: it is
-  never guessed as sent or failed. Inspect the receipt and the Sent folder, and tell the owner what
+  never guessed as sent or failed. Inspect the same request's receipt and any exact sender-side record in that account, and tell the owner what
   you observed. `provider_unavailable` with "nothing was sent" means Fastmail was not connected
   before anything was dispatched.
-- After a timeout or unclear result, look up the receipt or Sent copy. Never resend with a new
-  request, and never call the message sent until you see the receipt or Sent copy. A legacy send job without exact
+- After a timeout or unclear result, look up the original request's receipt or exact sender-side record in the same account. Never resend with a new
+  request. Report only what the original receipt or exact sender-side record establishes; neither alone proves recipient delivery. A legacy send job without exact
   owner approval must not be retried as a new send; review its receipt first.

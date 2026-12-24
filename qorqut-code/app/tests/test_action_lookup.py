@@ -92,3 +92,39 @@ class ActionLookupTests(Harness):
 
 if __name__ == '__main__':
     unittest.main()
+
+class ActionSearchTests(Harness):
+    def seed(self, count, *, text='Sent Edwin an email', target='edwin@example.com'):
+        from datetime import datetime, timedelta, timezone
+        ids = [str(uuid4()) for _ in range(count)]
+        with self.db.transaction() as uow:
+            existing = uow.connection.execute('SELECT count(*) FROM action_logs').fetchone()[0]
+            for n, action_id in enumerate(ids):
+                stamp = (datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=existing + n)).isoformat().replace('+00:00', 'Z')
+                uow.repository('action_logs', project_id=None).insert(dict(
+                    id=action_id, category='global-operational', action_text=text, performed_by=self.agent,
+                    recorded_by=self.agent, origin='agent', occurred_at=stamp, occurred_date=stamp[:10],
+                    refs_json={'recipient': target}, created_at=stamp, updated_at=stamp))
+        return ids
+
+    def listed(self, **args):
+        result = self.call('actions_list', args)
+        self.assertEqual(result.status, 'ok', result.to_dict())
+        return plain(result.data)
+
+    def test_query_and_target(self):
+        wanted = self.seed(1)[0]
+        self.seed(1, text='Sent another message', target='other')
+        self.assertEqual([row['action_id'] for row in self.listed(query='EDWIN email')['actions']], [wanted])
+        self.assertEqual([row['action_id'] for row in self.listed(target='edwin@example.com')['actions']], [wanted])
+        self.assertEqual(self.listed(target='edwin')['actions'], [])
+
+    def test_search_cap_and_continuation(self):
+        wanted = self.seed(1, text='Needle in an email')[0]
+        self.seed(2000, text='Other message')
+        first = self.listed(query='needle')
+        self.assertEqual(first['actions'], [])
+        self.assertTrue(first['search_capped'])
+        older = self.listed(query='needle', search_cursor=first['search_cursor'])
+        self.assertEqual([row['action_id'] for row in older['actions']], [wanted])
+        self.assertFalse(older['search_capped'])

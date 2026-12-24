@@ -423,6 +423,46 @@ class ReadingTests(RunCase):
         self.assertEqual(self.ok('workflow_runs_list', {'state': 'done'}, ctx=self.owner_ctx)['runs'], [])
         self.refused('workflow_runs_list', ctx=self.worker_ctx, code='forbidden')
 
+    def test_list_filters_workflow_query_limits_and_workflow_start_id(self):
+        result = self.ok('sessions_start', {'title': 'TIDE Research', 'brief': 'Prepare a special page',
+                                            'workflow': PLAIN_REF}, ctx=self.manager)
+        session = result['session']
+        self.assertEqual(result['run_id'], session['id'])
+        with self.runtime.database.transaction() as uow:
+            repo = uow.repository('workflow_runs')
+            original = repo.get(session['id'])
+            repo.update(session['id'], {'arguments_json': {'research_folder': '/research/TIDE'},
+                                        'result_json': {'output': {'pr': 'https://example.com/pr'}}})
+            for number in range(51):
+                repo.insert({**original, 'id': f'copy-{number:02}', 'workflow_ref': FRESH_REF,
+                             'arguments_json': {'brief': 'Common subject'},
+                             'queued_at': f'2026-11-22T04:{number:02}:00Z'})
+        def listed(**args):
+            return self.ok('workflow_runs_list', args, ctx=self.owner_ctx)
+        self.assertEqual(len(listed()['runs']), 50)
+        statements = []
+        with self.runtime.database.read() as uow:
+            uow.connection.set_trace_callback(statements.append)
+            try:
+                self.operations.runs_list(self.owner_ctx, {'workflow': FRESH_REF, 'cursor': '5'}, None, uow)
+            finally:
+                uow.connection.set_trace_callback(None)
+        self.assertTrue(any('ORDER BY queued_at DESC, rowid DESC LIMIT 6 OFFSET 5' in sql for sql in statements))
+        self.assertEqual(len(listed(workflow=FRESH_REF)['runs']), 5)
+        self.assertEqual(len(listed(query='COMMON')['runs']), 5)
+        self.assertEqual(len(listed(query='COMMON', limit=7)['runs']), 7)
+        self.assertEqual(listed(query='COMMON')['next_cursor'], '5')
+        self.assertEqual(len(listed(workflow=FRESH_REF, limit=7)['runs']), 7)
+        self.assertEqual(len(listed(workflow=FRESH_REF, cursor='5')['runs']), 5)
+        for query in ('tide', 'SPECIAL', '/RESEARCH/tide'):
+            found = listed(workflow=PLAIN_REF, query=query)['runs']
+            self.assertEqual([run['id'] for run in found], [session['id']])
+            self.assertEqual(found[0]['research_folder'], '/research/TIDE')
+            self.assertEqual(found[0]['output'], {'pr': 'https://example.com/pr'})
+        self.assertEqual(listed(workflow=FRESH_REF, query='tide')['runs'], [])
+        self.assertEqual(len(listed(query='research')['runs']), 1)
+        self.assertNotIn('run_id', self.ok('sessions_start', {'title': 'Other', 'brief': 'Do it'}, ctx=self.manager))
+
 
 class CurrentSessionTests(RunCase):
     def test_a_current_run_becomes_running_on_the_pass_and_its_agent_gets_one_required_event(self):

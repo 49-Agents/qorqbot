@@ -13,6 +13,7 @@ const GLOBAL_CHAT_INFLIGHT = new Map();         // scope -> {text, promise} of a
 const GLOBAL_CHAT_RESENDS = new Map();          // undelivered input id -> {key, pin}: identity of an explicit resend
 const GLOBAL_CHAT_OPENING = new Map();          // agent id -> {text, at, position, key}: a message (or file) that is opening a closed session, shown at once as a pending bubble
 const GLOBAL_CHAT_HIDDEN = new Set();           // settled inputs the owner dismissed or already resent
+const GLOBAL_CHAT_HELD = new Map();              // agent + request key -> held body and timestamp, retained across remount until its transcript echo
 // A session that was just opened writes the owner's line to the transcript about 0.1 s before the input record is stamped, so an echo up to this
 // much older than the receipt still belongs to it (the same slack the opening bubble uses).
 const GLOBAL_CHAT_ECHO_SLACK = 2000;
@@ -68,7 +69,8 @@ function globalChatAccept(scope, text, input, position, command = false) {
   GLOBAL_CHAT_ACCEPTED.set(scope, held);
   const record = held.records.find(item => item.id === input.id) || {id: input.id, entry: null};
   if (!held.records.includes(record)) held.records.push(record);
-  Object.assign(record, {text, position, command, state: input.state, sequence: input.sequence ?? Number.MAX_SAFE_INTEGER, createdAt: Date.parse(input.created_at)});
+  Object.assign(record, {text, position, command, state: input.state, sequence: input.sequence ?? Number.MAX_SAFE_INTEGER,
+    idempotencyKey: input.idempotency_key, createdAt: Date.parse(input.created_at)});
 }
 // Exact provider + conversation identity of a captured conversation; the one key for drafts, sends and history queries.
 const globalChatKey = target => target?.conversation_id ? `${target.provider || ''}\n${target.conversation_id}` : null;
@@ -201,7 +203,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   // each of them (`since`: carried over a change of conversation whose link has not arrived yet), and nothing here sends to,
   // acknowledges or matches against them.
   const earlier = [];
-  let session = null, conversation = null, inputs = [], older = null, shown, clears = 0, shownInputs = [];
+  let session = null, conversation = null, inputs = [], held = [], older = null, shown, clears = 0, shownInputs = [];
   let cursor = 0, lastRead = 0, composerScope = null, hasLocal = false;
   let stream = null, retryTimer = null, retryDelay = 1000, readTimer = null, streamDown = false, parked = false, parkTimer = null;
   let disposed = false, loading = false, again = false, generation = 0, finished = false, reading = 0;
@@ -373,15 +375,60 @@ function mountGlobalChat(pane, agent, options = {}) {
   // Only a definitely undelivered owner Chat message can be offered again; every other producer's receipt is status only.
   const ownerChat = item => item.origin === 'owner' && item.input_type === 'chat';
   function presentInputs() {
+    held.forEach(rememberHeld);
+    inputs.forEach(seedHeldAccepted);
     // A verified notice entry already is its input's receipt: never show the same input a second time.
     const noticeIds = new Set([...entries.values()].map(entry => entry.system?.input_id).filter(Boolean));
     shownInputs = inputs.filter(item => inputVisible(item, noticeIds)).sort((a, b) => a.sequence - b.sequence);
     // The delivered row of the exact request a pending bubble stands for is that message already: one message is one bubble.
     const delivered = new Set(shownInputs.map(item => item.idempotency_key).filter(Boolean));
-    const local = [...acceptedBubbles(new Set(shownInputs.map(item => item.id))), ...openingBubble(delivered)];
+    const receipts = presentReceipts().map((model, i) => ({sequence: shownInputs[i].sequence, group: 'receipt', model}));
+    const heldRows = held.filter(item => ['held', 'undelivered'].includes(item.state) && !GLOBAL_CHAT_HIDDEN.has(`held:${item.id}`)
+      && !inputs.some(input => input.idempotency_key && input.idempotency_key === item.idempotency_key))
+      .sort((a, b) => a.sequence - b.sequence)
+      .map(item => ({sequence: item.sequence, createdAt: Date.parse(item.created_at), group: 'held', model: presentHeld(item)}));
+    const visibleIds = new Set([...shownInputs.map(item => item.id), ...heldRows.map(row => row.model.heldId)]);
+    const local = [...acceptedBubbles(visibleIds), ...openingBubble(delivered)];
+    const keys = new Set([...delivered, ...heldRows.map(row => row.model.idempotencyKey).filter(Boolean)]);
+    const visibleLocal = local.filter(row => !keys.has(row.model.idempotencyKey)).map(row => ({...row, group: 'local'}));
+    const trailing = [...heldRows, ...visibleLocal].sort((a, b) => {
+      if (a.group === 'held' && b.group === 'held') return a.sequence - b.sequence;
+      if (Number.isFinite(a.createdAt) && Number.isFinite(b.createdAt) && a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      if (a.group !== b.group) return a.group === 'held' ? -1 : 1;
+      return a.sequence - b.sequence;
+    });
     hasLocal = local.length > 0;
-    const server = presentReceipts();
-    return local.length ? [...server.map((model, i) => ({sequence: shownInputs[i].sequence, model})), ...local].sort((a, b) => a.sequence - b.sequence).map(row => row.model) : server;
+    return [...receipts, ...trailing].map(row => row.model);
+  }
+  function heldKey(idempotencyKey) { return `${agentId}\n${idempotencyKey}`; }
+  function rememberHeld(item) {
+    if (!item?.idempotency_key) return;
+    const key = heldKey(item.idempotency_key);
+    if (item.state === 'undelivered') { GLOBAL_CHAT_HELD.delete(key); return; }
+    GLOBAL_CHAT_HELD.set(key, {text: item.body || '', createdAt: Date.parse(item.created_at)});
+  }
+  function seedHeldAccepted(item) {
+    if (!item?.id || !item.idempotency_key) return;
+    const key = heldKey(item.idempotency_key), heldMessage = GLOBAL_CHAT_HELD.get(key), scope = globalChatScope(agentId, item.binding);
+    if (!heldMessage || !scope) return;
+    const accepted = GLOBAL_CHAT_ACCEPTED.get(scope) || {records: [], consumed: new Set()};
+    GLOBAL_CHAT_ACCEPTED.set(scope, accepted);
+    const record = accepted.records.find(row => row.id === item.id || row.heldKey === key) || {id: item.id, entry: null};
+    if (!accepted.records.includes(record)) accepted.records.push(record);
+    Object.assign(record, {id: item.id, heldKey: key, idempotencyKey: item.idempotency_key, text: heldMessage.text,
+      position: -1, command: false, state: item.state, sequence: item.sequence ?? Number.MAX_SAFE_INTEGER,
+      createdAt: Number.isFinite(heldMessage.createdAt) ? heldMessage.createdAt : Date.parse(item.created_at)});
+  }
+  function presentHeld(item) {
+    const undelivered = item.state === 'undelivered', resendKey = `held:${item.id}`;
+    const pending = GLOBAL_CHAT_RESENDS.get(resendKey)?.pending === true;
+    return {key: resendKey, heldId: item.id, idempotencyKey: item.idempotency_key, speaker: 'user', state: item.state,
+      stateLabel: undelivered ? 'Not delivered' : 'Waiting for compaction', inputType: 'chat', resendable: undelivered,
+      text: item.body || '', actions: [
+        ...(undelivered ? [{key: 'resend', label: 'Resend', disabled: !canSend() || pending,
+          ...(pending ? {title: 'Sending again…'} : {})}] : []),
+        ...(undelivered ? [{key: 'dismiss', label: 'Dismiss'}] : []),
+      ]};
   }
   // Accepted messages awaiting their transcript echo. Each record claims, in send order, the first unclaimed native user entry that
   // is newer than the transcript seen when it was sent, has the exact text and is not older than the receipt. Display only.
@@ -397,14 +444,17 @@ function mountGlobalChat(pane, agent, options = {}) {
         return !held.consumed.has(entry.id) && entry.position > record.position && globalChatText(entry.text) === globalChatText(record.text)
           && !(Number.isFinite(at) && Number.isFinite(record.createdAt) && at < record.createdAt - GLOBAL_CHAT_ECHO_SLACK);
       });
-      if (echo) { held.consumed.add(echo.id); record.entry = echo.id; }
+      if (echo) {
+        held.consumed.add(echo.id); record.entry = echo.id;
+        if (record.heldKey) GLOBAL_CHAT_HELD.delete(record.heldKey);
+      }
       // A slash command is done once it is typed: Codex records no entry for it, and Claude may record an alias.
       else if (record.command && record.state === 'submitted') record.entry = 'command';
     }
     // Delivery confirmation can precede transcript capture. Keep the accepted message until its exact echo is loaded.
     held.records = held.records.filter(record => !record.entry);
-    return held.records.filter(record => !GLOBAL_CHAT_HIDDEN.has(record.id) && !visibleIds.has(record.id)).map(record => ({sequence: record.sequence, model: {
-      key: record.id, speaker: 'user', state: record.state, stateLabel: GLOBAL_CHAT_INPUT_STATE[record.state], inputType: 'chat', resendable: false,
+    return held.records.filter(record => !GLOBAL_CHAT_HIDDEN.has(record.id) && !visibleIds.has(record.id)).map(record => ({sequence: record.sequence, createdAt: record.createdAt, model: {
+      key: record.id, idempotencyKey: record.idempotencyKey, speaker: 'user', state: record.state, stateLabel: GLOBAL_CHAT_INPUT_STATE[record.state], inputType: 'chat', resendable: false,
       collapsedSource: null, text: record.text, actions: [],
     }}));
   }
@@ -434,7 +484,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     const echoed = want && [...entries.values()].some(entry => entry.speaker === 'user' && entry.position > held.position
       && globalChatText(entry.text).startsWith(want) && !(Number.isFinite(Date.parse(entry.timestamp)) && Date.parse(entry.timestamp) < held.at - 2000));
     if (echoed) return [];
-    return [{sequence: Number.MAX_SAFE_INTEGER, model: {key: `opening-${agentId}`, speaker: 'user', state: 'submitting', stateLabel: GLOBAL_CHAT_INPUT_STATE.submitting,
+    return [{sequence: Number.MAX_SAFE_INTEGER, createdAt: held.at, model: {key: `opening-${agentId}`, speaker: 'user', state: 'submitting', stateLabel: GLOBAL_CHAT_INPUT_STATE.submitting,
       inputType: 'chat', resendable: false, collapsedSource: null, text: held.text, actions: []}}];
   }
   function presentReceipts() {
@@ -444,7 +494,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       const resendable = definite && viewingLive();
       const dismissable = ['uncertain', 'failed', 'undelivered'].includes(item.state);
       return {
-        key: item.id, speaker: system ? 'notice' : 'user', state: item.state, stateLabel: GLOBAL_CHAT_INPUT_STATE[item.state], inputType: item.input_type, resendable, collapsedSource: item.input_type === 'telegram' ? 'telegram' : null,
+        key: item.id, idempotencyKey: item.idempotency_key, speaker: system ? 'notice' : 'user', state: item.state, stateLabel: GLOBAL_CHAT_INPUT_STATE[item.state], inputType: item.input_type, resendable, collapsedSource: item.input_type === 'telegram' ? 'telegram' : null,
         text: globalChatMarkerOnly(item.input_type) ? '' : item.body ?? (item.input_type === 'telegram' ? 'Private message' : ''),
         ...(kind ? {notice: {label: kind}} : {}),
         actions: [
@@ -459,13 +509,14 @@ function mountGlobalChat(pane, agent, options = {}) {
   // ---- session status, composer enablement and the empty state
   // A closed managed agent has no binding to pin: sending a message opens its session.
   // A terminal agent that is not running receives nothing: a message goes only to the live conversation.
-  const canSend = () => !readOnly && !pairedHost && !!session?.can_send
-    && (viewingLive() || (!(typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session)) && agentRuntime.canOpen(session))) && !finished;
+  const canSend = () => !readOnly && !pairedHost && (session?.compaction != null || !!session?.can_send)
+    && (session?.compaction != null || viewingLive() || (!(typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session)) && agentRuntime.canOpen(session))) && !finished;
   const selectedFiles = () => GLOBAL_CHAT_FILES.get(composerScope) || [];
   // What the conversation holds, and whether a message that starts the session is on its way: the wording of the session line.
   // An earlier conversation kept on screen above a fresh one (a compaction) counts: the chat is not empty.
   // Only what Chat draws counts (`shownInChat`): a conversation of mid-work lines alone reads as empty.
-  const hasHistory = () => hasShown(entries) || earlier.some(part => hasShown(part.entries)) || shownInputs.length > 0 || hasLocal;
+  const hasHistory = () => hasShown(entries) || earlier.some(part => hasShown(part.entries)) || shownInputs.length > 0
+    || held.some(item => !GLOBAL_CHAT_HIDDEN.has(`held:${item.id}`)) || hasLocal;
   const hasShown = map => [...map.values()].some(shownInChat);
   const sessionSummary = () => session && typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session)
     ? agentTerminalView.summary(session, label, viewingLive()) : session ? agentRuntime.summary(session, label, viewingLive(), {history: hasHistory(),
@@ -559,7 +610,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     syncManaged(working && viewingLive() ? midWorkNote() : null);
     if (options.openTerminal && typeof agentTerminalView !== 'undefined') agentTerminalView.syncChat(root, session, options, terminalSync);
     sessionLine.hidden = readOnly || (!sessionText.textContent && (workingTag.hidden || workingTag.parentElement !== sessionLine));
-    const enabled = canSend(), sending = opening.busy(composerScope) || opening.holds();
+    const enabled = canSend(), sending = session?.compaction == null && (opening.busy(composerScope) || opening.holds());
     // A message that opens the session is on its way: every control that is off says the one thing, "Starting <agent>…", until the
     // session is open. Once it runs, nothing says it is starting, and the composer is free again (see `opening.after`).
     const starting = !terminal && agentRuntime.closed(session) && (GLOBAL_CHAT_OPENING.has(agentId) || GLOBAL_CHAT_INFLIGHT.has(composerScope));
@@ -623,7 +674,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   function invalidatePage() {
     saveDraft(); composerScope = null;
     reading = 0; clearTimeout(readTimer);
-    session = null; conversation = null; inputs = []; older = null; shown = undefined;
+    session = null; conversation = null; inputs = []; held = []; older = null; shown = undefined;
     clears++; entries.clear(); earlier.length = 0;
     paint({entries: []});
   }
@@ -633,7 +684,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   // remount finds another conversation) they move to the one now bound, and only sending or clearing them removes them.
   function bindComposer() {
     if (readOnly) return;
-    const next = globalChatScope(agentId, conversation) || (agentRuntime.canOpen(session) ? `${agentId}\nmanaged` : null);
+    const next = globalChatScope(agentId, conversation) || (session?.compaction != null || agentRuntime.canOpen(session) ? `${agentId}\nmanaged` : null);
     if (next === composerScope) return;
     // Unbound for a moment (no conversation yet): what is typed stays in the composer and is kept under the last bound scope.
     if (!next) { saveDraft(); composerScope = null; return; }
@@ -687,7 +738,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     after: () => (agentRuntime.closed(session) ? null : GLOBAL_CHAT_OPENING.get(agentId) || null),
     // The opening's record ({text, probe, at, position}, then `promise` and `sent`), or false when this message opens nothing.
     start(text, attempt) {
-      if (attempt.pin !== null || !agentRuntime.closed(session)) return false;
+      if (session?.compaction != null || attempt.pin !== null || !agentRuntime.closed(session)) return false;
       const names = attempt.files.map(item => item.file.name).join(', ');
       const record = {text: text.trim() ? text : names, probe: text.trim() ? text : '', at: Date.now(), position: attempt.position, key: attempt.key, sent: false};
       GLOBAL_CHAT_OPENING.set(agentId, record);
@@ -714,9 +765,9 @@ function mountGlobalChat(pane, agent, options = {}) {
     freshChoice = {key: null};
     try { await submit(text); } finally { if (freshChoice && freshChoice.key === null) freshChoice = null; }
   }
-  const admit = async (text, key, pin) => {
-    if (freshChoice && freshChoice.key && freshChoice.key !== key) freshChoice = null;
-    const fresh = !!freshChoice && !pin && (freshChoice.key ??= key) === key;
+  const admit = async (text, key, pin, allowFresh = true) => {
+    if (allowFresh && freshChoice && freshChoice.key && freshChoice.key !== key) freshChoice = null;
+    const fresh = allowFresh && !!freshChoice && !pin && (freshChoice.key ??= key) === key;
     try {
       const result = coreData(await post(`${base}/messages`, {text, idempotency_key: key, ...(pin ? {expected_binding: pin} : {}), ...(fresh ? {new_conversation: true} : {})}));
       if (fresh) freshChoice = null;
@@ -732,6 +783,18 @@ function mountGlobalChat(pane, agent, options = {}) {
       throw problem;
     }
   };
+  const COMPACTION_PIN_RACE = new Set(['validation_error', 'terminal_changed', 'stale_session']);
+  async function admitCompactionAttempt(text, attempt, allowFresh = true) {
+    try { return await admit(text, attempt.key, attempt.pin, allowFresh); }
+    catch (problem) {
+      if (!attempt.compactionUnpinned || attempt.pin !== null || !COMPACTION_PIN_RACE.has(problem?.code)) throw problem;
+      let current;
+      try { current = coreData(await api(stateUrl(), {signal: reads.signal})).session; }
+      catch (_) { throw problem; }
+      attempt.pin = current?.compaction == null ? current?.binding?.binding_id ?? null : null;
+      return admit(text, attempt.key, attempt.pin, allowFresh);
+    }
+  }
   function takeInput(item) {
     if (!item || !live()) return;
     inputs = [item, ...inputs.filter(old => old.id !== item.id)];
@@ -739,13 +802,24 @@ function mountGlobalChat(pane, agent, options = {}) {
     paintInputs();
     if (followed) view.scrollToBottom();
   }
+  function takeHeld(item) {
+    if (!item) return;
+    rememberHeld(item);
+    if (!live()) return;
+    held = [...held.filter(old => old.id !== item.id && old.idempotency_key !== item.idempotency_key), item]
+      .sort((a, b) => a.sequence - b.sequence).slice(-30);
+    const followed = view.isAtBottom();
+    paintInputs();
+    if (followed) view.scrollToBottom();
+  }
   async function submit(text) {
     const mine = composerScope;
     const files = [...selectedFiles()], fileKey = files.map(file => file.key).join(',');
-    if (!mine || !text.trim() && !files.length || !canSend() || opening.busy(mine) || opening.holds()) return;
+    if (!mine || !text.trim() && !files.length || !canSend()
+      || session?.compaction == null && (opening.busy(mine) || opening.holds())) return;
     // The session runs but the message that opened it is not confirmed yet: this one is sent after it, never before it, and only when it
     // went through (a failed open puts its text back in the composer ahead of this one, and the owner sends them again).
-    const earlier = opening.after();
+    const earlier = session?.compaction == null ? opening.after() : null;
     if (earlier) {
       const waiting = {text, promise: Promise.resolve(earlier.promise).then(() => earlier.sent === true)};
       GLOBAL_CHAT_INFLIGHT.set(mine, waiting);
@@ -787,7 +861,8 @@ function mountGlobalChat(pane, agent, options = {}) {
     // A retry of the same text reuses its key and its original binding pin, so a lost response can never become a second
     // message or move to another session. Only a deliberate new send takes the binding observed now.
     let attempt = GLOBAL_CHAT_SENDS.get(mine);
-    if (!attempt || attempt.text !== text || attempt.fileKey !== fileKey) attempt = {text, fileKey, files, key: newRequestId(), pin: liveBinding()?.binding_id ?? null, position: newestPosition()};
+    if (!attempt || attempt.text !== text || attempt.fileKey !== fileKey) attempt = {text, fileKey, files, key: newRequestId(),
+      pin: session?.compaction != null ? null : liveBinding()?.binding_id ?? null, compactionUnpinned: session?.compaction != null, position: newestPosition()};
     GLOBAL_CHAT_SENDS.set(mine, attempt);
     const opened = opening.start(text, attempt);
     // Recorded before the request starts, so a request that ends at once (nothing awaited) also clears it.
@@ -805,14 +880,15 @@ function mountGlobalChat(pane, agent, options = {}) {
               item.savedPin = attempt.pin;
             } catch (error) { error.attachment = true; throw error; }
             // The first file for a sleeping agent opened its session: the files after it, and the message, name the binding that came up.
-            if (attempt.pin === null) {
+            if (attempt.pin === null && item.saved.held === true) attempt.heldUpload = true;
+            if (attempt.pin === null && !attempt.heldUpload) {
               const pin = await opening.pin();
               if (pin) { attempt.pin = pin; for (const other of attempt.files) if (other.saved) other.savedPin = pin; }
             }
           }
           references.push(item.saved.reference);
         }
-        if (attempt.pin === null && references.length) {
+        if (attempt.pin === null && references.length && !attempt.heldUpload) {
           const pin = await opening.pin();
           if (pin) { attempt.pin = pin; for (const item of attempt.files) item.savedPin = pin; }
         }
@@ -820,19 +896,20 @@ function mountGlobalChat(pane, agent, options = {}) {
         if (payload.length > GLOBAL_CHAT_MAX) {
           const error = new Error('Message too long'); error.attachment = true; error.code = 'message_too_long'; throw error;
         }
-        const result = await admit(payload, attempt.key, attempt.pin);
+        const result = await admitCompactionAttempt(payload, attempt);
         if (opened) opened.sent = true;
-        globalChatAccept(mine, payload, result.input, attempt.position, !!slash);
+        if (result.held === true) takeHeld(result.input);
+        else globalChatAccept(mine, payload, result.input, attempt.position, !!slash);
         if (typeof agentTerminalView !== 'undefined') agentTerminalView.finishInTerminal(slash, text, session, label, options.openTerminal, toast);
         // A first message opens the conversation, so the composer may have moved to its scope meanwhile: the bubble follows it.
-        if (composerScope && composerScope !== mine) globalChatAccept(composerScope, payload, result.input, attempt.position, !!slash);
+        if (result.held !== true && composerScope && composerScope !== mine) globalChatAccept(composerScope, payload, result.input, attempt.position, !!slash);
         if (GLOBAL_CHAT_SENDS.get(mine) === attempt) GLOBAL_CHAT_SENDS.delete(mine);
         if (GLOBAL_CHAT_DRAFTS.get(mine) === text) GLOBAL_CHAT_DRAFTS.delete(mine);
         const sent = new Set(attempt.files.map(file => file.key));
         const remaining = (GLOBAL_CHAT_FILES.get(mine) || []).filter(file => !sent.has(file.key));
         if (remaining.length) GLOBAL_CHAT_FILES.set(mine, remaining); else GLOBAL_CHAT_FILES.delete(mine);
         if (live() && composerScope === mine) { if (view.getDraft() === text) view.setDraft(''); showBanner(''); }
-        takeInput(result.input);
+        if (result.held !== true) takeInput(result.input);
         if (live()) { view.scrollToBottom(); void load(); }
       } catch (problem) {
         if (opened) opening.restore(mine, text);
@@ -875,6 +952,32 @@ function mountGlobalChat(pane, agent, options = {}) {
       if (live()) showBanner(GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm. Try again");
     } finally { if (live()) paintSession(); }
   }
+  // A held row that became undelivered is retried as a new owner send, so a new hold cannot reuse the settled request key.
+  async function resendHeld(id) {
+    const item = held.find(row => String(row.id) === String(id));
+    if (!item?.body || item.state !== 'undelivered' || !canSend()) return;
+    const resendId = `held:${item.id}`;
+    const resend = GLOBAL_CHAT_RESENDS.get(resendId) || {key: newRequestId(),
+      pin: session?.compaction != null ? null : liveBinding()?.binding_id ?? null,
+      compactionUnpinned: session?.compaction != null, position: newestPosition()};
+    resend.pending = true; GLOBAL_CHAT_RESENDS.set(resendId, resend);
+    const scope = composerScope;
+    paintSession();
+    try {
+      const result = await admitCompactionAttempt(item.body, resend, false);
+      GLOBAL_CHAT_RESENDS.delete(resendId); GLOBAL_CHAT_HIDDEN.add(resendId);
+      if (result.held === true) takeHeld(result.input);
+      else {
+        globalChatAccept(scope, item.body, result.input, resend.position);
+        takeInput(result.input);
+      }
+      showBanner(''); void load();
+    } catch (problem) {
+      resend.pending = false;
+      if (GLOBAL_CHAT_REFUSALS.has(problem.code) && !problem.keepAttempt) GLOBAL_CHAT_RESENDS.delete(resendId);
+      if (live()) showBanner(GLOBAL_CHAT_REFUSALS.has(problem.code) ? refusalText(problem) : "Couldn't confirm. Try again");
+    } finally { if (live()) paintSession(); }
+  }
 
   view = mountChatView(root, {
     logLabel: `Conversation with ${label}`, composerLabel: `Message ${label}`, placeholder: `Message ${label}…`, maxLength: GLOBAL_CHAT_MAX,
@@ -890,7 +993,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     onReference: readOnly ? null : openReference,
     onFilePreview: ref => agentFilePreviewOpen(ref),
     onFiles: files => {
-      if (!composerScope || !canSend() || opening.busy(composerScope) || opening.holds() || !files.length) return;
+      if (!composerScope || !canSend() || session?.compaction == null && (opening.busy(composerScope) || opening.holds()) || !files.length) return;
       if (files.length + selectedFiles().length > 10 || files.some(file => file.size > 25 * 1024 * 1024)) {
         showBanner('Choose up to 10 files, each 25 MB or smaller.'); return;
       }
@@ -900,7 +1003,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       showBanner(''); paintSession();
     },
     onAttachmentRemove: key => {
-      if (!composerScope || opening.busy(composerScope) || opening.holds()) return;
+      if (!composerScope || session?.compaction == null && (opening.busy(composerScope) || opening.holds())) return;
       GLOBAL_CHAT_FILES.set(composerScope, selectedFiles().filter(file => file.key !== key));
       if (!GLOBAL_CHAT_INFLIGHT.has(composerScope)) GLOBAL_CHAT_SENDS.delete(composerScope);
       paintSession();
@@ -912,8 +1015,9 @@ function mountGlobalChat(pane, agent, options = {}) {
     onEmptyAction: action => { if (action === 'terminal') options.openTerminal?.(); },
     onPendingAction: (action, id) => {
       if (readOnly) return;
-      if (action === 'resend') void resendInput(id);
-      else if (action === 'dismiss') { GLOBAL_CHAT_HIDDEN.add(id); paintInputs(); }
+      const heldId = String(id).startsWith('held:') ? String(id).slice(5) : null;
+      if (action === 'resend') { if (heldId !== null) void resendHeld(heldId); else void resendInput(id); }
+      else if (action === 'dismiss') { GLOBAL_CHAT_HIDDEN.add(heldId === null ? id : `held:${heldId}`); paintInputs(); }
     },
   });
   // A new mount shows the agent's unsent draft at once; the conversation it is bound to follows with the first state (`bindComposer`).
@@ -963,7 +1067,7 @@ function mountGlobalChat(pane, agent, options = {}) {
       // Whether the conversation it continues is to be brought in: on opening, and when a link arrives or a carried one went.
       const bring = fresh || (!carried && (settleCarried(linked) || linked !== wasLinked));
       shown = id; session = data.session; conversation = data.conversation;
-      inputs = data.inputs || []; lastRead = Math.max(fresh && reset ? 0 : lastRead, data.last_read_sequence || 0);
+      inputs = data.inputs || []; held = data.held || []; lastRead = Math.max(fresh && reset ? 0 : lastRead, data.last_read_sequence || 0);
       cursor = fresh && reset ? data.cursor || 0 : Math.max(cursor, data.cursor || 0);
       page.forEach(entry => entries.set(entry.id, entry));
       bindComposer();

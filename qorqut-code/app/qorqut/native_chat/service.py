@@ -56,6 +56,7 @@ class NativeBackend:
         self._recovered = False
         self._working = {}
         self.adopt = None
+        self.release_held = None
         self.session_work = SessionWork()  # Chat's own replaces it (``NativeChat``)
         arbiter.wake = self.wake
 
@@ -116,12 +117,13 @@ class NativeBackend:
         with labelled(self.database, 'native_chat.service.run_once'), self.database.read() as uow:
             agents = store.observed_agents(uow.connection, self.runtime.paths)
             open_agents = {row["agent_id"] for row in store.open_sessions(uow.connection)}
+            held_agents = store.held_agents(uow.connection)
         pass_started, observed_count = time.monotonic(), 0
         for profile in agents:
             if self._stop_event.is_set():
                 return
             # An agent that never published a session has nothing to bind; its hook marker appears when it does.
-            if profile["agent_id"] not in open_agents and not any(
+            if profile["agent_id"] not in open_agents and profile["agent_id"] not in held_agents and not any(
                     os.path.lexists(Path(profile["workspace"]) / name) for name in (MARKER, BINDING)):
                 continue
             observed_count += 1
@@ -227,6 +229,8 @@ class NativeBackend:
                 step = self.indexer.step(profile, session)
                 if step.more:
                     self.wake()
+            if self.release_held is not None:
+                self.release_held(profile)
             with labelled(self.database, 'native_chat.service.observe'), self.database.read() as uow:
                 waiting = store.has_waiting_inputs(uow.connection, agent_id)
             if waiting:

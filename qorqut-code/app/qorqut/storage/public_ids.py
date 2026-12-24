@@ -40,7 +40,7 @@ RECORDS = (
     ("documents", "id"),
     ("data_tables", "id"), ("data_rows", "id"), ("crm_entries", "id"), ("crm_activity_events", "id"),
     ("routines", "id"),
-    ("attention_memberships", "id"), ("attention_workflows", "run_id"),
+    ("attention_memberships", "id"),
     ("inbox_subscriptions", "id"), ("broadcasts", "id"),
     ("learning_candidates", "id"), ("learning_runs", "id"),
     ("experience_observations", "id"), ("experience_classes", "id"), ("experience_clusters", "id"), ("experience_runs", "id"),

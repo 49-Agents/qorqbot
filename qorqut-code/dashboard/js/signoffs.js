@@ -108,12 +108,6 @@ function sgExpertOutcomeHtml(s) {
 function sgIsDraftReview(s) { return s.category === 'input_request' && s.input?.kind === 'draft_review'; }
 // A report or document to read: one Acknowledge button and no answer. Its conversation is the thread of the Task it belongs to.
 function sgIsAcknowledge(s) { return s.category === 'input_request' && s.input?.kind === 'acknowledge'; }
-// Only a simple record identifier can be inserted into an instruction as data.
-function sgExpertBriefLine(s) {
-  if (s.category !== 'input_request' || s.operation_name !== 'brief_submit' || s.input?.response_policy !== 'owner_only'
-      || typeof s.input.explanation !== 'string' || typeof s.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(s.id)) return '';
-  return `Read brief Signoff \`${s.id}\` with \`signoffs_get\` using \`response_detail="text"\`. If the result is cut, restart with \`brief_cursor="start"\` and read all pages. Follow the Operations and Context originals, related work and later changes. Explain what I want and why, what exists, what changed and what remains unclear. Cite the originals and flag anything you couldn’t open. Stop there for this turn.`;
-}
 // Agent-written text (explanations, rationale, purpose, question notes) in the chat's markdown: bold, lists, headings,
 // links. Without the chat renderer it falls back to plain text with links.
 function sgRichText(text) {
@@ -123,7 +117,7 @@ function sgRichText(text) {
 function sgReportHtml(text, rowId) {
   if (typeof chatViewMarkdown !== 'function') return sgInputExplanation(text);
   const markdown = chatViewMarkdown(text);
-  const original = `<div class="sg-report">${markdown}</div>`;
+  const original = rowId ? sgReadingHtml(markdown) : `<div class="sg-report">${markdown}</div>`;
   if (!rowId) return original;
   const template = document.createElement('template');
   template.innerHTML = markdown;
@@ -166,6 +160,68 @@ function sgReportHtml(text, rowId) {
   }
   const context = intro.length ? `<details class="sg-brief-context"><summary>Report context</summary>${intro.map(el => el.outerHTML).join('')}</details>` : '';
   return `<div class="sg-report sg-brief">${groups.join('')}${context}</div>`;
+}
+// A report read on its own in the Focus review: a paragraph wholly in quotation marks reads as a quote, a bold lead line
+// as a light heading, and a bullet list whose every item is "**Name**: text" as a two-column table.
+function sgReadingHtml(markdown) {
+  const template = document.createElement('template');
+  template.innerHTML = markdown;
+  for (const block of [...template.content.children]) {
+    if (block.matches('p:not(.gc-heading)')) sgReadingParagraph(block);
+    else if (block.matches('ul')) sgReadingTable(block);
+  }
+  return `<div class="sg-report sg-read">${template.innerHTML}</div>`;
+}
+// "Label (note)" becomes the label with the note set apart in grey.
+function sgReadingLabel(strong) {
+  const text = strong.textContent.trim().replace(/:$/, '');
+  if (strong.children.length) return strong.innerHTML.replace(/:\s*$/, '');
+  const note = /^(.+?)\s*\(([^()]+)\)$/.exec(text);
+  return note ? `${esc(note[1])}<span class="sg-read-note"> · ${esc(note[2])}</span>` : esc(text);
+}
+function sgReadingParagraph(p) {
+  const text = p.textContent.trim();
+  if (/^["“][^"“”]+["”]$/.test(text)) {
+    const walker = document.createTreeWalker(p, NodeFilter.SHOW_TEXT), nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    nodes[0].data = nodes[0].data.replace(/^\s*["“]/, '');
+    nodes.at(-1).data = nodes.at(-1).data.replace(/["”]\s*$/, '');
+    p.className = 'sg-read-quote';
+    return;
+  }
+  const lead = p.firstChild;
+  if (lead?.nodeName !== 'STRONG') return;
+  const rest = [...p.childNodes].slice(1), restText = rest.map(n => n.textContent).join('');
+  const label = lead.textContent.trim(), words = label.replace(/\s*\([^()]*\)$/, '').split(/\s+/).length;
+  const heading = html => Object.assign(document.createElement('p'), {className: 'sg-read-heading', innerHTML: html});
+  // The whole line is bold, or bold with a bracketed note after it: a heading, unless it reads as a sentence.
+  const tail = /^\s*\(([^()]+)\)\s*:?\s*$/.exec(restText);
+  if ((!restText.trim() || (tail && rest.every(n => n.nodeType === 3))) && words <= 14 && !/[.!?]$/.test(label)) {
+    p.replaceWith(heading(sgReadingLabel(lead) + (tail ? `<span class="sg-read-note"> · ${esc(tail[1])}</span>` : '')));
+    return;
+  }
+  // A short bold label ending in a colon, then the text: the label above as a heading, the text below it.
+  const first = rest[0], sep = first?.nodeType === 3 ? /^\s*(?:\(([^()]+)\))?\s*:\s+(?=\S)/.exec(first.data) : null;
+  if (words > 6 || !first || !(sep || (/:$/.test(label) && first.nodeType === 3 && /^\s+\S/.test(first.data)))) return;
+  if (sep && /:$/.test(label)) return;
+  first.data = first.data.slice(sep ? sep[0].length : first.data.match(/^\s+/)[0].length).replace(/^\p{Ll}/u, c => c.toUpperCase());
+  lead.remove();
+  p.before(heading(sgReadingLabel(lead) + (sep?.[1] ? `<span class="sg-read-note"> · ${esc(sep[1])}</span>` : '')));
+}
+function sgReadingTable(list) {
+  const rows = [];
+  for (const item of [...list.children].map(li => li.cloneNode(true))) {
+    const lead = item.firstChild, after = lead?.nextSibling;
+    if (lead?.nodeName !== 'STRONG' || after?.nodeType !== 3 || item.querySelector('ul,ol')) return;
+    const sep = /:$/.test(lead.textContent.trim()) ? /^\s+(?=\S)/.exec(after.data) : /^\s*(?:\(([^()]+)\))?\s*(?::|\s[—–-])\s+(?=\S)/.exec(after.data);
+    if (!sep) return;
+    const name = sgReadingLabel(lead) + (sep[1] ? `<span class="sg-read-note"> · ${esc(sep[1])}</span>` : '');
+    after.data = after.data.slice(sep[0].length);
+    lead.remove();
+    rows.push(`<tr><td>${name}</td><td>${item.innerHTML}</td></tr>`);
+  }
+  if (rows.length < 2) return;
+  list.outerHTML = `<table class="sg-read-table"><tbody>${rows.join('')}</tbody></table>`;
 }
 function sgIsQuestionnaire(s) { return s.category === 'input_request' && s.input?.schema_version === 2; }
 // A question for the owner (asking or requesting something), as opposed to a draft to review or something to read.
@@ -974,7 +1030,8 @@ function sgCreateView(options) {
     if (!sgIsDraftReview(s)) { host?.remove(); return; }
     if (!host) {
       host = document.createElement('div'); host.className = 'sg-draft-review sg-content sg-email';
-      host.innerHTML = '<div class="sg-draft-fields"></div><p class="sg-draft-status sg-notice" role="status"></p>';
+      host.innerHTML = (s.input.audience === 'external' ? '<p class="sg-notice sg-draft-audience">External: written for someone outside Qorqbot</p>' : '')
+        + '<div class="sg-draft-fields"></div><p class="sg-draft-status sg-notice" role="status"></p>';
       detail.querySelector('.sg-preview').after(host);
     }
     const edit = reviewEdits.get(s.id), stale = edit && edit.revision !== s.status_revision;
@@ -1242,28 +1299,6 @@ function sgCreateView(options) {
     if (toggle) { toggle.setAttribute('aria-expanded', 'true'); toggle.textContent = 'Hide details'; }
     row.querySelector('.sg-feedback')?.focus({ preventScroll: true });
   }
-  function paintExpertCopy(copyHost, expertLine) {
-    if (!expertLine) copyHost.replaceChildren();
-    else if (copyHost.dataset.line !== expertLine || !copyHost.firstChild) {
-      copyHost.replaceChildren(); copyHost.dataset.line = expertLine;
-      const button = document.createElement('button'); button.type = 'button'; button.className = 'sg-command';
-      button.textContent = 'Copy for Expert';
-      const status = document.createElement('span'); status.className = 'sg-expert-copy-status'; status.setAttribute('role', 'status');
-      const fallback = document.createElement('textarea'); fallback.className = 'sg-expert-copy-text'; fallback.readOnly = true;
-      fallback.setAttribute('aria-label', 'Instruction for Expert'); fallback.value = expertLine; fallback.hidden = true;
-      button.onclick = async () => {
-        try {
-          if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-          await navigator.clipboard.writeText(expertLine);
-          fallback.hidden = true; status.textContent = 'Copied for Expert.';
-        } catch (_) {
-          fallback.hidden = false; status.textContent = 'Clipboard unavailable. Select and copy the instruction below.';
-          fallback.focus(); fallback.select();
-        }
-      };
-      copyHost.append(button, status, fallback);
-    }
-  }
 
   function detailPaint(row, s) {
     const detail = row.querySelector(".sg-detail");
@@ -1277,7 +1312,7 @@ function sgCreateView(options) {
     const canReview = expected(s) && verified && completePreview(s) && owner() && !sg.error && !error && !s.superseded_by_id;
     if (verified && !messageEdits.has(s.id) && !reviewEdits.has(s.id)) options.onSelectedItem?.(s);
     if (!detail.querySelector(".sg-preview")) {
-      detail.innerHTML = `<div class="sg-detail-body"><div class="sg-detailnotice"></div><div class="sg-attention-meta"></div><div class="sg-changed-host"></div><div class="sg-email-context"></div><div class="sg-expert-copy"></div><div class="sg-preview"></div><div class="sg-attachments" hidden></div><div class="sg-choices"></div><div class="sg-savedresponse"></div><div class="sg-work" aria-label="Related work"></div></div><div class="sg-detail-footer"><div class="sg-feedbackwrap"></div><div class="sg-actionarea"></div></div>`;
+      detail.innerHTML = `<div class="sg-detail-body"><div class="sg-detailnotice"></div><div class="sg-attention-meta"></div><div class="sg-changed-host"></div><div class="sg-email-context"></div><div class="sg-preview"></div><div class="sg-attachments" hidden></div><div class="sg-choices"></div><div class="sg-savedresponse"></div><div class="sg-work" aria-label="Related work"></div></div><div class="sg-detail-footer"><div class="sg-feedbackwrap"></div><div class="sg-actionarea"></div></div>`;
       if (!options.global && !options.inline) workRelatedChips(detail.querySelector('.sg-work'),sg.slug,'signoffs',s.id);
     }
     // A question once tied to an email conversation keeps a historical note; the conversation itself is never fetched.
@@ -1295,7 +1330,6 @@ function sgCreateView(options) {
       attention.deadline ? `Deadline: ${relativeDueTime(attention.deadline)}` : '',
       attention.snoozed_until && Date.parse(attention.snoozed_until) > Date.now() ? `Returns ${relativeDueTime(attention.snoozed_until)}` : ''].filter(Boolean).join(' · ');
     html(detail.querySelector('.sg-attention-meta'), attentionText ? `<p class="sg-notice">${esc(attentionText)}</p>` : '');
-    paintExpertCopy(detail.querySelector('.sg-expert-copy'), verified && owner() && !sg.error && !error ? sgExpertBriefLine(s) : '');
     // A card shown from the chip's row while its detail is read: the header and the reason, and decision buttons that do nothing yet.
     if (sg.provisional.has(s.id) && !verified) {
       html(detail.querySelector(".sg-preview"), "");
@@ -1966,7 +2000,6 @@ function sgCreateView(options) {
     body.classList.toggle("sg-single", !!options.item);
     body.innerHTML = `<div class="sg"><div class="sg-listnotice"></div><section class="sg-urgent"><h2>Urgent / blocking · All projects</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div><div class="sg-foreign"></div></section><section class="sg-waiting"><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section><section class="sg-toread" hidden><h2>For your attention</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section>${options.execution ? '<section class="sg-execution"><h2>Execution and history</h2><div class="sg-sectionempty"></div><div class="sg-rows mkcards"></div></section>' : ""}<button type="button" class="sg-command sg-more" data-sg="more" hidden>Load more</button></div>`;
     body.onclick = event => {
-      if (event.target.closest('.sg-expert-copy')) return;
       if (event.target.matches('.sg-draft-editor')) return;
       if(event.target.matches('.sg-message-editor'))return;
       const toggle = event.target.closest('.sg-inline-toggle');

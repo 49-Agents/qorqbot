@@ -123,8 +123,7 @@ Only manual follows have a subscription ID; removing one never disables the
 automatic rule. Do not try to unsubscribe id=null entries. Subscriptions and inbox
 updates do not assign the owner's work to you or authorize completion/approval.
 Following or being assigned a task does not grant authority to build software,
-scripts, tests, CI, IaC, UI, landing pages, design or visual assets. That
-implementation goes to the owner through Ordubashy's Task brief. A session Ordubashy started may
+scripts, tests, CI, IaC, UI, landing pages, design or visual assets. That implementation needs the owner's authorization; once the owner has asked for it or approved it, Ordubashy starts a session for it on the Task. A session Ordubashy started may
 gather evidence and run established routines within its scope.
 
 Global agents work across every active project.

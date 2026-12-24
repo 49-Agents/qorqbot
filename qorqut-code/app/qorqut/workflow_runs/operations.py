@@ -26,7 +26,7 @@ from qorqut_operations.application.plans import PlanBuilder, apply_records, ref,
 from qorqut_operations.contracts import DomainError, plain
 
 from qorqut.schedules.operations import register as register_schedules
-from qorqut.sessions import store
+from qorqut.sessions import folder, store
 
 from . import access, inbox
 from .engine import check_arguments, needs, unfinished
@@ -58,10 +58,10 @@ DESCRIPTIONS = {
         'hand carries its context, the sources handed over with it, and its notes, the texts its hooks handed to you), the '
         'output the run must give, and the arguments the run asks for now with their prompts. The agent that was given the run '
         'calls it without run_id to read its running run (else its oldest waiting one); the owner and Ordubashy name a run. '
-        'Changes nothing.'),
+        'A workflow session\'s id is its run id. Changes nothing.'),
     'workflow_runs_list': (
-        'List workflow runs, newest first, with how many there are in each state: filter by state or by agent_id. For the '
-        'owner and Ordubashy. Changes nothing.'),
+        'List workflow runs, newest first, by state, agent_id, workflow or research folder, title or brief query; a workflow '
+        'session\'s id is its run id.'),
     'workflow_run_cancel': (
         'Cancel a queued or running workflow run, with an optional reason. Its engine run is cancelled too, and the agent is '
         'told when the run was running. For the owner and Ordubashy.'),
@@ -120,7 +120,9 @@ class WorkflowRunOperations:
                                        'session': {'enum': list(SESSIONS)}}, ('workflow', 'agent_id'),
               self.request_prepare, self.request_apply, external=self.request_external)
         read('workflow_run_get', {'run_id': IDENTITY}, (), self.run_get)
-        read('workflow_runs_list', {'state': {'enum': list(RUN_STATES)}, 'agent_id': IDENTITY, 'limit': LIMIT, 'cursor': CURSOR},
+        read('workflow_runs_list', {'state': {'enum': list(RUN_STATES)}, 'agent_id': IDENTITY, 'workflow': WORKFLOW,
+                                    'query': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+                                    'limit': LIMIT, 'cursor': CURSOR},
              (), self.runs_list)
         write('workflow_run_cancel', {'run_id': IDENTITY, 'reason': {'type': 'string', 'minLength': 1, 'maxLength': 1000}},
               ('run_id',), self.cancel_prepare, self.cancel_apply, external=self.cancel_external)
@@ -239,21 +241,49 @@ class WorkflowRunOperations:
 
     def runs_list(self, ctx, args, options, uow):
         access.requester(self.app, ctx, uow)
-        limit, offset = args.get('limit', 50), int(args.get('cursor') or 0)
+        limit = args.get('limit', 5 if args.get('workflow') or args.get('query') else 50)
+        offset = int(args.get('cursor') or 0)
         where, params = [], []
-        for field in ('state', 'agent_id'):
+        for field, column in (('state', 'state'), ('agent_id', 'agent_id'), ('workflow', 'workflow_ref')):
             if args.get(field):
-                where.append(f'{field}=?')
+                where.append(f'{column}=?')
                 params.append(args[field])
         clause = ('WHERE ' + ' AND '.join(where)) if where else ''
-        rows = uow.connection.execute(f'SELECT id FROM {RUNS} {clause} ORDER BY queued_at DESC, rowid DESC LIMIT ? OFFSET ?',
-                                      [*params, limit + 1, offset]).fetchall()
+        query = (args.get('query') or '').casefold()
+        if query:
+            rows = uow.connection.execute(
+                f'SELECT id FROM {RUNS} {clause} ORDER BY queued_at DESC, rowid DESC LIMIT 500', params).fetchall()
+        else:
+            rows = uow.connection.execute(
+                f'SELECT id FROM {RUNS} {clause} ORDER BY queued_at DESC, rowid DESC LIMIT ? OFFSET ?',
+                [*params, limit + 1, offset]).fetchall()
+        repository = uow.repository(RUNS)
+        runs = []
+        for row in rows:
+            run = repository.get(row['id'])
+            arguments = run['arguments_json'] or {}
+            research = arguments.get('research_folder')
+            if isinstance(research, dict):
+                research = research.get('value')
+            if query:
+                session = store.get(uow.connection, run['id'])
+                brief = folder.read_brief(self.runtime.paths, session) if session else None
+                searchable = [research, arguments.get('brief'), session['title'] if session else None, brief]
+                if not any(query in value.casefold() for value in searchable if isinstance(value, str)):
+                    continue
+            item = run_view(run)
+            if research is not None:
+                item['research_folder'] = research
+            if isinstance(run['result_json'], dict) and run['result_json'].get('output') is not None:
+                item['output'] = run['result_json']['output']
+            runs.append(item)
         counts = {state: 0 for state in RUN_STATES}
         counts.update({row['state']: row['n'] for row in uow.connection.execute(
             f'SELECT state, COUNT(*) AS n FROM {RUNS} GROUP BY state')})
-        repository = uow.repository(RUNS)
-        return {'runs': [run_view(repository.get(row['id'])) for row in rows[:limit]], 'counts': counts,
-                **({'next_cursor': str(offset + limit)} if len(rows) > limit else {})}
+        start = offset if query else 0
+        return {'runs': runs[start:start + limit], 'counts': counts,
+                **({'next_cursor': str(offset + limit)} if len(runs) > start + limit else {}),
+                **({'search_capped': True} if query and len(rows) == 500 else {})}
 
     # ----- cancelling ---------------------------------------------------------------------------------------------------
 

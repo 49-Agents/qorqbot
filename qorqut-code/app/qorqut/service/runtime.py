@@ -1000,8 +1000,6 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     runtime.domains.tasks.on_change = TaskClosure(attention, runtime.focus.board, runtime.reminders)
     # The one-time alignment of older records with their Tasks needs both boards.
     runtime.domains.records_health.bind(attention, runtime.focus.board)
-    from qorqut.agentic.attention import register_workflow_attention
-    register_workflow_attention(runtime)
     from qorqut.agents.attention_delivery import attach_attention_runtime
     attach_attention_runtime(runtime)
     runtime.focus.desktop_url = lambda: next((pair['value'] for pair in LocalFiles(runtime).environment_pairs(None)

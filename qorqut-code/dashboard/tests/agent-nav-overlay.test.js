@@ -31,8 +31,7 @@ async function fixture({mobile=false,withWatcher=false,terminals=false}={}) {
     window.GLOBAL_ICONS={settings:'<svg viewBox="0 0 24 24"></svg>'};
     window.testingModeReady=async()=>{};window.testingModeEnabled=()=>true;window.testingModeSubscribe=()=>()=>{};
     window.coreData=value=>value;window.acOccurred=action=>action.occurred?.date || 'Undated';
-    window.actionReads=[];window.post=async(url,body)=>{if(url.endsWith('/global_progress_get'))return {series:Array.from({length:7},(_,i)=>({date:'2026-11-'+String(i+5).padStart(2,'0'),tasks_done:0})),timezone:'UTC'};actionReads.push({url,body});return {actions:[{action_id:body.performer+'-1',text:'Reviewed the plan',occurred:{date:'2026-11-10',precision:'day'}}]};};
-    window.agentFocusRead=async id=>({agent_id:id,attention:{state:'focused',focus:{label:'Review the launch plan'}}});
+    window.actionReads=[];window.todoReads=0;window.post=async(url,body)=>{if(url.endsWith('/todo_get')){todoReads++;return {};}if(url.endsWith('/global_progress_get'))return {series:Array.from({length:7},(_,i)=>({date:'2026-11-'+String(i+5).padStart(2,'0'),tasks_done:0})),timezone:'UTC'};actionReads.push({url,body});return {actions:[{action_id:body.performer+'-1',text:'Reviewed the plan',occurred:{date:'2026-11-10',precision:'day'}}]};};
     window.agentNavPaint=()=>{};window.agentNavRefresh=()=>{};
     window.agTakeLinkedWorkspace=()=>null;window.agentWorkspaceTakeRequest=()=>null;window.agentWorkspaceRehydrate=()=>null;
     window.agentWorkspaceRequest=null;window.agentWorkspaceApplied=null;window._agpad=null;
@@ -436,12 +435,10 @@ browserTest('historical task reads discard stale responses and distinguish error
 });
 
 
-browserTest('navigation shows safe focus previews and unread dots follow working dots',async()=>{
+browserTest('navigation omits focus labels and unread dots follow working dots',async()=>{
   const {browser,page,errors}=await fixture();
   try {
     await page.evaluate(()=>{
-      window.fullFocus='Review <draft> '+ '🚀'.repeat(50);
-      window.agentFocusRead=async id=>({agent_id:id,attention:id==='ord'?{state:'focused',focus:{label:fullFocus}}:{state:'idle'}});
       window.globalAgentProfile=id=>globalAgentProfiles.find(agent=>agent.agent_id===id);
       window.loadGlobalAgentProfiles=async()=>globalAgentProfiles;
       window.api=async()=>({items:[{id:'reply',kind:'global',agent_id:'ord',chat:true,unread:true}]});
@@ -451,11 +448,9 @@ browserTest('navigation shows safe focus previews and unread dots follow working
     await page.addScriptTag({path:path.join(root,'js/reply-notifications.js')});
     await page.evaluate(()=>replyNotifications.refresh());
     await page.mouse.move(34,32);
-    await page.waitForFunction(()=>document.querySelector('[data-agent-focus="ord"]').textContent.endsWith('...'));
-    assert.equal(await page.locator('[data-agent-focus="ord"]').innerText(),await page.evaluate(()=>Array.from(fullFocus).slice(0,50).join('')+'...'));
-    assert.equal(await page.locator('[data-agent-focus="ord"]').getAttribute('title'),await page.evaluate(()=>fullFocus));
-    assert.equal(await page.locator('[data-agent-focus="ord"] draft').count(),0);
-    assert.equal(await page.locator('[data-agent-focus="applier"]').innerText(),'-');
+    await page.locator('.agent-nav-overlay').waitFor({state:'visible'});
+    assert.equal(await page.locator('[data-agent-focus]').count(),0);
+    assert.equal(await page.evaluate(()=>todoReads),0);
     const row=page.locator('[data-global-agent="ord"]'),dots=row.locator('.agent-nav-working'),unread=row.locator('.chat-unread-dot');
     await dots.evaluate(el=>el.hidden=false);
     const working=await dots.boundingBox(),notification=await unread.boundingBox();
@@ -465,20 +460,8 @@ browserTest('navigation shows safe focus previews and unread dots follow working
     assert.ok(Math.abs(notification.y-bounds.y-8)<2);
     assert.ok(Math.abs(bounds.x+bounds.width-notification.x-notification.width-10)<2);
     assert.equal(await row.locator('.nm > .chat-unread-dot').count(),0);
-    assert.deepEqual(errors,[]);
-  }finally{await browser.close();}
-});
-
-browserTest('focus preview reads stop scheduling after navigation closes',async()=>{
-  const {browser,page,errors}=await fixture({withWatcher:true});
-  try {
-    await page.evaluate(()=>{window.focusHeld=[];window.agentFocusRead=id=>new Promise(resolve=>focusHeld.push({id,resolve}));});
-    await page.mouse.move(34,32);await page.waitForFunction(()=>focusHeld.length===3);
     await page.mouse.move(420,780);await page.waitForFunction(()=>!document.querySelector('.agent-nav-overlay').matches(':popover-open'));
-    await page.evaluate(()=>focusHeld.forEach(read=>read.resolve({attention:{state:'focused',focus:{label:'Stale focus'}}})));
-    await page.waitForTimeout(50);
-    assert.equal(await page.evaluate(()=>focusHeld.length),3);
-    assert.equal(await page.locator('[data-agent-focus]').first().textContent(),'Loading focus…');
+    assert.equal(await page.evaluate(()=>todoReads),0);
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });

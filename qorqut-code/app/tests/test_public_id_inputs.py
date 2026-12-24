@@ -77,8 +77,8 @@ class PublicIdInputTests(unittest.TestCase):
         self.operation('reading_keywords', {'keyword_ids': {'type': 'array', 'items': {'type': 'string'}},
                                             'model_id': {'type': 'string'}})
         self.operation('reading_stranger', {'owner_id': {'anyOf': [UUID, {'type': 'null'}]}})
-        # A focus/source reference whose project_id is typed as a plain string, as attention_focus_set's is.
-        self.operation('focusing', {'focus': {'type': 'object', 'additionalProperties': False, 'required': ['type', 'id'],
+        # A source reference whose project_id is typed as a plain string.
+        self.operation('referencing', {'focus': {'type': 'object', 'additionalProperties': False, 'required': ['type', 'id'],
             'properties': {'type': {'enum': ['task']}, 'id': {'type': 'string'},
                            'project_id': {'type': ['string', 'null']}}}}, ('focus',))
         # A reference the operation declares with a fixed kind: its bare ``id`` names a Task and states no ``type``, as
@@ -220,10 +220,10 @@ class PublicIdInputTests(unittest.TestCase):
         # inside the reference must reach the operation as the internal id.
         self.task('abcde')
         task, project = self.name('task', 'abcde'), self.name('record', self.project)
-        seen = self.call('focusing', {'focus': {'type': 'task', 'id': task, 'project_id': project}})
+        seen = self.call('referencing', {'focus': {'type': 'task', 'id': task, 'project_id': project}})
         self.assertEqual(seen['focus'], {'type': 'task', 'id': 'abcde', 'project_id': self.project})
         # An unknown value and a null keep their exact form.
-        self.assertEqual(self.call('focusing', {'focus': {'type': 'task', 'id': 'abcde', 'project_id': None}})['focus'],
+        self.assertEqual(self.call('referencing', {'focus': {'type': 'task', 'id': 'abcde', 'project_id': None}})['focus'],
                          {'type': 'task', 'id': 'abcde', 'project_id': None})
 
     def test_a_declared_reference_names_its_task_by_public_id(self):

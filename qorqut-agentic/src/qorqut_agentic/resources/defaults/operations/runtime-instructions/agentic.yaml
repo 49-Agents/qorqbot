@@ -33,24 +33,10 @@
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "attention-continue",
-      "kind": "instruction",
-      "path": "messages/attention-continue.md",
-      "description": "Attention continue",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
       "id": "attention-data",
       "kind": "instruction",
       "path": "messages/attention-data.md",
       "description": "Attention data",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-detach",
-      "kind": "instruction",
-      "path": "messages/attention-detach.md",
-      "description": "Attention detach",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
@@ -59,20 +45,6 @@
       "path": "messages/attention-empty.md",
       "description": "Attention empty",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-focus",
-      "kind": "instruction",
-      "path": "messages/attention-focus.md",
-      "description": "Attention focus",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-focus-transition",
-      "kind": "instruction",
-      "path": "messages/attention-focus-transition.md",
-      "description": "attention focus transition",
-      "when_to_use": "agents/attention.py"
     },
     {
       "id": "attention-more",
@@ -107,13 +79,6 @@
       "kind": "instruction",
       "path": "messages/attention-oversight.md",
       "description": "Attention oversight",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-focus-held",
-      "kind": "instruction",
-      "path": "messages/attention-focus-held.md",
-      "description": "Attention focus held",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
@@ -681,13 +646,6 @@
       "kind": "instruction",
       "path": "messages/workspace-worker-browser.md",
       "description": "workspace worker browser",
-      "when_to_use": "trusted workspace preparation"
-    },
-    {
-      "id": "workspace-worker-delegation",
-      "kind": "instruction",
-      "path": "messages/workspace-worker-delegation.md",
-      "description": "workspace worker delegation",
       "when_to_use": "trusted workspace preparation"
     },
     {

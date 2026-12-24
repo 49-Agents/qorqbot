@@ -10,26 +10,19 @@ Todo is the existing persistent Attention list under its current name. `todo_get
 
 The same list shows work for the owner and agents, with Everyone, You and Agents filters based on the current Worker set. Delegation does not remove the coordinator's commitment. Done and blocked records retain the existing removal protections. Focus keeps its existing curated-priorities purpose and tools; presenting a reference does not automatically add a Focus card.
 
-### Shared Todo and focus reminders
+### Shared Todo board reminders
 
-Ordubashy uses the reminder clock. An unfocused
-agent with actionable board tasks is nudged after three minutes without activity;
-a board containing only blocked, waiting or needs-input tasks is reassessed every
-30 minutes. Empty and Done/Cancelled-only boards schedule no ordinary board nudge.
-
-A focused agent receives a progress reminder through its next eligible hook every
-five minutes. If no hook delivers it, the existing chat fallback becomes eligible
-three minutes after that deadline, including when the connected agent is idle.
-It does not start a stopped client or resume a paused session. The 15-minute buffer
-after an owner message still applies to chat delivery, not the focused hook.
-Existing persisted deadlines are retained until their normal clock transition or
-delivery; installing a new interval does not replay missed reminders.
+Ordubashy uses the reminder clock. An agent with actionable board tasks is nudged
+after three minutes without activity; a board containing only blocked, waiting or
+needs-input tasks is reassessed every 30 minutes. Empty and Done/Cancelled-only
+boards schedule no ordinary board nudge. A board reminder does not start a stopped
+client or resume a paused session.
 
 ### Daily reconcile
 
 Every registered agent is enrolled once, by default, in one daily repeating reminder (browser cleanup). For the configured Ordubashy that occurrence is also the daily reconcile: his core rules (`ordubashy-core`) tell him to do it before he dismisses the occurrence, and a newly enrolled Ordubashy gets a default reminder text that names it. A stored reminder is never rewritten, so an already enrolled Ordubashy keeps his text and takes the reconcile from the core rules. An occurrence stays due until it is dismissed; if the reminder was cancelled, the core rules ask for the reconcile on the first idle stretch of the day.
 
-The reconcile has two parts. His own Todo: read every page, remove Done memberships while retaining the underlying records and history, and reconcile stale focus and intent. The owner's standing daily-cleanup request supplies the explicit owner authorization required for Done removal. Then all open work, from `tasks_overview(view="holders")`: its counts cover all open work and its compact form lists each holder's first Tasks, so a larger count is read with `response_detail="full"`; Tasks marked stale, unassigned Tasks and Tasks changed since the last reconcile are checked, longest untouched first, and each record is made to say what is true (state, who must act next, closed only on evidence). It stops after about forty Tasks and continues the next day. Unfinished commitments, unanswered questions and private messages retain their existing protections.
+The reconcile has two parts. His own Todo: read every page and remove Done memberships while retaining the underlying records and history. The owner's standing daily-cleanup request supplies the explicit owner authorization required for Done removal. Then all open work, from `tasks_overview(view="holders")`: its counts cover all open work and its compact form lists each holder's first Tasks, so a larger count is read with `response_detail="full"`; Tasks marked stale, unassigned Tasks and Tasks changed since the last reconcile are checked, longest untouched first, and each record is made to say what is true (state, who must act next, closed only on evidence). It stops after about forty Tasks and continues the next day. Unfinished commitments, unanswered questions and private messages retain their existing protections.
 
 This replaces the earlier daily Todo adjustment invitation, which was a one-shot chat nudge on the first idle pass. The reminder itself never changes Tasks or Todo memberships.
 

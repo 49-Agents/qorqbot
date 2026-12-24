@@ -77,9 +77,10 @@ from qorqut.migration import (action_digest, attention_state, context_step_aside
                               installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs, flares, calendar_event_tasks,
                               public_ids, watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks,
                               signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger,
+                              native_chat_held_inputs,
                               schedules, sessions, session_schedules, delegation_columns, delegation_tables, delegation_leftovers,
                               viewbox_tables, retire_permanent_workers, terminal_control_removal, worker_current_work_removal,
-                              task_plans_removal, broadcasts_schedules, reminders_schedules, routines_schedules)
+                              task_plans_removal, broadcasts_schedules, reminders_schedules, routines_schedules, inbox_deliveries)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -96,7 +97,7 @@ TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest,
               watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients,
               instruction_receipts, outbound_attempts, intake_ledger, schedules, sessions, session_schedules, delegation_columns,
               delegation_tables, viewbox_tables, terminal_control_removal, worker_current_work_removal,
-              broadcasts_schedules, reminders_schedules, routines_schedules)
+              broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 

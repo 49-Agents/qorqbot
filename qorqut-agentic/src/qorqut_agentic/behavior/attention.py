@@ -1,17 +1,13 @@
-"""Text of an Attention reminder: a fixed instruction followed by a bounded snapshot rendered as labelled data.
+"""Text of a Todo board reminder: a fixed instruction followed by a bounded snapshot rendered as labelled data.
 
-Nothing here reads or writes state. The snapshot is built by ``AttentionRuntime`` from authorized, lifecycle-only reads;
-this module only bounds and formats it. Every value that came from a record is JSON-quoted on one line, so a title or an
-intent cannot start a line of its own, and every list and string has a fixed limit, so the text stays small without
-truncating identifiers or instructions."""
+The snapshot is built by ``AttentionRuntime`` from authorized, lifecycle-only reads. This module only bounds and
+formats it. Values from records are JSON-quoted on one line, and every list and string has a fixed limit.
+"""
 
 import json
 
-TITLE, INTENT, WORKER_NAME, WORKERS, CANDIDATES = 120, 400, 30, 3, 5
-# Team data shown to the coordinator: free agents named, stalled delegated Tasks listed, and the quiet period in minutes.
-AVAILABLE, STALLED, STALLED_MINUTES = 12, 10, 10
-# After this many minutes on one todo_focus the coordinator's reminder asks him to move or clear it.
-HELD_MINUTES = 120
+TITLE, WORKER_NAME, WORKERS, CANDIDATES = 120, 30, 3, 5
+AVAILABLE, STALLED = 12, 10
 
 
 def clip(value, limit):
@@ -24,7 +20,7 @@ def quote(value):
 
 
 def describe(ref, task, projection):
-    """Scoped identity, title, actual status and Workers of one Task; ``user_needed`` is separate from the status."""
+    """Scoped identity, title, status and workers of one Task."""
     shown = [{'id': worker['id'], 'name': clip(worker.get('name') or worker.get('display_name'), WORKER_NAME)}
              for worker in projection['workers'][:WORKERS]]
     return {'id': ref['id'], 'project_id': ref['project_id'], 'title': clip(task['title'], TITLE),
@@ -38,42 +34,18 @@ def listed(task):
 
 
 def render(kind, snapshot, *, instructions):
-    key = 'attention-board' if kind.startswith('board_') else 'attention-detach' if kind == 'workflow_detach' else 'attention-focus'
-    # The coordinator reviews existing assignments and their own board in a single pass.
-    team = snapshot.get('team') if snapshot is not None and key != 'attention-detach' else None
-    if team is not None:
-        lead = instructions.render('attention-oversight')
-        # A todo_focus left on one Task for hours is usually stale: he has moved on to other work without moving it.
-        held = snapshot.get('focus_held_minutes') if snapshot.get('focus') else None
-        if isinstance(held, int) and held >= HELD_MINUTES and snapshot.get('focused_for'):
-            lead += instructions.render('attention-focus-held', AGE=snapshot['focused_for'])
-    else:
-        lead = instructions.render(key)
-        if key == 'attention-focus':
-            lead += instructions.render('attention-continue')
+    """Render one board reminder and its bounded candidate list."""
+    team = snapshot.get('team') if snapshot is not None else None
+    lead = instructions.render('attention-oversight') if team is not None else instructions.render('attention-board')
     if snapshot is None:
         return lead + instructions.render('attention-unavailable')
     lines = [lead, '', instructions.render('attention-data')]
-    if snapshot['focus']:
-        lines.append('todo_focus: ' + quote(snapshot['focus']) + '; focused for: ' + (snapshot['focused_for'] or 'unavailable'))
-        lines.append('Work task: ' + (quote(snapshot['work']) if snapshot['work'] else
-                                      'unavailable (not readable, archived, or no longer on the board)'))
-        # The Task's next step says what is being done; an Intent recorded with an older focus is shown beside it.
-        lines.append('Next step: ' + (quote(clip(snapshot['next_step'], INTENT)) if snapshot['work'] and snapshot.get('next_step')
-                                      else 'not written on the Task'))
-        if snapshot['work'] and snapshot['intent']:
-            lines.append('Intent: ' + quote(clip(snapshot['intent'], INTENT)))
-        if snapshot.get('workflow'):
-            lines.append('Workflow data: ' + quote({'name': clip(snapshot['workflow']['name'], TITLE),
-                                                    'run_id': snapshot['workflow']['run_id']}))
-    else:
-        lines.append('todo_focus: none')
     if team is not None:
         lines.append(instructions.render('attention-team-available')
                      + (quote([clip(name, WORKER_NAME) for name in team['available'][:AVAILABLE]]) if team['available'] else 'none')
                      + ('; more exist' if len(team['available']) > AVAILABLE else ''))
-        lines.append(instructions.render('attention-team-stalled', COUNT=str(STALLED),
-                                         MINUTES=str(STALLED_MINUTES)) + ('' if team['stalled'] else ' none'))
+        lines.append(instructions.render('attention-team-stalled', COUNT=str(STALLED), MINUTES='10')
+                     + ('' if team['stalled'] else ' none'))
         lines.extend('- ' + quote(listed(task)) for task in team['stalled'][:STALLED])
         if team['stalled_count'] > len(team['stalled'][:STALLED]):
             lines.append('- more stalled Tasks exist')
@@ -85,19 +57,17 @@ def render(kind, snapshot, *, instructions):
     if snapshot['candidates'] is None:
         lines.append('Other board candidates: unavailable')
     else:
-        board = kind.startswith('board_') and 'parked' in snapshot
-        header = instructions.render('attention-handover' if team is not None else 'attention-candidates',
-                                     COUNT=str(10 if board else CANDIDATES))
+        header = instructions.render('attention-handover' if team is not None else 'attention-candidates', COUNT='10' if kind.startswith('board_') else str(CANDIDATES))
         if not snapshot['candidates']:
             header += instructions.render('attention-empty')
         lines.append(header)
         lines.extend('- ' + quote(candidate) for candidate in snapshot['candidates'])
-        if board and snapshot['parked']:
+        if snapshot.get('parked'):
             lines.append('Parked with nothing set to bring it back (set a snooze, a due time or a dependency, or resume it):')
             lines.extend('- ' + quote(task) for task in snapshot['parked'])
-        if board and snapshot.get('board_more'):
+        if snapshot.get('board_more'):
             lines.append('- and %d more' % snapshot['board_more'])
-        elif snapshot['more']:
+        elif snapshot.get('more'):
             lines.append('- more candidates exist')
     lines.append(instructions.render('attention-more'))
     return '\n'.join(lines)

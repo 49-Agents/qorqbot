@@ -65,6 +65,20 @@ def launch_commands(profile) -> list[str]:
     return list(LAUNCH_COMMANDS)
 
 
+def _compaction_waiting(runtime, uow, agent_id: str) -> dict | None:
+    """The exact context or owner compaction Chat presents as active, excluding attempts that only left a block."""
+    handoff = getattr(runtime, "compaction_handoff", None)
+    if handoff is None:
+        return None
+    waiting, _ = handoff.rows(uow, agent_id)
+    if waiting is None or waiting["reason"] not in ("context", "owner"):
+        return None
+    controller = getattr(runtime, "compaction", None)
+    if block_of(uow.connection, agent_id) is not None and not (controller and controller.replacing(agent_id)):
+        return None             # what an attempt that never started left behind: nothing is compacting
+    return waiting
+
+
 _REFUSALS = {
     "capture_disabled": ("capture_disabled", "Transcript capture is off for this agent, so Chat has no conversation to show"),
     "capture_not_ready": ("capture_not_ready", "Transcript capture is on but this session has not published its transcript yet; send again shortly"),
@@ -140,6 +154,7 @@ class NativeChat:
                                     work=self.session_work)
         self.arbiter.opener = self.opener
         self.backend.adopt = self.adopt_session
+        self.backend.release_held = self.release_held
         # What follows a change of account: the sessions of the product are restarted, one agent can move to the other product.
         self.account_switch = AccountSwitch(self)
         from .session_commands import SessionCommands
@@ -429,6 +444,7 @@ class NativeChat:
             persisted = store.live_session(conn, agent_id)
             chosen = selection.selected(conn, agent_id)
             inputs = store.recent_inputs(conn, agent_id, 30)
+            held = store.held_inputs(conn, agent_id, 30)
             bindings = store.public_bindings(conn, [row["session_id"] for row in inputs])
             last_read = store.last_read(conn, agent_id, principal_id)
             default = self._default(captures, latest, chosen)
@@ -446,6 +462,7 @@ class NativeChat:
                                    "current": default is not None and self._same(c, default)} for c in captures],
                 "entries": entries, "older": older, "rendered_boundary": rendered,
                 "inputs": [store.input_view(row, bindings.get(row["session_id"])) for row in inputs],
+                "held": [store.held_input_view(row) for row in held],
                 "last_read_sequence": last_read, "newest_sequence": counters["completion_sequence"]}
 
     def history(self, principal_id: str, agent_id: str, *, before: int, limit: int = 50, conversation: str | None = None,
@@ -516,18 +533,34 @@ class NativeChat:
                    "reason": link["reason"]}
         return earlier if any(self._same(c, earlier) for c in captures) else None
 
+    def _waiting_compaction(self, uow, agent_id: str) -> dict | None:
+        return _compaction_waiting(self.runtime, uow, agent_id)
+
+    def _holdable_compaction(self, uow, profile: dict, waiting: dict | None) -> dict | None:
+        """Only hold after the waiting row has a path that can move without the owner's held input."""
+        if waiting is None:
+            return None
+        agent_id = profile["agent_id"]
+        if store.live_session(uow.connection, agent_id) is not None:
+            return waiting
+        controller = getattr(self.runtime, "compaction", None)
+        if controller is not None and controller.replacing(agent_id):
+            return waiting
+        from qorqut.bootstrap import compaction_opening
+        try:
+            staged = compaction_opening.staged(profile["workspace"], waiting["id"])
+        except (OSError, ValueError, KeyError, TypeError):
+            staged = None
+        if staged is not None:
+            return waiting
+        if waiting.get("filed_at") is not None and waiting["filed_at"] >= waiting["requested_at"]:
+            return waiting
+        return None
+
     def _compaction_view(self, uow, agent_id: str) -> dict | None:
         """The owner-requested or context compaction that has not opened yet, as the composer reads it."""
-        handoff = getattr(self.runtime, "compaction_handoff", None)
-        if handoff is None:
-            return None
-        waiting, _ = handoff.rows(uow, agent_id)
-        if waiting is None or waiting["reason"] not in ("context", "owner"):
-            return None
-        controller = getattr(self.runtime, "compaction", None)
-        if block_of(uow.connection, agent_id) is not None and not (controller and controller.replacing(agent_id)):
-            return None             # what an attempt that never started left behind: nothing is compacting
-        return self._compaction_view_for_row(waiting)
+        waiting = _compaction_waiting(self.runtime, uow, agent_id)
+        return self._compaction_view_for_row(waiting) if waiting is not None else None
 
     def _compaction_view_for_row(self, waiting: dict) -> dict:
         """The one waiting compaction row in the shape exposed to the dashboard."""
@@ -608,6 +641,14 @@ class NativeChat:
     def upload(self, principal_id, agent_id, key, expected_binding, name, data):
         from . import uploads
         uploads.validate(key, name, data)
+        with self.runtime.application.writer_admission.writer(), self.arbiter.locks(agent_id):
+            with self.database.read() as uow:
+                profile = self._target(uow, principal_id, agent_id)
+                self.runtime.application.ensure_writes_open(uow)
+                waiting = self._holdable_compaction(uow, profile, self._waiting_compaction(uow, agent_id))
+            if waiting is not None and not self._terminals() and self.managed is not None:
+                saved = uploads.save(self.runtime.root, profile, principal_id, f"compaction:{waiting['id']}", key, name, data)
+                return {**saved, "binding_id": None, "held": True}
         expected_binding = self._session_for_upload(principal_id, agent_id, key, expected_binding)
         with self.runtime.application.writer_admission.writer(), self.arbiter.locks(agent_id):
             with self.database.read() as uow:
@@ -643,6 +684,142 @@ class NativeChat:
             return expected_binding  # a host that is up but not bound yet is the caller's ``binding_not_ready``, as before
         return self.opener.open(profile, WAKE_TEXT, "upload:" + key, notice=True)
 
+    def _held_send_response(self, conn, row: dict, *, created: bool) -> dict:
+        """The held receipt, or its ordinary input receipt once release has admitted it."""
+        if row["state"] == "released":
+            native = store.get_input(conn, row["input_id"])
+            bindings = store.public_bindings(conn, [native["session_id"]])
+            binding = bindings.get(native["session_id"])
+            return {"input": store.input_view(native, binding), "binding": binding, "created": created}
+        return {"input": store.held_input_view(row), "binding": None, "created": created, "held": True}
+
+    def _rearm_held_opening(self, profile: dict, compaction_id: str) -> None:
+        """An owner message can restart a paused opening only when no native prompt received it."""
+        from qorqut.bootstrap import compaction_opening
+        try:
+            marker = compaction_opening.staged(profile["workspace"], compaction_id)
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if marker and marker.get("paused") and not marker.get("received"):
+            compaction_opening.rearm(profile["workspace"])
+            self.backend.wake()
+
+    def _hold_chat_send(self, principal_id: str, agent_id: str, text: str, key: str, new_conversation: bool) -> dict | None:
+        """Capture a message before any pin check or opener path; None means the existing send path owns this request."""
+        if new_conversation or self._terminals() or self.managed is None:
+            return None
+        source_key = store.chat_source_key(principal_id, key)
+        request = InputRequest(agent_id, TYPE_CHAT, source_key, text, wait=True, principal_id=principal_id, steer=True)
+        with self.runtime.application.writer_admission.writer(), self.arbiter.locks(agent_id):
+            with self.database.read() as uow:
+                profile = self._target(uow, principal_id, agent_id)
+                existing = store.held_input_by_key(uow.connection, agent_id, source_key)
+                if existing is not None:
+                    if existing["request_hash"] != store.held_request_hash(request):
+                        raise DomainError("idempotency_conflict", "This idempotency key was already used for another message")
+                    return self._held_send_response(uow.connection, existing, created=False)
+                waiting = self._holdable_compaction(uow, profile, self._waiting_compaction(uow, agent_id))
+                prior = store.input_by_key(uow.connection, agent_id, source_key) if waiting is not None else None
+            if waiting is None or prior is not None:
+                return None
+            try:
+                self.arbiter.validate(request)
+            except NativeChatError as error:
+                raise DomainError("validation_error", error.message) from None
+            if unrunnable(self._client_of(profile), text) is not None:
+                raise DomainError(*_REFUSALS[MANAGED_COMMAND])
+            with self.database.transaction(operation="native_chat.hold") as uow:
+                self.runtime.application.ensure_writes_open(uow)
+                waiting = self._holdable_compaction(uow, profile, self._waiting_compaction(uow, agent_id))
+                if waiting is None:
+                    return None
+                # Recheck under the same lock and transaction as the hold row. A previous native input with this key retains its
+                # existing idempotency path and cannot be shadowed by a second table row.
+                prior = store.input_by_key(uow.connection, agent_id, source_key)
+                if prior is not None:
+                    return None
+                held = store.insert_held_input(uow.connection, waiting["id"], request)
+            self._rearm_held_opening(profile, waiting["id"])
+            with self.database.read() as uow:
+                held = store.held_input_by_key(uow.connection, agent_id, source_key)
+                return self._held_send_response(uow.connection, held, created=True)
+
+    def release_held(self, profile: dict) -> None:
+        """Admit held owner messages only to the fresh conversation whose opening was confirmed."""
+        agent_id = profile["agent_id"]
+        if self._terminals() or self.managed is None:
+            return
+        with self.arbiter.locks(agent_id):
+            with self.database.read() as uow:
+                held_rows = store.rows(uow.connection.execute(
+                    "SELECT * FROM native_held_inputs WHERE agent_id=? AND state='held' ORDER BY sequence", (agent_id,)))
+                live = store.live_session(uow.connection, agent_id)
+                compactions = {}
+                for row in held_rows:
+                    found = uow.connection.execute("SELECT * FROM compactions WHERE id=?", (row["compaction_id"],)).fetchone()
+                    compaction = dict(found) if found is not None else None
+                    if compaction is not None:
+                        for field in ("request_json", "filing_json", "opened_json"):
+                            if isinstance(compaction.get(field), str):
+                                compaction[field] = json.loads(compaction[field])
+                    compactions[row["compaction_id"]] = compaction
+                ended_conversations = {row[0] for row in uow.connection.execute(
+                    "SELECT DISTINCT conversation_id FROM native_sessions WHERE agent_id=? AND ended_at IS NOT NULL", (agent_id,))}
+
+            for held in held_rows:
+                compaction = compactions.get(held["compaction_id"])
+                if compaction is None:
+                    continue
+                opened = compaction.get("opened_json") or {}
+                if compaction["opened_at"] is None:
+                    # A waiting handoff can legitimately be following a running conversation whose identity changed after the
+                    # request row was recorded. It has not yet made an opened/fresh decision, so keep its owner inputs queued.
+                    continue
+
+                fresh = opened.get("session")
+                if not fresh:
+                    self._undeliver_held(held["id"], "compaction_ended")
+                    continue
+                if live is None:
+                    if fresh in ended_conversations:
+                        self._undeliver_held(held["id"], "conversation_changed")
+                    continue
+                if live["conversation_id"] != fresh:
+                    closed = {
+                        opened.get("closed"),
+                        (compaction.get("request_json") or {}).get("session_id"),
+                    }
+                    if live["conversation_id"] in closed:
+                        continue  # the registry has not adopted the confirmed fresh conversation yet
+                    self._undeliver_held(held["id"], "conversation_changed")
+                    continue
+
+                with self.database.read() as uow:
+                    prior = store.input_by_key(uow.connection, agent_id, held["source_key"])
+                if prior is not None:
+                    self._release_held_to_input(held["id"], prior["id"])
+                    continue
+                request = InputRequest(agent_id, TYPE_CHAT, held["source_key"], held["body"] or "", body=held["body"], wait=True,
+                                       principal_id=held["principal_id"], expected_binding=live["id"],
+                                       sensitive=bool(held["sensitive"]), steer=True, metadata=json.loads(held["metadata_json"]))
+
+                def admitted(uow, native, held_id=held["id"]):
+                    return store.settle_held_input(uow.connection, held_id, "released", input_id=native["id"])
+
+                result = self.arbiter.submit(request, on_admit=admitted)
+                if result.input_id:
+                    self._release_held_to_input(held["id"], result.input_id)
+
+    def _release_held_to_input(self, held_id: str, input_id: str) -> None:
+        with self.database.transaction(operation="native_chat.release_held") as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            store.settle_held_input(uow.connection, held_id, "released", input_id=input_id)
+
+    def _undeliver_held(self, held_id: str, reason: str) -> None:
+        with self.database.transaction(operation="native_chat.undeliver_held") as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            store.settle_held_input(uow.connection, held_id, "undelivered", reason=reason)
+
     def thread_upload_target(self, principal_id):
         from qorqut.management.identity import private_participants
         with self.database.read() as uow:
@@ -674,7 +851,10 @@ class NativeChat:
         ended; the same key with another text or pin conflicts; a new request for a pin that is no longer the live session is
         ``terminal_changed`` and admits nothing.
 
-        In managed mode an agent with no session open is the one case without a pin: the message itself opens its session. It is checked
+        A send made while the owner's compaction is waiting to open is held before the pin is checked; it cannot wake or write to
+        the closing conversation. Once the confirmed fresh session is live, the backend admits it through the ordinary input queue.
+
+        In managed mode an agent with no session open is the one case without a pin outside a hold: the message itself opens its session. It is checked
         (text, key, a menu-only command) before anything starts, the host is started and waited for, the session's binding is
         waited for, and the message is then admitted for that binding exactly as a pinned one is. An agent whose session is
         open still needs the pin. Opening Chat or switching agents never starts anything.
@@ -693,10 +873,13 @@ class NativeChat:
             raise DomainError("validation_error", "new_conversation is true or false")
         if new_conversation and expected_binding is not None:
             raise DomainError("validation_error", "A new conversation can only be started when no session is open")
-        if expected_binding is not None and (not isinstance(expected_binding, str) or not 8 <= len(expected_binding) <= 120):
-            raise DomainError("validation_error", "The binding_id of the session being written to is required")
         with self.database.read() as uow:
             profile = self._target(uow, principal_id, agent_id)
+        held = self._hold_chat_send(principal_id, agent_id, text, key, new_conversation)
+        if held is not None:
+            return held
+        if expected_binding is not None and (not isinstance(expected_binding, str) or not 8 <= len(expected_binding) <= 120):
+            raise DomainError("validation_error", "The binding_id of the session being written to is required")
         terminal = self._terminals()
         if terminal:
             # Nothing is opened or woken for a message here: it goes to the live session its pin names, or it is refused.

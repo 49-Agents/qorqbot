@@ -14,25 +14,27 @@ exactly as on a question.
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from dataclasses import replace
+import re
 from datetime import datetime, timezone
 
 from qorqut_operations.application.plans import UUID, PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import ChangeSet, DomainError, canonical_hash, new_id, plain
 from qorqut_operations.conversations import SUMMARY
 from qorqut_operations.records.locate import ScopeReach, named_record_scope
 from qorqut_operations.records.references import Ref, References, _bound
 from qorqut_operations.storage.repositories import decode_row
 from .lookup import LOCATED
-from .owner_brief import OwnerBrief
 from .prefix import SIGNOFF_ID, complete_signoff_id
 from .ports import ABSENT
-from .sources import SOURCE
+from .sources import BRIEF_SUBMIT, SOURCE
 from .reports import REPORT_TASK
 from . import questions
 from .questions import TEXT, CHOICE
 
 MANAGEMENT_UNAVAILABLE = "The management domain is not installed"
+HISTORICAL_BRIEF_KEY_PREFIX = "brief:"
+NOT_FOUND = "Proposal does not exist in this review scope"
 ACKNOWLEDGE = "acknowledge"
 # Over alias ``s``: a pending or decided read-and-acknowledge request. Only input requests carry ``$.input``.
 ACKNOWLEDGE_SQL = "(s.category='input_request' AND json_extract(s.preview_json,'$.input.kind')='acknowledge')"
@@ -46,6 +48,8 @@ BROWSER_ACTION_ANSWERS = {"selection_mode": "single", "selection_required": True
         {"id": "done", "label": "Done", "explanation": "The owner did what the page needed."},
         {"id": "not_done", "label": "Could not do it", "explanation": "The owner could not do it; the note may say why."}]}
 TABS_UNAVAILABLE = "Browser actions need the agents' browser, which this installation does not have"
+# An external draft is read outside Qorqbot, where links into the app (Tasks, files, tables, Signoffs) open nothing.
+APP_LINK = re.compile(r'open_task=|/files/view|/tables/view|/signoffs/')
 
 ATTENTION = schema({"notify": {"type": "boolean"}, "urgent": {"type": "boolean"},
     "blocking": {"type": "boolean"}, "reason": {"type": "string", "maxLength": 2000},
@@ -60,10 +64,27 @@ LEGACY_FORM = schema({"title": {**TEXT, "maxLength": 200}, "explanation": TEXT,
     "choices": {"type": "array", "items": CHOICE, "maxItems": 26},
     "selection_required": {"type": "boolean"}, "notes_required": {"type": "boolean"},
     "draft_fields": {"type": "array", "minItems": 1, "maxItems": 12, "items": DRAFT_FIELD},
-    "previous_review_id": UUID},
+    "audience": {"enum": ["internal", "external"]}, "previous_review_id": UUID},
     ("title", "explanation", "kind", "selection_mode"))
 FORM = {"oneOf": [LEGACY_FORM, questions.FORM]}
 SCOPE = {"scope": {"enum": ["project", "global"]}}
+
+
+def _historical_brief_arguments(row):
+    """Recover only the original Task and key bound to this stored Signoff and proposer."""
+    try:
+        plan = ChangeSet.from_bytes(row['change_set'], expected_hash=row['payload_hash'])
+        args = plan.arguments
+        source = args['source']
+        key = HISTORICAL_BRIEF_KEY_PREFIX + canonical_hash([source['id'], args['request_key']])
+        if (plan.operation_name != BRIEF_SUBMIT or plan.principal_id != row['proposer_principal_id']
+                or source.get('type') != 'task' or not isinstance(source['id'], str)
+                or key != row['request_key']):
+            return None
+        return plain(args)
+    except (DomainError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        # A historical row can be readable even when its plan cannot establish request identity.
+        return None
 
 
 def acknowledges(form):
@@ -120,9 +141,13 @@ def validate_form(form):
             raise DomainError('validation_error', 'Draft content must contain at most 32000 characters')
         if any(not field.get('multiline', True) and any(c in field['value'] for c in '\r\n') for field in fields):
             raise DomainError('validation_error', 'Single-line draft fields cannot contain line breaks')
+        linked = form.get('audience') == 'external' and next((f['label'] for f in fields if APP_LINK.search(f['value'])), None)
+        if linked:
+            raise DomainError('validation_error', f'{linked} links into Qorqbot, which an external reader cannot open: '
+                                                  'say in plain words what the owner asked for')
         form['response_policy'] = 'owner_only'
-    elif 'draft_fields' in form or 'previous_review_id' in form:
-        raise DomainError('validation_error', 'Draft fields and previous reviews require draft_review kind')
+    elif 'draft_fields' in form or 'previous_review_id' in form or 'audience' in form:
+        raise DomainError('validation_error', 'Draft fields, audience and previous reviews require draft_review kind')
     return form
 
 
@@ -152,7 +177,6 @@ def validate_response(form, notes, selected):
 class InputRequests:
     def __init__(self, signoffs):
         self.service = signoffs
-        self.briefs = OwnerBrief(self)
 
     def descriptors(self):
         common = dict(supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
@@ -178,12 +202,10 @@ class InputRequests:
             if name == 'signoffs_input_create':
                 located['complete_references'] = References(Ref(('source',)), Ref(('report_task',), kind='task'))
                 located['locate_scope'] = self.locate_source
-                located['replay_validator'] = self.briefs.validate_input_replay
+                located['replay_validator'] = self.validate_input_replay
             scoped = common if name != 'signoffs_input_create' else {**common, 'resolve_namespace': self.request_namespace}
             descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties}, required), **scoped, **located,
                 prepare=lambda c,a,o,u,n=name: self.prepare(n,c,a,o,u), apply=self.apply))
-        if self.service.ports.sources is not ABSENT:
-            descriptors.append(self.briefs.descriptor())
         # Delegated management answers need the management domain; without it the operation is not installed.
         if self.service.ports.management is ABSENT:
             return tuple(descriptors)
@@ -197,13 +219,6 @@ class InputRequests:
             complete_references=complete_signoff_id('signoffs_input_answer_delegated'),
             prepare=self.prepare_delegated, apply=self.apply_delegated))
         return tuple(descriptors)
-
-    @staticmethod
-    def create_namespace(ctx, args):
-        if (args.get('scope') == 'global' or (ctx.project_id is None and 'source' not in args and 'report_task' not in args
-                                               and 'read_global_context' in ctx.global_capabilities)):
-            return 'global'
-        return 'project:' + (ctx.project_id or '')
 
     @staticmethod
     def request_namespace(ctx, args):
@@ -271,6 +286,52 @@ class InputRequests:
         ctx = self.service._context(ctx, uow)
         self.service._row(ctx, args['signoff_id'], uow)
 
+    def _require_historical_brief(self, ctx, identity, project, uow):
+        if self.service.lookup.view(ctx, identity, project, uow) is None:
+            raise DomainError('not_found', NOT_FOUND)
+
+    def _check_historical_brief_task(self, ctx, row, uow):
+        # Links can change, so use the immutable original Task and its current scope.
+        if self.service.ports.sources is ABSENT:
+            raise DomainError('not_found', NOT_FOUND)
+        args = _historical_brief_arguments(row)
+        if args is None:
+            raise DomainError('not_found', NOT_FOUND)
+        source = args['source']
+        task = uow.connection.execute('SELECT project_id FROM tasks WHERE id=?', (source['id'],)).fetchone()
+        if task is None:
+            raise DomainError('not_found', NOT_FOUND)
+        try:
+            self.service.sources.check_source(ctx, {**source, 'project_id': task['project_id']}, uow)
+        except DomainError as error:
+            raise DomainError('not_found', NOT_FOUND) from error
+
+    def reject_historical_brief_collision(self, ctx, key, pending, uow):
+        # Select the first historical row before checking access: a later duplicate cannot reveal it.
+        if not key.startswith(HISTORICAL_BRIEF_KEY_PREFIX) and (not pending or pending['operation_name'] != BRIEF_SUBMIT):
+            return
+        row = uow.connection.execute(
+            'SELECT * FROM signoffs WHERE operation_name=? AND request_key=? ORDER BY created_at,id LIMIT 1',
+            (BRIEF_SUBMIT, key)).fetchone()
+        if row:
+            self._require_historical_brief(ctx, row['id'], row['review_project_id'], uow)
+            self._check_historical_brief_task(ctx, row, uow)
+            raise DomainError('request_conflict', 'This request key belongs to an earlier Signoff.')
+
+    def validate_input_replay(self, ctx, args, result, uow):
+        # Older ordinary creates could save a receipt containing a pending historical brief.
+        saved = result.data and result.data.get('signoff')
+        if not saved:
+            return
+        row = uow.connection.execute('SELECT * FROM signoffs WHERE id=? AND operation_name=?',
+                                     (saved['id'], BRIEF_SUBMIT)).fetchone()
+        if not row and saved.get('operation_name') != BRIEF_SUBMIT:
+            return
+        if not row or row['review_project_id'] != ctx.project_id or row['request_key'] != args['request_key']:
+            raise DomainError('not_found', NOT_FOUND)
+        self._require_historical_brief(ctx, row['id'], row['review_project_id'], uow)
+        self._check_historical_brief_task(ctx, row, uow)
+
     def prepare(self, name, ctx, args, options, uow):
         if args.get('scope') == 'global':
             ctx = replace(ctx, project_id=None, review_project_id=None)
@@ -308,7 +369,7 @@ class InputRequests:
             attention = normalize_attention(args.get('attention', {}), acknowledge=acknowledge)
             row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE proposer_principal_id=? AND review_project_id IS ? AND request_key=? AND state='pending' AND superseded_by_id IS NULL",
                 (ctx.principal_id, ctx.project_id, args['request_key'])).fetchone())
-            self.briefs.reject_input_collision(ctx, args['request_key'], row, uow)
+            self.reject_historical_brief_collision(ctx, args['request_key'], row, uow)
             replaced = None
             if row and row['preview_json'].get('input') != form:
                 # A new report under the same key takes the place of the one the owner has not acknowledged yet.
@@ -390,7 +451,7 @@ class InputRequests:
         repo = uow.repository('signoffs', project_id=change.resource.project_id)
         row = repo.get(identity)
         if plan.operation_name == 'signoffs_input_create':
-            self.briefs.reject_input_collision(ctx, values['request_key'], row, uow)
+            self.reject_historical_brief_collision(ctx, values['request_key'], row, uow)
         if change.action in {'attention_set', 'input_cancel'}:
             scoped = replace(ctx, project_id=change.resource.project_id, review_project_id=change.resource.project_id)
             row = self.service._row(scoped, identity, uow)

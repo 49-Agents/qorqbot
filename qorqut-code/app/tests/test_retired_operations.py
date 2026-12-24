@@ -6,6 +6,7 @@ an old tool runs the tool), a saved agent profile that holds a per-tool override
 and an old name is never listed to an agent. Nothing here contacts anything: the descriptors are stand-ins."""
 from types import SimpleNamespace as NS
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from uuid import uuid4
@@ -247,7 +248,7 @@ class RemovedTest(unittest.TestCase):
 
     def test_the_table_names_the_tools_of_the_cloudflare_helper_the_content_sessions_and_delegation(self):
         self.assertEqual(sorted(retired_operations.REMOVED), sorted({*CLOUDFLARE, *CONTENT, *DELEGATION, *WORKFLOW_SCHEDULES,
-                                                                   *TASK_PLANS, *TERMINAL_CONTROL, *retired_operations._BROADCASTS, *retired_operations._REMINDERS, *retired_operations._ROUTINES, "viewbox_place", "agents_create"}))
+                                                                   *TASK_PLANS, *retired_operations._TODO_FOCUS, *TERMINAL_CONTROL, *retired_operations._BROADCASTS, *retired_operations._REMINDERS, *retired_operations._ROUTINES, "viewbox_place", "agents_create", "brief_submit"}))
         self.assertFalse(set(TELEGRAM) & retired_operations.REMOVED)
 
     def test_a_saved_agent_create_override_and_role_default_load_without_the_tool(self):
@@ -277,6 +278,31 @@ class RemovedTest(unittest.TestCase):
         for mode in ("allow", "signoff", "deny"):
             read = AgentProfile.from_dict(profile({"workflow_schedule_set": mode}), registry, stored=True)
             self.assertEqual(dict(read.data["tool_policy"]["overrides"]), {})
+
+    def test_a_saved_brief_override_is_ignored_without_a_replacement(self):
+        registry = installed_registry()
+        self.assertFalse(registry.known("brief_submit"))
+        self.assertNotIn("brief_submit", retired_operations.RETIRED)
+        for mode in ("allow", "signoff", "deny"):
+            for stored in (True, False):
+                read = AgentProfile.from_dict(profile({"brief_submit": mode}), registry, stored=stored)
+                self.assertEqual(dict(read.data["tool_policy"]["overrides"]), {})
+
+    def test_older_schedule_upgrades_leave_a_pending_brief_untouched(self):
+        from qorqut.migration.session_schedules import _close_removed_cards
+
+        with sqlite3.connect(":memory:") as connection:
+            connection.execute("CREATE TABLE signoffs(id TEXT, operation_name TEXT, state TEXT, status_revision INTEGER, "
+                               "updated_sequence INTEGER, updated_at TEXT, error_json TEXT, execution_json TEXT)")
+            connection.execute("CREATE TABLE change_sequences(name TEXT, value INTEGER)")
+            connection.execute("INSERT INTO change_sequences VALUES('signoffs', 10)")
+            connection.execute("INSERT INTO signoffs VALUES('brief', 'brief_submit', 'pending', 1, 5, 'then', NULL, '{}')")
+            connection.execute("INSERT INTO signoffs VALUES('other', 'workflow_schedule_set', 'pending', 1, 6, 'then', NULL, '{}')")
+            before = connection.execute("SELECT * FROM signoffs WHERE id='brief'").fetchone()
+            _close_removed_cards(connection)
+            self.assertEqual(connection.execute("SELECT * FROM signoffs WHERE id='brief'").fetchone(), before)
+            self.assertEqual(connection.execute("SELECT state FROM signoffs WHERE id='other'").fetchone(), ("conflicted",))
+            self.assertEqual(connection.execute("SELECT value FROM change_sequences").fetchone(), (11,))
 
     def test_the_documents_tools_of_the_core_are_not_removed_tools(self):
         for name in ("content_list", "content_get"):

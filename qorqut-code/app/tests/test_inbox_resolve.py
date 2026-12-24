@@ -111,6 +111,25 @@ class InboxResolveTests(unittest.TestCase):
 
     # ----- one call ------------------------------------------------------------------------------------------------
 
+    def test_plain_approval_is_handled_and_acknowledged_in_one_call(self):
+        self.signoff = self.posted(self.worker, form={'kind': 'question', 'title': 'Approve?',
+            'explanation': 'Choose one.', 'selection_mode': 'single',
+            'choices': [{'id': 'approved', 'label': 'Approved', 'explanation': 'Approve the proposal.'},
+                        {'id': 'declined', 'label': 'Declined', 'explanation': 'Decline the proposal.'}]})
+        self.ok(self.submit(self.signoff, selected_choices=['approved']))
+        row = self.item(self.signoff['id'])
+        self.event, self.version = row['id'], row['source_version']
+        self.submission = self.read_submission(self.signoff)
+        self.assertFalse(self.submission['payload'].get('notes'))
+        self.assertEqual(self.state()['status'], 'pending')
+        self.assertIsNone(self.delivery())
+
+        receipt = self.resolve([{'kind': 'information', 'text': 'Approved'}], complete=True)
+
+        self.assertEqual((receipt['event_state'], len(receipt['saved'])), ('handled', 1))
+        self.assertEqual(self.state()['status'], 'handled')
+        self.assertIsNotNone(self.delivery())
+
     def test_ten_items_and_complete_are_handled_in_one_call(self):
         self.intake()
         items = self.ten()

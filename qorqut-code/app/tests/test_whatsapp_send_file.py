@@ -11,6 +11,7 @@ import io
 import json
 import os
 import stat
+import sqlite3
 import time
 from types import SimpleNamespace as NS
 import unittest
@@ -466,6 +467,59 @@ class ProgramTest(unittest.TestCase):
         again = env.run(job, attempts=2)
         self.assertIsInstance(again, ProgramResult)
         self.assertEqual(len(env.world["media"]), 1)
+        database = binding.private_path(env.root) / "sent-files.sqlite3"
+        with sqlite3.connect(database) as db:
+            rows = db.execute("SELECT chat_id,sha256,source FROM sent_files").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][:2], (CHAT, digest(data)))
+        self.assertEqual(json.loads(rows[0][2]), {"type": "workspace", "path": "exports/report.txt"})
+
+    def test_record_failure_does_not_fail_an_accepted_send_or_its_recovery(self):
+        from qorqut_whatsapp import sent
+        env = FileEnv(self)
+        _, row = env.document()
+        job = env.approve(row)
+        with mock.patch.object(sent, "record", side_effect=OSError("private path and message")):
+            with self.assertLogs("qorqut_whatsapp.program", level="WARNING") as logs:
+                result = env.run(job)
+                recovered = env.run(job, attempts=2)
+        self.assertEqual(result.data["receipt"]["state"], "accepted")
+        self.assertEqual(recovered.data["receipt"]["state"], "accepted")
+        self.assertEqual(len(env.world["media"]), 1)
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(all("private path and message" not in line for line in logs.output))
+
+    def test_sent_lookup_shows_recorded_source_missing_record_and_same_hash_copies(self):
+        from qorqut_whatsapp import sent
+        env = FileEnv(self)
+        data, row = env.document()
+        first = env.approve(row)
+        receipt = env.run(first).data["receipt"]
+        other = "15551230002@s.whatsapp.net"
+        env.world["chats"][other] = "Nils"
+        second = env.approve(env.propose(env.args({"type": "workspace", "path": "exports/report.txt"}, data, chat_id=other)))
+        second_receipt = env.run(second).data["receipt"]
+        env.operations.reader_factory = lambda socket: NS(read=lambda args: {"messages": [
+            {"chat_id": other, "id": second_receipt["message_id"], "kind": "document", "can_open": True}
+        ] if args.get("message_id") == second_receipt["message_id"] else []})
+        page = {"messages": [
+            {"chat_id": CHAT, "id": receipt["message_id"], "kind": "document", "text": ""},
+            {"chat_id": CHAT, "id": "untracked", "kind": "image", "text": "", "sha256": digest(data)},
+        ]}
+        with env.rt.database.read() as uow:
+            result = sent.enrich(env.operations, env.coordinator, uow, page, [], "unused")
+        tracked, untracked = result["messages"]
+        self.assertEqual(tracked["source"], {"type": "workspace", "path": "exports/report.txt"})
+        self.assertTrue(tracked["source_exists"])
+        self.assertTrue(tracked["outbox_copy"])
+        self.assertEqual(tracked["sha256"], digest(data))
+        self.assertEqual(tracked["copies"], [{"chat_id": other, "message_id": second_receipt["message_id"]}])
+        self.assertIsNone(untracked["source"])
+        self.assertIn("sent before source tracking", untracked["source_note"])
+        (env.exports / "report.txt").write_bytes(b"x" * len(data))
+        with env.rt.database.read() as uow:
+            result = sent.enrich(env.operations, env.coordinator, uow, {"messages": [tracked]}, [], "unused")
+        self.assertFalse(result["messages"][0]["source_exists"])
 
     def test_two_proposals_of_one_file_to_two_chats_each_stay_sendable(self):
         env = FileEnv(self)

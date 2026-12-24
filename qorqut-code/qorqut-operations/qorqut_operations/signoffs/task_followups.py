@@ -58,6 +58,7 @@ class SubmissionTaskFollowups:
             resolve_namespace=lambda c, a: 'global' if a.get('scope') == 'global' else 'project:' + (c.project_id or ''),
             complete_references=complete_signoff_id(NAME),
             description='Atomically track one persisted owner-input clause on a real Task with an open acceptance item. '
+                        'For an owner submission in your inbox, use inbox_resolve instead; this is for cases it does not cover. '
                         'Retry reuses its stable binding, including settled work. Only the current addressed Ordubashy '
                         'may call this. This never approves an action, dispatches a worker or calls a provider. '
                         'Omit task_id to create a Task in this scope; otherwise name an existing open Task in this scope. '

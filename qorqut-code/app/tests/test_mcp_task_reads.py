@@ -291,6 +291,8 @@ class TaskReadIntegrationTests(TaskHarness):
                 shown = self.agent_read("tasks_get", task_id=made["id"], **arguments)["task"]
                 self.assertEqual([(row["description"], row["state"]) for row in shown["outcomes"]],
                                  [("Verify open", "open")])
+                self.assertEqual(shown["outcomes"][0]["revision"], items[2]["revision"])
+                self.assertEqual(shown["outcomes"][0]["evidence_key"], items[2]["evidence_key"])
                 self.assertEqual(shown["outcomes_settled"], pointer)
         for arguments in ({}, {"response_detail": "full"}):
             with self.subTest(include_settled_outcomes=True, arguments=arguments):

@@ -31,10 +31,8 @@ LOG = logging.getLogger(__name__)
 
 WORKERS = 3                  # sessions restarted at the same time (the managed runtime allows a few starts at once)
 PROBLEM_KINDS = ("usage_limit", "sign_in")
-# What the agent is told says nothing about accounts or products: the owner's choice of sign-in is not the agent's business. The
-# stopped agent only needs a turn to go on with; the moved one also needs to know its earlier conversation is not in front of it.
-CARRY_ON = ('<qorqut-account-notice>\nYour last turn was interrupted. Please carry on with what you were doing. This notice needs '
-            'no other reply.\n</qorqut-account-notice>')
+# What the agent is told says nothing about accounts or products. Every restart starts with the opener's general notice; an agent
+# moved to the other product also needs to know its earlier conversation is not in front of it.
 MOVED = ('<qorqut-account-notice>\nThis is a new conversation: the earlier one stays in the chat history but is not in front of you. '
          'Carry on with your work from your tasks and records. This notice needs no other reply.\n</qorqut-account-notice>')
 
@@ -96,8 +94,8 @@ class AccountSwitch:
 
     def restart_product(self, provider, key) -> dict:
         """Close and open again every session on ``provider``. ``{"restarted", "continued", "failed"}``: sessions that came back,
-        those of them that were also sent the notice to carry on, and sessions that could not be restarted (they open again on
-        their next message, with the new sign-in)."""
+        those of them whose last turn had hit the usage limit or lost the sign-in (every restarted session is told to carry on),
+        and sessions that could not be restarted (they open again on their next message, with the new sign-in)."""
         sessions = self.sessions_of(provider)
         counts = {"restarted": 0, "continued": 0, "failed": 0}
         if not sessions:
@@ -105,10 +103,9 @@ class AccountSwitch:
 
         def one(item):
             profile, kind = item
-            text = CARRY_ON if kind in PROBLEM_KINDS else None
-            if not restart_session(self.chat, profile, text, f"account:{provider}:{key}", "the sign-in"):
+            if not restart_session(self.chat, profile, None, f"account:{provider}:{key}", "the sign-in"):
                 return "failed"
-            return "continued" if text is not None else "restarted"
+            return "continued" if kind in PROBLEM_KINDS else "restarted"
 
         with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix="account-restart") as pool:
             # The pool's threads do this thread's counted work: a stop that begins now waits for all of it.

@@ -122,6 +122,36 @@ class ActionsTest(unittest.TestCase):
                                                      "limit": "1"})])
 
 
+class ChatNameSearch(unittest.TestCase):
+    def test_names_aliases_ranking_and_pages(self):
+        rows = [
+            {"id": "t@lid", "name": "Doğan", "last_message_at": 5, "aliases": ["t@s.whatsapp.net"], "is_group": False},
+            {"id": "t@s.whatsapp.net", "name": "Doğan", "last_message_at": 10, "aliases": ["t@lid"], "is_group": False},
+            {"id": "n", "name": "Nestor", "last_message_at": 2, "aliases": [], "is_group": False},
+            {"id": "m1", "name": "Mike", "last_message_at": 1, "aliases": [], "is_group": False},
+            {"id": "m2", "name": "Míke", "last_message_at": 20, "aliases": [], "is_group": False},
+        ]
+        class Client:
+            def read(self, request):
+                self_request = dict(request)
+                assert self_request["query"] == ""
+                if not self_request["after_chat"]:
+                    return {"chats": rows[:2], "next_after": "next"}
+                return {"chats": rows[2:]}
+        client = Client()
+        def search(query, **kwargs):
+            return reader.search_chats(client, {"action": "chats", "query": query, **kwargs}, [])
+        match, = search("Dogan")["chats"]
+        self.assertEqual((match["id"], match["aliases"], match["last_message_at"], match["match"]),
+                         ("t@s.whatsapp.net", ["t@lid"], 10, "folded"))
+        self.assertEqual(search("nestora")["chats"][0]["match"], "prefix")
+        mikes = search("Mike")["chats"]
+        self.assertEqual([(row["id"], row["match"], row["is_group"]) for row in mikes],
+                         [("m1", "exact", False), ("m2", "folded", False)])
+        first = search("Mike", limit=1)
+        self.assertEqual(search("Mike", limit=1, after_chat=first["next_after"])["chats"], mikes[1:])
+
+
 class TargetedReads(unittest.TestCase):
     def setUp(self):
         self.row = {"chat_id": "chat", "id": "M1", "sent_at": 10, "text": "x" * 23000 + " Apartment " + "y" * 320}
@@ -182,6 +212,12 @@ class TargetedReads(unittest.TestCase):
         self.assertEqual(reader.message_request(dict(args, before=before))["before"], before)
         self.assertEqual(reader.message_view(args, self.page)["next_before"], "older")
 
+    def test_invalid_message_times_name_the_field_and_expected_format(self):
+        for field in ("sent_from", "sent_until"):
+            with self.subTest(field=field), self.assertRaises(DomainError) as caught:
+                reader.message_request({"action": "messages", "chat_id": "chat", field: "1797598000"})
+            self.assertEqual(str(caught.exception), f"{field} takes integer Unix seconds or an ISO time with offset")
+
     def test_changes_keep_the_cursor_and_preview_long_text_only(self):
         args = {"action": "changes", "after": 1}
         result = {"changes": [{"message": self.row}, {"cursor": 2}], "next_after": 2}
@@ -233,7 +269,17 @@ class CheckTest(unittest.TestCase):
                      {"action": "status", "since": 1797044400}, {"action": "messages", "chat_id": "c", "since": 1},
                      {"action": "changes", "since": "2026-12-12T03:00:00Z"}):
             with self.subTest(args):
-                self.refused(args, bounds)
+                expected = "since takes integer Unix seconds or an ISO time with offset" if args["action"] == "chats" else bounds
+                self.refused(args, expected)
+
+    def test_sent_defaults_and_filters(self):
+        args = {"action": "sent", "chat_id": "c", "query": "caption", "kind": "video", "since": 12}
+        request = check_arguments(args)
+        self.assertEqual((request["limit"], request["chat_id"], request["query"], request["kind"], request["since"]),
+                         (5, "c", "caption", "video", 12))
+        self.assertEqual(check_arguments({"action": "sent"})["limit"], 5)
+        self.refused({"action": "sent", "limit": 21}, "invalid query or page bounds")
+        self.refused({"action": "sent", "kind": "sticker"}, "invalid query or page bounds")
 
     def test_messages_need_a_chat_or_a_query(self):
         self.refused({"action": "messages"}, "messages requires chat_id or query")
@@ -250,7 +296,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(check_arguments({"action": "messages", "query": "q"})["query"], "q")
         self.assertEqual(check_arguments({"action": "chats", "after_chat": "x" * 1024})["after_chat"], "x" * 1024)
         self.assertEqual(check_arguments({"action": "chats", "since": "2026-12-12T03:00:00Z"})["since"], 1797044400)
-        self.assertEqual(reader.ACTIONS, ("status", "chats", "messages", "changes"))
+        self.assertEqual(reader.ACTIONS, ("status", "chats", "messages", "changes", "sent"))
 
 
 class FailureTest(unittest.TestCase):
@@ -293,7 +339,7 @@ class TextsTest(unittest.TestCase):
         self.assertIn("acknowledge WhatsApp messages." + sentence + " This tool never sends", operations.READ_DESCRIPTION)
         properties = operations.READ_ARGUMENTS["properties"]
         self.assertEqual(properties["since"]["description"],
-                         "For chats: only chats whose last message is at or after this time, as Unix seconds or an "
+                         "For chats or sent: only items at or after this time, as Unix seconds or an "
                          "ISO-8601 time with offset.")
         self.assertEqual(properties["after_chat"]["description"],
                          "next_after from chats, keeping the same query and since.")

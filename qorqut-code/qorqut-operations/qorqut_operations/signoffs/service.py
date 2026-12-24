@@ -79,7 +79,7 @@ def _job_note_text(row, job):
 SIGNOFF_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in ("signoffs_list", "signoffs_get", "signoffs_notes_list")),
     *(CatalogEntry(name, False, "records") for name in (
-        "signoffs_comment", "signoffs_reject", "signoffs_input_create", BRIEF_SUBMIT, "signoffs_input_cancel",
+        "signoffs_comment", "signoffs_reject", "signoffs_input_create", "signoffs_input_cancel",
         "signoffs_attention_set", "signoffs_input_answer_delegated", "signoffs_source_link", "signoffs_source_unlink",
         "signoffs_submission_claim", "signoffs_submission_resolve", "signoffs_submission_handle", "signoffs_submission_block", "signoffs_submission_track")),
     *(CatalogEntry(name, False, "records", frozenset({"dashboard", "worker"}), True)
@@ -165,9 +165,9 @@ class SignoffService:
                 "required": ["signoff_id"], "properties": {**common, "signoff_id": SIGNOFF_ID,
                     "submission_id": UUID_SCHEMA,
                     "brief_cursor": {"type": "string", "minLength": 1, "maxLength": 512,
-                        "description": "For a cut brief_submit result, discard the partial body and use 'start'. "
-                                       "Append brief_page.brief_text in offset order, passing next_cursor as "
-                                       "brief_cursor on this same Signoff until there is no next_cursor."},
+                        "description": "If a saved brief was cut, discard the partial text and pass 'start' with the "
+                                       "same Signoff ID. Append brief_page.brief_text in offset order. Pass "
+                                       "brief_page.next_cursor as brief_cursor until it is null."},
                     "draft_history_before": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}}},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._get_operation, locate_scope=self.lookup,
                 complete_references=complete_signoff_id('signoffs_get'),
@@ -177,11 +177,18 @@ class SignoffService:
                 "execution_states": {"type": "array", "items": {"enum": list(self.ports.execution.execution_states)}, "uniqueItems": True},
                 "states": {"type": "array", "items": {"enum": list(STATES)}, "uniqueItems": True},
                 "proposer_principal_id": UUID_SCHEMA, "initiated_by_principal_id": UUID_SCHEMA,
+                "operation_name": {"type": "string", "minLength": 1, "maxLength": 200},
+                "target": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "query": {"type": "string", "minLength": 1, "maxLength": 2000},
+                "order": {"enum": ["updated_desc"]},
+                "search_cursor": {"type": "string", "minLength": 1, "maxLength": 4096},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 "cursor": {"type": "string", "maxLength": 4096},
                 "updated_after": {"oneOf": [{"const": 0}, {"type": "string", "maxLength": 4096}]} }},
                 **scopes, effect_kind="read", supports_signoff=False, read=self._list_operation,
-                description=instruction_text('service-list-visible-proposals-in-the-selected-project-or')),
+                description=instruction_text('service-list-visible-proposals-in-the-selected-project-or') +
+                ' To find what was sent to someone, use operation_name and target (or query) with order: updated_desc; updated_after is an oldest-first sync cursor.'
+                ' Query searches preview text; target matches recipient fields and expected resource IDs exactly. Pass search_cursor to search further back.'),
             self.submission_tasks.descriptor(), *self.submissions.descriptors(), *self.notes.descriptors(), *self.inputs.descriptors(), *self.sources.descriptors(), *self.rejection.descriptors())
 
     def contribution(self) -> CatalogContribution:
@@ -211,11 +218,10 @@ class SignoffService:
         return context
 
     def _brief_readable(self, context, uow):
-        """Whether this caller may read the owner-only ``brief_submit`` input.
+        """Whether this caller may read a historical owner brief.
 
-        The brief is stored as an ordinary input Signoff so its write and replay paths keep their normal
-        authorization.  Its read projection is narrower: only the installation owner or the configured,
-        coordinator may see the submitted owner words and source evidence.
+        Historical owner briefs are stored as input Signoffs. Their original read restrictions still apply:
+        only the installation owner or the configured coordinator may see their owner words and source evidence.
         """
         installation = uow.connection.execute(
             "SELECT owner_principal_id FROM installation WHERE id='service'"
@@ -466,7 +472,7 @@ class SignoffService:
         # Pending read-and-acknowledge requests inside ``counts["pending"]``: something to read, not a decision to make.
         to_read = uow.connection.execute(f"SELECT COUNT(*) FROM signoffs s WHERE {clause} AND s.state='pending' "
             f"AND s.superseded_by_id IS NULL AND {ACKNOWLEDGE_SQL}", params).fetchone()[0]
-        filters = {key: arguments[key] for key in ("states", "proposer_principal_id", "initiated_by_principal_id", "category", "execution_states", "responded", "include_managed") if key in arguments}
+        filters = {key: arguments[key] for key in ("states", "proposer_principal_id", "initiated_by_principal_id", "category", "execution_states", "responded", "include_managed", "operation_name", "target", "query", "order") if key in arguments}
         if "states" in filters:
             filters["states"] = sorted(filters["states"])
             if filters["states"]:
@@ -477,9 +483,13 @@ class SignoffService:
                 clause += f" AND s.{name} = ?"
                 params.append(filters[name])
         binding = canonical_hash({"principal": context.principal_id, "project": context.project_id, "filters": filters})
-        limit = arguments.get("limit", 50)
+        searching = any(key in arguments for key in ("operation_name", "target", "query"))
+        if "search_cursor" in arguments and not searching:
+            raise DomainError("validation_error", "search_cursor requires a search filter")
+        limit = arguments.get("limit", 10 if searching else 50)
         high_water = uow.connection.execute("SELECT value FROM change_sequences WHERE name = 'signoffs'").fetchone()[0]
         updated_cursor = self._cursor("updated", binding, high_water)
+        browse_clause, browse_params = "", []
         if "updated_after" in arguments:
             previous = arguments["updated_after"]
             position = 0 if previous in (0, "0") else self._position(previous, "updated", binding)
@@ -489,16 +499,57 @@ class SignoffService:
             params.append(position)
             order = "s.updated_sequence, s.id"
         else:
-            order = "CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id"
+            order = ("s.updated_sequence DESC, s.id DESC" if arguments.get("order") == "updated_desc" else
+                     "CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id")
             if arguments.get("cursor"):
                 position = self._position(arguments["cursor"], "browse", binding)
-                if (not isinstance(position, list) or len(position) != 3 or type(position[0]) is not int
-                        or position[0] not in (0, 1) or not all(isinstance(x, str) for x in position[1:])):
-                    raise DomainError("validation_error", "Invalid browsing cursor position")
-                clause += " AND (CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id) > (?, ?, ?)"
-                params.extend(position)
+                if arguments.get("order") == "updated_desc":
+                    if type(position) is not int or position < 0:
+                        raise DomainError("validation_error", "Invalid browsing cursor position")
+                    browse_clause = " AND s.updated_sequence < ?"
+                    browse_params.append(position)
+                else:
+                    if (not isinstance(position, list) or len(position) != 3 or type(position[0]) is not int
+                            or position[0] not in (0, 1) or not all(isinstance(x, str) for x in position[1:])):
+                        raise DomainError("validation_error", "Invalid browsing cursor position")
+                    browse_clause = " AND (CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id) > (?, ?, ?)"
+                    browse_params.extend(position)
+        search_capped, search_cursor = False, None
+        source = "signoffs"
+        if searching:
+            search_binding = canonical_hash({"principal": context.principal_id, "project": context.project_id, "filters": filters})
+            window_clause, window_params = clause, list(params)
+            if arguments.get("search_cursor"):
+                before = self._position(arguments["search_cursor"], "search", search_binding)
+                if type(before) is not int or before < 0:
+                    raise DomainError("validation_error", "Invalid search cursor position")
+                window_clause += " AND s.updated_sequence < ?"
+                window_params.append(before)
+            window = f"SELECT s.* FROM signoffs s WHERE {window_clause} ORDER BY s.updated_sequence DESC LIMIT 2000"
+            boundary = uow.connection.execute(f"SELECT count(*), min(updated_sequence) FROM ({window})", window_params).fetchone()
+            search_capped = boundary[0] == 2000
+            if search_capped:
+                search_cursor = self._cursor("search", search_binding, boundary[1])
+            source = f"({window})"
+            clause, params = "1", list(window_params)
+            if "operation_name" in arguments:
+                clause += " AND s.operation_name = ?"
+                params.append(arguments["operation_name"])
+            if "target" in arguments:
+                clause += (" AND (EXISTS (SELECT 1 FROM json_each(s.expected_targets_json) t "
+                           "WHERE json_extract(t.value, '$.resource.resource_id')=?) OR EXISTS "
+                           "(SELECT 1 FROM json_tree(s.preview_json) f, json_tree(CASE WHEN f.type='object' THEN f.value ELSE '{}' END, '$.after') v "
+                           "WHERE f.type='object' AND json_extract(f.value, '$.path') IN "
+                           "('chat_id','conversation_id','recipient','recipient_id','target','target_id','to','cc','bcc') "
+                           "AND v.type='text' AND v.value=?))")
+                params.extend([arguments["target"]] * 2)
+            for word in arguments.get("query", "").split():
+                clause += " AND instr(lower(s.preview_json), lower(?)) > 0"
+                params.append(word)
+        clause += browse_clause
+        params.extend(browse_params)
         rows = [decode_row(row) for row in uow.connection.execute(
-            f"SELECT s.* FROM signoffs s WHERE {clause} ORDER BY {order} LIMIT ?", [*params, limit + 1])]
+            f"SELECT s.* FROM {source} s WHERE {clause} ORDER BY {order} LIMIT ?", [*params, limit + 1])]
         has_more = len(rows) > limit
         rows = rows[:limit]
         next_cursor = None
@@ -506,14 +557,15 @@ class SignoffService:
             updated_cursor = self._cursor("updated", binding, rows[-1]["updated_sequence"] if rows else position)
         elif rows and has_more:
             last = rows[-1]
-            next_cursor = self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
-                                                         last["created_at"], last["id"]])
+            next_cursor = self._cursor("browse", binding, last["updated_sequence"] if arguments.get("order") == "updated_desc" else
+                                       [0 if last["state"] == "pending" else 1, last["created_at"], last["id"]])
         items = [self._dto(row, uow, detail=False, ctx=context) for row in rows]
         sources = self._sources([item["id"] for item in items], uow)
         return {"review_scope": {"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"},
                 "review_project_id": context.project_id,
                 "items": [{**item, "sources": sources.get(item["id"], [])} for item in items],
-                "counts": counts, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more}
+                "counts": counts, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more,
+                **({"search_capped": search_capped, "search_cursor": search_cursor} if searching else {})}
 
     def recent_outcomes(self, context, uow, *, since, limit, until=None):
         """Newest decided proposals updated since a time (and before ``until``), with signoffs_list visibility."""

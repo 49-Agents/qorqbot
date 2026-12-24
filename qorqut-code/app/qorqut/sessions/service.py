@@ -83,7 +83,7 @@ DESCRIPTIONS = {
     'sessions_model_set': ('Change the model and/or effort of a session. model is a name of the model list (same client as the session); '
                            'a running session takes it at once, any other at its next start.'),
     'sessions_stop': 'Stop a session: its conversation is closed and the session ends.',
-    'sessions_list': 'List sessions: state active (default) or all.',
+    'sessions_list': 'List sessions by state (active or all), task_id or title or brief query; task_id defaults state to all.',
     'sessions_get': 'Read one session: its record, brief, folder and latest updates.',
     'sessions_type_save': 'Save an agent type (id, title, description, instructions, toolkits, client, model, effort). The owner approves it in Signoff.',
     'sessions_types_list': 'List the agent types a session can start from.',
@@ -169,7 +169,8 @@ class Sessions:
               ('session_id',), self.model_prepare, self.model_apply, external=self.model_external)
         write('sessions_stop', {**sid, 'reason': {'type': 'string', 'maxLength': 500}}, ('session_id',),
               self.stop_prepare, self.stop_apply, external=self.stop_external)
-        read('sessions_list', {'state': {'enum': ['active', 'all']}}, (), self.list_read)
+        read('sessions_list', {'state': {'enum': ['active', 'all']}, 'task_id': IDENTITY,
+                               'query': {'type': 'string', 'minLength': 1, 'maxLength': 200}}, (), self.list_read)
         read('sessions_get', sid, ('session_id',), self.get_read)
         write('sessions_type_save', {'type': {'type': 'object'}}, ('type',), self.type_prepare, self.type_apply, signoff=True)
         read('sessions_types_list', {}, (), self.types_read)
@@ -384,7 +385,8 @@ class Sessions:
     def start_apply(self, ctx, plan, uow):
         ctx = self.manager(ctx, uow)
         principal, profile, record = (plain(change.values) for change in plan.changes[:3])
-        return {'session': self.create(uow, principal, profile, record)}
+        session = self.create(uow, principal, profile, record)
+        return {'session': session, **({'run_id': session['id']} if record.get('run') else {})}
 
     def create(self, uow, principal, profile, record) -> dict:
         """Write what ``compose`` made: the principal, the agent, the session row (``queued``), the run of a workflow, the
@@ -550,8 +552,15 @@ class Sessions:
 
     def list_read(self, ctx, args, options, uow):
         ctx = self.manager(ctx, uow)
-        rows = store.listing(uow.connection, states=store.OPEN_STATES if args.get('state', 'active') == 'active' else None,
+        state = args.get('state', 'all' if args.get('task_id') else 'active')
+        rows = store.listing(uow.connection, states=store.OPEN_STATES if state == 'active' else None,
                              manager_id=ctx.principal_id)
+        if args.get('task_id'):
+            rows = [row for row in rows if args['task_id'] in store.decoded(row)['task_ids_json']]
+        if args.get('query'):
+            query = args['query'].casefold()
+            rows = [row for row in rows if query in row['title'].casefold()
+                    or query in (folder.read_brief(self.paths, row) or '').casefold()]
         return {'sessions': [self.view(row, uow.connection) for row in rows]}
 
     def get_read(self, ctx, args, options, uow):

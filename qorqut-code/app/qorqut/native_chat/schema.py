@@ -20,6 +20,8 @@ _SESSIONS_IMMUTABLE = frozenset({"id", "agent_id", "provider", "conversation_id"
                                  "process_started", "owner", "observed_at"})
 _INPUTS_IMMUTABLE = frozenset({"id", "agent_id", "session_id", "origin", "input_type", "source_key", "attempt", "request_hash",
                                "principal_id", "sensitive", "steer", "marker", "sequence", "created_at"})
+_HELD_INPUTS_IMMUTABLE = frozenset({"id", "agent_id", "principal_id", "compaction_id", "source_key", "request_hash",
+                                    "body", "sensitive", "metadata_json", "sequence", "created_at"})
 _CAPTURES_IMMUTABLE = frozenset({"agent_id", "provider", "conversation_id", "transcript_path", "created_at"})
 
 TABLE_SPECS = {
@@ -27,6 +29,7 @@ TABLE_SPECS = {
     "native_sessions": TableSpec(("id",), revision_column=None),
     "native_captures": TableSpec(("agent_id", "provider", "conversation_id"), revision_column=None),
     "native_inputs": TableSpec(("id",), revision_column=None),
+    "native_held_inputs": TableSpec(("id",), revision_column=None),
     "native_input_events": TableSpec(("id",), mutable=False, revision_column=None),
     "native_replies": TableSpec(("id",), mutable=False, revision_column=None),
     "native_reads": TableSpec(("agent_id", "principal_id"), revision_column=None),
@@ -36,6 +39,7 @@ TABLE_SPECS = {
 IMMUTABLE_FIELDS = {
     "native_sessions": _SESSIONS_IMMUTABLE,
     "native_inputs": _INPUTS_IMMUTABLE,
+    "native_held_inputs": _HELD_INPUTS_IMMUTABLE,
     "native_captures": _CAPTURES_IMMUTABLE,
 }
 
@@ -117,6 +121,46 @@ SCHEMA = (
     """CREATE UNIQUE INDEX native_inputs_marker ON native_inputs(marker) WHERE marker IS NOT NULL""",
     """CREATE INDEX native_inputs_queue ON native_inputs(agent_id, state, sequence)""",
     """CREATE INDEX native_inputs_session ON native_inputs(session_id, state)""",
+    """CREATE TABLE native_held_inputs (
+    id TEXT PRIMARY KEY,
+    agent_id TEXT NOT NULL REFERENCES principals(id),
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    compaction_id TEXT NOT NULL REFERENCES compactions(id),
+    source_key TEXT NOT NULL CHECK(length(source_key) BETWEEN 1 AND 200),
+    request_hash TEXT NOT NULL CHECK(length(request_hash) = 64),
+    body TEXT CHECK(body IS NULL OR length(body) <= 70000),
+    sensitive INTEGER NOT NULL DEFAULT 0 CHECK(sensitive IN (0,1)),
+    metadata_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(metadata_json)),
+    sequence INTEGER NOT NULL CHECK(sequence >= 1),
+    state TEXT NOT NULL CHECK(state IN ('held','released','undelivered')),
+    reason TEXT CHECK(reason IS NULL OR length(reason) <= 200),
+    input_id TEXT REFERENCES native_inputs(id),
+    created_at TEXT NOT NULL,
+    settled_at TEXT,
+    CHECK(sensitive = 0 OR body IS NULL),
+    CHECK((state = 'held' AND input_id IS NULL AND settled_at IS NULL AND reason IS NULL)
+       OR (state = 'released' AND input_id IS NOT NULL AND settled_at IS NOT NULL)
+       OR (state = 'undelivered' AND input_id IS NULL AND settled_at IS NOT NULL AND reason IS NOT NULL)),
+    UNIQUE(agent_id, source_key),
+    UNIQUE(agent_id, sequence)
+) STRICT""",
+    """CREATE INDEX native_held_inputs_queue ON native_held_inputs(agent_id, state, sequence)""",
+    """CREATE INDEX native_held_inputs_compaction ON native_held_inputs(compaction_id, state, sequence)""",
+    """CREATE TRIGGER native_held_inputs_guard BEFORE UPDATE ON native_held_inputs
+WHEN NEW.id IS NOT OLD.id OR NEW.agent_id IS NOT OLD.agent_id OR NEW.principal_id IS NOT OLD.principal_id
+  OR NEW.compaction_id IS NOT OLD.compaction_id OR NEW.source_key IS NOT OLD.source_key
+  OR NEW.request_hash IS NOT OLD.request_hash OR NEW.body IS NOT OLD.body OR NEW.sensitive IS NOT OLD.sensitive
+  OR NEW.metadata_json IS NOT OLD.metadata_json OR NEW.sequence IS NOT OLD.sequence OR NEW.created_at IS NOT OLD.created_at
+  OR (OLD.state IN ('released','undelivered') AND (NEW.state IS NOT OLD.state OR NEW.reason IS NOT OLD.reason
+      OR NEW.input_id IS NOT OLD.input_id OR NEW.settled_at IS NOT OLD.settled_at))
+  OR (OLD.state = 'held' AND NEW.state NOT IN ('held','released','undelivered'))
+BEGIN
+    SELECT RAISE(ABORT, 'A held native input keeps its identity and final state');
+END""",
+    """CREATE TRIGGER native_held_inputs_no_delete BEFORE DELETE ON native_held_inputs
+BEGIN
+    SELECT RAISE(ABORT, 'Held native inputs are never deleted');
+END""",
     """CREATE TABLE native_input_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     input_id TEXT NOT NULL REFERENCES native_inputs(id),

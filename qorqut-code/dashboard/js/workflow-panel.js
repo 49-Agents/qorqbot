@@ -1,20 +1,5 @@
-// Ordubashy's recorded focus as the top strip of the composer; expand to see other agents with a focus.
-// Only focus projections are read. The working dots always belong to the chat's native session.
+// The working dots always belong to the chat's native session.
 const WORKFLOW_PANEL_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
-// A workflow focus arrives labelled with its reference ("package/workflow-id"), which the owner never sees.
-// Its title is the agent's own words for the run, else the reference's last part in plain words ("get-set-up" -> "Get set up").
-function chatFocusPlainName(ref) {
-  const words = String(ref || '').split('/').pop().replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
-  return words ? words[0].toUpperCase() + words.slice(1) : '';
-}
-function chatFocusTitle(attention) {
-  const focus = attention?.focus;
-  if (focus?.type === 'workflow') {
-    const intent = typeof attention.intent === 'string' ? attention.intent.trim() : '';
-    return intent || chatFocusPlainName(focus.label) || 'Focused';
-  }
-  return focus?.label || attention?.task?.label || 'Focused';
-}
 
 function sessionStartTime(createdAt) {
   if (!createdAt) return '';

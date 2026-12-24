@@ -114,8 +114,24 @@ class OutcomeReceiptTests(Harness):
         self.assertIn("next_read", receipt)
         refused = self.call(REPORT, {**arguments, "idempotency_key": str(uuid4())}, self.worker)
         self.assertEqual(refused["error"]["code"], "revision_conflict")
+        self.assertEqual(refused["error"]["current_revision"], reported["revision"])
         self.assertNotIn("response_detail", refused)
         self.assertEqual(len(self.rows("SELECT * FROM task_outcome_evidence")), 1)
+
+    def test_report_validation_names_real_arguments(self):
+        task = self.task(None)
+        item = self.add(task, "payment")
+        args = dict(task_id=task["id"], outcome_id=item["id"], expected_outcome_revision=item["revision"],
+                    evidence_key="wrong", reference="Awaiting receipt", label="worker_reported",
+                    idempotency_key=str(uuid4()))
+        wrong = self.call(REPORT, args, self.worker)["error"]
+        self.assertEqual(wrong["code"], "validation_error")
+        self.assertIn("evidence_key", wrong["message"])
+        missing = self.call(REPORT, {**args, "evidence_key": item["evidence_key"],
+                                     "idempotency_key": str(uuid4())}, self.worker)["error"]
+        self.assertEqual(missing["code"], "validation_error")
+        self.assertIn("next_actor_id", missing["message"])
+        self.assertIn("next_check_at", missing["message"])
 
     def test_after_commit_projection_failure_returns_success_without_redoing_the_write(self):
         task = self.task(None)

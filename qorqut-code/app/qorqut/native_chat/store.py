@@ -304,6 +304,65 @@ def input_by_key(conn, agent_id: str, source_key: str):
     return dict(row) if row else None
 
 
+def held_request_hash(request) -> str:
+    """The held Chat identity ignores a conversation pin: it is the owner, key and exact text that may later be released."""
+    value = [request.input_type, request.source_key, request.text, request.principal_id]
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def held_input_by_key(conn, agent_id: str, source_key: str):
+    row = conn.execute("SELECT * FROM native_held_inputs WHERE agent_id=? AND source_key=?", (agent_id, source_key)).fetchone()
+    return dict(row) if row else None
+
+
+def insert_held_input(conn, compaction_id: str, request) -> dict:
+    """Keep one owner Chat request off every native conversation while its compaction row is waiting."""
+    identity, now = new_id(), utc_now()
+    sequence = conn.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM native_held_inputs WHERE agent_id=?",
+                            (request.agent_id,)).fetchone()[0]
+    body = None if request.sensitive else (request.body if request.body is not None else request.text)
+    metadata = _input_metadata(request)
+    conn.execute("INSERT INTO native_held_inputs(id,agent_id,principal_id,compaction_id,source_key,request_hash,body,sensitive,"
+                 "metadata_json,sequence,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,'held',?)",
+                 (identity, request.agent_id, request.principal_id, compaction_id, request.source_key, held_request_hash(request),
+                  body, 1 if request.sensitive else 0,
+                  json.dumps(metadata, separators=(",", ":"), sort_keys=True), sequence, now))
+    bump(conn, request.agent_id)
+    return dict(conn.execute("SELECT * FROM native_held_inputs WHERE id=?", (identity,)).fetchone())
+
+
+def settle_held_input(conn, held_id: str, state: str, reason: str | None = None, input_id: str | None = None) -> bool:
+    """Settle one held request once. ``released`` names the ordinary native input admitted for its fresh session."""
+    now = utc_now()
+    done = conn.execute("UPDATE native_held_inputs SET state=?,reason=?,input_id=?,settled_at=? "
+                        "WHERE id=? AND state='held'",
+                        (state, reason, input_id, now, held_id)).rowcount == 1
+    if done:
+        row = conn.execute("SELECT agent_id FROM native_held_inputs WHERE id=?", (held_id,)).fetchone()
+        bump(conn, row[0])
+    return done
+
+
+def held_inputs(conn, agent_id: str, limit: int = 30) -> list[dict]:
+    """The newest held or undelivered receipts, displayed in their original send order."""
+    return rows(conn.execute("SELECT * FROM (SELECT * FROM native_held_inputs WHERE agent_id=? "
+                             "AND state IN ('held','undelivered') ORDER BY sequence DESC LIMIT ?) ORDER BY sequence",
+                             (agent_id, limit)))
+
+
+def held_agents(conn) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT DISTINCT agent_id FROM native_held_inputs WHERE state='held'")}
+
+
+def held_input_view(row: dict) -> dict:
+    prefix = chat_source_key(row["principal_id"], "")
+    key = row["source_key"][len(prefix):] if row["source_key"].startswith(prefix) else None
+    return {"id": row["id"], "kind": "held", "sequence": row["sequence"], "origin": ORIGIN_OWNER,
+            "input_type": TYPE_CHAT, "state": row["state"], "reason": row["reason"], "body": row["body"],
+            "idempotency_key": key, "compaction_id": row["compaction_id"], "created_at": row["created_at"],
+            "settled_at": row["settled_at"]}
+
+
 def text_digest(text: str) -> str:
     """The identity of one typed text. It lets a native user turn be matched to the input that typed it after the input's
     own text is scrubbed. Surrounding whitespace is left out: a client may trim what it submits."""

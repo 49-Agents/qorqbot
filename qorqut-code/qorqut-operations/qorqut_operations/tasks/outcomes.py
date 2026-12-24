@@ -149,7 +149,7 @@ class OutcomeOperations:
         common = dict(scope_kinds=frozenset({'project', 'global'}), global_capability='read_global_context',
                       resolve_namespace=task_namespace, locate_scope=self.tasks.lookup, supports_signoff=False,
                       description='Track each required outcome independently. A worker report or job acceptance is not completion. '
-                                  'Use the stable outcome_key on retry. The agent that recorded an outcome settles it with '
+                                  'The agent that recorded an outcome settles it with '
                                   'tasks_outcome_report label="verified" once it has checked the result itself; confirm/waive/reopen '
                                   'requires the authenticated owner.')
         followup = {'next_actor_id': IDENTITY, 'next_check_at': WHEN}
@@ -167,15 +167,22 @@ class OutcomeOperations:
                       ('task_id', 'outcome_id', 'expected_outcome_revision', 'decision', 'reason')),
         }
         return tuple(OperationDescriptor(name, schema({'scope': {'enum': ['project', 'global']}, **fields}, required),
-                    **common, **({'owner_only': True, 'owner_session': True, 'exposure': frozenset({'dashboard', 'worker'})}
+                    **{**common, 'description': common['description'] + (
+                        ' Use outcome_key on retry.' if name == NAMES[0] else
+                        ' Copy outcome_id from id, expected_outcome_revision from revision, and evidence_key from the Task outcomes[].'
+                        ' For worker_reported or unverified, provide next_actor_id and next_check_at.' if name == NAMES[1] else '')},
+                    **({'owner_only': True, 'owner_session': True, 'exposure': frozenset({'dashboard', 'worker'})}
                                if name == 'tasks_outcome_decide' else {}),
                     prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
                     apply=self.apply, validate_targets=self.validate)
                      for name, (fields, required) in properties.items())
 
     def next_check(self, ctx, args, uow, builder):
-        if not args.get('next_actor_id') or not args.get('next_check_at'):
-            raise DomainError('validation_error', 'An unresolved outcome needs who acts next and a separate next verification time')
+        missing = [name for name in ('next_actor_id', 'next_check_at') if not args.get(name)]
+        if missing:
+            raise DomainError('validation_error', 'An unresolved outcome needs next_actor_id and next_check_at; '
+                              'missing: ' + ', '.join(missing) + '. Supply the responsible actor and check time; '
+                              'do not guess either.')
         self.tasks.assignee(ctx, args['next_actor_id'], uow, builder)
         return {'next_actor_id': args['next_actor_id'],
                 'next_check_at': normalize_snooze(args['next_check_at'], builder.at),
@@ -203,7 +210,7 @@ class OutcomeOperations:
                            state='open', **followup, created_by=ctx.principal_id, created_at=builder.at, updated_at=builder.at), project_id=None)
             return builder.build()
         outcome = item(uow, task['id'], args['outcome_id'])
-        require_revision(outcome, args['expected_outcome_revision'])
+        require_revision(outcome, args['expected_outcome_revision'], argument='expected_outcome_revision')
         if operation == NAMES[2]:
             owner(ctx, uow)
             decision = args['decision']
@@ -219,9 +226,12 @@ class OutcomeOperations:
             reference = args['reason']
         else:
             if outcome['state'] in SETTLED:
-                raise DomainError('revision_conflict', 'A report cannot reopen or overwrite a settled outcome')
+                raise DomainError('revision_conflict', 'A report cannot reopen or overwrite a settled outcome',
+                                  current_revision=outcome['revision'])
             if args['evidence_key'] != outcome['evidence_key']:
-                raise DomainError('validation_error', 'Evidence is for a different effect or artifact')
+                raise DomainError('validation_error', 'evidence_key does not match this outcome. Read this Task with '
+                                  'tasks_get and use the current evidence_key and evidence_requirement for that outcome; '
+                                  'only report evidence that actually satisfies the requirement.')
             label, reference = args['label'], args['reference']
             if label == 'verified':
                 if outcome['created_by'] != ctx.principal_id:

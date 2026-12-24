@@ -158,8 +158,10 @@ LEFT_OUT = (
          reason="Made again by the product.", what_to_do="Nothing.", owner="Search indexes and exports"),
     Part("runtime_state", (_RUNTIME + "locks", _RUNTIME + "staging", _RUNTIME + "managed-agents",
                            _RUNTIME + "instance-lifetime.lock", _RUNTIME + "history.lock",
+                           # Left over from retired workflow attention in existing installations.
+                           _RUNTIME + "attention-workflow-context.*",
                            _RUNTIME + ".history-init-*", _RUNTIME + "restore-incomplete.json*",
-                           _RUNTIME + "maintenance-gate.json", _RUNTIME + "attention-workflow-context.*",
+                           _RUNTIME + "maintenance-gate.json",
                            _RUNTIME + "restore-placed.json",
                            "config/agentic-copy-identity.json", "config/extension-install.json",
                            "config/extension-change.json", "config/.agentic-layer.pending",

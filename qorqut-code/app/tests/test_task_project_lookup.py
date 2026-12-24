@@ -1,7 +1,6 @@
 """A Task tool called over MCP with only a task_id finds the Task's project itself, and says so when it cannot."""
 import asyncio
 from dataclasses import replace
-import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
@@ -444,19 +443,18 @@ class TransportLookupTests(Harness):
         wrong = self.send('tasks_get', {'task_id': task['id'], 'project_id': self.beta})
         self.assertEqual(wrong['error']['details']['task']['project_id'], self.alpha)
 
-    def test_a_located_completion_gets_the_focus_transition_hint(self):
+    def test_a_located_completion_has_no_attention_transition_hint(self):
         task = self.create(self.alpha)
         instructions = NS(render=lambda key, **values: key)
         self.app.ordubashy_attention = Attention(NS(application=self.app, focus=NS(inbox=NS()), database=self.db,
             resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=lambda: instructions))))
-        with self.db.transaction() as uow:
-            uow.connection.execute('INSERT INTO agent_attention(agent_id, focus_json, updated_at) VALUES (?,?,?)',
-                (self.agent, json.dumps({'type': 'task', 'id': task['id'], 'project_id': self.alpha}), STAMP))
-        with patch('qorqut.agents.attention.enrolled_board', return_value=True):
-            # The id given alone and in upper case: the hint names the Task as found and stored.
+        with patch.object(self.app.ordubashy_attention, 'task_update_hint',
+                          wraps=self.app.ordubashy_attention.task_update_hint) as advisory:
+            # The id given alone and in upper case still names the stored Task; completion has no Todo focus hint.
             done = self.send('tasks_complete', {'task_id': task['id'].upper(), 'idempotency_key': str(uuid4())})
         self.assertEqual(done['status'], 'ok', done)
-        self.assertEqual(done.get('agent_hint'), 'attention-focus-transition', done)
+        advisory.assert_called_once()
+        self.assertNotIn('agent_hint', done)
 
     def test_include_follow_ups_continue_the_page(self):
         # 25 associated Actions, read 20 at a time: the advertised follow-up, the same call with the scope arguments the

@@ -33,6 +33,8 @@ EARLIER_KINDS = "action_kind IN ('workflow','message','script')"
 CURRENT_KINDS = "action_kind IN ('session','message','script')"
 BOTH_KINDS = "action_kind IN ('workflow','session','message','script')"
 TITLE_FALLBACK = 'Scheduled session'
+# Internal brief cards remain the owner's to answer or cancel, including during older schedule upgrades.
+CLOSED_ON_UPGRADE = REMOVED - {"brief_submit"}
 
 
 def _is_table(sql):
@@ -75,9 +77,9 @@ def _stored(connection):
 
 def _close_removed_cards(connection):
     """Close pending approvals that cannot be applied after the upgrade, preserving their proposal and history."""
-    placeholders = ','.join('?' for _ in REMOVED)
+    placeholders = ','.join('?' for _ in CLOSED_ON_UPGRADE)
     rows = connection.execute(f"SELECT id FROM signoffs WHERE state='pending' AND operation_name IN ({placeholders}) ORDER BY id",
-                              tuple(sorted(REMOVED))).fetchall()
+                              tuple(sorted(CLOSED_ON_UPGRADE))).fetchall()
     error = json.dumps({'code': 'tool_replaced', 'message': 'the tool was replaced; ask again', 'retryable': False})
     for (identity,) in rows:
         sequence = connection.execute("UPDATE change_sequences SET value=value+1 WHERE name='signoffs' RETURNING value").fetchone()[0]
