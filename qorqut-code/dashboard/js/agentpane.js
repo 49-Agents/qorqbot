@@ -152,7 +152,7 @@ function agentPaneViews(scope, roleId, base = [], browser = false, agentId = nul
   if (roleId === "learning-applier") leading.push("changes");
   if (browser || roleId === "ordubashy") leading.push("browser");
   if (roleId === "ordubashy") leading.push("desktop");
-  return [...new Set([...leading, ...base, ...personal.filter(view => ['calendar', 'context_graph', 'journal'].includes(view)), ...(roleId === "ordubashy" ? ["work", "explorer", "files", "expert_agents"] : []), ...(roleId === "ordubashy" ? ["scheduled"] : []), ...trailing])]
+  return [...new Set([...leading, ...base, ...personal.filter(view => ['calendar', 'context_graph', 'journal'].includes(view)), ...(roleId === "ordubashy" ? ["work", "explorer", "files", "expert_agents"] : []), ...(roleId === "ordubashy" ? ["oncall", "scheduled"] : []), ...trailing])]
     .filter(view => agentPaneViewAllowed(roleId, view));
 }
 // The header shows one Browser entry for Ordubashy's Browser and Desktop modes.
@@ -234,6 +234,7 @@ function agpadWorkspaceMount(p, view) {
   if (view === "work") { agentWorkMount(p); return; }
   if (view === "explorer") { agentExplorerMount(p); return; }
   if (view === "expert_agents") { expertAgentsMount(p); return; }
+  if (view === "oncall") { oncallMount(p); return; }
   if (view === "scheduled") { scheduledMount(p); return; }
   if (view === "timeline" && p.workspaceRole === "ordubashy") { agentTimelineMount(p); return; }
   if (view === "changes" && p.workspaceRole === "learning-applier") { overseerMount(p); return; }

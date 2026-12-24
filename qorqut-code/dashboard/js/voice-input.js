@@ -98,6 +98,7 @@ const voiceInput = (() => {
   function attach(options) {
     const {form, input} = options;
     const button = document.createElement('button');
+    // The call reads this class and `data-state="recording"`, and hears nothing meanwhile (js/oncall-call.js, `dictating`).
     button.type = 'button'; button.className = 'gchat-mic quiet'; button.hidden = true; button.innerHTML = ICON;
     form.insertBefore(button, options.before || null);
     // The waveform is its own grid item between the text field and the first button, in the grid only while it is shown.

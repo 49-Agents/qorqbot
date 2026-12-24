@@ -443,11 +443,13 @@ def wait_until_gone(state_dir, timeout: float = 30.0, sleep=time.sleep) -> bool:
     return not layout.lock_held(Path(state_dir) / layout.LOCK_FILE)
 
 
-def start_host(state_dir, spec: dict, *, launcher=None, timeout: float = START_TIMEOUT, sleep=time.sleep) -> VerifiedHost:
+def start_host(state_dir, spec: dict, *, launcher=None, timeout: float = START_TIMEOUT, grace: float = 2.0,
+               sleep=time.sleep) -> VerifiedHost:
     """Open a session: return the verified host already running for this agent, or launch one and wait until it is ``ready``.
 
     The caller holds the agent's lifecycle lock. Raises ``LaunchError``. A host that is still starting when ``timeout`` ends is
-    left alone (nothing is killed); repeating the call waits for the same start. ``launch.json`` never outlives a failure."""
+    left alone (nothing is killed); repeating the call waits for the same start. ``launch.json`` never outlives a failure.
+    ``grace`` is how long a launched host may take to show that it runs at all (to take its lock)."""
     try:
         state_dir = layout.private_directory(state_dir)
     except (OSError, ValueError):
@@ -485,7 +487,7 @@ def start_host(state_dir, spec: dict, *, launcher=None, timeout: float = START_T
                 elif current["state"] in ("failed", "closed"):
                     exit_record = current.get("exit") or {}
                     raise LaunchError(str(exit_record.get("reason") or "host_failed"), str(exit_record.get("detail") or ""))
-            if (not layout.lock_held(state_dir / layout.LOCK_FILE) and time.monotonic() - started > 2.0
+            if (not layout.lock_held(state_dir / layout.LOCK_FILE) and time.monotonic() - started > grace
                     and (current is None or current["state"] in layout.LIVE_STATES)):
                 raise LaunchError("host_did_not_start", "the host exited without reporting")
             if time.monotonic() >= deadline:

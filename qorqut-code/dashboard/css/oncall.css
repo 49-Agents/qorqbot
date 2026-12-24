@@ -1,0 +1,22 @@
+/* On-call (js/oncall.js). The pane is Ordubashy's chat: its classes and the shared chat view. Only what that chat does not
+   have is here: the place it takes in the agent pane, the call controls on the session line and the call bar. */
+.tasks .tbody.oncall-host { padding: 0; overflow: hidden; }
+.agent-workspace-app .agsplit.phone-compact .agpad .tbody.oncall-host { padding: 0; }
+.oncall { height: 100%; }
+.agent-workspace-app .oncall.global-agent-session > .chat.agentchat { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 0 23px 21px; }
+/* The pane is drawn at 90%; the chat in it reads at the size of Ordubashy's. */
+.agent-workspace-app .agsplit:not(.phone-compact) > .agpad .oncall { zoom: 1.111; }
+.agent-workspace-app .agsplit.phone-compact .oncall.global-agent-session > .chat.agentchat { padding: 0 10px 8px; }
+.gchat-session.oncall-line { align-items: center; }
+.oncall-line .oncall-mute { margin-left: auto; }
+/* The board sizes every icon inside it by its text; the composer's keep the size they have in Ordubashy's chat. */
+.tasks .oncall .gchat-mic svg, .tasks .oncall .gchat-model svg { width: 14px; height: 14px; }
+/* The microphone of the composer is off during a call: the call is already listening. */
+.oncall[data-call="here"] .gchat-mic { display: none; }
+.agent-workspace-app .agsplit.phone-compact .oncall .mchat-stop { min-height: 44px; min-width: 72px; }
+
+/* The call bar takes a strip of the window, so it covers no composer and no button. */
+.oncall-bar { position: fixed; top: 4px; left: 50%; transform: translateX(-50%); z-index: 250; display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 6px 0 14px; white-space: nowrap; border: 1px solid var(--line-2); border-radius: var(--r-full); background: var(--elevated); color: var(--fg); box-shadow: var(--shadow-float); font-size: 12.5px; }
+.oncall-bar-time { color: var(--fg-2); font-variant-numeric: tabular-nums; }
+body.oncall-calling .app { height: calc(100% - 44px); margin-top: 44px; }
+body.agent-workspace-app.oncall-calling .split.global-agents.agsplit.agent-nav-overlay-mode.phone-compact { height: calc(var(--phone-height, 100dvh) - 44px); }

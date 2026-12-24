@@ -326,11 +326,15 @@ class ProjectorState:
     # Claude: an empty final record ended the turn. A later record of the same message may still hold the reply, so the end
     # is only certain, and reported, at the next input. The value is the record's time, or "" without one.
     silent: str | None = None
+    # Claude: that record was not the last of its message after all if more of the message follows, so who started the turn
+    # is kept with the message's id until the next assistant record or input: {"id", "origin", "work"}.
+    ended: dict | None = None
 
     def dump(self) -> dict:
         return {"turn_open": self.turn_open, "turn_done": self.turn_done, "candidate": self.candidate, "origin": self.origin,
                 "work": self.work, "bound": self.bound, "handoff_seen": self.handoff_seen,
-                "handoff_hidden": self.handoff_hidden, "silent": self.silent, "provenance_version": PROVENANCE_VERSION}
+                "handoff_hidden": self.handoff_hidden, "silent": self.silent, "ended": self.ended,
+                "provenance_version": PROVENANCE_VERSION}
 
     def end_turn(self) -> tuple[str, bool]:
         """The origin and work of the turn that just ended, with both reset for the next one."""
@@ -338,16 +342,27 @@ class ProjectorState:
         self.origin, self.work = None, False
         return ended
 
+    def take_back(self, message: str | None) -> None:
+        """Claude writes one message as several records with the same id, the thinking first and already marked as the end of
+        the turn. When the message goes on, the turn it seemed to end is still open."""
+        if self.ended is not None and message == self.ended["id"]:
+            self.origin, self.work = self.ended["origin"], self.ended["work"]
+        self.ended = None
+
     @classmethod
     def load(cls, value: Any) -> "ProjectorState":
         if not isinstance(value, dict):
             return cls()
         candidate = value.get("candidate")
         origin = value.get("origin")
+        ended = value.get("ended")
+        if not (isinstance(ended, dict) and isinstance(ended.get("id"), str) and isinstance(ended.get("work"), bool)
+                and ended.get("origin") in {ORIGIN_USER, ORIGIN_NUDGE, ORIGIN_SYSTEM, None}):
+            ended = None
         return cls(bool(value.get("turn_open")), bool(value.get("turn_done")), candidate if isinstance(candidate, dict) else None,
                    origin if origin in {ORIGIN_USER, ORIGIN_NUDGE, ORIGIN_SYSTEM} else None, bool(value.get("work")),
                    bool(value.get("bound")), bool(value.get("handoff_seen")), bool(value.get("handoff_hidden")),
-                   value.get("silent") if isinstance(value.get("silent"), str) else None)
+                   value.get("silent") if isinstance(value.get("silent"), str) else None, ended)
 
 
 @dataclass
@@ -448,9 +463,13 @@ class Projector:
             return notice if notice.entries else result
         if message.get("model") == _SYNTHETIC_MODEL and text.strip() == _FILLER_TEXT:
             return Result(hidden=True)  # no state change: it is written between turns, before the message that resumes
+        reply = message.get("id") if isinstance(message.get("id"), str) and message.get("id") else None
+        self.state.take_back(reply)
         final = message.get("stop_reason") in COMPLETING_STOPS
         if not text.strip():
             if final:
+                if reply:
+                    self.state.ended = {"id": reply, "origin": self.state.origin, "work": self.state.work}
                 self.state.end_turn()  # the turn ended without a visible reply; the next one starts fresh
                 self.state.silent = _timestamp(value) or ""
             return Result()
@@ -463,7 +482,6 @@ class Projector:
             return Result(hidden=True)
         completion = None
         if final:
-            reply = message.get("id") if isinstance(message.get("id"), str) and message.get("id") else None
             key = (KIND_NATIVE, reply) if reply else identity
             origin, work = self.state.end_turn()
             self.state.silent = None
@@ -479,10 +497,11 @@ class Projector:
             if first:
                 self.state.handoff_seen = self.state.handoff_hidden = True
                 self.state.candidate = None
+            self.state.ended = None
             return Result(hidden=True, handoff_start=first)
         if _INTERRUPT_RECORD.fullmatch(text.strip()):
             self.state.end_turn()
-            self.state.silent = None
+            self.state.silent = self.state.ended = None
             return Result(hidden=True, silent_end=True, silent_at=_timestamp(value))
         if stripped.startswith("<command-name>"):
             command = _COMMAND_RECORD.match(stripped)
@@ -494,6 +513,7 @@ class Projector:
             ended = self.hide_handoff and self.state.handoff_hidden
             if ended:
                 self.state.handoff_hidden = False
+            self.state.ended = None
             return Result(entry=replace(_user_entry(identity[0], identity[1], typed, value, record.offset, record.length),
                                         command=True), handoff_end=ended)
         if stripped.startswith(_COMMAND_PREFIXES):
@@ -512,6 +532,7 @@ class Projector:
         if self.state.origin is None:
             # The first input of a turn names who started it; a later one (steering) does not change that.
             self.state.origin = ORIGIN_USER if system is None else ORIGIN_NUDGE if system == NUDGE_TYPE else ORIGIN_SYSTEM
+        self.state.ended = None
         silent, self.state.silent = self.state.silent, None
         return Result(entry=entry, handoff_end=ended, silent_end=silent is not None, silent_at=silent or None)
 

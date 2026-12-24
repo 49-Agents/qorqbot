@@ -40,6 +40,165 @@ GLOBAL_TABLE_ROUTES = frozenset({
     "crm_entries_list", "crm_entries_add", "crm_entries_update", "crm_entries_remove",
     "tables_thread_get", "tables_comment", "tables_follow"})
 
+# The other operations the root route serves as they are posted, at Global scope. The routes and On-call's ``run_operation``
+# read the same sets and apply the same scope rules (``root_scope``), so the two cannot drift.
+ROOT_OPERATION_ROUTES = frozenset({
+    "document_history_get", "files_link",
+    "management_coordinator_set", "management_list", "management_get", "management_resolve",
+    "dashboard_summary_get", "global_progress_get", "records_health", "records_reconcile",
+    "conversation_history_search", "conversation_history_get", "work_review_get",
+    # The note folders' own drift read, in the same owner-and-coordinator shape as records_health.
+    "documents_health",
+    "actions_record", "actions_list", "actions_get", "actions_correct", "actions_withdraw", "actions_config_get", "agent_context_get",
+    "costs_overview",
+    "calendar_calendars_list", "calendar_events_list", "calendar_event_get",
+    "calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond",
+    "focus_get", "focus_present", "focus_edit", "focus_move", "focus_set_archived", "focus_reply", "signoffs_comment", "signoffs_notes_list", "tasks_thread_get", "crm_activity_list", "crm_activity_record",
+    "attention_get", "attention_add", "attention_remove", "todo_get", "todo_add", "todo_remove", "workers_list",
+    "workspace_types", "workspace_get",
+    "owner_conversation_get", "owner_conversation_send", "owner_conversation_mark_read", "owner_conversations_list", "owner_conversation_related", "owner_conversation_peers",
+    "timeline_view",
+    # Project record reads and explicit links: the six project_* operations.
+    # project_id is the six operations' own argument. The root route names the Project with it and
+    # scope=global; on a project route it must be the URL's project, and the engine refuses any target
+    # differing from the selected project.
+    "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
+    "project_items_link", "project_items_unlink",
+    # Subprojects: the owner re-parents a Project from Global (no project route; the handler refuses one).
+    "project_move",
+    # Move to project: the source is the explicit source_project_id argument (null for Global), so the root
+    # route is allowed and the project route must agree with it. No scope selector is accepted.
+    "tasks_move_targets", "tasks_move_to_project_preview", "tasks_move_to_project",
+    "tables_move_to_project_preview", "tables_move_to_project",
+    "notes_move_to_project_preview", "notes_move_to_project",
+    # Parent-detail readers promised to the record pane: a script schedule's runs (``schedules_history`` with
+    # ``runs``) and a known job's own safe result. Root reads a job from Global and a routine's runs from Global or, with no scope stated, from
+    # the routine's own project; the project route reads its Project source. Both are normal
+    # reads through split_options, argument validation and policy, with no job browser or enumeration.
+    "jobs_get",
+    # Global work: the eight neutral relationship operations that take the project-or-Global namespace, and the
+    # Task follow and Action discussion/follow and shared-tag operations. Each is the normal application call; Tags and
+    # Actions declare no scope input, so a caller passes none.
+    "relationship_roles_list", "relationships_list", "relationships_get", "relationships_create",
+    "relationships_update", "relationships_remove", "context_items_list", "context_items_get",
+    "tasks_follow", "actions_thread_get", "actions_follow", "actions_comment", "tags_list", "tags_create",
+    "tasks_list", "tasks_get", "tasks_notes_list", "tasks_associated_records", "tasks_records_list", "agents_activity_list", "agent_work_update", "tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_config_get", "tasks_config_update", "assignees_list",
+    "project_create", "signoffs_input_create", "signoffs_input_cancel", "signoffs_source_link", "signoffs_source_unlink",
+    "context_home", "context_object", "context_expand", "context_find", "context_changes", "context_overview", "context_upload_map", "context_filings", "context_filing_costs", "context_instruct", "context_edit",
+    # Raw Global sources (scope=shared) and the exact-input and document commands of the source status UI: only these eight.
+    "context_list", "context_get", "context_search", "context_retry", "context_retract",
+    "context_queue_get", "context_queue_retry", "context_queue_discard",
+    # The record panel's Global note reader: the existing owner-only READ, which declares only ``document_id`` (the
+    # route supplies the scope). No note write and no scope input is added here.
+    "notes_get",
+    # The one note write the owner's backlog scripts run here: notes_register names its project itself
+    # through target_project_id, so the root route stays in Global scope (tools/notes_backlog/register.py).
+    "notes_register",
+    # The Learning Applier's workflows as the owner sees them: the runs (and queueing one now), the ranked
+    # clusters of observations, and the agentic layer delta proposals. Reads, and one queueing write; a
+    # proposal is approved or rejected through its Signoff, never here.
+    "experience_run_get", "experience_run_request", "experience_clusters_list", "experience_cluster_get",
+    "agentic_delta_proposals_list", "agentic_delta_proposal_get",
+    # Workflow runs as the owner sees and asks for them: the runs, the schedules, and the writes that ask for or
+    # cancel a run, work its steps (the owner is the lead) and keep a schedule. The agent's own tool
+    # (workflow_run_finish) is never here.
+    "workflow_run_request", "workflow_run_get", "workflow_runs_list", "workflow_run_cancel",
+    "workflow_step_done", "workflow_step_confirm", "workflow_step_skip", "workflow_run_supply",
+    "schedules_session_set", "schedules_message_set", "schedules_message_snooze", "schedules_message_dismiss", "schedules_run_now", "schedules_pause", "schedules_remove",
+    "schedules_list", "schedules_get", "schedules_history",
+    # Script schedules (routines) are read here, never written: the dashboard keeps their reads only.
+    "schedules_script_costs", "schedules_preview",
+    # The installed extensions: the owner's list, and switching one on or off for an agent.
+    "extensions_list", "extensions_switch"})
+# Private instruction review: the installation owner's alone.
+INSTRUCTION_REVIEW_ROUTES = frozenset({"owner_directive_capture", "owner_directives_list", "instruction_progress_get"})
+GLOBAL_MESSAGE_ROUTES = frozenset({"agents_message_send", "agents_messages_list", "agents_message_recipients"})
+
+
+def owner_context(runtime, principal_id, slug=None):
+    """The owner's dashboard context, in the project ``slug`` names or in Global, with that project's row."""
+    with runtime.database.read() as uow:
+        project = uow.connection.execute("SELECT * FROM projects WHERE slug=? AND archived_at IS NULL", (slug,)).fetchone() if slug else None
+        if slug and project is None:
+            raise DomainError("not_found", "Project is not available to this principal")
+        project_id = project["id"] if project else None
+        if project_id:
+            if not owner_may_act(uow.connection, principal_id, project_id):
+                raise DomainError("not_found", "Project is not available to this principal")
+        context = runtime.policy.context_for(principal_id, project_id=project_id,
+            review_project_id=project_id, uow=uow)
+    return context, decode_row(project)
+
+
+def own_project_fields(registry, operation):
+    """The ``domain_fields`` of an operation that takes ``project_id`` as its own argument: the body's value reaches
+    its handler and is not read as the scope option."""
+    try:
+        return ("project_id",) if own_project(registry.get(operation)) else ()
+    except DomainError:
+        # An operation that is not installed is refused by the application, with its own error.
+        return ()
+
+
+def record_located(registry, operation):
+    """Whether the operation names one existing record by its id and finds that record's project itself (``RecordLookup``):
+    the root route then states no scope for it, and the engine looks the record up within the caller's reach."""
+    try:
+        return isinstance(registry.get(operation).locate_scope, RecordLookup)
+    except DomainError:
+        return False
+
+
+def root_domain_fields(registry, operation):
+    """The ``domain_fields`` of one of ``ROOT_OPERATION_ROUTES``. ``workspace_get`` is the one owner cross-scope read that
+    names its target project as a domain field, not a scope selector. An operation that takes ``project_id`` as its own
+    argument keeps it too."""
+    return ("project_id",) if operation == "workspace_get" else own_project_fields(registry, operation)
+
+
+def root_scope(operation, args, options, *, located=False):
+    """The scope rules of the root owner route for one operation it serves: refuses what the route refuses and states in
+    ``args`` the scope the route states. ``located``: the operation finds its record's project itself (``record_located``),
+    which only the Table routes ask."""
+    if operation in ROOT_OPERATION_ROUTES:
+        if options.project_id is not None or options.review_project_id is not None:
+            raise DomainError("forbidden", "This endpoint requires Global scope")
+        # A routine's runs are located from the routine id when no scope is stated; a stated scope must be Global.
+        if (operation == "jobs_get" and args.get("scope") != "global") or (
+                operation == "schedules_history" and args.get("runs") and args.get("scope", "global") != "global"):
+            raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
+    elif operation in INSTRUCTION_REVIEW_ROUTES:
+        if options.project_id is not None or options.review_project_id is not None or args.get("scope", "global") != "global":
+            raise DomainError("forbidden", "Instruction review requires Global scope")
+        args["scope"] = "global"
+    elif operation in GLOBAL_MESSAGE_ROUTES:
+        if options.project_id is not None or args.get("scope", "global") != "global":
+            raise DomainError("forbidden", "Global message endpoint cannot select a project")
+        args["scope"] = "global"
+    elif operation in GLOBAL_TABLE_ROUTES:
+        if options.project_id is not None or args.get("scope", "global") != "global":
+            raise DomainError("forbidden", "Global tables cannot select a project")
+        # A Table named by its id states no scope here: the engine finds its project (Global when it is there).
+        if "scope" in args or not located:
+            args["scope"] = "global"
+    else:
+        raise DomainError("not_found", "Operation is not served at Global scope")
+
+
+def outcome_scope(args, options, scope):
+    """The scope rules of ``tasks_outcome_decide``, on the root (``global``) and the project (``project``) route."""
+    if options.project_id is not None or options.review_project_id is not None or args.get("scope", scope) != scope:
+        raise DomainError("forbidden", "The body cannot change the Task's dashboard scope")
+    args["scope"] = scope
+
+
+def project_scope(operation, args, options, context):
+    """The scope rules of the project route's operations, under the URL's selected project."""
+    if options.project_id is not None and options.project_id != context.project_id:
+        raise DomainError("forbidden", "The body cannot change the URL's selected project")
+    if (operation == "jobs_get" or (operation == "schedules_history" and args.get("runs"))) and args.get("scope") == "global":
+        raise DomainError("forbidden", "Global routines and jobs are read from the root route")
+
 
 class RouteCounters:
     """Process-lifetime (method, route-pattern) request counters for GET /api/root/perf.
@@ -279,34 +438,13 @@ class HTTPAPI:
         raise DomainError("operation_unavailable", "Agent terminals are not available on this installation")
 
     def own_project_fields(self, operation):
-        """The ``domain_fields`` of an operation that takes ``project_id`` as its own argument: the body's value reaches
-        its handler and is not read as the scope option."""
-        try:
-            return ("project_id",) if own_project(self.runtime.registry.get(operation)) else ()
-        except DomainError:
-            # An operation that is not installed is refused by the application, with its own error.
-            return ()
+        return own_project_fields(self.runtime.registry, operation)
 
     def record_located(self, operation):
-        """Whether the operation names one existing record by its id and finds that record's project itself (``RecordLookup``):
-        the root route then states no scope for it, and the engine looks the record up within the caller's reach."""
-        try:
-            return isinstance(self.runtime.registry.get(operation).locate_scope, RecordLookup)
-        except DomainError:
-            return False
+        return record_located(self.runtime.registry, operation)
 
     def context(self, actor, slug=None):
-        with self.runtime.database.read() as uow:
-            project = uow.connection.execute("SELECT * FROM projects WHERE slug=? AND archived_at IS NULL", (slug,)).fetchone() if slug else None
-            if slug and project is None:
-                raise DomainError("not_found", "Project is not available to this principal")
-            project_id = project["id"] if project else None
-            if project_id:
-                if not owner_may_act(uow.connection, actor.principal.id, project_id):
-                    raise DomainError("not_found", "Project is not available to this principal")
-            context = self.runtime.policy.context_for(actor.principal.id, project_id=project_id,
-                review_project_id=project_id, uow=uow)
-        return context, decode_row(project)
+        return owner_context(self.runtime, actor.principal.id, slug)
 
     def session_data(self, actor):
         with self.runtime.database.read() as uow:
@@ -892,6 +1030,8 @@ class HTTPAPI:
                 return await self.files_route(request, actor, parts[2:])
             if parts[:2] == ["root", "expert-agents"]:
                 return await self.expert_agents_route(request, parts[2:], request_id)
+            if parts[:2] == ["root", "oncall"] and (oncall := getattr(self.runtime, "oncall", None)) is not None:
+                return await oncall.route(request, parts[2:], request_id)
             if parts == ["root", "events"] and request.method == "GET":
                 if request.headers.get("sec-fetch-site") not in (None, "same-origin"):
                     raise DomainError("csrf_required", "The change feed stream must originate in this dashboard")
@@ -908,86 +1048,12 @@ class HTTPAPI:
                     raise DomainError("forbidden", "This endpoint requires Global scope")
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.domains.archive.restore(context, args, options))
                 return response(result)
-            if len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in {
-                    "document_history_get", "files_link",
-                    "management_coordinator_set", "management_list", "management_get", "management_resolve",
-                    "dashboard_summary_get", "global_progress_get", "records_health", "records_reconcile",
-                    "conversation_history_search", "conversation_history_get", "work_review_get",
-                    # The note folders' own drift read, in the same owner-and-coordinator shape as records_health.
-                    "documents_health",
-                    "actions_record", "actions_list", "actions_get", "actions_correct", "actions_withdraw", "actions_config_get", "agent_context_get",
-                    "costs_overview",
-                    "calendar_calendars_list", "calendar_events_list", "calendar_event_get",
-                    "calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond",
-                    "focus_get", "focus_present", "focus_edit", "focus_move", "focus_set_archived", "focus_reply", "signoffs_comment", "signoffs_notes_list", "tasks_thread_get", "crm_activity_list", "crm_activity_record",
-                    "attention_get", "attention_add", "attention_remove", "todo_get", "todo_add", "todo_remove", "workers_list",
-                    "workspace_types", "workspace_get",
-                    "owner_conversation_get", "owner_conversation_send", "owner_conversation_mark_read", "owner_conversations_list", "owner_conversation_related", "owner_conversation_peers",
-                    "timeline_view",
-                    # Project record reads and explicit links: the six project_* operations.
-                    # project_id is the six operations' own argument. The root route names the Project with it and
-                    # scope=global; on a project route it must be the URL's project, and the engine refuses any target
-                    # differing from the selected project.
-                    "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
-                    "project_items_link", "project_items_unlink",
-                    # Subprojects: the owner re-parents a Project from Global (no project route; the handler refuses one).
-                    "project_move",
-                    # Move to project: the source is the explicit source_project_id argument (null for Global), so the root
-                    # route is allowed and the project route must agree with it. No scope selector is accepted.
-                    "tasks_move_targets", "tasks_move_to_project_preview", "tasks_move_to_project",
-                    "tables_move_to_project_preview", "tables_move_to_project",
-                    "notes_move_to_project_preview", "notes_move_to_project",
-                    # Parent-detail readers promised to the record pane: a script schedule's runs (``schedules_history`` with
-                    # ``runs``) and a known job's own safe result. Root reads a job from Global and a routine's runs from Global or, with no scope stated, from
-                    # the routine's own project; the project route reads its Project source. Both are normal
-                    # reads through split_options, argument validation and policy, with no job browser or enumeration.
-                    "jobs_get",
-                    # Global work: the eight neutral relationship operations that take the project-or-Global namespace, and the
-                    # Task follow and Action discussion/follow and shared-tag operations. Each is the normal application call; Tags and
-                    # Actions declare no scope input, so a caller passes none.
-                    "relationship_roles_list", "relationships_list", "relationships_get", "relationships_create",
-                    "relationships_update", "relationships_remove", "context_items_list", "context_items_get",
-                    "tasks_follow", "actions_thread_get", "actions_follow", "actions_comment", "tags_list", "tags_create",
-                    "tasks_list", "tasks_get", "tasks_notes_list", "tasks_associated_records", "tasks_records_list", "agents_activity_list", "agent_work_update", "tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_config_get", "tasks_config_update", "assignees_list",
-                    "project_create", "signoffs_input_create", "signoffs_input_cancel", "signoffs_source_link", "signoffs_source_unlink",
-                    "context_home", "context_object", "context_expand", "context_find", "context_changes", "context_overview", "context_upload_map", "context_filings", "context_filing_costs", "context_instruct", "context_edit",
-                    # Raw Global sources (scope=shared) and the exact-input and document commands of the source status UI: only these eight.
-                    "context_list", "context_get", "context_search", "context_retry", "context_retract",
-                    "context_queue_get", "context_queue_retry", "context_queue_discard",
-                    # The record panel's Global note reader: the existing owner-only READ, which declares only ``document_id`` (the
-                    # route supplies the scope). No note write and no scope input is added here.
-                    "notes_get",
-                    # The one note write the owner's backlog scripts run here: notes_register names its project itself
-                    # through target_project_id, so the root route stays in Global scope (tools/notes_backlog/register.py).
-                    "notes_register",
-                    # The Learning Applier's workflows as the owner sees them: the runs (and queueing one now), the ranked
-                    # clusters of observations, and the agentic layer delta proposals. Reads, and one queueing write; a
-                    # proposal is approved or rejected through its Signoff, never here.
-                    "experience_run_get", "experience_run_request", "experience_clusters_list", "experience_cluster_get",
-                    "agentic_delta_proposals_list", "agentic_delta_proposal_get",
-                    # Workflow runs as the owner sees and asks for them: the runs, the schedules, and the writes that ask for or
-                    # cancel a run, work its steps (the owner is the lead) and keep a schedule. The agent's own tool
-                    # (workflow_run_finish) is never here.
-                    "workflow_run_request", "workflow_run_get", "workflow_runs_list", "workflow_run_cancel",
-                    "workflow_step_done", "workflow_step_confirm", "workflow_step_skip", "workflow_run_supply",
-                    "schedules_session_set", "schedules_message_set", "schedules_message_snooze", "schedules_message_dismiss", "schedules_run_now", "schedules_pause", "schedules_remove",
-                    "schedules_list", "schedules_get", "schedules_history",
-                    # Script schedules (routines) are read here, never written: the dashboard keeps their reads only.
-                    "schedules_script_costs", "schedules_preview",
-                    # The installed extensions: the owner's list, and switching one on or off for an agent.
-                    "extensions_list", "extensions_switch"} and request.method == "POST":
+            if (len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in ROOT_OPERATION_ROUTES
+                    and request.method == "POST"):
                 context, _ = self.context(actor)
-                # workspace_get is the one owner cross-scope read that names its
-                # target project as a domain field, not a scope selector. An
-                # operation that takes project_id as its own argument keeps it too.
-                domain_fields = ("project_id",) if parts[2] == "workspace_get" else self.own_project_fields(parts[2])
+                domain_fields = root_domain_fields(self.runtime.registry, parts[2])
                 args, options = split_options(await read_json(request), domain_fields=domain_fields)
-                if options.project_id is not None or options.review_project_id is not None:
-                    raise DomainError("forbidden", "This endpoint requires Global scope")
-                # A routine's runs are located from the routine id when no scope is stated; a stated scope must be Global.
-                if (parts[2] == "jobs_get" and args.get("scope") != "global") or (
-                        parts[2] == "schedules_history" and args.get("runs") and args.get("scope", "global") != "global"):
-                    raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
+                root_scope(parts[2], args, options)
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
             if request.method == "POST" and parts == ["root", "operations", "skill_rules_list"]:
@@ -999,13 +1065,11 @@ class HTTPAPI:
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, "skill_rules_list", args, options))
                 return response(result)
             if (request.method == "POST" and len(parts) == 3 and parts[:2] == ["root", "operations"]
-                    and parts[2] in {"owner_directive_capture", "owner_directives_list", "instruction_progress_get"}):
+                    and parts[2] in INSTRUCTION_REVIEW_ROUTES):
                 context = self.require_installation_owner(request, actor, headers="Private instruction review requires the dashboard",
                                                           others="Only the installation owner can review these changes")
                 args, options = split_options(await read_json(request, limit=8192))
-                if options.project_id is not None or options.review_project_id is not None or args.get("scope", "global") != "global":
-                    raise DomainError("forbidden", "Instruction review requires Global scope")
-                args["scope"] = "global"
+                root_scope(parts[2], args, options)
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result, statuses=self.statuses)
             if request.method == "POST" and (parts == ["root", "operations", "tasks_outcome_decide"] or
@@ -1018,29 +1082,21 @@ class HTTPAPI:
                 if scope == "project":
                     context, _ = self.context(actor, parts[1])
                 args, options = split_options(await read_json(request, limit=8192))
-                if options.project_id is not None or options.review_project_id is not None or args.get("scope", scope) != scope:
-                    raise DomainError("forbidden", "The body cannot change the Task's dashboard scope")
-                args["scope"] = scope
+                outcome_scope(args, options, scope)
                 result = await anyio.to_thread.run_sync(
                     lambda: self.runtime.application.invoke(context, "tasks_outcome_decide", args, options))
                 return response(result, statuses=self.statuses)
-            if len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in {
-                    "agents_message_send", "agents_messages_list", "agents_message_recipients"} and request.method == "POST":
+            if (len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in GLOBAL_MESSAGE_ROUTES
+                    and request.method == "POST"):
                 context, _ = self.context(actor)
                 args, options = split_options(await read_json(request))
-                if options.project_id is not None or args.get("scope", "global") != "global":
-                    raise DomainError("forbidden", "Global message endpoint cannot select a project")
-                args["scope"] = "global"
+                root_scope(parts[2], args, options)
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
             if len(parts) == 3 and parts[:2] == ["root", "operations"] and parts[2] in GLOBAL_TABLE_ROUTES and request.method == "POST":
                 context, _ = self.context(actor)
                 args, options = split_options(await read_json(request))
-                if options.project_id is not None or args.get("scope", "global") != "global":
-                    raise DomainError("forbidden", "Global tables cannot select a project")
-                # A Table named by its id states no scope here: the engine finds its project (Global when it is there).
-                if "scope" in args or not self.record_located(parts[2]):
-                    args["scope"] = "global"
+                root_scope(parts[2], args, options, located=self.record_located(parts[2]))
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
             if parts == ["me", "agents", "activity"] and request.method == "GET":
@@ -1143,10 +1199,7 @@ class HTTPAPI:
                     for guard in self.guards:
                         if guard.names(tail[1]):
                             options = guard.check(request, tail[1], args, options)
-                    if options.project_id is not None and options.project_id != context.project_id:
-                        raise DomainError("forbidden", "The body cannot change the URL's selected project")
-                    if (tail[1] == "jobs_get" or (tail[1] == "schedules_history" and args.get("runs"))) and args.get("scope") == "global":
-                        raise DomainError("forbidden", "Global routines and jobs are read from the root route")
+                    project_scope(tail[1], args, options, context)
                     result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, tail[1], args, options))
                     return response(result, statuses=self.statuses)
                 if tail[:1] == ["chat"]:

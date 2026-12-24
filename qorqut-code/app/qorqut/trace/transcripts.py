@@ -30,6 +30,7 @@ import sqlite3
 
 from qorqut.transcript_provenance import is_compaction
 from qorqut.native_chat.compaction import ended_within_cut_window
+from qorqut.oncall.actions import unmarked
 
 from . import store
 
@@ -907,7 +908,7 @@ class Parser:
             refs["entered_session_at"] = stamp
         if row_in:
             refs["native_input_id"] = row_in["id"]
-            refs["source_key"] = row_in["source_key"]
+            refs["source_key"] = unmarked(row_in["source_key"])
         elif cls in ("owner_chat", "owner_telegram", "nudge", "bootstrap_recovery"):
             self.stats["unjoined:" + cls] += 1
         base = {"at": at, "ts": arrival, "sub": sub, "target": self.me}

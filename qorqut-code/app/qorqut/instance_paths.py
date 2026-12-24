@@ -215,6 +215,11 @@ class InstancePaths:
         return self._checked(self._operations / ".runtime" / "expert-agents")
 
     @property
+    def oncall_runtime(self) -> Path:
+        """The On-call session's state: its client's host and work folder, the conversation and the log of its acts."""
+        return self._checked(self._operations / ".runtime" / "oncall")
+
+    @property
     def installed_extensions(self) -> Path:
         """The folder of downloaded extensions, one ``<id>/`` folder each; resolving the path creates nothing."""
         return self._checked(self._root / "extensions")
