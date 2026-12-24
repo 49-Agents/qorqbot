@@ -10,11 +10,13 @@ import threading
 from types import SimpleNamespace
 
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
+from qorqut_operations.contracts import DomainError, FieldChange, OperationResult, PreviewResource, StructuredPreview, plain
 from qorqut_operations.application.plans import IDENTITY, PlanBuilder, schema, timestamp
 from qorqut_operations.tasks import links as task_links
 from qorqut_operations.tasks.lookup import TaskLookup
+from qorqut_operations.tasks.outcomes import open_outcome_warnings
 from qorqut.agents.worker_access import is_worker
+from qorqut.composition import outbound_attempt_service as attempts
 from qorqut_system import private_files
 
 from . import invite
@@ -25,6 +27,8 @@ READS = ("calendar_calendars_list", "calendar_events_list", "calendar_event_get"
 WRITES = ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")
 # The direct tools the invite Signoff stands in for, by the change they make (``calendar_event_respond`` never counts).
 DELIVERS = {tool: action for action, tool in invite.TOOLS.items()}
+CHANNEL = "calendar"  # this surface's channel in the outbound attempt record
+DELETED_BEFORE = "An earlier identical event was created and later deleted."
 # What a change result with guests on it says about them, by what the provider declares. False: it certainly tells nobody.
 NOTE = ("This calendar connection only saves guests on the event. It sent them nothing: "
         "give them the details yourself, with the owner's approval.")
@@ -91,6 +95,28 @@ SCHEMAS = {
 }
 
 
+def refused(error):
+    """Whether this failure of a sent create says the provider made nothing: an HTTP 4xx, or a refusal by the adapter.
+    Anything else (no answer, HTTP 5xx, a failed read-back, an unexpected exception) leaves the result unknown."""
+    if not isinstance(error, DomainError) or getattr(error, "accepted", False):
+        return False
+    status = getattr(error, "status", None)
+    if status is not None:
+        return 400 <= status < 500
+    return error.code in ("validation_error", "idempotency_conflict")
+
+
+def deleted(result):
+    """Whether the event a create found or was answered with has been deleted since. A verification that finds one makes
+    a new event under this call's own key; a call whose request key already names it is refused (``deleted_refusal``)."""
+    return result.get("event", {}).get("status") == "cancelled"
+
+
+def deleted_refusal():
+    return DomainError("idempotency_conflict", "This create made an event that was later deleted. Use a new idempotency "
+                                               "key to create it again.")
+
+
 class CalendarOperations:
     def __init__(self, runtime, *, config=None, transport=None, providers=None, connections=None, sends_invitations=None):
         """``providers`` maps a connection ``provider`` name to its adapter class: the selected extensions' calendar
@@ -104,6 +130,8 @@ class CalendarOperations:
         self.connections = connections if connections is not None else {}
         self.sends_invitations = sends_invitations if sends_invitations is not None else {}
         self.outcomes = {}
+        self.unrecorded = {}  # approved creates whose attempt ``invite_failed`` writes if the application is rolled back
+        self.notes = {}  # warnings ``external`` found for the result ``apply`` returns
         self.lock = threading.Lock()
 
     def access(self, ctx, uow):
@@ -174,7 +202,7 @@ class CalendarOperations:
                          "invites nobody else belongs to the direct calendar tools. On create, task is the required Task "
                          "id: reading the event later shows its Task, so the Task's decisions and facts are at hand. On "
                          "edit, optional task replaces the linked Task alongside event changes."),
-            prepare=self.prepare_invite, apply=self.apply_invite,
+            prepare=self.prepare_invite, apply=self.apply_invite, apply_failed=self.invite_failed,
             validate_targets=self.validate_targets,
             replay_validator=lambda c, a, r, u: self.access(c, u)))
         return self
@@ -263,6 +291,21 @@ class CalendarOperations:
                 event["task"] = tasks[identity]
         return result
 
+    def close(self, ctx, args, operation, result, uow, *, warnings=()):
+        """Apply the event's Task link; a deleted or cancelled event also names what its Task still owes."""
+        closed = []
+        if operation == WRITES[2]:
+            row = uow.connection.execute(
+                "SELECT task_id FROM calendar_event_tasks WHERE connection_id=? AND calendar_id=? AND event_id=?",
+                (args["connection_id"], args["calendar_id"], args["event_id"])).fetchone()
+            if row:  # read before ``link`` deletes it
+                tasks = SimpleNamespace(application=self.runtime.application)
+                identity, places = TaskLookup(tasks).find(ctx, uow, row["task_id"])
+                closed = [(place["project_id"], identity) for place in places]
+        self.link(ctx, args, operation, result, uow)
+        return OperationResult.ok(
+            result, warnings=(*open_outcome_warnings(self.runtime.application, ctx, closed, uow), *warnings))
+
     def link(self, ctx, args, operation, result, uow):
         if operation == WRITES[2]:
             uow.connection.execute("DELETE FROM calendar_event_tasks WHERE connection_id=? AND calendar_id=? AND event_id=?",
@@ -339,6 +382,9 @@ class CalendarOperations:
         return builder.build()
 
     def external(self, ctx, plan):
+        if plan.operation_name == WRITES[0]:
+            self.outcomes[plan.payload_hash] = self.create_once(ctx, plan)
+            return
         with self.lock, self.provider(plan.arguments["connection_id"]) as provider:
             args = plain(plan.arguments)
             if plan.operation_name == WRITES[1] and "changes" not in args:
@@ -353,11 +399,92 @@ class CalendarOperations:
                 result = self.invitation_result(plan.operation_name, plan.arguments, result)
             self.outcomes[plan.payload_hash] = result
 
+    def create_once(self, ctx, plan):
+        """Create the event, verifying an earlier create of the same content whose result is unknown.
+
+        The attempt is recorded before the provider is asked and settled after it, each in a short unit of its own,
+        never under ``self.lock``: ``apply_invite`` takes that lock while it holds the writer."""
+        args = plain(plan.arguments)
+        mutation = {name: value for name, value in args.items() if name != "task"}
+        own = plan.preview["resources"][0]["resource_id"]
+        target, content = self.create_identity(mutation)
+        self.notes.pop(plan.payload_hash, None)
+        while True:
+            attempt_id, key = None, own
+            try:
+                with self.runtime.database.transaction() as uow:
+                    earlier = attempts.find_unsettled(uow.connection, CHANNEL, target, content)
+                    if earlier is None:
+                        task = self.task(ctx, args["task"], uow)
+                        identity = attempts.begin(uow.connection, channel=CHANNEL, target=target, operation=WRITES[0],
+                                                  request_key=key, content_hash=content, principal_id=ctx.principal_id,
+                                                  task_id=task["id"])
+                    elif attempts.running(earlier["id"]):
+                        raise self.outcome_unknown(earlier["id"])
+                    else:
+                        identity, key = earlier["id"], earlier["request_key"]
+                    attempts.hold(identity)  # before the commit, so no other call can see the row and not see it running
+                    attempt_id = identity
+                result, found = self.send_create(args["connection_id"], args["calendar_id"],
+                                                 {**mutation, "request_key": key}, attempt_id, verify=earlier is not None)
+            finally:
+                if attempt_id is not None:
+                    attempts.release(attempt_id)
+            if not deleted(result):
+                return self.invitation_result(WRITES[0], args, result)
+            if not found or key == own:
+                raise deleted_refusal()
+            # The earlier create landed and is settled; this call is now an ordinary new one.
+            self.notes[plan.payload_hash] = (DELETED_BEFORE,)
+
+    @staticmethod
+    def create_identity(args):
+        """The attempt record's ``(target, content_hash)`` of a create: the connection, calendar and every event field."""
+        return (json.dumps([args["connection_id"], args["calendar_id"]]),
+                hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest())
+
+    def send_create(self, connection_id, calendar_id, mutation, attempt_id, *, verify):
+        """The provider half of ``create_once``: with ``verify``, read the earlier create first and send only when the
+        provider says it made nothing. Leaves the attempt succeeded, failed or unknown. Returns the result and whether it
+        is the earlier event, found rather than made now."""
+        result, sending = None, False
+        try:
+            with self.lock, self.provider(connection_id) as provider:
+                if verify:
+                    try:
+                        result = {"event": provider.find_created(calendar_id, mutation["request_key"])}
+                    except DomainError as error:
+                        if error.code != "not_found":
+                            raise
+                if result is None:
+                    sending = True
+                    result = provider.mutate(WRITES[0], mutation)
+        except BaseException as error:
+            unread = verify and not sending
+            with self.runtime.database.transaction() as uow:
+                if unread or (sending and not refused(error)):
+                    attempts.mark_unknown(uow.connection, attempt_id)
+                else:
+                    attempts.settle(uow.connection, attempt_id, "failed")
+            if unread and isinstance(error, Exception):
+                raise self.outcome_unknown(attempt_id) from None
+            raise
+        with self.runtime.database.transaction() as uow:
+            attempts.settle(uow.connection, attempt_id, "succeeded", result.get("event", {}).get("id"))
+        return result, not sending
+
+    @staticmethod
+    def outcome_unknown(attempt_id):
+        return DomainError("outcome_unknown",
+                           f"An earlier create of this same event (outbound attempt {attempt_id}) has no known result and "
+                           "must be verified first. Nothing was sent. Try again once the calendar can be read.",
+                           retryable=True)
+
     def apply(self, ctx, plan, uow):
         self.access(ctx, uow)
         result = self.outcomes.pop(plan.payload_hash)
-        self.link(ctx, plan.arguments, plan.operation_name, result, uow)
-        return result
+        return self.close(ctx, plan.arguments, plan.operation_name, result, uow,
+                          warnings=self.notes.pop(plan.payload_hash, ()))
 
     def invitation_result(self, operation, args, result):
         """Add the provider's invitation behavior to a calendar change result when it applies."""
@@ -502,8 +629,77 @@ class CalendarOperations:
         key = next(resource["resource_id"] for resource in plan.preview["resources"]
                    if resource["resource_type"] == "calendar_request")
         operation, mutation = invite.mutation(args["action"], args)
-        with self.lock, self.provider(args["connection_id"]) as provider:
-            result = provider.mutate(operation, {**mutation, "request_key": key})
-            result = self.invitation_result(operation, args, result)
-            self.link(ctx, args, operation, result, uow)
-            return result
+        warnings = ()
+        if args["action"] == "create":
+            result, warnings = self.create_invited(ctx, plan, args, mutation, key, uow)
+        else:
+            with self.lock, self.provider(args["connection_id"]) as provider:
+                result = provider.mutate(operation, {**mutation, "request_key": key})
+        result = self.invitation_result(operation, args, result)
+        return self.close(ctx, args, operation, result, uow, warnings=warnings)
+
+    def create_invited(self, ctx, plan, args, mutation, key, uow):
+        """``create_once`` inside the applying transaction. A success is recorded in that transaction; what a rollback
+        would lose is kept in ``self.unrecorded`` for ``invite_failed``. Returns the result and its warnings."""
+        self.unrecorded.pop(plan.payload_hash, None)
+        target, content = self.create_identity({**mutation, "connection_id": args["connection_id"]})
+        own, warnings = key, ()
+        landed = None  # an earlier attempt whose event was since deleted: (id, event id), settled even on a rollback
+        while True:
+            earlier = attempts.find_unsettled(uow.connection, CHANNEL, target, content)
+            if earlier and attempts.running(earlier["id"]):
+                raise self.outcome_unknown(earlier["id"])
+            key = earlier["request_key"] if earlier else own
+            record = {"channel": CHANNEL, "target": target, "operation": WRITES[0], "request_key": key,
+                      "content_hash": content, "principal_id": ctx.principal_id,
+                      "task_id": self.task(ctx, args["task"], uow)["id"]}
+            attempt_id = earlier["id"] if earlier else attempts.begin(uow.connection, **record)
+            # A row this transaction began is gone after a rollback; an earlier one is still there.
+            kept = earlier["id"] if earlier else None
+            result, sending = None, False
+            try:
+                with self.lock, self.provider(args["connection_id"]) as provider:
+                    if earlier:
+                        try:
+                            result = {"event": provider.find_created(args["calendar_id"], key)}
+                        except DomainError as error:
+                            if error.code != "not_found":
+                                raise
+                    if result is None:
+                        sending = True
+                        result = provider.mutate(WRITES[0], {**mutation, "request_key": key})
+            except Exception as error:
+                unread = earlier is not None and not sending
+                if unread or sending:
+                    state = "failed" if sending and refused(error) else "unknown"
+                    self.unrecorded[plan.payload_hash] = (kept, record, state, None, landed)
+                if unread:
+                    raise self.outcome_unknown(kept) from None
+                raise
+            event_id = result.get("event", {}).get("id")
+            attempts.settle(uow.connection, attempt_id, "succeeded", event_id)
+            if deleted(result):
+                if sending or key == own:
+                    self.unrecorded[plan.payload_hash] = (kept, record, "succeeded", event_id, landed)
+                    raise deleted_refusal()
+                landed, warnings = (attempt_id, event_id), (DELETED_BEFORE,)
+                continue
+            # The event exists: if anything after this rolls the application back, the next identical create verifies it.
+            self.unrecorded[plan.payload_hash] = (kept, record, "unknown", None, landed)
+            return result, warnings
+
+    def invite_failed(self, ctx, plan, error, uow):
+        """Write the attempt of an approved create whose application was rolled back after the provider was asked.
+        True when it is left unknown: the event may exist."""
+        found = self.unrecorded.pop(plan.payload_hash, None)
+        if found is None:
+            return
+        attempt_id, record, state, event_id, landed = found
+        if landed:
+            attempts.settle(uow.connection, landed[0], "succeeded", landed[1])
+        attempt_id = attempt_id or attempts.begin(uow.connection, **record)
+        if state != "unknown":
+            attempts.settle(uow.connection, attempt_id, state, event_id)
+            return False
+        attempts.mark_unknown(uow.connection, attempt_id)
+        return True

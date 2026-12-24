@@ -22,7 +22,10 @@ composer reasons (unsent text, an unrecognized screen, a dialog) and their busy 
 turned-off rule do not.
 
 The emitted events are the only memory, so there is no new table and a repeated pass, a restart or two racing passes
-cannot tell him twice within a period. Nothing about the worker changes and its session is never touched here."""
+cannot tell him twice within a period. Nothing about the worker changes and its session is never touched here.
+
+An agent blocked on a context that stays too large (``docs/COMPACTION.md``, "Blocked") is told of once, by
+``context_blocked``, from the transaction that blocks it, and is not reported as unreachable while the block lasts."""
 
 from __future__ import annotations
 
@@ -31,11 +34,13 @@ from datetime import datetime, timedelta, timezone
 from qorqut_operations.application.plans import utc_clock
 from qorqut_operations.discussion.events import emit_event
 
+from qorqut.composition.compactions import block_of
 from qorqut.management.identity import configured_ordubashy
 from .worker_access import is_worker
 
 SOURCE_TYPE = "agent_profiles"
 EVENT_TYPE = "unreachable"
+CONTEXT_BLOCKED = "context_blocked"
 # How long a worker must have been unable to take input before Ordubashy is told, and how long until he is told again.
 BLOCKED_AFTER = timedelta(minutes=20)
 REPEAT_AFTER = timedelta(hours=6)
@@ -162,7 +167,7 @@ def reconcile(uow, *, now: datetime | None = None, terminal: bool = False) -> li
             "SELECT agent_id,name,revision FROM agent_profiles WHERE status='active' AND agent_id!=? ORDER BY name,agent_id",
             (coordinator,)).fetchall():
         agent_id = profile["agent_id"]
-        if not is_worker(uow.connection, agent_id):
+        if not is_worker(uow.connection, agent_id) or block_of(uow.connection, agent_id) is not None:
             continue
         found = blocked(uow.connection, agent_id, current, terminal=terminal)
         if found is None:
@@ -183,4 +188,16 @@ def reconcile(uow, *, now: datetime | None = None, terminal: bool = False) -> li
     return told
 
 
-__all__ = ["BLOCKED_AFTER", "EVENT_TYPE", "REPEAT_AFTER", "blocked", "reconcile", "summary"]
+def context_blocked(uow, agent_id: str) -> None:
+    """Tell Ordubashy, once, that this agent was just blocked. Ordubashy's own block is told in its Chat only."""
+    coordinator = configured_ordubashy(uow)
+    if coordinator is None or coordinator == agent_id:
+        return
+    profile = uow.connection.execute("SELECT name,revision FROM agent_profiles WHERE agent_id=?", (agent_id,)).fetchone()
+    emit_event(uow, project_id=None, source_type=SOURCE_TYPE, source_id=agent_id, source_revision=profile["revision"],
+               actor_id=None, event_type=CONTEXT_BLOCKED, required=[coordinator],
+               summary=f"{profile['name']} is stopped: its input is too large for its context. agent_terminal_start or "
+                       "agent_terminal_restart allows one fresh attempt.")
+
+
+__all__ = ["BLOCKED_AFTER", "CONTEXT_BLOCKED", "EVENT_TYPE", "REPEAT_AFTER", "blocked", "context_blocked", "reconcile", "summary"]

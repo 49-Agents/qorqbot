@@ -11,9 +11,10 @@ calling a handler directly.
 2. The reads the brief leans on answer for a Watcher whose only global capability is ``read_global_context``: the Trace
    overview and a Trace page over an hour, the open Tasks, the reminders, the waiting Signoffs and the agents' messages.
 3. The writes it must not make are refused: a message to another agent, creating a Task, raising a Signoff.
-4. One whole hourly run: the queue makes it due, the driver's own transition starts it, ``watcher_run_get`` describes it,
-   ``watcher_report_send`` writes the one body Ordubashy receives (the contract's note first, word for word), and a second
-   report for the same run is refused.
+4. One whole scheduled run: the queue makes it due, the driver starts it in a fresh conversation whose opening names the
+   run, its window and its reads, ``watcher_promises_list`` answers, ``watcher_report_send`` with no run id writes the one
+   body Ordubashy receives (the contract's note first, word for word) and a second report is refused. The idle conversation
+   is then closed, no handoff is ever asked of it, and a pending inbox event does not wake the Watcher.
 
 The installation is the one ``test_watcher_role`` builds: the real ``qorqut.bootstrap.initialize.seed_instance`` over an
 export of this checkout's last commit (``tools/export-unified.py``), composed by ``qorqut.service.runtime.build_runtime``
@@ -23,14 +24,27 @@ hand. Without a Git checkout the file is skipped.
 import subprocess
 import tempfile
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, new_id, plain
+from qorqut_operations.inbox_nudges import InboxNudges
 
-from qorqut.composition.policy import TRACE_READS, WATCHER_WORK
-from qorqut.watcher.runs import WatcherSource, moment, stamp
+from qorqut.composition.compactions import TABLE as COMPACTIONS
+from qorqut.composition.policy import TRACE_READS, WATCHER_HANDLER_REFUSED, WATCHER_WORK
+from qorqut.intake_contracts import WatcherOpening
+from qorqut.native_chat import store
+from qorqut.native_chat.compaction import ON, CompactionController
+from qorqut.native_chat.nudges import HostVisibility, NudgeBackend
+from qorqut.native_chat.opener import SessionOpener
+from qorqut.watcher.runs import Runs, moment
+from qorqut_operations.records import public_ids
+
+from test_experience import Opener
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 CONTRACT = REPOSITORY / "qorqut-code/docs/WATCHER.md"
@@ -171,6 +185,16 @@ class WatcherTogether(unittest.TestCase):
         # The Trace reads and its own two operations are all allowed to it.
         self.assertEqual(sorted((TRACE_READS | WATCHER_WORK) - allowed), [])
 
+    def test_the_openings_reads_hold_no_read_whose_handler_refuses_the_watcher(self):
+        # Every name on the list is an operation of this installation, so a misspelt one fails here.
+        self.assertEqual(sorted(WATCHER_HANDLER_REFUSED - set(self.watcher_decisions)), [])
+        with self.runtime.owned_preparation():
+            opening = self.runtime.watcher.runs.opening({
+                'id': new_id(), 'agent_id': self.watcher,
+                'window_start': '2026-12-13T00:00:00.000000Z', 'window_end': '2026-12-13T08:00:00.000000Z'})
+        self.assertIn('tasks_list', opening.reads)
+        self.assertEqual(sorted(WATCHER_HANDLER_REFUSED & set(opening.reads)), [])
+
     # ----- 2. the reads answer ---------------------------------------------------------------------------------------
 
     def test_the_reads_the_brief_needs_answer_for_the_watcher(self):
@@ -209,6 +233,78 @@ class WatcherTogether(unittest.TestCase):
 
     # ----- 4. one whole run ------------------------------------------------------------------------------------------
 
+    def host(self):
+        """The Watcher's managed host and session opener, and the native Chat that holds them: the test sets what the
+        host reports (``usage``, the phase) and sees what it was asked (``sent``, ``closed``)."""
+        opener = Opener()
+        opener.sent, opener.closed, opener.usage = [], [], {}
+
+        def handle(agent_id):
+            if agent_id != self.watcher or opener.conversation is None:
+                return None
+            status = {"status": "ok", "state": "ready", "phase": opener.phase, "session_id": opener.conversation,
+                      "usage": dict(opener.usage)}
+            return NS(client=NS(status=lambda: status, send=lambda *sent: opener.sent.append(sent)))
+
+        def close(agent_id, mode):
+            opener.closed.append((agent_id, mode))
+            opener.conversation = None
+
+        opener.handle, opener.close = handle, close
+        opener.running_hosts = lambda: [{"agent_id": self.watcher}] if opener.conversation else []
+        opener.owner_on_the_way = SessionOpener(
+            self.runtime, managed_of=lambda: opener, probe=None, registry=None, locks=None, wake=None, adopt=None,
+            limits=lambda: (45.0, 0.0, 600.0)).owner_on_the_way
+        return opener, NS(opener=opener, managed=opener)
+
+    def assert_no_handoff_is_asked(self, opener, chat):
+        """One pass of the compaction controller over the Watcher's conversation, full to the limit."""
+        opener.usage.update(tokens=410_000, window=1_000_000)
+        with patch.object(self.runtime, "native_chat", chat), self.runtime.owned_preparation():
+            CompactionController(self.runtime, mode=ON).step()
+        opener.usage.clear()
+        with self.database.read() as uow:
+            rows = uow.connection.execute(f"SELECT count(*) FROM {COMPACTIONS} WHERE agent_id=?",
+                                          (self.watcher,)).fetchone()[0]
+        self.assertEqual((rows, opener.sent), (0, []))
+
+    def nudge_pass(self, chat):
+        """One pass of the inbox nudge backend over the Watcher and Ordubashy. Returns the agents it woke."""
+        woken = []
+        opener = NS(offered=lambda agent: True, wake=lambda profile, source: woken.append(profile["agent_id"]) or "waking")
+        nudges = NudgeBackend(self.runtime,
+                              InboxNudges(self.database, HostVisibility(self.runtime.application.inbox)),
+                              None, None, None, lambda agent: nullcontext(), opener=opener)
+        observed = store.observed_agents
+
+        def both(conn, paths):
+            return [profile for profile in observed(conn, None)
+                    if profile["agent_id"] in (self.watcher, self.ordubashy)]
+
+        # Ownership is taken first: it uses the writer admission the pass below stands in for.
+        with self.runtime.owned_preparation(), \
+                patch.object(self.runtime, "require_authority", lambda: None), \
+                patch.object(self.runtime, "native_chat", chat), \
+                patch.object(self.runtime, "attention_runtime", None), \
+                patch.object(self.runtime.application, "writer_admission", NS(writer=nullcontext)), \
+                patch.object(store, "observed_agents", both):
+            nudges.run_once()
+        return woken
+
+    def pending_event_for_the_watcher(self):
+        """An inbox event that waits for the Watcher: nothing can send one now, so it is written as one from before."""
+        message, now = new_id(), datetime.now(timezone.utc).isoformat()
+        with self.database.transaction() as uow:
+            event = uow.connection.execute(
+                "INSERT INTO inbox_events(project_id,source_type,source_id,actor_id,event_type,summary,created_at) "
+                "VALUES(NULL,'agent_messages',?,?,'direct_message','From before',?)",
+                (message, self.ordubashy, now)).lastrowid
+            uow.connection.execute(
+                "INSERT INTO agent_messages(id,event_id,project_id,sender_id,recipient_id,reply_to,thread_id,body,"
+                "created_at,current_sender_id,current_recipient_id) VALUES(?,?,NULL,?,?,NULL,?,'From before',?,?,?)",
+                (message, event, self.ordubashy, self.watcher, message, now, self.ordubashy, self.watcher))
+            uow.connection.execute("INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)", (self.watcher, event))
+
     def test_a_whole_run_ends_with_one_report_in_ordubashys_inbox(self):
         self.assertTrue(self.note.startswith("From the watcher. Do not trust everything it says:"),
                         "the note was not read from the contract")
@@ -219,17 +315,46 @@ class WatcherTogether(unittest.TestCase):
         # The slot the schedule made due, and the window it reads: the 8 hours before the slot.
         self.assertEqual((waiting["state"], waiting["agent_id"]), ("queued", None))
         self.assertEqual(moment(waiting["window_end"]) - moment(waiting["window_start"]), timedelta(hours=8))
+        window = {"start": waiting["window_start"], "end": waiting["window_end"]}
 
-        # The driver's own transition for a waiting run (the conversation it opens is the driver's step, not needed here).
-        started = stamp(datetime.now(timezone.utc))
-        with self.database.transaction() as uow:
-            running = WatcherSource(self.runtime.watcher.runs).mark_running(
-                uow, uow.repository("watcher_runs").get(queued), self.watcher, started)
-        self.assertEqual((running["state"], running["agent_id"], running["attempts"]), ("running", self.watcher, 1))
+        # The driver starts it in a fresh conversation, and records that conversation on its next pass.
+        opener, chat = self.host()
+        tick = [0.0]
+        driver = Runs(self.runtime, monotonic=lambda: tick[0], spawn=lambda target, *args: target(*args))
+
+        def look():
+            tick[0] += 200
+            with patch.object(self.runtime, "native_chat", chat), self.runtime.owned_preparation():
+                driver.step()
+
+        look()
+        look()
+        with self.database.read() as uow:
+            running = dict(uow.repository("watcher_runs").get(queued))
+        self.assertEqual((running["state"], running["agent_id"], running["attempts"], running["conversation_id"]),
+                         ("running", self.watcher, 1, "conversation-1"))
+
+        # The kickoff's opening names the run by its public id, and its reads are what the live policy allows the Watcher.
+        text = opener.opened[0]["text"]
+        line, = [line for line in text.splitlines() if line.startswith('{"run_id"')]
+        opening = WatcherOpening.model_validate_json(line)
+        with self.database.read() as uow:
+            self.assertEqual(opening.run_id, public_ids.registered(uow.connection, queued))
+        self.assertEqual({"start": opening.window.start, "end": opening.window.end}, window)
+        self.assertEqual(set(opening.reads),
+                         {name for name, (mode, _) in self.watcher_decisions.items()
+                          if mode == "allow" and self.registry.metadata(name).effect_kind == "read"
+                          and "mcp" in self.registry.metadata(name).exposure})
+        self.assertLessEqual(TRACE_READS | {"tasks_list", "watcher_promises_list"}, set(opening.reads))
+        self.assertEqual(opening.ordubashy.name, "Ordubashy")
+
+        promises = self.ok("watcher_promises_list", {"scope": "global"})
+        self.assertEqual((promises["window"], promises["items"], promises["more"]), (window, [], False))
+        self.assert_no_handoff_is_asked(opener, chat)
 
         shown = self.ok("watcher_run_get", {"scope": "global", "run_id": queued})
         self.assertEqual((shown["run_id"], shown["state"]), (queued, "running"))
-        self.assertEqual(shown["period"], {"start": waiting["window_start"], "end": waiting["window_end"]})
+        self.assertEqual(shown["period"], window)
         self.assertEqual(shown["ordubashy"], {"agent_id": self.ordubashy, "name": "Ordubashy"})
         self.assertNotIn("raised_before", shown)
 
@@ -237,11 +362,12 @@ class WatcherTogether(unittest.TestCase):
                   "evidence": 'owner: "Send the invoice."'},
                  {"kind": "stalled_work", "text": "A Task has had no step for a day.",
                   "evidence": 'task:abc "Renew the domain."'}]
-        report = {"scope": "global", "run_id": queued, "items": items, "summary": "One watch."}
+        report = {"scope": "global", "items": items, "summary": "One watch."}
         reported = self.invoke("watcher_report_send", report, write=True)
         self.assertEqual(reported.status, "ok", plain(reported.error) if reported.error else "")
         sent = plain(reported.data)
-        self.assertEqual((sent["items"], sent["run"]["state"]), (2, "done"))
+        self.assertEqual(([item["kind"] for item in sent["saved"]], sent["run_state"]),
+                         (["unrecorded_ask", "stalled_work"], "done"))
         again = self.invoke("watcher_report_send", report, write=True)
         self.assertEqual(again.status, "error")
         self.assertEqual(plain(again.error)["code"], "invalid_transition")
@@ -260,11 +386,21 @@ class WatcherTogether(unittest.TestCase):
         self.assertEqual([(row["agent_id"], row["event_id"], row["acknowledged_at"]) for row in deliveries],
                          [(self.ordubashy, message["event_id"], None)])
         self.assertEqual((event["source_type"], event["source_id"], event["actor_id"]),
-                         ("agent_messages", sent["message_id"], self.watcher))
+                         ("agent_messages", message["id"], self.watcher))
         # The run is finished, with what was reported on it.
         self.assertEqual(done["state"], "done")
         self.assertEqual(done["result_json"], {"summary": "One watch.", "item_count": 2,
-                                               "message_id": sent["message_id"], "body": message["body"]})
+                                               "message_id": message["id"], "body": message["body"]})
+
+        # The finished run's idle conversation is closed with nothing opened after it, and no handoff is asked of it.
+        self.assert_no_handoff_is_asked(opener, chat)
+        look()
+        look()
+        self.assertEqual((opener.closed, len(opener.opened)), ([(self.watcher, "graceful")], 1))
+
+        # An event that waits for the Watcher does not wake it; the report wakes Ordubashy in the same pass.
+        self.pending_event_for_the_watcher()
+        self.assertEqual(self.nudge_pass(chat), [self.ordubashy])
 
 
 if __name__ == "__main__":

@@ -13,8 +13,10 @@ from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_hash, plain
 from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.storage.specs import TableSpec
+from .dependencies import REOPENED
 from .lookup import LOCATED
 from .prefix import SIGNOFF_ID, complete_signoff_id
+from .task_links import linked_task
 
 NAME = 'signoffs_submission_track'
 TABLES = {'signoff_submission_tasks': TableSpec(('followup_key',), mutable=False, revision_column=None)}
@@ -58,7 +60,9 @@ class SubmissionTaskFollowups:
             description='Atomically track one persisted owner-input clause on a real Task with an open acceptance item. '
                         'Retry reuses its stable binding, including settled work. Only the current addressed Ordubashy '
                         'may call this. This never approves an action, dispatches a worker or calls a provider. '
-                        'Omit task_id to create a Task; otherwise name an existing open Task in this same scope. ' + LOCATED,
+                        'Omit task_id to create a Task in this scope; otherwise name an existing open Task in this scope. '
+                        'A Global input may also name a project Task where Ordubashy is authorized, and a project input '
+                        'a Global Task. ' + LOCATED,
             prepare=self.prepare, apply=self.apply, replay_validator=self.validate_replay)
 
     def context(self, ctx, args, uow):
@@ -114,16 +118,7 @@ class SubmissionTaskFollowups:
         self.context(ctx, args, uow)
         link = self.binding(uow, args['submission_id'], args['clause_id'])
         if link:
-            self.read_task(ctx, link['task_id'], uow)
-
-    def read_task(self, ctx, identity, uow):
-        app = self.service.app
-        descriptor = app.registry.get('tasks_get')
-        args = {'task_id': identity, 'scope': 'project' if ctx.project_id else 'global'}
-        decision = app.authorize(ctx, descriptor, (), uow, namespace=app.namespace(ctx, descriptor, args))
-        if decision.mode != 'allow':
-            raise DomainError('policy_denied', 'Task read is not authorized')
-        return descriptor.read(ctx, args, InvocationOptions(), uow)['task']
+            linked_task(self.service.app, ctx, link['task_id'], uow).read(uow)
 
     def local_effect(self, ctx, name, args, uow):
         """Compose only installed Task record operations under their actual policy.
@@ -131,7 +126,7 @@ class SubmissionTaskFollowups:
         Use the ordinary prepared-application boundary inside this transaction,
         never invoke a second transaction or impersonate the source's owner.
         """
-        if name not in ('tasks_create', 'tasks_outcome_add'):
+        if name not in ('tasks_create', 'tasks_outcome_add', 'tasks_outcome_report'):
             raise DomainError('forbidden', 'Intake may only create local Task records')
         app = self.service.app
         descriptor = app.registry.get(name)
@@ -151,60 +146,91 @@ class SubmissionTaskFollowups:
                        initiated_by_principal_id=ctx.initiated_by_principal_id)
         return plain(app.apply_prepared(ctx, plan, uow).data)
 
+    @staticmethod
+    def source(submission, clause):
+        """The owner input and clause an outcome came from (its ``source_ref``)."""
+        return f"signoff-submission:{submission['id']}#clause:{clause['id']}"
+
+    def task(self, ctx, source, clause, uow, *, task_id=None, fields=None):
+        """``(link, Task view)`` of the open Task ``task_id``, or of a new one with these ``fields``. ``source`` names the
+        owner input and its clause; the owner's own text is never copied."""
+        if task_id:
+            target = linked_task(self.service.app, ctx, task_id, uow)
+            task = target.read(uow)
+            # A pending Signoff masks the stored state in the projected view; use
+            # the underlying work status when the view exposes it.
+            work_status = task.get('work_status', task['status'])
+            if work_status in ('done', 'cancelled') or task.get('archived'):
+                raise DomainError('invalid_transition', 'New intake cannot silently reopen settled work')
+            return target, task
+        overview = (f"Owner input: {source}\n\nRecorded interpretation: {clause['text']}\n\n"
+                    'This source records the request, not execution approval. Check the full input before acting.')
+        if fields.get('overview'):
+            overview = f"{fields['overview']}\n\n{overview}"
+        task = self.local_effect(ctx, 'tasks_create', {'scope': 'project' if ctx.project_id else 'global',
+                                                       **fields, 'overview': overview}, uow)['task']
+        return linked_task(self.service.app, ctx, task['id'], uow), task
+
+    def outcome(self, target, source, fields, uow, *, blocker=None):
+        """The stored outcome of this source on the linked Task, blocked when ``blocker`` says why."""
+        named = {'scope': target.scope, 'task_id': target.task_id}
+        def stored():
+            return uow.connection.execute('SELECT id,revision FROM task_outcomes WHERE task_id=? AND outcome_key=?',
+                                          (target.task_id, fields['outcome_key'])).fetchone()
+        try:
+            self.local_effect(target.ctx, 'tasks_outcome_add', {**named, **fields, 'source_ref': source}, uow)
+            outcome = stored()
+            if outcome is None:
+                raise DomainError('invalid_result', 'Task adapter did not persist the required outcome')
+            if blocker:
+                self.local_effect(target.ctx, 'tasks_outcome_report', {**named, 'outcome_id': outcome['id'],
+                    'expected_outcome_revision': outcome['revision'], 'evidence_key': fields['evidence_key'],
+                    'reference': source, 'label': 'unverified', 'blocker': blocker,
+                    'next_actor_id': fields['next_actor_id'], 'next_check_at': fields['next_check_at']}, uow)
+        except DomainError as error:
+            raise target.refusal(error) from error
+        return dict(outcome)
+
+    def bind(self, ctx, submission, clause, task_id, outcome_id, definition, uow):
+        """Tie a tracked clause to its Task and outcome, with its disposition."""
+        uow.connection.execute('INSERT INTO signoff_submission_tasks VALUES(?,?,?,?,?,?,?,?,?)',
+            (clause['followup_key'] + ':task', submission['id'], clause['id'], 'task', definition, task_id, outcome_id,
+             ctx.principal_id, self.service.clock()))
+        self.service.submissions.record_disposition(submission['id'], {'clause_id': clause['id'], 'kind': 'tracked',
+            'ref': {'type': 'task', 'id': task_id}}, uow)
+
     def apply(self, ctx, plan, uow):
         uow.require_write()
         args = plain(plan.arguments)
         ctx, submission, clause, existing = self.check(ctx, args, uow)
         if existing:
-            return {'followup': existing, 'task': self.read_task(ctx, existing['task_id'], uow),
+            return {'followup': existing, 'task': linked_task(self.service.app, ctx, existing['task_id'], uow).read(uow),
                     'submission': self.service.submissions.view({'id': submission['signoff_id']}, uow, submission['id'])}
-        scope = {'scope': 'project' if ctx.project_id else 'global'}
-        source = f"signoff-submission:{submission['id']}#clause:{clause['id']}"
-        if args.get('task_id'):
-            task = self.read_task(ctx, args['task_id'], uow)
-            if task['status'] in ('done', 'cancelled') or task.get('archived'):
-                raise DomainError('invalid_transition', 'New intake cannot silently reopen settled work')
-        else:
-            task = self.local_effect(ctx, 'tasks_create', {**scope, 'title': args['title'],
-                'overview': f"Owner input: {source}\n\nRecorded interpretation: {clause['text']}\n\n"
-                            'This source records the request, not execution approval. Check the full submission before acting.',
-                **({'due': args['due']} if args.get('due') else {})}, uow)['task']
-        self.local_effect(ctx, 'tasks_outcome_add', {**scope, 'task_id': task['id'],
-            'outcome_key': clause['id'], 'description': args['title'], 'source_ref': source,
+        source = self.source(submission, clause)
+        target, task = self.task(ctx, source, clause, uow, task_id=args.get('task_id'), fields={'title': args['title'],
+            **({'due': args['due']} if args.get('due') else {})})
+        outcome = self.outcome(target, source, {
+            'outcome_key': clause['id'], 'description': args['title'],
             'evidence_key': args['evidence_key'], 'evidence_requirement': args['evidence_requirement'],
             'next_actor_id': ctx.principal_id, 'next_check_at': args['next_check_at'],
             **({'due': args['due']} if args.get('due') else {})}, uow)
-        outcome = uow.connection.execute('SELECT id FROM task_outcomes WHERE task_id=? AND outcome_key=?',
-                                         (task['id'], clause['id'])).fetchone()
-        if outcome is None:
-            raise DomainError('invalid_result', 'Task adapter did not persist the required outcome')
-        key = clause['followup_key'] + ':task'
-        uow.connection.execute('INSERT INTO signoff_submission_tasks VALUES(?,?,?,?,?,?,?,?,?)',
-            (key, submission['id'], clause['id'], 'task', self.definition(args), task['id'], outcome['id'],
-             ctx.principal_id, self.service.clock()))
-        dispositions = list(submission['processing']['dispositions'] or [])
-        disposition = {'clause_id': clause['id'], 'kind': 'tracked', 'ref': {'type': 'task', 'id': task['id']}}
-        prior = next((d for d in dispositions if d['clause_id'] == clause['id']), None)
-        if prior and prior != disposition:
-            raise DomainError('idempotency_conflict', 'The clause already has a different disposition')
-        if not prior:
-            dispositions.append(disposition)
-        uow.connection.execute('UPDATE signoff_submission_state SET dispositions_json=? WHERE submission_id=?',
-                               (json.dumps(dispositions), submission['id']))
+        self.bind(ctx, submission, clause, task['id'], outcome['id'], self.definition(args), uow)
         return {'followup': self.binding(uow, submission['id'], clause['id']),
-                'task': self.read_task(ctx, task['id'], uow),
+                'task': target.read(uow),
                 'submission': self.service.submissions.view({'id': submission['signoff_id']}, uow, submission['id'])}
 
     @staticmethod
-    def validate_dispositions(submission, dispositions, uow):
+    def validate_disposition(submission_id, clause, disposition, uow):
         """A bare arbitrary Task reference cannot account for an actionable request."""
-        by_id = {d['clause_id']: d for d in dispositions}
-        for clause in submission['processing']['clauses'] or []:
-            disposition = by_id.get(clause['id'])
-            link = SubmissionTaskFollowups.binding(uow, submission['id'], clause['id'])
-            if link:
-                expected = {'clause_id': clause['id'], 'kind': 'tracked', 'ref': {'type': 'task', 'id': link['task_id']}}
-                if disposition != expected:
-                    raise DomainError('submission_unresolved', 'Preserve the source-bound Task disposition')
-            elif disposition and disposition['kind'] == 'tracked':
-                raise DomainError('submission_unresolved', 'Track actionable work atomically before handling its source')
+        link = SubmissionTaskFollowups.binding(uow, submission_id, clause['id'])
+        if link:
+            expected = {'clause_id': clause['id'], 'kind': 'tracked', 'ref': {'type': 'task', 'id': link['task_id']}}
+            if disposition != expected:
+                raise DomainError('submission_unresolved', 'kind/ref: use tracked and the Task from signoffs_submission_track '
+                                  '(ref.type=task, ref.id=followup.task_id); omit reply_id and reason')
+        elif disposition['kind'] == 'tracked':
+            if clause['kind'] == 'informational':
+                raise DomainError('submission_unresolved', 'kind: an informational clause cannot be tracked; '
+                                  'use no_action with a reason if no work is needed')
+            raise DomainError('submission_unresolved', 'kind=tracked needs a bound Task ref: run '
+                              'signoffs_submission_track first, then use ref.type=task and ref.id=followup.task_id')

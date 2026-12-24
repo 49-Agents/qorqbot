@@ -1,4 +1,4 @@
-"""How failed turns are labelled (usage limit, sign-in, neither) and how the product-wide limit is remembered."""
+"""How failed turns are labelled (usage limit, sign-in, full context, none) and how the product-wide limit is remembered."""
 
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -50,6 +50,38 @@ class CodexLabelTest(unittest.TestCase):
         self.assertEqual(errors.classify_codex("unauthorized")["kind"], "sign_in")
         self.assertIsNone(errors.classify_codex("badRequest", "You've hit your usage limit"))
         self.assertEqual(errors.classify_codex(None, "You've hit your usage limit. Try again at Nov 28th, 2026 7:00 PM.")["kind"], "usage_limit")
+
+
+class ContextFullTest(unittest.TestCase):
+    FULL = {"kind": "context_full", "resets_at": None, "resets_text": None}
+    CODEX = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
+
+    def test_claude_is_told_by_its_sentence_even_with_a_code(self):
+        self.assertEqual(errors.classify_claude(error="invalid_request", text="Prompt is too long"), self.FULL)
+        self.assertIsNone(errors.classify_claude(error="invalid_request", text="API Error: 400"))
+
+    def test_claude_is_told_by_the_terminal_reason(self):
+        self.assertEqual(errors.classify_claude(error="invalid_request", terminal_reason="prompt_too_long"), self.FULL)
+
+    def test_codex_is_told_by_name(self):
+        self.assertEqual(errors.classify_codex("contextWindowExceeded", "stream failed"), self.FULL)
+
+    def test_codex_is_told_by_its_sentence_when_it_names_nothing(self):
+        self.assertEqual(errors.classify_codex(None, self.CODEX), self.FULL)
+
+    def test_an_old_host_with_a_null_kind_is_read_from_the_sentence(self):
+        for provider, text in (("claude", "Prompt is too long"), ("codex", self.CODEX)):
+            self.assertEqual(errors.label_of({"status": "error", "error": text, "error_kind": None}, provider), self.FULL)
+
+    def test_the_sentence_in_the_middle_of_other_text_is_not_labelled(self):
+        for provider, text in (("claude", "The test said: Prompt is too long"), ("codex", "The test said: " + self.CODEX)):
+            self.assertIsNone(errors.classify_text(provider, text))
+            self.assertIsNone(errors.label_of({"status": "error", "error": text, "error_kind": None}, provider))
+
+    def test_a_full_context_marks_no_limit(self):
+        account_state.reset_for_tests(); self.addCleanup(account_state.reset_for_tests)
+        account_state.observe_turn("claude", "context_full", None, None, datetime(2026, 11, 24, 10, tzinfo=timezone.utc), "error")
+        self.assertFalse(account_state.limit("claude")["reached"])
 
 
 class LastTurnTest(unittest.TestCase):

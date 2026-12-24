@@ -1,7 +1,7 @@
 """Qorqut's own compaction of every agent's conversation, in place of the client's.
 
 When an agent's conversation reaches the limit (``limit``: 400,000 tokens, or less for a model whose own window is
-small) the agent is told to stop and file its handoff (``domains/compaction_handoff.py``). Once it is
+small), or its last turn failed on a full context (``context_full``), the agent is told to stop and file its handoff (``domains/compaction_handoff.py``). Once it is
 filed, the conversation is closed and a fresh one is opened. The fresh session's start file gives the agent its
 instructions again; its first message is the opening: the owner's messages in their exact words with where each stands by the
 filing, where the agent stopped, and the last messages of the closed conversation word for word. No model summarises anything
@@ -14,10 +14,15 @@ conversation) to a thread of its own.
     watching -> asked -> filed, or asked once more, or given up -> replacing -> opened
 
 Each agent has its own flow, and one's failure or delay never touches another's. The row of ``compactions`` that waits to be
-opened is the whole durable state. A flow is dropped as soon as the conversation it belongs to is no longer the one the host
-runs (a restart of the service, an idle close, a crash, the owner ending the session); when that same conversation is seen
-running again, the flow continues from its row. A filed handoff is kept and replaced without a host: the client ends its session
-with the turn that filed it, so the conversation goes away while the replacement is still owed (``_agent``).
+opened is the whole durable state; its ``request_json`` holds what the flow's limits count from. A flow is dropped as soon as
+the conversation it belongs to is no longer the one the host runs (a restart of the service, an idle close, a crash, the owner
+ending the session); when that same conversation is seen running again, the flow continues from its row. A filed handoff
+is kept and replaced without a host: the client ends its session with the turn that filed it, so the conversation goes
+away while the replacement is still owed (``_agent``).
+
+The Watcher's conversations are left alone (``_left_alone``), and so is that of a finished Watcher run: they get no notice and
+no request, and no successor is opened for them. The Watcher may not file a handoff; the driver of its runs replaces a full
+conversation of a running run and closes that of a finished one (``native_chat/fresh_runs.py``).
 
 What the two messages are to the client: plain user messages handed to the host directly, like the wake notice
 (``opener.WAKE_TEXT``). Both start with an opening tag, so Chat does not show them as something the owner said and the index of
@@ -27,7 +32,7 @@ the owner's own turns never holds them.
 ``1`` leaves the client's own compaction in place behind it; unset or ``only``, the default, has every agent's
 session started with the client's automatic compaction switched off (``replaces_client``, which the managed
 runtime asks at each start). The conversation of any agent with a running session is compacted, and only when its client
-reports what the context holds (``usage`` in the host's status).
+reports what the context holds (``usage`` in the host's status) or says it is full (``last_turn``).
 
 Context-size compaction runs for both clients the managed runtime drives (``managed_runtime.clients.compacted_here``); an owner
 request resumes the same flow without needing a usage reading. Claude Code's own compaction is switched off by a variable. Codex
@@ -50,10 +55,15 @@ from datetime import datetime, timedelta, timezone
 
 from qorqut_operations.contracts import DomainError
 
+from qorqut.agents.global_scope import active_role_holders
+from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.bootstrap import compaction_opening
 from qorqut.native_chat import briefing as startup_briefing
-from qorqut.composition.compactions import TABLE
+from qorqut.agents import unreachable
+from qorqut.composition.compactions import BLOCK_EXIT, TABLE, block_of
 from qorqut.composition.locations import agent_workspace_of
+from qorqut.domains.compaction_handoff import stamp
+from qorqut.managed_runtime import account_errors
 from qorqut.managed_runtime import clients as table
 from qorqut_operations.storage.database import labelled
 
@@ -76,6 +86,8 @@ OPENING_RECEIPT_SECONDS = 75.0
 OPEN_TRIES = 3
 RETRY_SECONDS = 30.0
 ABANDON_SECONDS = 30 * 60.0
+REARM_SECONDS = 30 * 60.0      # a paused opening that was not delivered is tried again, once, after this long
+EXPIRE_SECONDS = 24 * 3600.0   # a filed handoff that is still unopened this long after its first ask is closed
 REQUEST_TAG, OPENING_TAG = "qorqut-handoff-request", "qorqut-handoff"
 BRIEFING_TAG, BRIEFING_CHARACTERS, BRIEFING_POINTER = startup_briefing.TAG, startup_briefing.CHARACTERS, startup_briefing.POINTER
 AGAIN = ("Your turn ended and no handoff was filed. File it now with compaction_handoff_file, before anything else: this "
@@ -307,6 +319,7 @@ class CompactionController:
         self._spawn = spawn or self._thread
         self._flows: dict[str, dict] = {}
         self._compacted: dict[str, tuple] = {}     # agent -> (conversation, count) of the client's own compactions reported
+        self._exits: dict[str, threading.Lock] = {}  # agent -> one exit from its block at a time
         self._checked = float("-inf")
 
     # ----- what it works with -----------------------------------------------------------------------------------------
@@ -368,6 +381,41 @@ class CompactionController:
             LOG.debug("The session of %s could not be read to see whether it ended", agent_id, exc_info=True)
             return False
 
+    # ----- what a later pick-up counts from ---------------------------------------------------------------------------
+
+    def _wall(self) -> datetime:
+        now = self.handoff.clock()
+        return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+
+    def _since(self, moment):
+        """A wall-clock time a row holds, as a time of this controller's clock; None when the row holds none. A wall clock
+        that moved back counts as no time passed, so no wait is longer than its normal period."""
+        try:
+            then = datetime.fromisoformat(moment.replace("Z", "+00:00"))
+            if then.tzinfo is None:
+                then = then.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return self._clock() - max(0.0, (self._wall() - then).total_seconds())
+
+    def _keep(self, flow, **values) -> None:
+        """Put ``values`` on the flow's waiting row, in ``request_json``."""
+        with self._write() as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            row = uow.repository(TABLE).get(flow["row"])
+            if row is not None and not row["opened_at"]:
+                uow.repository(TABLE).update(row["id"], {"request_json": {**(row["request_json"] or {}), **values}})
+
+    def _accepted(self, flow) -> None:
+        """The host has the current ask: ``ASK_SECONDS`` count from the first time it took it."""
+        if flow["accepted_at"] is None:
+            flow["asked_at"], flow["accepted_at"] = self._clock(), stamp(self._wall())
+            self._keep(flow, accepted_at=flow["accepted_at"])
+
+    def _stop(self, flow, now) -> None:
+        flow["stopping"] = now
+        self._keep(flow, stopping_at=stamp(self._wall()))
+
     # ----- one pass ---------------------------------------------------------------------------------------------------
 
     @property
@@ -398,6 +446,132 @@ class CompactionController:
             LOG.debug("The flow of %s could not be read for compaction", agent_id, exc_info=True)
             return False
 
+    # ----- blocked: a fresh conversation failed on a full context too ---------------------------------------------------
+
+    def _block_of(self, agent_id) -> dict | None:
+        with labelled(self.database, 'native_chat.compaction.block'), self.database.read() as uow:
+            return block_of(uow.connection, agent_id)
+
+    def blocked(self, agent_id) -> bool:
+        """Whether nothing but the owner, or Ordubashy's start and restart, may open this agent. Read from its stored row."""
+        return self.handoff is not None and self._block_of(agent_id) is not None
+
+    def exit_block(self, profile, *, note=None, wait=True) -> bool:
+        """End a block with its one attempt: a recovery that asks for nothing and opens a fresh conversation with the bounded
+        opening. The block is released when that conversation has the opening, so an attempt that never starts leaves the
+        agent blocked. ``wait``: replace it here (``DomainError`` when it cannot), otherwise on a thread. False when the
+        agent is not blocked or a replacement already runs."""
+        agent_id = profile["agent_id"]
+        with self._exits.setdefault(agent_id, threading.Lock()):
+            current = self._flows.get(agent_id)
+            block = self._block_of(agent_id) if current is None or current["stage"] != "replacing" else None
+            if block is None:
+                return False
+            # Registered before the row is written, so a pass in between does not take the row up as well.
+            flow = {"agent_id": agent_id, "session": block["conversation"], "stage": "replacing", "row": None,
+                    "reason": REASON, "note": note, "profile": profile, "transcript": block.get("transcript"),
+                    "client": block.get("client"), "tries": 1, "outcome": None, "started": self._clock(),
+                    "queued_at": self._clock(), "stopping": self._clock(),
+                    "inline": wait}                  # the caller reads the outcome itself, so no pass acts on it first
+            self._flows[agent_id] = flow
+            try:
+                with self._write() as uow:
+                    self.runtime.application.ensure_writes_open(uow)
+                    context = {"session_id": block["conversation"], "cause": BLOCK_EXIT, "tries": 1}
+                    if note is not None:
+                        context["note"] = note
+                    flow["row"], _ = self.handoff.ask(self._context(agent_id, uow), uow, reason=REASON, context=context)
+                    held = {key: value for key, value in block.items() if key != "row"}
+                    # An owner item made before this attempt does not end a later block, or this one twice.
+                    self.handoff.mark(uow, block["row"], blocked={**held, "after": stamp(self._wall())})
+                    store.bump(uow.connection, agent_id)
+            except Exception:
+                self._flows.pop(agent_id, None)
+                raise
+            if not wait:
+                self._spawn(self._replacing, flow)
+                return True
+            self._replacing(flow)
+            if flow["outcome"][0] == "failed":
+                workspace = agent_workspace_of(self.runtime.paths, agent_id)
+                self._end_opening(flow, compaction_opening.staged(workspace, flow["row"]))
+                raise DomainError(flow["outcome"][1], "The session could not be started", retryable=True)
+            flow["inline"] = False
+            return True
+
+    def new_conversation_started(self, agent_id, conversation) -> None:
+        """The owner's New conversation opened ``conversation`` for a blocked agent: the block ends and that is its attempt.
+        The row an attempt that never started left waiting is closed, so nothing shows as compacting; the messages it left
+        without a status are listed again."""
+        with self._write() as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            waiting, _ = self.handoff.rows(uow, agent_id)
+            if waiting is not None and (waiting["request_json"] or {}).get("cause") == BLOCK_EXIT:
+                unanswered = self.handoff.opening(self._context(agent_id, uow), uow)["unanswered"]
+                compaction_opening.abandon(agent_workspace_of(self.runtime.paths, agent_id), waiting["id"])
+                self.handoff.opened(uow, waiting["id"], unanswered, closed=None, session=None)
+            row = self.handoff.release(uow, agent_id)
+            if row is not None:
+                self.handoff.mark(uow, row, attempt={"session": conversation})
+                store.bump(uow.connection, agent_id)
+
+    def _settle(self, agent_id, status) -> bool:
+        """Read the last turn of a conversation that is a recovery's one attempt: a completed turn resets the count, a full
+        context blocks the agent. True when it was blocked now."""
+        last = status.get("last_turn")
+        if not isinstance(last, dict):
+            return False
+        completed = last.get("status") == "completed"
+        label = None if completed else account_errors.label_of(last, status.get("client") or table.CLAUDE)
+        if not completed and (label is None or label["kind"] != account_errors.CONTEXT_FULL):
+            return False
+        session = status["session_id"]
+        with labelled(self.database, 'native_chat.compaction.settle'), self.database.read() as uow:
+            row = self.handoff.attempt_of(uow.connection, agent_id, session)
+            if row is None or block_of(uow.connection, agent_id) is not None:
+                return False
+        with self._write() as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            if completed:
+                self.handoff.mark(uow, row, completed=session)
+                return False
+            self._block(uow, agent_id, row, status)
+        self._flows.pop(agent_id, None)
+        LOG.warning("%s is blocked: its input is too large for its context", agent_id)
+        return True
+
+    def _block(self, uow, agent_id, row, status) -> None:
+        """Block the agent in ``row`` because the running conversation failed, with its one notice."""
+        now = stamp(self._wall())
+        self.handoff.mark(uow, row, released=None, attempt=None, blocked={
+            "at": now, "after": now, "conversation": status["session_id"], "transcript": status.get("transcript_path"),
+            "client": status.get("client") or table.CLAUDE})
+        unreachable.context_blocked(uow, agent_id)
+        store.bump(uow.connection, agent_id)
+
+    def _close_blocked(self, agent_id) -> None:
+        """A running session takes notices without any wake, so the failed one is closed; on and off stay as they are."""
+        try:
+            self.managed.close(agent_id, "graceful")
+        except Exception:  # noqa: BLE001 - tried again on the next pass
+            LOG.debug("The blocked session of %s could not be closed", agent_id, exc_info=True)
+
+    def _owner_item(self, agent_id, block) -> bool:
+        """Start the attempt for a comment, private message or Signoff answer the owner wrote to this agent after it was
+        blocked, told from the event's stored author and time. The item stays in the inbox, delivered by its own claim."""
+        with labelled(self.database, 'native_chat.compaction.owner_item'), self.database.read() as uow:
+            found = uow.connection.execute(
+                "SELECT 1 FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id "
+                "JOIN installation i ON i.id='service' AND i.owner_principal_id=e.actor_id "
+                "WHERE d.agent_id=? AND e.created_at>? "
+                "AND (e.event_type='private_message' OR instr(','||e.event_type||',', ',note_added,')>0 "
+                "OR instr(','||e.event_type||',', ',response_submitted,')>0) LIMIT 1",
+                (agent_id, block["after"])).fetchone()
+            profile = self._profile(agent_id, uow) if found else None
+        if profile is None or not self.chat.opener.wakeable(agent_id, owner=True):
+            return False
+        return self.exit_block(profile, wait=False)
+
     def step(self) -> None:
         if self.handoff is None or self.managed is None:
             return
@@ -417,7 +591,9 @@ class CompactionController:
             self._checked = now
             with labelled(self.database, 'native_chat.compaction.step'), self.database.read() as uow:
                 staged_agents = uow.connection.execute(
-                    f"SELECT DISTINCT agent_id FROM {TABLE} WHERE reason IN (?,?) AND opened_at IS NULL", REASONS).fetchall()
+                    f"SELECT DISTINCT agent_id FROM {TABLE} WHERE (reason IN (?,?) AND opened_at IS NULL) OR "
+                    "(json_type(opened_json,'$.blocked')='object' AND json_type(opened_json,'$.released') IS NULL)",
+                    REASONS).fetchall()
             running = self._running() if self.enabled else []
             agents += [agent_id for agent_id in dict.fromkeys(
                 running + [row[0] for row in staged_agents]) if agent_id not in self._flows]
@@ -445,8 +621,26 @@ class CompactionController:
         host, status = self._host(agent_id)
         if status is not None:
             self._client_compacted(agent_id, status)
+        current = flow["session"] if flow is not None else status["session_id"] if status is not None else None
+        if self._left_alone(agent_id, current):
+            self._flows.pop(agent_id, None)
+            return
+        if status is not None and self.enabled and (flow is None or status["session_id"] == flow["session"]):
+            if self._settle(agent_id, status):
+                self._close_blocked(agent_id)
+                return
+            if flow is None and self._end_unconfirmed(agent_id, status):
+                return
+        block = self._block_of(agent_id) if flow is None else None
+        if block is not None:
+            # Nothing is asked or watched while blocked. An opening already under way is still finished.
+            if status is not None and status["session_id"] == block["conversation"]:
+                self._close_blocked(agent_id)
+            elif not self._owner_item(agent_id, block):
+                self._resume_opening(agent_id, status)
+            return
         if flow is None:
-            if self._abandon_owner(agent_id):
+            if self._abandon_owner(agent_id) or self._expire(agent_id, status):
                 return
             if self._resume_opening(agent_id, status):
                 return
@@ -472,6 +666,29 @@ class CompactionController:
                         client=status.get("client") or flow.get("client") or table.CLAUDE)
             self._asked(flow, host, status)
 
+    def _left_alone(self, agent_id, conversation) -> bool:
+        """Whether nothing is to be asked of ``conversation`` and nothing opened after it: the agent is the Watcher, or the
+        conversation is that of a finished Watcher run. A compaction still waiting for such a conversation is closed without
+        a successor, so that nothing later opens one for it."""
+        runs = getattr(getattr(self.runtime, "watcher", None), "runs", None)
+        with labelled(self.database, 'native_chat.compaction.finished_watch'), self.database.read() as uow:
+            watcher = agent_id in active_role_holders(uow.connection, WATCHER_ROLE)
+            if runs is None and not watcher:
+                return False
+            waiting, _ = self.handoff.rows(uow, agent_id)
+            if waiting is not None and waiting["reason"] not in REASONS:
+                waiting = None
+            asked = (waiting["request_json"] or {}).get("session_id") if waiting else None
+            owed = waiting is not None and (watcher or bool(asked) and runs.finished_conversation(uow.connection, agent_id, asked))
+            left = watcher or bool(conversation) and runs.finished_conversation(uow.connection, agent_id, conversation)
+        if owed:
+            with self._write() as uow:
+                self.runtime.application.ensure_writes_open(uow)
+                self.handoff.opened(uow, waiting["id"], (), closed=None, session=None)
+                store.bump(uow.connection, agent_id)
+            compaction_opening.abandon(agent_workspace_of(self.runtime.paths, agent_id), waiting["id"])
+        return left
+
     def _resume_opening(self, agent_id, status) -> bool:
         """Pick up a durable staged opening after the service or a successor process stopped."""
         with labelled(self.database, 'native_chat.compaction.resume_opening'), self.database.read() as uow:
@@ -483,16 +700,26 @@ class CompactionController:
         if marker is None:
             return False
         if marker.get("paused") and not marker.get("published"):
-            received = marker.get("received")
-            if not received or not status or status["session_id"] != received or not _opening_seen(status, marker["text"]):
+            if not self._delivered(marker, status):
                 if waiting["reason"] == "owner" and self._owner_expired(waiting):
                     return False
-                return True
+                rearmed = None if marker.get("received") else self._rearm(agent_id, waiting["id"], marker)
+                if rearmed is None:
+                    return True
+                marker = rearmed
         request = waiting["request_json"] or {}
+        tries = self._tries(request)
         flow = {"agent_id": agent_id, "session": marker["closed"], "stage": "replacing", "row": waiting["id"],
                 "reason": waiting["reason"], "note": request.get("note"),
                 "profile": profile, "opening_text": marker["text"], "unanswered": marker["unanswered"],
-                "tries": 1, "outcome": None, "started": self._clock(), "queued_at": self._clock()}
+                "tries": tries, "outcome": None, "started": self._clock(), "queued_at": self._clock()}
+        if not marker.get("received"):
+            if tries >= OPEN_TRIES:          # the service stopped during the last attempt: there is no further one
+                LOG.warning("The conversation of %s was not replaced: every attempt was used", agent_id)
+                self._end_opening(flow, marker)
+                return True
+            flow["tries"] = tries + 1
+            self._keep(flow, tries=flow["tries"])
         self._flows[agent_id] = flow
         if marker.get("received"):
             # A hook received it before the process or service stopped. Do not replay the same turn.
@@ -500,6 +727,103 @@ class CompactionController:
         else:
             self._spawn(self._replacing, flow)
         return True
+
+    @staticmethod
+    def _delivered(marker, status) -> bool:
+        """Whether the running conversation is the one that received the opening and its transcript holds it."""
+        received = marker.get("received")
+        return bool(received and status and status["session_id"] == received and _opening_seen(status, marker["text"]))
+
+    def _rearm(self, agent_id, row_id, marker):
+        """A paused opening that was certainly not delivered gets one automatic retry ``REARM_SECONDS`` after the pause, unless
+        the agent is off or paused. The marker to deliver, or None while it stays paused."""
+        workspace = agent_workspace_of(self.runtime.paths, agent_id)
+        since = self._since(marker.get("paused_at"))
+        if since is None:                    # paused before the time was stored: its wait starts now
+            compaction_opening.date_pause(workspace, row_id, stamp(self._wall()))
+            return None
+        if marker.get("auto_rearmed") or self._clock() - since < REARM_SECONDS or not self.chat.opener.wakeable(agent_id):
+            return None
+        return compaction_opening.rearm_once(workspace, row_id)
+
+    def _overdue(self, row) -> bool:
+        """A filed handoff that was asked for and is still unopened ``EXPIRE_SECONDS`` after the first ask."""
+        if row is None or row["reason"] not in REASONS or not row["filed_at"]:
+            return False
+        since = self._since((row["request_json"] or {}).get("first_asked_at") or row["requested_at"])
+        return since is not None and self._clock() - since >= EXPIRE_SECONDS
+
+    def _expire(self, agent_id, status) -> bool:
+        """Close an overdue filed handoff as not opened, without a conversation link, and remove its staged opening. Its Task
+        notes stay, and the next handoff lists what it left open. An opening that may still be confirmed is left to that."""
+        with labelled(self.database, 'native_chat.compaction.expire'), self.database.read() as uow:
+            waiting, _ = self.handoff.rows(uow, agent_id)
+        if not self._overdue(waiting):
+            return False
+        workspace = agent_workspace_of(self.runtime.paths, agent_id)
+        marker = compaction_opening.staged(workspace, waiting["id"])
+        if marker and (marker.get("published") or marker.get("received") and not marker.get("paused")
+                       or self._delivered(marker, status)):
+            return False
+        with self._write() as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            current, _ = self.handoff.rows(uow, agent_id)
+            if current is None or current["id"] != waiting["id"] or not self._overdue(current):
+                return False
+            self._close_expired(uow, agent_id, workspace, current)
+        LOG.warning("The handoff of %s was not opened within 24 hours and has expired", agent_id)
+        return True
+
+    def _end_unconfirmed(self, agent_id, status) -> bool:
+        """Stop waiting for the receipt of an opening when the conversation that may hold it is itself full: its handoff expires
+        now, so the next one lists its open messages and all that came after it was asked for. At the handoff limit the
+        conversation is then watched as any other; a hard context error was a recovery's second attempt, so it blocks the
+        agent. The opening is never sent again. True when the wait was ended."""
+        if status.get("state") != "ready" or status.get("phase") in ("starting", "closing"):
+            return False
+        client = status.get("client") or table.CLAUDE
+        usage = status.get("usage") if isinstance(status.get("usage"), dict) else {}
+        label = account_errors.label_of(status.get("last_turn"), client)
+        failed = label is not None and label["kind"] == account_errors.CONTEXT_FULL
+        tokens = usage.get("tokens")
+        if not failed and not (table.compacted_here(client) and isinstance(tokens, int) and tokens >= limit(usage.get("window"))):
+            return False
+        with labelled(self.database, 'native_chat.compaction.end_unconfirmed'), self.database.read() as uow:
+            waiting, _ = self.handoff.rows(uow, agent_id)
+        if waiting is None or waiting["reason"] not in REASONS:
+            return False
+        workspace = agent_workspace_of(self.runtime.paths, agent_id)
+        marker = compaction_opening.staged(workspace, waiting["id"])
+        if (not marker or not marker.get("paused") or marker.get("published") or marker.get("received") != status["session_id"]
+                or self._delivered(marker, status)):
+            return False
+        with self._write() as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            current, _ = self.handoff.rows(uow, agent_id)
+            if current is None or current["id"] != waiting["id"]:
+                return False
+            self._close_expired(uow, agent_id, workspace, current)
+            # The attempt of a block exit: that block ended with it, and a failure below is a block of its own.
+            self.handoff.release(uow, agent_id)
+            if failed:
+                self._block(uow, agent_id, current["id"], status)
+        LOG.warning("The unconfirmed opening of %s has expired: the conversation that may hold it is full", agent_id)
+        if failed:
+            self._close_blocked(agent_id)
+        return True
+
+    def _close_expired(self, uow, agent_id, workspace, row) -> None:
+        """Close ``row`` as not opened and remove its staged opening."""
+        unanswered = self.handoff.opening(self._context(agent_id, uow), uow)["unanswered"]
+        compaction_opening.abandon(workspace, row["id"])     # first: a marker left behind would block every open
+        self.handoff.opened(uow, row["id"], unanswered, closed=None, session=None, expired=True)
+        store.bump(uow.connection, agent_id)
+
+    @staticmethod
+    def _tries(request) -> int:
+        """How many times an opening was started for this row."""
+        tries = request.get("tries")
+        return tries if isinstance(tries, int) and not isinstance(tries, bool) and tries > 0 else 0
 
     def _owner_expired(self, row) -> bool:
         """An owner ask with no filing cannot hold the composer open indefinitely."""
@@ -536,7 +860,8 @@ class CompactionController:
         return abandoned
 
     def _watch(self, agent_id, host, status) -> None:
-        """No flow: continue the one this conversation's row holds, or start one when the context has reached the limit."""
+        """No flow: continue the one this conversation's row holds, or start one when the context has reached the limit or the
+        last turn failed because it is full."""
         if status.get("state") != "ready" or status.get("phase") in ("starting", "closing"):
             return
         if not table.compacted_here(status.get("client") or table.CLAUDE):
@@ -545,36 +870,51 @@ class CompactionController:
             waiting, _ = self.handoff.rows(uow, agent_id)
         request = (waiting["request_json"] or {}) if waiting else {}
         flow = {"agent_id": agent_id, "session": status["session_id"], "stage": "asked", "row": None, "reason": REASON,
-                "note": None, "asks": 1, "text": None, "sent": False, "asked_at": self._clock(), "stopping": None,
-                "interrupted": False, "filed": False, "transcript": status.get("transcript_path"),
-                "client": status.get("client") or table.CLAUDE}
+                "note": None, "asks": 1, "text": None, "sent": False, "asked_at": self._clock(), "accepted_at": None,
+                "stopping": None, "tries": 0, "interrupted": False, "filed": False, "cause": None,
+                "transcript": status.get("transcript_path"), "client": status.get("client") or table.CLAUDE}
         if waiting is not None and waiting["reason"] == "owner" and request.get("session_id") != flow["session"]:
             with self._write() as uow:
                 self.runtime.application.ensure_writes_open(uow)
                 current = uow.repository(TABLE).get(waiting["id"])
                 if current is not None and not current["opened_at"] and current["reason"] == "owner":
-                    request = {**(current["request_json"] or {}), "session_id": flow["session"]}
+                    # Another conversation gets an ask of its own: only the first-ask time goes with the row.
+                    request = {key: value for key, value in (current["request_json"] or {}).items()
+                               if key not in ("accepted_at", "stopping_at", "tries")}
+                    request.update(session_id=flow["session"],
+                                   first_asked_at=request.get("first_asked_at") or current["requested_at"])
                     uow.repository(TABLE).update(current["id"], {"request_json": request})
                     waiting = uow.repository(TABLE).get(current["id"])
                 else:
                     waiting = None
         if waiting is not None and waiting["reason"] in REASONS and request.get("session_id") == flow["session"]:
             asks = request.get("asks")
-            flow.update(row=waiting["id"], reason=waiting["reason"], note=request.get("note"),
-                        asks=asks if isinstance(asks, int) and 1 <= asks <= MAX_ASKS else 1)
+            flow.update(row=waiting["id"], reason=waiting["reason"], note=request.get("note"), cause=request.get("cause"),
+                        asks=asks if isinstance(asks, int) and 1 <= asks <= MAX_ASKS else 1, tries=self._tries(request))
+            accepted = self._since(request.get("accepted_at"))
+            if accepted is not None:
+                flow.update(asked_at=accepted, accepted_at=request["accepted_at"])
+            flow["stopping"] = self._since(request.get("stopping_at"))
             self._flows[agent_id] = flow
             return
         usage = status.get("usage") if isinstance(status.get("usage"), dict) else {}
         tokens = usage.get("tokens")
-        if not isinstance(tokens, int):
+        # A turn that died on a full context often leaves no reading. A later turn replaces ``last_turn``, and a fresh
+        # conversation has a host of its own, so one error is acted on once.
+        label = account_errors.label_of(status.get("last_turn"), flow["client"])
+        full = label is not None and label["kind"] == account_errors.CONTEXT_FULL
+        if full:
+            flow["cause"] = account_errors.CONTEXT_FULL
+        if isinstance(tokens, int):
+            # No notice goes out before the limit: a "conversation is getting full, start no new long work" notice would make
+            # agents put off owner requests until the handoff, and an agent that stops working stops filling its context, so
+            # the handoff it waits for would come much later.
+            maximum = limit(usage.get("window"))
+            if tokens < maximum and not full:
+                return
+            flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": maximum}
+        elif not full:
             return
-        # No notice goes out before the limit: a "conversation is getting full, start no new long work" notice makes agents
-        # put off owner requests until the handoff, and an agent that stops working stops filling its context, so the
-        # handoff it waits for comes much later.
-        maximum = limit(usage.get("window"))
-        if tokens < maximum:
-            return
-        flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": maximum}
         self._flows[agent_id] = flow
         self._send(flow, host)
 
@@ -596,6 +936,13 @@ class CompactionController:
 
     def _asked(self, flow, host, status) -> None:
         now = self._clock()
+        if flow["cause"] is None:
+            label = account_errors.label_of(status.get("last_turn"), flow["client"])
+            if label is not None and label["kind"] == account_errors.CONTEXT_FULL:
+                # Asked for another reason, and the conversation is full all the same: its replacement is a recovery from that.
+                flow["cause"] = account_errors.CONTEXT_FULL
+                if flow["row"] is not None:
+                    self._keep(flow, cause=flow["cause"])
         if flow["row"] is not None:
             with labelled(self.database, 'native_chat.compaction.asked'), self.database.read() as uow:
                 row = uow.repository(TABLE).get(flow["row"])
@@ -604,13 +951,17 @@ class CompactionController:
                 return
             flow["filed"] = bool(row["filed_at"]) and row["filed_at"] >= row["requested_at"]
         if flow["filed"] and flow["stopping"] is None:
-            flow["stopping"] = now
+            self._stop(flow, now)
         if flow["stopping"] is not None:
             self._stopping(flow, host, status, now)
             return
+        overdue = flow["accepted_at"] is not None and now - flow["asked_at"] > ASK_SECONDS
         if not flow["sent"]:
             if flow["row"] is not None and flow["text"] is None and self._seen(host, flow).get("seen"):
                 flow["sent"] = True          # a flow continued from its row: this host already has the request
+                self._accepted(flow)
+            elif overdue:
+                self._give_up(flow, now)     # the time ran out while no flow was kept: this host is not asked again
             else:
                 self._send(flow, host)
             return
@@ -622,11 +973,14 @@ class CompactionController:
             return
         finished = bool(seen.get("finished"))
         if finished and flow["asks"] < MAX_ASKS:
-            flow.update(asks=flow["asks"] + 1, text=None, sent=False)      # once more, in a turn of its own
+            flow.update(asks=flow["asks"] + 1, text=None, sent=False, accepted_at=None)     # once more, in its own turn
             self._send(flow, host)
         elif finished or now - flow["asked_at"] > ASK_SECONDS:
-            LOG.warning("No handoff was filed by %s; its conversation is closed without one", flow["agent_id"])
-            flow["stopping"] = now
+            self._give_up(flow, now)
+
+    def _give_up(self, flow, now) -> None:
+        LOG.warning("No handoff was filed by %s; its conversation is closed without one", flow["agent_id"])
+        self._stop(flow, now)
 
     def _seen(self, host, flow) -> dict:
         try:
@@ -642,6 +996,10 @@ class CompactionController:
             context = {**flow.get("usage", {}), "session_id": flow["session"], "asks": flow["asks"]}
             if flow.get("note") is not None:
                 context["note"] = flow["note"]
+            if flow.get("cause") is not None:
+                context["cause"] = flow["cause"]
+            if flow["accepted_at"] is not None:
+                context["accepted_at"] = flow["accepted_at"]      # the same ask, handed to another host
             with self._write() as uow:
                 self.runtime.application.ensure_writes_open(uow)
                 flow["row"], request = self.handoff.ask(self._context(flow["agent_id"], uow), uow,
@@ -653,7 +1011,8 @@ class CompactionController:
             LOG.debug("The handoff request did not reach the session of %s", flow["agent_id"], exc_info=True)
             return
         if isinstance(reply, dict) and reply.get("status") == "ok":
-            flow["sent"], flow["asked_at"] = True, self._clock()
+            flow["sent"] = True
+            self._accepted(flow)
 
     def _stopping(self, flow, host, status, now) -> None:
         """The handoff is filed (or given up on): the conversation is replaced once its turn has ended. A turn that goes on is
@@ -679,9 +1038,16 @@ class CompactionController:
         if waiting is None or waiting["id"] != flow["row"] or waiting["reason"] not in REASONS or profile is None:
             self._flows.pop(flow["agent_id"], None)
             return
+        if flow["tries"] >= OPEN_TRIES:
+            LOG.warning("The conversation of %s was not replaced: every attempt was used", flow["agent_id"])
+            workspace = agent_workspace_of(self.runtime.paths, flow["agent_id"])
+            self._end_opening(flow, compaction_opening.staged(workspace, flow["row"]))
+            return
+        tries = flow["tries"] + 1
+        self._keep(flow, tries=tries)
         flow.update(stage="replacing", transcript=status.get("transcript_path") or flow.get("transcript"),
                     client=status.get("client") or flow.get("client") or table.CLAUDE,
-                    profile=profile, tries=1, outcome=None, started=self._clock())
+                    profile=profile, tries=tries, outcome=None, started=self._clock())
         self._spawn(self._replacing, flow)
 
     def _replacing(self, flow) -> None:
@@ -728,9 +1094,18 @@ class CompactionController:
         flow.update(opening=opening, opening_text=text, unanswered=opening["unanswered"])
         return text
 
+    def _end_opening(self, flow, marker) -> None:
+        """Give up on the automatic attempts: pause the staged opening, if there is one, and clear the count and the time
+        stopping began, so that a later input or owner retry has ``OPEN_TRIES`` and a stop wait of its own."""
+        if marker:
+            compaction_opening.pause(agent_workspace_of(self.runtime.paths, flow["agent_id"]), flow["row"],
+                                     stamp(self._wall()))
+        self._keep(flow, tries=0, stopping_at=None)
+        self._flows.pop(flow["agent_id"], None)
+
     def _replaced(self, flow) -> None:
         outcome = flow["outcome"]
-        if outcome is None:
+        if outcome is None or flow.get("inline"):
             return
         workspace = agent_workspace_of(self.runtime.paths, flow["agent_id"])
         marker = compaction_opening.staged(workspace, flow["row"])
@@ -745,14 +1120,15 @@ class CompactionController:
                     seen = bool(status and status["session_id"] == outcome[1] and _opening_seen(status, marker["text"]))
                     if not seen:
                         if self._clock() - flow["queued_at"] >= OPENING_RECEIPT_SECONDS:
-                            compaction_opening.pause(workspace, flow["row"])
                             LOG.warning("Could not confirm publication of %s's compaction opening", flow["agent_id"])
-                            self._flows.pop(flow["agent_id"], None)
+                            self._end_opening(flow, marker)
                         return
                     compaction_opening.publish(workspace, flow["row"], outcome[1])
                 with self._write() as uow:
                     self.runtime.application.ensure_writes_open(uow)
                     self.handoff.opened(uow, flow["row"], flow["unanswered"], closed=flow["session"], session=outcome[1])
+                    if self.handoff.release(uow, flow["agent_id"]):
+                        store.bump(uow.connection, flow["agent_id"])
                 compaction_opening.abandon(workspace, flow["row"])
                 LOG.info("The conversation of %s was replaced by %s", flow["agent_id"], outcome[1])
                 self._flows.pop(flow["agent_id"], None)
@@ -764,11 +1140,10 @@ class CompactionController:
                 self.managed.close(flow["agent_id"], "graceful")
             flow["outcome"] = outcome = ("failed", "opening_not_received")
         if outcome[1] in ("agent_off", "no_handoff") or flow["tries"] >= OPEN_TRIES:
-            if marker:
-                compaction_opening.pause(workspace, flow["row"])
             LOG.warning("The conversation of %s was not replaced: %s", flow["agent_id"], outcome[1])
-            self._flows.pop(flow["agent_id"], None)
+            self._end_opening(flow, marker)
         elif self._clock() - flow["started"] >= RETRY_SECONDS:
+            self._keep(flow, tries=flow["tries"] + 1)
             flow.update(tries=flow["tries"] + 1, outcome=None, started=self._clock())
             self._spawn(self._replacing, flow)
 

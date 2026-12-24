@@ -1,10 +1,11 @@
-"""What a failed turn says about the owner's account: a usage limit, or a sign-in that is refused, expired or gone.
+"""What a failed turn says that Qorqut acts on: a usage limit, a sign-in that is refused, expired or gone, or a conversation
+that is too large for the model.
 
 ``classify_claude`` and ``classify_codex`` are used by the two drivers, which see the clients' own records; ``classify_text`` is
 the fallback for a host that started before this existed and reports only the sentence. Each returns None for an error that is
-neither (a server problem, a bad request, an interrupted connection) or ``{"kind", "resets_at", "resets_text"}``:
+none of these (a server problem, a bad request, an interrupted connection) or ``{"kind", "resets_at", "resets_text"}``:
 
-``kind``         ``usage_limit`` or ``sign_in``
+``kind``         ``usage_limit``, ``sign_in`` or ``context_full`` (not an account problem: it marks no limit and no sign-in)
 ``resets_at``    the time the limit ends as an ISO 8601 time in UTC, or None when the client did not say one that can be read
 ``resets_text``  the client's own words for that time (``Nov 28, 7pm (America/New_York)``, ``Nov 28th, 2026 7:00 PM``,
                  ``in 4 days 3 hours``), or None
@@ -19,6 +20,9 @@ What is structured and what is text (checked against Claude Code 2.1.329 and Cod
 * Codex ends a failed turn with ``error.codexErrorInfo`` (``usageLimitExceeded``, ``unauthorized``); the reset time comes from the
   newest ``account/rateLimits/updated`` window that is full (``resetsAt``, epoch seconds) and otherwise from the end of its
   sentence (``... try again at Nov 28th, 2026 7:00 PM``).
+* A full context is Claude's ``result.terminal_reason`` ``prompt_too_long`` or a sentence that starts with ``Prompt is too long``
+  (with or without an ``error`` code), and Codex's ``codexErrorInfo`` ``contextWindowExceeded`` or, with no name, its sentence
+  (checked against Codex 0.177.3).
 """
 
 from __future__ import annotations
@@ -26,8 +30,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import re
 
-USAGE_LIMIT, SIGN_IN = "usage_limit", "sign_in"
-KINDS = (USAGE_LIMIT, SIGN_IN)
+USAGE_LIMIT, SIGN_IN, CONTEXT_FULL = "usage_limit", "sign_in", "context_full"
+KINDS = (USAGE_LIMIT, SIGN_IN, CONTEXT_FULL)
 TEXT_LIMIT = 120
 
 # Claude Code's ``error`` codes that mean the account itself is refused, expired or signed out.
@@ -39,6 +43,7 @@ CLAUDE_LIMIT_API_ERRORS = frozenset({"usage_limit_reached", "model_requires_usag
 # Codex's ``codexErrorInfo`` names.
 CODEX_LIMIT_INFO = frozenset({"usageLimitExceeded"})
 CODEX_SIGN_IN_INFO = frozenset({"unauthorized"})
+CODEX_CONTEXT_INFO = frozenset({"contextWindowExceeded"})
 
 # The client's known sentences, anchored at the start (the fallback only).
 _CLAUDE_LIMIT_TEXT = re.compile(r"(?:You(?:'|’)ve|You have)\s+(?:hit|reached)\s+your\s+(?:[\w\- ]{1,30}\s)?limit\b"
@@ -48,6 +53,9 @@ _CLAUDE_SIGN_IN_TEXT = re.compile(r"(?:Not logged in|Login expired|Invalid API k
 _CODEX_LIMIT_TEXT = re.compile(r"You(?:'|’)ve hit your usage limit|You have hit your usage limit", re.I)
 _CODEX_SIGN_IN_TEXT = re.compile(r"(?:Your access token could not be refreshed|Your refresh token|You(?:'|’)re not logged in|"
                                  r"Please log out and sign in again|Please log in again|Not signed in)", re.I)
+
+_CLAUDE_CONTEXT_TEXT = re.compile(r"Prompt is too long\b", re.I)
+_CODEX_CONTEXT_TEXT = re.compile(r"Codex ran out of room in the model(?:'|’)s context window\b", re.I)
 
 _CLAUDE_RESETS = re.compile(r"\bresets?\s+(?:at\s+)?(.{1,%d}?)\s*$" % TEXT_LIMIT, re.I)
 _CODEX_RESETS = re.compile(r"\btry again\s+((?:at|in)\s+.{1,%d}?)\s*\.?\s*$" % TEXT_LIMIT, re.I)
@@ -169,11 +177,24 @@ def _info(value):
     return value if isinstance(value, dict) else {}
 
 
-def classify_claude(error=None, api_error=None, status=None, rate_limit_info=None, text=None):
+def _context_full():
+    return {"kind": CONTEXT_FULL, "resets_at": None, "resets_text": None}
+
+
+def _says_context_full(provider, text):
+    """Whether the sentence starts with the client's known wording for a full context window."""
+    pattern = _CLAUDE_CONTEXT_TEXT if provider == "claude" else _CODEX_CONTEXT_TEXT
+    return isinstance(text, str) and bool(pattern.match(" ".join(text.split())))
+
+
+def classify_claude(error=None, api_error=None, status=None, rate_limit_info=None, text=None, terminal_reason=None):
     """The label of a failed Claude Code turn from what the CLI reported: ``error`` and ``api_error`` of its synthetic assistant
     message, the HTTP ``status`` (None when the request never got an answer), ``rate_limit_info`` (the message's
     ``api_error_params.rate_limit_info`` or the last ``rate_limit_event``) and the sentence ``text`` (used only as the reset words
-    and, when the CLI sent no code at all, to recognise its known sentence)."""
+    and, when the CLI sent no code at all, to recognise its known sentence). A full context is told by the result's
+    ``terminal_reason`` or by its sentence, whatever code came with it."""
+    if terminal_reason == "prompt_too_long" or _says_context_full("claude", text):
+        return _context_full()
     info = _info(rate_limit_info)
     structured = epoch_to_iso(info.get("resetsAt"))
     if isinstance(error, str) and error:
@@ -196,6 +217,8 @@ def classify_codex(info=None, text=None, rate_limits=None):
     ``rateLimits`` of ``account/rateLimits/updated``), the sentence ``text`` giving the reset words and, when Codex named no
     error kind, its known wording."""
     if isinstance(info, str) and info:
+        if info in CODEX_CONTEXT_INFO:
+            return _context_full()
         if info in CODEX_SIGN_IN_INFO:
             return {"kind": SIGN_IN, "resets_at": None, "resets_text": None}
         if info in CODEX_LIMIT_INFO:
@@ -221,6 +244,8 @@ def classify_text(provider, text):
     """The fallback: the client's known sentence at the start of the error text (nothing else in the text counts)."""
     if not isinstance(text, str):
         return None
+    if _says_context_full(provider, text):
+        return _context_full()
     text = " ".join(text.split())
     limit, sign_in = ((_CLAUDE_LIMIT_TEXT, _CLAUDE_SIGN_IN_TEXT) if provider == "claude" else (_CODEX_LIMIT_TEXT, _CODEX_SIGN_IN_TEXT))
     if limit.match(text):
@@ -233,7 +258,8 @@ def classify_text(provider, text):
 
 def label_of(last_turn, provider):
     """The label of a host's ``last_turn`` record: its own ``error_kind`` when the driver set one, otherwise (a host that started
-    before this existed) the text fallback. None when the turn did not fail or the failure is neither kind."""
+    before this existed) the text fallback. A host from before ``context_full`` says None for a full context, so that one kind is
+    still read from its sentence. None when the turn did not fail or the failure is none of the kinds."""
     if not isinstance(last_turn, dict) or last_turn.get("status") != "error":
         return None
     kind = last_turn.get("error_kind")
@@ -242,7 +268,8 @@ def label_of(last_turn, provider):
         return {"kind": kind, "resets_at": resets_at if isinstance(resets_at, str) else None,
                 "resets_text": words if isinstance(words, str) else None}
     if "error_kind" in last_turn:
-        return None                     # the driver looked and found neither
+        # the driver looked and found nothing; only a driver from before ``context_full`` can have missed that one
+        return _context_full() if _says_context_full(provider, last_turn.get("error")) else None
     reason = last_turn.get("reason")
     if provider == "codex" and isinstance(reason, str) and reason:
         return classify_codex(reason, last_turn.get("error"))

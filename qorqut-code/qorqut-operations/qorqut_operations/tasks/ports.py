@@ -81,16 +81,28 @@ class Boards(Protocol):
                       worker_ids: Sequence[str], uow) -> None: ...
 
 
+class Proof(Protocol):
+    """The host's check that a piece of evidence proves a result on an outcome.
+
+    ``lacking(ctx, kind, identity, uow, *, task_id, not_before)`` returns the names of the fields that keep it from being
+    accepted, empty when it is proof. It only reads; ``identity`` is the stored ID, except a receipt's public ID."""
+
+    def lacking(self, ctx: InvocationContext, kind: str, identity: str, uow, *, task_id: str,
+                not_before: str | None) -> Sequence[str]: ...
+
+
 @dataclass(frozen=True)
 class TaskPorts:
     """All host knowledge of one ``TaskOperations``, built once by trusted assembly code.
 
-    ``boards`` is the one optional part: an assembly without work boards leaves it out."""
+    ``boards`` and ``proof`` are optional: an assembly without work boards leaves the first out, and one without a proof
+    check leaves the second out, so ``tasks_update`` refuses ``evidence`` there."""
 
     assignees: AssigneeRules
     references: NoteReferences
     routing: Routing
     boards: Boards | None = None
+    proof: Proof | None = None
 
     def __post_init__(self):
         if self.boards is not None and not callable(getattr(self.boards, "workers_named", None)):
@@ -106,4 +118,4 @@ class TaskPorts:
             raise AssemblyError("The note reference port lists its reference types and its host-resolved types")
 
 
-__all__ = ["AssigneeRules", "Boards", "NoteReferences", "Routing", "TaskPorts"]
+__all__ = ["AssigneeRules", "Boards", "NoteReferences", "Proof", "Routing", "TaskPorts"]

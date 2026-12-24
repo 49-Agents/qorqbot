@@ -21,6 +21,7 @@ from qorqut_operations.contracts import DomainError, InvocationContext, Principa
 
 from qorqut.extensions import SourceHandlers  # noqa: E402
 from qorqut.inbox.service import InboxService  # noqa: E402
+from qorqut.transport.mcp_presentation import present  # noqa: E402
 from qorqut.mail_engine import arrivals as arrivals_module  # noqa: E402
 from qorqut.mail_engine.arrivals import CURSOR_FILE, EVENT_TYPE, SOURCE_TYPE, Arrivals, source_handler  # noqa: E402
 
@@ -486,6 +487,8 @@ class InboxVisibility(MailArrivalsCase):
         self.assertEqual((item["event_type"], item["summary"]), (EVENT_TYPE, "1 new mail"))
         self.assertEqual(item["mail"]["mailboxes"], [{"address": "me@example.com", "count": 1, "messages": [
             {"sender": "Ann <ann@example.com>", "subject": "Lunch?"}]}])
+        compact = present("inbox_list", {"status": "ok", "data": {"items": [item]}})
+        self.assertEqual(compact["data"]["items"][0]["mail"], item["mail"])
         self.assertNotIn("visibility_json", item)
         self.assertIsNone(item["project_id"])
 

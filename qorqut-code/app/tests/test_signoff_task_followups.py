@@ -183,15 +183,154 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(denied.error['code'], 'forbidden')
         self.assertEqual(self.count('tasks'), before)
 
-    def test_wrong_clause_and_cross_scope_task_cannot_be_bound(self):
+    def test_wrong_clause_cannot_be_bound(self):
         signoff, submission, generation = self.intake('Get screenshots')
         before = self.count('tasks')
         wrong = self.track(signoff, submission, generation, clause_id='another-submission:0')
         self.assertEqual(wrong.error['code'], 'validation_error')
-        cross_scope = self.track(signoff, submission, generation, task_id='project-work')
-        self.assertEqual(cross_scope.error['code'], 'not_found')
         self.assertEqual(self.count('tasks'), before)
         self.assertEqual(self.count('signoff_submission_tasks'), 0)
+
+    def reply(self, ctx, project, task_id):
+        ctx = replace(ctx, project_id=project, review_project_id=project)
+        self.ok(self.app.invoke(ctx, 'tasks_comment', {'scope': 'project' if project else 'global', 'task_id': task_id,
+            'text': 'The venue is booked.', 'for_owner': True}, {'idempotency_key': new_id()}))
+        with self.db.read() as uow:
+            return uow.connection.execute('SELECT id FROM thread_messages WHERE project_id IS ? AND item_id=? '
+                'AND recorder_id=?', (project, task_id, ctx.principal_id)).fetchone()[0]
+
+    def second_project(self, *, authorized):
+        project = new_id()
+        with self.db.transaction() as uow:
+            uow.repository('projects').insert({'id': project, 'name': 'Second project', 'slug': 'second',
+                                               'workspace': 'second'})
+            uow.repository('tasks', project_id=project).insert({'id': 'second-work', 'title': 'Other work',
+                'status': 'working', 'created_by': self.owner})
+        if authorized:
+            self.worker = replace(self.worker, allowed_project_ids=self.worker.allowed_project_ids | {project})
+        return project
+
+    def stored_on(self, task_id):
+        with self.db.read() as uow:
+            rows = []
+            for query in ('SELECT * FROM tasks WHERE id=?', 'SELECT * FROM task_outcomes WHERE task_id=?'):
+                rows += [dict(row) for row in uow.connection.execute(query, (task_id,))]
+            rows += [dict(row) for row in uow.connection.execute('SELECT * FROM inbox_changes')
+                     if task_id in str(dict(row))]
+        return str(rows)
+
+    def test_global_input_tracks_and_handles_a_task_in_an_authorized_project(self):
+        signoff, submission, generation = self.intake('Book the private venue')
+        before = self.count('tasks')
+        tracked = self.ok(self.track(signoff, submission, generation, task_id='project-work', title='Book a venue'))
+        self.assertEqual(tracked['task']['id'], 'project-work')
+        handled = self.ok(self.handle_op('handle', signoff, submission, generation=generation,
+                                         dispositions=tracked['submission']['processing']['dispositions']))
+        self.assertEqual(handled['submission']['processing']['status'], 'handled')
+        replay = self.ok(self.track(signoff, submission, generation, task_id='project-work', title='Book a venue'))
+        self.assertEqual(replay['followup'], tracked['followup'])
+        self.assertEqual(self.count('tasks'), before)
+        self.assertEqual(self.count('signoff_submission_tasks'), 1)
+        self.assertEqual(self.count('task_outcomes'), 1)
+
+        # A project worker reads the reference and never the owner's text.
+        worker = replace(self.agent('global-worker'), project_id=self.project, review_project_id=self.project,
+                         global_capabilities=frozenset())
+        read = self.app.invoke(worker, 'tasks_get', {'scope': 'project', 'task_id': 'project-work'})
+        seen = str(self.ok(read))
+        self.assertIn(f"signoff-submission:{submission['id']}#clause:", seen)
+        self.assertNotIn('private venue', seen)
+        self.assertNotIn('private venue', self.stored_on('project-work'))
+
+    def test_global_input_cannot_reach_a_project_ordubashy_is_not_authorized_in(self):
+        self.second_project(authorized=False)
+        signoff, submission, generation = self.intake('Get screenshots')
+        refused = self.track(signoff, submission, generation, task_id='second-work')
+        self.assertEqual(refused.error['code'], 'not_found')
+        self.assertIn('where Ordubashy is authorized', refused.error['message'])
+        self.assertNotIn('Second project', str(refused.error))
+        self.assertEqual(self.count('task_outcomes'), 0)
+        self.assertEqual(self.count('signoff_submission_tasks'), 0)
+
+    def test_denied_write_in_the_task_project_names_the_project_and_rule(self):
+        signoff, submission, generation = self.intake('Get screenshots')
+        self.policy.modes['tasks_outcome_add'] = 'deny'
+        refused = self.track(signoff, submission, generation, task_id='project-work')
+        self.assertEqual(refused.error['code'], 'policy_denied')
+        self.assertIn('Example project', refused.error['message'])
+        self.assertIn('where Ordubashy is authorized', refused.error['message'])
+        self.assertEqual(self.count('signoff_submission_tasks'), 0)
+
+    def test_project_input_links_to_global_and_never_to_another_project(self):
+        self.second_project(authorized=True)
+        here = replace(self.worker, project_id=self.project, review_project_id=self.project)
+        scope = {'scope': 'project'}
+        signoff = self.ok(self.app.invoke(here, 'signoffs_input_create', {**scope, 'request_key': 'project-ask',
+            'form': {'title': 'Ask', 'explanation': 'Anything?', 'kind': 'question', 'selection_mode': 'none',
+                     'notes_required': True}}, {'idempotency_key': new_id()}))['signoff']
+        self.ok(self.signoffs.respond(replace(self.ctx, project_id=self.project, review_project_id=self.project),
+            signoff['id'], proposal_revision=signoff['proposal_revision'], payload_hash=signoff['payload_hash'],
+            expected_status_revision=signoff['status_revision'], idempotency_key=new_id(), notes='Do both'))
+
+        def step(name, **args):
+            return self.app.invoke(here, name, {**scope, 'signoff_id': signoff['id'], **args},
+                                   {'idempotency_key': new_id()} if name != 'signoffs_get' else None)
+
+        identity = self.ok(step('signoffs_get'))['signoff']['decision']['submission_id']
+        claimed = self.ok(step('signoffs_submission_claim', submission_id=identity, handler_version='v1'))
+        generation = claimed['submission']['processing']['generation']
+        clause = self.ok(step('signoffs_submission_resolve', submission_id=identity, generation=generation,
+            clauses=[{'kind': 'request', 'text': 'Do both'}]))['submission']['processing']['clauses'][0]
+        args = {'submission_id': identity, 'generation': generation, 'clause_id': clause['id'], 'title': 'Do it',
+                'evidence_key': 'artifact', 'evidence_requirement': 'Read it back',
+                'next_check_at': '2099-01-01T00:00:00Z'}
+        refused = step('signoffs_submission_track', task_id='second-work', **args)
+        self.assertEqual(refused.error['code'], 'forbidden')
+        self.assertIn('Second project', refused.error['message'])
+        self.assertIn('only to its own project or to Global', refused.error['message'])
+        self.assertEqual(self.count('task_outcomes'), 0)
+        linked = self.ok(step('signoffs_submission_track', task_id='work', **args))
+        self.assertEqual(linked['task']['id'], 'work')
+        self.ok(step('signoffs_submission_handle', submission_id=identity, generation=generation,
+                     dispositions=linked['submission']['processing']['dispositions']))
+
+    def test_global_input_answered_by_a_reply_on_a_project_task(self):
+        signoff, submission, generation = self.intake('Is the venue booked?')
+        clause = submission['processing']['clauses'][0]
+        answered = lambda reply: self.handle_op('handle', signoff, submission, generation=generation,
+            dispositions=[{'clause_id': clause['id'], 'kind': 'answered',
+                           'ref': {'type': 'task', 'id': 'project-work'}, 'reply_id': reply}])
+        by_owner = self.reply(self.ctx, self.project, 'project-work')
+        self.assertEqual(answered(by_owner).error['code'], 'validation_error')
+        by_agent = self.reply(self.worker, self.project, 'project-work')
+        handled = self.ok(answered(by_agent))
+        self.assertEqual(handled['submission']['processing']['status'], 'handled')
+
+    def test_only_ordubashy_answers_through_a_task_in_another_scope(self):
+        peer = self.agent('global-worker')
+        signoff = self.ok(self.app.invoke(peer, 'signoffs_input_create', {'scope': 'global', 'request_key': 'peer-ask',
+            'form': {'title': 'Ask', 'explanation': 'Anything?', 'kind': 'question', 'selection_mode': 'none',
+                     'notes_required': True}}, {'idempotency_key': new_id()}))['signoff']
+        self.ok(self.submit(signoff, notes='Is the venue booked?'))
+        submission = self.read_submission(signoff, ctx=peer)
+        claimed = self.ok(self.handle_op('claim', signoff, submission, ctx=peer, handler_version='peer-v1'))
+        generation = claimed['submission']['processing']['generation']
+        resolved = self.ok(self.handle_op('resolve', signoff, submission, ctx=peer, generation=generation,
+            clauses=[{'kind': 'question', 'text': 'Is the venue booked?'}]))
+        clause = resolved['submission']['processing']['clauses'][0]
+
+        def answered(project, task_id):
+            reply = self.reply(peer, project, task_id)
+            return self.handle_op('handle', signoff, submission, ctx=peer, generation=generation,
+                dispositions=[{'clause_id': clause['id'], 'kind': 'answered',
+                               'ref': {'type': 'task', 'id': task_id}, 'reply_id': reply}])
+
+        refused = answered(self.project, 'project-work')
+        self.assertEqual(refused.error['code'], 'forbidden')
+        self.assertIn('Only the current Ordubashy', refused.error['message'])
+        self.assertIn('Example project', refused.error['message'])
+        handled = self.ok(answered(None, 'work'))
+        self.assertEqual(handled['submission']['processing']['status'], 'handled')
 
     def test_settled_followup_replay_cannot_reopen_or_duplicate_work(self):
         signoff, submission, generation = self.intake('Get screenshots')

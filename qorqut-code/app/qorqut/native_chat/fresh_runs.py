@@ -26,6 +26,19 @@ For every agent that has work it does one of three things:
   the run is recorded as dealt with and the failure logged. A finished run whose conversation is already gone, or is not
   the one the agent runs now, is only recorded: nothing is opened for it.
 
+A source that sets ``replaces_at_limit`` also has the context size of a running run's conversation watched, against the limit
+at which compaction asks other agents for a handoff (``compaction.limit``). A full conversation is closed, in the middle of a
+turn too, and once it is gone the run is put back to waiting, so that it starts again as any waiting run does; a run that has
+had ``run_attempts`` conversations is abandoned instead (``_context_full``). The run stays running until the conversation is
+gone, so what the agent finishes meanwhile is taken, and a finished run is not started again.
+
+A source that sets ``closes_finished`` also has the conversation of a finished run closed with nothing opened in its place
+(``_end``): when the agent has nothing to watch, start or replace, and the conversation its host runs is one the source calls
+finished (``finished_conversation``), it is closed gracefully once the agent is idle and the owner has nothing on its way to
+it (``SessionOpener.owner_on_the_way``). The agent is not turned off. Nothing is
+written: a host that still runs that conversation after the retry pause is asked again, up to ``start_attempts`` times
+(counted in memory).
+
 Each agent has its own start in flight and its own retry pause, so one agent's failure or wait never touches another's. An
 agent has at most one running run across all sources, and a waiting run of any source waits while the agent has a running
 one. When an agent has waiting runs in several sources, the one that starts is that of the first registered source whose
@@ -55,6 +68,7 @@ from qorqut_operations.storage.database import labelled
 
 from . import store
 from .session_work import HELD
+from .compaction import limit
 
 LOG = logging.getLogger(__name__)
 
@@ -67,6 +81,7 @@ RUN_ATTEMPTS = 2                          # conversations a run gets before it i
 
 START_FAILED = 'A fresh conversation could not be started'
 CONVERSATION_ENDED = 'The conversation ended before the run was finished'
+CONTEXT_FULL = 'The conversation reached its context limit before the run was finished'
 
 
 class Cancelled(Exception):
@@ -98,9 +113,12 @@ class RunSource:
     stall = STALL
     start_attempts = START_ATTEMPTS
     run_attempts = RUN_ATTEMPTS
+    replaces_at_limit = False             # whether a running run's conversation is replaced when its context is full
+    closes_finished = False               # whether a finished run's conversation is closed with nothing opened after it
 
     def agents(self, conn) -> list[str]:
-        """The agents that have a waiting or a running run, and those with a finished run that ``after_finish`` will name."""
+        """The agents that have a waiting or a running run, and those with a finished run that ``after_finish`` will name
+        or whose conversation is to be closed (``closes_finished``)."""
         raise NotImplementedError
 
     def running(self, conn, agent_id: str) -> dict | None:
@@ -153,6 +171,11 @@ class RunSource:
         will not have the agent's conversation closed now (the agent holds other work, say): the driver only asks."""
         return None
 
+    def finished_conversation(self, conn, agent_id: str, conversation_id: str) -> bool:
+        """Whether this is the conversation of a finished run of this agent. Asked only of a source with
+        ``closes_finished``."""
+        return False
+
     def mark_after_finish(self, uow, run: dict, now: str) -> bool:
         """Record that the finished run's conversation was dealt with, so ``after_finish`` does not name it again. The driver
         calls it once the fresh conversation opened, when the conversation was already gone, or when replacing it failed for
@@ -173,6 +196,8 @@ class FreshRuns:
         self._seen: dict[tuple[str, str], float] = {}   # per (source, run): when its conversation was last recorded
         self._flows: dict[str, dict] = {}               # per agent: the start in flight, its outcome once the thread is done
         self._closings: dict[tuple[str, str], int] = {}  # per (source, run): how many times replacing its conversation failed
+        self._endings: dict[str, tuple[str, int, float]] = {}  # per agent: (conversation, closes asked, not asked before)
+        self._full: dict[tuple[str, str], tuple[int, float]] = {}  # per (source, run): (attempt that filled, next close)
 
     def _thread(self, target, *args) -> None:
         work = self._work_tracker()
@@ -228,6 +253,10 @@ class FreshRuns:
             work = self._work(uow.connection, busy)
         for agent_id, running, start, closing in work:
             self._guarded(self._act, opener, agent_id, running, start, closing, tick)
+            if running is None and start is None and closing is None:
+                for source in self._sources:
+                    if source.closes_finished:
+                        self._guarded(self._end, opener, source, agent_id, tick)
 
     def _work(self, conn, busy) -> list[tuple]:
         """For each agent that has work and no start in flight: ``(agent id, (source, running run) or None, (source, waiting
@@ -275,14 +304,21 @@ class FreshRuns:
 
     # ----- what the host says -----------------------------------------------------------------------------------------
 
-    def _conversation(self, opener, agent_id):
-        """``(conversation id or None when no session runs, phase)``; raises when the session cannot be verified now."""
+    def _status(self, opener, agent_id):
+        """What the agent's host says, or None when no session runs; raises when the session cannot be verified now."""
         host = opener.managed.handle(agent_id)
         if host is None:
-            return None, None
+            return None
         status = host.client.status() if host.client is not None else None
         if not isinstance(status, dict) or status.get('status') != 'ok':
             raise DomainError('host_unverified', "The agent's session could not be read", retryable=True)
+        return status
+
+    def _conversation(self, opener, agent_id):
+        """``(conversation id or None when no session runs, phase)``; raises when the session cannot be verified now."""
+        status = self._status(opener, agent_id)
+        if status is None:
+            return None, None
         return str(status.get('session_id') or ''), status.get('phase')
 
     def _began(self, agent_id, conversation):
@@ -305,11 +341,18 @@ class FreshRuns:
         """A running run stays running while its conversation runs. One whose conversation has been gone for the source's
         ``stall`` gets a second fresh conversation, then is given up."""
         try:
-            conversation, _ = self._conversation(opener, run['agent_id'])
+            status = self._status(opener, run['agent_id'])
         except Exception:  # noqa: BLE001 - not known to be gone: looked at again on a later pass
             return
+        conversation = None if status is None else str(status.get('session_id') or '')
         now, seen = self._clock(), (source.name, run['id'])
+        if self._full.get(seen, (None,))[0] == run['attempts']:
+            self._context_full(opener, source, run, conversation, tick)     # closing it was asked: see it through
+            return
         if run['conversation_id'] and conversation == run['conversation_id']:
+            if source.replaces_at_limit and self._over_limit(status):
+                self._context_full(opener, source, run, conversation, tick)
+                return
             if tick - self._seen.get(seen, float('-inf')) >= source.seen_seconds:
                 self._seen[seen] = tick
                 self._record(source, 'mark_seen', run, stamp(now))
@@ -337,6 +380,38 @@ class FreshRuns:
         else:
             self._record(source, 'mark_abandoned', run, CONVERSATION_ENDED, None, stamp(now))
             LOG.warning('%s %s was abandoned: its conversation ended before it was finished', source.label, run['id'])
+
+    # ----- a full conversation ----------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _over_limit(status) -> bool:
+        usage = status.get('usage') if isinstance(status.get('usage'), dict) else {}
+        tokens = usage.get('tokens')
+        return isinstance(tokens, int) and tokens >= limit(usage.get('window'))
+
+    def _context_full(self, opener, source, run, conversation, tick) -> None:
+        """The running run's conversation can take no more. While the host runs it (``conversation``) it is asked to close,
+        which ends a turn in progress, and again after the retry pause; once it is gone the run is put back to waiting, or
+        given up when it has had its conversations. Neither is written for a run the agent finished meanwhile."""
+        key = (source.name, run['id'])
+        if conversation == run['conversation_id']:
+            attempt, not_before = self._full.get(key, (None, 0.0))
+            if attempt == run['attempts'] and tick < not_before:
+                return
+            self._full[key] = (run['attempts'], tick + source.retry_seconds)
+            LOG.info('%s %s: its conversation %s is full and is closed', source.label, run['id'], conversation)
+            try:
+                opener.managed.close(run['agent_id'], 'graceful')
+            except Exception:  # noqa: BLE001 - asked again after the pause
+                LOG.info('%s: closing the full conversation %s failed', source.label, conversation, exc_info=True)
+            return
+        self._seen.pop(key, None)
+        if run['attempts'] < source.run_attempts:
+            self._record(source, 'mark_waiting', run, clear_seen=True)
+        else:
+            self._record(source, 'mark_abandoned', run, CONTEXT_FULL, None, stamp(self._clock()))
+            LOG.warning('%s %s was abandoned: its conversation reached the context limit', source.label, run['id'])
+        self._full.pop(key, None)
 
     # ----- starting ---------------------------------------------------------------------------------------------------
 
@@ -476,6 +551,38 @@ class FreshRuns:
         if outcome[0] != 'opened':
             self._retry_at[agent_id] = self._monotonic() + source.retry_seconds
         del self._flows[agent_id]
+
+    def _end(self, opener, source, agent_id, tick) -> None:
+        """Close the conversation of a finished run, and open nothing, once the agent is idle in it. A turn is never
+        stopped, and the agent stays on, so its next run starts as any other. While the owner has something on its way to
+        the agent the session is left alone and looked at again on a later pass: an idle host may not have it yet."""
+        try:
+            conversation, phase = self._conversation(opener, agent_id)
+        except Exception:  # noqa: BLE001 - a session that cannot be read now is read again on a later pass
+            return
+        asked = self._endings.get(agent_id)
+        if asked is not None and asked[0] != conversation:
+            del self._endings[agent_id]                       # that conversation is gone: the count was its own
+            asked = None
+        if not conversation or phase != 'idle':
+            return
+        if asked is not None and (tick < asked[2] or asked[1] >= source.start_attempts):
+            return
+        with labelled(self.database, 'native_chat.fresh_runs.end'), self.database.read() as uow:
+            if not source.finished_conversation(uow.connection, agent_id, conversation):
+                return
+        count = 1 if asked is None else asked[1] + 1
+        with opener.owner_on_the_way(agent_id) as coming:         # the last check: no open starts between it and the close
+            if coming:
+                return
+            self._endings[agent_id] = (conversation, count, tick + source.retry_seconds)
+            try:
+                opener.managed.close(agent_id, 'graceful')
+            except Exception:  # noqa: BLE001 - tried again after the pause
+                LOG.info('%s: closing the finished conversation %s failed', source.label, conversation, exc_info=True)
+        if count >= source.start_attempts:
+            LOG.warning('%s: the finished conversation %s was asked to close for the last time', source.label, conversation)
+
 
 
 __all__ = ['FreshRuns', 'RunSource', 'moment', 'stamp']

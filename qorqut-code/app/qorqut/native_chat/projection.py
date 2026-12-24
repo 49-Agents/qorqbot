@@ -323,11 +323,14 @@ class ProjectorState:
     bound: bool = False  # Codex: this rollout's ``session_meta`` named this conversation (so later records are its own)
     handoff_seen: bool = False
     handoff_hidden: bool = False
+    # Claude: an empty final record ended the turn. A later record of the same message may still hold the reply, so the end
+    # is only certain, and reported, at the next input. The value is the record's time, or "" without one.
+    silent: str | None = None
 
     def dump(self) -> dict:
         return {"turn_open": self.turn_open, "turn_done": self.turn_done, "candidate": self.candidate, "origin": self.origin,
                 "work": self.work, "bound": self.bound, "handoff_seen": self.handoff_seen,
-                "handoff_hidden": self.handoff_hidden, "provenance_version": PROVENANCE_VERSION}
+                "handoff_hidden": self.handoff_hidden, "silent": self.silent, "provenance_version": PROVENANCE_VERSION}
 
     def end_turn(self) -> tuple[str, bool]:
         """The origin and work of the turn that just ended, with both reset for the next one."""
@@ -343,7 +346,8 @@ class ProjectorState:
         origin = value.get("origin")
         return cls(bool(value.get("turn_open")), bool(value.get("turn_done")), candidate if isinstance(candidate, dict) else None,
                    origin if origin in {ORIGIN_USER, ORIGIN_NUDGE, ORIGIN_SYSTEM} else None, bool(value.get("work")),
-                   bool(value.get("bound")), bool(value.get("handoff_seen")), bool(value.get("handoff_hidden")))
+                   bool(value.get("bound")), bool(value.get("handoff_seen")), bool(value.get("handoff_hidden")),
+                   value.get("silent") if isinstance(value.get("silent"), str) else None)
 
 
 @dataclass
@@ -357,6 +361,8 @@ class Result:
     extra: tuple[Entry, ...] = ()
     handoff_start: bool = False
     handoff_end: bool = False
+    silent_end: bool = False  # the turn ended with no visible reply; ``silent_at`` is when, if the record says
+    silent_at: str | None = None
 
     @property
     def entries(self) -> tuple[Entry, ...]:
@@ -446,6 +452,7 @@ class Projector:
         if not text.strip():
             if final:
                 self.state.end_turn()  # the turn ended without a visible reply; the next one starts fresh
+                self.state.silent = _timestamp(value) or ""
             return Result()
         hidden = internal_notification(text) or (self.hide_handoff and self.state.handoff_hidden)
         entry = Entry(identity[0], identity[1], SPEAKER_AGENT, _entry_text(text), record.offset, record.length, _timestamp(value),
@@ -459,6 +466,7 @@ class Projector:
             reply = message.get("id") if isinstance(message.get("id"), str) and message.get("id") else None
             key = (KIND_NATIVE, reply) if reply else identity
             origin, work = self.state.end_turn()
+            self.state.silent = None
             completion = Completion(key[0], key[1], record.offset, record.length, _timestamp(value), text.strip(), origin, work)
         return Result(entry=entry, completion=completion)
 
@@ -474,7 +482,8 @@ class Projector:
             return Result(hidden=True, handoff_start=first)
         if _INTERRUPT_RECORD.fullmatch(text.strip()):
             self.state.end_turn()
-            return Result(hidden=True)
+            self.state.silent = None
+            return Result(hidden=True, silent_end=True, silent_at=_timestamp(value))
         if stripped.startswith("<command-name>"):
             command = _COMMAND_RECORD.match(stripped)
             if command is None:
@@ -503,7 +512,8 @@ class Projector:
         if self.state.origin is None:
             # The first input of a turn names who started it; a later one (steering) does not change that.
             self.state.origin = ORIGIN_USER if system is None else ORIGIN_NUDGE if system == NUDGE_TYPE else ORIGIN_SYSTEM
-        return Result(entry=entry, handoff_end=ended)
+        silent, self.state.silent = self.state.silent, None
+        return Result(entry=entry, handoff_end=ended, silent_end=silent is not None, silent_at=silent or None)
 
     @staticmethod
     def _record_entries(identity, receipts, inputs, value, record) -> Result:
@@ -567,7 +577,7 @@ class Projector:
             if inner in CODEX_TURN_ABORT:
                 state.turn_open, state.turn_done, state.candidate = False, False, None
                 state.end_turn()
-                return Result()
+                return Result(silent_end=True, silent_at=_timestamp(value))
             if inner in CODEX_TURN_END:
                 return self._codex_turn_end(payload, value, record)
             return Result()
@@ -615,4 +625,4 @@ class Projector:
                           partial=False, turn_end=True)
             return Result(entry=entry, completion=Completion(KIND_RAW, key, record.offset, record.length, _timestamp(value),
                                                              last.strip(), origin, work))
-        return Result()
+        return Result(silent_end=True, silent_at=_timestamp(value))

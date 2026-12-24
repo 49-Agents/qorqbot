@@ -14,12 +14,26 @@ Which positions are ids is read from the argument names and from the schema:
 * the timeline ids a filing removes, answers or drops (``entry_id``, ``question_id``), the Signoff ids and references
   (``signoff_id``, ``previous_review_id``, ``link_id``, ``supersedes_signoff_id``) and the submission an intake operation
   handles (``submission_id``, which an inbox item and ``signoffs_get`` show as the submission's public id);
-* every field whose schema accepts a ``format: uuid`` (all of them accept a public id too, see ``plans.UUID``), except a
-  bare ``id``: that names a record the caller is about to create (a new table row, a new Task) as often as one it read, and
-  a chosen id must never be rewritten;
+* every other field whose name ends in ``_id`` or ``_ids`` (``outcome_id``, ``agent_id``, an extension's ``site_id``),
+  whatever its schema says: outputs show every internal id as its public id, so an agent types one back wherever an id
+  goes, and a plain-string schema (``IDENTITY``) cannot say which positions those are. Only a registered public id
+  changes, so an outside id (a model, a calendar, a message) passes on as it was given;
+* a ``document_id`` typed as plain text (``context_get``) is one of those fields with a limit: an older document may
+  have an id of its own that reads like a public id. A value that is some document's own id stays as it was given, and
+  the read, which knows its scope, refuses it when it also names another document. A name of another kind stays too;
+* every field whose schema accepts a ``format: uuid`` (all of them accept a public id too, see ``plans.UUID``), a bare
+  ``id`` included: a uuid-typed ``id`` names a record that exists (the table row a write patches; inserting omits it).
+  A bare ``id`` typed as plain text is never rewritten: that is where a caller chooses a new record's id (a new Task, a
+  batch item), and a chosen id must never be rewritten;
 * the ``id`` of a reference object that states its own ``type`` (a note reference, a timeline item, a viewbox item), and
   the ``id`` of every reference the operation declares with a fixed kind (``Ref(('report_task',), kind='task')``: a
-  report's Task, which carries no ``type`` because the declaration already says what it names).
+  report's Task, which carries no ``type`` because the declaration already says what it names);
+* the ``message_id`` of a ``note_refs`` item (the owner note an acknowledgement names) and the ``reply_id`` of a
+  ``dispositions`` item (the reply that answered a clause). Only inside these lists: any other ``message_id`` is a
+  provider's own id (mail, chat, the source of a relayed statement) and is never rewritten;
+* an ``inbox_resolve`` item's ``reply_id``, ``next_actor_id``, ``evidence.id`` and ``ref.id``. The item's ``task_id``
+  and every other Task id are translated by name already, and the item's ``ref`` states its own ``type``. A receipt
+  item's ID is the receipt's public name, which ``resolve_receipt_id`` takes, so it is left as given.
 
 Nothing else is touched: an opaque payload (a cell, a JSON field) is not walked, so a cell whose text happens to read like
 a public id keeps its text."""
@@ -41,8 +55,35 @@ SUBMISSION_ID_FIELDS = frozenset({"submission_id"})
 # a reference whose schema types it as a plain string (a focus or source reference: {type, id, project_id}).
 PROJECT_ID_FIELDS = frozenset({"project_id", "review_project_id"})
 ID_FIELDS = TASK_ID_FIELDS | TIMELINE_ID_FIELDS | SIGNOFF_ID_FIELDS | SUBMISSION_ID_FIELDS | PROJECT_ID_FIELDS
+# Any other argument named like an id: every output shows ids as public ids, so these get one typed back.
+ID_SUFFIXES = ("_id", "_ids")
+# The list arguments whose items name records in positions of their own: a list name maps to the item fields holding an
+# ID, and a dotted name is a nested object field. These names are not in ID_FIELDS: elsewhere a ``message_id`` belongs to
+# a mail or chat provider, or to the source of a relayed statement. Only fields the item schema declares are translated,
+# so this adds no translation to an operation that has no such field.
+LIST_ITEM_ID_FIELDS = {
+    "note_refs": ("message_id",),
+    "dispositions": ("reply_id",),
+    "items": ("reply_id", "next_actor_id", "evidence.id", "ref.id"),
+}
 # A reference object states the kind it names, so its own ``id`` is an existing record even though its name is bare.
 REFERENCE_FIELDS = ("type", "id")
+# The public ID kind of an inbox event, whose stored target is its integer ID as text. A schema position that takes an
+# event ID says so with ``x-record``: argument names cannot, since calendar and CRM have event ids of their own.
+INBOX_EVENT_KIND = "inbox_event"
+
+
+def inbox_event_id(connection, value):
+    """The integer inbox event ID the string ``value`` names, or ``value`` itself when it names none. A public ID is
+    looked up first; digits that name no public ID are the internal ID. (A JSON integer is never looked up.)"""
+    if public_ids.is_public(value):
+        row = connection.execute("SELECT target FROM public_ids WHERE kind=? AND id=? COLLATE NOCASE",
+                                 (INBOX_EVENT_KIND, value)).fetchone()
+        if row is not None:
+            return int(row[0])
+    if value.isascii() and value.isdigit() and value[0] != "0" and len(value) <= 18:
+        return int(value)
+    return value
 
 
 def translate(connection, schema, arguments, references=None):
@@ -59,10 +100,43 @@ def _value(connection, schema, value, name):
         return _object(connection, schema, value)
     if isinstance(value, list):
         items = schema.get("items") if isinstance(schema, Mapping) else None
-        return [_value(connection, items, item, name) for item in value]
+        values = [_value(connection, items, item, name) for item in value]
+        fields = tuple(field for field in LIST_ITEM_ID_FIELDS.get(name, ())
+                       if field.partition(".")[0] in _properties(items))
+        if fields:
+            return [_listed(connection, item, fields) for item in values]
+        return values
+    if isinstance(value, str) and isinstance(schema, Mapping) and schema.get("x-record") == INBOX_EVENT_KIND:
+        return inbox_event_id(connection, value)
     if isinstance(value, str) and _names_record(name, schema):
+        if name == "document_id" and not _takes_uuid(schema):
+            return _document(connection, value)
         return _resolved(connection, value)
     return value
+
+
+def _document(connection, value):
+    """The stored id of the document ``value`` names, or ``value`` itself when it is already some document's own id."""
+    if connection.execute("SELECT 1 FROM documents WHERE id=?", (value,)).fetchone() is not None:
+        return value
+    return _resolved(connection, value, "record")
+
+
+def _listed(connection, item, fields):
+    """One item of a list argument with each named field translated; a dotted field names a nested object field, and a
+    value that is not an object or not a string is left exactly as given."""
+    if not isinstance(item, Mapping):
+        return item
+    for field in fields:
+        head, _, rest = field.partition(".")
+        if not rest:
+            if isinstance(item.get(head), str):
+                item = {**item, head: _resolved(connection, item[head])}
+            continue
+        nested = item.get(head)
+        if isinstance(nested, Mapping) and isinstance(nested.get(rest), str):
+            item = {**item, head: {**nested, rest: _resolved(connection, nested[rest])}}
+    return item
 
 
 def _object(connection, schema, values):
@@ -93,8 +167,13 @@ def _properties(schema) -> Mapping:
 def _names_record(name, schema) -> bool:
     if name in ID_FIELDS:
         return True
-    # A bare ``id`` is a chosen new id as often as a reference; only the reference form above rewrites it.
-    return name is not None and name != "id" and _takes_uuid(schema)
+    if name is None:
+        return False
+    # A plain-text bare ``id`` is where a caller chooses a new record's id; only a uuid-typed one, or the reference form
+    # above, names a record that exists.
+    if name == "id":
+        return _takes_uuid(schema)
+    return name.endswith(ID_SUFFIXES) or _takes_uuid(schema)
 
 
 def _takes_uuid(schema) -> bool:
@@ -106,9 +185,10 @@ def _takes_uuid(schema) -> bool:
 
 
 def _resolved(connection, value, kind=None):
-    """The stored id ``value`` names, when it names a record of ``kind`` (any kind when none is declared)."""
+    """The stored id ``value`` names, when it names a record of ``kind`` (any kind when none is declared). A receipt has no
+    other id than its public one: what stands behind it is a key, which ``resolve_receipt_id`` reads."""
     found = public_ids.resolve(connection, value)
-    return value if found is None or (kind is not None and found[0] != kind) else found[1]
+    return value if found is None or found[0] == "receipt" or (kind is not None and found[0] != kind) else found[1]
 
 
 def _declared(connection, arguments, references):
@@ -138,5 +218,5 @@ def _holding(connection, value, path, kind, id_key):
     return value
 
 
-__all__ = ["ID_FIELDS", "PROJECT_ID_FIELDS", "SIGNOFF_ID_FIELDS", "SUBMISSION_ID_FIELDS", "TASK_ID_FIELDS",
+__all__ = ["ID_FIELDS", "ID_SUFFIXES", "PROJECT_ID_FIELDS", "SIGNOFF_ID_FIELDS", "SUBMISSION_ID_FIELDS", "TASK_ID_FIELDS",
            "TIMELINE_ID_FIELDS", "translate"]

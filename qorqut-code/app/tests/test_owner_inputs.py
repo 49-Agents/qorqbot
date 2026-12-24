@@ -372,6 +372,32 @@ class OwnerInputsTests(unittest.TestCase):
     def stamp_thread(self, text, when):
         self.write("UPDATE owner_conversation_messages SET created_at=? WHERE body=?", (when, text))
 
+    def table(self, title="Suppliers"):
+        identity = new_id()
+        self.write('INSERT INTO "data_tables"(project_id,id,title,columns_json,created_by,created_at,updated_at) '
+                   "VALUES(NULL,?,?,'[]',?,?,?)", (identity, title, self.lead, COVERED, COVERED))
+        return identity
+
+    def focus_card(self, title, when, notes):
+        """The owner's Focus board, as the service has it, with a card and the owner's notes on it."""
+        from qorqut.inbox.attention import AttentionBoard
+        labels = {"signoff": "Renew the domain", "task": "Linden contract", "table": "Suppliers", "focus_card": title}
+        legacy = SimpleNamespace(app=self.runtime.application, signoffs=self.runtime.signoffs,
+                                 resolve=lambda ctx, found, uow: {**found, "label": labels[found["type"]], "project_slug": None})
+        self.runtime.application.attention = AttentionBoard(legacy).register()
+        identity = new_id()
+        self.write("INSERT INTO focus_cards(id,source_key,position,created_by,created_at,updated_at,display_name) "
+                   "VALUES(?,?,?,?,?,?,?)", (identity, "card-" + identity, 1, self.owner, when, when, title))
+        for number, body, written in notes:
+            self.write("INSERT INTO focus_notes(id,card_id,body,created_by,created_at) VALUES(?,?,?,?,?)",
+                       (number, identity, body, self.owner, written))
+        return identity
+
+    def note(self, item, on, onto, body, who, when):
+        """One note the owner, or an agent, wrote in the discussion on a Task or a table."""
+        self.write("INSERT INTO thread_messages(project_id,id,item_type,item_id,kind,body,author_id,recorder_id,created_at) "
+                   "VALUES(NULL,?,?,?,?,?,?,?,?)", (item, on, onto, "comment", body, who, who, when))
+
     # ----- tests -----------------------------------------------------------------------------------------------------
 
     def test_the_owners_words_in_every_chat_come_back_exactly_in_time_order(self):
@@ -548,10 +574,89 @@ class OwnerInputsTests(unittest.TestCase):
                 found = self.runtime.owner_inputs.addressed(ctx, uow, since=at(9), until=at(13), ids=(carried, thread, theirs))
                 self.assertEqual([(item["id"], item["channel"]) for item in found], [(thread, "thread"), (carried, "chat"), (theirs, "chat")])
 
+    def test_the_coordinators_handoff_lists_the_owners_notes_where_they_were_written(self):
+        """The owner's notes on a card, a Task, a table and a focus card are messages a handoff answers for; an agent's own
+        note in a discussion is not one of them, and another agent's handoff lists no notes at all."""
+        from qorqut.domains.compaction_handoff import where
+        signoff = create(self.runtime, "Opening message")
+        task, table = self.task(), self.table()
+        self.focus_card("Cash flow", at(12), [("f1", "Chase the bank.", at(12))])
+        self.write("INSERT INTO signoff_notes(id,signoff_id,body,created_by,created_at) VALUES('n1',?,?,?,?)",
+                   (signoff["id"], "Approved, but cap it at 500.", self.owner, at(10)))
+        self.note("t1", "task", task, "Get quotes from all three.", self.owner, at(9))
+        self.note("t2", "table", table, "Two suppliers only.", self.owner, at(11))
+        self.note("t3", "task", task, "Ordered the quotes.", self.lead, at(9, 30))
+        with self.runtime.database.read() as uow, patch.object(PrivateConversations, "source_check", return_value=None):
+            # The owner reads the coordinator's list; the Focus board is a dashboard read, so its note has a place here.
+            found = self.runtime.owner_inputs.addressed(self.runtime.owner, uow, since=at(8), until=at(13))
+            own = self.runtime.owner_inputs.addressed(self.runtime.worker, uow, since=at(8), until=at(13))
+        self.assertEqual([(item["id"], item["channel"], item["text"], where(item)) for item in found], [
+            ("task-note:t1", "note", "Get quotes from all three.", 'note on Task "Linden contract"'),
+            ("signoff-note:n1", "note", "Approved, but cap it at 500.", 'note on card "Renew the domain"'),
+            ("task-note:t2", "note", "Two suppliers only.", 'note on table "Suppliers"'),
+            ("focus-note:f1", "note", "Chase the bank.", 'note on focus card "Cash flow"')])
+        self.assertEqual(found[1]["place"], {"type": "signoff", "id": signoff["id"], "project_id": None, "title": "Renew the domain"})
+        self.assertEqual(own, [])
+
+    def test_a_note_named_by_its_id_is_listed_before_the_period_and_never_for_another_agent(self):
+        """A handoff carries a note it left open by the id of that note, whatever kind of note it is. A note whose record the
+        caller may not read now is still listed, without text, as a chat message that cannot be read is."""
+        signoff = create(self.runtime, "Opening message")
+        task = self.task()
+        self.focus_card("Cash flow", at(7), [("f1", "Chase the bank.", at(7))])
+        self.write("INSERT INTO signoff_notes(id,signoff_id,body,created_by,created_at) VALUES('n1',?,?,?,?)",
+                   (signoff["id"], "Cap it at 500.", self.owner, at(7)))
+        self.note("t1", "task", task, "Get quotes.", self.owner, at(7, 10))
+        carried = ("signoff-note:n1", "task-note:t1", "focus-note:f1", "task-note:missing")
+        with self.runtime.database.read() as uow, patch.object(PrivateConversations, "source_check", return_value=None):
+            found = self.runtime.owner_inputs.addressed(self.runtime.coordinator, uow, since=at(9), until=at(13), ids=carried)
+            own = self.runtime.owner_inputs.addressed(self.runtime.worker, uow, since=at(9), until=at(13), ids=carried)
+        self.assertEqual([(item["id"], item["channel"], item["text"]) for item in found], [
+            ("focus-note:f1", "note", None), ("signoff-note:n1", "note", "Cap it at 500."), ("task-note:t1", "note", "Get quotes.")])
+        self.assertEqual(own, [])
+
+    def role(self, role):
+        """Give the fixture's worker another role."""
+        self.write("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.role.id',?) WHERE agent_id=?", (role, self.worker))
+
+    def test_a_worker_reads_the_owners_messages_in_its_own_chat_by_id_and_gets_the_message_alone(self):
+        long = "Clean the list. " * 500
+        mine, offset = self.turn(self.worker, long, at(10), via="chat")
+        self.answer(self.worker, offset, at(10, 5))
+        hidden, _ = self.turn(self.worker, "secret-code-4417", at(11), redacted=True)
+        for role in ("global-worker", "learning-applier"):
+            self.role(role)
+            self.assertEqual(self.read({"id": mine}, ctx=self.runtime.worker, operation="conversation_history_get")["item"], {
+                "id": mine, "at": at(10), "channel": "chat", "text": long, "chars": len(long), "truncated": False,
+                "redacted": False}, role)
+        withheld = self.read({"id": hidden}, ctx=self.runtime.worker, operation="conversation_history_get")["item"]
+        self.assertEqual((withheld["text"], withheld["redacted"]), (None, True))
+        delegated = replace(self.runtime.worker, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
+                            delegation_generation=1)
+        with self.runtime.database.read() as uow, self.assertRaises(DomainError) as refusal:
+            self.runtime.owner_inputs.get(delegated, {"id": mine}, None, uow)
+        self.assertEqual(refusal.exception.code, "forbidden")
+
+    def test_a_worker_is_refused_every_other_message_and_not_told_whether_it_exists(self):
+        theirs, _ = self.turn(self.lead, "Send the contract.", at(9))
+        create(self.runtime, "Did the supplier confirm?")
+        with self.runtime.database.read() as uow:
+            thread = "thread:" + uow.connection.execute("SELECT id FROM owner_conversation_messages").fetchone()[0]
+        own_reply = self.said(self.worker, "Cleaned.", at(10))
+        answers = []
+        for identity in (theirs, thread, own_reply, "task-note:" + new_id(), "chat:" + "0" * 64):
+            result = self.runtime.application.invoke(self.runtime.worker, "conversation_history_get",
+                                                     {"scope": "global", "id": identity}, InvocationOptions(idempotency_key=new_id()))
+            answers.append((plain(result.error)["code"], plain(result.error)["message"]))
+        self.assertEqual(set(answers), {("forbidden", "You may read here only the owner's messages in your own chat")})
+
     def test_only_the_owner_and_the_coordinator_in_person_may_read(self):
         self.turn(self.lead, "Send the contract.", at(9))
         for operation, args in (("conversation_history_search", {}), ("conversation_history_get", {"id": "chat:" + "0" * 64})):
             self.assertEqual(self.refused(self.runtime.worker, operation, args), "forbidden")
+        self.role("watcher")
+        mine, _ = self.turn(self.worker, "Watch the mail.", at(9), via="chat")
+        self.assertEqual(self.refused(self.runtime.worker, "conversation_history_get", {"id": mine}), "forbidden")
         delegated = replace(self.runtime.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
                             delegation_generation=1)
         with self.runtime.database.read() as uow:
@@ -658,10 +763,14 @@ class OwnerInputsTests(unittest.TestCase):
             decide = lambda role, overrides=None: resolve_operation_policy(      # noqa: E731
                 name, {}, overrides or {}, registry, role_id=role, scope="global")
             self.assertEqual((decide("ordubashy").mode, decide("ordubashy", {name: "deny"}).mode), ("allow", "deny"))
-            for role in ("worker", "learning-applier", None):
+            for role in ("worker", None, *(("global-worker", "learning-applier") if name.endswith("search") else ())):
                 self.assertEqual((decide(role).mode, decide(role).provenance), ("deny", "conversation_history_ordubashy_only"), role)
                 # No override opens it to another role.
                 self.assertEqual(decide(role, {name: "allow"}).mode, "deny", role)
+        # A worker may call the read by id; its handler limits it to the owner's messages in its own chat.
+        for role in ("global-worker", "learning-applier"):
+            self.assertEqual(resolve_operation_policy("conversation_history_get", {}, {}, registry, role_id=role, scope="global").mode,
+                             "allow", role)
         # A worker that reached the handler all the same is refused there too.
         self.assertEqual(self.refused(self.runtime.worker, args={"query": "linden"}), "forbidden")
 

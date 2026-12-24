@@ -118,7 +118,15 @@ the session, if it differs from the time it was queued), `queued_mid_turn`, `rec
 | Conversations | `prev_conversation`, `next_conversation`, `compaction_id` |
 | Messages | `final`, `via` |
 | Thinking | `thinking_ms`, `thinking_tokens` |
+| What made it | `model`, `effort`, `provider`, `account` |
 | Email | `email_subject`, `email_from` |
+
+**What made it.** Every event the model itself produced (its text, its thinking, and every tool call under whichever kind §2
+gives it) carries the model, its effort level, the provider and the signed-in account. `account` is the client's account id,
+never an email address. For Claude Code, model and effort are on the event's own record; provider and account are on the
+client's records before it. For Codex, model and effort come from the turn and the provider from the session; Codex does not
+record which account made a turn, so `account` is missing there. A key the transcript has no value for is left out. Events
+indexed before these keys existed have them only after their conversation is read again.
 
 ## 4. Full by default
 

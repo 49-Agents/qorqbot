@@ -12,6 +12,7 @@ from dataclasses import replace
 from threading import Event, RLock, Thread
 from time import monotonic
 
+from qorqut_operations.records.receipt_ids import register_receipt_id, shown_receipt_id
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
@@ -25,6 +26,7 @@ from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.storage.receipts import ApplyReceipts, IdempotencyReceipts, stays_inside
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.storage.specs import TableSpec
+from .dependencies import note_write
 from .inputs import ACKNOWLEDGE_SQL, InputRequests, acknowledges, browser_action, validate_response
 from .lookup import LOCATED, SignoffLookup
 from .prefix import SIGNOFF_ID, complete_signoff_id
@@ -38,6 +40,8 @@ from .reports import ReportTasks
 from .sources import BRIEF_SUBMIT, SignoffSources
 from .submissions import Submissions, TABLES as SUBMISSION_TABLES, SCHEMA as SUBMISSION_SCHEMA
 from .task_followups import SubmissionTaskFollowups, TABLES as FOLLOWUP_TABLES, SCHEMA as FOLLOWUP_SCHEMA
+from .task_wakes import TaskWakes
+from ..inbox.intake_ledger import TABLES as LEDGER_TABLES, SCHEMA as LEDGER_SCHEMA
 
 LOGGER = logging.getLogger(__name__)
 CATEGORIES = ("internal_change", "platform_action", "input_request")
@@ -89,8 +93,8 @@ def storage_contribution() -> StorageContribution:
     """The Signoff machinery's storage requirements, for the host's assembly: the engine owns the Signoff tables
     (``signoffs``, ``signoff_notes``, ``signoff_attention``, ``signoff_notifications``, ...) in its core schema and
     contributes immutable draft versions here. These host-created tables must also exist in the composed target."""
-    return StorageContribution("signoffs", {"signoff_draft_revisions": TableSpec(("signoff_id", "revision"), mutable=False, revision_column=None), **SUBMISSION_TABLES, **FOLLOWUP_TABLES},
-                               schema=DRAFT_SCHEMA + SUBMISSION_SCHEMA + FOLLOWUP_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
+    return StorageContribution("signoffs", {"signoff_draft_revisions": TableSpec(("signoff_id", "revision"), mutable=False, revision_column=None), **SUBMISSION_TABLES, **FOLLOWUP_TABLES, **LEDGER_TABLES},
+                               schema=DRAFT_SCHEMA + SUBMISSION_SCHEMA + FOLLOWUP_SCHEMA + LEDGER_SCHEMA, required_tables=SIGNOFF_REQUIRED_TABLES)
 
 
 class SignoffService:
@@ -131,6 +135,7 @@ class SignoffService:
         self.rejection = Rejection(self)
         self.submissions = Submissions(self)
         self.submission_tasks = SubmissionTaskFollowups(self)
+        self.task_wakes = TaskWakes(self)
         self._next_notification_tick = 0
         self._next_file_recovery_tick = 0
 
@@ -390,6 +395,9 @@ class SignoffService:
                 raise DomainError("validation_error", "Read a brief separately from submissions or draft history")
             return {"brief_page": self._brief_page(context, row, arguments["brief_cursor"])}
         result = {"signoff": self._dto(row, uow, draft_history_before=arguments.get('draft_history_before'), ctx=context)}
+        receipt_id = shown_receipt_id(uow.connection, self.app.registry, row["id"])
+        if receipt_id is not None:
+            result["signoff"]["receipt_id"] = receipt_id
         submission = self.submissions.view(row, uow, arguments['submission_id']) if arguments.get('submission_id') else None
         if submission is not None:
             result['submission'] = submission
@@ -553,6 +561,7 @@ class SignoffService:
             self.ports.require("platform", PLATFORM_UNAVAILABLE).transition(row, updated, uow)
         if self.ports.focus is not ABSENT:
             self.ports.focus.release_signoff(row, updated, uow)
+        note_write(uow, "signoff", row["id"], row, updated)
         return updated
 
     def finish_job(self, job, uow):
@@ -1072,7 +1081,28 @@ class SignoffService:
                 ApplyReceipts(uow).release_unapplied(signoff_id, error, verified_before={})
             else:
                 ApplyReceipts(uow).fail(signoff_id, error)
+            if self._apply_failed(plan, error, uow):
+                details["effect_status"] = "partial_or_uncertain"
             self._update(row, {"state": state, "error_json": details}, uow)
+
+    def _apply_failed(self, plan, error, uow):
+        """Let the operation keep what the rolled-back application must not lose, without risking the failure record.
+        True when the operation says its effect may exist."""
+        try:
+            hook = self.app.registry.get(plan.operation_name).apply_failed
+        except DomainError:
+            return False
+        if hook is None:
+            return False
+        may_exist = False
+        uow.connection.execute("SAVEPOINT apply_failed")
+        try:
+            may_exist = hook(self._proposer_context(plan, uow), plan, error, uow) is True
+        except Exception as exc:
+            self.last_worker_error = type(exc).__name__
+            uow.connection.execute("ROLLBACK TO apply_failed")
+        uow.connection.execute("RELEASE apply_failed")
+        return may_exist
 
     def run_one(self, signoff_id):
         """Internal service work only. Never called through agent MCP."""
@@ -1115,6 +1145,7 @@ class SignoffService:
                 result = self.app.apply_prepared(context, plan, uow,
                     approval=ApprovalBinding(signoff_id, plan.payload_hash), receipt_id=signoff_id)
                 ApplyReceipts(uow).finish(signoff_id, result.to_dict())
+                register_receipt_id(uow.connection, self.app.registry, plan.operation_name, result, signoff_id)
                 row = self._update(row, {"state": "applied", "applied_at": self.clock(),
                     "apply_result_json": result.to_dict(), "error_json": None}, uow)
                 return self._dto(row, uow, ctx=context)

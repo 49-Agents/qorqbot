@@ -147,18 +147,41 @@ function reminderPage(notify) {
   return p;
 }
 
-test('reminders: a hidden tab with reminders off asks for nothing and the return polls once', async () => {
+test('reminders: a hidden tab with reminders off still polls every 30 seconds, for time-critical ones, and the return polls once', async () => {
   const p = reminderPage();
   await flush();
   assert.equal(count(p, '/root/operations/reminders_list'), 1);
   await p.setHidden(true);
   p.requests.length = 0;
-  await p.advance(600000);
-  assert.deepEqual(p.requests, []);
+  await p.advance(120000);
+  assert.equal(count(p, '/root/operations/reminders_list'), 4);
+  p.requests.length = 0;
   await p.setHidden(false);
   assert.equal(count(p, '/root/operations/reminders_list'), 1);
   await p.advance(30000);
   assert.equal(count(p, '/root/operations/reminders_list'), 2);
+});
+
+test('reminders: a hidden tab with reminders off shows and sounds only a time-critical reminder; the return shows the others', async () => {
+  const notes = [], rung = [];
+  const due = [{reminder_id: 'a', state: 'due', occurrence_id: 'o1', text: 'Water plants', due_at: '2026-12-14T10:00:00Z'},
+    {reminder_id: 'b', state: 'due', occurrence_id: 'o2', text: 'In 5 min: Client call at 3:00 PM', due_at: '2026-12-14T14:55:00Z', time_critical: true}];
+  const p = page({extra: {
+    embeddedAgentPane: false, state: {session: {principal_id: 'owner'}, projects: []}, loadSession: async () => ({principal_id: 'owner'}),
+    post: async url => { p.requests.push(url); return {reminders: p.hiddenNow ? due : []}; }, api: async () => ({}),
+    notify: note => notes.push(note), urgentAlert: {ring: alert => { rung.push(alert.key); return true; }},
+    Date: class extends Date { static now() { return Date.parse('2026-12-14T14:55:00Z'); } }}});
+  p.run('relative-time.js', 'reminders.js');
+  await flush();
+  await p.setHidden(true);
+  p.hiddenNow = true;
+  await p.advance(30000);
+  assert.deepEqual(notes.map(n => [n.text, n.urgent]), [['In 5 min: Client call at 3:00 PM', true]]);
+  assert.deepEqual(rung, ['reminder:b:o2']);
+  await p.setHidden(false);
+  assert.deepEqual(notes.map(n => n.text), ['In 5 min: Client call at 3:00 PM', 'Water plants']);
+  assert.equal(notes[1].urgent, false);
+  assert.deepEqual(rung, ['reminder:b:o2'], 'an ordinary reminder never sounds');
 });
 
 test('reminders: with reminders on for desktop notifications a hidden tab still polls every 30 seconds', async () => {
@@ -178,14 +201,16 @@ function attentionPage(notify) {
   return p;
 }
 
-test('signoff strip: a hidden tab with signoffs off reads nothing; the return reads once even with a held-back event', async () => {
+test('signoff strip: a hidden tab with signoffs off reads only the deliveries, each minute; the return reads once even with a held-back event', async () => {
   const p = attentionPage();
   await flush();
   assert.equal(count(p, '/me/attention'), 2, 'the first read is the overview and the deliveries');
   await p.setHidden(true);
   p.requests.length = 0;
   await p.advance(600000);
-  assert.deepEqual(p.requests, []);
+  assert.deepEqual([...new Set(p.requests)], ['/me/attention/deliveries'], 'deliveries alone, for urgent ones to sound');
+  assert.equal(p.requests.length, 10);
+  p.requests.length = 0;
   p.context.storeNotify('signoffs', null);          // an event held back while hidden
   await p.advance(1000);
   assert.deepEqual(p.requests, []);

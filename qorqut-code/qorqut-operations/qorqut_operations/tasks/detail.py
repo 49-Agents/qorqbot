@@ -134,7 +134,8 @@ def task_views(ctx, tasks, uow, now, lookup=None):
             "created_by_kind": creator.get("kind", "") if creator else "",
             "tags": read["labels"].get(task_id, []), "fields": custom_fields(task), **attributes(task),
             "thread_id": item.thread_id, "note_count": read["counts"].get(task_id, 0),
-            "outcomes": read["outcomes"].get(task_id, []),
+            "outcomes": [{**row, "next_actor_name": lookup.person(row["next_actor_id"])["name"]}
+                         for row in read["outcomes"].get(task_id, [])],
             **project_workers(uow, task, lookup),
             "assignee_ids": assignee_ids, "assignees": [lookup.person(identity) for identity in assignee_ids],
             "archived": bool(task.get("archived")),

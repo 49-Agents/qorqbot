@@ -66,7 +66,9 @@ class OwnerTurnIndexTests(unittest.TestCase):
             def read(self):
                 yield SimpleNamespace(connection=conn)
 
-        runtime = SimpleNamespace(database=Database(), application=SimpleNamespace(ensure_writes_open=lambda uow: None))
+        self.ends = []
+        pending = SimpleNamespace(settle=lambda uow, agent_id, ends: self.ends.extend(ends))
+        runtime = SimpleNamespace(pending_replies=pending, database=Database(), application=SimpleNamespace(ensure_writes_open=lambda uow: None))
         receipt = SimpleNamespace(record_boundary=len(records) * 10, length=len(records) * 10, sequence=1, receipt_id="receipt",
                                   archive_id="archive", complete=True)
         if store.get_capture(conn, "agent", self.session["provider"], "session") is None:
@@ -114,6 +116,22 @@ class OwnerTurnIndexTests(unittest.TestCase):
         self.assertNotIn(ASK, [value for value in turn.values() if isinstance(value, str)])
         # The reply index is untouched by the new rows.
         self.assertEqual(self.conn.execute("SELECT count(*) FROM native_replies").fetchone()[0], 1)
+
+    def test_a_turn_that_ends_without_a_reply_is_reported_once(self):
+        silent = reply("silent")
+        silent.update(timestamp="2026-11-12T09:01:00Z")
+        silent["message"]["content"] = []
+        self.index([claude(ASK, "one"), silent])
+        self.assertEqual(self.ends, [])
+        self.setUp()
+        self.index([claude(ASK, "one"), silent, claude("Are you there?", "two"), reply(),
+                    claude("[Request interrupted by user]", "three", timestamp="2026-11-12T09:02:00Z")])
+        self.assertEqual([(at, answer) for at, answer in self.ends if answer is None],
+                         [("2026-11-12T09:01:00.000000Z", None), ("2026-11-12T09:02:00.000000Z", None)])
+        self.assertEqual(len([answer for _, answer in self.ends if answer]), 1)
+        self.setUp()
+        self.index([claude(ASK, "one"), silent, reply("silent")])
+        self.assertEqual([bool(answer) for _, answer in self.ends], [True])
 
     def test_a_codex_user_message_is_indexed(self):
         self.bind("codex", generation=2)

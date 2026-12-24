@@ -31,7 +31,8 @@ def _read(path):
                                           for key in ("handoff", "closed", "prompt", "text"))
             or value["prompt"] != _digest(value["text"]) or not isinstance(value.get("unanswered"), list)
             or not all(isinstance(item, str) for item in value["unanswered"])
-            or any(key in value and type(value[key]) is not bool for key in ("paused", "published"))
+            or any(key in value and type(value[key]) is not bool for key in ("paused", "published", "auto_rearmed"))
+            or "paused_at" in value and not isinstance(value["paused_at"], str)
             or value.get("published") and not value.get("received")
             or "received" in value and (not isinstance(value["received"], str) or not value["received"])):
         raise ValueError("Invalid compaction opening marker")
@@ -90,13 +91,34 @@ def staged(workspace, handoff):
     return marker if marker and marker["handoff"] == handoff else None
 
 
-def pause(workspace, handoff):
-    """Leave the opening for the next explicit start after automatic retries are exhausted."""
+def pause(workspace, handoff, at=None):
+    """Stop trying to deliver the opening after automatic retries are exhausted; ``at`` is when."""
     path = Path(workspace) / PENDING
     with locks.lock(path.parent, path.name + ".lock", mode=0o600):
         marker = staged(workspace, handoff)
         if marker:
-            write_json_private(path, {**marker, "paused": True})
+            write_json_private(path, {**marker, "paused": True, **({"paused_at": at} if at else {})})
+
+
+def date_pause(workspace, handoff, at):
+    """Give a paused opening that holds no usable pause time one, so its wait has a start."""
+    path = Path(workspace) / PENDING
+    with locks.lock(path.parent, path.name + ".lock", mode=0o600):
+        marker = staged(workspace, handoff)
+        if marker and marker.get("paused"):
+            write_json_private(path, {**marker, "paused_at": at})
+
+
+def rearm_once(workspace, handoff):
+    """The one automatic retry of a paused opening no native prompt has taken up: the marker to deliver, or None."""
+    path = Path(workspace) / PENDING
+    with locks.lock(path.parent, path.name + ".lock", mode=0o600):
+        marker = staged(workspace, handoff)
+        if not marker or not marker.get("paused") or marker.get("received") or marker.get("auto_rearmed"):
+            return None
+        marker = {**marker, "paused": False, "auto_rearmed": True}
+        write_json_private(path, marker)
+        return marker
 
 
 def rearm(workspace):

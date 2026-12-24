@@ -84,7 +84,7 @@ class BackendPassTests(unittest.TestCase):
         return backend
 
     def run_pass(self, backend):
-        profiles = [{'agent_id': agent} for agent in ('first', 'second', 'third')]
+        profiles = [{'agent_id': agent, 'profile_json': '{}'} for agent in ('first', 'second', 'third')]
         with patch.object(nudges, 'FAILURES', FailureLog()), \
                 patch.object(nudges.store, 'observed_agents', return_value=profiles):
             backend.run_once()

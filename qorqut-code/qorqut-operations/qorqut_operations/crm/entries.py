@@ -12,11 +12,12 @@ from dataclasses import replace
 import json
 
 from qorqut_operations.application.plans import PlanBuilder, apply_records, page, ref, require_revision, timestamp
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import DomainError, OperationResult, new_id, plain
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.tables import crm_model
 from qorqut_operations.tables.operations import MAX_ROWS, cells_checked, columns_checked, table_context, table_namespace
 from qorqut_operations.tasks import lifecycle
+from qorqut_operations.tasks.outcomes import open_outcome_warnings
 
 from .access import ScopeCache
 from .refs import namespace_of, record_ref
@@ -470,7 +471,11 @@ class Entries:
         # Like every Table write, a changing batch also names the job that publishes its revision.
         result = {"table": self.crm.tables.view(ctx, table, uow), **({"job_id": captured[0][1]["id"]} if captured else {})}
         if operation == "crm_entries_remove":
-            return {**result, "entry_id": args["entry_id"], "removed": True}
+            entry = uow.repository("crm_entries", project_id=ctx.project_id).get(args["entry_id"])
+            # An entry that was already removed changes nothing, so it closes nothing.
+            closed = [(entry["record_project_id"], entry["record_task_id"])] if entry_change is not None else []
+            return OperationResult.ok({**result, "entry_id": args["entry_id"], "removed": True},
+                                      warnings=open_outcome_warnings(self.crm.application, ctx, closed, uow))
         entry_id = entry_change.resource.resource_id if entry_change else (
             args["entry_id"] if "entry_id" in args else self.lookup(ctx, table["id"], args["record"], uow)["id"])
         entry = uow.repository("crm_entries", project_id=ctx.project_id).get(entry_id)

@@ -17,13 +17,14 @@ import yaml
 from qorqut_operations.contracts import DomainError
 
 
-TASK_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_comment", "tasks_delegate"})
+TASK_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_comment",
+                         "tasks_delegate", "tasks_outcome_report"})
 SUBMISSION_WRITES = frozenset({
     "signoffs_submission_claim", "signoffs_submission_resolve", "signoffs_submission_handle",
     "signoffs_submission_block", "signoffs_submission_track"})
 SIGNOFF_COMPLETION_WRITES = frozenset({
     "signoffs_reject", "signoffs_input_cancel", "signoffs_input_answer_delegated"})
-RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "brief_submit"})
+RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "brief_submit", "inbox_resolve"})
 INDEX_READS = frozenset({"signoffs_list", "signoffs_get", "inbox_list", "agents_activity_list",
     "agents_messages_list", "agents_message_recipients", "broadcast_recipients", "tables_rows_list",
     "tasks_get", "tasks_notes_list", "operations_describe"})
@@ -111,7 +112,11 @@ SIGNOFF_PREVIEW_MORE = 'response_detail=full for the whole preview'
 SIGNOFF_FORM_MORE = 'response_detail=full for the submitted form'
 SIGNOFF_HISTORY_MORE = 'response_detail=full for the saved versions'
 INBOX_EVENT_FIELDS = ("id", "source_type", "source_id", "event_type", "summary", "created_at",
-    "project_id", "actor_name", "message", "source", "entries", "entries_more")
+    "project_id", "actor_name", "message", "source", "entries", "entries_more",
+    "submission_id", "submission_status", "has_owner_note", "outcome_decision",
+    "kind", "status", "source_version", "schema_version", "owner_note")
+# The longest ask text of a compact one-event detail.
+INBOX_ASK_TEXT = 200
 # A pending event keeps the id it is acknowledged by, what it is about, who acted, one timestamp and the summary; the
 # project has one spelling, the id the follow-up calls take back. Its thread entries are history: the latest few, each
 # bounded, the count of the rest, and the source read that returns them whole.
@@ -158,6 +163,8 @@ TASK_DECISION_FIELDS = ("id", "project_id", "project_name", "revision", "title",
 TASK_INDEX_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
     "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step")
 TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name")
+TASK_OUTCOME_FIELDS = ("id", "description", "evidence_requirement", "next_actor_id", "next_actor_name", "next_check_at",
+    "state", "blocker")
 TASK_NEXT_STEP_LIMIT = 120
 TASK_CHILD_PREVIEW = 5
 TASK_NOTE_PREVIEW = 3
@@ -191,6 +198,30 @@ def inbox_entry(entry):
         entry["text"] = text[:INBOX_ENTRY_TEXT]
         entry["truncated"] = True
     return entry
+
+
+def inbox_mail(item):
+    """Only the authorized new-mail pointer's counts and already bounded headers, never message bodies."""
+    mail = item.get("mail")
+    if (item.get("source_type") != "mail_arrivals" or item.get("event_type") != "new_mail"
+            or not isinstance(mail, dict) or not isinstance(mail.get("mailboxes"), list)):
+        return {}
+    boxes = []
+    for box in mail["mailboxes"]:
+        if not isinstance(box, dict) or not isinstance(box.get("messages"), list):
+            continue
+        messages = [select(message, ("sender", "subject")) for message in box["messages"] if isinstance(message, dict)]
+        boxes.append({**select(box, ("address", "count")), "messages": messages})
+    index = {**select(mail, ("count",)), "mailboxes": boxes}
+    _count_inbox_headers(index)
+    return {"mail": index}
+
+
+def _count_inbox_headers(mail):
+    """Both compaction and the wire size cap can remove headers; count only what is actually shown."""
+    mail["shown"] = sum(len(box["messages"]) for box in mail["mailboxes"])
+    if isinstance(mail.get("count"), int):
+        mail["more"] = max(0, mail["count"] - mail["shown"])
 
 
 def inbox_entries(value):
@@ -276,6 +307,13 @@ def _task_plan(task):
     return {"plan": {"steps": task["plan"]}} if task.get("plan") else {}
 
 
+def _task_outcomes(task):
+    """Every outstanding outcome, with what proves it and who acts next; settled ones are read in full detail."""
+    outstanding = [select(row, TASK_OUTCOME_FIELDS) for row in task.get("outcomes") or ()
+                   if isinstance(row, dict) and row.get("state") in ("open", "blocked")]
+    return {"outcomes": outstanding} if outstanding else {}
+
+
 def task_decision(value):
     """The decision view of one Task; omitted fields and notes are complete in full detail."""
     result = select(value, TASK_DECISION_FIELDS)
@@ -285,6 +323,7 @@ def task_decision(value):
                            for person in result[key]]
     result.update(_task_children(value))
     result.update(_task_plan(value))
+    result.update(_task_outcomes(value))
     result.update(_task_notes(value))
     for key in ("notes_next_cursor", "notes_hidden"):
         if value.get(key) is not None:
@@ -409,16 +448,21 @@ def _named_id(operation, key, value, *, task):
     return None
 
 
-def _walk(value, key, operation, task, name_of):
+def _walk(value, key, operation, task, name_of, *, inbox_mail=False):
     """``value`` with each string the walk names replaced; ``name_of(kind, value)`` answers the replacement or None."""
     if isinstance(value, dict):
         # A Task read carries its title and status, and an item names its Task by type: inside either, the id keys name Tasks.
         inside_task = TASK_OBJECT_FIELDS <= value.keys() or value.get("type") == "task"
-        return {child_key: (child if child_key in BOUND_PROTECTED_KEYS
-                            else _walk(child, child_key, operation, inside_task, name_of))
+        arrival = (operation == "inbox_list" and value.get("source_type") == "mail_arrivals"
+                   and value.get("event_type") == "new_mail")
+        # These are external strings, not Qorqut identifiers, even when a whole header happens to be a UUID.
+        return {child_key: (child if child_key in BOUND_PROTECTED_KEYS or
+                            (inbox_mail and child_key in {"address", "sender", "subject"})
+                            else _walk(child, child_key, operation, inside_task, name_of,
+                                       inbox_mail=inbox_mail or (arrival and child_key == "mail")))
                 for child_key, child in value.items()}
     if isinstance(value, list):
-        return [_walk(item, key, operation, task, name_of) for item in value]
+        return [_walk(item, key, operation, task, name_of, inbox_mail=inbox_mail) for item in value]
     if isinstance(value, str):
         kind = _named_id(operation, key, value, task=task)
         name = name_of(kind, value) if kind is not None else None
@@ -549,7 +593,26 @@ def _largest(value):
     return best_list, best_text
 
 
-def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
+def _bounded_inbox_page(original, data):
+    """Keep the cursor and the mail index consistent with exactly the prefix sent to the agent."""
+    items = data.get("items", [])
+    trimmed = len(items) < len(original.get("items", []))
+    if trimmed and items and isinstance(items[-1], dict) and isinstance(items[-1].get("id"), int):
+        # inbox_list.after is exclusive. The underlying page's cursor skips any unseen rows at its tail.
+        data["next_cursor"] = items[-1]["id"]
+    for index, item in enumerate(items):
+        mail = item.get("mail") if isinstance(item, dict) else None
+        if isinstance(mail, dict):
+            before = original["items"][index]["mail"]
+            _count_inbox_headers(mail)
+            if ((mail["shown"] < before["shown"] or len(mail["mailboxes"]) < len(before["mailboxes"]))
+                    and isinstance(item.get("id"), int) and item["id"] > 0):
+                mail["read"] = {"operation": "inbox_list",
+                    "arguments": {"after": item["id"] - 1, "limit": 1, "response_detail": "text"}}
+    return trimmed
+
+
+def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET, operation=None):
     """``value`` as it fits the result size limit, and what was cut (``None`` when nothing was).
 
     The largest list loses entries from its end and the largest text loses its tail, largest first, until the result
@@ -566,6 +629,8 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
     # A brief can exceed the budget even in text detail. Restart from zero
     # instead of trying to splice a cut marker into the submitted Markdown.
     data = value.get("data")
+    compact_inbox = (operation == "inbox_list" and value.get("response_detail") in {"compact", "text"}
+                     and isinstance(data, dict) and isinstance(data.get("items"), list))
     signoff = data.get("signoff") if isinstance(data, dict) else None
     brief = isinstance(signoff, dict) and signoff.get("operation_name") == "brief_submit" and "brief_cursor" in narrowing
     recovery = {"narrow_with": [name for name in NARROWING_ARGUMENTS if name in narrowing],
@@ -578,6 +643,11 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
         # next_cursor points beyond the original page, including the part the transport removed.
         recovery["note"] = ("Repeat this document read with the same input cursor and a smaller max_chars. "
                             "Use next_cursor only after receiving an uncut page.")
+    elif compact_inbox:
+        recovery["note"] = ("Follow any next_cursor as after to continue the inbox. For shortened details, use "
+                            "the original after and a smaller event limit or follow mail.read as a standalone call, "
+                            "keeping the same scope. "
+                            "The mail notice is a sample; other headers are in the authorized mailbox.")
     # Text detail is measured as the YAML it is sent as; cuts are sized on the JSON form and scaled by this ratio.
     ratio = full / max(_json_size(measured), 1)
     work = copy.deepcopy(value)
@@ -611,13 +681,16 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
                 holder[key] = holder[key][:kept].removesuffix(_CUT_MARK) + _CUT_MARK
             else:
                 break
+        inbox_trimmed = compact_inbox and _bounded_inbox_page(data, work["data"])
         notice = {"reason": "result_too_large", "full_characters": full, "limit": budget,
             "lists": [{"path": _path(where), "returned": len(_at(work, where)), "of": total} for where, total in lists.items()
                       if _at(work, where) is not None],
             "texts": [{"path": _path(where), "returned_characters": len(_at(work, where)) - len(_CUT_MARK), "of_characters": total}
                       for where, total in texts.items() if _at(work, where) is not None],
             **recovery}
-        if "limit" in narrowing and notice["lists"]:
+        if inbox_trimmed:
+            notice["retry"] = {"limit": len(work["data"]["items"])}
+        elif not compact_inbox and "limit" in narrowing and notice["lists"]:
             notice["retry"] = {"limit": min(row["returned"] for row in notice["lists"])}
         notice = {key: item for key, item in notice.items() if item != []}
         # The notice comes before the data, so a reader meets it before the shortened lists and texts.
@@ -629,6 +702,10 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
     # Nothing left to shorten sensibly: say what the result holds instead of sending something a harness will refuse.
     outline = ({key: {"characters": _json_size(_unprotected(item))} for key, item in data.items()}
                if isinstance(data, dict) else {"characters": full})
+    if compact_inbox:
+        recovery.update(retry={"limit": 1}, note="No inbox events were delivered. Do not advance the cursor. "
+                        "Repeat with the same input after and scope, using limit=1. "
+                        "If one event is still too large, try response_detail=text.")
     notice = {"reason": "result_too_large", "full_characters": full, "limit": budget, "outline": outline, **recovery}
     kept = {key: item for key, item in value.items() if key not in ("data", "status")}
     return {**{key: value[key] for key in ("status",) if key in value}, BOUND_NOTICE_KEY: notice, **kept, "data": {}}, notice
@@ -980,6 +1057,22 @@ def task_receipt(name, task, arguments):
         receipt["assignees"] = task.get("assignees") or []
         if task.get("workers"):
             receipt["workers"] = task["workers"]
+    elif name == "tasks_outcome_report":
+        # Keep the reported item first, with all stored evidence, even if a huge sibling list hits the wire bound.
+        # With an older or unrecognized receipt, keep the whole Task rather than guess which outcome was changed.
+        outcomes, identity = task.get("outcomes"), arguments.get("outcome_id")
+        if not task.get("id") or not identity or not isinstance(outcomes, list):
+            return task
+        if not all(isinstance(row, dict) and {"id", "revision", "state"} <= row.keys() for row in outcomes):
+            return task
+        changed = next((row for row in outcomes if row["id"] == identity), None)
+        if changed is None:
+            return task
+        diagnostics = ("warning", "warnings", "error", "errors")
+        receipt.update(select(task, ("title", "project_id", "blocked_by", "blockers", *diagnostics)))
+        receipt["outcomes"] = [changed] + [
+            select(row, ("id", "revision", "state", *diagnostics)) for row in outcomes if row is not changed]
+        receipt["next_read"] = {"operation": "tasks_get", "arguments": {"task_id": task["id"], "response_detail": "full"}}
     elif name == "tasks_assign":
         receipt["assignees"] = task.get("assignees") or []
     elif name == "tasks_delegate" and task.get("workers"):
@@ -1014,6 +1107,9 @@ def description(name):
         return instruction_text('mcp-presentation-compact-status-attention-index-signoffs-get-reads')
     if name == "signoffs_get":
         return instruction_text('mcp-presentation-decision-bindings-and-approval-evidence-are-complete')
+    if name == "inbox_list":
+        return (instruction_text('mcp-presentation-compact-index-omitted-fields-are-empty-or')
+                + " has_owner_note flags an acknowledgment that needs a note reference; its absence does not rule out owner text.")
     if name in SIGNOFF_COMPLETION_WRITES or name in SUBMISSION_WRITES:
         return instruction_text('mcp-presentation-returns-a-short-decision-execution-receipt-approval')
     if name == "agents_message_send":
@@ -1259,6 +1355,11 @@ def _config_summary(config):
 
 def _preserved_keys(name, detail):
     preserved = set(ELIDE_PRESERVED_KEYS)
+    if name == "inbox_list":
+        # An empty subject or a mailbox with no shown messages is still part of the header index.
+        preserved.add("mail")
+        # The exact input of a one-event detail.
+        preserved.add("input")
     if name == "signoffs_get":
         # The explicit null cursor marks the end of a submitted brief.
         preserved.add("brief_page")
@@ -1274,6 +1375,9 @@ def _preserved_keys(name, detail):
     # compacted by preview_change(). Keep those rules operation-specific.
     if name in TASK_WRITES or name in {"tasks_get", "tasks_list", "tasks_overview"}:
         preserved.update({"fields", "custom_fields"})
+    if name == "tasks_outcome_report":
+        # Nulls in the stored item (e.g. clearing next_check_at) and in warnings are part of the write receipt.
+        preserved.update({"outcomes", "warning", "warnings", "error", "errors"})
     if name in SIGNOFF_COMPLETION_WRITES:
         preserved.update({"error", "apply_result"})
     if name == "agents_activity_list":
@@ -1305,7 +1409,7 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         return {"message": message_item(item["message"])} if isinstance(item.get("message"), dict) else {}
 
     def inbox_view(item):
-        return {**message_view(item), **inbox_entries(item),
+        return {**message_view(item), **inbox_entries(item), **inbox_mail(item),
                 **({"reminder": reminder_item(item["reminder"])} if isinstance(item.get("reminder"), dict) else {})}
 
     def session_views(item):
@@ -1342,6 +1446,9 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
             if proposal.pop("preview_json", None) is not None:
                 proposal["read"] = "response_detail=full for the frozen proposal"
             data["submission"] = {**submission, "proposal": proposal}
+    elif name == "inbox_list" and "input" in data:
+        data["asks"] = [{**ask, "text": ask["text"][:INBOX_ASK_TEXT], "text_cut": True}
+                        if len(ask["text"]) > INBOX_ASK_TEXT else ask for ask in data["asks"]]
     elif name == "inbox_list":
         rows("items", INBOX_EVENT_FIELDS, inbox_view)
     elif name == "agents_messages_list" and isinstance(data.get("items"), list):
@@ -1380,6 +1487,8 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         data["task"] = task_receipt(name, data["task"], arguments)
     elif name == "tasks_list" and isinstance(data.get("tasks"), list):
         data["tasks"] = [task_index(task) if isinstance(task, dict) else task for task in data["tasks"]]
+    elif name == "inbox_resolve":
+        rows("saved", ("clause", "kind", "id"))
     elif name == "agents_message_send" and isinstance(data.get("message"), dict):
         data["message"] = select(data["message"], MESSAGE_RECEIPT_FIELDS)
     elif name in {"signoffs_input_create", "brief_submit"} and isinstance(data.get("signoff"), dict):

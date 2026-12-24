@@ -97,6 +97,13 @@ class FastmailCalendar(Provider):
             invalid("Event must belong to the selected calendar")
         return url
 
+    def created_url(self, calendar_id, request_key):
+        """Where a create sent with this request key puts its event."""
+        return self.url(calendar_id).rstrip("/") + "/" + request_key + ".ics"
+
+    def find_created(self, calendar_id, request_key):
+        return self.get(calendar_id, self.created_url(calendar_id, request_key))
+
     def xml(self, method, url, body, depth="0"):
         response = self.request(method, url, content=body,
                                 headers={"Content-Type": "application/xml; charset=utf-8", "Depth": depth})
@@ -309,7 +316,7 @@ class FastmailCalendar(Provider):
             organizer = args.get("organizer", self.identities[0])
             if organizer.lower() not in {a.lower() for a in self.identities}:
                 invalid("Use a configured Fastmail organizer address")
-            url = self.url(calendar_id).rstrip("/") + "/" + args["request_key"] + ".ics"
+            url = self.created_url(calendar_id, args["request_key"])
             document, event = Calendar(), Event()
             document.add("PRODID", "-//Qorqut//Calendar//EN")
             document.add("VERSION", "2.0")
@@ -350,14 +357,19 @@ class FastmailCalendar(Provider):
         event.add("DTSTAMP", datetime.now(timezone.utc))
         response = self.request("PUT", url, content=document.to_ical(),
             headers={**headers, "Content-Type": "text/calendar; charset=utf-8"}, allowed=(412,) if creating else ())
-        if response.status_code == 412:
-            existing, _ = self.raw(calendar_id, url)
-            if str(self.master(existing).get("X-QORQUT-REQUEST", "")) != self.fingerprint(args):
-                raise DomainError("idempotency_conflict", "That calendar request key already created a different event")
-        document, revision = self.raw(calendar_id, url)
-        event = self.normalize(self.master(document), calendar_id, url, revision)
-        if operation != "calendar_event_respond":
-            event = self.with_delivery(calendar_id, self.master(document), event)
+        try:
+            if response.status_code == 412:
+                existing, _ = self.raw(calendar_id, url)
+                if str(self.master(existing).get("X-QORQUT-REQUEST", "")) != self.fingerprint(args):
+                    raise DomainError("idempotency_conflict", "That calendar request key already created a different event")
+            document, revision = self.raw(calendar_id, url)
+            event = self.normalize(self.master(document), calendar_id, url, revision)
+            if operation != "calendar_event_respond":
+                event = self.with_delivery(calendar_id, self.master(document), event)
+        except DomainError as error:
+            # The write was answered, so a failure to read it back refuses nothing; a different event under the key does.
+            error.accepted = error.code != "idempotency_conflict"
+            raise
         return {"event": event}
 
     def with_delivery(self, calendar_id, component, event):

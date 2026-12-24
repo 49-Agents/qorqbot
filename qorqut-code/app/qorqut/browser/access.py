@@ -242,6 +242,7 @@ class BrowserAccess:
                             # Anything else after the first command must not lose what the earlier ones did. Whether
                             # this command reached the page is unknown.
                             stopped = {"index": index, "reason": "browser_failed", "not_run": len(commands) - index - 1,
+                                       "effect_uncertain": True,
                                        "message": f"Command {index} failed unexpectedly ({type(exc).__name__}); it may or "
                                                   "may not have reached the page. Look at the page before repeating it."}
                             break
@@ -275,7 +276,7 @@ class BrowserAccess:
             result["artifacts"] = artifacts
         action_id = body.get("action_id") or body.get("idempotency_key")
         if action_id:
-            state = ("uncertain" if stopped and stopped["reason"] == "browser_timeout"
+            state = ("uncertain" if stopped and (stopped["reason"] == "browser_timeout" or stopped.get("effect_uncertain"))
                      else "failed" if stopped else "succeeded")
             result["action"] = {"action_id": action_id, "state": state}
         return result

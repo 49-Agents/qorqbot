@@ -33,7 +33,7 @@ ROUTINE_READS = ("routines_list", "routines_get", "routines_preview", "routines_
 ROUTINE_MUTATIONS = ("routines_create", "routines_update", "routines_delete", "routines_pause", "routines_resume",
                      "routines_run", "routines_stop")
 ROUTINE_ENTRIES = (*(CatalogEntry(name, False, "read") for name in ROUTINE_READS),
-                   *(CatalogEntry(name, True, "records") for name in ROUTINE_MUTATIONS))
+                   *(CatalogEntry(name, True, "records", proof=name != "routines_run") for name in ROUTINE_MUTATIONS))
 
 
 class RoutineOperations:

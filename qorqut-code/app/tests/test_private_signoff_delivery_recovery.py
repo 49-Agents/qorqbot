@@ -10,6 +10,7 @@ import no_real_clients  # noqa: F401 - before every product import
 from qorqut.inbox.private_conversations import SIGNOFF_MESSAGE
 from qorqut.inbox.service import InboxService
 from qorqut_operations.contracts import new_id
+from qorqut_operations.records import public_inputs
 from qorqut_operations.storage.database import Database
 
 from private_thread_runtime import build_runtime, invoke, report_task, source
@@ -48,6 +49,11 @@ class PrivateSignoffDeliveryTests(unittest.TestCase):
         with self.runtime.database.read() as uow:
             return [dict(row) for row in uow.connection.execute("SELECT * FROM inbox_events WHERE source_type='owner_conversations' ORDER BY id")]
 
+    def event_id(self, item):
+        """The stored integer ID behind the public one an inbox row shows."""
+        with self.runtime.database.read() as uow:
+            return public_inputs.inbox_event_id(uow.connection, item['id'])
+
     def deliveries(self, event):
         with self.runtime.database.read() as uow:
             return [dict(row) for row in uow.connection.execute('SELECT * FROM inbox_deliveries WHERE event_id=?', (event['id'],))]
@@ -72,7 +78,7 @@ class PrivateSignoffDeliveryTests(unittest.TestCase):
         self.assertEqual(self.recover(), 0)
         self.assertEqual(self.events(), [event])
         items = invoke(self.runtime, 'inbox_list', ctx=self.runtime.coordinator)['items']
-        pending = next(item for item in items if item['id'] == event['id'])
+        pending = next(item for item in items if self.event_id(item) == event['id'])
         self.assertEqual(pending['owner_message'], {'id': first['id'], 'sequence': first['sequence']})
         self.assertEqual(pending['source'], source(self.signoff))
         private = invoke(self.runtime, 'owner_conversation_get', {'source': source(self.signoff)}, ctx=self.runtime.coordinator)
@@ -91,7 +97,7 @@ class PrivateSignoffDeliveryTests(unittest.TestCase):
         self.assertEqual(self.recover(), 1)
         self.assertEqual([row['agent_id'] for row in self.deliveries(event)], [self.runtime.worker.principal_id])
         old = invoke(self.runtime, 'inbox_list', ctx=self.runtime.coordinator)['items']
-        self.assertFalse(any(item['id'] == event['id'] for item in old))
+        self.assertFalse(any(self.event_id(item) == event['id'] for item in old))
         result = invoke(self.runtime, 'inbox_acknowledge', {'event_ids': [event['id']]}, ctx=self.runtime.worker)
         self.assertEqual(result['acknowledged'], [event['id']])
         self.change_coordinator(self.runtime.coordinator)

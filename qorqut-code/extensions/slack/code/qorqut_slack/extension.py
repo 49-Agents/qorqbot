@@ -60,7 +60,7 @@ class Slack(Extension):
     # -- declarations ------------------------------------------------------------------------------------------------
     def catalog(self):
         return (CatalogContribution(ID, entries=(*reads.catalog_entries(),
-                                                 CatalogEntry(OPERATION, True, "compound", frozenset({"mcp"})))),)
+                                                 CatalogEntry(OPERATION, True, "compound", frozenset({"mcp"}), proof=True))),)
 
     def policy_rules(self):
         return {**{name: reads_policy for name in reads.NAMES}, OPERATION: send_policy}

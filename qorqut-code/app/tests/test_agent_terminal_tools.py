@@ -54,6 +54,9 @@ class FakeOpener:
     def is_off(self, agent_id):
         return self.off
 
+    def blocked(self, agent_id):
+        return False
+
     def turn_on(self, agent_id):
         self.log.append(("on", agent_id))
         self.off = False

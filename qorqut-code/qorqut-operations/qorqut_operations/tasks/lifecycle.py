@@ -151,4 +151,18 @@ def closed_values(task, status, at) -> dict:
     return values
 
 
-__all__ = ["ALLOW_DUPLICATE", "CHILDREN", "CHILD_LIMIT", "DELEGATE", "OWNER_REQUESTED", "RESULT", "beneath", "check", "closed_values", "stalled", "work"]
+__all__ = ["ALLOW_DUPLICATE", "CHILDREN", "CHILD_LIMIT", "DELEGATE", "OWNER_REQUESTED", "RESULT", "beneath", "check", "closed_at", "closed_values", "stalled", "work"]
+
+
+def closed_at(uow, row):
+    """When the Task was last moved to its closed state, or ``None`` when it is open or no record says."""
+    if row['status'] == 'done':
+        return row.get('latest_completed_at')
+    if row['status'] != 'cancelled':
+        return None
+    # A move is recorded as the system entry of the thread that names the new state.
+    move = uow.connection.execute(
+        "SELECT json_extract(change_json,'$.to'),created_at FROM thread_messages WHERE project_id IS ? AND item_type='task' "
+        "AND item_id=? AND kind='system' AND json_extract(change_json,'$.to') IS NOT NULL "
+        'ORDER BY created_at DESC,rowid DESC LIMIT 1', (row['project_id'], row['id'])).fetchone()
+    return move[1] if move and move[0] == 'cancelled' else None

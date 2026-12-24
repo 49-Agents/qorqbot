@@ -36,6 +36,8 @@ from qorqut_operations.contracts import DomainError, Principal
 from qorqut_operations.inbox_nudges import Binding, InboxNudges, Observation, Outcome, Reservation, Waiting, source_key
 from qorqut_operations.storage.database import labelled
 
+from qorqut.agents.roles import WATCHER_ROLE, profile_role
+
 from . import store
 from .arbiter import StaleSession
 from .contracts import (InputResult, RESULT_DEFERRED, RESULT_REJECTED, STATE_FAILED, STATE_SUBMITTED, STATE_SUBMITTING,
@@ -378,6 +380,9 @@ class NudgeBackend:
         self.reconcile_reservations()
         with labelled(self.database, 'native_chat.nudges.run_once'), self.database.read() as uow:
             agents = store.observed_agents(uow.connection, self.runtime.paths)
+        # Only a scheduled run opens the Watcher, and nothing is typed into it, a running run included: no attention
+        # reminder, extension nudge or inbox notice.
+        agents = [profile for profile in agents if profile_role(profile) != WATCHER_ROLE]
         due = set(self.engine.candidates([profile["agent_id"] for profile in agents]))
         for profile in agents:
             if self._stop_event.is_set():

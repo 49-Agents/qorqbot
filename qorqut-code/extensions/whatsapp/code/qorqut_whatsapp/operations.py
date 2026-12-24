@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
+from qorqut.background.unconfirmed_send import unconfirmed_send_fields
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
@@ -218,13 +219,14 @@ class WhatsAppSendOperations:
         builder = PlanBuilder(ctx, OPERATION, plain(args), TITLE, namespace="global", affected_scope={"kind": "global"})
         label = PreviewResource("whatsapp_account", "personal", "Personal WhatsApp")
         builder.resources.append(label)
+        job = {"scope": "global", "account_ref": settings["account_ref"], "chat_id": chat_id, "text": text}
         builder.previews.append(StructuredPreview(label, (
+            *unconfirmed_send_fields(uow, PROGRAM, job),
             FieldChange("chat_id", None, chat_id),
             FieldChange("chat_name", None, chat_name or "(not available)"),
             FieldChange("text", None, text))))
         builder.effects.append("After approval, sends exactly this text to exactly this chat from the owner's personal "
                                "WhatsApp. Delivery and reading are not confirmed.")
-        job = {"scope": "global", "account_ref": settings["account_ref"], "chat_id": chat_id, "text": text}
         shown = (len(builder.resources), len(builder.previews), len(builder.effects))
         prepare_job(builder, uow, PROGRAM, job, programs=self.programs,
                     definition_extra={"whatsapp_send": {"operation": OPERATION, "agent_id": ctx.principal_id}})

@@ -974,10 +974,17 @@ class AccountLabelTests(DriverCase):
         self.assertEqual((finished["error_kind"], finished["reason"]), ("sign_in", "unauthorized"))
         session.close()
 
+    def test_a_full_context_window_is_labelled(self):
+        session, recorder = self.make()
+        session.start()
+        finished = self.finish(session, recorder, {"message": "stream failed", "codexErrorInfo": "contextWindowExceeded"})
+        self.assertEqual((finished["status"], finished["error_kind"]), ("error", "context_full"))
+        session.close()
+
     def test_other_failures_are_not_labelled(self):
         session, recorder = self.make()
         session.start()
-        for info in ("serverOverloaded", "contextWindowExceeded", {"httpConnectionFailed": {"httpStatusCode": 502}}):
+        for info in ("serverOverloaded", {"httpConnectionFailed": {"httpStatusCode": 502}}):
             finished = self.finish(session, recorder, {"message": "stream failed", "codexErrorInfo": info})
             self.assertIn("error_kind", finished)
             self.assertIsNone(finished["error_kind"])

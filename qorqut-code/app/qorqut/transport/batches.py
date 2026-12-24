@@ -53,7 +53,9 @@ async def execute(arguments, *, invoke, authorize, clock=None):
             # effect may be unknown: never retry it with a fresh idempotency key.
             request_id = new_id()
             logger.exception("Batch dispatch failed: %s", request_id)
-            result = OperationResult.failure(DomainError("internal_error", "Dispatch failed; retry with the same write key"), request_id=request_id).to_dict()
+            result = OperationResult.failure(DomainError("internal_error",
+                "Dispatch failed; the operation may have applied. Verify its effect before retrying with the same write key.",
+                details={"effect_uncertain": True}), request_id=request_id).to_dict()
             stop_reason, stopped_after = "dispatch_failed", entry["id"]
         attempted += 1
         results.append({**row, "state": "returned", "result": result})

@@ -168,6 +168,9 @@ class GoogleCalendar(Provider):
     def get(self, calendar_id, event_id):
         return self.normalize(self.raw(calendar_id, event_id), calendar_id)
 
+    def find_created(self, calendar_id, request_key):
+        return self.get(calendar_id, request_key)  # A create sends the request key as the event ID.
+
     def raw(self, calendar_id, event_id):
         return self.request("GET", self.base(calendar_id) + "/" + quote(event_id, safe="")).json()
 
@@ -204,7 +207,14 @@ class GoogleCalendar(Provider):
             body = self.body(args, key)
             body.update(id=key, extendedProperties={"private": {"qorqut_request": self.fingerprint(args)}})
             response = self.request("POST", base, json=body, params={"sendUpdates": "all", "conferenceDataVersion": 1}, allowed=(409,))
-            row = response.json() if response.status_code != 409 else self.raw(calendar_id, key)
+            if response.status_code != 409:
+                row = response.json()
+            else:
+                try:
+                    row = self.raw(calendar_id, key)
+                except DomainError as error:
+                    error.accepted = True  # the key already names an event, so this failure refuses nothing
+                    raise
             if row.get("extendedProperties", {}).get("private", {}).get("qorqut_request") != self.fingerprint(args):
                 raise DomainError("idempotency_conflict", "That calendar request key already created a different event")
         else:

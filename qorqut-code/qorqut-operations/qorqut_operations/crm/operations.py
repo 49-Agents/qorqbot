@@ -39,7 +39,8 @@ MUTATION_NAMES = ("crm_entries_add", "crm_entries_update", "crm_entries_remove",
                   "tables_follow")
 CATALOG_ENTRIES = (
     *(CatalogEntry(name, False, "read") for name in READ_NAMES),
-    *(CatalogEntry(name, name != "tables_follow", "records") for name in MUTATION_NAMES),
+    *(CatalogEntry(name, name != "tables_follow", "records", proof=name.startswith("crm_entries_"))
+      for name in MUTATION_NAMES),
 )
 STAGE = {"anyOf": [KEY, {"type": "null"}]}
 LIMIT = {"limit": {"type": "integer", "minimum": 1, "maximum": 100}, "cursor": PAGE["cursor"]}

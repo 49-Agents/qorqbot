@@ -1,0 +1,2307 @@
+{
+  "compact_receipt": {
+    "$defs": {
+      "ConflictItem": {
+        "additionalProperties": false,
+        "description": "One item refused for its key, with the reason.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "reason"
+        ],
+        "title": "ConflictItem",
+        "type": "object"
+      },
+      "MissingItem": {
+        "additionalProperties": false,
+        "description": "One unsaved item and exactly what it lacks.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Fields",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "fields"
+        ],
+        "title": "MissingItem",
+        "type": "object"
+      },
+      "SavedItem": {
+        "additionalProperties": false,
+        "description": "One persisted item: its clause and kind, and the ID a later read shows (none for information).",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind"
+        ],
+        "title": "SavedItem",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The one receipt shape: ``inbox_resolve``, Task progress updates and the Watcher report.",
+    "properties": {
+      "conflicts": {
+        "items": {
+          "$ref": "#/$defs/ConflictItem"
+        },
+        "title": "Conflicts",
+        "type": "array"
+      },
+      "event_state": {
+        "enum": [
+          "open",
+          "partial",
+          "handled",
+          "needs_attention",
+          "blocked"
+        ],
+        "title": "Event State",
+        "type": "string"
+      },
+      "missing": {
+        "items": {
+          "$ref": "#/$defs/MissingItem"
+        },
+        "title": "Missing",
+        "type": "array"
+      },
+      "remaining": {
+        "items": {
+          "description": "An event-scoped clause name, c1..cN.",
+          "pattern": "^c[1-9][0-9]*$",
+          "type": "string"
+        },
+        "title": "Remaining",
+        "type": "array"
+      },
+      "run_state": {
+        "anyOf": [
+          {
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "abandoned"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Run State"
+      },
+      "saved": {
+        "items": {
+          "$ref": "#/$defs/SavedItem"
+        },
+        "title": "Saved",
+        "type": "array"
+      },
+      "schema_version": {
+        "const": 1,
+        "default": 1,
+        "title": "Schema Version",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "event_state"
+    ],
+    "title": "CompactReceipt",
+    "type": "object"
+  },
+  "full_inbox_detail": {
+    "$defs": {
+      "FullAsk": {
+        "additionalProperties": false,
+        "description": "The full-detail entry: a legacy clause longer than 200 is returned whole.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "text": {
+            "description": "A clause stored by signoffs_submission_resolve (1..8000).",
+            "maxLength": 8000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "text"
+        ],
+        "title": "FullAsk",
+        "type": "object"
+      },
+      "MissingItem": {
+        "additionalProperties": false,
+        "description": "One unsaved item and exactly what it lacks.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Fields",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "fields"
+        ],
+        "title": "MissingItem",
+        "type": "object"
+      },
+      "NextAction": {
+        "additionalProperties": false,
+        "description": "One valid action and the arguments it needs.",
+        "properties": {
+          "arguments": {
+            "additionalProperties": true,
+            "title": "Arguments",
+            "type": "object"
+          },
+          "tool": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool"
+        ],
+        "title": "NextAction",
+        "type": "object"
+      },
+      "Ref": {
+        "additionalProperties": false,
+        "description": "A typed link: the disposition ref's shape, with the further kinds an intake item can wait on.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "signoff",
+              "task",
+              "outcome",
+              "calendar_event",
+              "receipt"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "title": "Ref",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The full detail variant: every ask carries its whole stored clause text.",
+    "properties": {
+      "asks": {
+        "items": {
+          "$ref": "#/$defs/FullAsk"
+        },
+        "title": "Asks",
+        "type": "array"
+      },
+      "input": {
+        "additionalProperties": true,
+        "description": "The exact authorized input, never truncated.",
+        "title": "Input",
+        "type": "object"
+      },
+      "links": {
+        "items": {
+          "$ref": "#/$defs/Ref"
+        },
+        "title": "Links",
+        "type": "array"
+      },
+      "missing_evidence": {
+        "items": {
+          "$ref": "#/$defs/MissingItem"
+        },
+        "title": "Missing Evidence",
+        "type": "array"
+      },
+      "next_action": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/NextAction"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "receipt_ids": {
+        "items": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "title": "Receipt Ids",
+        "type": "array"
+      },
+      "source_version": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Source Version"
+      }
+    },
+    "required": [
+      "input"
+    ],
+    "title": "FullInboxDetail",
+    "type": "object"
+  },
+  "full_receipt": {
+    "$defs": {
+      "ConflictItem": {
+        "additionalProperties": false,
+        "description": "One item refused for its key, with the reason.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "reason"
+        ],
+        "title": "ConflictItem",
+        "type": "object"
+      },
+      "FullSavedItem": {
+        "additionalProperties": false,
+        "description": "The full-detail entry: the same, plus the stable key.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
+          "key": {
+            "description": "The full stable key <source_kind>:<source_id>:<clause_ordinal>:<item_kind>[:<n>]; source_id may contain colons and is read from the right.",
+            "pattern": "^(signoff_submission|owner_note|owner_thread|owner_chat):[^\\s]+:[1-9][0-9]*:(result|answer|track|dependency|blocker|information)(:[1-9][0-9]*)?$",
+            "title": "Key",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "key"
+        ],
+        "title": "FullSavedItem",
+        "type": "object"
+      },
+      "MissingItem": {
+        "additionalProperties": false,
+        "description": "One unsaved item and exactly what it lacks.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Fields",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "fields"
+        ],
+        "title": "MissingItem",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The ``response_detail=full`` variant: every saved entry also carries its full stable key.",
+    "properties": {
+      "conflicts": {
+        "items": {
+          "$ref": "#/$defs/ConflictItem"
+        },
+        "title": "Conflicts",
+        "type": "array"
+      },
+      "event_state": {
+        "enum": [
+          "open",
+          "partial",
+          "handled",
+          "needs_attention",
+          "blocked"
+        ],
+        "title": "Event State",
+        "type": "string"
+      },
+      "missing": {
+        "items": {
+          "$ref": "#/$defs/MissingItem"
+        },
+        "title": "Missing",
+        "type": "array"
+      },
+      "remaining": {
+        "items": {
+          "description": "An event-scoped clause name, c1..cN.",
+          "pattern": "^c[1-9][0-9]*$",
+          "type": "string"
+        },
+        "title": "Remaining",
+        "type": "array"
+      },
+      "run_state": {
+        "anyOf": [
+          {
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "abandoned"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Run State"
+      },
+      "saved": {
+        "items": {
+          "$ref": "#/$defs/FullSavedItem"
+        },
+        "title": "Saved",
+        "type": "array"
+      },
+      "schema_version": {
+        "const": 1,
+        "default": 1,
+        "title": "Schema Version",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "event_state"
+    ],
+    "title": "FullReceipt",
+    "type": "object"
+  },
+  "inbox_detail": {
+    "$defs": {
+      "Ask": {
+        "additionalProperties": false,
+        "description": "A persisted clause with no valid disposition: the label the agent stored, cut to 200 when longer.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "text": {
+            "description": "A clause label in the agent's words (1..200, stored whole).",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "text_cut": {
+            "default": false,
+            "description": "True only when a legacy clause longer than 200 was cut.",
+            "title": "Text Cut",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "text"
+        ],
+        "title": "Ask",
+        "type": "object"
+      },
+      "MissingItem": {
+        "additionalProperties": false,
+        "description": "One unsaved item and exactly what it lacks.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Fields",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "fields"
+        ],
+        "title": "MissingItem",
+        "type": "object"
+      },
+      "NextAction": {
+        "additionalProperties": false,
+        "description": "One valid action and the arguments it needs.",
+        "properties": {
+          "arguments": {
+            "additionalProperties": true,
+            "title": "Arguments",
+            "type": "object"
+          },
+          "tool": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Tool",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool"
+        ],
+        "title": "NextAction",
+        "type": "object"
+      },
+      "Ref": {
+        "additionalProperties": false,
+        "description": "A typed link: the disposition ref's shape, with the further kinds an intake item can wait on.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "signoff",
+              "task",
+              "outcome",
+              "calendar_event",
+              "receipt"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "title": "Ref",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The detail read ``inbox_list(event_id=...)``: the exact authorized input and what the event still needs.",
+    "properties": {
+      "asks": {
+        "items": {
+          "$ref": "#/$defs/Ask"
+        },
+        "title": "Asks",
+        "type": "array"
+      },
+      "input": {
+        "additionalProperties": true,
+        "description": "The exact authorized input, never truncated.",
+        "title": "Input",
+        "type": "object"
+      },
+      "links": {
+        "items": {
+          "$ref": "#/$defs/Ref"
+        },
+        "title": "Links",
+        "type": "array"
+      },
+      "missing_evidence": {
+        "items": {
+          "$ref": "#/$defs/MissingItem"
+        },
+        "title": "Missing Evidence",
+        "type": "array"
+      },
+      "next_action": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/NextAction"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "receipt_ids": {
+        "items": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "title": "Receipt Ids",
+        "type": "array"
+      },
+      "source_version": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Source Version"
+      }
+    },
+    "required": [
+      "input"
+    ],
+    "title": "InboxDetail",
+    "type": "object"
+  },
+  "inbox_list_request": {
+    "additionalProperties": false,
+    "description": "``inbox_list``: today's paging keeps working, and one ``event_id`` asks for the detail read.",
+    "properties": {
+      "after": {
+        "default": 0,
+        "minimum": 0,
+        "title": "After",
+        "type": "integer"
+      },
+      "consumer_id": {
+        "anyOf": [
+          {
+            "format": "uuid",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Consumer Id"
+      },
+      "event_id": {
+        "anyOf": [
+          {
+            "description": "A public short ID or the internal integer as digits.",
+            "pattern": "^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$|^[1-9][0-9]*$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Event Id"
+      },
+      "limit": {
+        "default": 20,
+        "maximum": 100,
+        "minimum": 1,
+        "title": "Limit",
+        "type": "integer"
+      },
+      "response_detail": {
+        "default": "compact",
+        "enum": [
+          "compact",
+          "full"
+        ],
+        "title": "Response Detail",
+        "type": "string"
+      },
+      "schema_version": {
+        "const": 1,
+        "default": 1,
+        "title": "Schema Version",
+        "type": "integer"
+      }
+    },
+    "title": "InboxListRequest",
+    "type": "object"
+  },
+  "inbox_list_row": {
+    "additionalProperties": false,
+    "description": "One compact row: the event's stable ID and state, its source version and submission, never owner text.\n\n``kind`` is always present: one of the four owner kinds, or ``notification`` for an event with no owner input (an\nagent message, a dispatch, a Watcher report); ``event_type`` says which. An owner note on a record is\n``owner_note``, not ``notification``, even when its inbox source_type is the record. ``notification`` is a row\nvalue only; the resolve request's ``source`` union keeps the four owner kinds, and a notification resolves by\n``event_id``.",
+    "properties": {
+      "event_type": {
+        "title": "Event Type",
+        "type": "string"
+      },
+      "id": {
+        "description": "The six-character public short ID.",
+        "pattern": "^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$",
+        "title": "Id",
+        "type": "string"
+      },
+      "kind": {
+        "enum": [
+          "signoff_submission",
+          "owner_note",
+          "owner_thread",
+          "owner_chat",
+          "notification"
+        ],
+        "title": "Kind",
+        "type": "string"
+      },
+      "owner_note": {
+        "default": false,
+        "title": "Owner Note",
+        "type": "boolean"
+      },
+      "schema_version": {
+        "description": "The row's own schema version; this module writes 1.",
+        "title": "Schema Version",
+        "type": "integer"
+      },
+      "source_version": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Source Version"
+      },
+      "status": {
+        "enum": [
+          "open",
+          "partial",
+          "handled",
+          "needs_attention",
+          "blocked",
+          "unavailable"
+        ],
+        "title": "Status",
+        "type": "string"
+      },
+      "submission_id": {
+        "anyOf": [
+          {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Submission Id"
+      }
+    },
+    "required": [
+      "id",
+      "kind",
+      "status",
+      "schema_version",
+      "event_type"
+    ],
+    "title": "InboxListRow",
+    "type": "object"
+  },
+  "inbox_resolve_request": {
+    "$defs": {
+      "AnswerItem": {
+        "additionalProperties": false,
+        "description": "``answer``: a reply sent to the owner, named by the reply ID a read shows.",
+        "properties": {
+          "clause": {
+            "anyOf": [
+              {
+                "description": "An event-scoped clause name, c1..cN.",
+                "pattern": "^c[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Clause"
+          },
+          "kind": {
+            "const": "answer",
+            "title": "Kind",
+            "type": "string"
+          },
+          "reply_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Reply Id",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "description": "A clause label in the agent's words (1..200, stored whole).",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The clause wording when this item starts a new clause (1..200).",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "kind",
+          "reply_id"
+        ],
+        "title": "AnswerItem",
+        "type": "object"
+      },
+      "BlockerItem": {
+        "additionalProperties": false,
+        "description": "``blocker``: a blocked Task outcome, its blocker text, who acts and when to check.",
+        "properties": {
+          "blocker": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Blocker",
+            "type": "string"
+          },
+          "clause": {
+            "anyOf": [
+              {
+                "description": "An event-scoped clause name, c1..cN.",
+                "pattern": "^c[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Clause"
+          },
+          "description": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Due"
+          },
+          "evidence_requirement": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Evidence Requirement",
+            "type": "string"
+          },
+          "kind": {
+            "const": "blocker",
+            "title": "Kind",
+            "type": "string"
+          },
+          "next_actor_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Next Actor Id",
+            "type": "string"
+          },
+          "next_check_at": {
+            "description": "A time the host's date reader accepts, as tasks_next_check_at does.",
+            "maxLength": 64,
+            "title": "Next Check At",
+            "type": "string"
+          },
+          "outcome_key": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcome Key"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NewTask"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Task Id"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "description": "A clause label in the agent's words (1..200, stored whole).",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The clause wording when this item starts a new clause (1..200).",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "description",
+          "evidence_requirement",
+          "next_actor_id",
+          "next_check_at",
+          "kind",
+          "blocker"
+        ],
+        "title": "BlockerItem",
+        "type": "object"
+      },
+      "DependencyItem": {
+        "additionalProperties": false,
+        "description": "``dependency``: waiting on a typed ref, with the waiting outcome and next check.",
+        "properties": {
+          "clause": {
+            "anyOf": [
+              {
+                "description": "An event-scoped clause name, c1..cN.",
+                "pattern": "^c[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Clause"
+          },
+          "description": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Due"
+          },
+          "evidence_requirement": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Evidence Requirement",
+            "type": "string"
+          },
+          "kind": {
+            "const": "dependency",
+            "title": "Kind",
+            "type": "string"
+          },
+          "next_actor_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Next Actor Id",
+            "type": "string"
+          },
+          "next_check_at": {
+            "description": "A time the host's date reader accepts, as tasks_next_check_at does.",
+            "maxLength": 64,
+            "title": "Next Check At",
+            "type": "string"
+          },
+          "outcome_key": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcome Key"
+          },
+          "ref": {
+            "$ref": "#/$defs/Ref"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NewTask"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Task Id"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "description": "A clause label in the agent's words (1..200, stored whole).",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The clause wording when this item starts a new clause (1..200).",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "description",
+          "evidence_requirement",
+          "next_actor_id",
+          "next_check_at",
+          "kind",
+          "ref"
+        ],
+        "title": "DependencyItem",
+        "type": "object"
+      },
+      "Evidence": {
+        "additionalProperties": false,
+        "description": "What proves a result: an action, reply, receipt or verified Task outcome, by the ID a read shows.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "action",
+              "reply",
+              "receipt",
+              "outcome"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "title": "Evidence",
+        "type": "object"
+      },
+      "InformationItem": {
+        "additionalProperties": false,
+        "description": "``information``: recorded, nothing to act on.",
+        "properties": {
+          "clause": {
+            "anyOf": [
+              {
+                "description": "An event-scoped clause name, c1..cN.",
+                "pattern": "^c[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Clause"
+          },
+          "kind": {
+            "const": "information",
+            "title": "Kind",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "description": "A clause label in the agent's words (1..200, stored whole).",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The clause wording when this item starts a new clause (1..200).",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "InformationItem",
+        "type": "object"
+      },
+      "NewTask": {
+        "additionalProperties": false,
+        "description": "A Task to create, under the names and bounds ``tasks_create`` takes (``tasks/operations.py:74-88``).",
+        "properties": {
+          "assignee_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Assignee Ids"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Due"
+          },
+          "overview": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Overview"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "open",
+                  "working",
+                  "blocked",
+                  "waiting",
+                  "done",
+                  "cancelled",
+                  "needs_input"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "task_type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "task",
+                  "story",
+                  "customer",
+                  "email"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Task Type"
+          },
+          "title": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "title": "NewTask",
+        "type": "object"
+      },
+      "OwnerChatSource": {
+        "additionalProperties": false,
+        "description": "An owner chat, referenced only by the ID ``conversation_history_search`` returns, as-is.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "const": "owner_chat",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "title": "OwnerChatSource",
+        "type": "object"
+      },
+      "OwnerNoteSource": {
+        "additionalProperties": false,
+        "description": "An owner note, referenced only by the ID ``conversation_history_search`` returns, as-is.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "const": "owner_note",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "title": "OwnerNoteSource",
+        "type": "object"
+      },
+      "OwnerThreadSource": {
+        "additionalProperties": false,
+        "description": "An owner thread, referenced only by the ID ``conversation_history_search`` returns, as-is.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "const": "owner_thread",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "title": "OwnerThreadSource",
+        "type": "object"
+      },
+      "Ref": {
+        "additionalProperties": false,
+        "description": "A typed link: the disposition ref's shape, with the further kinds an intake item can wait on.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "signoff",
+              "task",
+              "outcome",
+              "calendar_event",
+              "receipt"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "title": "Ref",
+        "type": "object"
+      },
+      "ResultItem": {
+        "additionalProperties": false,
+        "description": "``result``: done work, proven by an evidence ref.",
+        "properties": {
+          "clause": {
+            "anyOf": [
+              {
+                "description": "An event-scoped clause name, c1..cN.",
+                "pattern": "^c[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Clause"
+          },
+          "evidence": {
+            "$ref": "#/$defs/Evidence"
+          },
+          "kind": {
+            "const": "result",
+            "title": "Kind",
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "description": "A clause label in the agent's words (1..200, stored whole).",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The clause wording when this item starts a new clause (1..200).",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "kind",
+          "evidence"
+        ],
+        "title": "ResultItem",
+        "type": "object"
+      },
+      "SignoffSubmissionSource": {
+        "additionalProperties": false,
+        "description": "A Signoff submission's public short ID.",
+        "properties": {
+          "id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "const": "signoff_submission",
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "title": "SignoffSubmissionSource",
+        "type": "object"
+      },
+      "TrackItem": {
+        "additionalProperties": false,
+        "description": "``track``: tracked work, on an existing Task or a new one, with its outcome requirement.",
+        "properties": {
+          "clause": {
+            "anyOf": [
+              {
+                "description": "An event-scoped clause name, c1..cN.",
+                "pattern": "^c[1-9][0-9]*$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Clause"
+          },
+          "description": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Description",
+            "type": "string"
+          },
+          "due": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Due"
+          },
+          "evidence_requirement": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Evidence Requirement",
+            "type": "string"
+          },
+          "kind": {
+            "const": "track",
+            "title": "Kind",
+            "type": "string"
+          },
+          "next_actor_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Next Actor Id",
+            "type": "string"
+          },
+          "next_check_at": {
+            "description": "A time the host's date reader accepts, as tasks_next_check_at does.",
+            "maxLength": 64,
+            "title": "Next Check At",
+            "type": "string"
+          },
+          "outcome_key": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Outcome Key"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/NewTask"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Task Id"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "description": "A clause label in the agent's words (1..200, stored whole).",
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The clause wording when this item starts a new clause (1..200).",
+            "title": "Text"
+          }
+        },
+        "required": [
+          "description",
+          "evidence_requirement",
+          "next_actor_id",
+          "next_check_at",
+          "kind"
+        ],
+        "title": "TrackItem",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "expected_version is absent with source (owner messages are immutable); with event_id the server requires it whenever the stored event shows a source_version.",
+    "if": {
+      "required": [
+        "source"
+      ]
+    },
+    "properties": {
+      "event_id": {
+        "anyOf": [
+          {
+            "description": "A public short ID or the internal integer as digits.",
+            "pattern": "^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$|^[1-9][0-9]*$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Event Id"
+      },
+      "expected_version": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Expected Version"
+      },
+      "items": {
+        "anyOf": [
+          {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "answer": "#/$defs/AnswerItem",
+                  "blocker": "#/$defs/BlockerItem",
+                  "dependency": "#/$defs/DependencyItem",
+                  "information": "#/$defs/InformationItem",
+                  "result": "#/$defs/ResultItem",
+                  "track": "#/$defs/TrackItem"
+                },
+                "propertyName": "kind"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/ResultItem"
+                },
+                {
+                  "$ref": "#/$defs/AnswerItem"
+                },
+                {
+                  "$ref": "#/$defs/TrackItem"
+                },
+                {
+                  "$ref": "#/$defs/DependencyItem"
+                },
+                {
+                  "$ref": "#/$defs/BlockerItem"
+                },
+                {
+                  "$ref": "#/$defs/InformationItem"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Items"
+      },
+      "response_detail": {
+        "default": "compact",
+        "enum": [
+          "compact",
+          "full"
+        ],
+        "title": "Response Detail",
+        "type": "string"
+      },
+      "schema_version": {
+        "const": 1,
+        "default": 1,
+        "title": "Schema Version",
+        "type": "integer"
+      },
+      "source": {
+        "anyOf": [
+          {
+            "discriminator": {
+              "mapping": {
+                "owner_chat": "#/$defs/OwnerChatSource",
+                "owner_note": "#/$defs/OwnerNoteSource",
+                "owner_thread": "#/$defs/OwnerThreadSource",
+                "signoff_submission": "#/$defs/SignoffSubmissionSource"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/SignoffSubmissionSource"
+              },
+              {
+                "$ref": "#/$defs/OwnerNoteSource"
+              },
+              {
+                "$ref": "#/$defs/OwnerThreadSource"
+              },
+              {
+                "$ref": "#/$defs/OwnerChatSource"
+              }
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Source"
+      }
+    },
+    "then": {
+      "not": {
+        "required": [
+          "expected_version"
+        ]
+      }
+    },
+    "title": "InboxResolveRequest",
+    "type": "object"
+  },
+  "stale_version": {
+    "$defs": {
+      "CompactReceipt": {
+        "additionalProperties": false,
+        "description": "The one receipt shape: ``inbox_resolve``, Task progress updates and the Watcher report.",
+        "properties": {
+          "conflicts": {
+            "items": {
+              "$ref": "#/$defs/ConflictItem"
+            },
+            "title": "Conflicts",
+            "type": "array"
+          },
+          "event_state": {
+            "enum": [
+              "open",
+              "partial",
+              "handled",
+              "needs_attention",
+              "blocked"
+            ],
+            "title": "Event State",
+            "type": "string"
+          },
+          "missing": {
+            "items": {
+              "$ref": "#/$defs/MissingItem"
+            },
+            "title": "Missing",
+            "type": "array"
+          },
+          "remaining": {
+            "items": {
+              "description": "An event-scoped clause name, c1..cN.",
+              "pattern": "^c[1-9][0-9]*$",
+              "type": "string"
+            },
+            "title": "Remaining",
+            "type": "array"
+          },
+          "run_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queued",
+                  "running",
+                  "done",
+                  "abandoned"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Run State"
+          },
+          "saved": {
+            "items": {
+              "$ref": "#/$defs/SavedItem"
+            },
+            "title": "Saved",
+            "type": "array"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "title": "Schema Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "event_state"
+        ],
+        "title": "CompactReceipt",
+        "type": "object"
+      },
+      "ConflictItem": {
+        "additionalProperties": false,
+        "description": "One item refused for its key, with the reason.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "reason"
+        ],
+        "title": "ConflictItem",
+        "type": "object"
+      },
+      "MissingItem": {
+        "additionalProperties": false,
+        "description": "One unsaved item and exactly what it lacks.",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Fields",
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind",
+          "fields"
+        ],
+        "title": "MissingItem",
+        "type": "object"
+      },
+      "SavedItem": {
+        "additionalProperties": false,
+        "description": "One persisted item: its clause and kind, and the ID a later read shows (none for information).",
+        "properties": {
+          "clause": {
+            "description": "An event-scoped clause name, c1..cN.",
+            "pattern": "^c[1-9][0-9]*$",
+            "title": "Clause",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          },
+          "kind": {
+            "enum": [
+              "result",
+              "answer",
+              "track",
+              "dependency",
+              "blocker",
+              "information"
+            ],
+            "title": "Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "clause",
+          "kind"
+        ],
+        "title": "SavedItem",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The one stale-input refusal: one code, the current version, the current receipt, internal cause.",
+    "properties": {
+      "cause": {
+        "enum": [
+          "stale_submission_claim",
+          "revision_conflict",
+          "stale_signoff"
+        ],
+        "title": "Cause",
+        "type": "string"
+      },
+      "code": {
+        "const": "stale_version",
+        "default": "stale_version",
+        "title": "Code",
+        "type": "string"
+      },
+      "current_version": {
+        "minimum": 1,
+        "title": "Current Version",
+        "type": "integer"
+      },
+      "receipt": {
+        "$ref": "#/$defs/CompactReceipt"
+      }
+    },
+    "required": [
+      "current_version",
+      "receipt",
+      "cause"
+    ],
+    "title": "StaleVersion",
+    "type": "object"
+  },
+  "watcher_opening": {
+    "$defs": {
+      "Ordubashy": {
+        "additionalProperties": false,
+        "description": "The configured Ordubashy recipient, as ``watcher/operations.py:107-113`` returns it today.",
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Agent Id"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Name"
+          }
+        },
+        "title": "Ordubashy",
+        "type": "object"
+      },
+      "Window": {
+        "additionalProperties": false,
+        "description": "The authorized run's time window, renamed from today's ``period``.",
+        "properties": {
+          "end": {
+            "description": "A time the host's date reader accepts, as tasks_next_check_at does.",
+            "maxLength": 64,
+            "title": "End",
+            "type": "string"
+          },
+          "start": {
+            "description": "A time the host's date reader accepts, as tasks_next_check_at does.",
+            "maxLength": 64,
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "title": "Window",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The scheduled opening: the authorized run, its window and the reads policy allows.",
+    "properties": {
+      "now": {
+        "description": "A time the host's date reader accepts, as tasks_next_check_at does.",
+        "maxLength": 64,
+        "title": "Now",
+        "type": "string"
+      },
+      "ordubashy": {
+        "$ref": "#/$defs/Ordubashy"
+      },
+      "reads": {
+        "description": "The operation names policy allows this run to read.",
+        "items": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "title": "Reads",
+        "type": "array"
+      },
+      "run_id": {
+        "description": "The six-character public short ID.",
+        "pattern": "^[2-9a-hj-km-np-zA-HJ-KM-NP-Z]{6}$",
+        "title": "Run Id",
+        "type": "string"
+      },
+      "window": {
+        "$ref": "#/$defs/Window"
+      }
+    },
+    "required": [
+      "run_id",
+      "window",
+      "reads",
+      "now",
+      "ordubashy"
+    ],
+    "title": "WatcherOpening",
+    "type": "object"
+  },
+  "watcher_report": {
+    "$defs": {
+      "WatcherItem": {
+        "additionalProperties": false,
+        "description": "One report item: its kind, its text, and the evidence the owner can check.",
+        "properties": {
+          "evidence": {
+            "description": "The owner's exact words with time, or a record ID and title.",
+            "maxLength": 600,
+            "minLength": 1,
+            "title": "Evidence",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "unrecorded_ask",
+              "stalled_work",
+              "someone_waiting"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 600,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "text",
+          "evidence"
+        ],
+        "title": "WatcherItem",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "description": "The one report: the model supplies items and a summary, the host binds the run.",
+    "properties": {
+      "items": {
+        "items": {
+          "$ref": "#/$defs/WatcherItem"
+        },
+        "maxItems": 12,
+        "title": "Items",
+        "type": "array"
+      },
+      "schema_version": {
+        "const": 1,
+        "default": 1,
+        "title": "Schema Version",
+        "type": "integer"
+      },
+      "summary": {
+        "maxLength": 4000,
+        "minLength": 1,
+        "title": "Summary",
+        "type": "string"
+      }
+    },
+    "required": [
+      "summary"
+    ],
+    "title": "WatcherReport",
+    "type": "object"
+  }
+}

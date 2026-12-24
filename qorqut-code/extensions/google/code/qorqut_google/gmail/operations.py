@@ -24,6 +24,7 @@ import hashlib
 import json
 import re
 
+from qorqut.background.unconfirmed_send import unconfirmed_send_fields
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import TEXT, PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.application.registry import CatalogEntry
@@ -161,7 +162,8 @@ OPERATIONS = (*READS, *MUTATIONS)
 def catalog_entries() -> tuple[CatalogEntry, ...]:
     """Operation metadata, declared before the registry opens (the descriptors themselves are built at install)."""
     return (*(CatalogEntry(name, False, "read", EXPOSURE, False) for name in READS),
-            *(CatalogEntry(name, name in SENDING, "compound", EXPOSURE, False) for name in MUTATIONS))
+            *(CatalogEntry(name, name in SENDING, "compound", EXPOSURE, False, proof=name in SENDING)
+              for name in MUTATIONS))
 
 
 def native_payload(operation: str, payload: dict) -> dict:
@@ -447,8 +449,9 @@ class GmailOperations:
         shown = {"account_id": account_id, **{key: value for key, value in args.items() if key not in {"attachments"} and (op in SENDING or key != "body")}}
         if "attachments" in args:
             shown["attachments"] = [{key: item[key] for key in ("filename", "content_type", "sha256")} for item in args["attachments"]]
-        builder.previews.append(StructuredPreview(label, tuple(FieldChange(key, None, value) for key, value in shown.items())))
         job = {"scope": "global", "account_id": account_id, "operation": job_operation(name), "arguments": args}
+        warning = unconfirmed_send_fields(uow, PROGRAM, job) if op in SENDING else ()
+        builder.previews.append(StructuredPreview(label, (*warning, *(FieldChange(key, None, value) for key, value in shown.items()))))
         if op == 'google_gmail_forward':
             source = forward_source(client, args['forward_message_id'])
             job['source_digest'] = canonical_hash(source)

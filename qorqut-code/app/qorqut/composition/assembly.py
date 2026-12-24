@@ -41,6 +41,7 @@ from .agent_work import storage_contribution as agent_work_storage
 from .timeline_deliveries import storage_contribution as timeline_deliveries_storage
 from .calendar_event_tasks import storage_contribution as calendar_event_tasks_storage
 from .public_ids import storage_contribution as public_ids_storage
+from .outbound_attempts import storage_contribution as outbound_attempts_storage
 from .compactions import storage_contribution as compactions_storage
 from .installed_extensions import storage_contribution as installed_extensions_storage
 from .extension_deliveries import storage_contribution as extension_deliveries_storage
@@ -98,7 +99,7 @@ def host_contributions(change_feed, extensions=NO_EXTENSIONS, tables=()):
     generated ``agent_activity`` observations. Optional connector storage is contributed only by selected extensions."""
     selected, tables = retired_storage.storage_of(extensions, tables)
     return (authority_storage(), signoff_sources_storage(), signoff_reports_storage(), timeline_storage(), *storage_contributions(), signoff_storage(), project_links_storage(), background_storage(), native_chat_storage(),
-            inbox_nudges_storage(), agent_work_storage(), timeline_deliveries_storage(), calendar_event_tasks_storage(), record_moves_storage(), public_ids_storage(), compactions_storage(), experience_storage(), workflow_runs_storage(), watcher_storage(), attention_storage(), reminders_storage(), browser_cleanup_storage(), agentic_inbox_storage(), overseer_storage(), installed_extensions_storage(), extension_deliveries_storage(),
+            inbox_nudges_storage(), agent_work_storage(), timeline_deliveries_storage(), calendar_event_tasks_storage(), outbound_attempts_storage(), record_moves_storage(), public_ids_storage(), compactions_storage(), experience_storage(), workflow_runs_storage(), watcher_storage(), attention_storage(), reminders_storage(), browser_cleanup_storage(), agentic_inbox_storage(), overseer_storage(), installed_extensions_storage(), extension_deliveries_storage(),
             FileEffectContribution("documents", {DOCUMENTS: DocumentLifecycle()}, history.RECEIPTS),
             RecordEffectContribution("records", HostRecordEffects()),
             TransactionContribution("inbox", finalizers=inbox_finalizers(extensions.sources)),

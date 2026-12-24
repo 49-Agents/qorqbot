@@ -88,9 +88,9 @@ class WhatsApp(Extension):
         self.operations = self.files = self.media = self.receiver = self.setup = self.handler = None
 
     def catalog(self):
-        return (CatalogContribution(self.id, entries=(CatalogEntry(OPERATION, True, "compound", frozenset({"mcp"})),
+        return (CatalogContribution(self.id, entries=(CatalogEntry(OPERATION, True, "compound", frozenset({"mcp"}), proof=True),
                                                       CatalogEntry(file_operations.OPERATION, True, "compound",
-                                                                   frozenset({"mcp"})),
+                                                                   frozenset({"mcp"}), proof=True),
                                                       CatalogEntry(READ, False, "read", frozenset({"mcp"})),
                                                       CatalogEntry(media.OPERATION, False, "read", frozenset({"mcp"})))),)
 

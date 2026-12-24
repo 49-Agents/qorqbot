@@ -118,7 +118,7 @@ class SettingsTools:
         self.runtime.registry.register(OperationDescriptor(
             "settings_get", GET_SCHEMA, description=GET_DESCRIPTION, effect_kind="read", read=self.read, **common))
         self.runtime.registry.register(OperationDescriptor(
-            "settings_set", SET_SCHEMA, description=SET_DESCRIPTION, effect_kind="records", prepare=self.prepare,
+            "settings_set", SET_SCHEMA, description=SET_DESCRIPTION, effect_kind="records", prepare=self.prepare, proof=True,
             external=self.external, apply=self.apply, **common))
         self.runtime.settings_tools = self
         return self

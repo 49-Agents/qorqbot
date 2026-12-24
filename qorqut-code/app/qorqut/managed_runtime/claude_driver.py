@@ -1173,7 +1173,7 @@ class ClaudeSession:
             self._still_queued = [item for item in queued if isinstance(item, str)]
 
     def _label_failure(self, event, result, text):
-        """``error_kind`` (``usage_limit`` or ``sign_in``, None for any other failure) and the reset time of a failed run, from the
+        """``error_kind`` (``usage_limit``, ``sign_in`` or ``context_full``, None for any other failure) and the reset time of a failed run, from the
         failed request's own record, the newest ``rate_limit_info`` and, last, the result sentence (``account_errors``). The key is
         always there for a failed run the driver looked at, so a reader can tell a label of None from a host that never labelled."""
         recorded = self._api_error or {}
@@ -1181,7 +1181,7 @@ class ClaudeSession:
         found = account_errors.classify_claude(
             recorded.get("error"), recorded.get("api_error") or result.get("api_error"),
             recorded.get("status") if recorded.get("status") is not None else result.get("api_error_status"),
-            info, text if isinstance(text, str) else None)
+            info, text if isinstance(text, str) else None, result.get("terminal_reason"))
         event["error_kind"] = found["kind"] if found else None
         if found:
             for key in ("resets_at", "resets_text"):

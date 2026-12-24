@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+from uuid import UUID, uuid5
+
 from qorqut_operations.contracts import ChangeSet, DomainError, OperationResult, canonical_hash, new_id, plain
 from .directory_layout import ACTION as DIRECTORY_ACTION
+
+APPLICATION_NAMESPACE = UUID("6a4d4a51-8fcb-4e49-82f1-e82d788db632")
+
+
+def file_application_id(principal_id, namespace, operation, key):
+    """The ``apply_receipts`` ID of the file change one idempotency key makes."""
+    return str(uuid5(APPLICATION_NAMESPACE, canonical_hash(IdempotencyReceipts.key(principal_id, namespace, operation, key))))
 
 
 # The only background program that a half-done change may still queue when a start finishes it: it files the uploaded text.

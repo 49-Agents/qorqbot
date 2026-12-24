@@ -66,6 +66,16 @@ class PublicIdInputTests(unittest.TestCase):
             'type': 'object', 'additionalProperties': False, 'required': ['id', 'cells'],
             'properties': {'id': UUID, 'cells': {'type': 'object'}}}}}, ('rows',))
         self.operation('writing_payload', {'payload': {'type': 'object'}}, ('payload',))
+        # A new record's chosen id, typed as plain text, as tasks_create's is.
+        self.operation('creating_task', {'id': IDENTITY, 'title': {'type': 'string'}}, ('title',))
+        # Ids typed as plain strings, as several tools type them; a public id must be accepted there too: an outcome and its
+        # Task (tasks_outcome_report), a run's agent (workflow_run_request), an extension's own record (a site), a list
+        # of them, and an outside id that only looks like one.
+        self.operation('reporting_outcome', {'task_id': IDENTITY, 'outcome_id': IDENTITY}, ('task_id', 'outcome_id'))
+        self.operation('requesting_run', {'agent_id': IDENTITY}, ('agent_id',))
+        self.operation('reading_site', {'site_id': {'type': 'string', 'minLength': 1}}, ('site_id',))
+        self.operation('reading_keywords', {'keyword_ids': {'type': 'array', 'items': {'type': 'string'}},
+                                            'model_id': {'type': 'string'}})
         self.operation('reading_stranger', {'owner_id': {'anyOf': [UUID, {'type': 'null'}]}})
         # A focus/source reference whose project_id is typed as a plain string, as attention_focus_set's is.
         self.operation('focusing', {'focus': {'type': 'object', 'additionalProperties': False, 'required': ['type', 'id'],
@@ -135,9 +145,8 @@ class PublicIdInputTests(unittest.TestCase):
 
     def test_a_chosen_id_is_never_rewritten_and_a_stranger_keeps_its_answer(self):
         chosen = self.name('record', str(uuid4()))
-        # Rows are created with the id the caller chose; a six-character id there is a new row's id, not a reference.
-        self.assertEqual(self.call('writing_row', {'rows': [{'id': chosen, 'cells': {'name': 'New'}}]}),
-                         {'rows': [{'id': chosen, 'cells': {'name': 'New'}}]})
+        # A new Task's id is chosen as plain text: a six-character id there is the new Task's id, not a reference.
+        self.assertEqual(self.call('creating_task', {'id': chosen, 'title': 'New'}), {'id': chosen, 'title': 'New'})
         # An opaque payload is not walked, even where a key reads like an id field: its text stays its text.
         self.assertEqual(self.call('writing_payload', {'payload': {'task_id': chosen, 'signoff_id': 'abcdef'}}),
                          {'payload': {'task_id': chosen, 'signoff_id': 'abcdef'}})
@@ -149,6 +158,26 @@ class PublicIdInputTests(unittest.TestCase):
         self.assertEqual(self.call('reading_stranger', {'owner_id': None}), {'owner_id': None})
         # A public id whose record this operation cannot use is passed on as it was given: nothing is invented.
         self.assertEqual(self.call('reading_signoff', {'signoff_id': '049f98'}), {'signoff_id': '049f98'})
+
+    def test_every_id_argument_takes_the_public_id_an_output_showed(self):
+        # Four calls whose argument is typed as a plain string: each must accept the six characters the tool before it
+        # had shown.
+        outcome, agent, site, row, keyword = (str(uuid4()) for _ in range(5))
+        self.task('abcde')
+        task = self.name('task', 'abcde')
+        self.assertEqual(self.call('reporting_outcome', {'task_id': task, 'outcome_id': self.name('record', outcome)}),
+                         {'task_id': 'abcde', 'outcome_id': outcome})
+        self.assertEqual(self.call('requesting_run', {'agent_id': self.name('record', agent)}), {'agent_id': agent})
+        self.assertEqual(self.call('reading_site', {'site_id': self.name('record', site)}), {'site_id': site})
+        # A table row is patched by its id (an insert omits it), so a row's public id reaches the write as the row.
+        self.assertEqual(self.call('writing_row', {'rows': [{'id': self.name('record', row), 'cells': {'n': 'x'}}]}),
+                         {'rows': [{'id': row, 'cells': {'n': 'x'}}]})
+        # A list of ids, an internal id and an unknown value side by side; an outside id passes on as given.
+        named = self.name('record', keyword)
+        self.assertEqual(self.call('reading_keywords', {'keyword_ids': [named, keyword, 'zzzzzz'], 'model_id': 'sonnet'}),
+                         {'keyword_ids': [keyword, keyword, 'zzzzzz'], 'model_id': 'sonnet'})
+        # Case does not matter, as everywhere else public ids are read.
+        self.assertEqual(self.call('reading_site', {'site_id': self.name('record', site).upper()}), {'site_id': site})
 
     def test_a_tool_call_runs_in_the_project_its_public_id_names(self):
         """Project and Signoff options name a record too: the transport translates them before they validate."""

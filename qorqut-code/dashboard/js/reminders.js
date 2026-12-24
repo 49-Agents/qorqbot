@@ -672,27 +672,32 @@ async function remindersOwnerDue() {
 
 // Show each due occurrence once per page session, including reminders already due when the app opens.
 // The reminder itself remains due until the owner explicitly handles it in the detail view.
+// A time-critical one (the calendar's alerts before each event among them) is urgent: its card stays until it is handled,
+// and it sounds and notifies the desktop (js/urgent-alert.js), so a hidden tab keeps polling for it.
 const reminderNotifications = (() => {
   const seen = new Set();
   let inflight = null, timer;
   async function poll() {
     if (inflight) return inflight;
-    // A hidden tab keeps polling only while reminders are on for desktop notifications; the return to the tab polls at once.
-    if (tabHiddenFor('reminders')) { clearTimeout(timer); timer = setTimeout(poll, 30000); return; }
     inflight = (async () => {
+      // A hidden tab with reminders off for desktop notifications shows only time-critical reminders; the rest wait for the
+      // return to the tab, which polls at once.
+      const quiet = tabHiddenFor('reminders');
       try {
         for (const reminder of await remindersOwnerDue()) {
           const key = `${remId(reminder)}:${reminder.occurrence_id || reminder.due_at || reminder.at || ''}`;
-          if (seen.has(key)) continue;
+          const critical = reminder.time_critical === true;
+          if (seen.has(key) || (quiet && !critical)) continue;
           seen.add(key);
           const openDue = () => remindersOpenDetail(reminder, {onChange: () => {
             if (typeof attentionQueue !== 'undefined') void attentionQueue.refreshSignoffs();
           }});
-          notify({text: reminder.text || 'Reminder due', sub: 'Reminder · due ' + remFormatTime(reminder.due_at || reminder.at), reminder: true, onDismiss: () => remindersDismissDue(reminder), onClick: openDue,
+          notify({text: reminder.text || 'Reminder due', sub: (critical ? 'Time-critical' : 'Reminder') + ' · due ' + remFormatTime(reminder.due_at || reminder.at), reminder: true, urgent: critical, onDismiss: () => remindersDismissDue(reminder), onClick: openDue,
             actions: [{label: 'In 1 hour', run: () => remindersSnoozeDue(reminder, remSnoozeTime('1h'))},
               {label: 'Tomorrow', run: () => remindersSnoozeDue(reminder, remSnoozeTime('tomorrow'))},
               {label: 'Done', run: () => remindersDismissDue(reminder)}]});
-          if (typeof desktopNotify !== 'undefined') desktopNotify.send({kind: 'reminders', title: 'Reminder', body: reminder.text || 'Reminder due', tag: 'reminder:' + key, onClick: openDue});
+          if (critical && typeof urgentAlert !== 'undefined') urgentAlert.ring({key: 'reminder:' + key, title: 'Time-critical', body: reminder.text || 'Reminder due', tag: 'reminder:' + key, onClick: openDue});
+          else if (typeof desktopNotify !== 'undefined') desktopNotify.send({kind: 'reminders', title: 'Reminder', body: reminder.text || 'Reminder due', tag: 'reminder:' + key, onClick: openDue});
         }
       } catch (_) { /* Retry on the next poll without losing seen occurrences. */ }
       finally { inflight = null; clearTimeout(timer); timer = setTimeout(poll, 30000); }

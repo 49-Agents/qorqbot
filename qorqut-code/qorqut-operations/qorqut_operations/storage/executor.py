@@ -5,16 +5,16 @@ The generic prepared file executor: the host supplies the trusted file-target re
 
 from contextlib import contextmanager, nullcontext
 import logging
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from qorqut_operations.contracts import ChangeSet, DomainError, InvocationOptions, OperationResult, canonical_hash, plain
+from qorqut_operations.records.receipt_ids import register_receipt_id
 from qorqut_system.locks import open_lock
 from .locks import LockPaths
-from .receipts import ApplyReceipts, IdempotencyReceipts
+from .receipts import ApplyReceipts, IdempotencyReceipts, file_application_id
 from .queue_indexes import RECOVER_AT_START, RECOVER_PENDING
 
 LOGGER = logging.getLogger(__name__)
-APPLICATION_NAMESPACE = UUID("6a4d4a51-8fcb-4e49-82f1-e82d788db632")
 # Refusals that a later try meets again: the record, the rights or the operation are no longer those the change was made for.
 LASTING = frozenset({"revision_conflict", "forbidden", "policy_denied", "approval_required", "inactive_agent", "invalid_principal",
                      "profile_conflict", "document_conflict", "authority_conflict", "not_found", "invalid_plan"})
@@ -52,8 +52,7 @@ class PreparedFileExecutor:
 
     @staticmethod
     def _id(context, namespace, operation_name, options):
-        key = IdempotencyReceipts.key(context.principal_id, namespace, operation_name, options.idempotency_key)
-        return str(uuid5(APPLICATION_NAMESPACE, canonical_hash(key)))
+        return file_application_id(context.principal_id, namespace, operation_name, options.idempotency_key)
 
     @staticmethod
     def _plan(row, input_hash):
@@ -106,6 +105,7 @@ class PreparedFileExecutor:
                     IdempotencyReceipts(uow).save(context.principal_id, namespace, descriptor.name,
                                                 options.idempotency_key, input_hash, result)
                     ApplyReceipts(uow).finish(receipt_id, result.to_dict())
+                    register_receipt_id(uow.connection, app.registry, descriptor.name, result, receipt_id)
                 return result
             except DomainError as exc:
                 self._failure(receipt_id, exc)

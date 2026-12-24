@@ -11,7 +11,7 @@ from qorqut_operations.application.registry import CatalogEntry
 
 # Inbox and message mutations, then the broadcast mutations: one run inside the host's ``records`` entries.
 MUTATION_ENTRIES = tuple(CatalogEntry(name, False, "records") for name in (
-    "inbox_acknowledge", "inbox_subscribe", "inbox_unsubscribe", "agents_message_send",
+    "inbox_acknowledge", "inbox_resolve", "inbox_subscribe", "inbox_unsubscribe", "agents_message_send",
     "broadcasts_create", "broadcasts_update", "broadcasts_pause", "broadcasts_resume", "broadcasts_cancel", "broadcasts_send_now"))
 
 # The inbox and direct-message reads, which precede the host's management reads.

@@ -100,21 +100,15 @@ browserTest('focus strip is the top of the composer and never loads a Todo list'
   }finally{await browser.close();}
 });
 
-browserTest('only testing mode shows the current model context beside Ordubashy’s activity dots',async()=>{
+browserTest('the current model context shows beside Ordubashy’s activity dots',async()=>{
   const {browser,page,errors}=await fixture();
   try {
     await page.evaluate(()=>{
-      window.testingOn=false;
-      window.testingModeEnabled=()=>testingOn;
-      window.testingModeSubscribe=fn=>{window.refreshTesting=fn;return ()=>{};};
       managed={open:true,phase:'working',activity:'Reading the calendar',can_stop:true,pending:[],
                usage:{tokens:136643,window:1000000}};
       mount();
     });
     const meter=page.locator('.wfpanel-usage');
-    await page.locator('.wfpanel > .mchat-activity').waitFor({state:'visible'});
-    assert.equal(await meter.count(),0);
-    await page.evaluate(()=>{testingOn=true;refreshTesting();});
     const reading=page.locator('.wfpanel .mchat-dots + .wfpanel-usage');
     await reading.waitFor({state:'visible',timeout:3000});
     assert.equal(await reading.innerText(),'137k / 1,000k');
@@ -126,10 +120,6 @@ browserTest('only testing mode shows the current model context beside Ordubashy�
     });
     await page.locator('.wfpanel-context-row .wfpanel-usage').waitFor({state:'visible',timeout:3000});
     assert.equal(await meter.innerText(),'92k / 273k');
-    await page.evaluate(()=>{testingOn=false;refreshTesting();});
-    assert.equal(await meter.count(),0);
-    await page.evaluate(()=>{testingOn=true;refreshTesting();});
-    assert.equal(await meter.count(),1);
     await page.evaluate(()=>{
       managed.usage.window=null;
       stream.dispatchEvent(new MessageEvent('chat',{data:JSON.stringify({kind:'changed',cursor:2})}));

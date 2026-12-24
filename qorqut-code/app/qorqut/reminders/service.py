@@ -29,6 +29,7 @@ from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
 from qorqut_operations.contracts import DomainError, canonical_bytes, new_id, plain
 from qorqut.agents.global_scope import active_global
+from qorqut.agents.roles import WATCHER_REFUSAL, WATCHER_ROLE, is_watcher
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
 from . import timing
@@ -185,6 +186,10 @@ class ReminderService:
         if not access.manager and recipient_id != access.ctx.principal_id:
             raise DomainError("forbidden", "Only the owner and Ordubashy may set reminders for another recipient")
 
+    def refuse_watcher(self, uow, recipient_id):
+        if is_watcher(uow.connection, recipient_id):
+            raise DomainError("validation_error", WATCHER_REFUSAL)
+
     def recipient_ok(self, uow, recipient_id, project_id, memo=None):
         """The recipient is the active owner, or an active agent that can act in the reminder's scope."""
         key = (recipient_id, project_id)
@@ -315,6 +320,9 @@ class ReminderService:
         if (installation and row["recipient_id"] == installation["owner_principal_id"]
                 and self.runtime.selection.owner_transport() is None):
             result["notification_delivery"] = {"state": "unavailable", "reason": "owner_transport_not_installed"}
+        # A reminder set for the Watcher before this was refused stays as it is and says that it is never delivered.
+        if row["state"] in ACTIVE and is_watcher(uow.connection, row["recipient_id"]):
+            result["notification_delivery"] = {"state": "undelivered", "reason": WATCHER_REFUSAL}
         return result
 
     @staticmethod
@@ -461,6 +469,7 @@ class ReminderService:
         ctx = access.ctx
         recipient = args.get("recipient_id") or ctx.principal_id
         self.require_recipient(access, recipient)
+        self.refuse_watcher(uow, recipient)
         if not self.recipient_ok(uow, recipient, ctx.project_id):
             raise DomainError("validation_error", "That recipient cannot receive reminders in this scope")
         text = self.clean_text(args["text"])
@@ -511,6 +520,7 @@ class ReminderService:
         moved = recipient != row["recipient_id"]
         if moved:
             self.require_recipient(access, recipient)
+            self.refuse_watcher(uow, recipient)
             if not self.recipient_ok(uow, recipient, row["project_id"]):
                 raise DomainError("validation_error", "That recipient cannot receive reminders in this scope")
             changes["recipient_id"] = recipient
@@ -714,12 +724,14 @@ class ReminderService:
                              "snoozed_until": None, "defer_until": None}, stamp)
 
     def publish_pending(self, uow, stamp, started):
-        """Hand pending current occurrences to delivery, a few per recipient so one unconfigured oldest row cannot starve others."""
+        """Hand pending current occurrences to delivery, a few per recipient so one unconfigured oldest row cannot starve others.
+        The Watcher's are left out altogether: they are never delivered, so they are not retried either."""
         pending = [row["id"] for row in uow.connection.execute(
             "SELECT id FROM (SELECT o.id AS id, o.created_at AS created_at, ROW_NUMBER() OVER (PARTITION BY o.recipient_id "
             "ORDER BY COALESCE(o.retry_at, o.created_at), o.id) AS rn FROM reminder_occurrences o "
-            "WHERE o.receipt_json IS NULL AND o.close_reason IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ?)) "
-            "WHERE rn <= ? ORDER BY rn, created_at, id LIMIT ?", (stamp, PUBLISH_PER_RECIPIENT, PUBLISH_BATCH))]
+            "WHERE o.receipt_json IS NULL AND o.close_reason IS NULL AND (o.retry_at IS NULL OR o.retry_at <= ?) "
+            "AND o.recipient_id NOT IN (SELECT agent_id FROM agent_profiles WHERE json_extract(profile_json,'$.role.id')=?)) "
+            "WHERE rn <= ? ORDER BY rn, created_at, id LIMIT ?", (stamp, WATCHER_ROLE, PUBLISH_PER_RECIPIENT, PUBLISH_BATCH))]
         published = 0
         for occurrence_id in pending:
             if time.monotonic() - started > PASS_SECONDS:

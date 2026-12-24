@@ -531,8 +531,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     if (managedBar) contextStatus?.hostActivity(managedBar.line);
     managedBar?.update(session, {note});
     conversationMenu?.update(session);
-    const showUsage = !terminal && !finished && viewingLive() && session?.managed?.open
-      && typeof testingModeEnabled === 'function' && testingModeEnabled();
+    const showUsage = !terminal && !finished && viewingLive() && session?.managed?.open;
     contextStatus?.paintActivity(showUsage ? session.managed.usage : null);
   }
   // The session line says what the empty conversation does not already say in the middle of the pane.

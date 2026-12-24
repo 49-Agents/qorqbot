@@ -8,6 +8,7 @@ what it checked; another agent (a worker) can only report progress.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from qorqut_operations.application.plans import DATE, IDENTITY, PlanBuilder, apply_records, ref, require_revision, schema, timestamp
@@ -25,6 +26,7 @@ ENTRIES = tuple(CatalogEntry(name, False, 'records',
     frozenset({'dashboard', 'worker'}) if name == 'tasks_outcome_decide' else frozenset({'dashboard', 'worker', 'mcp'}),
     owner_only=name == 'tasks_outcome_decide') for name in NAMES)
 SETTLED = ('satisfied', 'waived')
+NAMED_OUTCOMES = 20
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000}
 WHEN = {'type': 'string', 'maxLength': 64}
 REVISION = {'type': 'integer', 'minimum': 1}
@@ -50,6 +52,34 @@ def read_items(uow, task_id):
         'SELECT o.*, e.label AS evidence_label, e.reference AS evidence_reference, e.recorded_by AS evidence_recorded_by '
         'FROM task_outcomes o LEFT JOIN task_outcome_evidence e ON e.id=o.evidence_id WHERE o.task_id=? '
         'ORDER BY o.created_at,o.id', (task_id,))]
+
+
+def open_outcomes(application, ctx, references, uow):
+    """The unsettled outcomes on the named ``(project_id, task_id)`` Tasks. A Task the caller may not read is skipped."""
+    from qorqut_operations.tasks import links
+    operations, found = SimpleNamespace(application=application), []
+    for project_id, task_id in dict.fromkeys(references):
+        unsettled = [row for row in read_items(uow, task_id) if row['state'] not in SETTLED]
+        if not unsettled:
+            continue
+        try:
+            links.resolve(operations, ctx, {'project_id': project_id, 'task_id': task_id}, uow)
+        except DomainError as error:
+            if error.code not in links.HIDDEN:
+                raise
+            continue
+        found.extend(unsettled)
+    return found
+
+
+def open_outcome_warnings(application, ctx, references, uow):
+    """Result warnings for an operation that closed a record: nothing is refused or changed, the outcomes stay open."""
+    found = open_outcomes(application, ctx, references, uow)
+    warnings = [f"Outcome {row['id']} on Task {row['task_id']} is still open: {row['description'][:200]} "
+                f"(next_check_at: {row['next_check_at'] or 'not set'})" for row in found[:NAMED_OUTCOMES]]
+    if len(found) > NAMED_OUTCOMES:
+        warnings.append(f'{len(found) - NAMED_OUTCOMES} more outcomes are still open and not named here.')
+    return tuple(warnings)
 
 
 def guard_plan(ctx, plan, uow):
@@ -259,6 +289,7 @@ def record_verified(uow, *, outcome_id, expected_revision, evidence_key, referen
     A send-accepted receipt cannot satisfy a read receipt or a stored schedule. No
     provider retry is performed here. Unknown effects must be reconciled upstream.
     """
+    from qorqut_operations.signoffs.dependencies import note_write
     uow.require_write()
     found = uow.repository('task_outcomes').get(outcome_id, required=True)
     require_revision(found, expected_revision)
@@ -268,8 +299,10 @@ def record_verified(uow, *, outcome_id, expected_revision, evidence_key, referen
     uow.repository('task_outcome_evidence').insert(dict(id=identity, outcome_id=outcome_id,
         outcome_revision=expected_revision, evidence_key=evidence_key, label='verified', reference=reference,
         recorded_by=recorded_by, created_at=at))
-    return uow.repository('task_outcomes').update(outcome_id, dict(state='satisfied', evidence_id=identity,
+    updated = uow.repository('task_outcomes').update(outcome_id, dict(state='satisfied', evidence_id=identity,
         next_check_at=None, blocker=None, updated_at=at), expected_revision=expected_revision)
+    note_write(uow, 'outcome', outcome_id, found, updated)
+    return updated
 
 
 def outcome_targets(uow, routing, task, outcome):

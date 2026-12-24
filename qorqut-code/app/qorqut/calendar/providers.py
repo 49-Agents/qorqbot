@@ -75,6 +75,11 @@ class Provider:
         the invitations, invisibly to us, so the change belongs to the connection that owns the calendar."""
         return None
 
+    def find_created(self, calendar_id, request_key):
+        """The event a create sent with ``request_key`` made, shaped as ``get`` returns one; ``not_found`` when there is
+        none. The request key is the event's identity, but how a provider addresses it is the adapter's own."""
+        raise NotImplementedError
+
     def request(self, method, url, *, allowed=(), **kwargs):
         try:
             response = self.client.request(method, url, **kwargs)
@@ -82,7 +87,9 @@ class Provider:
             raise DomainError("provider_unavailable", "Calendar provider did not respond. Read current state before retrying a change with the same request key.") from None
         if response.status_code not in allowed and not 200 <= response.status_code < 300:
             code = {401: "calendar_auth_required", 403: "forbidden", 404: "not_found", 412: "revision_conflict"}.get(response.status_code, "calendar_provider_error")
-            raise DomainError(code, f"Calendar provider returned HTTP {response.status_code}")
+            error = DomainError(code, f"Calendar provider returned HTTP {response.status_code}")
+            error.status = response.status_code  # for the host alone; the caller's error is unchanged
+            raise error
         if len(response.content) > 8 * 1024 * 1024:
             raise DomainError("result_too_large", "Calendar response is too large; use a shorter date range")
         return response

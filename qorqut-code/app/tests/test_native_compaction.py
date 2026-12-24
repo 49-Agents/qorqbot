@@ -17,7 +17,7 @@ from qorqut.instance_paths import InstancePaths
 from qorqut.native_chat import compaction, projection
 from qorqut.native_chat.compaction import CompactionController, limit, transcript_tail
 
-from test_compaction_handoff import STOPPED, HandoffCase
+from test_compaction_handoff import START, STOPPED, HandoffCase
 
 OLD, NEW = 'aaaaaaaa-0000-4000-8000-000000000001', 'bbbbbbbb-0000-4000-8000-000000000002'
 WORKER_OLD, WORKER_NEW = 'cccccccc-0000-4000-8000-000000000003', 'dddddddd-0000-4000-8000-000000000004'
@@ -29,11 +29,13 @@ class Session:
     def __init__(self, session, transcript=None):
         self.record, self.client, self.transcript = {'session_id': session}, self, transcript
         self.usage, self.phase, self.refuse, self.kind = None, 'idle', False, 'claude'
+        self.last_turn = None
         self.sent, self.ledger, self.interrupts = [], {}, 0
 
     def status(self):
         return {'status': 'ok', 'state': 'ready', 'phase': self.phase, 'session_id': self.record['session_id'],
-                'transcript_path': self.transcript, 'usage': self.usage, 'client': self.kind}
+                'transcript_path': self.transcript, 'usage': self.usage, 'client': self.kind,
+                'last_turn': self.last_turn}
 
     def send(self, text, message_uuid, steer=False):
         if self.refuse:
@@ -121,6 +123,9 @@ class Opener:
             compaction_opening.release(workspace, opening, fresh)
             compaction_opening.publish(workspace, opening["handoff"], fresh)
         return fresh
+
+    def wakeable(self, agent_id):
+        return not self.off
 
     def remember_briefing(self, agent_id, conversation, material_hash, tasks):
         self.briefings.append((agent_id, conversation, material_hash, tasks))
@@ -210,6 +215,43 @@ class NativeCompactionTests(HandoffCase):
     def file_handoff(self):
         return self.filed([{'id': 'm1', 'status': 'partly', 'note': 'Liam is paid; Sanzida is not.', 'task_id': self.pay,
                             'next_step': 'Lead pays Sanzida'}])
+
+    def test_a_finished_watch_over_the_limit_gets_no_notice_request_or_successor(self):
+        finished = set()
+        self.runtime.watcher = NS(runs=NS(finished_conversation=lambda conn, agent, conversation: conversation in finished))
+        self.fill()
+        self.step()                                  # asked while its run was still running
+        self.assertEqual(len(self.session.sent), 1)
+        finished.add(OLD)
+        self.session.end_turn()
+        self.step()
+        self.fill(360_000)                           # the notice's range, then over the limit again
+        self.step()
+        self.fill()
+        self.step()
+        self.managed.host = None                     # closed by the run driver
+        self.step()
+        self.assertEqual((len(self.session.sent), self.opener.replaced), (1, []))
+        row, = self.rows_of(self.lead)
+        self.assertEqual((row['opened_json']['session'], row['filed_at']), (None, None))
+
+    def test_the_watcher_over_the_limit_gets_no_notice_or_request_and_another_agent_is_still_asked(self):
+        watcher = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('principals').insert({'id': watcher, 'kind': 'agent', 'display_name': 'Watcher'})
+            uow.repository('agent_profiles', project_id=None).insert({
+                'agent_id': watcher, 'principal_id': watcher, 'name': 'watcher', 'workspace': '/watcher', 'status': 'active',
+                'profile_json': {'name': 'watcher', 'status': 'active', 'role': {'id': 'watcher'}, 'runtime': 'claude-code',
+                                 'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
+        watching = self.join(watcher)
+        self.fill(360_000, session=watching)                 # the notice's range, then over the limit
+        self.step()
+        self.fill(session=watching)
+        self.fill()                                          # the lead
+        self.step()
+        self.assertEqual((watching.sent, self.rows_of(watcher), self.opener.replaced), ([], [], []))
+        self.assertEqual(len(self.session.sent), 1)
+        self.assertIn('compaction_handoff_file', self.session.sent[0])
 
     def test_queued_opening_recovers_after_the_successor_and_controller_restart(self):
         self.say("Pay the creators today.", 10)
@@ -306,7 +348,7 @@ class NativeCompactionTests(HandoffCase):
         self.step()
         row = self.rows_of(self.lead)[0]
         workspace = self.workspaces / self.lead
-        compaction_opening.pause(workspace, row["id"])
+        compaction_opening.pause(workspace, row["id"], self.now.isoformat())
         reopened = self.make()
         self.step(controller=reopened)
         self.assertEqual(len(self.opener.texts), 1)
@@ -317,6 +359,168 @@ class NativeCompactionTests(HandoffCase):
         self.step(controller=reopened)
         self.assertEqual(len(self.opener.texts), 2)
         self.assertIsNotNone(self.rows_of(self.lead)[0]["opened_at"])
+
+    def retries(self, controller=None):
+        """Let a failing opening use every attempt it has."""
+        for _ in range(3):
+            self.step(compaction.RETRY_SECONDS, controller=controller)
+
+    def test_a_paused_undelivered_opening_is_rearmed_once_after_thirty_minutes(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.fail = "open_busy"
+        self.step()
+        self.retries()
+        row, = self.rows_of(self.lead)
+        workspace = self.workspaces / self.lead
+        self.assertEqual((len(self.opener.replaced), compaction_opening.staged(workspace, row["id"])["paused"]), (3, True))
+        restarted = self.make()
+        self.step(29 * 60, controller=restarted)
+        self.assertEqual(len(self.opener.replaced), 3)
+        self.opener.off = True                             # off or paused by the owner: not re-armed
+        self.step(61, controller=restarted)
+        self.assertTrue(compaction_opening.staged(workspace, row["id"])["paused"])
+        self.opener.off = False
+        self.step(controller=restarted)
+        self.retries(restarted)
+        self.assertEqual(len(self.opener.replaced), 6)
+        again = self.make()
+        self.step(compaction.REARM_SECONDS + 1, controller=again)
+        self.step(compaction.REARM_SECONDS + 1, controller=again)
+        self.assertEqual(len(self.opener.replaced), 6)
+        self.assertTrue(compaction_opening.staged(workspace, row["id"])["paused"])
+
+    def test_a_paused_opening_with_uncertain_delivery_is_never_sent_again(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.deliver = False
+        self.step()
+        row, = self.rows_of(self.lead)
+        workspace = self.workspaces / self.lead
+        marker = compaction_opening.pending(workspace, NEW, self.opener.texts[-1])
+        compaction_opening.release(workspace, marker, NEW)
+        self.step(compaction.OPENING_RECEIPT_SECONDS + 1)
+        restarted = self.make()
+        self.step(compaction.REARM_SECONDS + 1, controller=restarted)
+        self.step(compaction.REARM_SECONDS + 1, controller=restarted)
+        self.assertEqual(len(self.opener.replaced), 1)
+        self.assertTrue(compaction_opening.staged(workspace, row["id"])["paused"])
+
+    def test_a_filed_handoff_unopened_for_a_day_expires_and_its_open_messages_are_listed_again(self):
+        self.say("Renew the domain.", 10)
+        self.say("Pay the creators today.", 15)
+        unanswered = self.say("And book the car in.", 20)
+        self.filed([{"id": "m1", "status": "done", "note": "Renewed."},
+                    {"id": "m2", "status": "partly", "note": "Half paid.", "task_id": self.pay}])
+        notes = self.seen(self.pay)
+        self.opener.fail = "open_busy"
+        self.fill()
+        self.step()                                        # asked again; no newer filing follows
+        for _ in range(2):
+            self.session.end_turn()
+            self.step()
+        self.step()
+        self.retries()
+        workspace = self.workspaces / self.lead
+        row, = self.rows_of(self.lead)
+        self.assertEqual((row["opened_at"], compaction_opening.waiting(workspace, None)), (None, True))
+        self.step(compaction.EXPIRE_SECONDS)
+        row, = self.rows_of(self.lead)
+        self.assertEqual(row["opened_json"], {"unanswered": [unanswered], "closed": None, "session": None, "expired": True})
+        self.assertIsNotNone(row["opened_at"])
+        self.assertFalse(compaction_opening.waiting(workspace, None))
+        self.assertEqual(self.seen(self.pay), notes)
+        self.assertEqual([message["text"] for message in self.form()], ["Pay the creators today.", "And book the car in."])
+
+    def say_now(self, text):
+        """An owner message written at the clock's time, which then moves on: no two share a time unless a test makes them."""
+        identity = self.say(text, (self.now - START).total_seconds() / 60)
+        self.now += timedelta(seconds=1)
+        return identity
+
+    def test_replay_late_transcripts(self):
+        """Owner messages that arrive at every point of a recovery reach the next conversation once and in order, and the
+        handoff after it asks for a status of each one that was not answered."""
+        self.say('Renew the domain.', 10)
+        self.say('Pay the creators.', 20)
+        self.fill()
+        self.step()                                        # the first ask
+        self.say_now('Late one: after the first ask.')
+        self.session.end_turn()
+        self.step()                                        # no filing: the second ask lists what arrived since the first
+        self.assertEqual(len(self.session.sent), 2)
+        self.assertNotIn('Late one', self.session.sent[0])
+        self.assertEqual(self.session.sent[1].count('Late one: after the first ask.'), 1)
+        self.say_now('Late two: at the very moment of the second ask.')
+        row, = self.rows()
+        self.assertEqual(self.said[-1]['at'], row['listed_until'])
+        self.say_now('Late three: before the filing.')
+        self.filed([{'id': 'm1', 'status': 'done', 'note': 'Renewed.'},
+                    {'id': 'm2', 'status': 'partly', 'note': 'Half paid.', 'task_id': self.pay},
+                    {'id': 'm3', 'status': 'done', 'note': 'Seen.'}])
+        self.say_now('Late four: after the filing.')
+        self.opener.on_close = lambda: self.say_now('Late five: while the conversation closed.')
+        self.session.end_turn()
+        self.step()
+        self.step()
+        row, = self.rows()
+        self.assertEqual((row['opened_json']['session'], row['opened_json']['unanswered']), (NEW, []))
+        text, = self.opener.texts
+        said = [message['text'] for message in self.said]
+        self.assertEqual([text.count(message) for message in said], [1] * 7)
+        places = [text.index(message) for message in said]
+        self.assertEqual(places, sorted(places))
+        listed = text.index("THE OWNER'S MESSAGES TO YOU, IN THEIR EXACT WORDS")
+        arrived = text.index("THE OWNER'S MESSAGES THAT ARRIVED WHILE YOU WERE FILING.")
+        self.assertTrue(listed < places[0] and places[2] < arrived < places[3])
+
+        self.opener.on_close = None
+        self.say_now('Late six: after the fresh conversation opened.')
+        fresh = self.managed.host
+        self.fill(session=fresh)
+        self.step()                                        # the next handoff, asked of the fresh conversation
+        request, = fresh.sent
+        expected = [message['text'] for message in self.said if message['text'] not in ('Renew the domain.',
+                                                                                         'Late one: after the first ask.')]
+        self.assertEqual([message['text'] for message in self.form()], expected)
+        self.assertEqual([request.count(message) for message in expected], [1] * 6)
+
+    def test_late_messages_of_an_unconfirmed_opening_are_sent_once_and_listed_by_the_next_handoff(self):
+        self.say('Pay the creators.', 20)
+        self.fill()
+        self.step()
+        self.say_now('Late one: before the filing.')
+        self.filed([{'id': 'm1', 'status': 'done', 'note': 'Paid.'}])
+        self.say_now('Late two: after the filing.')
+        self.session.end_turn()
+        self.opener.deliver = False
+        self.step()
+        text, = self.opener.texts
+        workspace = self.workspaces / self.lead
+        compaction_opening.release(workspace, compaction_opening.pending(workspace, NEW, text), NEW)
+        late = ['Late one: before the filing.', 'Late two: after the filing.']
+        self.assertEqual([text.count(message) for message in late], [1, 1])
+        self.step(compaction.OPENING_RECEIPT_SECONDS + 1)  # no receipt: the delivery is uncertain
+        restarted = self.make()
+        self.step(compaction.REARM_SECONDS + 1, controller=restarted)
+        row, = self.rows()
+        self.assertEqual((self.opener.texts, len(self.opener.replaced), row['opened_at']), ([text], 1, None))
+        fresh = self.managed.host
+        self.assertEqual(fresh.sent, [])
+        self.step(compaction.EXPIRE_SECONDS, controller=restarted)
+        self.assertTrue(self.rows()[0]['opened_json']['expired'])
+        self.fill(session=fresh)
+        self.step(controller=restarted)                    # the next handoff, asked of the conversation that may have it
+        request, = fresh.sent
+        self.assertEqual([request.count(message) for message in late], [1, 1])
+        self.assertEqual([message['text'] for message in self.form()], late)
+        self.assertEqual(self.opener.texts, [text])
 
     def test_opening_receipt_wins_when_the_send_acknowledgment_is_lost(self):
         self.say("Pay the creators today.", 10)
@@ -335,6 +539,99 @@ class NativeCompactionTests(HandoffCase):
             self.step(compaction.RETRY_SECONDS + 1)
         self.assertEqual(len(self.opener.texts), 1)
         self.assertEqual(self.rows_of(self.lead)[0]["opened_json"]["session"], NEW)
+
+    def test_a_restart_during_the_second_ask_counts_from_the_original_times(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        first = self.rows_of(self.lead)[0]["requested_at"]
+        self.session.end_turn()
+        self.step()                                        # the second ask
+        self.step(600)
+        restarted = self.make()
+        self.step(1.0, controller=restarted)               # picked up from its row
+        self.step(compaction.ASK_SECONDS - 602, controller=restarted)
+        self.assertIsNone(restarted._flows[self.lead]["stopping"])
+        self.step(2.0, controller=restarted)               # only the remaining time has passed
+        self.assertIsNotNone(restarted._flows[self.lead]["stopping"])
+        self.session.end_turn()
+        for _ in range(3):
+            self.step(controller=restarted)
+        row, = self.rows_of(self.lead)
+        self.assertEqual((len(self.session.sent), len(self.opener.replaced), row["request_json"]["asks"]), (2, 1, 2))
+        self.assertEqual(row["request_json"]["first_asked_at"], first)
+        self.assertNotEqual(row["requested_at"], first)
+        self.assertEqual(row["opened_json"]["session"], NEW)
+
+    def test_a_row_without_the_recovery_times_still_continues(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        row, = self.rows_of(self.lead)
+        first = row["requested_at"]
+        old = {key: value for key, value in row["request_json"].items() if key not in ("first_asked_at", "accepted_at")}
+        with self.db.transaction() as uow:
+            uow.repository("compactions").update(row["id"], {"request_json": old})
+        restarted = self.make()
+        self.step(controller=restarted)
+        self.session.end_turn()
+        self.step(controller=restarted)                    # picked up: the host has the request
+        self.step(controller=restarted)                    # its turn ended without a filing: asked once more
+        row, = self.rows_of(self.lead)
+        self.assertEqual((len(self.session.sent), row["request_json"]["asks"], row["request_json"]["first_asked_at"]),
+                         (2, 2, first))
+
+    def test_a_restart_with_two_opening_tries_used_makes_one_more_and_pauses(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.opener.fail = "open_busy"
+        self.step()
+        self.step(compaction.RETRY_SECONDS)                # the second try
+        restarted = self.make()
+        for _ in range(3):
+            self.step(compaction.RETRY_SECONDS, controller=restarted)
+        row, = self.rows_of(self.lead)
+        self.assertEqual((len(self.opener.replaced), row["request_json"]["tries"]), (3, 0))
+        self.assertTrue(compaction_opening.staged(self.workspaces / self.lead, row["id"])["paused"])
+
+    def test_a_turn_started_after_the_opening_was_given_up_gets_its_stop_wait(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        failure = DomainError("open_busy", "The session could not be closed", retryable=True)
+        with mock.patch.object(self.opener, "replace", side_effect=failure) as replace:
+            self.step()
+            for _ in range(3):
+                self.step(compaction.RETRY_SECONDS)
+        self.assertEqual((replace.call_count, self.controller._flows), (3, {}))
+        self.managed.host = None
+        self.step(compaction.STOP_SECONDS + compaction.CLOSE_SECONDS)
+        self.managed.host = self.session = Session(OLD)    # the old conversation runs again, with a turn in progress
+        self.session.phase = "working"
+        self.step()
+        self.step()
+        self.assertEqual(self.opener.replaced, [])
+        self.session.end_turn()
+        self.step()
+        self.assertEqual(len(self.opener.replaced), 1)
+
+    def test_a_row_reused_for_another_conversation_gets_a_new_first_ask_time(self):
+        self.say("Pay the creators today.", 10)
+        self.fill()
+        self.step()
+        first = self.rows_of(self.lead)[0]["requested_at"]
+        self.managed.host = self.session = Session(NEW)
+        self.fill()
+        self.step()                                        # the flow of the earlier conversation is dropped
+        self.step()                                        # its row is asked for again in this one
+        row, = self.rows_of(self.lead)
+        self.assertEqual((row["request_json"]["session_id"], row["request_json"]["first_asked_at"]), (NEW, row["requested_at"]))
+        self.assertNotEqual(row["requested_at"], first)
 
     # -- when ---------------------------------------------------------------------------------------------------------
 
@@ -441,7 +738,8 @@ class NativeCompactionTests(HandoffCase):
         self.assertTrue(request.endswith('m1 [2026-11-18 09:10 UTC, chat] Pay the creators today.\n</qorqut-handoff-request>'))
         row, = self.rows()
         self.assertEqual((row['reason'], row['filed_at'], row['request_json']), ('context', None, {
-            'tokens': 410_000, 'window': 1_000_000, 'limit': 400_000, 'session_id': OLD, 'asks': 1}))
+            'tokens': 410_000, 'window': 1_000_000, 'limit': 400_000, 'session_id': OLD, 'asks': 1,
+            'first_asked_at': row['requested_at'], 'accepted_at': row['requested_at']}))
 
     def test_an_owner_row_starts_below_the_limit_without_usage_and_includes_its_note(self):
         identity, _ = self.ask_owner()
@@ -524,6 +822,69 @@ class NativeCompactionTests(HandoffCase):
         self.step(1.0)
         self.step(1.0)
         self.assertEqual((len(self.session.sent), len(self.session.ledger), len(self.rows())), (1, 1, 1))
+
+    # -- a hard context error -----------------------------------------------------------------------------------------
+
+    def prompt_too_long(self):
+        self.session.last_turn = {'status': 'error', 'error_kind': 'context_full', 'error': 'Prompt is too long'}
+
+    def test_a_claude_context_error_with_no_usage_starts_the_recovery(self):
+        self.say('Pay the creators today.', 10)
+        self.prompt_too_long()
+        self.step()
+        request, = self.session.sent
+        self.assertTrue(request.startswith('<qorqut-handoff-request>'))
+        row, = self.rows()
+        self.assertEqual((row['reason'], row['request_json']), ('context', {
+            'cause': 'context_full', 'session_id': OLD, 'asks': 1,
+            'first_asked_at': row['requested_at'], 'accepted_at': row['requested_at']}))
+
+    def test_a_codex_context_error_below_the_limit_starts_the_recovery(self):
+        self.say('Pay the creators today.', 10)
+        self.session.kind = 'codex'
+        self.fill(100_000, 272_000)
+        # a host from before the label: only Codex's own name for the error
+        self.session.last_turn = {'status': 'error', 'reason': 'contextWindowExceeded'}
+        self.step()
+        self.assertEqual(len(self.session.sent), 1)
+        row, = self.rows()
+        self.assertEqual((row['reason'], row['request_json']['cause'], row['request_json']['tokens']),
+                         ('context', 'context_full', 100_000))
+
+    def test_both_asks_dying_on_the_context_error_replace_the_conversation_once_without_a_filing(self):
+        self.say('Pay the creators today.', 10)
+        self.prompt_too_long()
+        self.step()
+        self.session.end_turn()
+        self.step(1.0)
+        self.assertEqual(len(self.session.sent), 2)
+        self.session.end_turn()
+        for _ in range(3):
+            self.step(1.0)
+        row, = self.rows()
+        self.assertEqual((len(self.opener.replaced), row['request_json']['asks'], row['request_json']['cause'], row['filed_at']),
+                         (1, 2, 'context_full', None))
+        self.assertEqual((row['opened_json']['closed'], row['opened_json']['session']), (OLD, NEW))
+
+    def test_a_context_error_followed_by_a_completed_turn_starts_nothing(self):
+        self.prompt_too_long()
+        self.session.last_turn = {'status': 'completed'}
+        self.step()
+        self.assertEqual((self.session.sent, self.rows(), self.controller._flows), ([], [], {}))
+
+    def test_the_fresh_conversation_does_not_start_a_second_recovery_from_the_old_error(self):
+        self.say('Pay the creators today.', 10)
+        self.prompt_too_long()
+        self.step()
+        self.file_handoff()
+        self.session.end_turn()
+        self.step()
+        self.step()
+        self.step()
+        fresh = self.managed.host
+        self.assertEqual((fresh.record['session_id'], fresh.sent, len(self.rows()), len(self.opener.replaced)),
+                         (NEW, [], 1, 1))
+        self.assertIsNotNone(self.rows()[0]['opened_at'])
 
     # -- every agent --------------------------------------------------------------------------------------------------
 

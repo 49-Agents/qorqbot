@@ -119,13 +119,13 @@ class ExtensionOperations:
         registry.register(OperationDescriptor(
             "extensions_setup", schema({**SCOPE, "extension": EXTENSION, "action": {"enum": list(SETUP_ACTIONS)},
                                         "values": VALUES}, ["extension", "action"]),
-            description=SETUP_DESCRIPTION, effect_kind="records", prepare=self.prepare_setup, external=self.external_setup,
+            description=SETUP_DESCRIPTION, effect_kind="records", proof=True, prepare=self.prepare_setup, external=self.external_setup,
             apply=self.apply_setup, normalize_arguments=self.hold, exposure=frozenset({"mcp"}), **COMMON))
         registry.register(OperationDescriptor(
             "extensions_switch",
             schema({**SCOPE, "extension": EXTENSION, "agent_id": {"type": "string", "minLength": 1, "maxLength": 200},
                     "on": {"type": "boolean"}}, ["extension", "agent_id", "on"]),
-            description=SWITCH_DESCRIPTION, effect_kind="records", prepare=self.prepare, apply=self.apply,
+            description=SWITCH_DESCRIPTION, effect_kind="records", proof=True, prepare=self.prepare, apply=self.apply,
             exposure=frozenset({"dashboard", "mcp"}), **COMMON))
         return self
 

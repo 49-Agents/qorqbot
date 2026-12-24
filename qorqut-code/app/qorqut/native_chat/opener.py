@@ -25,6 +25,10 @@ The wake notice includes the current startup briefing when its material work sta
 to that conversation, or the last briefing is unknown. Qorqut's opening of a new conversation carries it too; an owner Chat
 message opens the session as itself and has no briefing attached.
 
+An agent blocked on a context that stays too large (``docs/COMPACTION.md``, "Blocked") is opened only by the owner's own
+input and by Ordubashy's start and restart, each with one fresh conversation from the bounded opening; every other wake is
+refused and its input waits.
+
 One open per agent at a time (``_flights``); an owner or a synchronous caller waits for the open in progress and then finds the
 session bound, any other source is told it is already waking. Non-owner sources are paced (``_cooldown``): nothing retries faster
 than the source's own wait/retry loop, and a failing open backs off up to ``MAX_BACKOFF_SECONDS``.
@@ -35,7 +39,7 @@ same flight, for Qorqbot's own compaction (``native_chat/compaction.py``, ``docs
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import functools
 import logging
@@ -45,6 +49,7 @@ import uuid
 
 from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import compaction_opening
+from qorqut.composition.compactions import BLOCKED_TEXT
 from qorqut.managed_runtime import clients, mode
 from . import briefing
 from .session_work import SessionWork
@@ -208,9 +213,15 @@ class SessionOpener:
 
     def wakeable(self, agent_id: str, *, owner: bool = False) -> bool:
         """Whether an input may open this agent's session: managed runtime composed, not off or paused, and the agent is one the
-        product offers (``offered``). Not even the owner's own input opens an agent that is not offered (``owner`` is kept for callers)."""
+        product offers (``offered``). Not even the owner's own input opens an agent that is not offered. A blocked agent is
+        opened for the ``owner``'s input only."""
         return (not self._terminals() and self.managed is not None and self.desired(agent_id) not in NOT_WAKEABLE
-                and self.offered(agent_id))
+                and self.offered(agent_id) and (owner or not self.blocked(agent_id)))
+
+    def blocked(self, agent_id: str) -> bool:
+        """Whether the agent is stopped because its input is too large for its context (``native_chat/compaction.py``)."""
+        blocked = getattr(getattr(self.runtime, "compaction", None), "blocked", None)
+        return blocked is not None and blocked(agent_id)
 
     def set_desired(self, agent_id: str, state: str) -> bool:
         """Record the intent durably (the Chat view moves with it). False when there is no owner row to write: an agent that never
@@ -251,6 +262,28 @@ class SessionOpener:
             found = self._opens.get(agent_id)
             return found is not None and found[0] == key and found[1] > self._clock()
 
+    @contextmanager
+    def owner_on_the_way(self, agent_id: str):
+        """Whether the owner has something on its way to this agent, for a caller about to close its session: an open in
+        progress (of any source: its flight is held), an owner's open recorded in the last ``limits()[2]`` seconds, or an
+        owner message not typed yet. Never waits. When it yields False, the agent's flight is held for the block, so that no
+        open starts inside it."""
+        lock = self._lock(agent_id)
+        if not lock.acquire(blocking=False):
+            yield True
+            return
+        try:
+            with self._guard:
+                opened = self._opens.get(agent_id)
+            found = opened is not None and opened[1] > self._clock()
+            if not found:
+                from . import store
+                with self.database.read() as uow:
+                    found = store.owner_input_pending(uow.connection, agent_id)
+            yield found
+        finally:
+            lock.release()
+
     @_counted("open")
     def open(self, profile: dict, text: str, key: str, new_conversation: bool = False, *, notice: bool = False) -> str:
         """The owner's message opens the agent: its session is made ready and bound, the message handed to the host as its first
@@ -267,6 +300,14 @@ class SessionOpener:
         with self._guard:
             self._opens[agent_id] = (key, self._clock() + self._limits()[2])
         self.turn_on(agent_id)
+        blocked = self.blocked(agent_id)
+        if blocked and not new_conversation:
+            # The message is not the opening: it follows into the fresh conversation the ordinary way, once.
+            try:
+                self.runtime.compaction.exit_block(profile)
+            except DomainError as error:
+                self._failed(agent_id, error)
+                raise self._failure(error) from None
         total = self._limits()[0]
         deadline = self._clock() + total
         with self._flight(agent_id, deadline, "open_timeout"):
@@ -278,6 +319,8 @@ class SessionOpener:
             except DomainError as error:
                 self._failed(agent_id, error)
                 raise self._failure(error) from None
+        if blocked and new_conversation:
+            self.runtime.compaction.new_conversation_started(agent_id, self._conversation(agent_id))
         self._opened(agent_id, space=False)
         return found
 
@@ -292,7 +335,7 @@ class SessionOpener:
         off, paced, busy or failed; the code is the reason. The input itself is never carried or marked here.
 
         ``force`` is Ordubashy's start and restart of a worker: neither the off state nor the pacing holds it back (it has just
-        turned the agent on), and a failure is still recorded."""
+        turned the agent on), and a failure is still recorded. It also ends a block, as the owner's own sources do."""
         agent_id = profile["agent_id"]
         if mode.switching(self._paths()):
             raise DomainError(*SWITCHING, retryable=True)
@@ -303,9 +346,15 @@ class SessionOpener:
             raise DomainError("session_closed", "This agent's session is not open")
         if not self.offered(agent_id):
             raise DomainError("session_closed", "This agent is not offered while Testing mode is off")
-        if not force:
-            if self.desired(agent_id) in NOT_WAKEABLE:
-                raise DomainError("session_closed", "This agent is turned off")
+        if not force and self.desired(agent_id) in NOT_WAKEABLE:
+            raise DomainError("session_closed", "This agent is turned off")
+        if self.blocked(agent_id):
+            if not force and source not in OWNER_SOURCES:
+                raise DomainError("session_closed", BLOCKED_TEXT)
+            self.runtime.compaction.exit_block(profile, wait=wait)
+            if not wait:
+                return "waking"
+        elif not force:
             self._paced(agent_id)
         if wait:
             total = self._limits()[0]

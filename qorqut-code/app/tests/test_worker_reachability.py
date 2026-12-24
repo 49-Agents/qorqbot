@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from qorqut.agents import unreachable
+from qorqut.composition import compactions
 from qorqut.inbox.messages import MessageHost, WORKER_MESSAGE_LIMIT
 from qorqut.native_chat import opener
 from qorqut.native_chat.nudges import paced
@@ -23,6 +24,7 @@ SCHEMA = (
     'summary TEXT,created_at TEXT)',
     'CREATE TABLE inbox_deliveries(agent_id TEXT,event_id INTEGER,acknowledged_at TEXT,required INTEGER)',
     'CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY,desired_state TEXT)',
+    *compactions.SCHEMA,
 )
 
 
