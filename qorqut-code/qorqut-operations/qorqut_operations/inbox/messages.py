@@ -20,6 +20,11 @@ from qorqut_operations.records.locate import named_record_scope
 from qorqut_operations.records.references import _bound
 
 PAGE = {'after': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}
+# A reply names the message by its own id or by the inbox event that delivered it: the event id is the number an
+# inbox read shows, and an agent that read the message there has that number to hand. It is accepted as a number or as
+# the same digits typed as a string, since a tool schema asks for a string in every other id argument.
+EVENT_ID = {'type': 'string', 'pattern': r'^[1-9][0-9]{0,17}$'}
+REPLY = {'anyOf': [UUID, {'type': 'integer', 'minimum': 1}, EVENT_ID]}
 
 
 class MessageHost(Protocol):
@@ -56,7 +61,7 @@ class Messages:
 
     def register(self, common):
         self.app.registry.register(OperationDescriptor('agents_message_send', schema({
-            'scope': {'enum': ['project', 'global']}, 'to_agent_id': UUID, 'reply_to': UUID, 'summary': SUMMARY,
+            'scope': {'enum': ['project', 'global']}, 'to_agent_id': UUID, 'reply_to': REPLY, 'summary': SUMMARY,
             'message': {'type': 'string', 'minLength': 1, 'maxLength': 16000}, 'relay': RELAY}, ('message',)),
             **common, description=instruction_text('messages-send-a-durable-internal-message-to-a-scoped'),
             locate_scope=self.locate_reply, prepare=self.prepare, apply=self.apply))
@@ -75,11 +80,30 @@ class Messages:
     def visible(self, ctx, row):
         return ctx.principal_id in (row['current_sender_id'], row['current_recipient_id']) and self.scope_visible(ctx, row['project_id'])
 
+    def reply_target(self, ctx, identity, uow):
+        """The message ``reply_to`` names: a message id, or the inbox event that delivered it to this caller."""
+        if isinstance(identity, bool):
+            return None
+        if isinstance(identity, int):
+            event_id = identity
+        elif isinstance(identity, str) and identity.isdigit():
+            event_id = int(identity)
+        else:
+            event_id = None
+        if event_id is not None:
+            row = uow.connection.execute(
+                'SELECT m.* FROM agent_messages m JOIN inbox_events e ON e.id=m.event_id '
+                'JOIN inbox_deliveries d ON d.event_id=e.id AND d.agent_id=? '
+                "WHERE e.id=? AND e.source_type='agent_messages'", (ctx.principal_id, event_id)).fetchone()
+            if row is not None or isinstance(identity, int):
+                return row
+        return uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (identity,)).fetchone()
+
     def locate_reply(self, ctx, args, uow):
         identity = args.get('reply_to')
         if not identity:
             return args, None
-        row = uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (identity,)).fetchone()
+        row = self.reply_target(ctx, identity, uow)
         if row is None or not self.visible(ctx, row):
             return args, None
         project_id = row['project_id']
@@ -89,8 +113,40 @@ class Messages:
         project = uow.repository('projects').get(project_id) if project_id else None
         if project_id and (project is None or project['archived_at'] is not None):
             return args, None
-        return named_record_scope(ctx, args, project_id, 'Message', identity,
+        if ctx.project_id is not None and ctx.project_id != project_id:
+            # A reply to a message in another scope is sent as a new message in the caller's selected scope instead of
+            # being refused; the operation says why in reply_to_ignored.
+            return args, None
+        return named_record_scope(ctx, args, project_id, 'Message', row['id'],
                                   (project['name'] or project['slug']) if project else 'Global')
+
+    def reply_parent(self, ctx, args, uow):
+        """``(parent, ignored, resolved)``: the message the reply uses, and why an unusable target is sent as a new
+        message instead. ``resolved`` is the message the target named, if any, so the new message can still go to the
+        agent being replied to."""
+        identity = args.get('reply_to')
+        if not identity:
+            return None, None, None
+        row = self.reply_target(ctx, identity, uow)
+        if row is None:
+            return None, 'the reply target was not found', None
+        if not self.visible(ctx, row):
+            # Nothing about the message is used, the sender included: the new message needs a named recipient.
+            return None, 'the message you replied to is not visible to you', None
+        if row['project_id'] != ctx.project_id:
+            project = uow.repository('projects').get(row['project_id']) if row['project_id'] else None
+            where = 'Global' if row['project_id'] is None else 'project ' + (
+                (project['name'] or project['slug']) if project else row['project_id'])
+            return None, 'the message you replied to is in ' + where, row
+        return row, None, row
+
+    def reply_sender(self, ctx, row):
+        """The agent a reply addresses when the message cannot be replied to: the other current participant, else the
+        message's own sender. Nothing is inferred from a message the caller cannot see."""
+        if row is None:
+            return None
+        return self.counterpart(row, ctx.principal_id) or (
+            row['sender_id'] if row['sender_id'] != ctx.principal_id else None)
 
     @staticmethod
     def collapsed(row):
@@ -130,18 +186,17 @@ class Messages:
         if not args['message'].strip():
             raise DomainError('validation_error', 'Message cannot be blank')
         binding = self.host.binding(ctx, uow)
-        parent = None
-        if args.get('reply_to'):
-            parent = uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (args['reply_to'],)).fetchone()
-            if not parent or parent['project_id'] != ctx.project_id or not self.visible(ctx, parent):
-                raise DomainError('not_found', 'Reply target is unavailable')
+        parent, ignored, resolved = self.reply_parent(ctx, args, uow)
+        if parent is not None:
             if self.collapsed(parent):
                 raise DomainError('invalid_transition', 'This message is read-only history; send a new message instead')
             recipient = self.counterpart(parent, ctx.principal_id)
             if args.get('to_agent_id', recipient) != recipient:
                 raise DomainError('validation_error', 'A reply must keep the current participants')
         else:
-            recipient = args.get('to_agent_id')
+            # An unusable reply target is sent as a new message instead of failing; the caller's named recipient
+            # wins, and otherwise the agent being replied to is used when the target resolved to a message.
+            recipient = args.get('to_agent_id') or self.reply_sender(ctx, resolved)
         if not recipient or recipient == ctx.principal_id:
             raise DomainError('validation_error', 'Choose another agent or provide a reply target')
         self.host.validate_recipient(ctx, recipient, parent, binding, uow)
@@ -154,10 +209,10 @@ class Messages:
                               f"{len(args['message'])}. Lead with the question, blocker or result and put the details on "
                               'the Task (its result or a thread note) or in a linked file')
         peer = self.peer(ctx, recipient, uow, allow_owner=bool(parent))
-        return ctx, peer, parent
+        return ctx, peer, parent, ignored
 
     def prepare(self, ctx, args, options, uow):
-        ctx, peer, parent = self.validate(ctx, args, uow)
+        ctx, peer, parent, ignored = self.validate(ctx, args, uow)
         attribution(ctx, uow, args.get('relay'))
         return PlanBuilder(ctx, 'agents_message_send', args, 'Send internal message', clock=self.inbox.clock,
             namespace='project:' + ctx.project_id if ctx.project_id else 'global',
@@ -165,7 +220,7 @@ class Messages:
 
     def apply(self, ctx, plan, uow):
         args = plain(plan.arguments)
-        ctx, peer, parent = self.validate(ctx, args, uow)
+        ctx, peer, parent, ignored = self.validate(ctx, args, uow)
         identity, now = new_id(), timestamp(self.inbox.clock)
         save_attribution(ctx, uow, 'agent_message', identity, args.get('relay'))
         event_id = uow.connection.execute(
@@ -173,13 +228,17 @@ class Messages:
             (ctx.project_id, 'agent_messages', identity, ctx.principal_id, 'direct_message', args['message'][:160], now)).lastrowid
         assignment_id, generation, binding_id, plan_revision = self.host.attribution(ctx, parent, uow)
         uow.connection.execute('INSERT INTO agent_messages(id,event_id,project_id,sender_id,recipient_id,reply_to,thread_id,body,created_at,summary,delegation_assignment_id,delegation_generation,delegation_binding_id,delegation_plan_revision,current_sender_id,current_recipient_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            (identity, event_id, ctx.project_id, ctx.principal_id, peer.principal_id, args.get('reply_to'), parent['thread_id'] if parent else identity, args['message'], now, normalize_summary(args.get('summary')), assignment_id, generation, binding_id, plan_revision, ctx.principal_id, peer.principal_id))
+            (identity, event_id, ctx.project_id, ctx.principal_id, peer.principal_id, parent['id'] if parent else None,
+             parent['thread_id'] if parent else identity, args['message'], now, normalize_summary(args.get('summary')), assignment_id, generation, binding_id, plan_revision, ctx.principal_id, peer.principal_id))
         if peer.principal_kind == 'agent':
             uow.connection.execute('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', (peer.principal_id, event_id))
             self.host.forward_owner_message(uow, kind='agent_message', source_id=identity, sender_id=ctx.principal_id,
                                             worker_id=peer.principal_id, body=args['message'], accepted_at=now)
         row = uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (identity,)).fetchone()
-        return {'message': self.view(row, uow, ctx.principal_id)}
+        result = {'message': self.view(row, uow, ctx.principal_id)}
+        if ignored:
+            result['reply_to_ignored'] = ignored
+        return result
 
     def view(self, row, uow, viewer=None):
         """Original names attribute authorship; current participants route replies and delivery."""

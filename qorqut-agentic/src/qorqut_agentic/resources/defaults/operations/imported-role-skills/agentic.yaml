@@ -73,6 +73,11 @@ entries:
     a worker go to the permanent team; native Codex subagents require an explicit
     owner request for that runtime.
   path: native/skills/operations-delegation/SKILL.md
+- id: asset-9bd7eb5e776294ec8873
+  kind: skill
+  description: Prepare a portable owner-only research, specification, or general brief with original evidence.
+  when_to_use: The owner needs a portable handoff for research, a specification, or another task; retrieval alone is not a handoff.
+  path: native/skills/owner-brief/SKILL.md
 - id: asset-e7fd82311103ade31a44
   kind: skill
   description: Ask the owner a question or request a missing decision, access, or

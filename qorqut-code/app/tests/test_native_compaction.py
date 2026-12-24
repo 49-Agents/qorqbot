@@ -150,6 +150,7 @@ class NativeCompactionTests(HandoffCase):
     def make(self, **more):
         controller = CompactionController(self.runtime, **{'mode': 'on', 'clock': lambda: self.clock,
                                                            'spawn': lambda target, *args: target(*args), **more})
+        self.runtime.compaction = controller
         controller._context = lambda agent_id, uow: self.ctx(agent_id)
         controller._profile = lambda agent_id, uow: {'agent_id': agent_id}
         return controller
@@ -161,6 +162,11 @@ class NativeCompactionTests(HandoffCase):
 
     def fill(self, tokens=310_000, window=1_000_000, session=None):
         (session or self.session).usage = {'tokens': tokens, 'window': window, 'at': 'now'}
+
+    def ask_owner(self, *, session=OLD, note='Keep the launch decision.'):
+        with self.db.transaction() as uow:
+            return self.tool.ask(self.ctx(self.lead), uow, reason='owner',
+                                 context={'session_id': session, 'asks': 1, 'note': note})
 
     def join(self, agent_id=None, session=WORKER_OLD):
         """A second agent with a running session."""
@@ -463,9 +469,76 @@ class NativeCompactionTests(HandoffCase):
         row, = self.rows()
         self.assertEqual((row['reason'], row['filed_at'], row['request_json']), ('context', None, {
             'tokens': 310_000, 'window': 1_000_000, 'limit': 300_000, 'session_id': OLD, 'asks': 1}))
+
+    def test_an_owner_row_starts_below_the_limit_without_usage_and_includes_its_note(self):
+        identity, _ = self.ask_owner()
+        self.step()
+        self.assertEqual(self.controller._flows[self.lead]['reason'], 'owner')
+        self.step(1.0)
+        request, = self.session.sent
+        self.assertIn('The owner asked to compact this conversation now (/compact).', request)
+        self.assertIn("The owner's note for this handoff: «Keep the launch decision.»", request)
+        row, = self.rows_of(self.lead)
+        self.assertEqual((row['id'], row['reason'], row['request_json']['session_id'], row['request_json']['note']),
+                         (identity, 'owner', OLD, 'Keep the launch decision.'))
+
+    def test_a_staged_owner_row_is_retargeted_to_the_conversation_running_when_seen(self):
+        identity, _ = self.ask_owner(session=OLD)
+        self.managed.host = self.session = Session(NEW)
+        self.step()
+        row, = self.rows_of(self.lead)
+        self.assertEqual((row['id'], row['request_json']['session_id'], self.controller._flows[self.lead]['session']),
+                         (identity, NEW, NEW))
+        self.step(1.0)
+        self.assertEqual(len(self.session.sent), 1)
+        self.assertIn('The owner asked to compact this conversation now (/compact).', self.session.sent[0])
+
+    def test_a_staged_owner_row_for_an_asleep_agent_runs_when_its_conversation_is_seen_running(self):
+        self.managed.host = None
+        identity, _ = self.ask_owner(session=OLD)
+        self.step()
+        self.assertEqual((self.controller._flows, self.rows_of(self.lead)[0]['id']), ({}, identity))
+        self.managed.host = self.session = Session(OLD)
+        self.step()
+        self.step(1.0)
+        self.assertEqual(len(self.session.sent), 1)
+        self.assertEqual(self.rows_of(self.lead)[0]['reason'], 'owner')
+
+    def test_owner_turn_errors_give_up_after_two_asks_and_replace_without_a_filing(self):
+        identity, _ = self.ask_owner()
+        self.step()
+        self.step(1.0)
+        self.session.turn_error = 'Prompt is too long'
+        self.session.end_turn()
+        self.step(1.0)
+        self.assertEqual(len(self.session.sent), 2)
+        self.session.end_turn()
+        self.step(1.0)
+        self.step(1.0)
+        self.step(1.0)
+        row, = self.rows_of(self.lead)
+        self.assertEqual((row['id'], row['reason'], row['request_json']['asks'], row['filed_at']), (identity, 'owner', 2, None))
+        self.assertIsNotNone(row['opened_at'])
+        self.assertEqual(row['opened_json'], {'unanswered': [], 'closed': OLD, 'session': NEW})
+
+    def test_an_unfiled_owner_row_without_a_flow_is_abandoned_after_thirty_minutes(self):
+        identity, _ = self.ask_owner()
+        requested = (self.tool.clock() - timedelta(minutes=31)).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+        with self.db.transaction() as uow:
+            uow.repository('compactions').update(identity, {'requested_at': requested})
+        workspace = self.workspaces / self.lead
+        compaction_opening.stage(workspace, identity, OLD, '<qorqut-handoff>unconfirmed</qorqut-handoff>')
+        with self.assertLogs(compaction.LOG, level='WARNING') as captured:
+            self.step()
+            self.step()
+        warning = 'Owner-requested compaction of ' + self.lead + ' was abandoned after 30 minutes without a handoff'
+        self.assertEqual([line for line in captured.output if warning in line], ['WARNING:qorqut.native_chat.compaction:' + warning])
+        row, = self.rows_of(self.lead)
+        self.assertEqual(row['opened_json'], {'unanswered': [], 'closed': None, 'session': None})
+        self.assertIsNone(compaction_opening.staged(workspace, identity))
         for _ in range(5):
             self.step(1.0)
-        self.assertEqual((len(self.session.sent), len(self.rows()), self.managed.closed), (1, 1, []))
+        self.assertEqual((len(self.session.sent), len(self.rows()), self.managed.closed), (0, 1, []))
 
     def test_a_request_the_host_does_not_take_is_sent_again_with_the_same_id(self):
         self.say('Pay the creators today.', 10)
@@ -583,7 +656,8 @@ class NativeCompactionTests(HandoffCase):
         row, = self.rows()
         self.assertEqual(row['opened_json'], {'unanswered': [], 'closed': OLD, 'session': NEW})
         with self.db.read() as uow:
-            self.assertEqual(self.tool.continued(uow, self.lead, NEW), {'conversation_id': OLD, 'at': row['opened_at']})
+            self.assertEqual(self.tool.continued(uow, self.lead, NEW),
+                             {'conversation_id': OLD, 'at': row['opened_at'], 'reason': 'context'})
         self.assertEqual(self.form(), [])
 
     def test_once_filed_and_the_turn_has_ended_the_conversation_is_closed_and_a_fresh_one_gets_the_opening(self):
@@ -616,7 +690,8 @@ class NativeCompactionTests(HandoffCase):
         # The row names the conversation that was closed and the fresh one, so the fresh one leads back to the closed.
         self.assertEqual(row['opened_json'], {'unanswered': [], 'closed': OLD, 'session': NEW})
         with self.db.read() as uow:
-            self.assertEqual(self.tool.continued(uow, self.lead, NEW), {'conversation_id': OLD, 'at': row['opened_at']})
+            self.assertEqual(self.tool.continued(uow, self.lead, NEW),
+                             {'conversation_id': OLD, 'at': row['opened_at'], 'reason': 'context'})
             self.assertIsNone(self.tool.continued(uow, self.lead, OLD))
         self.assertEqual(self.controller._flows, {})
         # The fresh conversation is small again: nothing more is asked of it.

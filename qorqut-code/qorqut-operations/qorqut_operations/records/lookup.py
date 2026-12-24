@@ -17,13 +17,15 @@ is called at one fixed point of the flow below. Nothing is discovered by attribu
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from typing import Any, Protocol
 
 from qorqut_operations.actions.writeback import linked_action, linked_action_items
 from qorqut_operations.application.plans import ref, rows
 from qorqut_operations.project_lifecycle import active_project_ids
-from qorqut_operations.contracts import DomainError, ExpectedTarget, canonical_hash
+from qorqut_operations.contracts import DomainError, ExpectedTarget, InvocationOptions, canonical_hash
 from qorqut_operations.items import authorize_item_read, item_revision
+from qorqut_operations.records.references import _bound
 from qorqut_operations.records.vocabulary import RAW_KINDS, document_type
 from qorqut_operations.tags import item_labels
 
@@ -76,6 +78,35 @@ def stored_profile(row):
     return profile if isinstance(profile, dict) else {}
 
 
+def signoff_scope(application, ctx, uow, identity):
+    """``(project_id, view)`` of the Signoff with this id in a review scope the caller may read, else ``None``.
+
+    One Signoff is reviewed in one scope, a project or Global, and a note may cite one the caller may read in any of
+    them, even from a Task in another project or in Global. Each candidate scope is judged as selecting it would be:
+    the ``signoffs_get`` authority in that scope, then its visibility rules, and only a Signoff reviewed in exactly
+    that scope counts. The caller's own scope is tried first, then Global, then its projects in order. A caller bound
+    to one scope (an owner session, a delegated worker) is offered that one alone, and a Signoff outside the caller's
+    reach is never named."""
+    if not application.registry.known("signoffs_get"):
+        return None
+    bound, only = _bound(application, ctx, uow)
+    candidates = [only] if bound else [ctx.project_id, None, *sorted(ctx.allowed_project_ids)]
+    descriptor = application.registry.get("signoffs_get")
+    for project_id in dict.fromkeys(candidates):
+        if project_id is not None and project_id not in ctx.allowed_project_ids:
+            continue
+        selected = replace(ctx, project_id=project_id, review_project_id=project_id)
+        try:
+            application.authorize(selected, descriptor, (), uow,
+                                  namespace="project:" + project_id if project_id else "global")
+            view = descriptor.read(selected, {"signoff_id": identity}, InvocationOptions(), uow)["signoff"]
+        except DomainError:
+            continue
+        if view["review_project_id"] == project_id:
+            return project_id, view
+    return None
+
+
 class RecordItems:
     """``ItemLookup`` over the neutral records. ``related`` is the related-resource resolver, ``documents`` the document
     service (its store reads files and hashes), ``resource_types`` the ordered ``resource table -> item kind`` map of the
@@ -116,6 +147,14 @@ class RecordItems:
             elif table == "agent_profiles":
                 row = agent_row(ctx, uow, identity)
                 if row: return table, row
+            elif table == "signoffs":
+                # The selected scope first, as before; a Signoff reviewed elsewhere is found in its own scope when the
+                # caller may read it there (``signoff_scope``).
+                row = uow.repository(table, project_id=ctx.project_id).get(identity)
+                if row is None:
+                    found = signoff_scope(self.application, ctx, uow, identity)
+                    row = uow.repository(table, project_id=found[0]).get(identity) if found else None
+                if row: return table, row
             elif table:
                 row = uow.repository(table, project_id=ctx.project_id).get(identity)
                 if row: return table, row
@@ -123,6 +162,10 @@ class RecordItems:
 
     def resolve(self, ctx, item, uow, builder=None, *, allow_busy=False):
         table, row = self.resource(ctx, item, uow)
+        if table == "signoffs":
+            # The Signoff's own review scope is where it is read, authorized and pinned, whatever scope the caller has
+            # selected: a note on a Task in one project may cite a Signoff reviewed in another or in Global.
+            ctx = replace(ctx, project_id=row["review_project_id"], review_project_id=row["review_project_id"])
         if table == "context_entities":
             self.authorize(ctx, "context_items_get", uow)
             view = {"label": row["label"], "url": row["url"], "revision": row["revision"]}
@@ -135,6 +178,9 @@ class RecordItems:
             if table == "action_logs":
                 # The action's true storage identity; a Global-stored action is a read-only Global reference.
                 builder.expect(ref(table, row["id"], row["project_id"], None if row["project_id"] else "global"), row)
+            elif table == "signoffs":
+                # A Signoff is pinned in its review scope; a Global one is a read-only Global reference.
+                builder.expect(ref(table, item["id"], ctx.project_id, None if ctx.project_id else "global"), row)
             elif table == "agent_profiles":
                 # A global's principal and profile; inside a project plan the profile is a read-only ecosystem pin.
                 builder.expect(ref("principals", item["id"], None), uow.repository("principals").get(item["id"]))

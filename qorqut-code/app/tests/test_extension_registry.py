@@ -686,6 +686,25 @@ class AgentTest(StoreCase):
         # The Learning Applier reads the package but gets no skill from it.
         self.assertEqual(self.skills(APPLIER, "learning-applier"), [])
 
+    def test_skill_examples_folder_allows_source_files_and_reaches_agent(self):
+        folder = self.downloaded / "network"
+        skill = folder / "plugin" / "skills" / "network"
+        page = skill / "examples" / "a" / "page.html"
+        page.parent.mkdir(parents=True)
+        page.write_bytes(b"<html></html>\n")
+        self.assertEqual(registry.contract.check_folder(folder, shipped=frozenset()), [])
+        outside = skill / "lib" / "examples" / "a" / "page.html"
+        outside.parent.mkdir(parents=True)
+        outside.write_bytes(b"<html></html>\n")
+        self.assertTrue(any("skills/network/lib/examples/a/page.html" in f
+                            for f in registry.contract.check_folder(folder, shipped=frozenset())))
+        shutil.rmtree(skill / "lib")
+        self.found = self.start()
+        self.view.extensions = self.found
+        self.on()
+        [(item, files)] = self.skills(ORDUBASHY, "ordubashy")
+        self.assertEqual(files["examples/a/page.html"], b"<html></html>\n")
+
     def test_a_skill_edited_against_the_file_rules_is_refused(self):
         self.on()
         path = self.layer.root / "plugins" / "network" / "skills" / "network" / "SKILL.md"

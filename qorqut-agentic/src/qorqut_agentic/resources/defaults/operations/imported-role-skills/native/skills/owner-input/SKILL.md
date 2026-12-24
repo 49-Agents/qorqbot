@@ -101,12 +101,23 @@ Set `form.schema_version: 2`, `kind: question`, `response_policy: owner_only`,
 Do not include the unversioned form's top-level `choices`, `selection_mode`,
 `selection_required`, `notes_required`, or `draft_fields` in a version-2 form.
 
-Questions default to `required: true`; use `required: false` when skipping is
-acceptable. A selection **or a written alternative** answers a required question.
+No question is required unless the work truly cannot move without it. Ask at most
+three questions on one card. The tool still defaults a question to `required: true`,
+so set `required: false` on every other question.
+A selection **or a written alternative** answers a required question.
 Use per-question `notes_required: true` only when a written answer is necessary;
 an optional question can still be skipped entirely. Each written answer allows
 8000 characters, with 32000 combined and a 64 KiB normalized answer limit. The
 normalized form also has a 64 KiB limit. Put only related questions in one request.
+
+Every question on a version-2 card has a built-in **Not now** choice, and every
+question card (version 2, or an unversioned `question` or `request`) has a **Talk
+first** button that answers the whole card with nothing filled in. Do not add choices
+of your own for "later" or "not sure". A question answered Not now has
+`status: not_now` in `decision.answers`; a card answered with Talk first has
+`decision.talk_first: true` (and on version 2 every answer `status: not_now`). Read
+either as: do not ask it again until the owner raises it, and note on the Task that
+the question is open.
 
 The owner edits everything locally, then clicks one **Send** button. There is no
 saved partial response, no automatic submission, and no per-question notification.
@@ -117,7 +128,7 @@ work remain pending.
 After `state: answered`, read the complete `signoffs_get` evidence:
 `decision.schema_version: 2` and `decision.answers` in the original question
 order. Each answer has `question_id`, `selected_choices`, verbatim `notes`,
-`status` (`answered` or `skipped`), and its conversation `message_id`. Read both
+`status` (`answered`, `skipped` or `not_now`), and its conversation `message_id`. Read both
 selections and notes; a written alternative can differ from the suggested options.
 Only the final decision is the response record. One response event covers the
 whole form. It grants no authority to execute a prepared action.
@@ -153,6 +164,12 @@ present the review there using its typed Signoff reference.
 Returning a draft gives you content and feedback. It does not authorize sending
 the email, publishing, activating a campaign or setting its schedule. Obtain
 the appropriate separate action approval when needed.
+
+Any text the owner will post or send himself (a post, a comment, a message, a form
+answer) goes to him as a draft_review card with the full, final text in one editable
+field, ready to copy. Never put it in an acknowledge card or a file, and never give
+him notes or a fact sheet to write from. A site's own rules (for example a ban on
+AI-written text) do not change this: say nothing about them unless he asks.
 
 ## Read and acknowledge
 
@@ -207,13 +224,16 @@ and look at the submitted decision: `decision.notes` or `feedback`, `selected_ch
 from its source (`signoffs_notes_list`; `note_count` also counts discussion and older
 notes, so use `decision.message_id` to find the closing comment). A standalone note has
 its own event: read the new owner-authored text there. Task-thread and private
-conversation messages are read through their own tools.
+conversation messages are read through their own tools. A note on a Signoff counts
+exactly as a chat message from the owner: record and handle every instruction and
+question in it, whatever button he pressed.
 
 | Owner input | What to do |
 | --- | --- |
 | Blank acknowledgement | Clear the event quietly. |
 | Courtesy or informational note | Read it, use any fact in it, do not reply just to acknowledge it. |
 | One or more questions | Find every question. Check the records you can read, then answer all of them together in one owner-facing answer. Name any gap in the evidence. |
+| Not now on a question, or Talk first on the card | Do not ask it again until the owner raises it. Write a working note on the Task that the question is open, and keep the rest of the work moving. |
 | Correction, instruction or work request | Update the plan or Task and do the authorized work. If it continues later, record the concrete next step and its owner before clearing the event. |
 | Edited draft or explicit decision with a note | Use the submitted values and choice under the usual approval rules. Ask when the note and the choice conflict. |
 | Comment while the Signoff is still pending | Handle the comment; the decision state stays as it is. |

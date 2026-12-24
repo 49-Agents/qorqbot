@@ -102,7 +102,13 @@ class SignoffNotes:
         args=plain(plan.arguments)
         ctx,row=self.context(ctx,args,uow)
         reject_owner_team_write(ctx,uow,'signoffs_comment')
-        return {'note':self.append(ctx,row,args['text'],uow,refs=args.get('refs',[]),summary=args.get('summary'),relay=args.get('relay'))}
+        note = self.append(ctx,row,args['text'],uow,refs=args.get('refs',[]),summary=args.get('summary'),relay=args.get('relay'))
+        result = {'note': note}
+        if self.service.submissions.owner_role(ctx,row,uow) is not None:
+            decision = self.service.submissions.capture(ctx, row, {'text': args['text'], 'refs': args.get('refs', [])},
+                {'kind': 'comment', 'message_id': note['id']}, uow, kind='comment')
+            result['submission_id'] = decision['submission_id']
+        return result
 
     @staticmethod
     def validate(text):

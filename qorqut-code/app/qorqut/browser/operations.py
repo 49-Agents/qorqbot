@@ -41,7 +41,8 @@ def register_browser_operation(runtime):
                                        "fill, type, press, hover, focus, check, uncheck, select, upload, drag, find, scroll, wait, "
                                        "goto, go-back, go-forward, reload, tab-list, tab-new, tab-select, tab-close, frame, eval, "
                                        "screenshot, pdf, console, resize, dialog-accept, dialog-dismiss, captcha, tab-reference, "
-                                       "download. The browser skill gives their arguments."},
+                                       "download. read returns only text the page shows; read --all returns the text a page hides. "
+                                       "The browser skill gives their arguments."},
             "commands": {"type": ["array", "null"], "minItems": 1, "maxItems": 10,
                          "items": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "maxLength": 2000}},
                          # A plain string, not a tool-instructions key: the wording ships with the code that enforces it.

@@ -21,7 +21,7 @@ FORM = schema({"schema_version": {"type": "integer", "const": 2},
     ("schema_version", "kind", "title", "explanation", "questions"))
 ANSWER = schema({"question_id": IDENTIFIER,
     "selected_choices": {"type": "array", "items": IDENTIFIER, "uniqueItems": True, "maxItems": 26},
-    "notes": {"type": "string", "maxLength": 8000}}, ("question_id", "selected_choices", "notes"))
+    "notes": {"type": "string", "maxLength": 8000}, "not_now": {"type": "boolean"}}, ("question_id", "selected_choices", "notes"))
 _FORM_VALIDATOR, _ANSWER_VALIDATOR = Draft202012Validator(FORM), Draft202012Validator(ANSWER)
 MAX_BYTES = 65536
 
@@ -70,7 +70,12 @@ def validate_answers(form, answers):
         notes, selected = answer['notes'], answer['selected_choices']
         filled = bool(notes.strip() or selected)
         allowed = {choice['id'] for choice in question['choices']}
-        if set(selected) - allowed or (question['selection_mode'] == 'single' and len(selected) > 1):
+        if answer.get('not_now') and filled:
+            errors[question['id']] = 'Not now cannot be combined with an answer.'
+        elif answer.get('not_now'):
+            result.append({'question_id': question['id'], 'selected_choices': [], 'notes': '', 'status': 'not_now'})
+            continue
+        elif set(selected) - allowed or (question['selection_mode'] == 'single' and len(selected) > 1):
             errors[question['id']] = 'Select only choices belonging to this question.'
         elif question['required'] and not filled:
             errors[question['id']] = 'Choose an option or write an answer.'
@@ -92,6 +97,8 @@ def answer_messages(form, answers):
         lines = [question['prompt']]
         if answer['status'] == 'skipped':
             lines.append('Not answered (optional).')
+        elif answer['status'] == 'not_now':
+            lines.append('Not now.')
         else:
             labels = [c['label'] for c in question['choices'] if c['id'] in answer['selected_choices']]
             if labels:

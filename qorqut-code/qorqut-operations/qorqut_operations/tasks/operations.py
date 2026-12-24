@@ -25,7 +25,7 @@ from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.conversations import SUMMARY, participants
 from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state
 from qorqut_operations.discussion.threads import (AUDIENCE, BODY, FOR_OWNER, RELAY, DiscussionReferences, plan_comment,
-                                                  read_messages)
+                                                  read_messages, relay_refusal)
 from qorqut_operations.global_agents import global_agent_ids, is_global_agent
 from qorqut_operations.items import ItemResolver
 from qorqut_operations.relationships import create_edge, related_rows
@@ -44,6 +44,7 @@ from qorqut_operations.tasks.lookup import LOCATED, TaskLookup
 from qorqut_operations.tasks.models import (DEFAULT_CONFIG, DEFAULT_STATE, full_config, normalize_snooze, stored_fields,
                                             validate_config, validate_dependencies, validate_parent, validate_task)
 from qorqut_operations.tasks.overview import TaskOverview
+from qorqut_operations.tasks.outcomes import ENTRIES as OUTCOME_ENTRIES, OutcomeOperations, reconcile_outcomes
 from qorqut_operations.tasks.ports import TaskPorts
 from qorqut_operations.tasks.record_types import TYPE_ID, FixedRecordTypes
 from qorqut_operations.tasks.records_list import TaskRecordsList
@@ -62,6 +63,7 @@ TASK_MUTATIONS = ("tasks_create", "tasks_update", "tasks_assign", "tasks_comment
                   "tasks_config_update")
 TASK_FOLLOW = "tasks_follow"
 TASK_ENTRIES = (
+    *OUTCOME_ENTRIES,
     *(CatalogEntry(name, False, "read") for name in TASK_READS),
     *(CatalogEntry(name, True, "records") for name in TASK_MUTATIONS),
     CatalogEntry(TASK_FOLLOW, False, "records"),
@@ -107,6 +109,7 @@ class TaskOperations:
         self.history = HistoricalReferences(self)
         # The ``locate_scope`` hook of every operation that names one Task by ``task_id`` (here and in the host).
         self.lookup = TaskLookup(self)
+        self.outcomes = OutcomeOperations(self)
         unknown = sorted(set(ports.references.types) - set(items.kinds) - set(ports.references.host_types))
         if unknown:
             raise AssemblyError("Note reference types are neither engine items nor host references: " + ", ".join(unknown))
@@ -194,7 +197,7 @@ class TaskOperations:
         }
         # An operation that names one Task finds its project from the id when the caller selects none.
         located = dict(locate_scope=self.lookup, description=common["description"] + LOCATED)
-        descriptors = [self.overview.descriptor(), self.records_list.descriptor(), self.associated.descriptor()]
+        descriptors = [self.overview.descriptor(), self.records_list.descriptor(), self.associated.descriptor(), *self.outcomes.descriptors()]
         for name, properties in reads.items():
             options = {**common, **located} if "task_id" in properties else common
             if name == "tasks_get":
@@ -239,6 +242,9 @@ class TaskOperations:
                 # The linked Task is named by its id; its project is found from the id.
                 options = {**options, "complete_references": References(
                     Ref(("changes", "related_task"), kind="task", id_key="task_id"))}
+            if "relay" in properties:
+                # A refused relay names the field to fix and shows the shape it takes, on one line.
+                options = {**options, "describe_refusal": relay_refusal}
             descriptors.append(OperationDescriptor(
                 name, schema({**SCOPE, **properties, "rationale": TEXT}, required), **options,
                 normalize_arguments=normalize_arguments if name in {"tasks_create", "tasks_update"} else None,
@@ -861,7 +867,7 @@ class TaskOperations:
                 result["handoff"].update(state="queued", inbox_event_id=event_id)
         return result
 
-    def announce(self, ctx, uow, plan, before, after, comments, *, emit=True):
+    def announce(self, ctx, uow, plan, before, after, comments, *, emit=True, outcome_notice=None):
         """Follows, the thread's system entry and the one event of an operation, derived from the committed difference."""
         item = ThreadItem(ctx.project_id, "task", after["row"]["id"])
         row = after["row"]
@@ -881,6 +887,8 @@ class TaskOperations:
             entry = events.record_change(uow, ctx.project_id, before, after, ctx.principal_id)
             written = ([entry] if entry else []) + written
         kinds = events.event_kinds(before, after, commented=bool(comments))
+        if outcome_notice is not None:
+            kinds.append('outcome_decided')
         event_id = None
         if kinds and emit:
             targets = events.assignment_targets(uow, before, after)
@@ -889,13 +897,17 @@ class TaskOperations:
                 targets.add(plan.arguments["worker_id"])
             event_id = events.announce(uow, self.ports.routing, ctx.project_id, row, ctx.principal_id, kinds,
                                        responsibility=bool({"created", "updated", "assignment_changed"} & set(kinds)),
-                                       targets=targets, messages=written, change=events.change(before, after))
+                                       targets=targets | (outcome_notice['targets'] if outcome_notice else set()),
+                                       messages=written, change=events.change(before, after),
+                                       summary=outcome_notice['summary'] if outcome_notice else None,
+                                       marker=outcome_notice['marker'] if outcome_notice else None)
         if self.on_change is not None:
             self.on_change(ctx, uow, before, after)
         return event_id
 
     def reconcile_snoozes(self, uow, *, now=None, limit=500):
         """The host lifecycle's one call: wake every passed snooze generation once, routed through this service's ``Routing`` port."""
+        reconcile_outcomes(uow, self.ports.routing, now=now, limit=limit)
         return reconcile_snoozes(uow, self.ports.routing, now=now, limit=limit)
 
     # -- follows ---------------------------------------------------------------------------------------------------

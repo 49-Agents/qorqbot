@@ -110,8 +110,11 @@ The host picks a driver from the launch spec. Both offer the same interface
   reported as `prompt_blocked`.
 - **Codex:** `managed_runtime/codex_driver.py` runs `codex app-server` over stdio
   (JSON-RPC). It starts or resumes one thread. A message sent mid-turn steers
-  the running turn. `compact` and `model` are real app-server calls
-  (`thread/compact/start`, `thread/settings/update`), not typed text.
+  the running turn. Its internal `compact` and `model` operations are real
+  app-server calls (`thread/compact/start`, `thread/settings/update`), not typed
+  text. The owner's Chat `/compact` uses Qorqbot's handoff flow
+  ([Compaction](COMPACTION.md)) and is never sent to the driver's `compact`
+  operation.
   The driver passes the prepared `.codex/config.toml` and hooks itself, and
   refuses to run if Codex does not enforce the prepared permissions.
 

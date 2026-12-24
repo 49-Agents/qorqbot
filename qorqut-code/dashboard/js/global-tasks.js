@@ -13,7 +13,7 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
     try { token.moveDialog?.close(); } catch (_) { /* already gone */ } token.moveDialog = null;
     token.related?.dispose?.(); token.related = null;
     if (!parts) return;
-    parts.surface?.dispose(); parts.progress?.dispose?.(); parts.typeEditor?.dispose();
+    parts.surface?.dispose(); parts.progress?.dispose?.(); parts.typeEditor?.dispose(); parts.outcomes?.dispose();
   }
   let leavePrompt = null, child = null;
   token.dispose = () => { token.disposed = true; leavePrompt?.finish(false); child?.dispose(); disposeEditor(); token.stateUnsubscribe?.(); token.stateUnsubscribe = null; };
@@ -224,6 +224,7 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
       <div class="global-task-wide" data-task-tags></div>
       ${task ? `<label><input name="archived" type="checkbox" ${task.archived ? 'checked' : ''}>Archived</label>` : ''}
       <button data-save>${task ? 'Save task' : 'Create task'}</button></form>
+      ${task ? '<section data-task-outcomes aria-label="Required outcomes" hidden></section>' : ''}
       ${task ? `<section aria-label="Related work"><h4>Linked tasks</h4><div class="task-cross-links"></div><h4>Related work</h4>${task.email_conversation_id ? '<button type="button" data-task-read-email>Historical email reference</button>' : ''}<button type="button" data-add-child>Add child task</button><div class="global-task-related"></div><div data-task-family></div></section>` : ''}
       ${task && !special ? '<section aria-label="Task conversation and activity"><h4>Chat</h4><div data-task-progress></div></section>' : ''}
       <button type="button" data-retry hidden>Retry exact save</button><button type="button" data-reload hidden>Discard edits and reload current task</button>`);
@@ -314,7 +315,9 @@ function globalTasksMount(host, {agentId = null, heading = null, compact = false
       recordSurface = surface;
       if (recordPanelOpen) surface?.open();
     } else recordSurface = null;
-    editorParts = {surface, progress, typeEditor};
+    const outcomes = task && typeof taskOutcomesMount === 'function'
+      ? taskOutcomesMount(host.querySelector('[data-task-outcomes]'), null, task) : null;
+    editorParts = {surface, progress, typeEditor, outcomes};
     if (task && typeof taskLinksMount==='function') taskLinksMount(host.querySelector('.task-cross-links'), null, task, {open: link => embedded && typeof onNavigate === 'function'
       ? onNavigate({type:'task', id:link.id || link.task_id, project_id:link.project_id ?? null, project_slug:link.project_slug ?? null, label:link.label || link.title || link.id || link.task_id})
       : taskLinkOpen(link)});

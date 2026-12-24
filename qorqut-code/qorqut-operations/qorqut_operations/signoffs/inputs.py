@@ -175,9 +175,12 @@ class InputRequests:
             if name == 'signoffs_input_create':
                 located['complete_references'] = References(Ref(('source',)), Ref(('report_task',), kind='task'))
                 located['locate_scope'] = self.locate_source
-            scoped = common if name != 'signoffs_input_create' else {**common, 'resolve_namespace': self.create_namespace}
+            scoped = common if name != 'signoffs_input_create' else {**common, 'resolve_namespace': self.request_namespace}
             descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties}, required), **scoped, **located,
                 prepare=lambda c,a,o,u,n=name: self.prepare(n,c,a,o,u), apply=self.apply))
+        if self.service.ports.sources is not ABSENT:
+            from .owner_brief import OwnerBrief
+            descriptors.append(OwnerBrief(self).descriptor())
         # Delegated management answers need the management domain; without it the operation is not installed.
         if self.service.ports.management is ABSENT:
             return tuple(descriptors)
@@ -198,6 +201,16 @@ class InputRequests:
                                                and 'read_global_context' in ctx.global_capabilities)):
             return 'global'
         return 'project:' + (ctx.project_id or '')
+
+    @staticmethod
+    def request_namespace(ctx, args):
+        """A request that gives no project runs where its ``source`` is (``locate_source``) or in Global.
+
+        A source record in a project selects it before this, so nothing here is left to refuse: a request without a
+        project is the explicit Global one, and the global capability decides whether the caller may file it."""
+        if args.get('scope') == 'global' or ctx.project_id is None:
+            return 'global'
+        return 'project:' + ctx.project_id
 
     def locate_source(self, ctx, args, uow):
         source = args.get('source') or args.get('report_task')

@@ -223,7 +223,12 @@ class EventFinalizer:
 
     def finalize(self, uow):
         captures = uow.connection.execute('SELECT * FROM inbox_changes ORDER BY id').fetchall()
-        if not captures: return
+        # Routing does not consume the immutable owner payload; even an unrelated write can
+        # revisit unresolved deliveries. Never materialize that text merely to route an ID.
+        pending = uow.connection.execute('SELECT s.id,s.signoff_id,s.principal_id,s.input_kind,s.proposal_json,'
+            's.decision_json,s.status_revision,p.event_id AS published_event_id FROM signoff_submissions s JOIN signoff_submission_state p '
+            "ON p.submission_id=s.id WHERE p.event_id IS NULL OR p.status<>'handled' ORDER BY s.created_at,s.id").fetchall()
+        if not captures and not pending: return
         batch = self.host.begin_batch(uow)
         grouped = {}
         noted_signoffs = {json.loads(c['after_json'])['signoff_id'] for c in captures if c['source_type'] == 'signoff_notes' and c['after_json']}
@@ -254,6 +259,44 @@ class EventFinalizer:
                 group['direct'].update(direct)
                 if table == 'signoffs' and capture['source_type'] == 'signoff_notes' and capture['after_json']:
                     group.setdefault('note_ids', []).append(edge['id'])
+        # Canonical envelopes replace (never supplement) the generated note/decision group.
+        # Pending envelopes survive absent recipients and cleared transaction-local captures.
+        # Only captured note/decision groups on this exact card can be coalesced.
+        # Appended recovery groups are already canonical; scanning them here made an
+        # unrelated write compare every outstanding submission with every earlier one.
+        captures_by_signoff = {}
+        for key, change in grouped.items():
+            if key[1] == 'signoffs' and not change['presentation']:
+                captures_by_signoff.setdefault(key[2], []).append(key)
+        for submission in pending:
+            decision = _json(submission['decision_json'])
+            note_ids = [answer['message_id'] for answer in decision.get('answers', []) if answer.get('message_id')]
+            if decision.get('message_id'): note_ids.append(decision['message_id'])
+            for key in captures_by_signoff.get(submission['signoff_id'], ()):
+                change = grouped.get(key)
+                if change is None:
+                    continue
+                record_decision = _json(change['record'].get('decision_json')) or {}
+                if record_decision.get('submission_id') == submission['id']:
+                    change['types'] = [kind for kind in change['types'] if kind != 'response_submitted']
+                original_notes = change.get('note_ids', [])
+                if original_notes:
+                    change['note_ids'] = [note for note in original_notes if note not in note_ids]
+                    if not change['note_ids']:
+                        change['types'] = [kind for kind in change['types'] if kind != 'note_added']
+                if not change['types']: del grouped[key]
+            proposal = _json(submission['proposal_json'])
+            project = proposal['review_project_id']
+            record = row_for(uow, 'signoffs', project, submission['signoff_id'])
+            if record is None: continue
+            # Route using today's access, but present the version actually answered.
+            record = {**record, 'preview_json': proposal['preview_json'], 'decision_json': decision,
+                      'status_revision': submission['status_revision'] + (submission['input_kind'] != 'comment')}
+            direct = {record['proposer_agent_id']} if record.get('proposer_agent_id') else set()
+            grouped[(project, 'signoffs', submission['signoff_id'], 'submission:' + submission['id'])] = {
+                'record': record, 'actor': submission['principal_id'], 'direct': direct, 'responsible': True,
+                'presentation': False, 'types': ['note_added' if submission['input_kind']=='comment' else 'response_submitted'],
+                'note_ids': note_ids, 'submission_id': submission['id'], 'published_event_id': submission['published_event_id']}
         now = utc_now()
         for (project, table, identity, _capture_id), change in grouped.items():
             record, actor = change['record'], change['actor']
@@ -287,6 +330,12 @@ class EventFinalizer:
             for agent in recipients:
                 if self.host.recipient_allowed(uow, agent, project, table, guard): active.add(agent)
             if not active: continue
+            if change.get('published_event_id') is not None:
+                # Readdress the same immutable event after configuration/access recovery;
+                # an existing recipient keeps its receipt and never gets a second copy.
+                uow.connection.executemany('INSERT OR IGNORE INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)',
+                    [(agent,change['published_event_id']) for agent in sorted(active)])
+                continue
             title = self.host.presentation_summary(record) or source_summary(record, table)
             visibility = {k: record[k] for k in ('kind', 'owning_agent_id', 'path') if k in record}
             if table == 'signoffs' and 'response_submitted' in change['types']:
@@ -297,6 +346,8 @@ class EventFinalizer:
                     visibility['response_note_id'] = note
             if change.get('note_ids'):
                 visibility['note_ids'] = change['note_ids']
+            if change.get('submission_id'):
+                visibility.update(submission_id=change['submission_id'], submission_schema_version=1)
             # The decision already communicates a combined closing message; one
             # existing response event remains sufficient for consumers.
             event_types = change['types']
@@ -307,4 +358,7 @@ class EventFinalizer:
                 (project, table, identity, record.get('revision', record.get('status_revision')), actor,
                  ','.join(event_types), str(title)[:500], json.dumps(visibility), now))
             uow.connection.executemany('INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)', [(agent, cursor.lastrowid) for agent in sorted(active)])
+            if change.get('submission_id'):
+                uow.connection.execute('UPDATE signoff_submission_state SET event_id=?,published_at=? '
+                    'WHERE submission_id=? AND event_id IS NULL', (cursor.lastrowid, now, change['submission_id']))
         uow.connection.execute('DELETE FROM inbox_changes')

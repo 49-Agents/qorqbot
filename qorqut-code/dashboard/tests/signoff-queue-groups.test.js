@@ -1,6 +1,6 @@
 'use strict';
 // node --test qorqut-code/dashboard/tests/signoff-queue-groups.test.js
-// Five kinds of pending Signoff collapse into one queue chip each, with a count; the other kinds keep one chip apiece.
+// Seven kinds of pending Signoff collapse into one queue chip each, with a count; the other kinds keep one chip apiece.
 const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
 const tick=async()=>{for(let i=0;i<6;i++)await new Promise(resolve=>setImmediate(resolve));};
 const at=n=>new Date(1_700_000_000_000+n*1000).toISOString();
@@ -8,7 +8,10 @@ const sig=(id,extra,n=0)=>({id,title:id,state:'pending',operation_name:'x',propo
 const kinds={
   browser:(id,n)=>sig(id,{asks:'browser_action'},n), message:(id,n)=>sig(id,{operation_name:'telegram_send'},n),
   email:(id,n)=>sig(id,{operation_name:'email_send'},n), learning:(id,n)=>sig(id,{asks:'request',request_key:'agentic-delta-proposal:p:1'},n),
-  read:(id,n)=>sig(id,{to_read:true},n), question:(id,n)=>sig(id,{asks:'question'},n), approval:(id,n)=>sig(id,{},n)};
+  read:(id,n)=>sig(id,{to_read:true},n), approval:(id,n)=>sig(id,{},n),
+  // A listed Signoff carries the input form, not a queue row's ``asks``: a question, and a brief (owner_brief.py brief_submit).
+  question:(id,n)=>sig(id,{category:'input_request',operation_name:'signoffs_input_create',input:{kind:'question'}},n),
+  brief:(id,n)=>sig(id,{category:'input_request',operation_name:'brief_submit',input:{kind:'request'}},n)};
 function rig(list){
   let rows=list;const posts=[],urls=[],opened=[],viewed=new Set(),state={handles:[]};
   const key=s=>`signoff:${s.id}:1:h${s.id}`;
@@ -48,17 +51,50 @@ function rig(list){
 
 test('each grouped kind is one chip with its count (even one), in the fixed order; other kinds stay single', async()=>{
   const r=rig([kinds.read('r1',1),kinds.email('e1',2),kinds.question('q1',3),kinds.message('m1',4),kinds.message('m2',5),kinds.approval('a1',6),
-    kinds.learning('l1',7),kinds.browser('b1',8),kinds.browser('b2',9),kinds.browser('b3',10)]);
+    kinds.learning('l1',7),kinds.browser('b1',8),kinds.browser('b2',9),kinds.browser('b3',10),kinds.brief('br1',11),kinds.brief('br2',12)]);
   await tick();await tick();
   const order=r.chips().map(c=>c.match(/data-signoff-(?:group|key)="([^"]+)"/)[1]);
-  assert.deepEqual(order,['q1','a1','browser','message','email','learning','read']);
-  for(const [kind,count] of [['browser',3],['message',2],['email',1],['learning',1],['read',1]]){
+  assert.deepEqual(order,['a1','browser','message','email','learning','read','question','brief']);
+  for(const [kind,count] of [['browser',3],['message',2],['email',1],['learning',1],['read',1],['question',1],['brief',2]]){
     const chip=r.group(kind);assert.ok(chip,kind);
     assert.match(chip,new RegExp(`<span class="focus-group-count">${count}</span>`));
     assert.match(chip,new RegExp(`aria-label="[^"]*· ${count}[ "·]`));
   }
   assert.match(r.group('browser'),/aria-label="Browser actions · 3/);assert.match(r.group('read'),/title="To read \(1\)/);
-  assert.equal((r.host.innerHTML.match(/data-signoff-key=/g)||[]).length,2,'question and approval keep their own chips');
+  assert.match(r.group('question'),/aria-label="Questions · 1/);assert.match(r.group('brief'),/aria-label="Briefs · 2/);
+  assert.equal((r.host.innerHTML.match(/data-signoff-key=/g)||[]).length,1,'the approval keeps its own chip');
+  r.dispose();
+});
+
+test('questions stack into one "?" chip and briefs into their own document chip, each with its count', async()=>{
+  const r=rig([kinds.question('q1',1),kinds.brief('br1',2),kinds.question('q2',3),kinds.brief('br2',4),kinds.brief('br3',5)]);await tick();await tick();
+  const questions=r.group('question'),briefs=r.group('brief');
+  assert.ok(questions);assert.ok(briefs);assert.notEqual(questions,briefs,'the two kinds never share a chip');
+  // The question chip keeps the font's own bold "?"; the brief chip is a drawn page, never a "?".
+  assert.match(questions,/data-signoff-kind="question"/);assert.match(questions,/>\?<\/text>/);assert.doesNotMatch(questions,/<path d="M6 3h9/);
+  assert.match(briefs,/data-signoff-kind="brief"/);assert.match(briefs,/<path d="M6 3h9l4 4v14H6zM15 3v4h4M9 12h7M9 16h5"\/>/);assert.doesNotMatch(briefs,/\?/);
+  assert.match(questions,/focus-group-count">2</);assert.match(briefs,/focus-group-count">3</);
+  assert.match(questions,/aria-label="Questions · 2/);assert.match(briefs,/aria-label="Briefs · 3/);
+  // Opening the question chip reaches every question, and nothing of the other stack.
+  await r.click({signoffGroup:'question'});
+  assert.equal(r.current().title,'Questions · 2');assert.deepEqual(r.rows(),['q1','q2']);
+  assert.doesNotMatch(r.list().box.innerHTML,/br\d/);
+  await r.clickRow('q2');assert.deepEqual(r.opened,['q2']);
+  assert.equal(r.current().actions[0].textContent,'← Questions');
+  r.current().actions[0].listeners.click();await tick();await tick();
+  assert.equal(r.current().title,'Questions · 2');
+  await r.click({signoffGroup:'brief'});
+  assert.equal(r.current().title,'Briefs · 3');assert.deepEqual(r.rows(),['br1','br2','br3']);
+  r.dispose();
+});
+
+test('the question and brief stacks carry the attention the group has always shown: read all, blocking if any, unsaved if any', async()=>{
+  const r=rig([kinds.question('q1',1),{...kinds.question('q2',2),attention:{blocking:true}},kinds.brief('br1',3),kinds.brief('br2',4)]);await tick();await tick();
+  assert.match(r.group('question'),/data-unread="true"/);assert.match(r.group('question'),/data-blocking="true"/);
+  assert.match(r.group('brief'),/data-unread="true"/);assert.doesNotMatch(r.group('brief'),/data-blocking/,'no brief needs attention');
+  r.rightClick({signoffGroup:'question'});await tick();await tick();
+  assert.match(r.group('question'),/data-unread="false"/);assert.doesNotMatch(r.group('question'),/· Unread/);
+  assert.match(r.group('question'),/data-blocking="true"/,'marking read never clears the blocking frame');
   r.dispose();
 });
 
@@ -184,12 +220,13 @@ test('a grouped Signoff reached another way also steps to the next of its kind w
 });
 
 test('a single kind keeps its own chip and today\'s stepping, skipping grouped kinds', async()=>{
-  const r=rig([kinds.approval('a1',1),kinds.message('m1',2),kinds.question('q1',3),kinds.email('e1',4)]);await tick();await tick();
+  const r=rig([kinds.approval('a1',1),kinds.approval('a2',2),kinds.message('m1',3),kinds.question('q1',4),kinds.email('e1',5),kinds.brief('br1',6)]);await tick();await tick();
   await r.click({signoffKey:'a1'});assert.deepEqual(r.opened,['a1']);
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
-  assert.deepEqual(r.opened,['a1','q1'],'steps past the message to the next single');
+  assert.deepEqual(r.opened,['a1','a2'],'steps past the message, the question, the email and the brief to the next single');
   r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
-  assert.deepEqual(r.opened,['a1','q1'],'grouped Signoffs are reached through their list, not by stepping');
+  assert.deepEqual(r.opened,['a1','a2'],'grouped Signoffs are reached through their lists, not by stepping');
+  assert.equal(r.current(),null);
   r.dispose();
 });
 

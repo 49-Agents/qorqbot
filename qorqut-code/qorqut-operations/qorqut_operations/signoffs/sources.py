@@ -236,7 +236,7 @@ class SignoffSources:
             result[key] = {'type': 'signoff', 'id': row['signoff_id'], 'project_id': row['review_project_id'],
                            'title': visible[row['signoff_id']], 'state': row['state'], 'decided_at': row['decided_at'],
                            # What was chosen, in short; the full response is the Signoff's own.
-                           **{name: decision[name] for name in ('kind', 'selected_choices') if decision.get(name) is not None}}
+                           **{name: decision[name] for name in ('kind', 'selected_choices', 'talk_first') if decision.get(name) is not None}}
         return result
 
     def project_tasks(self, ctx, tasks, uow):

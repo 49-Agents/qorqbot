@@ -107,7 +107,11 @@ class HostInbox:
                 item['agentic_change'] = reference
         if row['source_type'] == 'owner_conversations':
             # Event columns and the bound source only; never a body.
-            item['source'] = json.loads(row['visibility_json'] or '{}').get('source')
+            from .private_conversations import SIGNOFF_MESSAGE
+            visibility = json.loads(row['visibility_json'] or '{}')
+            item['source'] = visibility.get('source')
+            if SIGNOFF_MESSAGE in visibility:
+                item['owner_message'] = visibility[SIGNOFF_MESSAGE]
         if row['source_type'] == 'overseer_extraction_due':
             from qorqut.overseer.due import request_reference
             reference = request_reference(self.inbox.app, ctx, row['source_id'], uow)

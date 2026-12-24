@@ -100,10 +100,12 @@ Preserve unfinished commitments and unanswered questions.
 Then all open work. Read tasks_overview(view="holders"): it lists every open Task, subtask
 and Story by who must act next. Check, longest untouched first, every Task marked stale,
 every unassigned Task and every Task changed since your last reconcile (updated_since); an
-open Task that is none of these needs no check. For each one make the record say what is
+open Task that is none of these needs no check. Leave alone a Task whose only pending item is
+your unanswered brief to the owner (it shows Needs your input): do not chase him about it,
+reassign it or close it as stale. It waits for his answer. For each one make the record say what is
 true: close it when it is finished or the owner dropped it, set the state that holds now,
 and set Workers to who must act next, naming the worker on work a worker holds. For stale
-work, ask its worker, reassign it or close it. Close only on evidence; when unsure, ask in
+work, ask its worker or close it; work that should move to another worker goes to the owner as a brief. Close only on evidence; when unsure, ask in
 the Task's thread instead. Open a thread only when the list does not settle it. A Task you
 close here gets no automatic Action: record its completed result as step 5 of the core rules says, or nothing
 when the work was dropped, merged or a duplicate.
@@ -133,7 +135,8 @@ anything was dropped, answer from the owner's own words and the records, never f
    a message only says what was written next; it does not show that the ask was met.
 5. Sort each one: done and checked; in progress (who holds it and the next step); done
    differently from what was asked (say how); not started or forgotten; waiting on the owner.
-6. For each forgotten ask, create or reopen its Task and name its Worker before you reply.
+6. For each forgotten ask, create or reopen its Task, with you as its Worker, before you
+   reply; a job that is not your own goes to the owner as a brief.
 7. Reply in the Done / Blocked / Needs you form, in an attention Signoff when the owner
    asked for the review. Put forgotten and
    changed items first, each with the owner's quoted words and their time. If gaps or

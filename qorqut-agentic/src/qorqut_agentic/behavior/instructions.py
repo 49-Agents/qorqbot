@@ -352,6 +352,8 @@ def render_skills_from_files(instructions, files, limit=SKILL_BUDGET):
 # The skill-read gate (Claude Code). A tool a listed skill's `read_for` names in backticks is refused until that skill
 # has been read in this conversation. `name_*` covers every tool whose name starts with `name_`; any other token is an
 # exact tool name. A skill without a backticked tool in its `read_for` (or without a `read_for`) is not gated.
+# Read-only lookups the base instructions tell every agent to use first are never gated.
+SKILL_GATE_UNGATED = frozenset({"context_find", "context_object", "context_expand", "context_home", "personal_get"})
 SKILL_GATE_TOKEN = re.compile(r"`([A-Za-z0-9][A-Za-z0-9_]*\*?)`")
 SKILL_GATE_REFUSAL = ("Not run. `{{TOOL}}` is covered by the skill {{NAME}}, which you have not read in this "
                       "conversation. Read it in full now with the Skill tool, by that name, then make this call again.")
@@ -373,6 +375,8 @@ def skill_gate_map(workspace, runtime, loaded=()):
 
 
 def skill_gate_covers(pattern, tool):
+    if tool in SKILL_GATE_UNGATED:
+        return False
     return tool.startswith(pattern[:-1]) if pattern.endswith("_*") else tool == pattern
 
 

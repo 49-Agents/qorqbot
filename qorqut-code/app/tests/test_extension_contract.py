@@ -471,6 +471,23 @@ class SkillTest(Case):
         self.assertFinding("The skill `network` names `tasks_create` in read_for", "Qorqbot's own tools tasks_create",
                            found=found)
 
+    def test_read_for_may_name_exempt_lookups_exactly(self):
+        lookups = {"context_find", "context_object", "context_expand", "context_home", "personal_get"}
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Lookups " + " ".join(f"`{name}`" for name in sorted(lookups)))
+        self.assertEqual(contract.check_folder(self.folder, core_tools=frozenset(lookups)), [])
+
+    def test_read_for_prefix_only_reports_gated_core_tools(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Working with `context_*` and `personal_*`")
+        lookups = {"context_find", "context_object", "context_expand", "context_home", "personal_get"}
+        found = contract.check_folder(self.folder, core_tools=frozenset(lookups | {"context_edit", "personal_set"}))
+        self.assertFinding("`context_*`", "Qorqbot's own tools context_edit", found=found)
+        self.assertFinding("`personal_*`", "Qorqbot's own tools personal_set", found=found)
+        for name in lookups:
+            with self.subTest(tool=name):
+                self.assertNotIn(name, " ".join(found))
+
     def test_read_for_without_a_backticked_token_is_not_gated(self):
         self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
                   "Keeping the owner's personal network of people")

@@ -376,6 +376,7 @@ async function renderGlobalAgents(c) {
       });
     }
     selected = id;
+    root.phoneSelect?.(workspace ? 'Terminal' : agent.display_name || agent.name, requestedView);
     if (remember) ls('ag:scope:global', selected);
     paintSelection();
     if (comingSoonTarget) { enterComingSoon(); return; }
@@ -431,6 +432,7 @@ async function renderGlobalAgents(c) {
     // must stay where it is; no chat or workspace control is focused.
     if (selection !== selectionVersion || selectedResult === false || !current() || selected !== id || gated || _agpad?.agentId !== id) return false;
     if (!gateTarget && view && agpadShownView(_agpad) !== view) return false;
+    root.phoneReveal?.(!chat && !!(view || viewboxItem));
     if (viewboxItem) agviewboxReveal(_agpad, viewboxItem);
     if (chat) {
       pane.querySelector('.gchat-jump')?.click();
@@ -479,7 +481,12 @@ async function renderGlobalAgents(c) {
   agentWorkspaceRequest = request;
   agentWorkspaceApplied = JSON.stringify(request || null);
   const first = target || agents.find(a => a.role?.id === 'ordubashy') || agents[0] || (workspaceShell(GLOBAL_WORKSPACE_TERMINAL) ? GLOBAL_WORKSPACE_TERMINAL : null);
-  if (first) select(first, request?.view || linkedView);
+  if (first) {
+    if (typeof mountPhoneWorkspace === 'function') mountPhoneWorkspace(root);
+    select(first, request?.view || linkedView);
+    if (linkedFocus) root.phoneReveal?.(true);
+    else if (!fresh && !linkedView) root.phoneReveal?.(!!first.agent_id && history.state?.phoneWork === first.agent_id);
+  }
   else pane.innerHTML = '<p class="muted" role="status">No agents are available.</p>';
   const firstVersion = selectionVersion;
   agentWorkspaceRequest = null;

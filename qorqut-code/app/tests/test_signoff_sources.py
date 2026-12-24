@@ -39,7 +39,7 @@ class SignoffSourceTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.feed = ChangeFeed()
         self.db = Database(self.root / 'state.sqlite', assembly=host_assembly(self.feed)).initialize_target()
         self.addCleanup(self.db.close)

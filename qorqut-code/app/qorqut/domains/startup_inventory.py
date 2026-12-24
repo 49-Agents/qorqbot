@@ -1,4 +1,6 @@
 """Paginated own work indexes, using canonical visibility without consuming inbox."""
+from dataclasses import replace
+
 from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, canonical_hash
 from .inventory_cursors import inventory_cursors, is_handle
 
@@ -36,8 +38,10 @@ class StartupInventory:
         return descriptor.read(ctx, args, InvocationOptions(), self.uow)
 
     def position(self, after):
+        """``(positions, scopes)``: a handle keeps the scope directory it started in, so the caller's current
+        selection or page size never makes the next page mismatch."""
         if after is None:
-            return {'tasks': [0, None], 'signoffs': [0, None], 'inbox': 0}
+            return {'tasks': [0, None], 'signoffs': [0, None], 'inbox': 0}, self.scopes
         if is_handle(after):
             return inventory_cursors.resolve(after, self.binding)
         try:
@@ -53,14 +57,14 @@ class StartupInventory:
                 assert type(item[0]) is int and 0 <= item[0] <= len(self.scopes)
                 assert item[1] is None or isinstance(item[1], str)
             assert positions['inbox'] is None or type(positions['inbox']) is int and positions['inbox'] >= 0
-            return positions
+            return positions, self.scopes
         except (ValueError, TypeError, KeyError, AssertionError):
             raise DomainError('validation_error', 'Inventory cursor does not match this agent and current scope') from None
 
     def page(self, after=None, *, limit=25):
         self.limit = limit
-        self.binding = canonical_hash({'agent': self.identity, 'scopes': self.scopes})
-        positions = self.position(after)
+        self.binding = canonical_hash({'agent': self.identity})
+        positions, self.scopes = self.position(after)
         result = {'agent_id': self.identity, 'tasks': [], 'signoffs': [], 'inbox': [],
                   'unavailable': [], 'read_only': True}
         for kind in ('tasks', 'signoffs'):
@@ -68,7 +72,11 @@ class StartupInventory:
             while index < len(self.scopes) and len(result[kind]) < limit:
                 project = self.scopes[index]
                 try:
-                    ctx = self.app.current_context(self.ctx.select_project(project), self.uow)
+                    # A handle's own directory is walked even when the caller selected a project: Global is stated
+                    # explicitly because selecting "no project" would keep the caller's current selection.
+                    scoped = (self.ctx.select_project(project) if project is not None
+                              else replace(self.ctx, project_id=None, review_project_id=None))
+                    ctx = self.app.current_context(scoped, self.uow)
                     args = {'limit': limit - len(result[kind])}
                     if project is None:
                         args['scope'] = 'global'
@@ -118,7 +126,7 @@ class StartupInventory:
                 result['unavailable'].append({'queue': 'inbox', 'reason': error.code})
                 positions['inbox'] = None
         result['complete'] = all(positions[k][0] == len(self.scopes) for k in ('tasks', 'signoffs')) and positions['inbox'] is None
-        result['next_cursor'] = None if result['complete'] else inventory_cursors.issue(self.binding, positions)
+        result['next_cursor'] = None if result['complete'] else inventory_cursors.issue(self.binding, positions, self.scopes)
         result['guidance'] = ('Own unfinished tasks include snoozed work; Signoffs include current requested outcomes, not a since-last-session claim. '
             'Inbox entries are pending change summaries, not full messages or approval evidence. Read sources before acting or acknowledging. '
             'Follow next_cursor with agent_context_get(inventory=true, inventory_after=...) before claiming the queues are loaded. '

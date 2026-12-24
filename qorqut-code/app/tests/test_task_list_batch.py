@@ -21,7 +21,8 @@ from qorqut_operations.tasks.workers import project_workers
 
 import test_task_change_records as records
 
-ADDED = ("project_name", "assignees", "blockers")
+# Fields the listing gained after the reference was written: the verified outcomes.
+ADDED = ("project_name", "assignees", "blockers", "outcomes")
 
 
 def legacy_view(ctx, task, uow, now):

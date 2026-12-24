@@ -11,6 +11,7 @@ empty-instance setup call; the service, ``build_runtime`` and the host commands 
 
 from __future__ import annotations
 
+from qorqut_operations.authority import storage_contribution as authority_storage
 from qorqut_operations.background import storage_contribution as background_storage
 from qorqut_operations.inbox_nudges import storage_contribution as inbox_nudges_storage
 from qorqut_operations.projects.links import storage_contribution as project_links_storage
@@ -96,7 +97,7 @@ def host_contributions(change_feed, extensions=NO_EXTENSIONS, tables=()):
     ``inbox_deliveries``. A worker's one current assignment (``agent_current_work``) is its own host table beside the
     generated ``agent_activity`` observations. Optional connector storage is contributed only by selected extensions."""
     selected, tables = retired_storage.storage_of(extensions, tables)
-    return (signoff_sources_storage(), signoff_reports_storage(), timeline_storage(), *storage_contributions(), signoff_storage(), project_links_storage(), background_storage(), native_chat_storage(),
+    return (authority_storage(), signoff_sources_storage(), signoff_reports_storage(), timeline_storage(), *storage_contributions(), signoff_storage(), project_links_storage(), background_storage(), native_chat_storage(),
             inbox_nudges_storage(), agent_work_storage(), timeline_deliveries_storage(), calendar_event_tasks_storage(), record_moves_storage(), public_ids_storage(), compactions_storage(), experience_storage(), workflow_runs_storage(), watcher_storage(), attention_storage(), reminders_storage(), browser_cleanup_storage(), agentic_inbox_storage(), overseer_storage(), installed_extensions_storage(), extension_deliveries_storage(),
             FileEffectContribution("documents", {DOCUMENTS: DocumentLifecycle()}, history.RECEIPTS),
             RecordEffectContribution("records", HostRecordEffects()),

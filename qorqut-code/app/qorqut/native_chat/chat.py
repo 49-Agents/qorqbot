@@ -32,7 +32,7 @@ from .adapters import ManagedAdapter, TerminalAdapter
 from .account_switch import AccountSwitch
 from .attachment import AttachmentService
 from .arbiter import AgentLocks, InputArbiter, MANAGED_COMMAND, SESSION_CLOSED, TERMINAL_OFFLINE
-from .commands import unrunnable
+from .commands import session_command, unrunnable
 from .captures import Indexer
 from .opener import SessionOpener, WAKE_TEXT
 from .contracts import (InputRequest, NativeChatError, PROVIDER_RUNTIMES, PROVIDERS, RESULT_DEFERRED, RESULT_REJECTED, RUNTIME_PROVIDERS,
@@ -71,6 +71,7 @@ _REFUSALS = {
     "agent_unavailable": ("not_found", "Select an active registered agent"),
     # Qorqbot runs every agent without a terminal: the owner never has to open one.
     MANAGED_COMMAND: ("managed_command", "This command isn't available when Qorqbot runs the agent"),
+    "session_command": ("session_command", "Use /compact or /clear from the composer; it isn’t sent to the agent."),
     SESSION_CLOSED: ("session_closed", "This agent's session is not open. Send the message again to start it"),
 }
 # What differs when the installation runs its agents in terminals: nothing is opened for a message, so a closed agent is offline.
@@ -135,6 +136,8 @@ class NativeChat:
         self.backend.adopt = self.adopt_session
         # What follows a change of account: the sessions of the product are restarted, one agent can move to the other product.
         self.account_switch = AccountSwitch(self)
+        from .session_commands import SessionCommands
+        self.session_commands = SessionCommands(self)
 
     @classmethod
     def build(cls, runtime, *, probe: SessionProbe | None = None, adapter=None, archive_factory=None,
@@ -386,7 +389,9 @@ class NativeChat:
             default = self._default(captures, latest, chosen)
             selected = default if pair is None else self._explicit(captures, pair)
             continues = self._continues(uow, captures, selected)
+            compaction = self._compaction_view(uow, agent_id)
         view = self.session_view(profile, persisted, chosen=chosen)
+        view["compaction"] = compaction
         entries, older, info, rendered = [], None, None, 0
         if selected is not None:
             entries, older, info, rendered = self._entries(principal_id, profile, selected, before, limit, continues)
@@ -462,8 +467,29 @@ class NativeChat:
         link = handoff.continued(uow, capture["agent_id"], capture["conversation_id"])
         if link is None:
             return None
-        earlier = {"conversation_id": link["conversation_id"], "provider": capture["provider"], "at": link["at"]}
+        earlier = {"conversation_id": link["conversation_id"], "provider": capture["provider"], "at": link["at"],
+                   "reason": link["reason"]}
         return earlier if any(self._same(c, earlier) for c in captures) else None
+
+    def _compaction_view(self, uow, agent_id: str) -> dict | None:
+        """The owner-requested or context compaction that has not opened yet, as the composer reads it."""
+        handoff = getattr(self.runtime, "compaction_handoff", None)
+        if handoff is None:
+            return None
+        waiting, _ = handoff.rows(uow, agent_id)
+        if waiting is None or waiting["reason"] not in ("context", "owner"):
+            return None
+        return self._compaction_view_for_row(waiting)
+
+    def _compaction_view_for_row(self, waiting: dict) -> dict:
+        """The one waiting compaction row in the shape exposed to the dashboard."""
+        controller = getattr(self.runtime, "compaction", None)
+        flow = getattr(controller, "_flows", {}).get(waiting["agent_id"]) if controller is not None else None
+        filed = bool(waiting["filed_at"] and waiting["filed_at"] >= waiting["requested_at"])
+        gave_up = bool(flow and flow.get("row") == waiting["id"] and
+                       (flow.get("stopping") is not None or flow.get("stage") == "replacing"))
+        return {"id": waiting["id"], "reason": waiting["reason"], "stage": "replacing" if filed or gave_up else "asking",
+                "requested_at": waiting["requested_at"]}
 
     def _entries(self, principal_id, profile, capture, before, limit, continues=None):
         """One page of the selected conversation, with the facts that belong to exactly the entries it returns: the verified
@@ -611,6 +637,8 @@ class NativeChat:
 
         When the installation runs its agents in terminals the pin is always required, nothing is opened or turned on, and an
         agent whose terminal is not running is ``terminal_offline``."""
+        if not self._terminals() and session_command(text) is not None:
+            raise DomainError("session_command", "Use /compact or /clear from the composer; it isn’t sent to the agent.")
         if not isinstance(key, str) or not 8 <= len(key) <= 120:
             raise DomainError("validation_error", "An idempotency key of 8-120 characters is required")
         if not isinstance(new_conversation, bool):

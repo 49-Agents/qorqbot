@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
+from qorqut_operations.tasks.outcome_schema import SCHEMA as OUTCOME_SCHEMA, TABLES as OUTCOME_TABLES
 
 # The public-name pool looks a Task id up without regard to case (``public_ids.taken``), and so does every path that
 # reads an id as an agent typed it: one index per id column, beside the byte-wise unique index on ``tasks.id``, so such a
@@ -169,4 +170,4 @@ REQUIRED_TABLES = frozenset({"project_configs"})
 
 
 def storage_contribution() -> StorageContribution:
-    return StorageContribution("tasks", TABLES, schema=SCHEMA, required_tables=REQUIRED_TABLES)
+    return StorageContribution("tasks", {**TABLES, **OUTCOME_TABLES}, schema=SCHEMA + OUTCOME_SCHEMA, required_tables=REQUIRED_TABLES)

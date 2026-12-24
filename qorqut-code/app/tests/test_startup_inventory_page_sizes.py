@@ -55,10 +55,10 @@ class StartupInventoryPageSizeTests(unittest.TestCase):
         self.app.registry = PagedRegistry(self.queues)
         self.app.inbox = PagedInbox(self.inbox)
 
-    def inventory(self, *, identity=AGENT, allowed=(A, B), app=None):
+    def inventory(self, *, identity=AGENT, allowed=(A, B), app=None, project_id=None):
         app = app or self.app
         return StartupInventory(agent_context(app, Resolver(allowed)),
-                                agent_ctx(allowed=allowed, principal_id=identity), identity, object())
+                                agent_ctx(allowed=allowed, principal_id=identity, project_id=project_id), identity, object())
 
     def test_limit_can_change_in_either_direction_without_losing_items(self):
         expected = {kind: [row['id'] for scope in self.scopes for row in self.queues[kind][scope]]
@@ -76,16 +76,28 @@ class StartupInventoryPageSizeTests(unittest.TestCase):
                 self.assertTrue(page['complete'])
                 self.assertEqual(found, expected)
 
+    def test_a_cursor_keeps_its_scope_when_the_selection_changes(self):
+        expected = {kind: [row['id'] for scope in self.scopes for row in self.queues[kind][scope]]
+                    for kind in ('tasks', 'signoffs')}
+        expected['inbox'] = [row['id'] for row in self.inbox]
+        page = self.inventory().page(limit=5)
+        found = {kind: [row['id'] for row in page[kind]] for kind in expected}
+        # The next page is asked for from a selected project with another page size: the handle's own directory wins.
+        while page['next_cursor']:
+            page = self.inventory(project_id=A).page(page['next_cursor'], limit=25)
+            self.assertEqual((page['unavailable'], page['complete']), ([], page['next_cursor'] is None))
+            for kind in expected:
+                found[kind].extend(row['id'] for row in page[kind])
+        self.assertTrue(page['complete'])
+        self.assertEqual(found, expected)
+
     def test_handle_binding_expiry_and_legacy_cursor(self):
         first = self.inventory().page(limit=5)
         cursor = first['next_cursor']
-        other_scope = App({A})
-        other_scope.registry, other_scope.inbox = self.app.registry, self.app.inbox
-        for inventory in (self.inventory(identity=OTHER_AGENT), self.inventory(allowed=(A,), app=other_scope)):
-            with self.assertRaises(DomainError) as raised:
-                inventory.page(cursor, limit=25)
-            self.assertEqual((raised.exception.code, str(raised.exception)),
-                             ('validation_error', 'Inventory cursor does not match this agent or scope'))
+        with self.assertRaises(DomainError) as raised:
+            self.inventory(identity=OTHER_AGENT).page(cursor, limit=25)
+        self.assertEqual((raised.exception.code, str(raised.exception)),
+                         ('validation_error', 'Inventory cursor does not match this agent or scope'))
         with self.assertRaises(DomainError) as raised:
             self.inventory().page('i' + 'z' * 15, limit=25)
         self.assertEqual((raised.exception.code, str(raised.exception)),

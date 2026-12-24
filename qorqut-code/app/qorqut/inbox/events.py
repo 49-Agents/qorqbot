@@ -138,6 +138,10 @@ class HostEventRouting:
         actor = change['actor']
         installation = uow.repository('installation').get('service')
         if table == 'signoffs':
+            # Every canonical owner input reaches the current coordinator through this
+            # same inbox event, even when its card has no Focus/source subscription.
+            if change.get('submission_id') and installation and installation['management_coordinator_id']:
+                recipients.add(installation['management_coordinator_id'])
             links = uow.connection.execute("SELECT source_id,source_project_id FROM signoff_source_links WHERE signoff_id=? AND source_type='task'", (identity,)).fetchall()
             for link in links:
                 recipients.update(assigned(uow, link['source_project_id'], 'task', link['source_id']))

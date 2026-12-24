@@ -241,6 +241,14 @@ class ReplaceTests(WakeCase):
         self.assertEqual(self.desired(), "running")
         self.assertTrue(self.untouched())
 
+    def test_a_clear_can_replace_an_asleep_agent_without_a_conversation_to_close(self):
+        self.managed.host = None
+        result = self.opener.replace(self.profile(), None, self.compose, "clear:key-0000001")
+        self.assertEqual(result, CONVERSATION)
+        self.assertEqual(self.order, ["compose", "open"])
+        self.assertEqual(self.managed.open_options[-1]["new_conversation"], True)
+        self.assertEqual(self.managed.first[0][1], HANDOFF)
+
     def test_an_agent_that_is_off_is_refused_and_is_neither_closed_nor_turned_on(self):
         self.owner_row("stopped")
         self.managed.host = SimpleNamespace(record={"session_id": OLD})

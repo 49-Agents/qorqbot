@@ -25,6 +25,8 @@ from qorqut_system import platform, private_files
 
 # The files a managed skill may hold and the front matter it may have, for a package skill and an extension's skill alike.
 SKILL_FILE_SUFFIXES = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".png", ".jpg", ".jpeg", ".webp"})
+EXAMPLE_FILE_SUFFIXES = SKILL_FILE_SUFFIXES | {".html", ".css", ".js", ".mjs", ".ts", ".tsx", ".jsx",
+                                               ".py", ".svg", ".srt", ".woff2"}
 SKILL_FRONTMATTER_KEYS = frozenset({"name", "description", "read_for", "user-invocable", "disable-model-invocation"})
 
 
@@ -46,11 +48,16 @@ def skill_metadata_problem(metadata, name, path, *, also=()) -> str | None:
     return None
 
 
-def skill_file_problem(path, data) -> str | None:
+def _skill_file_suffixes(in_skill: str | PurePosixPath) -> frozenset[str]:
+    parts = PurePosixPath(in_skill).parts
+    return EXAMPLE_FILE_SUFFIXES if len(parts) > 1 and parts[0] == "examples" else SKILL_FILE_SUFFIXES
+
+
+def skill_file_problem(path, data, *, in_skill=None) -> str | None:
     """Why one file of a skill is refused for its kind or content, or None. Symbolic links and executable files are
     refused by whoever reads the files from disk."""
     suffix = PurePosixPath(path).suffix.lower()
-    if suffix not in SKILL_FILE_SUFFIXES:
+    if suffix not in _skill_file_suffixes(path if in_skill is None else in_skill):
         return f"Executable or unsupported skill file: {path}"
     if suffix in {".md", ".txt"} and b"!`" in data:
         return f"Executable skill substitutions are not supported: {path}"
@@ -263,10 +270,11 @@ def load_package(source: Path, manifest_path: str, kind: str, registry: Any) -> 
                 _error(f"Skill contains a symlink: {child.relative_to(root)}")
             if not child.is_file():
                 continue
-            if child.suffix.lower() not in SKILL_FILE_SUFFIXES or private_files.mode_of(child.stat(), mask=0o111):
+            in_skill = child.relative_to(subtree).as_posix()
+            if child.suffix.lower() not in _skill_file_suffixes(in_skill) or private_files.mode_of(child.stat(), mask=0o111):
                 _error(f"Executable or unsupported skill file: {child.relative_to(root)}")
             child_path = child.relative_to(root).as_posix()
-            problem = skill_file_problem(child_path, read(child_path))
+            problem = skill_file_problem(child_path, read(child_path), in_skill=in_skill)
             if problem:
                 _error(problem)
         selected = {key: value for key, value in files.items() if key.startswith(str(PurePosixPath(path).parent) + "/")}

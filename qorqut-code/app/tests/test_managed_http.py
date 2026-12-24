@@ -38,6 +38,8 @@ class FakeChat:
         self.calls = []
         self.reply = {}
         self.error = None
+        self.session_commands = SimpleNamespace(compact=lambda *args: self._call("compact", *args),
+                                                clear=lambda *args: self._call("clear", *args))
 
     def _call(self, name, *args, **options):
         self.calls.append((name, args, options))
@@ -198,6 +200,24 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(self.post("close", {"expected_binding": PIN, "mode": "now"}).status_code, 422)
         self.assertEqual(len(self.chat.calls), 2)
 
+    def test_compact_and_clear_routes_pass_only_the_contract_fields(self):
+        self.chat.reply["compact"] = {"compaction": {"id": "c1"}, "started": True, "waits_for_session": False}
+        self.chat.reply["clear"] = {"cleared": {"id": "c2", "closed": "old", "session": "fresh"}}
+        compact = self.post("compact", {"expected_binding": PIN, "note": "Keep this."})
+        clear = self.post("clear", {"idempotency_key": "clear-key-0001", "expected_binding": PIN})
+        self.assertEqual(compact.json()["data"], self.chat.reply["compact"])
+        self.assertEqual(clear.json()["data"], self.chat.reply["clear"])
+        self.assertEqual(self.chat.calls, [
+            ("compact", (OWNER, AGENT, PIN, "Keep this."), {}),
+            ("clear", (OWNER, AGENT, "clear-key-0001", PIN), {}),
+        ])
+        before = len(self.chat.calls)
+        for tail, body in (("compact", {"note": "x", "extra": 1}), ("clear", {"expected_binding": PIN}),
+                           ("clear", {"idempotency_key": "clear-key-0001", "extra": 1})):
+            response = self.post(tail, body)
+            self.assertEqual((response.status_code, response.json()["error"]["code"]), (422, "validation_error"), body)
+        self.assertEqual(len(self.chat.calls), before)
+
     def test_the_runtime_switch_route_is_gone(self):
         self.assertEqual(self.post("runtime", {"mode": "managed"}).status_code, 404)
         self.assertEqual(self.chat.calls, [])
@@ -205,6 +225,7 @@ class RouteTest(unittest.TestCase):
     def test_every_refusal_the_facade_can_give_keeps_its_code_and_a_retryable_one_says_so(self):
         refusals = {
             "session_closed": 422, "terminal_changed": 422, "binding_not_ready": 422, "managed_command": 422,
+            "session_command": 422, "compaction_off": 422, "compaction_running": 422, "not_managed": 422,
             "cli_unavailable": 422, "resume_failed": 422, "open_timeout": 422, "host_unverified": 422, "driver_unavailable": 422,
             "session_open": 422,
             "validation_error": 422, "not_found": 404, "forbidden": 403, "idempotency_conflict": 409, "operation_unavailable": 503}
@@ -219,7 +240,7 @@ class RouteTest(unittest.TestCase):
 
     def test_an_unknown_post_a_get_on_a_post_route_or_a_bad_agent_id_is_not_found(self):
         self.assertEqual(self.post("explode", {}).status_code, 404)
-        for tail in ("interrupt", "answer", "close", "messages"):
+        for tail in ("interrupt", "answer", "close", "messages", "compact", "clear"):
             self.assertEqual(self.client.get(f"{CHAT}/{tail}").status_code, 404, tail)
         self.assertEqual(self.post("close", {}, agent="not-a-uuid").status_code, 404)
         self.assertEqual(self.post("close", {}, agent=AGENT.upper()).status_code, 404)
@@ -239,8 +260,9 @@ class RouteTest(unittest.TestCase):
         claude_commands = {item["name"]: item["where"] for item in claude.json()["data"]["commands"]}
         codex_commands = {item["name"]: item["where"] for item in codex.json()["data"]["commands"]}
         self.assertEqual((claude_commands["/clear"], claude_commands["/model"], claude_commands["/compact"]),
-                         ("unavailable", "unavailable", "chat"))
-        self.assertEqual((codex_commands["/compact"], codex_commands["/model"], codex_commands["/new"]), ("chat", "chat", "unavailable"))
+                         ("qorqbot", "unavailable", "qorqbot"))
+        self.assertEqual((codex_commands["/compact"], codex_commands["/clear"], codex_commands["/model"], codex_commands["/new"]),
+                         ("qorqbot", "qorqbot", "chat", "unavailable"))
         self.assertEqual(self.names(), ["check_events", "check_events"])
 
     def test_the_catalog_is_owner_only_like_every_chat_read(self):

@@ -572,7 +572,7 @@ class ManagedBindingTests(unittest.TestCase):
     def test_a_menu_only_command_is_refused_for_a_managed_session_before_anything_is_recorded(self):
         self.db.adopt(self.client.pid, self.client.started)
         self.reconcile()
-        for index, text in enumerate(("/clear", "/model", "/resume", "/cost", " /STATUS now", "/help")):
+        for index, text in enumerate(("/model", "/resume", "/cost", " /STATUS now", "/help")):
             with self.subTest(text=text):
                 result = self.arbiter.submit(self.request(text, TYPE_CHAT, key=f"cmd-{index:04d}"))
                 self.assertEqual((result.state, result.reason, result.input_id), (RESULT_REJECTED, MANAGED_COMMAND, None))
@@ -583,7 +583,7 @@ class ManagedBindingTests(unittest.TestCase):
     def test_everything_else_is_admitted_and_only_owner_chat_is_refused(self):
         self.db.adopt(self.client.pid, self.client.started)
         self.reconcile()
-        for index, text in enumerate(("/compact", "/model sonnet", "/tmp/foo", "/init", "hello")):
+        for index, text in enumerate(("/compact", "/clear", "/model sonnet", "/tmp/foo", "/init", "hello")):
             result = self.arbiter.submit(self.request(text, TYPE_CHAT, key=f"ok-{index:04d}"))
             self.assertEqual((result.state, result.created), (STATE_WAITING, True), text)
         for input_type in (TYPE_TELEGRAM, TYPE_BROADCAST):

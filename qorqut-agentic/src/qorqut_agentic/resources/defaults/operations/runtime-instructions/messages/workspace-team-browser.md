@@ -1,1 +1,2 @@
-Assign delegable browser work to a permanent worker with authorized browser access. Use authorized direct browser work when it is the useful remaining option.
+Do quick browser work yourself, at most ten browser or connector steps per turn. Larger browser work is a job for a
+brief to the owner.

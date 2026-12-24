@@ -241,3 +241,11 @@
 @keyframes agent-nav-reveal { from { opacity:0; } to { opacity:1; } }
 @keyframes agent-nav-slide { from { transform:translateX(-8px); } to { transform:none; } }
 @keyframes agent-report-enter { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+/* Strip chips: launchers, queue chips and Signoff chips are one size, 15% larger than before (44px box, 19px icon), with square corners. */
+.agent-workspace-app .agfocus .attention-queue .attention-chip,
+.agent-workspace-app .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip,
+.agent-workspace-app .agfocus .focus-signoff-queue .focus-signoff-chip { flex:0 0 50px; width:50px; height:50px; min-height:50px; padding:0; border-radius:4px; zoom:.9; justify-content:center; }
+.agent-workspace-app .agfocus .attention-queue .attention-chip svg,
+.agent-workspace-app .agfocus .attention-queue .agfocus-surfaces .agfocus-surface-chip svg,
+.agent-workspace-app .agfocus .focus-signoff-queue .focus-signoff-chip .attention-signoff,
+.agent-workspace-app .agfocus .focus-signoff-queue .focus-signoff-chip svg { width:22px; height:22px; }

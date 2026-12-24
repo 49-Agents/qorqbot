@@ -532,10 +532,11 @@ def _skill_file_findings(plugin: Path, folder: Path) -> list[str]:
     found = []
     for path in _files(folder):
         name = path.relative_to(plugin).as_posix()
+        in_skill = path.relative_to(folder).as_posix()
         if private_files.mode_of(path.stat(), mask=0o111):
             found.append(f"The skill file {name} is executable.")
         try:
-            problem = skill_file_problem(name, artifact_file(root, name))
+            problem = skill_file_problem(name, artifact_file(root, name), in_skill=in_skill)
         except DomainError as exc:
             problem = exc.message
         if problem:
@@ -582,8 +583,8 @@ def _skill_findings(plugin: Path, ext_id: str, shipped: frozenset[str], core_too
 
 
 def _read_for_findings(folder: str, meta: Mapping, core_tools: frozenset[str]) -> list[str]:
-    """The ``read_for`` tokens that would also gate a tool of Qorqbot's own catalog. The gate covers every tool a listed
-    skill's token matches, Qorqbot's own included, so a token that covers one is a finding (contract section 7)."""
+    """The ``read_for`` tokens that would also gate a tool of Qorqbot's own catalog. The gate covers matching tools,
+    including Qorqbot's own, except exempt lookups, so a token that covers one is a finding (contract section 7)."""
     found = []
     for token in skill_gate_tools(meta.get("read_for")):
         covered = sorted(name for name in core_tools if skill_gate_covers(token, name))

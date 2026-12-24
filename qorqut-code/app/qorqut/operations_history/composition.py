@@ -19,7 +19,7 @@ from .catalog import catalog
 # hint, and the service commits bookkeeping every second, so this is in practice how often a snapshot runs. A snapshot
 # reads every exported row; one a minute was a steady share of the service's processor time for a history whose
 # intermediate edits are allowed to coalesce.
-SNAPSHOT_SECONDS = 300.0
+SNAPSHOT_SECONDS = 1800.0  # half an hour: on a large store one pass can hold the database for many seconds
 
 
 # These are projections or independently protected sources, not authored

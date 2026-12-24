@@ -42,21 +42,28 @@ class SignoffNotifications:
             projects.append({'id': None, 'name': 'Global', 'slug': None})
         return context, projects
 
+    def _pending_rows(self, context, projects, uow, *, lean=False, include_managed=False):
+        """Yield visible pending rows in project order. Only the projection differs for the lean queue."""
+        columns = ("""s.id,s.proposal_revision,s.payload_hash,s.category,s.review_project_id,s.created_at,
+                json_extract(s.preview_json,'$.title') AS title,json_extract(s.preview_json,'$.input.kind') AS input_kind"""
+                   if lean else 's.*')
+        for project in projects:
+            scoped = replace(context, project_id=project['id'], review_project_id=project['id'])
+            clause, params = self.service._visibility(scoped, uow)
+            if not include_managed and self.service.ports.management is not ABSENT:
+                clause += ' AND NOT ('+self.service.ports.management.managed_input_sql+')'
+            found = uow.connection.execute(f'''SELECT {columns} FROM signoffs s WHERE {clause} AND s.review_project_id IS ?
+                AND s.state='pending' AND s.superseded_by_id IS NULL ORDER BY s.created_at,s.id''', [*params, project['id']])
+            for row in found:
+                yield project, row
+
     def _rows(self, context, uow, *, include_managed=False):
         context, projects = self._scopes(context, uow)
         rows = []
-        for project in projects:
-            scoped = replace(context, project_id=project['id'], review_project_id=project['id'])
-            clause, params = self.service._visibility(scoped,uow)
-            if not include_managed and self.service.ports.management is not ABSENT:
-                clause += ' AND NOT ('+self.service.ports.management.managed_input_sql+')'
-            found = uow.connection.execute(f'''SELECT s.* FROM signoffs s WHERE {clause}
-                AND s.review_project_id IS ?
-                AND s.state='pending' AND s.superseded_by_id IS NULL ORDER BY s.created_at,s.id''', [*params, project['id']])
-            for raw in found:
-                row = self.service._dto(decode_row(raw), uow, detail=False)
-                row.update(project_slug=project['slug'], project_name=project['name'])
-                rows.append(row)
+        for project, raw in self._pending_rows(context, projects, uow, include_managed=include_managed):
+            row = self.service._dto(decode_row(raw), uow, detail=False)
+            row.update(project_slug=project['slug'], project_name=project['name'])
+            rows.append(row)
         return context, projects, rows
 
     def shows_live_tab(self, context, signoff_id, uow):
@@ -76,18 +83,8 @@ class SignoffNotifications:
         port, the same exclusion of questions held for management, in the same order. A row is not built beyond that: listing
         it reads no notes, attention flags, report Tasks, jobs or names. ``input_kind`` is None for a request with no input."""
         context, projects = self._scopes(context, uow)
-        rows = []
-        for project in projects:
-            scoped = replace(context, project_id=project['id'], review_project_id=project['id'])
-            clause, params = self.service._visibility(scoped, uow)
-            if self.service.ports.management is not ABSENT:
-                clause += ' AND NOT ('+self.service.ports.management.managed_input_sql+')'
-            found = uow.connection.execute(f'''SELECT s.id,s.proposal_revision,s.payload_hash,s.category,s.review_project_id,s.created_at,
-                json_extract(s.preview_json,'$.title') AS title,json_extract(s.preview_json,'$.input.kind') AS input_kind
-                FROM signoffs s WHERE {clause} AND s.review_project_id IS ?
-                AND s.state='pending' AND s.superseded_by_id IS NULL ORDER BY s.created_at,s.id''', [*params, project['id']])
-            rows.extend({**dict(row), 'project_slug': project['slug']} for row in found)
-        return rows
+        return [{**dict(row), 'project_slug': project['slug']}
+                for project, row in self._pending_rows(context, projects, uow, lean=True)]
 
     def overview(self, context, *, all_items=False):
         with self.database.read() as uow:

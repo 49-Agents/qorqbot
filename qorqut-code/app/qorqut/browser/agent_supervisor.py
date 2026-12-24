@@ -28,6 +28,7 @@ import time
 import uuid
 from urllib.request import ProxyHandler, build_opener
 
+from qorqut.bootstrap.agent_browser import SCREEN_HEIGHT, SCREEN_WIDTH
 from qorqut.bootstrap.client import path_has_symlink, write_json_private
 from qorqut_system import locks as _locks
 from qorqut_system import platform as _platform
@@ -77,12 +78,16 @@ def chrome_command(meta: dict, user_agent: str | None = None) -> list[str]:
     tab; ``idle_tabs`` unloads what nobody uses.
     Overlay scrollbars: the page's own scrollbar is part of the picture the owner watches in the live view, and the
     default one is a wide bar with arrows; the overlay kind is a thin thumb that fades out while the page is not scrolling.
+    The screen: a headless Chrome reports 800x600 unless told otherwise, and a site's bot check refuses a window larger
+    than the screen. So it reports a 1920x1080 screen, which the window Chrome sizes by itself fits, and
+    ``agent_browser.resize`` keeps a later resize inside it.
 
     ``user_agent`` is ``normal_user_agent``'s answer for this Chrome. Without one the browser names itself
     ``HeadlessChrome``, as it does when left alone."""
     managed = meta["managed"]
     return [managed["chrome"], "--headless=new", *profile_flags(managed),
             "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={managed['port']}",
+            f"--screen-info={{0,0 {SCREEN_WIDTH}x{SCREEN_HEIGHT}}}",
             "--disable-background-networking", "--disable-3d-apis", "--enable-features=OverlayScrollbar",
             *([f"--user-agent={user_agent}"] if user_agent else []), "about:blank"]
 

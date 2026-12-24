@@ -106,7 +106,8 @@ class ManagedEndToEnd(base.EndToEndCase):
     def test_a_menu_command_a_bad_key_and_a_closing_exit_start_nothing(self):
         stack = self.stack()
         chat, agent = stack.chat, stack.agent
-        for text, key, code in (("/clear", "key-menu-00001", "managed_command"), ("/model", "key-menu-00002", "managed_command"),
+        for text, key, code in (("/clear", "key-menu-00001", "session_command"), ("/compact", "key-menu-00003", "session_command"),
+                                ("/model", "key-menu-00002", "managed_command"),
                                 ("/exit", "key-exit-00001", "session_closed"), ("hello", "short", "validation_error"),
                                 ("   ", "key-blank-0001", "validation_error")):
             with self.subTest(text=text):

@@ -22,7 +22,7 @@ from qorqut.private_files import (fsync_directory, read_private_file, require_pr
 from qorqut_system import private_files
 from .inventory import inventory_sources
 from .plans import apply_import_plan, build_import_plan, _validate_manifest
-from .support import canonical, digest, relative
+from .support import ImportFailure, canonical, digest, relative
 from .view import HostAgenticView
 
 RECORD = "agentic-layer.json"
@@ -50,8 +50,9 @@ RETIRED = frozenset({"content", "paper"})
 IDENTITY = {"name": "Qorqut", "email": "qorqut@localhost"}
 
 
-def _failure(message):
-    return DomainError("agentic_installation_invalid", message + "; an existing installation requires an explicit offline upgrade")
+def _failure(message, *, details=None):
+    return DomainError("agentic_installation_invalid",
+                       message + "; an existing installation requires an explicit offline upgrade", details=details)
 
 
 # The packaged native packages the host itself seeds into the module tree. Their files are authored content the
@@ -127,15 +128,28 @@ def prepare_installation(export_root, selected_extensions, *, _historical=False)
             raise _failure("Missing qorqut-agentic source component")
         roots = {key: str(Path(export_root) / components[name]["destination"] / ("src/qorqut_agentic/resources/defaults" if key == "roles" else ""))
                  for key, name in SOURCES.items() if name in components}
+        # Only retired selections require separate export components. Resolve modern connectors below,
+        # since an export folder or an installed wheel can legitimately satisfy those selections.
+        missing = sorted({SOURCES[source] for owner in retired for source in OPTIONAL[owner]["sources"]
+                          if source not in roots})
+        if missing:
+            raise _failure(f"The export lacks selected extension sources: {missing!r}",
+                           details={"missing_components": missing, "selected_extensions": selected})
         installed = []
         for connector in ("telegram", "whatsapp", "fastmail"):
-            if connector in selected:
-                if connector not in roots and connector in {"telegram", "whatsapp", "fastmail"} and "qorqut-code" in components:
-                    roots[connector] = str(connector_root(Path(export_root) / components["qorqut-code"]["destination"], connector))
-                if connector not in roots or not Path(roots[connector]).is_dir():
-                    from .installed_sources import installed_source
+            if connector not in selected:
+                continue
+            if connector not in roots and "qorqut-code" in components:
+                roots[connector] = str(connector_root(Path(export_root) / components["qorqut-code"]["destination"], connector))
+            if connector not in roots or not Path(roots[connector]).is_dir():
+                from .installed_sources import installed_source
+                try:
                     roots[connector] = installed_source(connector)["root"]
-                    installed.append(connector)
+                except ImportFailure as exc:
+                    name = "qorqut-" + connector
+                    raise _failure(f"No usable source for selected connector {connector}: {exc}",
+                                   details={"missing_components": [name], "selected_extensions": selected}) from exc
+                installed.append(connector)
         inventory = inventory_sources(roots, sorted(CORE | (set(selected) & OPTIONAL.keys())), export_root=export_root, installed_sources=installed)
         if inventory["coverage"]["complete"] is not True:
             raise _failure("Incomplete agentic source inventory: " + json.dumps(inventory["diagnostics"]))

@@ -28,8 +28,9 @@ session started with the client's automatic compaction switched off (``replaces_
 runtime asks at each start). The conversation of any agent with a running session is compacted, and only when its client
 reports what the context holds (``usage`` in the host's status).
 
-It runs for both clients the managed runtime drives (``managed_runtime.clients.compacted_here``). Claude Code's own compaction
-is switched off by a variable. Codex has no such switch: its context window setting is raised above any model's maximum
+Context-size compaction runs for both clients the managed runtime drives (``managed_runtime.clients.compacted_here``); an owner
+request resumes the same flow without needing a usage reading. Claude Code's own compaction is switched off by a variable. Codex
+has no such switch: its context window setting is raised above any model's maximum
 (``clients.CODEX_OWN_COMPACTION``), so its own compaction point is out of reach and only ``limit`` fires; on a model whose window
 cannot be raised Codex still compacts by itself, and that is only recorded (a warning line here, ``_client_compacted``). The last
 messages are read from the client's own file: a Claude Code transcript (``_events``) or a Codex rollout (``_codex_events``).
@@ -44,6 +45,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from qorqut_operations.contracts import DomainError
 
@@ -66,6 +68,7 @@ FULL_PERCENT = 70
 LEFT_TOKENS = 45_000
 WRAP_AHEAD_TOKENS = 50_000
 REASON = "context"
+REASONS = ("context", "owner")
 CHECK_SECONDS = 5.0            # how often the host is read while nothing is going on
 MAX_ASKS = 2                   # the request, and once more in a turn of its own when the first turn ended without a filing
 ASK_SECONDS = 15 * 60.0        # a request that is neither filed nor finished after this long is given up on
@@ -74,6 +77,7 @@ CLOSE_SECONDS = 45.0
 OPENING_RECEIPT_SECONDS = 75.0
 OPEN_TRIES = 3
 RETRY_SECONDS = 30.0
+ABANDON_SECONDS = 30 * 60.0
 REQUEST_TAG, OPENING_TAG = "qorqut-handoff-request", "qorqut-handoff"
 NOTICE_TAG = "qorqut-handoff-notice"
 AGAIN = ("Your turn ended and no handoff was filed. File it now with compaction_handoff_file, before anything else: this "
@@ -393,7 +397,7 @@ class CompactionController:
             self._checked = now
             with labelled(self.database, 'native_chat.compaction.step'), self.database.read() as uow:
                 staged_agents = uow.connection.execute(
-                    f"SELECT DISTINCT agent_id FROM {TABLE} WHERE reason=? AND opened_at IS NULL", (REASON,)).fetchall()
+                    f"SELECT DISTINCT agent_id FROM {TABLE} WHERE reason IN (?,?) AND opened_at IS NULL", REASONS).fetchall()
             running = self._running() if self.enabled else []
             agents += [agent_id for agent_id in dict.fromkeys(
                 running + [row[0] for row in staged_agents]) if agent_id not in self._flows]
@@ -422,6 +426,8 @@ class CompactionController:
         if status is not None:
             self._client_compacted(agent_id, status)
         if flow is None:
+            if self._abandon_owner(agent_id):
+                return
             if self._resume_opening(agent_id, status):
                 return
             if status is not None and self.enabled:
@@ -435,7 +441,7 @@ class CompactionController:
         """Pick up a durable staged opening after the service or a successor process stopped."""
         with labelled(self.database, 'native_chat.compaction.resume_opening'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
-            profile = self._profile(agent_id, uow) if waiting and waiting["reason"] == REASON else None
+            profile = self._profile(agent_id, uow) if waiting and waiting["reason"] in REASONS else None
         if profile is None:
             return False
         marker = compaction_opening.staged(agent_workspace_of(self.runtime.paths, agent_id), waiting["id"])
@@ -444,8 +450,12 @@ class CompactionController:
         if marker.get("paused") and not marker.get("published"):
             received = marker.get("received")
             if not received or not status or status["session_id"] != received or not _opening_seen(status, marker["text"]):
+                if waiting["reason"] == "owner" and self._owner_expired(waiting):
+                    return False
                 return True
+        request = waiting["request_json"] or {}
         flow = {"agent_id": agent_id, "session": marker["closed"], "stage": "replacing", "row": waiting["id"],
+                "reason": waiting["reason"], "note": request.get("note"),
                 "profile": profile, "opening_text": marker["text"], "unanswered": marker["unanswered"],
                 "tries": 1, "outcome": None, "started": self._clock(), "queued_at": self._clock()}
         self._flows[agent_id] = flow
@@ -456,6 +466,40 @@ class CompactionController:
             self._spawn(self._replacing, flow)
         return True
 
+    def _owner_expired(self, row) -> bool:
+        """An owner ask with no filing cannot hold the composer open indefinitely."""
+        if row is None or row["reason"] != "owner" or (row["filed_at"] and row["filed_at"] >= row["requested_at"]):
+            return False
+        try:
+            requested = datetime.fromisoformat(row["requested_at"].replace("Z", "+00:00"))
+            if requested.tzinfo is None:
+                requested = requested.replace(tzinfo=timezone.utc)
+            now = self.handoff.clock()
+            if now.tzinfo is None:
+                now = now.replace(tzinfo=timezone.utc)
+            return (now.astimezone(timezone.utc) - requested.astimezone(timezone.utc)).total_seconds() > ABANDON_SECONDS
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    def _abandon_owner(self, agent_id) -> bool:
+        """Close an old, unfiled owner row without a conversation link once no in-memory flow owns it."""
+        with labelled(self.database, 'native_chat.compaction.abandon'), self.database.read() as uow:
+            waiting, _ = self.handoff.rows(uow, agent_id)
+        if not self._owner_expired(waiting):
+            return False
+        abandoned = False
+        with self._write() as uow:
+            self.runtime.application.ensure_writes_open(uow)
+            current, _ = self.handoff.rows(uow, agent_id)
+            if current is not None and current["id"] == waiting["id"] and self._owner_expired(current):
+                self.handoff.opened(uow, current["id"], (), closed=None, session=None)
+                store.bump(uow.connection, agent_id)
+                abandoned = True
+        if abandoned:
+            compaction_opening.abandon(agent_workspace_of(self.runtime.paths, agent_id), waiting["id"])
+            LOG.warning("Owner-requested compaction of %s was abandoned after 30 minutes without a handoff", agent_id)
+        return abandoned
+
     def _watch(self, agent_id, host, status) -> None:
         """No flow: continue the one this conversation's row holds, or start one when the context has reached the limit."""
         if status.get("state") != "ready" or status.get("phase") in ("starting", "closing"):
@@ -465,11 +509,23 @@ class CompactionController:
         with labelled(self.database, 'native_chat.compaction.watch'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, agent_id)
         request = (waiting["request_json"] or {}) if waiting else {}
-        flow = {"agent_id": agent_id, "session": status["session_id"], "stage": "asked", "row": None, "asks": 1, "text": None,
-                "sent": False, "asked_at": self._clock(), "stopping": None, "interrupted": False, "filed": False}
-        if waiting is not None and waiting["reason"] == REASON and request.get("session_id") == flow["session"]:
+        flow = {"agent_id": agent_id, "session": status["session_id"], "stage": "asked", "row": None, "reason": REASON,
+                "note": None, "asks": 1, "text": None, "sent": False, "asked_at": self._clock(), "stopping": None,
+                "interrupted": False, "filed": False}
+        if waiting is not None and waiting["reason"] == "owner" and request.get("session_id") != flow["session"]:
+            with self._write() as uow:
+                self.runtime.application.ensure_writes_open(uow)
+                current = uow.repository(TABLE).get(waiting["id"])
+                if current is not None and not current["opened_at"] and current["reason"] == "owner":
+                    request = {**(current["request_json"] or {}), "session_id": flow["session"]}
+                    uow.repository(TABLE).update(current["id"], {"request_json": request})
+                    waiting = uow.repository(TABLE).get(current["id"])
+                else:
+                    waiting = None
+        if waiting is not None and waiting["reason"] in REASONS and request.get("session_id") == flow["session"]:
             asks = request.get("asks")
-            flow.update(row=waiting["id"], asks=asks if isinstance(asks, int) and 1 <= asks <= MAX_ASKS else 1)
+            flow.update(row=waiting["id"], reason=waiting["reason"], note=request.get("note"),
+                        asks=asks if isinstance(asks, int) and 1 <= asks <= MAX_ASKS else 1)
             self._flows[agent_id] = flow
             return
         usage = status.get("usage") if isinstance(status.get("usage"), dict) else {}
@@ -558,9 +614,12 @@ class CompactionController:
         take now is sent again on the next pass with the same id, so it is taken once."""
         if flow["text"] is None:
             context = {**flow.get("usage", {}), "session_id": flow["session"], "asks": flow["asks"]}
+            if flow.get("note") is not None:
+                context["note"] = flow["note"]
             with self._write() as uow:
                 self.runtime.application.ensure_writes_open(uow)
-                flow["row"], request = self.handoff.ask(self._context(flow["agent_id"], uow), uow, reason=REASON, context=context)
+                flow["row"], request = self.handoff.ask(self._context(flow["agent_id"], uow), uow,
+                                                        reason=flow.get("reason", REASON), context=context)
             flow["text"] = wrapped(REQUEST_TAG, (AGAIN if flow["asks"] > 1 else "") + request)
         try:
             reply = host.client.send(flow["text"], self._message_uuid(flow["row"], flow["asks"]), True)
@@ -590,7 +649,7 @@ class CompactionController:
         with labelled(self.database, 'native_chat.compaction.replace'), self.database.read() as uow:
             waiting, _ = self.handoff.rows(uow, flow["agent_id"])
             profile = self._profile(flow["agent_id"], uow)
-        if waiting is None or waiting["id"] != flow["row"] or profile is None:
+        if waiting is None or waiting["id"] != flow["row"] or waiting["reason"] not in REASONS or profile is None:
             self._flows.pop(flow["agent_id"], None)
             return
         flow.update(stage="replacing", transcript=status.get("transcript_path"), client=status.get("client") or table.CLAUDE,

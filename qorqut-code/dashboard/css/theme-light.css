@@ -67,5 +67,6 @@
 :root[data-theme="light"] .agent-workspace-app .agfocus .attention-chip { background: rgba(0,0,0,.05); color: var(--fg-2); }
 :root[data-theme="light"] .jrheat { background: var(--wash); }
 :root[data-theme="light"] .ntrow:hover { background: rgba(0,0,0,.035); }
+:root[data-theme="light"] .agfocus .focus-queue-list .focus-queue-row:hover { background: rgba(0,0,0,.035); }
 :root[data-theme="light"] .ntrow.on { background: rgba(0,0,0,.06); }
 :root[data-theme="light"] .focus-queue-dot { background: var(--fg); box-shadow: none; }

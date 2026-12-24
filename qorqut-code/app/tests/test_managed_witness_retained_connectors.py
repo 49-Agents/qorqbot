@@ -23,7 +23,10 @@ from unittest import mock
 
 from qorqut import source_snapshot as snapshot
 from qorqut.agentic import managed_witness, upgrade
-from qorqut.agentic.installation import _active_inventory, connector_root, prepare_installation
+from qorqut.agentic.installation import _active_inventory, connector_root, initialize_installation, prepare_installation
+from qorqut.bootstrap.initialize import COMPONENT_SOURCES
+from qorqut.instance_paths import InstancePaths
+from qorqut_operations.contracts import DomainError
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 SKILLS = ("content-creation", "content-foundations", "content-gallery", "content-demand-thinking", "pull-framework",
@@ -142,6 +145,35 @@ class Retained(unittest.TestCase):
         witnesses = managed_witness.capture(str(export), json.loads(manifest_raw), prepared["inventory"], seeds)
         managed_witness.validate(str(export), manifest_raw, prepared["inventory"], seeds, witnesses, selected)
         return prepared["inventory"]
+
+    def test_the_three_connector_selection_preserves_a_role_error_and_prepares_when_fixed(self):
+        selected = ["fastmail", "telegram", "whatsapp"]
+        good = self.export("all-connectors", telegram="code")
+        prepared = prepare_installation(good, selected)
+        manifest, _ = snapshot.validate_export(good)
+        names = {item["name"]: item["destination"] for item in manifest["components"]}
+        components = {name: (good / names[component] / subdir).resolve()
+                      for name, (component, subdir) in COMPONENT_SOURCES.items()}
+        instance = self.root / "all-connectors-instance"
+        instance.mkdir(mode=0o700)
+        paths = InstancePaths(instance, components)
+        initialize_installation(paths, prepared)
+
+        broken = self.export("all-connectors-bad-role", telegram="code")
+        catalog = broken / names["qorqut-agentic"] / ("src/qorqut_agentic/resources/defaults/"
+                                                      "operations/imported-role-skills/agentic.yaml")
+        text = catalog.read_text(encoding="utf-8")
+        bad_text = text.replace("- id: asset-9bd7eb5e776294ec8873", "- id: owner-brief")
+        self.assertNotEqual(bad_text, text)
+        catalog.write_text(bad_text, encoding="utf-8")
+        sign(broken)
+        with self.assertRaisesRegex(DomainError, "Bundle entries disagree with native bindings"):
+            upgrade.prepare_upgrade(paths, broken)
+
+        plan = upgrade.public_plan(upgrade.prepare_upgrade(paths, good))
+        self.assertTrue(plan["complete"], plan["conflicts"])
+        self.assertEqual(plan["selected_extensions"], selected)
+        self.assertFalse(plan["conflicts"])
 
     def test_a_telegram_selection_read_from_its_source_folder(self):
         inventory = self.retain(self.export("telegram", telegram="folder"), ["telegram"])

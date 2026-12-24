@@ -137,6 +137,11 @@ class OperationDescriptor:
     # resolution, authorization and idempotency hashing, so the call is the one with full references in every respect.
     # It changes nothing else and never refuses. Never consulted for a prepared plan.
     complete_references: Callable | None = None
+    # Optional: ``(arguments, field_errors) -> str | None``. The operation's own one-line explanation of a schema
+    # rejection it can state more plainly than "Operation arguments are invalid", naming the field to fix by its
+    # argument path (the generic path keeps the field in ``field_errors`` and loses it in the message). ``None`` keeps
+    # the generic message, and so does a refusal the explanation does not recognise.
+    describe_refusal: Callable | None = None
     # Optional current-authority check run before a saved idempotency receipt is returned: (context, arguments, result, uow).
     # It may only refuse; a replay never reapplies the mutation. Absent for operations whose receipts carry no private data.
     replay_validator: Callable | None = None
@@ -277,7 +282,9 @@ class OperationDescriptor:
             # Required/extra-field errors share the same object path. A dict
             # comprehension silently kept only the final missing field.
             fields = {path: '; '.join(messages) for path, messages in fields.items()}
-            raise DomainError("validation_error", "Operation arguments are invalid", field_errors={
+            # The operation may say its own refusal in one line, naming the field to fix (``describe_refusal``).
+            refusal = self.describe_refusal(arguments, fields) if self.describe_refusal is not None else None
+            raise DomainError("validation_error", refusal or "Operation arguments are invalid", field_errors={
                 path: message[:297] + '...' if len(message) > 300 else message for path, message in fields.items()})
         return arguments
 

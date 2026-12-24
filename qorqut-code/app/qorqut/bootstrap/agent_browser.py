@@ -9,7 +9,7 @@ VERSION = "0.38.1"
 
 # What each wrapper command becomes in the pinned tool. The commands with rules of their own are in `translate`.
 ALIASES = {
-    "go-back": ["back"], "go-forward": ["forward"], "resize": ["set", "viewport"],
+    "go-back": ["back"], "go-forward": ["forward"],
     "dialog-accept": ["dialog", "accept"], "dialog-dismiss": ["dialog", "dismiss"],
 }
 DIRECT = {"click", "dblclick", "fill", "hover", "select", "check", "uncheck", "drag", "press",
@@ -29,7 +29,7 @@ OPTIONS = {
     "find": {"--name": True, "--exact": False},
     "scroll": {"--selector": True},
     "wait": {"--text": True, "--url": True, "--load": True, "--fn": True},
-    "read": {"--budget": True, "--filter": True, "--outline": False},
+    "read": {"--budget": True, "--filter": True, "--outline": False, "--all": False},
 }
 
 LOCATORS = ("role", "text", "label", "placeholder", "alt", "title", "testid", "first", "last", "nth")
@@ -47,6 +47,63 @@ GET_USAGE = {"url": ("", 0), "title": ("", 0), "text": ("<selector>", 1), "value
 
 READ_BUDGET_DEFAULT, READ_BUDGET_MIN, READ_BUDGET_MAX = 4000, 1000, 24000
 _READ_NOTE_ROOM = 200
+
+# The screen a managed headless Chrome reports, and the room its own window frame takes at the top of it. Sites refuse a
+# window larger than the screen, so the browser starts with this screen and a resize keeps the window inside it.
+SCREEN_WIDTH, SCREEN_HEIGHT = 1920, 1080
+WINDOW_FRAME = 120       # Chrome 153 puts 87 pixels of frame above its page; this leaves room for more.
+
+# What read shows by default: the page text a person can see. A hidden element takes its text with it, whether the page
+# hides it with display, visibility, the hidden attribute, a closed details, or a box of no size. The text comes back as
+# blocks (a heading has `h`, a list item `l`) so filter and outline can work on it in `reply`.
+VISIBLE_TEXT = """(() => {
+  const blocks = [];
+  const blockTags = new Set('ADDRESS ARTICLE ASIDE BLOCKQUOTE DD DETAILS DIALOG DIV DL DT FIELDSET FIGCAPTION FIGURE FOOTER FORM H1 H2 H3 H4 H5 H6 HEADER HGROUP HR LI MAIN NAV OL P PRE SECTION SUMMARY TABLE TBODY TD TFOOT TH THEAD TR UL'.split(' '));
+  const skipTags = new Set('SCRIPT STYLE NOSCRIPT TEMPLATE'.split(' '));
+  let current = '';
+  const flush = () => {
+    const text = current.replace(/\\s+/g, ' ').trim();
+    if (text) blocks.push({t: text});
+    current = '';
+  };
+  const inClosedDetails = (el) => {
+    for (let node = el; node && node.parentElement; node = node.parentElement) {
+      const parent = node.parentElement;
+      if (parent.tagName === 'DETAILS' && !parent.hasAttribute('open') && node.tagName !== 'SUMMARY') return true;
+    }
+    return false;
+  };
+  const shown = (el) => {
+    if (skipTags.has(el.tagName) || el.hasAttribute('hidden') || inClosedDetails(el)) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    if (style.display === 'contents' || el.tagName === 'BR') return true;
+    if (!el.getClientRects().length) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0;
+  };
+  const walk = (node) => {
+    if (node.nodeType === 3) { current += node.nodeValue; return; }
+    if (node.nodeType !== 1) return;
+    if (!shown(node)) return;
+    if (node.tagName === 'BR') { current += ' '; return; }
+    const heading = /^H([1-6])$/.exec(node.tagName);
+    const isBlock = blockTags.has(node.tagName);
+    if (heading || isBlock) flush();
+    for (const child of node.childNodes) walk(child);
+    const text = current.replace(/\\s+/g, ' ').trim();
+    if (heading) {
+      if (text) blocks.push({h: Number(heading[1]), t: text});
+      current = '';
+    } else if (node.tagName === 'LI') {
+      if (text) blocks.push({l: 1, t: text});
+      current = '';
+    } else if (isBlock) flush();
+  };
+  if (document.body) walk(document.body);
+  flush();
+  return {blocks};
+})()"""
 
 # Commands of the underlying tool that stay closed. The sentence is what the agent is told.
 _LIFECYCLE = ("is closed on purpose: Chrome is started, stopped and connected by its owner, not by agent commands. "
@@ -299,18 +356,52 @@ def _scroll(values):
     return ["scroll", *positional, *(["--selector", _ref(found["--selector"])] if "--selector" in found else [])]
 
 
-def _read_options(values):
-    """The options the tool is given for read, and the budget in characters."""
+def _resize_size(values):
+    """The width, the height and any scale after them that resize asks for."""
+    positional, _, _ = _options("resize", values, {})
+    if len(positional) not in (2, 3) or not all(_WHOLE_NUMBER.fullmatch(value) for value in positional[:2]):
+        raise ValueError("resize takes <width> <height> and an optional scale, in whole pixels, for example "
+                         "resize 1440 900.")
+    return int(positional[0]), int(positional[1]), positional[2:]
+
+
+def _resize(values):
+    """The tool's arguments for resize, kept so the window does not grow past the screen the browser reports.
+
+    Chrome puts its own window frame above the page, so the page cannot take the whole screen height; ``WINDOW_FRAME``
+    leaves room for it. A site's bot check refuses a window larger than the screen."""
+    width, height, scale = _resize_size(values)
+    return ["set", "viewport", str(min(width, SCREEN_WIDTH)), str(min(height, SCREEN_HEIGHT - WINDOW_FRAME)), *scale]
+
+
+def _resize_note(values):
+    """One short line for the reply when resize asked for a window the screen has no room for."""
+    width, height, _ = _resize_size(values)
+    fitted = (min(width, SCREEN_WIDTH), min(height, SCREEN_HEIGHT - WINDOW_FRAME))
+    if fitted == (width, height):
+        return ""
+    return (f"Window {fitted[0]}x{fitted[1]} (asked {width}x{height}): kept inside the "
+            f"{SCREEN_WIDTH}x{SCREEN_HEIGHT} screen.")
+
+
+def _read_request(values):
+    """What read was asked for (its options) and the budget in characters."""
     positional, found, _ = _options("read", values, OPTIONS["read"])
     if positional:
         raise ValueError("read takes no address: it reads the page the tab already shows. Send goto <url> first, then "
                          "read; a read by address would be fetched outside the browser's own session. Options: "
-                         "--filter <text> (one argument), --outline, --budget=<characters>.")
+                         "--filter <text> (one argument), --outline, --all, --budget=<characters>.")
     budget = READ_BUDGET_DEFAULT
     if "--budget" in found:
         budget = int(found["--budget"]) if re.fullmatch(r"[0-9]{1,9}", found["--budget"]) else 0
         if not READ_BUDGET_MIN <= budget <= READ_BUDGET_MAX:
             raise ValueError(f"read --budget takes a number of characters from {READ_BUDGET_MIN} to {READ_BUDGET_MAX}.")
+    return found, budget
+
+
+def _read_options(values):
+    """The options the tool is given for read, and the budget in characters."""
+    found, budget = _read_request(values)
     options = [*(["--filter", found["--filter"]] if "--filter" in found else []),
                *(["--outline"] if "--outline" in found else [])]
     return options, budget
@@ -334,6 +425,8 @@ def translate(args, endpoint=""):
         if len(positional) < 2:
             raise ValueError("upload takes the file field and then the path of each file: upload <ref> <absolute-path>.")
         translated = ["upload", *positional]
+    elif action == "resize":
+        translated = _resize(values)
     elif action in ALIASES or action in DIRECT:
         # Only observation/screenshot options are accepted; lifecycle/config flags
         # are never accepted from model input, even following positional arguments.
@@ -428,20 +521,31 @@ def standard_input(args):
     """What read sends the tool on standard input; every other command sends nothing.
 
     read asks for the address, the title and the text as one batch, so they describe the same moment, and a filter text
-    travels as JSON instead of as an argument that could be mistaken for an option."""
+    travels as JSON instead of as an argument that could be mistaken for an option. Unless read --all was asked for, the
+    text comes from a page eval that keeps only what the page shows; that eval travels the same way."""
     if not args or args[0] != "read":
         return None
-    return json.dumps([["get", "url"], ["get", "title"], ["read", *_read_options(args[1:])[0]]])
+    found, _ = _read_request(args[1:])
+    text = ["read", *_read_options(args[1:])[0]] if found.get("--all") else ["eval", VISIBLE_TEXT]
+    return json.dumps([["get", "url"], ["get", "title"], text])
 
 
 def reply(args, completed):
     """The finished process of a read as a short text: address, title, then the page text cut to the budget.
 
     The tool answers a batch with one result per command; a failure in any of them is returned as the error. The
-    finished process of any other command is returned as it is."""
+    finished process of any other command is returned as it is, except that a clamped resize says so in one line."""
+    if args and args[0] == "resize" and completed.returncode == 0:
+        try:
+            note = _resize_note(args[1:])
+        except ValueError:
+            note = ""
+        if note:
+            return subprocess.CompletedProcess(completed.args, completed.returncode, completed.stdout + note + "\n",
+                                               completed.stderr)
     if not args or args[0] != "read":
         return completed
-    budget = _read_options(args[1:])[1]
+    found, budget = _read_request(args[1:])
 
     def finished(code, stdout, stderr):
         return subprocess.CompletedProcess(completed.args, code, stdout, stderr)
@@ -456,8 +560,10 @@ def reply(args, completed):
         message = failure or completed.stderr or completed.stdout or "read failed."
         return finished(completed.returncode or 1, "", str(message).rstrip() + "\n")
     try:
-        address, title, text = results[0]["result"]["url"], results[1]["result"]["title"], results[2]["result"]["content"]
-    except (KeyError, IndexError, TypeError):
+        address, title = results[0]["result"]["url"], results[1]["result"]["title"]
+        text = (results[2]["result"]["content"] if found.get("--all")
+                else _visible_text(results[2]["result"]["result"], address, found))
+    except (KeyError, IndexError, TypeError, ValueError):
         return finished(1, "", "The browser's answer to read could not be understood.\n")
     head = f"Address: {_short(address, 500)}\nTitle: {_short(title, 200)}\n\n"
     text = text.strip() or "(no readable text on this page)"
@@ -466,8 +572,52 @@ def reply(args, completed):
         if text.rfind("\n") > len(text) * 0.8:       # end on a line, not in the middle of a word
             text = text[:text.rfind("\n")]
         text += (f"\n[Cut after {len(text)} of {total} characters. Narrow it with --filter <text> or --outline, "
-                 f"or send --budget=<characters> up to {READ_BUDGET_MAX}.]")
+                 f"or send --budget=<characters> up to {READ_BUDGET_MAX}; read --all includes the text a page hides.]")
     return finished(0, head + text + "\n", completed.stderr)
+
+
+def _visible_blocks(answer):
+    """The blocks of visible page text in a read eval's answer; ValueError when that is not what came back."""
+    if isinstance(answer, str):
+        answer = json.loads(answer)
+    blocks = answer.get("blocks") if isinstance(answer, dict) else None
+    if not isinstance(blocks, list) or not all(isinstance(block, dict) and isinstance(block.get("t"), str)
+                                               for block in blocks):
+        raise ValueError("visible page text")
+    return blocks
+
+
+def _block_line(block):
+    """One block of visible page text as the tool's own read shows it: a heading, a list item or a paragraph."""
+    heading = block.get("h")
+    if isinstance(heading, int):
+        return "#" * min(max(heading, 1), 6) + " " + block["t"]
+    return ("- " if block.get("l") else "") + block["t"]
+
+
+def _visible_text(answer, address, found):
+    """The visible page text read answers with: an outline of its headings, one filtered section, or all of it."""
+    blocks = _visible_blocks(answer)
+    wanted = found.get("--filter")
+    if "--outline" in found:
+        headings = [block for block in blocks if isinstance(block.get("h"), int)]
+        if wanted is not None:
+            headings = [block for block in headings if wanted.lower() in block["t"].lower()]
+        if not headings:
+            return "No matching headings" if wanted is not None else "No headings found"
+        return (f"# Outline\n\nSource: {address}\n\n"
+                + "\n".join("  " * (block["h"] - 1) + "- " + block["t"] for block in headings))
+    if wanted is not None:
+        sections, matching = [], []
+        for block in blocks:        # a heading and what follows it form one section, as the tool filters them
+            if isinstance(block.get("h"), int) or not sections:
+                sections.append([])
+            sections[-1].append(block)
+        for section in sections:
+            if wanted.lower() in "\n".join(_block_line(block) for block in section).lower():
+                matching.append("\n\n".join(_block_line(block) for block in section))
+        return "\n\n".join(matching) if matching else "No matching page sections"
+    return "\n\n".join(_block_line(block) for block in blocks)
 
 
 def _short(value, limit):

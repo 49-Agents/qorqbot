@@ -58,6 +58,7 @@ function sgEmailOutcomeHtml(s) {
     + (codes.length ? `<p class="sg-notice sg-outcome-codes">${codes.map(esc).join(" · ")}</p>` : "") + `</div>`;
 }
 function sgItemStatus(s, labels) {
+  if (s.state === 'answered' && s.decision?.talk_first) return 'Talk first';
   if (s.input?.kind === 'draft_review' && s.state === 'answered') return 'Draft returned';
   if (sgIsAcknowledge(s) && s.state === 'answered') return 'Acknowledged';
   if (sgIsBrowserAction(s) && s.state === 'answered') return s.decision?.selected_choices?.[0] === 'done' ? 'Done' : s.decision?.selected_choices?.[0] === 'not_done' ? 'Could not do it' : labels[s.state];
@@ -78,8 +79,53 @@ function sgIsAcknowledge(s) { return s.category === 'input_request' && s.input?.
 function sgRichText(text) {
   return typeof chatViewMarkdown === 'function' ? `<div class="sg-rich">${chatViewMarkdown(text)}</div>` : `<p>${renderSafeLinks(text)}</p>`;
 }
-function sgReportHtml(text) {
-  return typeof chatViewMarkdown === 'function' ? `<div class="sg-report">${chatViewMarkdown(text)}</div>` : sgInputExplanation(text);
+// Enhance simple heading/list reports only. Never require a new submission format.
+function sgReportHtml(text, rowId) {
+  if (typeof chatViewMarkdown !== 'function') return sgInputExplanation(text);
+  const markdown = chatViewMarkdown(text);
+  const original = `<div class="sg-report">${markdown}</div>`;
+  if (!rowId) return original;
+  const template = document.createElement('template');
+  template.innerHTML = markdown;
+  const blocks = [...template.content.children];
+  const first = blocks.findIndex(el => el.matches('ul'));
+  if (first < 1 || blocks.length - first < 3) return original;
+  const intro = blocks.slice(0, first - 1);
+  if (intro.some(el => !el.matches('blockquote,p:not(.gc-heading)'))) return original;
+  const groups = [];
+  const isHeading = el => el?.matches('p.gc-heading') || (el?.matches('p') &&
+    el.firstElementChild?.matches('strong:only-child') && el.firstElementChild.textContent === el.textContent);
+  for (let i = first - 1; i < blocks.length;) {
+    const heading = blocks[i], list = blocks[i + 1];
+    if (!isHeading(heading)) return original;
+    if (!list?.matches('ul') || list.querySelector('ul,ol')) return original;
+    i += 2;
+    // A plain line after a list ("Nothing was dropped.") stays with that group as its note.
+    const notes = [];
+    while (i < blocks.length && blocks[i].matches('p') && !isHeading(blocks[i])) notes.push(blocks[i++].outerHTML);
+    const rows = [...list.children].map((item, index) => {
+      const full = item.textContent.trim();
+      const lead = item.firstChild?.nodeName === 'STRONG' ? item.firstChild.textContent : full;
+      const words = lead.split(/\s+/);
+      const title = (words.length > 6 ? words.slice(0, 6).join(' ') + '…' : lead).replace(/\s*[—–:]\s*$/, '');
+      // Skip the repeated lead only when it is plain text and a separator ends it or follows it.
+      const after = item.childNodes[1]?.nodeType === 3 ? item.childNodes[1].data : null;
+      if (item.firstChild?.nodeName === 'STRONG' && !item.firstChild.children.length && words.length <= 6 && after !== null &&
+          (/[—–:]\s*$/.test(lead) || /^\s*[—–:]\s+/.test(after)) && full.length > lead.length + 3) {
+        item.firstChild.remove();
+        item.firstChild.data = item.firstChild.data.replace(/^\s*[—–:]?\s+/, '');
+      }
+      const meta = full.match(/\((?:by |from )?((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2}|blocked)\)$/i)?.[1];
+      return `<li><details name="sg-report-${esc(rowId)}"><summary>
+        <span aria-hidden="true">${String(index + 1).padStart(2,'0')}</span>
+        <span class="sg-brief-title">${esc(title)}</span>
+        <span class="sg-brief-meta">${esc(meta || '')}</span>
+      </summary><div class="sg-brief-full">${item.innerHTML}</div></details></li>`;
+    });
+    groups.push(`<div class="sg-brief-group"><div class="sg-brief-label">${heading.innerHTML} <span>· ${rows.length}</span></div><div class="sg-brief-items"><ul>${rows.join('')}</ul>${notes.length ? `<div class="sg-brief-note">${notes.join('')}</div>` : ''}</div></div>`);
+  }
+  const context = intro.length ? `<details class="sg-brief-context"><summary>Report context</summary>${intro.map(el => el.outerHTML).join('')}</details>` : '';
+  return `<div class="sg-report sg-brief">${groups.join('')}${context}</div>`;
 }
 function sgIsQuestionnaire(s) { return s.category === 'input_request' && s.input?.schema_version === 2; }
 // A question for the owner (asking or requesting something), as opposed to a draft to review or something to read.
@@ -106,19 +152,22 @@ function sgQuestionFormValid(s) {
 function sgQuestionAnswers(s, values) {
   return s.input.questions.map(q => {
     const a = values.find(a => a.question_id === q.id);
-    return {question_id:q.id, selected_choices:[...(a?.selected_choices || [])].sort(), notes:a?.notes ?? ''};
+    return {question_id:q.id, selected_choices:[...(a?.selected_choices || [])].sort(), notes:a?.notes ?? '',
+      ...((a?.not_now || a?.status === 'not_now') ? {not_now:true} : {})};
   });
 }
 function sgQuestionErrors(s, answers) {
   const errors = {};
   for (const [i,q] of s.input.questions.entries()) {
     const a = answers[i], filled = a.selected_choices.length > 0 || !!a.notes.trim();
-    if (q.required && !filled) errors[q.id] = 'Choose an option or write an answer.';
+    if ((a.not_now || a.status === 'not_now') && filled) errors[q.id] = 'Not now cannot be combined with an answer.';
+    else if (a.not_now || a.status === 'not_now') continue;
+    else if (q.required && !filled) errors[q.id] = 'Choose an option or write an answer.';
     else if (filled && q.notes_required && !a.notes.trim()) errors[q.id] = 'A written answer is required.';
     else if ([...a.notes].length > 8000) errors[q.id] = 'Use at most 8000 characters.';
   }
   const saved = answers.map(a => ({question_id:a.question_id, selected_choices:a.selected_choices, notes:a.notes,
-    status:a.notes.trim() || a.selected_choices.length ? 'answered' : 'skipped'}));
+    status:a.not_now || a.status === 'not_now' ? 'not_now' : a.notes.trim() || a.selected_choices.length ? 'answered' : 'skipped'}));
   if (answers.reduce((n,a) => n+[...a.notes].length,0) > 32000 || new TextEncoder().encode(JSON.stringify(saved)).length > 65536)
     errors._form = 'Combined answers must contain at most 32000 characters of notes and fit within 64 KiB.';
   return errors;
@@ -130,7 +179,8 @@ function sgQuestionDecisionValid(s) {
       && Array.isArray(a.selected_choices) && new Set(a.selected_choices).size === a.selected_choices.length
       && a.selected_choices.every(id => s.input.questions[i].choices.some(c => c.id === id))
       && (s.input.questions[i].selection_mode !== 'single' || a.selected_choices.length <= 1)
-      && a.status === (a.notes.trim() || a.selected_choices.length ? 'answered' : 'skipped'))
+      && (a.status === 'not_now' ? !a.notes && !a.selected_choices.length
+        : a.status === (a.notes.trim() || a.selected_choices.length ? 'answered' : 'skipped')))
     && !Object.keys(sgQuestionErrors(s, answers)).length;
 }
 function sgQuestionMatches(s, answers) {
@@ -691,13 +741,13 @@ function sgCreateView(options) {
     const draft = questionDraft(s), final = s.state === 'answered', locked = !canReview || !!busy || s.state !== 'pending';
     const savedValid = final && sgQuestionDecisionValid(s);
     const answers = savedValid ? sgQuestionAnswers(s, s.decision.answers) : draft.answers;
-    const retained = !!draft.conflict || (s.state !== 'pending' && draft.answers.some(a => a.notes || a.selected_choices.length) && !sgQuestionMatches(s, draft.answers));
+    const retained = !!draft.conflict || (s.state !== 'pending' && draft.answers.some(a => a.not_now || a.notes || a.selected_choices.length) && !sgQuestionMatches(s, draft.answers));
     // Only a problem is announced here: a conflict, a closed request holding unsent answers, or a form error. No progress count.
     const progress = host.querySelector('.sg-question-progress');
     progress.textContent = draft.conflict || (retained ? 'This request is closed. Your unsubmitted answers are kept here.' : draft.errors._form || '');
     progress.hidden = !progress.textContent;
     const fields = host.querySelector('.sg-question-fields');
-    const summary = (q,a) => !a.selected_choices.length && !a.notes.trim() ? 'Not answered (optional)'
+    const summary = (q,a) => a.not_now ? 'Not now' : !a.selected_choices.length && !a.notes.trim() ? 'Not answered (optional)'
       : [q.choices.filter(c => a.selected_choices.includes(c.id)).map(c => c.label).join(', '), a.notes].filter(Boolean).join('\n');
     for (const [index,q] of s.input.questions.entries()) {
       const a = answers[index], id = `sg-question-${questionPrefix}${s.id}-${q.id}`;
@@ -718,15 +768,17 @@ function sgCreateView(options) {
         control.field.removeAttribute('maxlength');
         control.field.dataset.questionNotes = q.id; control.field.setAttribute('aria-describedby',id+'-error');
         const error = document.createElement('p'); error.id = id+'-error'; error.className = 'sg-question-error'; error.setAttribute('role','alert');
+        const notNow = document.createElement('button'); notNow.type = 'button'; notNow.className = 'sg-reject sg-question-not-now'; notNow.dataset.questionNotNow = q.id; notNow.textContent = 'Not now';
         const saved = document.createElement('p'); saved.className = 'sg-question-saved';
         const copy = document.createElement('p'); copy.className = 'sg-question-retained';
-        group.append(legend,explanation,guidance,choices,control.caption,control.field,error,saved,copy); fields.append(group);
+        group.append(legend,explanation,guidance,choices,control.caption,control.field,notNow,error,saved,copy); fields.append(group);
       }
       const field = group.querySelector('.sg-question-notes'), choices = group.querySelector('.sg-question-choices');
       field.hidden = final; choices.hidden = final || q.selection_mode === 'none';
       if (field.value !== a.notes) field.value = a.notes;
-      field.readOnly = locked; field.setAttribute('aria-required',String(q.required && (q.selection_mode === 'none' || q.notes_required)));
-      html(choices, q.choices.map(c => `<button type="button" class="sg-choice" role="${q.selection_mode === 'single' ? 'radio' : 'checkbox'}" aria-checked="${a.selected_choices.includes(c.id)}" data-question-choice="${esc(c.id)}"${locked ? ' disabled' : ''}><span class="sg-choice-name">${esc(c.label)}</span><span class="sg-choice-explanation">${esc(c.explanation)}</span></button>`).join('')
+      field.readOnly = locked || !!a.not_now; field.disabled = !!a.not_now; field.setAttribute('aria-required',String(!a.not_now && q.required && (q.selection_mode === 'none' || q.notes_required)));
+      const notNow = group.querySelector('[data-question-not-now]'); notNow.hidden = final; notNow.disabled = locked; notNow.setAttribute('aria-pressed',String(!!a.not_now));
+      html(choices, q.choices.map(c => `<button type="button" class="sg-choice" role="${q.selection_mode === 'single' ? 'radio' : 'checkbox'}" aria-checked="${a.selected_choices.includes(c.id)}" data-question-choice="${esc(c.id)}"${locked || a.not_now ? ' disabled' : ''}><span class="sg-choice-name">${esc(c.label)}</span><span class="sg-choice-explanation">${esc(c.explanation)}</span></button>`).join('')
         );
       const error = group.querySelector('.sg-question-error'); error.textContent = final ? '' : draft.errors[q.id] || ''; error.hidden = !error.textContent;
       field.setAttribute('aria-invalid',String(!error.hidden)); choices.setAttribute('aria-describedby',error.id);
@@ -973,7 +1025,7 @@ function sgCreateView(options) {
       + (preview?.rationale ? `<div class="sg-rationale">${sgRichText(preview.rationale)}</div>` : '')
       + (Array.isArray(preview?.changes) ? sgChangesHtml(preview) : '');
     // A daily report shows the timeline of its day under the text, so the text need not retell what was done.
-    if (s.input) return sgIsAcknowledge(s) ? sgReportHtml(s.input.explanation) + (s.request_key === 'daily-report' && typeof ownerTimelineReportMount === 'function'
+    if (s.input) return sgIsAcknowledge(s) ? sgReportHtml(s.input.explanation, options.focusLayout && options.item ? s.id : null) + (s.request_key === 'daily-report' && typeof ownerTimelineReportMount === 'function'
       ? `<section class="sg-report-timeline" data-report-timeline data-until="${esc(s.created_at || '')}" aria-label="Timeline of this report"></section>` : '')
       : (sgIsBrowserAction(s) ? `<h3 class="sg-browser-heading">${s.state === 'pending' ? 'Browser action needed' : 'Browser action'}</h3>` : '') + sgInputExplanation(s.input.explanation);
     if (!preview || !Array.isArray(preview.changes)) return "";
@@ -1126,7 +1178,7 @@ function sgCreateView(options) {
           <span class="sg-choice-name">${esc(choice.label)}</span>${options.inline ? "" : `<span aria-hidden="true">—</span>
           <span class="sg-choice-explanation" title="${esc(choice.explanation)}">${esc(choice.explanation)}</span>`}</button>`;
       }).join("")}</div>` : "");
-    html(detail.querySelector(".sg-savedresponse"), s.decision && sgIsAcknowledge(s) ? `<p class="sg-meta">Acknowledged ${esc(stamp(s.decision.at))}</p>`
+    html(detail.querySelector(".sg-savedresponse"), s.decision?.talk_first ? '<p class="sg-response-notes">Talk first</p>' : s.decision && sgIsAcknowledge(s) ? `<p class="sg-meta">Acknowledged ${esc(stamp(s.decision.at))}</p>`
       : s.decision ? `<p class="sg-response-notes">${esc(s.decision.message_id && !sgIsDraftReview(s) ? "" : (s.decision.notes ?? s.decision.feedback ?? ""))}</p>${options.focusLayout ? "" : `<p class="sg-meta">Submitted ${esc(stamp(s.decision.at))}</p>`}` : "");
     const feedback = detail.querySelector(".sg-feedbackwrap");
     feedback.classList.toggle('sg-draft-feedback', sgIsDraftReview(s));
@@ -1155,8 +1207,8 @@ function sgCreateView(options) {
     if (sgIsBrowserAction(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
       controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="not_done"${locked}>Could not do it</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="done"${locked}>Done</button></div>` : ""; }
     else if (sgIsApproveReject(s)) { const answers = browserAnswerState(s), locked = answers.disabled ? " disabled" : "";
-      controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
-    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions"><button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
+      controls = answers.shown ? `<div class="sg-actions"><button type="button" class="sg-reject" data-sg="talk-first"${locked}>Talk first</button><button type="button" class="sg-reject" data-sg="respond" data-answer="reject"${locked}>${SVG_X}Reject</button><button type="button" class="sg-approve sg-primary-action" data-sg="respond" data-answer="approve"${locked}>${SVG_CHECK}Approve</button></div>` : ""; }
+    else if (s.input) controls = s.state === "pending" && owner() && completePreview(s) && !s.superseded_by_id ? `<div class="sg-actions">${sgIsAsk(s) ? `<button type="button" class="sg-reject" data-sg="talk-first"${disabled}>Talk first</button>` : ''}<button type="button" class="sg-approve${sgIsAcknowledge(s) ? ' sg-primary-action' : ''}" data-sg="respond"${disabled || (reviewEdits.get(s.id)?.saving || reviewEdits.get(s.id)?.receipt || (reviewEdits.has(s.id) && reviewEdits.get(s.id).revision !== s.status_revision) ? ' disabled' : '')}>${sgIsAsk(s) ? 'Send' : sgIsDraftReview(s) ? 'Return draft' : sgIsAcknowledge(s) ? `${SVG_CHECK}Acknowledge` : 'Submit'}</button></div>` : "";
     else controls = plainDecisionControls;
     // While a decision saves, the pressed button simply shows disabled; only a lost response says anything.
     if (busy?.unknown) controls += `<p class="sg-notice" role="status">The response was lost. Checking the saved decision...</p><button type="button" class="sg-command" data-sg="reconcile"${busy.checking ? " disabled" : ""}>Check decision</button>`;
@@ -1454,6 +1506,15 @@ function sgCreateView(options) {
   }
   function finishReceipt(receipt, s) {
     sg.busy.delete(receipt.key);
+    if (receipt.action === 'respond' && receipt.body.talk_first) {
+      if (s.state !== 'answered' || s.decision?.talk_first !== true || (sgIsQuestionnaire(s) && !sgQuestionDecisionValid(s))) {
+        if (sgIsQuestionnaire(s)) {
+          const draft = questionDraft(s); draft.conflict = 'This request was closed or answered elsewhere. Your unsubmitted answers are kept below.';
+        }
+        return;
+      }
+      if (sgIsQuestionnaire(s)) sg.questionDrafts.delete(receipt.draftKey);
+    }
     if (receipt.action === 'respond' && receipt.body.answers) {
       if (!sgQuestionFormValid(s) || !sgQuestionMatches(s, receipt.body.answers)) {
         sg.questionDrafts.set(receipt.draftKey, {answers:receipt.body.answers, errors:{},
@@ -1557,7 +1618,7 @@ function sgCreateView(options) {
         if (autoReconcile) await reconcile(receipt);
         else if (receipt.instant) decisionRefused(receipt, error);
       }
-    } finally { if (receipt.body.answers) sgViews.forEach(peer => peer.render()); else render(); }
+    } finally { if (receipt.body.answers || receipt.body.talk_first) sgViews.forEach(peer => peer.render()); else render(); }
   }
   async function quickDecide(id, action) {
     const listed = sg.items.get(id);
@@ -1593,13 +1654,17 @@ function sgCreateView(options) {
     const s = sg.items.get(sg.selected);
     if (!active() || !s || !expected(s) || !owner() || !completePreview(s) || sg.error || sg.detailErrors.has(s.id) || sg.verified.get(s.id) !== s.status_revision || s.superseded_by_id) return;
     if (messageEdits.has(s.id))return;
+    const talkFirst = action === 'talk-first';
+    if (talkFirst && !sgIsAsk(s)) return;
+    if (talkFirst) action = 'respond';
     if (!["approve", "reject", "respond"].includes(action) || s.state !== "pending") return;
     const key = busyKey(sg.slug, s);
     if (sg.busy.has(key)) return;
     const body = { proposal_revision: s.proposal_revision, payload_hash: s.payload_hash, expected_status_revision: s.status_revision, idempotency_key: newRequestId() };
     if (action === "respond") {
       // Acknowledging picks nothing; a comment, when written, goes as the notes.
-      if (sgIsAcknowledge(s)) { if (draft(s).trim()) body.notes = draft(s); }
+      if (talkFirst) body.talk_first = true;
+      else if (sgIsAcknowledge(s)) { if (draft(s).trim()) body.notes = draft(s); }
       else if (sgIsQuestionnaire(s)) {
         const comment = draft(s);
         const answersDraft = questionDraft(s);
@@ -1742,6 +1807,13 @@ function sgCreateView(options) {
       }
       const urgent = event.target.closest('[data-attention-id]');
       if (urgent) { const item=sgAttention.urgent.find(i=>i.id===urgent.dataset.attentionId); if(item) sgAttentionNavigate(item.project_slug,item.id); return; }
+      const notNow = event.target.closest('[data-question-not-now]');
+      if (notNow && !notNow.disabled) {
+        const s = sg.items.get(notNow.closest('.sg-row').dataset.id), a = questionDraft(s).answers.find(a => a.question_id === notNow.dataset.questionNotNow);
+        if (a.not_now) delete a.not_now;
+        else { a.not_now = true; a.selected_choices = []; a.notes = ''; }
+        questionChanged(s); notNow.focus(); return;
+      }
       const questionChoice = event.target.closest('[data-question-choice], [data-question-clear]');
       if (questionChoice && !questionChoice.disabled) {
         const s = sg.items.get(questionChoice.closest('.sg-row').dataset.id), group = questionChoice.closest('.sg-question');

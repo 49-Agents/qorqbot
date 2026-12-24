@@ -68,13 +68,13 @@ def routes(uow, routing, project_id, task: Mapping, actor_id, *, responsibility:
 
 
 def announce(uow, routing, project_id, task: Mapping, actor_id, kinds, *, responsibility: bool, targets: Iterable[str] = (),
-             summary=None, messages: Iterable[str] = (), change: Mapping | None = None) -> int | None:
+             summary=None, messages: Iterable[str] = (), change: Mapping | None = None, marker=None) -> int | None:
     """Emit the one event for an operation on a Task and bind the thread entries written with it."""
     required, optional = routes(uow, routing, project_id, task, actor_id, responsibility=responsibility, targets=targets,
                                 change=change)
     event_id = emit_event(uow, project_id=project_id, source_type=SOURCE_TYPE, source_id=task["id"],
                           source_revision=task["revision"], actor_id=actor_id, event_type=",".join(kinds),
-                          summary=summary or task["title"], required=required, optional=optional)
+                          summary=summary or task["title"], required=required, optional=optional, visibility=marker)
     if event_id is not None:
         attach_event(uow, ThreadItem(project_id, "task", task["id"]), messages, event_id)
     return event_id

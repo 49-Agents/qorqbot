@@ -636,6 +636,7 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
       ${fld("Updated", stamp(t.updated), true)}
       ${extra}
     </div>
+    <section data-task-outcomes aria-label="Required outcomes" hidden></section>
     <h4>Linked tasks</h4><div class="task-cross-links"></div>
     <h4>Related context</h4><div id="td-work" class="small muted">Loading…</div>
     ${special || embedded ? '' : `<h4>Chat</h4>
@@ -645,7 +646,7 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
   };
   const body = renderBody();
   // a write repaints the detail with the fresh task; not if the user closed it while the write was in flight
-  let m, surface = null, progress = null, typeEditor = null, related = null;
+  let m, surface = null, progress = null, typeEditor = null, related = null, outcomes = null;
   const goTask = async (id, label) => {
     if (embedded && typeof navigate === 'function') return navigate({type:'task', id, project_id:t.project_id ?? null, project_slug:project,
       label:label || (t.children || []).find(child => child.id === id)?.title || t.parent?.title || id});
@@ -659,6 +660,7 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
     try { moveDialog?.close(); } catch (_) { /* already gone */ } moveDialog = null;
     surface?.dispose(); surface = null; progress?.dispose?.(); progress = null;
     related?.dispose?.(); related = null;
+    outcomes?.dispose(); outcomes = null;
     typeEditor?.dispose(); typeEditor = null;
   };
   const leave = () => { teardown(); if (host) host.replaceChildren(); else m.close(); };
@@ -768,6 +770,8 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
         surface?.sync(t);
         if (recordPanelOpen && !kept) surface?.open();
       }
+      outcomes?.dispose();
+      if (typeof taskOutcomesMount === 'function') outcomes = taskOutcomesMount(el.querySelector('[data-task-outcomes]'), project, t);
       taskLinksMount(el.querySelector('.task-cross-links'), project, t, {open: async link=>{
         if (embedded && typeof navigate === 'function') return navigate({type:'task', id:link.id || link.task_id, project_id:link.project_id ?? null,
           project_slug:link.project_slug ?? null, label:link.label || link.title || link.id || link.task_id});

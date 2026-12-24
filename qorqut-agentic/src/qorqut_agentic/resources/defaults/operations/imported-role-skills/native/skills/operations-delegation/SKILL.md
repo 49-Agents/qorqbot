@@ -8,10 +8,13 @@ read_for: Legacy delegated assignments, creating or supervising one (`delegated_
 
 ## Scope and authority
 
+Create no new delegated assignment yourself: a job that is not your own goes to the owner as a brief on its Task
+(owner-brief skill). Use this procedure only to supervise an assignment that already exists.
+
 This procedure applies only when a legacy delegated assignment is explicitly selected,
 or to supervise one that already exists: a saved plan run by a durable Qorqut worker
 created with `delegated_assignments_create`. Ordinary requests to delegate, use a
-worker or hand work over go to the permanent team in the Ordubashy brief; nothing here
+worker or hand work over go to the owner as a brief (core rules, Secretary and briefs); nothing here
 redefines them. The parent agent is this main session: Ordubashy. The parent agent
 delegates only its own work and owns its conversation with the owner, strategy,
 priorities, plan approval, consequential decisions and escalations. It defines each objective, exact project or Global scope,

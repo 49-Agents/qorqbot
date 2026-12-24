@@ -255,6 +255,13 @@ class BackgroundService:
             return self._update(row, {"state": state, "claimed_by": None, "lease_until": None,
                 "next_retry_at": (self.clock() + timedelta(seconds=max(1, min(seconds, 3600)))).isoformat().replace('+00:00','Z')}, uow)
 
+    def _quarantine(self, row, error, uow):
+        # Do not turn a possibly dispatched job into a terminal failure or
+        # cancellation. Checkpoints, retry identity and state stay untouched.
+        self._update(row, {"error_json": error.to_dict(), "claimed_by": None, "lease_until": None,
+            "next_retry_at": (self.clock() + timedelta(hours=1)).isoformat().replace('+00:00', 'Z')}, uow)
+        return {"job_id": row["id"], "state": "held", "error": error.to_dict()}
+
     def run_one(self, job_id=None, *, queue=None):
         if queue is not None and queue not in self.queues:
             raise ValueError("Unknown background queue")
@@ -324,6 +331,14 @@ class BackgroundService:
                     return None
                 if self._queue_for(row["kind"]) != queue:
                     return None
+                try:
+                    self.app.authority.guard_job(uow)
+                except DomainError as exc:
+                    if exc.code != "authority_held":
+                        raise
+                    # Hold under this same write lock, before legacy checks
+                    # can terminalize an uncertain dispatch.
+                    return self._quarantine(row, exc, uow)
                 program = self.programs.require(row["kind"])
                 self.authority.require_worker(row["principal_id"], row["project_id"], uow)
                 if row["definition_ref_json"].get("digest") != program.definition["digest"]:
@@ -353,6 +368,13 @@ class BackgroundService:
             done = self._apply_outputs(row, control)
             return {"job_id": row["id"], "state": ("failed" if row["result_json"].get("completion_error") else "succeeded") if done else "waiting_signoff"}
         except DomainError as exc:
+            if exc.code == "authority_held" and 'row' in locals() and row:
+                # Defense in depth for an output rejected after admission.
+                with self.database.transaction() as uow:
+                    current = uow.repository("jobs", project_id=row["project_id"]).get(row["id"], required=True)
+                    if current["state"] in {"succeeded", "cancelled", "failed"}:
+                        return {"job_id": current["id"], "state": current["state"]}
+                    return self._quarantine(current, exc, uow)
             if exc.code == "busy":
                 if 'row' in locals() and row:
                     self._defer(row["id"], 5, state="applying" if "outputs" in (row["result_json"] or {}) else "queued")

@@ -21,6 +21,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import json
+import re
 
 from qorqut_operations.application.plans import IDENTITY, PAGE, page, page_position, schema
 from qorqut_operations.contracts import DomainError, new_id, utc_now
@@ -41,6 +42,48 @@ RELAY_TEXT_LIMIT = 20000
 RELAY = schema({"kind": {"enum": list(RELAY_KINDS)}, "text": {"type": "string"}, "agent_id": {"type": "string"},
                 "from": {"enum": list(RELAY_SOURCES)}, "message_id": {"type": "string"}}, ("kind", "text"))
 RELAY["description"] = instruction_text('threads-optional-attribution-of-a-relayed-statement-the-registered')
+
+
+def relay_shape(kind):
+    """One relay of this kind as the caller should send it: the shape a refused relay is missing."""
+    return {"kind": kind, "text": "what the agent reported" if kind == "agent_report" else "what the owner said",
+            **({"agent_id": "the reporting agent's id"} if kind == "agent_report" else {})}
+
+
+_MISSING_FIELD = re.compile(r"'([^']+)' is a required property")
+_UNEXPECTED_FIELD = re.compile(r"Additional properties are not allowed \('([^']+)' was unexpected\)")
+_KIND_CHOICES = ", ".join(RELAY_KINDS[:-1]) + " or " + RELAY_KINDS[-1]
+
+
+def relay_refusal(arguments, field_errors):
+    """The one-line refusal of a relay that does not have the shape the schema states.
+
+    It names the field to fix by its argument path (``relay.text``, not just ``relay``) and shows one relay of that
+    kind as a line of JSON, so the caller corrects the call from the refusal alone. ``None`` for a refusal that is
+    not the relay's own, which keeps the operation's generic message."""
+    relay = arguments.get("relay") if isinstance(arguments, Mapping) else None
+    if not isinstance(relay, Mapping) or not any(path == "relay" or path.startswith("relay.") for path in field_errors):
+        return None
+    kind = relay.get("kind") if relay.get("kind") in RELAY_KINDS else None
+    missing, other = [], []
+    for path, message in field_errors.items():
+        if path != "relay" and not path.startswith("relay."):
+            continue
+        absent, unexpected = _MISSING_FIELD.findall(message), _UNEXPECTED_FIELD.findall(message)
+        missing += [f"relay.kind is required ({_KIND_CHOICES})" if name == "kind" else f"relay.{name} is required"
+                    for name in absent]
+        other += [f"relay.{name} is not a relay field" for name in unexpected]
+        if path == "relay.kind":
+            other.append(f"relay.kind is not one of {_KIND_CHOICES}")
+        elif not absent and not unexpected:
+            other.append(f"{path} {message}")
+    if not missing and not other:
+        return None
+    head = "; ".join(missing) + (f" for an {kind} relay" if missing and kind else "")
+    return ("; ".join(part for part in (head, "; ".join(other)) if part) + ": "
+            + json.dumps({"relay": relay_shape(kind or RELAY_KINDS[0])}, ensure_ascii=False))
+
+
 THREAD_READ = {**PAGE}
 SELF = {"kind": "self"}
 NOTE_REF_LIMIT = 10
