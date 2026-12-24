@@ -21,10 +21,13 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import McpError
 from starlette.requests import Request
 
+from qorqut_operations.application.plans import UUID as ID_SCHEMA
 from qorqut_operations.contracts import DomainError, InvocationOptions, OperationResult, new_id, plain
+from qorqut_operations.records import public_ids
 from qorqut_operations.application.batches import NAME as BATCH_NAME
 from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
 from qorqut.browser.operations import AGENT_BROWSER_MANAGE, BROWSER_OPERATION, WEBSITE_SIGN_IN
+from qorqut.composition import public_ids as public_names
 from qorqut.errors import domain_error_from_agentic
 from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
@@ -110,17 +113,39 @@ OPTION_SCHEMAS = {
     "expected_revision": {"type": "integer", "minimum": 1,
                           "description": instruction_text('mcp-optional-for-task-writes-checked-when-given-required-when')},
     "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
-    "project_id": {"type": "string", "format": "uuid"},
-    "review_project_id": {"type": "string", "format": "uuid"},
-    "supersedes_signoff_id": {"type": "string", "format": "uuid"},
+    # These name a record, so each accepts the record's public id beside its internal one (translated by ``split_options``
+    # when the MCP call names its resolver; the dashboard's own routes pass internal ids).
+    "project_id": ID_SCHEMA,
+    "review_project_id": ID_SCHEMA,
+    "supersedes_signoff_id": ID_SCHEMA,
     "expected_superseded_status_revision": {"type": "integer", "minimum": 1},
 }
+# The options that name a record: which one is a public id and which is an internal id is decided by the resolver.
+OPTION_IDS = ("project_id", "review_project_id", "supersedes_signoff_id")
 
 
-def split_options(arguments, *, domain_fields=()):
+def named_options(options, resolve):
+    """The options with a public id replaced by the internal id it names.
+
+    ``resolve`` answers the internal id a public id names, or ``None``; a value it does not know is left exactly as given,
+    so a bad value keeps the refusal it gets today."""
+    translated = dict(options)
+    for key in OPTION_IDS:
+        value = translated.get(key)
+        if isinstance(value, str):
+            internal = resolve(value)
+            if internal is not None:
+                translated[key] = internal
+    return translated
+
+
+def split_options(arguments, *, domain_fields=(), resolve=None):
     if not isinstance(arguments, dict):
         raise DomainError("validation_error", "Operation arguments must be an object")
     options = {key: value for key, value in arguments.items() if key in OPTION_SCHEMAS and key not in domain_fields}
+    if resolve is not None:
+        # Before InvocationOptions validates them: what the context selects is always the internal id.
+        options = named_options(options, resolve)
     return {key: value for key, value in arguments.items() if key not in options}, InvocationOptions.from_mapping(options)
 
 
@@ -292,6 +317,24 @@ def tool_schema(registry, name):
         for branch in schema.get(keyword, []):
             if branch.get("type") == "object" or "properties" in branch:
                 branch["properties"] = {**transport_properties, **branch.get("properties", {})}
+    return schema
+
+
+# Only the configured Ordubashy, in person, may relay another speaker's words (``discussion.threads.attribution`` refuses
+# anyone else), so the relay parameter is left out of every other caller's tool definitions.
+RELAY_PARAMETER = "relay"
+
+
+def without_relay(schema):
+    """``schema`` (a ``tool_schema`` result) with the relay parameter taken out, wherever a branch carries it."""
+    if RELAY_PARAMETER not in json.dumps(schema):
+        return schema
+    schema = json.loads(json.dumps(schema))
+    for part in (schema, *(branch for keyword in ("oneOf", "anyOf", "allOf") for branch in schema.get(keyword, []))):
+        if isinstance(part.get("properties"), dict):
+            part["properties"].pop(RELAY_PARAMETER, None)
+        if isinstance(part.get("required"), list) and RELAY_PARAMETER in part["required"]:
+            part["required"] = [name for name in part["required"] if name != RELAY_PARAMETER]
     return schema
 
 
@@ -536,6 +579,7 @@ class MCPTransport:
                     if not frozen or not current_generation():
                         self._discovery_generation = generation if frozen else None
                         self._discovery_definitions.clear()
+            relays = self._may_relay(actor)
             tools = []
             for row in inventory:
                 if not row["available"]:
@@ -545,7 +589,7 @@ class MCPTransport:
                     covering = sorted({skill for pattern, skill in row.get("skill_gate", ())
                                        if skill_gate_covers(pattern, name)})
                     skill = covering[0] if covering else None
-                    key = (name, skill)
+                    key = (name, skill, relays)
                     with self._discovery_lock:
                         definition = (self._discovery_definitions.get(key)
                             if frozen and current_generation() else None)
@@ -555,15 +599,29 @@ class MCPTransport:
                         if skill:
                             description = (f"Read the {skill} skill first in this conversation; "
                                            f"the call is refused until you do. " + description)
+                        shown = tool_schema(registry, name)
+                        if not relays:
+                            shown = without_relay(shown)
                         definition = types.Tool(name=name,
                             description=description,
-                            inputSchema=instructions.metadata(tool_schema(registry, name)),
+                            inputSchema=instructions.metadata(shown),
                             annotations=tool_annotations(descriptor))
                         with self._discovery_lock:
                             if frozen and current_generation():
                                 definition = self._discovery_definitions.setdefault(key, definition)
                     tools.append(definition.model_copy(deep=True))
             return tools
+
+    def _may_relay(self, actor) -> bool:
+        """Whether the caller is the configured Ordubashy in person, the one caller ``attribution`` lets relay."""
+        if getattr(actor, "delegation_assignment_id", None):
+            return False
+        from qorqut_operations.global_agents import is_coordinator
+        try:
+            with self.runtime.database.read() as uow:
+                return bool(is_coordinator(uow.connection, actor.principal.id))
+        except Exception:  # noqa: BLE001 - listing the parameter costs tokens only; the call is still checked
+            return True
 
     @staticmethod
     def _content_blocks(wire):
@@ -594,18 +652,45 @@ class MCPTransport:
                 blocks.append(types.ImageContent(type="image", data=data, mimeType=mime_type))
         return blocks
 
+    def _option_record(self, value):
+        """Which record a project or Signoff option names, when the value is a public id: only six characters are looked
+        up, and only a record's name (``record`` is the kind of every record, Projects and Signoffs among them). Anything
+        else resolves to nothing and keeps the option's own refusal."""
+        if not public_ids.is_public(value):
+            return None
+        with self.runtime.database.read() as uow:
+            found = public_ids.resolve(uow.connection, value)
+        return found[1] if found is not None and found[0] == "record" else None
+
     async def _single_result(self, name, arguments, actor=None):
         request_id = new_id()
         timing = {"operation": "unknown", "configuration_ms": 0.0, "execution_ms": 0.0}
         started = time.perf_counter()
         try:
             value = await self._single_result_timed(name, arguments, actor, request_id, timing)
+            value = self._public_names(name, value, request_id)
             value = self._bounded(name, value, request_id)
             if isinstance(self.caller, RegisteredAgentCaller) and isinstance(value, dict) and value.get("status") == "ok":
                 value = await self._extension_notes(name, timing["operation"], value, actor, request_id)
             return value
         finally:
             _log_slow_tool(timing, request_id, started)
+
+    def _public_names(self, name, value, request_id):
+        """The result with every internal id an agent would read replaced by its public id: the one place a successful
+        result is named, so an idempotent replay is named like the execution it replays. An error envelope is left whole
+        (its correlation id is not a record), and naming is presentation only: a failure here costs no one their read."""
+        database = getattr(self.runtime, "database", None)
+        if database is None or not isinstance(value, dict) or value.get("status") != "ok":
+            return value
+        try:
+            pairs = mcp_presentation.internal_ids(value, name)
+            if not pairs:
+                return value
+            return mcp_presentation.named(value, public_names.names(database, pairs), name)
+        except Exception:
+            logger.exception("MCP public ids were not named: %s", request_id)
+            return value
 
     async def _extension_notes(self, name, operation, value, actor, request_id):
         """The result with the ``after_tool`` notes of the agent's extensions beside it (``extension_hooks``). The result
@@ -715,7 +800,7 @@ class MCPTransport:
             # still route.
             domain_fields = (descriptor.input_schema.get("properties", {}) if descriptor.scope_kinds == {"global"}
                              else ("project_id",) if own_project(descriptor) else ())
-            args, options = split_options(arguments, domain_fields=domain_fields)
+            args, options = split_options(arguments, domain_fields=domain_fields, resolve=self._option_record)
             self.caller.validate_options(actor, canonical_name, options)
             self.caller.validate_arguments(actor, canonical_name, args)
             requires_binding = (isinstance(self.caller, RegisteredAgentCaller)

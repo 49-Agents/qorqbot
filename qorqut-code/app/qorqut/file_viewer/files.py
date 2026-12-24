@@ -111,6 +111,7 @@ class OpenedFile:
         self.stream, self.relative = stream, relative
         self.name = relative.rsplit("/", 1)[-1]
         self.size, self.modified_at = info.st_size, iso(info.st_mtime)
+        self.mode = stat.S_IMODE(info.st_mode)
 
     def read_preview(self, limit):
         """At most ``limit`` bytes from the start, and whether the file continued past them."""

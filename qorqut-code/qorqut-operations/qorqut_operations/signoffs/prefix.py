@@ -7,7 +7,7 @@ from qorqut_operations.records.references import _bound
 
 # Any stored Signoff id is accepted as written (most are UUIDs; imported ones are words such as "pending"). A value
 # that is not an existing id completes as a unique prefix only when it reads as one: six or more hex characters,
-# hyphens at a UUID's positions.
+# hyphens at a UUID's positions. A public id is translated to the internal id before this runs.
 SIGNOFF_ID = {'type': 'string', 'minLength': 1, 'maxLength': 200}
 PREFIX = re.compile(r'^(?:[0-9a-f]{6,8}|[0-9a-f]{8}-[0-9a-f]{1,4}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{1,4}|'
                     r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1,4}|'

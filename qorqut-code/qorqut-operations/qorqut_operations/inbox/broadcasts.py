@@ -15,10 +15,9 @@ from datetime import datetime, timedelta, timezone
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain, utc_now
-from qorqut_operations.application.plans import PlanBuilder, apply_records, page, require_revision, schema
+from qorqut_operations.application.plans import PlanBuilder, UUID, apply_records, page, require_revision, schema
 from qorqut_operations.background.schedule import next_slot, zone, parse_cron, RoutineError
 
-UUID = {"type": "string", "format": "uuid"}
 SCOPE = {"scope": {"enum": ["project", "global"]}}
 TIMING = {"type": "object", "properties": {
     "kind": {"enum": ["once", "interval", "cron"]}, "at": {"type": "string", "format": "date-time"},

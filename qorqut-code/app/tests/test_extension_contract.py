@@ -18,6 +18,7 @@ from qorqut import extension_contract as contract
 from qorqut_agentic.files import split_path
 
 EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "network"
+CONTENT = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "content"
 REPOSITORY = Path(__file__).resolve().parents[3]
 PACKAGE_MAP = REPOSITORY / "qorqut-code" / "app" / "package-sources.json"
 WORKFLOW = {"schema_version": 1, "id": "first-use", "description": "Set up the first Connections.",
@@ -453,6 +454,28 @@ class SkillTest(Case):
         self.edit("|\n  two\n  lines", "''")
         self.assertFinding("read_for must be one line of 1 to 160")
 
+    def test_read_for_may_not_cover_a_tool_of_qorqbot(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Keeping the owner's personal network with the `content_*` tools")
+        core = frozenset({"content_get"})
+        found = contract.check_folder(self.folder, core_tools=core)
+        self.assertFinding("The skill `network` names `content_*` in read_for", "Qorqbot's own tools content_get",
+                           "name only this extension's tools", found=found)
+        self.edit("`content_*`", "`content_blob_*`")
+        self.assertEqual(contract.check_folder(self.folder, core_tools=core), [])
+
+    def test_read_for_may_not_name_a_tool_of_qorqbot_exactly(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Keeping the owner's personal network with the `tasks_create` tool")
+        found = contract.check_folder(self.folder, core_tools=frozenset({"tasks_create", "tasks_delete"}))
+        self.assertFinding("The skill `network` names `tasks_create` in read_for", "Qorqbot's own tools tasks_create",
+                           found=found)
+
+    def test_read_for_without_a_backticked_token_is_not_gated(self):
+        self.edit("Keeping the owner's personal network of people, where you met and when to follow up",
+                  "Keeping the owner's personal network of people")
+        self.assertEqual(contract.check_folder(self.folder, core_tools=frozenset({"content_get"})), [])
+
     def test_description_within_the_managed_skill_bound(self):
         self.edit("description: How to keep the owner's personal network as Connection records.",
                   "description: " + "x" * 601)
@@ -522,6 +545,14 @@ class SkillTest(Case):
                          frozenset({"qorqut-plugin-letters"}))
         with self.assertRaisesRegex(contract.DomainError, "Cannot read package manifest"):
             contract.skill_names_of({"one": ("plugin", package, "missing.yaml")})
+
+
+class CoreToolNamesTest(unittest.TestCase):
+    def test_core_tool_names_are_qorqbot_operations_without_extensions(self):
+        names = contract.core_tool_names()
+        for name in ("content_get", "content_list", "tasks_create"):
+            self.assertIn(name, names)
+        self.assertEqual([name for name in names if name.startswith("treg_")], [])
 
 
 class GuideTest(Case):
@@ -943,6 +974,76 @@ class RecordsTest(Case):
     def test_field_ids_are_unique_within_the_type(self):
         self.records(lambda d: d[0]["fields"][1].update(id="met_at"))
         self.assertFinding("repeats the field id 'met_at'")
+
+
+class WorkspaceTest(Case):
+    """The ``workspace`` declaration: one pane tab of the extension's own record types (contract section 6)."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "content"
+        shutil.copytree(CONTENT, self.folder)
+
+    def variant(self, mutate):
+        """The findings of the example with ``mutate`` applied to a fresh copy of it."""
+        shutil.rmtree(self.folder)
+        shutil.copytree(CONTENT, self.folder)
+        self.manifest(mutate)
+        return self.findings()
+
+    def lists(self, mutate):
+        return lambda data: mutate(data["workspace"]["lists"])
+
+    def test_the_example_with_a_workspace_passes(self):
+        self.assertEqual(self.findings(), [])
+
+    def test_unknown_keys(self):
+        self.assertFinding("`workspace` has the unknown field 'mode'",
+                           found=self.variant(lambda d: d["workspace"].update(mode="pane")))
+        self.assertFinding("`workspace.lists` entry 1 has the unknown field 'width'",
+                           found=self.variant(self.lists(lambda l: l[0].update(width=3))))
+
+    def test_name_and_lists_are_required(self):
+        message = "`workspace.name` must be 1 to 40 characters"
+        self.assertFinding(message, found=self.variant(lambda d: d["workspace"].pop("name")))
+        self.assertFinding(message, found=self.variant(lambda d: d["workspace"].update(name="")))
+        self.assertFinding(message, found=self.variant(lambda d: d["workspace"].update(name="x" * 41)))
+        message = "`workspace.lists` must be a list of 1 to 4 lists"
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l.clear())))
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l.extend([
+            {"id": f"more{index}", "label": "More", "icon": "list", "record_types": ["content_piece"]}
+            for index in range(3)]))))
+
+    def test_list_id_form_and_unique(self):
+        self.assertFinding("`workspace.lists` entry 1 has an `id` that is not lowercase letters, digits and underscores",
+                           found=self.variant(self.lists(lambda l: l[0].update(id="Pieces"))))
+        self.assertFinding("`workspace.lists` repeats the id 'pieces'",
+                           found=self.variant(self.lists(lambda l: l[1].update(id="pieces"))))
+
+    def test_label_and_icon(self):
+        message = "needs a `label` of 1 to 40 characters"
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l[0].update(label=""))))
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l[0].update(label="x" * 41))))
+        self.assertFinding("The list 'pieces' must have `icon` as one of pencil, newspaper, list, image, video",
+                           found=self.variant(self.lists(lambda l: l[0].update(icon="pencil2"))))
+        for icon in contract.WORKSPACE_ICONS:
+            self.assertEqual(self.variant(self.lists(lambda l: l[0].update(icon=icon))), [], icon)
+
+    def test_record_types_are_one_to_eight_of_its_own(self):
+        message = "`record_types` as a list of 1 to 8 record type ids"
+        self.assertFinding(message, found=self.variant(self.lists(lambda l: l[0].update(record_types=[]))))
+        self.assertFinding(message, found=self.variant(self.lists(
+            lambda l: l[0].update(record_types=[f"type{index}" for index in range(9)]))))
+        self.assertFinding("The list 'pieces' names the record type 'connection', which its records.yaml does not declare",
+                           found=self.variant(self.lists(lambda l: l[0].update(
+                               record_types=["content_piece", "connection"]))))
+        self.assertFinding("The list 'pieces' names a record type twice",
+                           found=self.variant(self.lists(lambda l: l[0].update(
+                               record_types=["content_piece", "content_piece"]))))
+        # Only the extension's own types count: another extension's records.yaml is not read.
+        self.write("plugin/records.yaml", "- id: other\n  based_on: task\n  label: Other\n  plural: Others\n")
+        self.assertFinding("The list 'pieces' names the record type 'content_piece', which its records.yaml does not "
+                           "declare")
 
 
 class WorkflowTest(Case):

@@ -34,6 +34,7 @@ from qorqut.experience.runs import TAG, zone_name
 from qorqut.managed_runtime.clients import TAKE_UP_WORK
 from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, stamp
 from qorqut.native_chat.nudges import isolated
+from qorqut_operations.storage.database import labelled
 
 from . import access, inbox
 from .engine import Engine, needs
@@ -221,12 +222,12 @@ class WorkflowRuns:
                 LOG.warning('Workflow run step failed', exc_info=True)
 
     def _start_engine_runs(self) -> None:
-        with self.database.read() as uow:
+        with labelled(self.database, 'workflow_runs.runs.start_engine_runs'), self.database.read() as uow:
             waiting = [row[0] for row in uow.connection.execute(
                 f"SELECT id FROM {RUNS} WHERE state='queued' AND engine_run_id IS NULL ORDER BY queued_at, rowid LIMIT ?",
                 (ENGINE_BATCH,))]
         for identity in waiting:
-            with self.database.read() as uow:
+            with labelled(self.database, 'workflow_runs.runs.start_engine_runs'), self.database.read() as uow:
                 run = uow.repository(RUNS).get(identity)
             try:
                 self._start_engine_run(run)
@@ -279,7 +280,7 @@ class WorkflowRuns:
 
     def _settle_engine_runs(self) -> None:
         """Cancel the engine run of every abandoned or cancelled run that still has one, then record that it was dealt with."""
-        with self.database.read() as uow:
+        with labelled(self.database, 'workflow_runs.runs.settle_engine_runs'), self.database.read() as uow:
             waiting = [(row['id'], row['engine_run_id']) for row in uow.connection.execute(
                 f"SELECT id, engine_run_id FROM {RUNS} WHERE state IN ('abandoned','cancelled') AND engine_run_id IS NOT NULL "
                 'AND engine_settled_at IS NULL ORDER BY finished_at, id LIMIT ?', (ENGINE_BATCH,))]

@@ -89,23 +89,26 @@ def heading(held, title):
     return f'{label} "{title}"' if title else label
 
 
-def render(held, title=None, further=None):
+def render(held, title=None, further=None, public=None):
     """The state as text, the form agents receive. A level with no entries and no questions is its title only. ``further`` is
-    an optional ``{'subtasks': n, 'approvals': n, 'reports': n}``; zero counts are left out and none at all omits the line."""
+    an optional ``{'subtasks': n, 'approvals': n, 'reports': n}``; zero counts are left out and none at all omits the line.
+    ``public`` maps an entry's or a question's internal id to the public id shown in its place."""
     if empty(held):
         return heading(held, title)
+    shown = (public or {}).get
     lines = [f'{heading(held, title)} — what holds now (revision {held["revision"]})']
     if held['goal']:
         lines.append(f'Goal: {held["goal"]["text"]}')
     for name, rows in (('Decisions', held['decisions']), ('Facts', held['facts'])):
         if rows:
             lines.append(f'{name}:')
-            lines.extend(f'- [{row["id"]}] {row["text"]} ({day(row["created_at"])})' for row in rows)
+            lines.extend(f'- [{shown(row["id"], row["id"])}] {row["text"]} ({day(row["created_at"])})' for row in rows)
     if held['progress']:
         lines.append(f'Progress: {held["progress"]["text"]} ({day(held["progress"]["created_at"])})')
     if held['questions']:
         lines.append('Open questions for the owner:')
-        lines.extend(f'- [{row["id"]}{", blocks" if row["blocking"] else ""}] {row["text"]}' for row in held['questions'])
+        lines.extend(f'- [{shown(row["id"], row["id"])}{", blocks" if row["blocking"] else ""}] {row["text"]}'
+                     for row in held['questions'])
     counts = [f'{n} {noun if n == 1 else noun + "s"}' for noun, n in
               (('subtask', (further or {}).get('subtasks', 0)), ('approval', (further or {}).get('approvals', 0)),
                ('report', (further or {}).get('reports', 0))) if n]

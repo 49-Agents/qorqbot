@@ -57,7 +57,10 @@ const focusJournal = (() => {
   async function paintCached(root, handle, isLive) {
     const rows = await readCache();
     if (!rows || !isLive() || ntLoadedScope === KEY || !root.querySelector('.nt-loading')) return;
+    // The kept copy is painted as the first page only: the next cursor and the server's total are unknown
+    // until ntFetch answers. Pinned pages are always on page 1, so the default page still opens from it.
     ntNotes = rows; ntLoadedScope = KEY;
+    ntNext = null; ntTotal = rows.length; ntLoadedPages = 1;
     ntRender();
     await pickDefault(handle);
   }
@@ -109,8 +112,10 @@ const focusJournal = (() => {
     host.replaceChildren(root);
     let dead = false;
     const isLive = () => !dead && !!p.focusMount?.isConnected && p.view === 'focus';
-    // The kept list paints at once when it is already read; otherwise as soon as it is.
-    if (cached && ntLoadedScope !== '/root') { ntNotes = cached; ntLoadedScope = '/root'; }
+    // The kept list paints at once when it is already read; otherwise as soon as it is. Either way it is the
+    // first page only until the server answers: pinned pages are always on page 1, so carryOver and the default
+    // page still find what they look for there.
+    if (cached && ntLoadedScope !== '/root') { ntNotes = cached; ntLoadedScope = '/root'; ntNext = null; ntTotal = cached.length; ntLoadedPages = 1; }
     const handle = journalMount(root, {scope: '/root', isCurrent: isLive});
     if (ntLoadedScope === '/root') void pickDefault(handle);
     else if (typeof indexedDB !== 'undefined') void paintCached(root, handle, isLive);

@@ -210,6 +210,31 @@ runs: always                  # optional: only with set-up kind none and no tool
 | `agents.allowed` | Yes | The roles the extension may be switched on for, by Qorqbot's role ids: `ordubashy`, `global-worker`, `learning-applier`. Not empty, unless `runs` is `always` |
 | `agents.on_after_setup` | No | The roles it is on for once it is `ready`, until somebody switches it. Empty means nobody until asked |
 | `runs` | No | Only `always`. The extension's services run whenever it is loaded and `ready`, with no agent that it is on for ([section 10](#10-the-code-part), rule 9). Allowed only with set-up kind `none`, and only for an extension that declares no tool (refused when its code is loaded otherwise). `agents.allowed` may then be empty. Without it, nothing changes |
+| `workspace` | No | One tab in the agent's right-hand pane that lists the extension's own record types across every project. `name` (1 to 40 characters) and one to four `lists`. Qorqbot draws it; the extension ships no dashboard code. Without it, nothing changes |
+
+**The pane tab**
+
+```yaml
+workspace:
+  name: Content
+  lists:
+    - {id: pieces, label: Pieces of content, icon: pencil, record_types: [content_piece, content_blob]}
+    - {id: posts, label: Posts, icon: newspaper, record_types: [content_posting, content_post]}
+```
+
+- A list has an `id` of lowercase letters, digits and underscores, unique in the declaration; a `label` of 1 to 40
+  characters; an `icon` that is one of `pencil`, `newspaper`, `list`, `image` and `video`; and `record_types`: one to
+  eight ids, each declared in this extension's own `plugin/records.yaml` ([section 9](#9-record-types)).
+- The type's key is `ext_` and the extension's id, so it never takes the key of a view the pane already has; the tab
+  shows the workspace's `name` and the icon of its first list.
+- The tab exists while the extension is `ready` and on for at least one agent, as its record types do, and it follows a
+  switch or a status change without a restart. Qorqbot offers it to the roles the extension is on for.
+- The owner sees one button per list. Below it, the selected list's records are grouped by project; a Story is a parent
+  row and the records whose `parent_id` is that Story are nested under it. A title opens the record in the pane. A
+  record whose `fields.file` is a path shows an "Open file" button that opens it in the file viewer.
+- Above the lists is the same pending-Signoff queue as the Focus view, showing only the signoffs whose source is a
+  record in one of this tab's lists.
+- No dashboard code of the extension is loaded for this tab: it is part of Qorqbot ([section 11](#11-what-qorqbot-provides-for-every-extension)).
 
 Set-up kinds:
 
@@ -232,7 +257,9 @@ gives agents nothing of that extension, and the extension shows as `needs_attent
   (`whatsapp`, `whatsapp-groups`). It is not the id of a skill that ships with Qorqbot.
 - The front matter has exactly `name` (`qorqut-plugin-<skill id>`), `description` and `read_for`.
 - `read_for` is one line that names the kind of work and, in backticks, the tools the skill covers (`whatsapp_*` covers
-  every tool with that start). Qorqbot already holds this line to 160 characters for every skill.
+  every tool with that start). Qorqbot already holds this line to 160 characters for every skill. A token must not cover
+  any tool Qorqbot ships itself; `content_*` would also cover Qorqbot's `content_get`. Name a longer start, such as
+  `content_blob_*`.
 - Every tool of the extension is covered by one skill. Qorqbot refuses a covered tool until the agent has read the skill.
 - Tool descriptions name only skills managed by Qorqbot; an agent's own installed skills can still be enforced by the gate without appearing in a description.
 
@@ -575,6 +602,7 @@ An extension author writes none of the following.
 | The index of downloadable extensions | One file next to the app, written for each app release: for each extension its id, version, name, summary, app versions, platforms, set-up kind and required extensions, and for each bundle its platform, address, checksum and size |
 | Hooks and nudges | Reads every switched-on extension's `hooks.yaml` and delivers the texts at the five points |
 | Record types | Reads every installed extension's `records.yaml` |
+| The pane tab | Draws the `workspace` declaration's lists of the extension's own record types, by project, from `tasks_records_list` ([section 6](#6-the-manifest)). The extension ships no dashboard code |
 | The checker | [Section 12](#12-the-checker) |
 
 `extensions_setup` is Ordubashy's: the owner sets up on the Connections card, the only place to sign in or scan a code.
@@ -589,8 +617,8 @@ entries that are not installed.
 One checker reads an extension folder and refuses it when a rule is broken. It runs in CI, when a bundle is built, and in
 the installer.
 
-What exists of it today is `qorqut/extension_contract.py`. Reading files only, it checks rules 1 to 4, 6 and 7, and the
-workflow files. With `--load` it also loads the code part, in a process of its own that ends by itself and answers only
+What exists of it today is `qorqut/extension_contract.py`. Reading files only, it checks rules 1 to 4, 6, 7 and 14, and
+the workflow files. With `--load` it also loads the code part, in a process of its own that ends by itself and answers only
 data, and checks rule 5 (the tool names), rule 8 and rule 10. Qorqbot runs it at start on every extension folder it
 finds: a folder that breaks a rule is not loaded and shows in the list as `needs_attention` with the broken rule as its
 note. The bundle builder runs it on the folder with `--load`, so a bundle whose code does not load is not built. Qorqbot
@@ -637,7 +665,8 @@ these checks and says so in one line.
 3. `delivery`, `platforms`, `setup.kind`, `runs` and `agents` hold allowed values; a role is one of Qorqbot's role ids.
    `runs` is `always` only with set-up kind `none` and, once the code is loaded, only when the extension declares no tool.
 4. Every skill has its three front-matter lines, its id starts with the extension id and is not the id of a skill that
-   ships with Qorqbot, and its files pass the rules Qorqbot has for every skill.
+   ships with Qorqbot, its `read_for` names no token that covers a tool Qorqbot ships itself, and its files pass the
+   rules Qorqbot has for every skill.
 5. Every tool name starts with `<id>_`, and every tool is covered by one skill's `read_for`.
 6. Every `hooks.yaml` entry has a known point, a text file under `instructions/` that exists and is not empty, and
    only known conditions, given only where a condition is allowed ([section 8](#8-hooks-and-nudges)). `setup.guide` is
@@ -649,6 +678,9 @@ these checks and says so in one line.
 11. No file of the default download names a downloadable extension.
 12. The version is higher than the last released one when any file changed.
 13. A bundle holds no `tests` folder.
+14. A `workspace` declaration has a `name` of 1 to 40 characters and one to four `lists`; each list has an `id` of
+    lowercase letters, digits and underscores, once, a `label` of 1 to 40 characters, a known `icon`, and one to eight
+    record type ids, each declared in the extension's own `plugin/records.yaml`.
 
 Beyond the numbered rules it checks that a workflow's id equals its file name and refers only to its own extension, that
 the plugin part loads as a package of the agentic layer, and that the folder holds no symbolic link. The code that reads

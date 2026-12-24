@@ -124,7 +124,8 @@ refuses. Each refusal is a wasted round trip, and the refusal does not say what 
 
 - A refused command names the closest supported command when there is one, and says plainly when a command of the
   underlying tool is closed on purpose (browser launch and shutdown, `connect`, `close`, `cookies`, `storage`, `network`,
-  `set` other than the viewport, `mouse`, `clipboard`, `download`).
+  `set` other than the viewport, `mouse`, `clipboard`). `download` was in that list; it is open since, through the
+  `download` command.
 - Options are checked per command against a table; an option not in the table is refused as today. `--session`, `--cdp`,
   `--config` and the other lifecycle options stay refused everywhere, in every position.
 - How `read` gets the address and title, whether `find` refuses an ambiguous match, and whether `eval` runs several

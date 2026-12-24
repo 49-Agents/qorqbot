@@ -22,7 +22,7 @@ import logging
 import time
 
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import PlanBuilder, page_position, schema, timestamp, utc_clock
+from qorqut_operations.application.plans import PlanBuilder, UUID, page_position, schema, timestamp, utc_clock
 from qorqut_operations.project_lifecycle import is_archived_project
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
 from qorqut_operations.records.references import KINDS, Ref, References
@@ -48,7 +48,6 @@ RETRY_BASE_SECONDS, RETRY_CAP_SECONDS, DEFER_SECONDS = 30, 900, 600
 DUE_SORT = "COALESCE(CASE WHEN state='due' THEN due_at END, next_at, due_at, created_at)"
 
 ID = {"type": "string", "minLength": 1, "maxLength": 200}
-UUID = {"type": "string", "format": "uuid"}
 REVISION = {"type": "integer", "minimum": 1}
 TEXT = {"type": "string", "minLength": 1, "maxLength": 240,
         "description": instruction_text('service-one-concise-sentence-the-recipient-will-read-when')}

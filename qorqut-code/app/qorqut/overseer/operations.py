@@ -1,6 +1,7 @@
 """Authenticated host operations over the portable Overseer layer."""
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
+from qorqut_operations.application.plans import UUID
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError
 from qorqut.errors import domain_error_from_agentic
@@ -16,7 +17,7 @@ from .invocation import start_from_owner
 
 _OBJ = {'type': 'object'}
 _STR = {'type': 'string', 'minLength': 1, 'maxLength': 200}
-_UUID = {'type': 'string', 'format': 'uuid'}
+_UUID = UUID
 _PAGE = {'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'cursor': {'type': 'string', 'maxLength': 4096}}
 _TASK_REF = {'type': 'object', 'additionalProperties': False,
     'required': ['provider', 'kind', 'id', 'revision', 'namespace'], 'properties': {
@@ -116,7 +117,7 @@ class OverseerOperations:
             if name == 'overseer_development_task_create':
                 from qorqut_operations.contracts import plain
                 task_schema = plain(self.runtime.registry.get('tasks_create').input_schema)
-                task_schema['properties']['project_id'] = {'type': ['string', 'null'], 'format': 'uuid'}
+                task_schema['properties']['project_id'] = {'anyOf': [UUID, {'type': 'null'}]}
                 properties = {**properties, 'task': task_schema}
             self.runtime.registry.register(OperationDescriptor(name, _schema(properties, required), effect_kind='compound',
                 supports_signoff=False, exposure=frozenset({'mcp'}), scope_kinds=frozenset({'global'}),

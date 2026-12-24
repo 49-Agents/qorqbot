@@ -29,11 +29,12 @@ TABLES = frozenset({
 
 # Every table the Signoff detail (``GET /signoffs/{id}``) reads, for every kind of Signoff: the Signoff, its notes, attention flags,
 # report Task (and the Task's title) and draft versions, the jobs an approval started (the execution state, and what an outcome
-# callback shows of them), and who the owner is and what the context may reach, with the profiles a browser request's tab names.
+# callback shows of them), who the owner is and what the context may reach, with the profiles a browser request's tab names, and
+# the public ids every record is shown under.
 # A test runs the read on every kind of Signoff under SQLite's authorizer and fails when it reads a table that is not named here.
 DETAIL_TABLES = frozenset({
     'signoffs', 'signoff_notes', 'signoff_attention', 'signoff_report_tasks', 'tasks', 'signoff_draft_revisions', 'jobs',
-    'installation', 'principals', 'agent_profiles', 'projects',
+    'installation', 'principals', 'agent_profiles', 'projects', 'public_ids',
 })
 
 

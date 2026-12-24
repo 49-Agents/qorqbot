@@ -31,6 +31,7 @@ from qorqut.catalog.packages import artifact_file, skill_file_problem, skill_met
 from qorqut.catalog.sources import load_sources
 from qorqut.extensions import EXTENSION_ID, FACTORY, SOURCE_KEY
 from qorqut_agentic.authoring import read_snapshot
+from qorqut_agentic.behavior.instructions import skill_gate_covers, skill_gate_tools
 from qorqut_agentic.errors import AgenticError
 from qorqut_agentic.files import OverlaySource
 from qorqut_agentic.layout import import_dir
@@ -66,13 +67,21 @@ CONDITION_POINTS = ("after_tool", "stop")  # Only these points have a turn whose
 RECORD_KEYS = frozenset({"id", "based_on", "label", "plural", "fields"})
 RECORD_FIELD_KEYS = frozenset({"id", "label", "type", "values"})
 RECORD_BASES = tuple(name for name in TYPES if name != "email")  # contract section 15: not on `email`
+# ``workspace``: one pane tab of record lists over the extension's own record types (contract section 6).
+WORKSPACE_KEYS = frozenset({"name", "lists"})
+WORKSPACE_LIST_KEYS = frozenset({"id", "label", "icon", "record_types"})
+WORKSPACE_ICONS = ("pencil", "newspaper", "list", "image", "video")  # the names the dashboard draws
+WORKSPACE_NAME_MAX = 40
+WORKSPACE_LABEL_MAX = 40
+WORKSPACE_LISTS_MAX = 4
+WORKSPACE_RECORD_TYPES_MAX = 8
 MANIFEST_KEYS = frozenset({"contract", "id", "name", "summary", "version", "delivery", "platforms", "requires", "code",
-                           "setup", "agents", "runs"})
+                           "setup", "agents", "runs", "workspace"})
 # The one value of ``runs``: the extension's services run whenever it is loaded and ready, with no agent it is on for.
 RUNS_ALWAYS = "always"
-CHECKED = ("1, 2, 3, 4, 6, 7, the README and plugin-part layout, the hook text files, the set-up guide, the workflow "
+CHECKED = ("1, 2, 3, 4, 6, 7, 14, the README and plugin-part layout, the hook text files, the set-up guide, the workflow "
            "files, the skill files, symbolic links, skill names taken by packages that ship with Qorqbot and that the "
-           "plugin part loads in the agentic layer")
+           "plugin part loads in the agentic layer, skill read_for tokens that cover Qorqbot's own tools")
 NOT_CHECKED = "5, 8, 9, 10, 11, 12, 13"
 APP = Path(__file__).resolve().parents[1]
 
@@ -88,6 +97,24 @@ class SetupField:
     id: str
     label: str
     secret: bool = False
+
+
+@dataclass(frozen=True)
+class WorkspaceList:
+    """One list of a ``workspace`` declaration: its id, its label, its icon and the record types it lists."""
+
+    id: str
+    label: str
+    icon: str
+    record_types: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Workspace:
+    """The ``workspace`` declaration: one pane tab, named, holding one to four lists of record types."""
+
+    name: str
+    lists: tuple[WorkspaceList, ...]
 
 
 @dataclass(frozen=True)
@@ -116,6 +143,8 @@ class Manifest:
     # ``runs``: ``"always"`` for an extension whose services run whenever it is loaded and ``ready``, with no agent that it is
     # on for (the set-up kind is ``none``, it declares no tool and ``agents.allowed`` may be empty); None for every other.
     runs: str | None = None
+    # ``workspace``: one pane tab of lists over the extension's own record types (``Workspace``), or None.
+    workspace: Workspace | None = None
 
 
 def _text(value: Any) -> bool:
@@ -183,6 +212,18 @@ def shipped_skill_names() -> frozenset[str]:
     if not path.is_file():
         return frozenset()
     return skill_names_of(load_sources(APP.parents[1], config_path=path))
+
+
+@cache
+def core_tool_names() -> frozenset[str]:
+    """The operation names and aliases of Qorqbot's own catalog, with no extension selected: the tools that no skill's
+    ``read_for`` may cover (contract section 7). The registry lists its entries (``entries``) and the aliases of the
+    operations installed on it (``installed``); this reads both as they are, without registering a handler."""
+    from qorqut.composition.catalog import builtin_registry  # It imports much of the app, so only when this is asked.
+    registry = builtin_registry()
+    names = {entry.name for entry in registry.entries()}
+    names.update(alias for descriptor in registry.installed() for alias in descriptor.aliases)
+    return frozenset(names)
 
 
 def _read(path: Path) -> tuple[Any, str | None]:
@@ -331,6 +372,58 @@ def _manifest_findings(data: Any, folder: Path) -> list[str]:
                 for role in later:
                     if isinstance(allowed, list) and role in SUPPORTED_GLOBAL_ROLES and role not in allowed:
                         found.append(f"`agents.on_after_setup` names {role!r}, which is not in `agents.allowed`.")
+    found.extend(_workspace_findings(data, folder))
+    return found
+
+
+def _workspace_findings(data: Mapping, folder: Path) -> list[str]:
+    """The ``workspace`` declaration: a name, one to four lists with an id, a label, a known icon and one to eight record
+    type ids that the extension's own ``records.yaml`` declares (contract section 6)."""
+    if "workspace" not in data:
+        return []
+    value = data["workspace"]
+    if not isinstance(value, dict):
+        return ["`workspace` must be a mapping with `name` and `lists`."]
+    found = _unknown("`workspace`", value, WORKSPACE_KEYS)
+    name = value.get("name")
+    if not _text(name) or len(name) > WORKSPACE_NAME_MAX:
+        found.append(f"`workspace.name` must be 1 to {WORKSPACE_NAME_MAX} characters.")
+    lists = value.get("lists")
+    if not isinstance(lists, list) or not 1 <= len(lists) <= WORKSPACE_LISTS_MAX:
+        found.append(f"`workspace.lists` must be a list of 1 to {WORKSPACE_LISTS_MAX} lists.")
+        return found
+    ext_id = data.get("id")
+    declared = _record_ids(folder, ext_id if isinstance(ext_id, str) else folder.name)
+    seen: list[str] = []
+    for number, entry in enumerate(lists, 1):
+        where = f"`workspace.lists` entry {number}"
+        if not isinstance(entry, dict):
+            found.append(f"{where} must be a mapping.")
+            continue
+        found.extend(_unknown(where, entry, WORKSPACE_LIST_KEYS))
+        list_id = entry.get("id")
+        if not isinstance(list_id, str) or not TYPE_ID.fullmatch(list_id):
+            found.append(f"{where} has an `id` that is not lowercase letters, digits and underscores.")
+        else:
+            seen.append(list_id)
+            where = f"The list {list_id!r}"
+        label = entry.get("label")
+        if not _text(label) or len(label) > WORKSPACE_LABEL_MAX:
+            found.append(f"{where} needs a `label` of 1 to {WORKSPACE_LABEL_MAX} characters.")
+        if entry.get("icon") not in WORKSPACE_ICONS:
+            found.append(f"{where} must have `icon` as one of {', '.join(WORKSPACE_ICONS)}.")
+        record_types = entry.get("record_types")
+        if not (isinstance(record_types, list) and 1 <= len(record_types) <= WORKSPACE_RECORD_TYPES_MAX
+                and all(isinstance(item, str) and TYPE_ID.fullmatch(item) for item in record_types)):
+            found.append(f"{where} must have `record_types` as a list of 1 to "
+                         f"{WORKSPACE_RECORD_TYPES_MAX} record type ids.")
+        else:
+            if len(set(record_types)) != len(record_types):
+                found.append(f"{where} names a record type twice.")
+            for record_type in record_types:
+                if record_type not in declared:
+                    found.append(f"{where} names the record type {record_type!r}, which its records.yaml does not declare.")
+    found.extend(f"`workspace.lists` repeats the id {list_id!r}." for list_id, count in Counter(seen).items() if count > 1)
     return found
 
 
@@ -378,7 +471,16 @@ def load_manifest(folder: Path) -> Manifest:
         agents_allowed=tuple(data["agents"]["allowed"]),
         agents_on_after_setup=tuple(data["agents"].get("on_after_setup", ())),
         setup_guide=data["setup"].get("guide"), setup_sign_in=data["setup"].get("sign_in", False),
-        setup_tools=tuple(data["setup"].get("tools", ())), runs=data.get("runs"))
+        setup_tools=tuple(data["setup"].get("tools", ())), runs=data.get("runs"),
+        workspace=_workspace(data.get("workspace")))
+
+
+def _workspace(value: Any) -> Workspace | None:
+    """The ``workspace`` declaration of a manifest that has passed the findings, or None."""
+    if not isinstance(value, dict):
+        return None
+    return Workspace(value["name"], tuple(WorkspaceList(item["id"], item["label"], item["icon"],
+                                                         tuple(item["record_types"])) for item in value["lists"]))
 
 
 def _code_findings(folder: Path, ext_id: str) -> list[str]:
@@ -441,7 +543,7 @@ def _skill_file_findings(plugin: Path, folder: Path) -> list[str]:
     return found
 
 
-def _skill_findings(plugin: Path, ext_id: str, shipped: frozenset[str]) -> list[str]:
+def _skill_findings(plugin: Path, ext_id: str, shipped: frozenset[str], core_tools: frozenset[str]) -> list[str]:
     found = []
     for folder in _skill_folders(plugin):
         where = f"The skill {folder.name!r}"
@@ -471,10 +573,26 @@ def _skill_findings(plugin: Path, ext_id: str, shipped: frozenset[str]) -> list[
         if "description" in meta and not _text(meta["description"]):
             own.append(f"{where} has an empty description.")
         found.extend(own)
+        found.extend(_read_for_findings(folder.name, meta, core_tools))
         # Then the front matter rules every managed skill is held to, where the rules above leave nothing to say.
         problem = None if own else skill_metadata_problem(meta, skill_name(folder.name), path.relative_to(plugin))
         if problem:
             found.append(f"{where} is refused as a managed skill: {problem}.")
+    return found
+
+
+def _read_for_findings(folder: str, meta: Mapping, core_tools: frozenset[str]) -> list[str]:
+    """The ``read_for`` tokens that would also gate a tool of Qorqbot's own catalog. The gate covers every tool a listed
+    skill's token matches, Qorqbot's own included, so a token that covers one is a finding (contract section 7)."""
+    found = []
+    for token in skill_gate_tools(meta.get("read_for")):
+        covered = sorted(name for name in core_tools if skill_gate_covers(token, name))
+        if not covered:
+            continue
+        shown = covered[:3]
+        tools = ", ".join(shown[:-1]) + " and " + shown[-1] if len(shown) > 1 else shown[0]
+        found.append(f"The skill `{folder}` names `{token}` in read_for, which also covers Qorqbot's own tools {tools}: "
+                     "name only this extension's tools.")
     return found
 
 
@@ -814,10 +932,12 @@ def _identity(folder: Path) -> str:
     return folder.name
 
 
-def check_folder(folder: Path, *, shipped: frozenset[str] | None = None) -> list[str]:
+def check_folder(folder: Path, *, shipped: frozenset[str] | None = None,
+                 core_tools: frozenset[str] | None = None) -> list[str]:
     """Every way ``folder`` breaks the rules this module checks, one sentence each. Empty means it passes. The
     agentic-layer load is checked only once every other rule passes. ``shipped`` are the managed skill names of the
-    packages that ship with Qorqbot (``skill_names_of``); without them, those of this source tree."""
+    packages that ship with Qorqbot (``skill_names_of``); without them, those of this source tree. ``core_tools`` are
+    the operation names and aliases of Qorqbot's own catalog (``core_tool_names``); without them, that set."""
     folder = Path(folder).resolve()
     if not folder.is_dir():
         return [f"{folder} is not a folder."]
@@ -840,7 +960,8 @@ def check_folder(folder: Path, *, shipped: frozenset[str] | None = None) -> list
     found.extend(_code_findings(folder, ext_id))
     found.extend(_guide_findings(folder, plugin))
     if plugin.is_dir():
-        found.extend(_skill_findings(plugin, ext_id, shipped_skill_names() if shipped is None else shipped))
+        found.extend(_skill_findings(plugin, ext_id, shipped_skill_names() if shipped is None else shipped,
+                                     core_tool_names() if core_tools is None else core_tools))
         found.extend(read_hooks(_folder_reader(plugin), extension_id=ext_id)[1])
         found.extend(read_record_types(_folder_reader(plugin), extension_id=ext_id)[1])
         found.extend(_workflow_findings(plugin, ext_id))
@@ -866,12 +987,13 @@ def _record_ids(folder: Path, ext_id: str) -> set[str]:
     return {item["id"] for item in types}
 
 
-def check_folders(folders: Iterable[Path], *, shipped: frozenset[str] | None = None) -> dict[str, list[str]]:
+def check_folders(folders: Iterable[Path], *, shipped: frozenset[str] | None = None,
+                  core_tools: frozenset[str] | None = None) -> dict[str, list[str]]:
     """``check_folder`` for each folder, keyed by folder name, plus the findings that need several folders."""
     folders = [Path(folder).resolve() for folder in folders]
     names = Counter(folder.name for folder in folders)
     keys = [folder.name if names[folder.name] == 1 else str(folder) for folder in folders]
-    result = {key: check_folder(folder, shipped=shipped) for key, folder in zip(keys, folders)}
+    result = {key: check_folder(folder, shipped=shipped, core_tools=core_tools) for key, folder in zip(keys, folders)}
     linked = {key for key, folder in zip(keys, folders) if _link_findings(folder)}  # Read nothing through a link.
     ids = {key: folder.name if key in linked else _identity(folder) for key, folder in zip(keys, folders)}
     records = {key: set() if key in linked else _record_ids(folder, ids[key]) for key, folder in zip(keys, folders)}

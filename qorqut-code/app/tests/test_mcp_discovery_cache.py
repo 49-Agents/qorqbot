@@ -63,6 +63,32 @@ class DiscoveryCacheTests(unittest.TestCase):
         self.runtime = SimpleNamespace(registry=self.registry, resolver=resolver)
         self.transport = mcp.MCPTransport(self.runtime, None, None, caller=Caller(self.view))
 
+    def test_relay_is_listed_only_for_the_caller_who_may_relay_and_each_gets_its_own_cached_definition(self):
+        self.registry.descriptor.input_schema = {'type': 'object', 'required': ['relay'], 'properties': {
+            'note': {'type': 'string'}, 'relay': {'type': 'object'}}}
+        with patch.object(self.transport, '_may_relay', return_value=False):
+            others = self.transport._discover_tools([row(aliases=())])
+        with patch.object(self.transport, '_may_relay', return_value=True):
+            ordubashy = self.transport._discover_tools([row(aliases=())])
+        self.assertNotIn('relay', others[0].inputSchema['properties'])
+        self.assertNotIn('relay', others[0].inputSchema.get('required', []))
+        self.assertIn('note', others[0].inputSchema['properties'])
+        self.assertIn('relay', ordubashy[0].inputSchema['properties'])
+
+    def test_without_relay_takes_it_out_of_every_branch_and_leaves_other_schemas_alone(self):
+        schema = {'type': 'object', 'properties': {'relay': {}, 'a': {}}, 'required': ['relay', 'a'],
+                  'oneOf': [{'type': 'object', 'properties': {'relay': {}, 'b': {}}, 'required': ['relay']}]}
+        trimmed = mcp.without_relay(schema)
+        self.assertEqual(trimmed['properties'], {'a': {}})
+        self.assertEqual(trimmed['required'], ['a'])
+        self.assertEqual(trimmed['oneOf'][0]['properties'], {'b': {}})
+        self.assertIn('relay', schema['properties'])                 # the given schema is not changed
+        plain = {'type': 'object', 'properties': {'a': {}}}
+        self.assertIs(mcp.without_relay(plain), plain)
+
+    def test_a_delegated_caller_may_not_relay(self):
+        self.assertFalse(self.transport._may_relay(SimpleNamespace(delegation_assignment_id='a-1')))
+
     def test_cache_filters_copies_and_rebuilds(self):
         with patch.object(mcp, 'tool_schema', wraps=mcp.tool_schema) as schema:
             first = self.transport._discover_tools([row()])

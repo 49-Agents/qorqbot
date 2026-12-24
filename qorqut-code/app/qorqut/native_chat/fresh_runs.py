@@ -45,6 +45,7 @@ import time
 from qorqut_operations.contracts import DomainError
 
 from qorqut.managed_runtime import mode
+from qorqut_operations.storage.database import labelled
 
 from . import store
 
@@ -206,7 +207,7 @@ class FreshRuns:
         opener = self._opener()
         if opener is None or opener.managed is None or mode.switching(getattr(self.runtime, 'paths', None)):
             return
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.fresh_runs.step'), self.database.read() as uow:
             work = self._work(uow.connection, busy)
         for agent_id, running, start, closing in work:
             self._guarded(self._act, opener, agent_id, running, start, closing, tick)
@@ -269,7 +270,7 @@ class FreshRuns:
 
     def _began(self, agent_id, conversation):
         """When this conversation was first observed, or ``None`` while it is not bound yet."""
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.fresh_runs.began'), self.database.read() as uow:
             found = uow.connection.execute('SELECT min(observed_at) FROM native_sessions WHERE agent_id=? AND conversation_id=?',
                                            (agent_id, conversation)).fetchone()[0]
         return moment(found) if found else None
@@ -329,7 +330,7 @@ class FreshRuns:
             return
         if conversation is not None and (conversation == '' or phase != 'idle'):
             return                                   # in the middle of a turn, starting or closing: let it finish
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.fresh_runs.start'), self.database.read() as uow:
             profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
         if profile is None:
             return
@@ -392,7 +393,7 @@ class FreshRuns:
             return
         if phase != 'idle' or not opener.wakeable(agent_id):
             return
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.fresh_runs.close'), self.database.read() as uow:
             profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
         if profile is None:
             return

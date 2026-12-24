@@ -10,6 +10,8 @@ import json
 from qorqut_operations import local_time
 
 from qorqut.agents.roles import ORDUBASHY_ROLE
+from qorqut.composition import public_ids as host_public_ids
+from qorqut.transport import mcp_presentation
 from qorqut_operations.contracts import DomainError, InvocationOptions, utc_now
 from qorqut.catalog.packages import content_hash
 from .context import MAX_CONTEXT_CHARACTERS
@@ -92,11 +94,16 @@ class _Briefing:
         return result.get(key, [])
 
     def add(self, section, title, value, *, reason, read=None, limit=6500):
-        body = json.dumps(value, ensure_ascii=False, indent=2)
+        """One section, kept as it was read: it is composed once the whole briefing is known, so every internal id it
+        prints (in the record it shows and in the read hint beside it) is named in one pass."""
+        self.sections.append((section, title, value, reason, read, limit))
+
+    def composed(self, section, title, value, reason, read, limit, names):
+        body = json.dumps(mcp_presentation.named(value, names), ensure_ascii=False, indent=2)
         if len(body) > limit:
             body = body[:limit] + self.instructions.render('briefing-excerpt')
-        self.sections.append((section, f"### {title}\nIncluded because: {reason}.\n"
-            + (f"Read: {read}\n" if read else "") + "```text\n" + body + "\n```"))
+        return (section, f"### {mcp_presentation.named_text(title, names)}\nIncluded because: {reason}.\n"
+            + (f"Read: {mcp_presentation.named_text(read, names)}\n" if read else "") + "```text\n" + body + "\n```")
 
     def active(self, kind, row):
         return not (row.get("archived") or row.get("closed"))
@@ -214,6 +221,12 @@ class _Briefing:
             self.instructions.render('briefing-evidence-review'),
             self.instructions.render('briefing-grants')]
         instructions = self.instructions
+        # Every internal id the sections show is named here, in one pass, before any section is cut to its size.
+        pairs = [pair for section in self.sections for pair in
+                 (*mcp_presentation.internal_ids(section[2]), *mcp_presentation.internal_text_ids(section[1]),
+                  *mcp_presentation.internal_text_ids(section[4] or ""))]
+        public = host_public_ids.names(self.uow, pairs)
+        self.sections = [self.composed(*section, public) for section in self.sections]
         for label, names in GUIDANCE:
             available = [f"{name} [{self.tools[name]['effective_mode']}]" for name in names if name in self.tools]
             if available:

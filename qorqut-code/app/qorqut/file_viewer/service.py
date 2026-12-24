@@ -1,32 +1,44 @@
-"""The owner's file viewer: one resolver for metadata, preview, download and saved history.
+"""The owner's file viewer: one resolver for metadata, preview, download, saved history and one edit.
 
 A file is named by an operations-root-relative ``path`` (always its current
 contents) or by a registered ``document_id`` (current contents at its present
 location, or one saved version). Only the installation owner reaches this (the
-HTTP route checks that first); agents never do. Nothing here writes: viewing
-records no history and creates no document ID.
+HTTP route checks that first); agents never do. Reading records no history and
+creates no document ID; the one write, ``save``, replaces the text of a file in
+a project's own ``content`` folder (or only the text runs of an HTML page there)
+and is checked against the hash the page opened.
 """
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import posixpath
+import re
 from urllib.parse import quote, urlsplit
 
 from qorqut_operations.contracts import DomainError, InvocationContext, plain
+from qorqut.atomic_write import atomic_write
 from qorqut.composition.locations import document_location, document_path_at, document_path_at_global
 from qorqut_operations.document_history.text import BASELINE_AUTHOR, EXTERNAL_AUTHOR
 
-from . import files, previews
+from . import content_edit, files, previews, text_edits
 from .inline_images import inline_images
-from .paths import Selector, normalize_path, viewer_url
+from .paths import Selector, editable_place, normalize_path, viewer_url
 
 API = "/api/root/files"
 PAGE_EMBED_BYTES = 8 * 1024 * 1024  # A current HTML page up to this size has its local images embedded before it is served.
 DIFF_CHARS = 1024 * 1024
+EDIT_BYTES = min(1024 * 1024, previews.PREVIEW_BYTES)  # The largest file the owner may edit: 1 MiB, and never more than one whole preview.
+SAVE_REQUEST_BYTES = 4 * 1024 * 1024  # The JSON body of a save: 1 MiB of text, escaped, and its other fields.
+EDITABLE_KINDS = {"text", "markdown", "html"}
+# How the owner edits a file of each kind: a plain textarea of the whole source, and for an HTML page also its own text
+# on the rendered page (``page_text``). ``editable`` is true exactly when the list is not empty.
+EDIT_MODES = {"text": ["text"], "markdown": ["text"], "html": ["page_text", "text"]}
 HISTORY_LIMITS = {"before_version", "limit", "from_version", "to_version"}
 SYSTEM_AUTHORS = {BASELINE_AUTHOR: "History baseline (earlier edits were not recorded)",
                   EXTERNAL_AUTHOR: "Edited outside Qorqut"}
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def positive(value, name, *, maximum=2**31 - 1):
@@ -211,7 +223,7 @@ class FileViewer:
             saved = self._saved_version(ctx, row["id"], selector.version)
             return {**base, "current": False, "version": saved, "size": None, "modified_at": saved["created_at"],
                     "preview_kind": previews.kind_for(name), "binary": False,
-                    "urls": self._urls(selector, managed, name)}
+                    "urls": self._urls(selector, managed, name), "editable": False, "sha256": None, "edit_modes": []}
         opened = files.open_regular(self.root, location)
         try:
             head, _ = opened.read_preview(previews.SNIFF_BYTES)
@@ -219,7 +231,7 @@ class FileViewer:
             return {**base, "current": True, "version": None, "size": opened.size, "modified_at": opened.modified_at,
                     # A PDF has no text preview: it stays ``binary`` for readers of `content` and is shown from `pdf`.
                     "preview_kind": kind, "binary": kind in {"binary", "pdf", "video"}, "preview_limit": previews.PREVIEW_BYTES,
-                    "urls": self._urls(selector, managed, name)}
+                    "urls": self._urls(selector, managed, name), **self._edit_fields(location, opened)}
         finally:
             opened.close()
 
@@ -254,19 +266,106 @@ class FileViewer:
             saved = self.read_history(ctx, row["id"], version=selector.version)["version"]
             data = saved["content"].encode("utf-8")
             # A saved version never picks up the sibling images of today's file; their references are only counted.
-            return previews.build_preview(location.rsplit("/", 1)[-1], data[:previews.PREVIEW_BYTES],
-                                          truncated=len(data) > previews.PREVIEW_BYTES, size=len(data),
-                                          base_dir=self.base_dir(location),
-                                          embed_images=lambda text: self._embed_images(text, location, historical=True))
+            return {**previews.build_preview(location.rsplit("/", 1)[-1], data[:previews.PREVIEW_BYTES],
+                                             truncated=len(data) > previews.PREVIEW_BYTES, size=len(data),
+                                             base_dir=self.base_dir(location),
+                                             embed_images=lambda text: self._embed_images(text, location, historical=True)),
+                    "editable": False, "sha256": None, "edit_modes": []}
         location = self.document(selector)[2] if selector.is_document else selector.path
         opened = files.open_regular(self.root, location)
         try:
             data, truncated = opened.read_preview(previews.PREVIEW_BYTES)
-            return previews.build_preview(opened.name, data, truncated=truncated, size=opened.size,
-                                          base_dir=self.base_dir(location),
-                                          embed_images=lambda text: self._embed_images(text, location))
+            return {**previews.build_preview(opened.name, data, truncated=truncated, size=opened.size,
+                                             base_dir=self.base_dir(location),
+                                             embed_images=lambda text: self._embed_images(text, location)),
+                    **self._edit_fields(location, opened)}
         finally:
             opened.close()
+
+    # Editing one file in a project's own content folder
+
+    def _editable(self, location, opened):
+        """``(piece folder, file within it, sha256, preview kind)`` for the current file the owner may edit, else None.
+
+        A file is editable when it is a regular file of a project's ``content`` folder with no symlink anywhere on its
+        path (``open_regular`` has already refused those), with no hidden part below ``content``, its preview kind is
+        text, Markdown or HTML, it fits one whole preview (``EDIT_BYTES``) as valid UTF-8, it is not a registered
+        document and it is the current file. The hash is the one a save is checked against."""
+        place = editable_place(location)
+        if place is None or opened.size > EDIT_BYTES:
+            return None
+        data, truncated = opened.read_preview(EDIT_BYTES)
+        if truncated or previews.decode(data, truncated=False) is None:
+            return None
+        kind = previews.sniff(opened.name, data[:previews.SNIFF_BYTES])
+        if kind not in EDITABLE_KINDS:
+            return None
+        digest = opened.sha256(EDIT_BYTES)
+        if digest is None or self.managed_for_path(location) is not None:
+            return None
+        return (*place, digest, kind)
+
+    def _edit_fields(self, location, opened):
+        """The ``editable``/``sha256``/``edit_modes`` fields of a metadata or content answer for this current file."""
+        place = self._editable(location, opened)
+        modes = list(EDIT_MODES.get(place[3], ())) if place else []
+        return {"editable": bool(modes), "sha256": place[2] if place else None, "edit_modes": modes}
+
+    def save(self, selector, text=None, expected_sha256=None, *, edits=None):
+        """Replace one editable file's text atomically, then commit it in its piece folder's own repository.
+
+        Exactly one of ``text`` (the whole source, as the textarea holds it) and ``edits`` (``text_edits``'s list of
+        text-run changes, allowed only for an HTML page) is given. Never creates a file and never writes outside the
+        area ``_editable`` allows. After a successful apply the save continues exactly as a text save: a file whose
+        current hash is not ``expected_sha256`` is refused before anything is written, so a concurrent edit is never
+        overwritten; an edit set that names no run is refused the same way, and a text that is byte-identical to the
+        file as it is now writes nothing and touches no repository."""
+        location = selector.path
+        if location is None:
+            raise DomainError("validation_error", "A save names a file path")
+        if (text is None) == (edits is None):
+            raise DomainError("validation_error", "A save names exactly one of text or edits")
+        data = None
+        if edits is None:
+            if not isinstance(text, str):
+                raise DomainError("validation_error", "text must be a string")
+            try:
+                data = text.encode("utf-8")
+            except UnicodeEncodeError:
+                raise DomainError("validation_error", "The text is not valid UTF-8") from None
+            if len(data) > EDIT_BYTES:
+                raise DomainError("validation_error", "The text is larger than 1 MiB")
+        if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
+            raise DomainError("validation_error", "expected_sha256 must be the file's sha256 as the page read it")
+        opened = files.open_regular(self.root, location)
+        try:
+            place = self._editable(location, opened)
+            if place is None:
+                raise DomainError("forbidden", "This file is not an editable file in a project's content folder")
+            current, _ = opened.read_preview(EDIT_BYTES)
+            mode = opened.mode
+            if edits is not None:
+                if place[3] != "html":
+                    raise DomainError("validation_error", "edits apply only to an HTML page")
+                # The file was read as whole valid UTF-8 (``_editable`` checked it), so decoding keeps every byte.
+                edited = text_edits.apply_text_edits(current.decode("utf-8"), edits)
+                try:
+                    data = edited.encode("utf-8")
+                except UnicodeEncodeError:
+                    raise DomainError("validation_error", "The text is not valid UTF-8") from None
+                if len(data) > EDIT_BYTES:
+                    raise DomainError("validation_error", "The text is larger than 1 MiB")
+            if opened.sha256(EDIT_BYTES) != expected_sha256:
+                raise DomainError("conflict", "This file changed since it was opened")
+        finally:
+            opened.close()
+        answer = {"path": location, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                  "committed": False, "version": None, "unchanged": data == current}
+        if answer["unchanged"]:
+            return answer     # Nothing changed: the file keeps its bytes, its time and its repository.
+        atomic_write(self.root / location, data, mode=mode)
+        committed, version = content_edit.record(self.root / place[0], place[1])
+        return {**answer, "committed": committed, "version": version}
 
     def _embed_images(self, text, location, *, historical=False):
         rendered, counts = inline_images(text, self.base_dir(location), None if historical else lambda path: files.open_regular(self.root, path))

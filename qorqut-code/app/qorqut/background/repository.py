@@ -6,10 +6,11 @@ import subprocess
 from qorqut.composition.locations import project_root
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.background.programs import ProgramResult
+from qorqut_operations.storage.database import labelled
 
 
 def repository_status(control, arguments):
-    with control.service.database.read() as uow:
+    with labelled(control.service.database, 'background.repository.repository_status'), control.service.database.read() as uow:
         project = uow.repository("projects").get(control.project_id, required=True)
     paths = control.service.paths
     root = paths.operations.resolve(strict=True)

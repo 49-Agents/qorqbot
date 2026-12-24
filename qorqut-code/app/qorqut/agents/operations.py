@@ -9,6 +9,7 @@ import difflib
 import json
 from uuid import UUID
 
+from qorqut_operations.application.plans import UUID as ID_SCHEMA
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import (ChangePreview, ChangeSet, DomainError, ExpectedTarget, FieldChange,
                                          PreparedChange, PreviewResource, Principal, ResourceRef, StructuredPreview,
@@ -25,7 +26,7 @@ from .global_scope import active_global
 from .resolver import contract_tools_in_effect, effective_tool_policy
 from .worker_access import require_worker_manager
 
-UUID_SCHEMA = {"type": "string", "format": "uuid"}
+UUID_SCHEMA = ID_SCHEMA
 EMAIL_MANAGEMENT_PLUGIN_ID = plugin_defaults.EMAIL_PLUGIN
 DEFAULT_EMAIL_MANAGEMENT_CONFIG = plugin_defaults.default_config(EMAIL_MANAGEMENT_PLUGIN_ID)
 EDITABLE = {key: value for key, value in PROFILE_SCHEMA["properties"].items()

@@ -75,7 +75,8 @@ class BackendPassTests(unittest.TestCase):
         @contextmanager
         def read():
             yield NS(connection=None)
-        runtime = NS(require_authority=lambda: None, paths=None, database=NS(read=read),
+        runtime = NS(require_authority=lambda: None, paths=None,
+                     database=NS(read=read, observe=lambda _name: nullcontext()),
                      application=NS(writer_admission=NS(writer=nullcontext)), attention_runtime=NS(send_due=send_due))
         engine = NS(candidates=lambda agents: list(agents), unsettled=lambda **_: [])
         backend = NudgeBackend(runtime, engine, None, None, None, lambda _agent: nullcontext())

@@ -12,6 +12,7 @@ from qorqut_operations.tasks.relocation import Relocation
 from qorqut_operations.timeline import state as timeline_state
 
 from qorqut.domains.tasks.relocation import HostRelocation
+from qorqut.composition import public_ids as host_public_ids
 from qorqut.domains.timeline import NO_GLOBAL, NO_GLOBAL_ANSWER, NO_GLOBAL_READ, Timeline
 
 from test_single_source import Fixture
@@ -234,17 +235,19 @@ class TimelineTests(Fixture):
         asked = self.asked(self.item, [{'action': 'ask', 'text': 'Pay creator F. in dollars?', 'blocking': True},
                                        {'action': 'ask', 'text': 'Pay on Fridays?', 'blocking': False}])['filed']['questions']
         child = self.task(self.lead, 'Subtask', parent_id=self.work['id'])
+        # The text an agent receives names each entry and question by its public id, never by the internal one.
+        public = host_public_ids.names(self.db, [('timeline', identity) for identity in (decision, fact, *asked)])
         self.assertEqual(self.read(self.item)['text'], '\n'.join([
             'Task "Pay creators" — what holds now (revision 6)',
             'Goal: Pay every approved creator by 20 November.',
             'Decisions:',
-            f'- [{decision}] Pay through one provider only. (13 Nov)',
+            f'- [{public[decision]}] Pay through one provider only. (13 Nov)',
             'Facts:',
-            f'- [{fact}] The hold on creator R. was cleared. (13 Nov)',
+            f'- [{public[fact]}] The hold on creator R. was cleared. (13 Nov)',
             'Progress: 9 of 14 paid; 5 wait for invoices. (13 Nov)',
             'Open questions for the owner:',
-            f'- [{asked[0]}, blocks] Pay creator F. in dollars?',
-            f'- [{asked[1]}] Pay on Fridays?',
+            f'- [{public[asked[0]]}, blocks] Pay creator F. in dollars?',
+            f'- [{public[asked[1]]}] Pay on Fridays?',
             'Further reading: 1 subtask (timeline_get with history)']))
         self.assertEqual(goal, self.read(self.item)['state']['goal']['id'])
         links = self.read(self.item, history=True)['links']

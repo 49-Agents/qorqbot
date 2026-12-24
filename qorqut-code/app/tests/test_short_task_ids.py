@@ -19,6 +19,7 @@ from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal
 from qorqut_operations.discussion.threads import owner_post, reads_as_owner_post
 from qorqut_operations.items import ItemContribution, ItemResolver
+from qorqut_operations.records import public_ids
 from qorqut_operations.records.associations import TASK_IDS
 from qorqut_operations.storage.database import Database
 from qorqut_operations.tasks import identity
@@ -52,11 +53,12 @@ class ShortTaskIdTests(unittest.TestCase):
             for project, slug in ((self.first, 'first'), (self.second, 'second')):
                 uow.repository('projects').insert({'id': project, 'name': slug.title() + ' project', 'slug': slug,
                                                      'workspace': slug})
-            # Stored Tasks: a UUID, slug ids, and ids in the short format in another project, in Global and on an
-            # archived Task.
+            # Stored Tasks: a UUID, slug ids, and ids in the short format (five characters, the older length, and six) in
+            # another project, in Global and on archived Tasks.
             legacy = ((self.first, LEGACY_UUID, False), (self.first, 'seo-autopilot', False),
                       (self.second, 'seo-copy', False), (self.second, 'abcde', False), (None, 'fghjk', False),
-                      (self.first, 'mnpqr', True), (self.second, 'k7m2p', False))
+                      (self.first, 'mnpqr', True), (self.second, 'k7m2p', False), (self.second, 'q7k2mp', False),
+                      (None, 'vwxyzk', True))
             for project, task_id, archived in legacy:
                 uow.repository('tasks', project_id=project).insert({'id': task_id, 'title': 'Legacy ' + task_id,
                                                                       'status': 'open', 'created_by': self.owner,
@@ -90,33 +92,42 @@ class ShortTaskIdTests(unittest.TestCase):
             return [row[0] for row in uow.connection.execute('SELECT project_id FROM tasks WHERE id=? ORDER BY project_id',
                                                              (task_id,))]
 
+    def public_rows(self, task_id):
+        with self.db.read() as uow:
+            return [tuple(row) for row in uow.connection.execute(
+                'SELECT id,kind,target FROM public_ids WHERE target=? ORDER BY kind', (task_id,))]
+
     def test_generated_ids_are_short_and_use_the_unambiguous_alphabet(self):
-        self.assertEqual(identity.TASK_ID_LENGTH, 5)
+        self.assertEqual(identity.TASK_ID_LENGTH, 6)
         self.assertEqual(identity.TASK_ID_ALPHABET, '23456789abcdefghjkmnpqrstuvwxyz')
         self.assertEqual(len(set(identity.TASK_ID_ALPHABET)), 31)
         self.assertFalse(set('01ilo') & set(identity.TASK_ID_ALPHABET))
+        # The alphabet, length and attempts are the shared public pool's: a Task has no size of its own.
+        self.assertEqual((identity.TASK_ID_LENGTH, identity.TASK_ID_ALPHABET),
+                         (public_ids.LENGTH, public_ids.ALPHABET))
         for _ in range(500):
             candidate = identity.generate()
-            self.assertEqual(len(candidate), 5)
+            self.assertEqual(len(candidate), 6)
             self.assertTrue(set(candidate) <= set(identity.TASK_ID_ALPHABET), candidate)
         for project in (self.first, None):
             task = self.create(project)
-            self.assertEqual(len(task['id']), 5)
+            self.assertEqual(len(task['id']), 6)
             self.assertTrue(set(task['id']) <= set(identity.TASK_ID_ALPHABET), task['id'])
             self.assertEqual(self.ids(task['id']), [project])
-        # The length is one constant: a longer id needs no other change.
-        with mock.patch.object(identity, 'TASK_ID_LENGTH', 6):
-            self.assertEqual(len(self.create(self.second)['id']), 6)
+            # Its id is its public id, registered in the transaction that made the Task.
+            self.assertEqual(self.public_rows(task['id']), [(task['id'], 'task', task['id'])])
+            with self.db.read() as uow:
+                self.assertEqual(public_ids.resolve(uow.connection, task['id'].upper()), ('task', task['id']))
 
     def test_a_generated_id_used_in_any_scope_is_drawn_again(self):
-        # Taken in the other project, in Global, by an archived Task, and (ignoring case) by the other project again.
-        draws = iter(['abcde', 'fghjk', 'mnpqr', 'ABCDE', 'stuvw'])
-        with mock.patch.object(identity, 'generate', side_effect=lambda: next(draws)):
+        # Taken in the other project, in Global (archived) and (ignoring case) by the other project's Task again.
+        draws = iter(['q7k2mp', 'vwxyzk', 'Q7K2MP', 'stuvwx'])
+        with mock.patch.object(public_ids, 'generate', side_effect=lambda: next(draws)):
             task = self.create(self.first)
-        self.assertEqual(task['id'], 'stuvw')
-        self.assertEqual(self.ids('abcde'), [self.second])
+        self.assertEqual(task['id'], 'stuvwx')
+        self.assertEqual(self.ids('q7k2mp'), [self.second])
         # A source that only ever repeats a used id ends with a clear, retryable refusal instead of a loop.
-        with mock.patch.object(identity, 'generate', return_value='abcde') as generate:
+        with mock.patch.object(public_ids, 'generate', return_value='q7k2mp') as generate:
             refused = self.invoke('tasks_create', {'title': 'Another'}, self.first)
         self.assertEqual(refused.error['code'], 'operation_unavailable')
         self.assertTrue(refused.error['retryable'])
@@ -136,8 +147,11 @@ class ShortTaskIdTests(unittest.TestCase):
         same = self.invoke('tasks_create', {'title': 'Copy', 'id': 'seo-autopilot'}, self.first)
         self.assertEqual(same.error['code'], 'revision_conflict')
         self.assertEqual(self.ids('seo-autopilot'), [self.first])
-        # An unused id is still accepted as given.
+        # An unused id is still accepted as given; one outside the public shape is named by the backfill, not registered.
         self.assertEqual(self.create(self.second, id='chosen-id')['id'], 'chosen-id')
+        self.assertEqual(self.public_rows('chosen-id'), [])
+        self.assertEqual(self.create(self.second, id='stuvwx')['id'], 'stuvwx')
+        self.assertEqual(self.public_rows('stuvwx'), [('stuvwx', 'task', 'stuvwx')])
 
     def test_repeating_a_create_returns_the_same_task(self):
         for extra in ({}, {'id': 'kept-id'}):
@@ -152,7 +166,7 @@ class ShortTaskIdTests(unittest.TestCase):
     def test_apply_checks_again_inside_the_writing_transaction(self):
         ctx = replace(self.ctx, project_id=self.first)
         options = InvocationOptions.from_mapping({'idempotency_key': str(uuid4())})
-        with mock.patch.object(identity, 'generate', return_value='vwxyz'):
+        with mock.patch.object(public_ids, 'generate', return_value='stuvwx'):
             with self.db.read() as uow:
                 plan = self.tasks.prepare('tasks_create', ctx, {'title': 'Raced'}, options, uow)
                 self.tasks.validate_prepared(ctx, plan, uow)
@@ -161,7 +175,7 @@ class ShortTaskIdTests(unittest.TestCase):
             explicit = self.tasks.prepare('tasks_create', ctx, {'title': 'Raced', 'id': 'named-id'}, options, uow)
         # Another write takes both ids in the other project after preparation.
         with self.db.transaction() as uow:
-            for task_id in ('vwxyz', 'named-id'):
+            for task_id in ('stuvwx', 'named-id'):
                 uow.repository('tasks', project_id=self.second).insert({'id': task_id, 'title': 'Faster', 'status': 'open',
                                                                          'created_by': self.owner})
         with self.db.transaction() as uow:

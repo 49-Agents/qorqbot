@@ -14,12 +14,11 @@ from typing import Protocol
 from qorqut_operations.conversations import SUMMARY, normalize_summary
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
-from qorqut_operations.application.plans import PlanBuilder, schema, timestamp
+from qorqut_operations.application.plans import PlanBuilder, UUID, schema, timestamp
 from qorqut_operations.discussion.threads import RELAY, attribution, read_attribution, save_attribution
 from qorqut_operations.records.locate import named_record_scope
 from qorqut_operations.records.references import _bound
 
-UUID = {'type': 'string', 'format': 'uuid'}
 PAGE = {'after': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}
 
 

@@ -39,13 +39,14 @@ from qorqut_operations.tasks.kinds import KIND_INPUT, normalize_arguments, proje
 from qorqut_operations.tasks.associated import TaskAssociatedRecords
 from qorqut_operations.tasks.detail import task_views
 from qorqut_operations.tasks.history import HistoricalReferences
-from qorqut_operations.tasks.identity import in_use, new_task_id, taken
+from qorqut_operations.tasks.identity import in_use, new_task_id, register_public_id, taken
 from qorqut_operations.tasks.lookup import LOCATED, TaskLookup
 from qorqut_operations.tasks.models import (DEFAULT_CONFIG, DEFAULT_STATE, full_config, normalize_snooze, stored_fields,
                                             validate_config, validate_dependencies, validate_parent, validate_task)
 from qorqut_operations.tasks.overview import TaskOverview
 from qorqut_operations.tasks.ports import TaskPorts
 from qorqut_operations.tasks.record_types import TYPE_ID, FixedRecordTypes
+from qorqut_operations.tasks.records_list import TaskRecordsList
 from qorqut_operations.tasks.relocation import TaskRelocation, moved_location
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_operations.tasks.schema import CLOSED_STATES, PAUSED_STATES, STATES
@@ -56,7 +57,7 @@ from qorqut_operations.tasks.types import (KIND_SCHEMA, NEXT_STEP_SCHEMA, PLAN_S
 from qorqut_operations.team_channel import reject_owner_team_write
 
 TASK_READS = ("tasks_list", "tasks_get", "tasks_thread_get", "tasks_notes_list", "tasks_config_get", "assignees_list", "workers_list", "tasks_overview",
-              "tasks_associated_records")
+              "tasks_records_list", "tasks_associated_records")
 TASK_MUTATIONS = ("tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_delegate",
                   "tasks_config_update")
 TASK_FOLLOW = "tasks_follow"
@@ -99,6 +100,7 @@ class TaskOperations:
             raise AssemblyError("The task clock is a callable returning an aware timestamp")
         self.application, self.items, self.ports, self.clock = application, items, ports, clock
         self.overview = TaskOverview(self, application)
+        self.records_list = TaskRecordsList(self, application)
         self.associated = TaskAssociatedRecords(self)
         # The host adds the adapters for the references it owns; a Task move itself is a host-registered operation.
         self.relocation = TaskRelocation(self)
@@ -192,7 +194,7 @@ class TaskOperations:
         }
         # An operation that names one Task finds its project from the id when the caller selects none.
         located = dict(locate_scope=self.lookup, description=common["description"] + LOCATED)
-        descriptors = [self.overview.descriptor(), self.associated.descriptor()]
+        descriptors = [self.overview.descriptor(), self.records_list.descriptor(), self.associated.descriptor()]
         for name, properties in reads.items():
             options = {**common, **located} if "task_id" in properties else common
             if name == "tasks_get":
@@ -839,6 +841,9 @@ class TaskOperations:
                    for change in plan.changes if change.resource.resource_type == "tasks" and change.action == "update"
                    and change.resource.resource_id != identity}
         apply_records(ctx, plan, uow)
+        if plan.operation_name == "tasks_create":
+            # A new Task's id is its public id: the registry row is written in the transaction that created the Task.
+            register_public_id(uow.connection, identity)
         after = events.state(uow, ctx.project_id, identity)
         event_id = self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages], emit=announce)
         for child_id, earlier in carried.items():

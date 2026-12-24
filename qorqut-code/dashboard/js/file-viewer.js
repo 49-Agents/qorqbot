@@ -1,6 +1,7 @@
 // The standalone owner file viewer (/files/view). It reads one file through the owner-only /api/root/files
-// routes and shows it; it never edits, polls, mounts terminals or loads the dashboard. All content reaches the
-// DOM through textContent or the allowlist below, never innerHTML.
+// routes and shows it; its one write is an owner's edit of a file in a project's own content folder, which goes
+// through the dedicated save route. It never polls, mounts terminals or loads the dashboard. All content reaches
+// the DOM through textContent, a textarea or the allowlist below, never innerHTML.
 (() => {
 "use strict";
 const API = "/api/root/files", PAGE = 20, VIEWER = "/files/view";
@@ -104,9 +105,9 @@ function viewerUrl(documentId, projectId, version) {
   return `${VIEWER}?${params}`;
 }
 
-async function call(action, extra) {
+async function call(action, extra, options) {
   let response;
-  try { response = await fetch(`${API}/${action}${extra}`, { headers: { Accept: "application/json" }, cache: "no-store" }); }
+  try { response = await fetch(`${API}/${action}${extra}`, { headers: { Accept: "application/json" }, cache: "no-store", ...options }); }
   catch (error) { const failure = new Error("The server could not be reached."); failure.code = "network"; throw failure; }
   let body = null;
   try { body = await response.json(); } catch (error) { body = null; }
@@ -151,6 +152,17 @@ function rebuild(target, source) {
   for (const node of source.childNodes) {
     if (node.nodeType === Node.TEXT_NODE) { target.append(document.createTextNode(node.data)); continue; }
     if (node.nodeType !== Node.ELEMENT_NODE || MD_DROP.has(node.localName)) continue;
+    // An image is kept only as an embedded data image; anything else keeps its alt text and never names a resource.
+    if (node.localName === "img") {
+      const src = node.getAttribute("src") || "";
+      if (src.startsWith("data:image/")) {
+        const image = document.createElement("img");
+        image.setAttribute("src", src);
+        for (const name of ["alt", "title"]) { const value = node.getAttribute(name); if (value != null) image.setAttribute(name, value); }
+        target.append(image);
+      } else target.append(document.createTextNode(node.getAttribute("alt") || ""));
+      continue;
+    }
     if (!MD_TAGS.has(node.localName)) { rebuild(target, node); continue; }
     let tag = node.localName, href = null;
     if (tag === "a") { href = safeHref(node.getAttribute("href") || ""); if (!href) tag = "span"; }
@@ -203,8 +215,326 @@ function diffNode(text) {
   return pre;
 }
 
+// ------------------------------------------------------------ Content editing
+// Only a text, Markdown or HTML file inside a project's own content folder is editable: the server says so in the
+// metadata it answers (``edit_modes``), and it carries the hash it read. The page sends that hash back with the edit,
+// so a file changed since it was opened is refused instead of overwritten. A text or Markdown file is edited as a whole
+// in a plain textarea, and the file's text is never rebuilt as markup. An HTML page is edited as source the same way,
+// or by clicking one of its own texts in a second frame (below). A preview cut at the read limit is not the whole
+// file, so it is never edited.
+function editable() {
+  return Boolean(state.meta && state.meta.editable && !(state.payload && state.payload.truncated));
+}
+
+function editModes() {
+  return editable() && Array.isArray(state.meta.edit_modes) ? state.meta.edit_modes : [];
+}
+
+function pageTextEditable() { return editModes().includes("page_text"); }
+
+function editButtons() {
+  if (!editable() || state.editor || state.pageEdit) return [];
+  if (!pageTextEditable()) {
+    return [h("button", { class: "fv-btn", type: "button", title: "Edit this file", onclick: startEdit }, "Edit")];
+  }
+  return [
+    h("button", { class: "fv-btn", type: "button", title: "Click a text on the page to change it", onclick: startPageEdit }, "Edit text"),
+    h("button", { class: "fv-btn", type: "button", title: "Edit the file's source", onclick: startEdit }, "Edit source")];
+}
+
+function changed() { return Boolean(state.editor) && state.editor.value !== state.source; }
+
+function startEdit() {
+  if (!editable() || state.editor) return;
+  state.source = state.payload && typeof state.payload.text === "string" ? state.payload.text : "";
+  state.editFailure = null;
+  state.saving = false;
+  state.editor = h("textarea", { class: "fv-editor", spellcheck: "false", "aria-label": `Edit ${state.meta.name}` });
+  state.editor.value = state.source;
+  renderEdit();
+  state.editor.focus?.();
+}
+
+function savedNotice(saved) {
+  return h("div", { class: "fv-banner info", role: "status" },
+    saved.unchanged ? "No changes to save"
+      : saved.committed && saved.version ? `Saved as version ${saved.version}` : "Saved");
+}
+
+function renderEdit() {
+  const failure = state.editFailure;
+  parts.tools.hidden = true;
+  parts.body.replaceChildren(h("div", { class: "fv-edit" },
+    failure ? h("div", { class: "fv-banner warn", role: "alert" }, failure.message,
+      failure.conflict ? h("button", { class: "fv-btn", type: "button", onclick: () => main() }, "Reload the file") : null) : null,
+    h("div", { class: "fv-edit-bar" },
+      h("span", { class: "fv-muted" }, "Editing · Ctrl+S or Cmd+S saves"),
+      h("button", { class: "fv-btn primary", type: "button", onclick: saveEdit, disabled: state.saving }, state.saving ? "Saving…" : "Save"),
+      h("button", { class: "fv-btn", type: "button", onclick: cancelEdit }, "Cancel")),
+    state.editor));
+}
+
+async function saveEdit() {
+  if (!state.editor || state.saving) return;
+  const text = state.editor.value;
+  state.saving = true;
+  state.editFailure = null;
+  renderEdit();
+  let saved;
+  try {
+    saved = await call("save", "", { method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ path: state.meta.path, text, expected_sha256: state.meta.sha256 }) });
+  } catch (error) {
+    // The owner's text stays in the textarea whatever went wrong; a conflict also offers the file as it is now.
+    const conflict = error.code === "conflict";
+    state.saving = false;
+    state.editFailure = { conflict, message: conflict ? "This file changed since you opened it, so nothing was saved."
+      : (error.message || "The file could not be saved.") };
+    renderEdit();
+    return;
+  }
+  state.saving = false;
+  state.editor = null;
+  state.source = null;
+  state.editFailure = null;
+  await main();     // Reload the file's preview and the hash the next save is checked against.
+  // A short notice, beside the notices of the file as it now is: the viewer's toast is hidden on this page.
+  parts.notices.append(savedNotice(saved));
+}
+
+// Editing the text on an HTML page: the page is shown a second time in a frame only the viewer script reads. A text
+// run is one stretch of character data between two tags or comments, with its character references decoded and CRLF
+// read as LF, and an editable run is one with a character that is not whitespace and not inside an inert element; the
+// server uses the same rule, so every edit names a run the file itself holds. The runs are taken from the page as it
+// was LOADED: a run changed twice is one edit with the first old text and the last new one, and a run changed back to
+// its own text is no edit at all.
+const PAGE_UNEDITABLE = new Set(["script", "style", "title", "textarea", "noscript", "template"]);
+// The same whitespace Python's str.isspace() accepts, so neither side offers a run of only whitespace.
+const PAGE_BLANK = /^[\t\n\v\f\r \u001c-\u001f\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
+
+function editFrame(payload) {
+  // The frame is inert exactly like the preview's copy: the page is prefixed with a policy of its own and carries no
+  // scripts, forms, popups or top navigation. It also has allow-same-origin and nothing else, because the viewer
+  // script must find the text node that was clicked and set its data. Without scripts the framed page itself stays
+  // inert, so that shared origin gives it nothing to do; with no allow-popups and the prefix's target-only base, a
+  // link in it does nothing.
+  const frame = h("iframe", { class: "fv-frame", title: "HTML page (scripts and network disabled)",
+    sandbox: "allow-same-origin", referrerpolicy: "no-referrer" });
+  frame.setAttribute("srcdoc", (payload.frame_prefix || "") + (payload.rendered ?? payload.text ?? ""));
+  return frame;
+}
+
+function pageRuns(root) {
+  const runs = [];
+  const walk = (node, blocked) => {
+    for (const child of node.childNodes || []) {
+      if (child.nodeType === 3) {
+        if (blocked || PAGE_BLANK.test(child.data)) continue;
+        runs.push({ node: child, old: child.data, value: child.data, occurrence: 0 });
+      } else if (child.nodeType === 1) {
+        walk(child, blocked || PAGE_UNEDITABLE.has(String(child.localName || "").toLowerCase()));
+      }
+    }
+  };
+  walk(root, false);
+  const seen = new Map();
+  for (const run of runs) {
+    const count = (seen.get(run.old) || 0) + 1;
+    seen.set(run.old, count);
+    run.occurrence = count;
+  }
+  return runs;
+}
+
+function pageEdits() {
+  const edit = state.pageEdit;
+  if (!edit) return [];
+  return edit.runs.filter(run => run.value !== run.old)
+    .map(run => ({ old: run.old, occurrence: run.occurrence, new: run.value }));
+}
+
+function renderPageBar() {
+  const edit = state.pageEdit;
+  if (!edit) return;
+  const count = pageEdits().length;
+  if (edit.count) edit.count.textContent = `${count} texts changed`;
+  if (edit.save) {
+    edit.save.disabled = edit.saving || count === 0;
+    edit.save.textContent = edit.saving ? "Saving…" : "Save";
+  }
+  if (edit.notices) {
+    edit.notices.replaceChildren(...(edit.failure ? [h("div", { class: "fv-banner warn", role: "alert" }, edit.failure.message,
+      edit.failure.conflict ? h("button", { class: "fv-btn", type: "button", onclick: () => main() }, "Reload the file") : null)] : []));
+  }
+}
+
+function startPageEdit() {
+  if (!pageTextEditable() || state.pageEdit || state.editor) return;
+  const payload = state.payload || {};
+  const frame = editFrame(payload);
+  const count = h("span", { class: "fv-muted" }, "0 texts changed");
+  const save = h("button", { class: "fv-btn primary", type: "button", onclick: savePageEdit, disabled: true }, "Save");
+  const notices = h("div");
+  const wrapper = h("div", { class: "fv-page-frame" }, frame);
+  state.pageEdit = { frame, wrapper, count, save, notices, runs: [], document: null, box: null, failure: null, saving: false };
+  frame.addEventListener("load", () => pageLoaded(frame));
+  parts.tools.hidden = true;
+  renderHead();     // No Edit button while the page is being edited.
+  parts.body.replaceChildren(h("div", { class: "fv-edit fv-page-edit" }, notices,
+    h("div", { class: "fv-edit-bar" }, count, save,
+      h("button", { class: "fv-btn", type: "button", onclick: cancelPageEdit }, "Cancel")), wrapper));
+  renderPageBar();
+}
+
+function pageLoaded(frame) {
+  const edit = state.pageEdit;
+  if (!edit || edit.frame !== frame) return;
+  const document_ = frame.contentDocument;
+  if (!document_) return;
+  edit.document = document_;
+  edit.runs = pageRuns(document_.documentElement);
+  // The outline of a changed run lives in the framed page, whose own policy allows inline style.
+  const style = document_.createElement("style");
+  style.textContent = ".fv-page-changed{outline:2px solid #c9a064;outline-offset:-2px}";
+  (document_.head || document_.documentElement).append(style);
+  document_.addEventListener("click", event => pageClicked(event));
+}
+
+function pageClicked(event) {
+  const edit = state.pageEdit;
+  if (!edit || !edit.document) return;
+  const run = runAtPoint(edit.runs, edit.document, event.clientX, event.clientY, event.target);
+  if (!run) { closePageEditor(); return; }
+  event.preventDefault();
+  openPageEditor(run, event.clientX, event.clientY);
+}
+
+function runAtPoint(runs, document_, x, y, target) {
+  // The text node under the pointer, and otherwise the first editable text of the element that was clicked.
+  let node = null;
+  if (document_.caretPositionFromPoint) {
+    const place = document_.caretPositionFromPoint(x, y);
+    node = place && place.offsetNode;
+  } else if (document_.caretRangeFromPoint) {
+    const range = document_.caretRangeFromPoint(x, y);
+    node = range && range.startContainer;
+  }
+  const under = runs.find(run => run.node === node);
+  if (under) return under;
+  return target && target.nodeType === 1 ? runs.find(run => target.contains(run.node)) || null : null;
+}
+
+function openPageEditor(run, x, y) {
+  const edit = state.pageEdit;
+  if (!edit) return;
+  const area = h("textarea", { class: "fv-page-input", spellcheck: "false", "aria-label": "Text to change" });
+  area.value = run.value;
+  const box = h("div", { class: "fv-page-editor", role: "dialog", "aria-label": "Change this text" },
+    area,
+    h("div", { class: "fv-page-editor-actions" },
+      h("button", { class: "fv-btn primary", type: "button", onclick: () => changeRunText(run, area.value) }, "OK"),
+      h("button", { class: "fv-btn", type: "button", onclick: closePageEditor }, "Cancel")));
+  // The small editor floats over the page near the click, and stays inside the frame's own area.
+  const width = edit.frame.offsetWidth || 0, height = edit.frame.offsetHeight || 0;
+  box.style.left = `${Math.max(0, Math.min(x || 0, Math.max(0, width - 300)))}px`;
+  box.style.top = `${Math.max(0, Math.min((y || 0) + 12, Math.max(0, height - 170)))}px`;
+  closePageEditor();
+  edit.box = box;
+  edit.wrapper.append(box);
+  area.focus();
+  area.select();
+}
+
+function closePageEditor() {
+  const edit = state.pageEdit;
+  if (!edit || !edit.box) return;
+  edit.box.remove();
+  edit.box = null;
+}
+
+function changeRunText(run, text) {
+  // The page shows the new text at once, its parent element is outlined while it differs from the loaded text, and the
+  // edit is recorded against the text the run had when the page was loaded.
+  run.value = text;
+  run.node.data = text;
+  const parent = run.node.parentElement;
+  if (parent && parent.classList) parent.classList.toggle("fv-page-changed", text !== run.old);
+  closePageEditor();
+  renderPageBar();
+}
+
+async function savePageEdit() {
+  const edit = state.pageEdit;
+  if (!edit || edit.saving) return;
+  const edits = pageEdits();
+  if (!edits.length) return;
+  edit.saving = true;
+  edit.failure = null;
+  renderPageBar();
+  let saved;
+  try {
+    saved = await call("save", "", { method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ path: state.meta.path, expected_sha256: state.meta.sha256, edits }) });
+  } catch (error) {
+    // The frame and its edits stay whatever went wrong; a conflict also offers the file as it is now.
+    const conflict = error.code === "conflict";
+    edit.saving = false;
+    edit.failure = { conflict, message: error.message || "The file could not be saved." };
+    renderPageBar();
+    return;
+  }
+  state.pageEdit = null;
+  state.saving = false;
+  await main();     // Reload the file's preview and the hash the next save is checked against.
+  parts.notices.append(savedNotice(saved));
+}
+
+function cancelPageEdit() {
+  if (!state.pageEdit) return;
+  if (pageEdits().length && !window.confirm("Discard your changes to this page?")) return;
+  leavePageEdit();
+}
+
+function leavePageEdit() {
+  state.pageEdit = null;
+  state.saving = false;
+  renderHead();
+  renderTools();
+  renderBody();
+}
+
+function leaveEdit() {
+  state.editor = null;
+  state.source = null;
+  state.editFailure = null;
+  state.saving = false;
+  renderHead();
+  renderTools();
+  renderBody();
+}
+
+function cancelEdit() {
+  if (changed() && !window.confirm("Discard your changes to this file?")) return;
+  leaveEdit();
+}
+
+function watchEditKeys() {
+  document.addEventListener("keydown", event => {
+    if (!state.editor || event.altKey || !(event.ctrlKey || event.metaKey) || (event.key || "").toLowerCase() !== "s") return;
+    event.preventDefault();
+    saveEdit();
+  });
+  // Closing the page or navigating away with unsaved text asks first; the browser shows its own wording.
+  window.addEventListener("beforeunload", event => {
+    if (!changed() && !pageEdits().length) return;
+    event.preventDefault();
+    event.returnValue = "Your changes are not saved.";
+  });
+}
+
 // ------------------------------------------------------------ The page
-const state = { meta: null, payload: null, mode: "rendered", panel: false, history: null, compare: [], diff: null, drift: null };
+const state = { meta: null, payload: null, mode: "rendered", panel: false, history: null, compare: [], diff: null, drift: null,
+  editor: null, source: null, editFailure: null, saving: false, pageEdit: null };
 const parts = {};
 
 function isVersion() { return state.meta && state.meta.current === false; }
@@ -227,7 +557,7 @@ function renderHead() {
     ? iconButton('copy', state.payload.truncated ? 'Copy preview' : 'Copy text', {onclick: event => copyText(state.payload.text, event.currentTarget, 'Text copied')}) : null;
   parts.head.replaceChildren(
     h("div", { class: "fv-title" }, h("h1", {}, meta.name), h("div", { class: "fv-path" }, meta.path)),
-    h("div", { class: "fv-actions" }, copyButton, textCopy,
+    h("div", { class: "fv-actions" }, ...editButtons(), copyButton, textCopy,
       downloadButton(meta.urls.download),
       meta.managed && meta.managed.history_available
         ? h("button", { class: "fv-btn", type: "button", "aria-pressed": String(state.panel), "aria-controls": "fv-history", onclick: toggleHistory }, "History") : null));
@@ -249,7 +579,7 @@ function renderNotices() {
     const cuts = [payload.rows_truncated && "rows", payload.columns_truncated && "columns", payload.cells_truncated && "long cells"].filter(Boolean);
     if (cuts.length) notices.push(h("div", { class: "fv-banner warn", role: "note" }, `The table preview is limited (${cuts.join(", ")} shortened). Download for everything.`));
   }
-  if (payload && payload.kind === "html" && payload.images && payload.images.unavailable) {
+  if (payload && (payload.kind === "html" || payload.kind === "markdown") && payload.images && payload.images.unavailable) {
     const { unavailable, historical } = payload.images, count = unavailable === 1 ? "An image" : `${unavailable} images`;
     notices.push(h("div", { class: "fv-banner info", role: "note" }, historical
       ? `${count} in this saved version cannot be shown: saved versions do not include the page's image files.`
@@ -402,7 +732,8 @@ async function main() {
   root.replaceChildren(h("p", { class: "fv-loading" }, "Loading file…"));
   let meta;
   try { meta = await call("metadata", search); } catch (error) { showError(error, main); return; }
-  Object.assign(state, { meta, payload: null, mode: "rendered", history: null, panel: false, compare: [], diff: null, drift: null });
+  Object.assign(state, { meta, payload: null, mode: "rendered", history: null, panel: false, compare: [], diff: null, drift: null,
+    editor: null, source: null, editFailure: null, saving: false, pageEdit: null });
   document.title = `${meta.name} · Qorqbot`;
   parts.head = h("header", { class: "fv-head" });
   parts.notices = h("div");
@@ -419,6 +750,7 @@ async function main() {
   renderHead(); renderNotices(); renderTools(); renderBody();
 }
 
+watchEditKeys();
 // A Files or Viewbox frame can be reused to open a different page.
 window.addEventListener("pagehide", () => window.frameElement?.removeAttribute("data-native-pdf"));
 window.addEventListener("pageshow", event => {

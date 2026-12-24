@@ -11,6 +11,7 @@ from qorqut.domains.learnings.scope import require_global
 from qorqut_operations.application.plans import rows
 from qorqut.composition.locations import project_root
 from qorqut_operations.background.programs import ProgramResult
+from qorqut_operations.storage.database import labelled
 from .providers import ProviderError
 
 MAX_PASS_BYTES = 64 * 1024 * 1024    # The most saved-session content one pass over a project's transcript adapter selects.
@@ -90,7 +91,7 @@ class LearningProgram:
                 raise DomainError("forbidden", "Transcript adapter returned another agent's session")
             if value["agent_id"] in exclude:
                 continue
-            with control.service.database.read() as uow:
+            with labelled(control.service.database, 'background.learnings.snapshots'), control.service.database.read() as uow:
                 profile = uow.repository("agent_profiles").get(value["agent_id"])
                 if profile is None:
                     raise DomainError("forbidden", "Transcript agent is outside the selected workspace")
@@ -149,7 +150,7 @@ class LearningProgram:
         # A directly invoked or old persisted project job stops here: no transcript read, model call, cursor, reconciliation
         # or supersession touches the project's historical learning.
         require_global(control.project_id)
-        with control.service.database.read() as uow:
+        with labelled(control.service.database, 'background.learnings.run'), control.service.database.read() as uow:
             project_row = (uow.repository("projects").get(control.project_id, required=True) if control.project_id else
                 {"id": None, "slug": "Global", "name": "Global", "config_json": {}})
             project = ProjectBrief(project_row, uow.repository("agent_profiles").list(limit=200),

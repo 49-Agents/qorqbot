@@ -18,6 +18,7 @@ from qorqut_operations.contracts import InvocationContext, PolicyDecision, Princ
 from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.roles import GLOBAL_WORKER_ROLE
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
+from qorqut_operations.records import public_ids
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import LOCATED, SignoffLookup, reference_kind
 from qorqut_operations.signoffs.service import SignoffService
@@ -372,10 +373,16 @@ class TransportLookupTests(Harness):
         def agent_context(principal, *, diagnostic=False, project_id=None, session_registration_id=None,
                           review_project_id=None):
             return replace(base, project_id=project_id, review_project_id=review_project_id)
-        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context)
+        # The scope options' public ids are read from the database.
+        runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
         self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()),
                         delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+
+    def shown(self, internal):
+        """Agents over MCP are shown a record's public id, never its internal one."""
+        with self.db.read() as uow:
+            return public_ids.registered(uow.connection, internal)
 
     def send(self, name, arguments):
         return asyncio.run(self.transport._single_result(name, arguments, self.actor))
@@ -385,7 +392,7 @@ class TransportLookupTests(Harness):
         for chosen, project in ((signoff, self.alpha), (general, None)):
             read = self.send('signoffs_get', {'signoff_id': chosen['id']})
             self.assertEqual(read['status'], 'ok', read)
-            self.assertEqual(read['data']['signoff']['id'], chosen['id'])
+            self.assertEqual(read['data']['signoff']['id'], self.shown(chosen['id']))
             written = self.send('signoffs_comment', {'signoff_id': chosen['id'], 'text': 'Over MCP.',
                                                      'idempotency_key': str(uuid4())})
             self.assertEqual(written['status'], 'ok', written)

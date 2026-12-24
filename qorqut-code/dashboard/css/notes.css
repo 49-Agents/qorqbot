@@ -74,6 +74,13 @@
 .ntrow:hover { background: rgba(255,255,255,.03); }
 .ntrow.on { background: rgba(255,255,255,.07); }
 .ntrttl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 13px/1.3 var(--sans); color: var(--fg-2); }
+/* the same title, being renamed in place: the row keeps its size, the text becomes a selected field */
+.ntrttl-in {
+  flex: 1; min-width: 0; width: 100%; height: 22px; box-sizing: border-box; margin: 0; padding: 0 4px;
+  border: 0; border-radius: 5px; background: rgba(255,255,255,.08); color: var(--fg);
+  font: 400 13px/1.3 var(--sans); outline: none;
+}
+.ntrttl-in:focus { border: 0; background: rgba(255,255,255,.1); box-shadow: inset 0 0 0 1px var(--line-2); }
 .ntrow.on .ntrttl { color: var(--fg); font-weight: 500; }
 .ntrtime { flex: none; font: 11px var(--sans); color: var(--fg-3); font-variant-numeric: tabular-nums; transition: opacity .15s ease; }
 .ntrow:hover .ntrtime { opacity: 0; }
@@ -192,8 +199,8 @@
    the agent-pane-embedded document and the Journal mounted natively in the agent pane. */
 .ntside[hidden] { display:none; }
 .ntnavtoggle { margin-top:4px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntside { width:220px; }
-:is(.agent-pane-embedded, .agent-journal-host) .ntedinner { max-width:680px; margin:0 auto; padding:32px 32px 96px; } /* a centred reading column */
+.agent-pane-embedded .ntside { width:220px; }
+.agent-pane-embedded .ntedinner { max-width:680px; margin:0 auto; padding:32px 32px 96px; } /* a centred reading column */
 /* page text: 16px with roomy lines, scoped to the Journal so Focus notes keep their own size */
 .tbody.nt .ntdoc { font-size:16px; line-height:1.7; }
 .tbody.nt .ntline { min-height:calc(16px * 1.7); }
@@ -213,4 +220,55 @@
 }
 @media(min-width:600px) {
   :is(.agent-pane-embedded, .agent-journal-host) .ntedctrls { width:auto; }
+}
+
+/* -- the Journal mounted in the agent pane (Focus Notes, Ordubashy's Journal tab) ----------------------------
+   No headline and no page controls above the body: every page's title is already in the navigation. The top of
+   the editor column keeps only the navigation toggle, and the body is the plain lines surface the Focus notes
+   were, left aligned whether the navigation is shown or hidden. The elements the toggle leaves in the DOM stay
+   there (notes.js wires them and a hidden save-error banner still has to show when a save fails). */
+.agent-journal-host .nt .nttitlein,
+.agent-journal-host .nt .ntedctrls,
+.agent-journal-host .nt .nthr,
+.agent-journal-host .nt .nteditorhint,
+.agent-journal-host .nt #nt-work,
+.agent-journal-host #ntmeta { display:none; }
+.agent-journal-host .nt .ntedinner { max-width:none; margin:0; padding:10px 12px 72px; }
+/* The navigation button stays in view while a long page scrolls under it (it used to scroll away with the header). */
+.agent-journal-host .nt .ntedhead { position:sticky; top:0; z-index:4; margin:-10px -12px 0; padding:6px 12px; background:var(--bg); }
+/* the old Focus notes metrics (14.5px / 1.75), back after the 16px page text above */
+.agent-journal-host .tbody.nt .ntdoc { font-size:14.5px; line-height:1.75; }
+.agent-journal-host .tbody.nt .ntline { min-height:calc(14.5px * 1.75); }
+.agent-journal-host .tbody.nt .ntline.done { line-height:calc(14.5px * 1.75); }
+.agent-journal-host .tbody.nt .ntballwrap { top:calc(15.5px * 1.75 / 2); }
+
+/* navigation: 280px by default (resizable by its own divider), a wider "+" beside the search field, one line
+   per row at every allowed width */
+.agent-journal-host .ntside { width:var(--nt-side-w, 280px); }
+.agent-journal-host .ntside.off { width:0; }
+.agent-journal-host .ntsidectrl { flex-wrap:nowrap; }
+.agent-journal-host .ntsidectrl .ntsearch-in { min-width:0; }
+.agent-journal-host .ntsidectrl .ntnewpage { width:44px; height:32px; border-radius:var(--r-lg); }
+.agent-journal-host .ntgroup, .agent-journal-host .ntfoot { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.agent-journal-host .ntrow { white-space:nowrap; }
+/* a quiet line at the bottom of the list while the next page is read */
+.ntmore { flex:none; padding:10px 10px 4px; font:11px var(--sans); color:var(--fg-3); opacity:.7; }
+/* the navigation's own divider, over its right border (agentSplitMount in js/agent-explorer.js's pattern) */
+.agent-journal-host .nted { position:relative; }
+/* With the navigation hidden there is nothing for the editor's left border to divide from. */
+.agent-journal-host .ntside[hidden] ~ .nteditor, .agent-journal-host .ntside.off ~ .nteditor { border-left:0; }
+.agent-journal-host .ntsplit {
+  position:absolute; top:0; bottom:0; left:calc(var(--nt-side-w, 280px) - 3px); width:7px; cursor:col-resize;
+  touch-action:none; z-index:2; background:linear-gradient(to right, transparent 3px, transparent 3px);
+}
+.agent-journal-host .ntsplit:hover, .agent-journal-host .ntsplit.dragging { background:linear-gradient(to right, transparent 2px, var(--line-2) 2px, var(--line-2) 5px, transparent 5px); }
+.agent-journal-host .ntsplit.dragging { background:linear-gradient(to right, transparent 2px, var(--fg-3) 2px, var(--fg-3) 5px, transparent 5px); }
+.agent-journal-host .ntsplit:focus-visible { outline:2px solid var(--fg-2); outline-offset:-2px; }
+.agent-journal-host .ntside.off ~ .ntsplit, .agent-journal-host .ntside[hidden] ~ .ntsplit { display:none; }
+/* dragging the divider is the only width change on screen: the drawer's own transition would lag behind it */
+.agent-journal-host .nt-resizing { user-select:none; -webkit-user-select:none; cursor:col-resize; }
+.agent-journal-host .nt-resizing .ntside { transition:none; }
+
+@media(max-width:760px) {
+  .agent-journal-host .ntsplit { display:none; }
 }

@@ -1,6 +1,6 @@
 """Hooks of extensions delivered at their four points (start, owner_message, after_tool, stop) for both CLIs, each
 delivery recorded with its extension and entry, and every point unchanged when no extension is in effect."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -502,7 +502,7 @@ class OrdubashysMessage(unittest.TestCase):
         def read():
             yield NS(connection=database)
         backend = object.__new__(NudgeBackend)
-        backend.runtime = NS(database=NS(read=read))
+        backend.runtime = NS(database=NS(read=read, observe=lambda _name: nullcontext()))
         with mock.patch("qorqut.management.identity.configured_ordubashy", return_value="ordubashy"):
             for agent, events, expected in (("worker", (1,), True), ("worker", (2, 1), True), ("worker", (2,), False),
                                              ("worker", (3,), False), ("worker", (), False), ("ordubashy", (1,), False)):
@@ -536,7 +536,8 @@ class Timed(unittest.TestCase):
             {"network": "Network"})
         self.registry.subscribed = []
         self.registry.subscribe = self.registry.subscribed.append
-        self.runtime = NS(extension_registry=self.registry, database=NS(read=unit, transaction=unit), paths=None,
+        self.runtime = NS(extension_registry=self.registry,
+                          database=NS(read=unit, transaction=unit, observe=lambda _name: nullcontext()), paths=None,
                           application=NS(ensure_writes_open=lambda uow: None),
                           resolver=NS(require_agentic_view=lambda: NS(runtime_instructions=runtime_defaults)))
         self.sent, self.woken, self.live = [], [], True

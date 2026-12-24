@@ -15,8 +15,8 @@ from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.engine import ApprovalBinding
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
 from qorqut_operations.project_lifecycle import owner_may_act
-from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationOptions, OperationResult,
-                                         canonical_bytes, canonical_hash, new_id, plain, utc_now)
+from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
+                                         OperationResult, Principal, canonical_bytes, canonical_hash, new_id, plain, utc_now)
 from qorqut_operations.storage.assembly import AssemblyError, StorageContribution
 from qorqut_operations.storage.executor import application_claim
 from qorqut_operations.storage.locks import LockPaths
@@ -46,6 +46,19 @@ FILE_RECOVERY_INTERVAL = 5.0
 PLATFORM_UNAVAILABLE = "Platform action domain is not installed"
 UUID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
 _UNSET = object()
+
+
+def _job_execution_state(job):
+    return {"succeeded": "completed", "cancelled": "canceled"}.get(job["state"], "failed")
+
+
+def _job_note_text(row, job):
+    title = ((row.get("preview_json") or {}).get("title") or row.get("operation_name") or "approved action").strip()
+    error = job.get("error_json") if isinstance(job.get("error_json"), dict) else {}
+    message = (error.get("message") or error.get("code") or "").strip()
+    if job["state"] == "cancelled":
+        return f"The approved {title} was cancelled: {message}" if message else f"The approved {title} was cancelled."
+    return f"The approved {title} failed: {message}" if message else f"The approved {title} failed."
 
 
 # Authority metadata of the Operations-owned Signoff operations (deployed v1 catalog lines, unchanged). The
@@ -216,6 +229,24 @@ class SignoffService:
             raise DomainError("not_found", "Proposal does not exist in this review scope")
         return row
 
+    def _sources(self, identities, uow):
+        """The explicit source of each listed Signoff: ``{signoff id: [{type, id, project_id}]}``, empty when it has none.
+
+        A source link says what the Signoff was opened from (a Task or a record thread). The list answers it so a client can
+        show the Signoffs of the records it draws. The link table belongs to the host's source domain, so a Signoff service
+        without that domain answers no sources instead of reading a table it does not own.
+        """
+        if not identities or self.ports.sources is ABSENT:
+            return {}
+        found = {identity: [] for identity in identities}
+        for row in uow.connection.execute(
+                "SELECT signoff_id, source_type, source_id, source_project_id FROM signoff_source_links "
+                "WHERE signoff_id IN (" + ",".join("?" for _ in identities) + ") ORDER BY created_at, id",
+                list(identities)):
+            found[row["signoff_id"]].append({"type": row["source_type"], "id": row["source_id"],
+                                             "project_id": row["source_project_id"]})
+        return found
+
     def _dto(self, row, uow, *, detail=True, draft_history_before=None):
         names = {item["id"]: item["display_name"] for item in uow.connection.execute(
             "SELECT id, display_name FROM principals WHERE id IN (?, ?)",
@@ -285,9 +316,12 @@ class SignoffService:
                 descriptor = None
             if descriptor and descriptor.revise:
                 value["editable_fields"] = list(descriptor.editable_fields)
+        if row["execution_json"]:
+            value["execution"] = row["execution_json"]
         if detail:
             value.update(preview=row["preview_json"], expected_targets=row["expected_targets_json"],
-                         applied_at=row["applied_at"], apply_result=row["apply_result_json"], error=row["error_json"])
+                         applied_at=row["applied_at"], apply_result=row["apply_result_json"],
+                         error=row["error_json"], execution=row["execution_json"])
             if is_draft(row):
                 value['draft_review'] = self.drafts.current(row, uow)
                 value['draft_history'] = self.drafts.history(row, uow, before=draft_history_before)
@@ -396,8 +430,11 @@ class SignoffService:
             last = rows[-1]
             next_cursor = self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
                                                          last["created_at"], last["id"]])
+        items = [self._dto(row, uow, detail=False) for row in rows]
+        sources = self._sources([item["id"] for item in items], uow)
         return {"review_scope": {"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"},
-                "review_project_id": context.project_id, "items": [self._dto(row, uow, detail=False) for row in rows],
+                "review_project_id": context.project_id,
+                "items": [{**item, "sources": sources.get(item["id"], [])} for item in items],
                 "counts": counts, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more}
 
     def recent_outcomes(self, context, uow, *, since, limit, until=None):
@@ -445,6 +482,50 @@ class SignoffService:
         if self.ports.focus is not ABSENT:
             self.ports.focus.release_signoff(row, updated, uow)
         return updated
+
+    def finish_job(self, job, uow):
+        """Record a terminal background job outcome onto any internal_change Signoff that started it."""
+        job_state = job["state"]
+        if job_state not in {"succeeded", "failed", "cancelled"}:
+            return
+        rows = uow.connection.execute(
+            """SELECT * FROM signoffs WHERE category='internal_change' AND state='applied'
+               AND json_extract(apply_result_json, '$.data.job_id')=?
+               ORDER BY created_at, id""",
+            (job["id"],),
+        ).fetchall()
+        for raw in rows:
+            row = decode_row(raw)
+            existing = dict(row["execution_json"] or {})
+            if existing.get("job_id") == job["id"] and existing.get("state") in {"completed", "failed", "canceled"}:
+                continue
+            exec_state = _job_execution_state(job)
+            execution = {**existing, "state": exec_state, "job_id": job["id"], "finished_at": job["updated_at"]}
+            error = job.get("error_json")
+            if job_state in {"failed", "cancelled"} and isinstance(error, dict):
+                kept = {k: error[k] for k in ("code", "message", "retryable") if k in error}
+                if kept:
+                    execution["error"] = kept
+                else:
+                    execution.pop("error", None)
+            else:
+                execution.pop("error", None)
+            updated = self._update(row, {"execution_json": execution}, uow)
+            self._append_job_note(updated, job, uow)
+
+    def _append_job_note(self, row, job, uow):
+        if job["state"] not in {"failed", "cancelled"}:
+            return
+        prior = uow.connection.execute(
+            """SELECT 1 FROM signoff_notes n JOIN principals p ON p.id=n.created_by
+               WHERE n.signoff_id=? AND n.created_by=? AND p.kind='system' LIMIT 1""",
+            (row["id"], job["principal_id"]),
+        ).fetchone()
+        if prior:
+            return
+        principal = uow.connection.execute("SELECT kind FROM principals WHERE id=?", (job["principal_id"],)).fetchone()
+        ctx = InvocationContext(Principal(job["principal_id"], principal["kind"] if principal else "system"), source="worker")
+        self.notes.append(ctx, row, _job_note_text(row, job), uow)
 
     def stage(self, context, descriptor, plan, options, uow):
         uow.require_write()

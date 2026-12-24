@@ -7,6 +7,7 @@ from qorqut_operations.contracts import DomainError, utc_now
 from qorqut.native_chat import store
 from qorqut.native_chat.projection import Lineage, SPEAKER_AGENT, SPEAKER_USER
 from qorqut.native_chat.reader import ConversationReader, visible
+from qorqut_operations.storage.database import labelled
 from .archive import PrivateArchive
 from .retention import _digest
 from .retention_access import RetentionEventAccess
@@ -25,7 +26,7 @@ class RetentionDrain:
 
     def step(self):
         # Signoff events remain pending: new comments may arrive even after an answer.
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'overseer.retention_drain.step'), self.runtime.database.read() as uow:
             rows = uow.connection.execute("SELECT event_key FROM overseer_retention_events WHERE state='pending' ORDER BY updated_at,event_key LIMIT 4").fetchall()
         for row in rows:
             try:
@@ -45,7 +46,7 @@ class RetentionDrain:
 
     def _event(self, key):
         gate = RetentionEventAccess(self.runtime, key)
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'overseer.retention_drain.event'), self.runtime.database.read() as uow:
             event, source, binding, ctx, session = gate._resolve(uow)
             event = dict(event)
             cursor = json.loads(event['cursor_json']) if event['cursor_json'] else {}
@@ -127,7 +128,7 @@ class RetentionDrain:
 
     def _native(self, gate, source, session, cursor):
         from qorqut.native_chat.projection import SPEAKER_NOTICE
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'overseer.retention_drain.native'), self.runtime.database.read() as uow:
             _, _, _, ctx, current = gate._resolve(uow)
             profile = store.active_profile(uow.connection, ctx.principal_id, self.runtime.paths)
         archive = self.runtime.native_chat.indexer.archive(profile)
@@ -136,7 +137,7 @@ class RetentionDrain:
             'conversation_id': current['conversation_id'], 'run_id': None,
             'namespace': {'kind': 'global', 'project_id': None}}, action='read')
         window = self.reader.window(archive, receipt, source['provider'], source['conversation_id'], before=cursor.get('before'), limit=50)
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'overseer.retention_drain.native'), self.runtime.database.read() as uow:
             gate._resolve(uow)
             replies = {r['raw_offset']: r for r in store.replies_at(uow.connection, ctx.principal_id,
                        source['provider'], source['conversation_id'], [e.offset for e in window.entries])}
@@ -153,7 +154,7 @@ class RetentionDrain:
                     'position': entry.offset, 'timestamp': entry.timestamp}
             if entry.speaker == SPEAKER_USER:
                 from . import external_sources
-                with self.runtime.database.read() as uow:
+                with labelled(self.runtime.database, 'overseer.retention_drain.native'), self.runtime.database.read() as uow:
                     _, _, _, current_ctx, current_session = gate._resolve(uow)
                     linked = external_sources.association(self.runtime, uow, current_ctx, current_session, source, entry.offset, entry.length)
                 if linked is None:
@@ -163,7 +164,7 @@ class RetentionDrain:
                 linked_refs = external_sources.references(self.runtime, source, linked)
                 for ref in linked_refs:
                     gate.authorize_source(ref)
-                with self.runtime.database.read() as uow:
+                with labelled(self.runtime.database, 'overseer.retention_drain.native'), self.runtime.database.read() as uow:
                     _, _, _, fresh_ctx, fresh_session = gate._resolve(uow)
                     if external_sources.association(self.runtime, uow, fresh_ctx, fresh_session, source, entry.offset, entry.length) != linked:
                         raise DomainError('evidence_unavailable', 'The observed owner input changed')
@@ -189,7 +190,7 @@ class RetentionDrain:
         linked_sources = gate.linked_sources()
         for linked_ref in linked_sources:
             gate.authorize_source(linked_ref)
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'overseer.retention_drain.ref'), self.runtime.database.read() as uow:
             _, _, _, ctx, _ = gate._resolve(uow)
             row = self.runtime.signoffs._row(ctx, sid, uow)
             # Only routing/sequence identities are read until each note is authorized.
@@ -207,7 +208,7 @@ class RetentionDrain:
         for note in notes:
             nref = ref('signoff_note', note['id'])
             gate.authorize_source(nref)
-            with self.runtime.database.read() as uow:
+            with labelled(self.runtime.database, 'overseer.retention_drain.ref'), self.runtime.database.read() as uow:
                 _, _, _, ctx, _ = gate._resolve(uow)
                 actual = uow.connection.execute('SELECT id,sequence,body,created_by,created_at,refs_json FROM signoff_notes WHERE id=? AND signoff_id=?', (note['id'], sid)).fetchone()
                 if actual is None: raise DomainError('evidence_unavailable', 'Linked Signoff note unavailable')
@@ -230,7 +231,7 @@ class RetentionDrain:
                        'record_id': identity, 'locator': {'task_id': identity}}
         gate.authorize_source(task_source)
         after = cursor.get('after', ['', ''])
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'overseer.retention_drain.task'), self.runtime.database.read() as uow:
             gate._resolve(uow)
             rows = uow.connection.execute('''SELECT id,created_at FROM thread_messages
                 WHERE project_id IS ? AND item_type='task' AND item_id=? AND (created_at,id)>(?,?)
@@ -240,7 +241,7 @@ class RetentionDrain:
             ref = {'provider': 'operations', 'kind': 'task_message', 'namespace': namespace,
                    'record_id': row['id'], 'locator': {'task_id': identity, 'message_id': row['id']}}
             gate.authorize_source(ref)
-            with self.runtime.database.read() as uow:
+            with labelled(self.runtime.database, 'overseer.retention_drain.task'), self.runtime.database.read() as uow:
                 _, _, _, ctx, _ = gate._resolve(uow)
                 actual = uow.connection.execute('''SELECT * FROM thread_messages WHERE project_id IS ?
                     AND item_type='task' AND item_id=? AND id=?''', (project, identity, row['id'])).fetchone()

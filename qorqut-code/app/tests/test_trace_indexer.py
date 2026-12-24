@@ -1,6 +1,6 @@
 """The paced Trace indexing step over real archived transcripts: incremental by byte offset, bounded per step, isolated per
 transcript, idempotent; and the capture change that keeps a conversation's tool-result files next to its payload."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -65,6 +65,9 @@ class Instance:
             @contextmanager
             def read(self):
                 yield SimpleNamespace(connection=instance.db)
+
+            def observe(self, name):
+                return nullcontext()
 
         self.runtime = SimpleNamespace(paths=InstancePaths(self.root, {}), database=Database())
         self.archive = TranscriptArchive(str(self.root / "operations" / "agents" / AGENT / "transcripts"),
@@ -734,7 +737,8 @@ class BackendHookTests(unittest.TestCase):
             yield SimpleNamespace(connection=None)
 
         runtime = SimpleNamespace(require_authority=lambda: None, application=SimpleNamespace(ensure_writes_open=lambda uow: None),
-                                  database=SimpleNamespace(transaction=unit, read=unit), trace=SimpleNamespace(step=step), paths=None)
+                                  database=SimpleNamespace(transaction=unit, read=unit, observe=lambda _name: nullcontext()),
+                                  trace=SimpleNamespace(step=step), paths=None)
         return NativeBackend(runtime, None, None, None, SimpleNamespace(wake=None), None)
 
     def run_pass(self, backend):

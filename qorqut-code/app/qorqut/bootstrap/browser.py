@@ -29,7 +29,7 @@ COMMANDS = frozenset("""
 attach detach goto type click dblclick fill drag hover select upload check
 uncheck snapshot find eval dialog-accept dialog-dismiss resize go-back go-forward
 reload press screenshot pdf tab-list tab-new tab-close tab-select console observe
-frame read wait get scroll focus
+frame read wait get scroll focus download
 """.split())
 GLOBAL_OPTIONS = {"--session", "-s", "--cdp", "--endpoint", "--extension", "--config",
                   "--browser", "--profile", "--persistent", "--headed", "--isolated"}
@@ -863,6 +863,13 @@ def validate_arguments(args: list[str]) -> None:
             raise BrowserError("Browser target, config and session overrides are disabled.")
     if args[0] == "observe":
         parse_observation_args(args)
+        return
+    if args[0] == "download":
+        # The server runs it over the caller's tab (browser.download); the tool is never given it, so translate refuses it.
+        try:
+            agent_browser.download_ref(args[1:])
+        except ValueError as exc:
+            raise BrowserError(str(exc)) from exc
         return
     try:
         agent_browser.translate(args)

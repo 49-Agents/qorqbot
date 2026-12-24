@@ -349,7 +349,10 @@ class OperationRegistry:
         descriptor = self.get(name)
         return descriptor.plugin_aliases.get(name, descriptor.plugin_requirement)
 
-    def bind_arguments(self, name: str, arguments):
+    def bind_arguments(self, name: str, arguments, *, translate=None):
+        """The call's arguments as the operation receives them: alias bindings, then ``translate`` (which the application
+        sets to the public-id translation, so what validates, hashes and plans is always the internal id), then the
+        operation's own validation and normalization."""
         descriptor = self.get(name)
         if not isinstance(arguments, Mapping):
             return descriptor.validate(arguments)
@@ -358,6 +361,8 @@ class OperationRegistry:
             if key in arguments and arguments[key] != plain(value):
                 raise DomainError("validation_error", "Alias has a fixed operation binding", field_errors={key: "fixed by alias"})
             arguments[key] = plain(value)
+        if translate is not None:
+            arguments = translate(arguments)
         arguments = descriptor.validate(arguments)
         return descriptor.normalize_arguments(arguments) if descriptor.normalize_arguments else arguments
 

@@ -6,6 +6,11 @@ from test_single_source import Fixture
 
 class TaskRelayWithoutNoteTests(Fixture):
     def owner_relay(self, text, kind='explicit_owner_statement'):
+        """A relay as a tool takes it: no owner id, the words in ``text``."""
+        return {'kind': kind, 'text': text}
+
+    def stored_owner(self, text, kind='explicit_owner_statement'):
+        """The same relay as it is stored: the server names the installation owner, the words keep their earlier field."""
         return {'kind': kind, 'owner_id': self.owner, 'statement_text': text}
 
     def comments(self, task):
@@ -27,7 +32,7 @@ class TaskRelayWithoutNoteTests(Fixture):
                 comments = self.comments(task)
                 self.assertEqual(len(comments), 1)
                 self.assertEqual(comments[0], {'body': text, 'author': self.owner, 'recorder': self.lead,
-                    'attribution': self.owner_relay(text, kind), 'summary': 'Meeting request', 'refs': refs})
+                    'attribution': self.stored_owner(text, kind), 'summary': 'Meeting request', 'refs': refs})
         self.refused(self.invoke(self.lead, 'tasks_create', {'title': 'Missing note with summary', 'summary': 'A summary'}),
                      'A summary requires its full note')
         self.refused(self.invoke(self.lead, 'tasks_create', {'title': 'Missing note with reference', 'note_refs': refs}),
@@ -35,23 +40,24 @@ class TaskRelayWithoutNoteTests(Fixture):
 
     def test_update_and_complete_use_agent_relay_as_note_and_keep_explicit_note(self):
         task = self.task(self.lead, 'Check the proposal')
-        relay = {'kind': 'agent_report', 'agent_id': self.worker, 'report_text': 'The draft is ready.'}
+        relay = {'kind': 'agent_report', 'agent_id': self.worker, 'text': 'The draft is ready.'}
+        stored = {'kind': 'agent_report', 'agent_id': self.worker, 'report_text': 'The draft is ready.'}
         self.ok(self.invoke(self.lead, 'tasks_update', {'task_id': task['id'], 'changes': {'overview': 'Ready for review'},
                                                         'relay': relay}))
         comments = self.comments(task)
         self.assertEqual(len(comments), 1)
         self.assertEqual((comments[0]['body'], comments[0]['author'], comments[0]['recorder'], comments[0]['attribution']),
-                         (relay['report_text'], self.worker, self.lead, relay))
+                         (relay['text'], self.worker, self.lead, stored))
         self.ok(self.invoke(self.lead, 'tasks_update', {'task_id': task['id'], 'changes': {'overview': 'Reviewed'},
                                                         'note': 'I reviewed the draft.', 'relay': relay}))
         comments = self.comments(task)
-        self.assertEqual((comments[-1]['body'], comments[-1]['attribution']), ('I reviewed the draft.', relay))
+        self.assertEqual((comments[-1]['body'], comments[-1]['attribution']), ('I reviewed the draft.', stored))
         completion = self.task(self.lead, 'Close the proposal')
         self.ok(self.invoke(self.lead, 'tasks_complete', {'task_id': completion['id'], 'relay': relay}))
         comments = self.comments(completion)
         self.assertEqual(len(comments), 1)
         self.assertEqual((comments[0]['body'], comments[0]['author'], comments[0]['attribution']),
-                         (relay['report_text'], self.worker, relay))
+                         (relay['text'], self.worker, stored))
 
     def test_relay_length_and_coordinator_authority_are_enforced(self):
         long_relay = self.owner_relay('x' * 2001)
@@ -60,10 +66,39 @@ class TaskRelayWithoutNoteTests(Fixture):
         self.assertEqual(error['message'], 'A relayed statement longer than 2000 characters needs a note that says what it means here')
         relay = self.owner_relay('x' * 2000)
         task = self.task(self.lead, 'A bounded relay', relay=relay)
-        self.assertEqual(self.comments(task)[0]['body'], relay['statement_text'])
+        self.assertEqual(self.comments(task)[0]['body'], relay['text'])
         failure = self.invoke(self.worker, 'tasks_create', {'title': 'A worker relay', 'relay': self.owner_relay('Owner words')})
         self.assertEqual((failure.status, failure.error['code'], failure.error['message']),
                          ('error', 'forbidden', 'Only the registered coordinator may relay a statement'))
+
+    def test_where_the_words_were_said_is_stored_as_the_source(self):
+        relay = {**self.owner_relay('Book the room'), 'from': 'thread', 'message_id': 'm-1'}
+        task = self.task(self.lead, 'Book the room', relay=relay)
+        self.assertEqual(self.comments(task)[0]['attribution'],
+                         {**self.stored_owner('Book the room'), 'source': {'provider': 'thread', 'message_id': 'm-1'}})
+
+    def test_a_relay_is_refused_without_its_agent_text_or_known_fields(self):
+        for relay, message in (({'kind': 'agent_report', 'text': 'Done.'}, 'An agent_report relay needs agent_id'),
+                               ({'kind': 'explicit_owner_statement', 'text': '   '}, None),
+                               ({**self.owner_relay('Hi'), 'owner_id': 'someone-else'}, None)):
+            with self.subTest(relay=relay):
+                failure = self.invoke(self.lead, 'tasks_create', {'title': 'A refused relay', 'relay': relay})
+                self.assertEqual(failure.status, 'error')
+                if message:
+                    self.assertIn(message, failure.error['message'])
+
+    def test_a_relay_in_the_earlier_shape_from_a_prepared_plan_still_attributes(self):
+        from qorqut_operations.discussion import threads
+        self.assertEqual(threads.relay_text({'kind': 'agent_report', 'report_text': 'Old report'}), 'Old report')
+        self.assertEqual(threads.relay_text({'kind': 'owner_intent', 'statement_text': 'Old intent'}), 'Old intent')
+        self.assertEqual(threads._relay_source({'source': {'provider': 'claude', 'session_id': None}}), {'provider': 'claude'})
+
+    def test_the_relay_definition_is_one_flat_shape(self):
+        from qorqut_operations.discussion import threads
+        self.assertNotIn('oneOf', threads.RELAY)
+        self.assertEqual(threads.RELAY['required'], ['kind', 'text'])
+        self.assertEqual(set(threads.RELAY['properties']), {'kind', 'text', 'agent_id', 'from', 'message_id'})
+        self.assertLess(len(json.dumps(threads.RELAY)), 900)
 
 
 if __name__ == '__main__':

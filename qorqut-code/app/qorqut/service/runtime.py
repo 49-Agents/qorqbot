@@ -294,6 +294,12 @@ class Runtime:
                 with self.database.transaction(operation="browser.turn.recover") as uow:
                     self.browser_turns.recover(uow)
 
+        def register_public_ids():
+            # Six characters for every record that already reaches agents. It is idempotent: a second start registers
+            # nothing, and a record named lazily (the first time it is shown) is never renamed.
+            from qorqut.storage.public_ids import backfill
+            backfill(self.database)
+
         def sync_extensions():
             # Record the installed extensions and copy their plugin parts, once the instance is owned and writable.
             if self.extension_registry is not None:
@@ -385,7 +391,8 @@ class Runtime:
             self.lifetime_state = LifetimeState(ownership=self.ownership, running=self.running)
         return ServiceLifetime(
             self.database, self.application.writer_admission, prepare_target,
-            (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application), sync_extensions),
+            (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application), sync_extensions,
+             register_public_ids),
             steps, stop_order, self.lifetime_state)
 
     def start(self):
@@ -818,7 +825,11 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     from qorqut.domains.crm import CRMActivityOperations
     runtime.crm_activity = CRMActivityOperations(application, domains.crm, domains.tasks, domains.items, signoffs).register(registry)
     from qorqut.workspaces import WorkspaceService
-    runtime.workspaces = WorkspaceService(application, types=selection.workspace_types()).register(registry)
+    from qorqut.extension_workspaces import HostWorkspaceTypes
+    # The pane's workspace types: the ones selected extensions declare in code (today only Focus) and, from the installed
+    # contract extensions, one record-list tab per manifest that declares a ``workspace`` while it is ready and on.
+    runtime.workspaces = WorkspaceService(application, types=selection.workspace_types(),
+        hosted=HostWorkspaceTypes(extension_registry) if extension_registry is not None else None).register(registry)
     from qorqut.owner_bootstrap import OwnerSessionBootstrap
     runtime.owner_bootstrap = OwnerSessionBootstrap(domains.documents, paths).register(registry)
     from qorqut.agents.activity import AgentActivity

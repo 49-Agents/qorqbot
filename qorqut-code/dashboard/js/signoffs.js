@@ -62,7 +62,13 @@ function sgItemStatus(s, labels) {
   if (sgIsAcknowledge(s) && s.state === 'answered') return 'Acknowledged';
   if (sgIsBrowserAction(s) && s.state === 'answered') return s.decision?.selected_choices?.[0] === 'done' ? 'Done' : s.decision?.selected_choices?.[0] === 'not_done' ? 'Could not do it' : labels[s.state];
   if (sgIsApproveReject(s) && s.state === 'answered') { const id = s.decision?.selected_choices?.[0]; if (id === 'approve') return 'Approved'; if (id === 'reject') return 'Rejected'; }
-  return s.category === "platform_action" ? sgPlatformStatus(s) : sgEmailStatus(s) ?? labels[s.state];
+  if (s.category === "platform_action") return sgPlatformStatus(s);
+  const emailStatus = sgEmailStatus(s);
+  if (emailStatus) return emailStatus;
+  if (s.state === "applied" && ["queued", "dispatched", "completed", "canceled", "failed", "reconciliation_required"].includes(s.execution_state)) {
+    return sgPlatformStatus(s);
+  }
+  return labels[s.state];
 }
 function sgIsDraftReview(s) { return s.category === 'input_request' && s.input?.kind === 'draft_review'; }
 // A report or document to read: one Acknowledge button and no answer. Its conversation is the thread of the Task it belongs to.
@@ -1170,6 +1176,8 @@ function sgCreateView(options) {
       if (execution.cancellation) controls += `<p class="sg-notice">Cancellation: ${esc(execution.cancellation.outcome || execution.cancellation.state || "requested")}</p>`;
       if (execution.result?.url && /^https?:\/\//.test(execution.result.url)) controls += `<p><a href="${esc(execution.result.url)}" target="_blank" rel="noopener">View result</a></p>`;
       if (pending) controls += `<p class="sg-notice">${pending.unknown ? "Response lost. Check the saved execution request." : "Saving execution request…"}</p>${pending.unknown ? '<button type="button" class="sg-command" data-sg="check-execution">Check execution</button>' : ""}`;
+    } else if (s.state !== "pending" && s.category !== "platform_action" && s.execution?.error?.message) {
+      controls += `<p class="sg-notice">${esc(s.execution.error.message)}</p>`;
     }
     const changedNote = sg.changed.has(s.id) && s.state === 'pending' ? '<p class="sg-notice sg-changed" role="status">This Signoff changed while you were reading it.</p>' : '';
     html(detail.querySelector('.sg-changed-host'), changedNote);

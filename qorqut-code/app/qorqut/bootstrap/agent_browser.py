@@ -62,7 +62,6 @@ CLOSED = {
            "To change the window size send resize <width> <height>.",
     "mouse": "is closed on purpose. To act on the page send click, hover, drag or scroll.",
     "clipboard": "is closed on purpose: it would read or write the owner's clipboard.",
-    "download": "is closed on purpose: downloads are not offered to agent commands.",
 }
 
 
@@ -246,6 +245,28 @@ def _wait(values):
     return ["wait", mode, value]
 
 
+# A ref of the latest snapshot or observe, as ``click`` takes it: the tool's own e12 (sent bare or with the "@" ``_ref``
+# adds) and the observation refs of bootstrap.browser._OBSERVATION_REF, such as e2 or f1e3.
+DOWNLOAD_REF = re.compile(r"@?[A-Za-z][0-9]+(?:e[0-9]+)?")
+DOWNLOAD_USAGE = ("download takes no argument, or one ref of your latest snapshot or observe: download saves the file open "
+                  "in your tab, and download e12 clicks that element and saves what it downloads.")
+
+
+def download_ref(values):
+    """The ref ``download <ref>`` names, or None for ``download`` with no argument.
+
+    The command is the server's own, so nothing else is a form of it: an address, a path or an option is a mistake about
+    which of the two was meant, and is refused before anything runs."""
+    positional = _options("download", values, {})[0]
+    if not positional:
+        return None
+    if len(positional) > 1:
+        raise ValueError(DOWNLOAD_USAGE)
+    if not DOWNLOAD_REF.fullmatch(positional[0]):
+        raise ValueError(f"download takes a snapshot or observe ref like e12 or f1e3, not {positional[0]!r}. {DOWNLOAD_USAGE}")
+    return positional[0]
+
+
 def _get(values):
     positional = _options("get", values, {})[0]
     what, rest = (positional[0] if positional else ""), positional[1:]
@@ -352,6 +373,8 @@ def translate(args, endpoint=""):
         translated = _get(values)
     elif action == "scroll":
         translated = _scroll(values)
+    elif action == "download":
+        raise ValueError("download is run by the server over your tab, never by the agent-browser tool. " + DOWNLOAD_USAGE)
     else:
         raise ValueError(f"{action} is not supported by this backend; use page controls or eval <function>.")
     if action in REF_FIRST and len(translated) > 1:

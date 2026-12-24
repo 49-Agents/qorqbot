@@ -900,7 +900,7 @@ class HTTPAPI:
                     "relationship_roles_list", "relationships_list", "relationships_get", "relationships_create",
                     "relationships_update", "relationships_remove", "context_items_list", "context_items_get",
                     "tasks_follow", "actions_thread_get", "actions_follow", "actions_comment", "tags_list", "tags_create",
-                    "tasks_list", "tasks_get", "tasks_notes_list", "tasks_associated_records", "agents_activity_list", "agent_work_update", "tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_config_get", "tasks_config_update", "assignees_list",
+                    "tasks_list", "tasks_get", "tasks_notes_list", "tasks_associated_records", "tasks_records_list", "agents_activity_list", "agent_work_update", "tasks_create", "tasks_update", "tasks_assign", "tasks_comment", "tasks_complete", "tasks_config_get", "tasks_config_update", "assignees_list",
                     "project_create", "signoffs_input_create", "signoffs_input_cancel", "signoffs_source_link", "signoffs_source_unlink",
                     "context_home", "context_object", "context_expand", "context_find", "context_changes", "context_overview", "context_upload_map", "context_filings", "context_filing_costs", "context_instruct", "context_edit",
                     # Raw Global sources (scope=shared) and the exact-input and document commands of the source status UI: only these eight.
@@ -1087,26 +1087,8 @@ class HTTPAPI:
             logger.exception("HTTP request failed: %s", request_id)
             return failure(DomainError("internal_error", "The request failed; use its correlation ID for diagnosis"), request_id)
 
-    async def files_route(self, request, actor, tail):
-        """The owner's file viewer reads directories, metadata, previews, downloads and saved history.
-
-        Reached only after the Host/Origin checks, by the private tokenless owner dashboard, which acts as the
-        installation owner. ``credential_kind`` only classifies a stored token (a revoked or another person's human
-        credential included), so it cannot authorize here: any explicit ``Authorization`` header, human, agent,
-        integration or invalid, is refused before the database or disk is touched. Never a registered operation, so
-        it is not exposed to MCP; GET only reads, records no history and creates no document ID. Every answer is
-        ``Cache-Control: private, no-store``; a download is always an attachment of octet-stream bytes streamed from
-        the opened file, never served as same-origin HTML.
-        """
-        if request.headers.get("authorization") is not None:
-            raise DomainError("forbidden", "The file viewer is for the owner's dashboard and takes no bearer credential")
-        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf", "video", "page"}:
-            raise DomainError("not_found", "File endpoint is not registered")
-        from qorqut.file_viewer import service as file_service
-        from qorqut.file_viewer.paths import reject_bad_escapes
-        reject_bad_escapes(request.scope.get("query_string", b""))
-        items, action = request.query_params.multi_items(), tail[0]
-
+    def _file_scope(self, actor):
+        """The owner's own invocation context per scope: ``project_id`` (None for Global) to the context it reads in."""
         def scope(project_id):
             if project_id is None:
                 return self.context(actor)[0]
@@ -1115,9 +1097,33 @@ class HTTPAPI:
             if row is None:
                 raise DomainError("not_found", "Project is not available to this principal")
             return self.context(actor, row["slug"])[0]
+        return scope
+
+    async def files_route(self, request, actor, tail):
+        """The owner's file viewer reads directories, metadata, previews, downloads and saved history, and saves one edit.
+
+        Reached only after the Host/Origin checks, by the private tokenless owner dashboard, which acts as the
+        installation owner. ``credential_kind`` only classifies a stored token (a revoked or another person's human
+        credential included), so it cannot authorize here: any explicit ``Authorization`` header, human, agent,
+        integration or invalid, is refused before the database or disk is touched. Never a registered operation, so
+        it is not exposed to MCP; GET only reads, records no history and creates no document ID, and the one POST
+        saves the text of a file in a project's own content folder. Every answer is
+        ``Cache-Control: private, no-store``; a download is always an attachment of octet-stream bytes streamed from
+        the opened file, never served as same-origin HTML.
+        """
+        if request.headers.get("authorization") is not None:
+            raise DomainError("forbidden", "The file viewer is for the owner's dashboard and takes no bearer credential")
+        if request.method == "POST":
+            return await self.files_save(request, actor, tail)
+        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf", "video", "page"}:
+            raise DomainError("not_found", "File endpoint is not registered")
+        from qorqut.file_viewer import service as file_service
+        from qorqut.file_viewer.paths import reject_bad_escapes
+        reject_bad_escapes(request.scope.get("query_string", b""))
+        items, action = request.query_params.multi_items(), tail[0]
 
         def read():
-            viewer = file_service.FileViewer(self.runtime, scope)
+            viewer = file_service.FileViewer(self.runtime, self._file_scope(actor))
             if action == "directory":
                 from qorqut.file_viewer.explorer import directory
                 return directory(viewer, items)
@@ -1172,6 +1178,33 @@ class HTTPAPI:
             return Response(body, media_type=media_type, headers=headers)
         return StreamingResponse(body.chunks(), media_type=media_type, headers=headers,
                                  background=BackgroundTask(body.close))
+
+    async def files_save(self, request, actor, tail):
+        """Save the owner's edit of one file in a project's own content folder (``POST /api/root/files/save``).
+
+        The owner-only boundary of the reads applies unchanged (any ``Authorization`` header is refused before this
+        method is entered, and the Host/Origin checks run before dispatch), and it carries what the other owner route
+        that changes something carries (the Focus layout save): a ``application/json`` body of bounded size, checked
+        fields, and a ``private, no-store`` answer. The body names exactly one of ``text`` (the whole source, as the
+        textarea holds it) or ``edits`` (the text-run changes of an HTML page). Which files may be edited, whether the
+        text fits, whether an edit names a run of the file and whether the file changed since the page read it are
+        decided by ``FileViewer.save`` through the viewer's own resolver.
+        """
+        if tail != ["save"]:
+            raise DomainError("not_found", "File endpoint is not registered")
+        from qorqut.file_viewer import service as file_service
+        body = await read_json(request, limit=file_service.SAVE_REQUEST_BYTES)
+        checked_fields(body, {"path", "text", "expected_sha256", "edits"}, {"path", "expected_sha256"})
+
+        def save():
+            viewer = file_service.FileViewer(self.runtime, self._file_scope(actor))
+            return viewer.save(viewer.selector([("path", body["path"])]), body.get("text"), body["expected_sha256"],
+                               edits=body.get("edits"))
+
+        data = await anyio.to_thread.run_sync(save)
+        result = response(OperationResult.ok(data, request_id=request.scope["qorqut.request_id"]))
+        result.headers["Cache-Control"] = "private, no-store"
+        return result
 
     def _events_stream(self, request):
         """SSE change feed for the owner dashboard: qorqut/service/changes.py.

@@ -148,7 +148,7 @@ ref given there is refused with that sentence instead of waiting for it.
 A refusal says what to send instead. A word near a supported command names it ("Did you mean 'click'?"). A command of
 the tool that is closed on purpose is called that: browser start and stop (`launch`, `quit`, `kill`, `install`),
 `connect` and `close` (use `attach` and `detach`, which leave Chrome running), `cookies`, `storage`, `network`, `set`
-(use `resize <width> <height>`), `mouse`, `clipboard`, `download` and `wait --download`. Also closed: `get cdp-url`,
+(use `resize <width> <height>`), `mouse`, `clipboard` and `wait --download`. Also closed: `get cdp-url`,
 which would hand out the browser's connection address; `get html`, `box` and `styles` (use `eval`); and `read <url>`,
 because a read by address is fetched over HTTP outside the browser's own session (send `goto <url>`, then `read`).
 
@@ -162,6 +162,16 @@ the launcher sends every `--option=value` as `--option value`.
 Two refusals protect against a silent wrong result. `type` takes one text argument: the tool's own `type <selector>
 <text>` would type "e5 text" into whatever has focus. `find <locator> <value>` needs an action, because the tool would
 click.
+
+Downloads. `download` is run by the server, like `captcha` and `tab-reference`, and goes in a call of its own. With no
+argument it saves the document shown in the session's tab: the page fetches its own address with its cookies, and the
+server reads the bytes out over DevTools straight into the file. With a ref it clicks that element (as `click` does)
+after telling Chrome, with `Browser.setDownloadBehavior`, to put downloads in a staging folder of the agent's workspace,
+given by its `outside_private_mounts` path; it waits for that download to complete and sets the behaviour back to
+default. The file lands in `work/downloads/` of the agent's workspace under the site's file name, made safe; an
+existing file is never overwritten (` (2)` is added). The reply gives `saved`, `bytes`, `name`, `type` and
+`starts_with`, or `reason` and `next` when nothing was saved. The live view cannot save files: the managed Chrome is
+headless and cancels Ctrl+S.
 
 Uploads. The tool gives Chrome the path of each file, not its content, and Chrome opens the file itself. Chrome accepts
 a path it cannot open: the page then gets a file of that name with 0 bytes whose reading fails (`NotFoundError`), and

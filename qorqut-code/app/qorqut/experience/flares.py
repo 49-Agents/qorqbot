@@ -5,6 +5,7 @@ import json
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import apply_records, schema
 from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.records import public_ids
 from qorqut.trace import read, store
 from qorqut.trace.tools import Trace
 
@@ -12,7 +13,8 @@ from .access import applier, filer, reader
 from .schema import FLARES, FLARE_ITEMS, FLARE_OBSERVATIONS, OBSERVATIONS, RUNS
 
 KINDS = {
-    'signoff': ('signoffs', 'title', 'state'), 'task': ('tasks', 'title', 'status'),
+    # A Signoff has no title column: its title is the one its card shows, from the stored preview.
+    'signoff': ('signoffs', "json_extract(preview_json, '$.title')", 'state'), 'task': ('tasks', 'title', 'status'),
     'project': ('projects', 'name', 'archived_at'), 'action': ('action_logs', 'action_text', 'withdrawn'),
     'table': ('data_tables', 'title', 'archived'), 'reminder': ('reminders', 'text', 'state'),
     'broadcast': ('broadcasts', 'name', 'status'), 'document': ('documents', 'path', 'availability'),
@@ -59,6 +61,15 @@ class Flares:
                 exposure=exposure, **base))
 
     @staticmethod
+    def stored_id(uow, kind, identity):
+        """The stored id of the item an agent named: agents see records by their public id (six characters), and a Task
+        may be named by its own key. Anything the registry does not know is looked up as given."""
+        found = public_ids.resolve(uow.connection, identity)
+        if found is not None and found[0] == ('task' if kind == 'task' else 'record'):
+            return found[1]
+        return identity
+
+    @staticmethod
     def item(uow, kind, identity):
         table, title, state = KINDS[kind]
         row = uow.connection.execute(f'SELECT {title} AS title, {state} AS state FROM {table} WHERE id=?', (identity,)).fetchone()
@@ -99,7 +110,7 @@ class Flares:
         row = apply_records(ctx, plan, uow)[0]
         dropped, seen = [], set()
         for item in plain(plan.arguments).get('items', []):
-            key = item['kind'], item['id']
+            key = item['kind'], self.stored_id(uow, item['kind'], item['id'])
             if key in seen:
                 continue
             seen.add(key)

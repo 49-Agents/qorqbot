@@ -17,6 +17,12 @@ from __future__ import annotations
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
+# The public-name pool looks a Task id up without regard to case (``public_ids.taken``), and so does every path that
+# reads an id as an agent typed it: one index per id column, beside the byte-wise unique index on ``tasks.id``, so such a
+# lookup is a search and not a scan of every Task.
+TASK_ID_NOCASE_INDEX = 'tasks_id_nocase'
+TASK_MOVE_ID_NOCASE_INDEX = 'task_moves_task_id_nocase'
+
 STATES = ("open", "working", "blocked", "waiting", "done", "cancelled", "needs_input")
 CLOSED_STATES = ("done", "cancelled")
 PAUSED_STATES = ("waiting",)
@@ -45,6 +51,7 @@ SCHEMA = (
     CHECK(parent_id IS NULL OR parent_id <> id)
 )""",
     """CREATE UNIQUE INDEX tasks_id_unique ON tasks(id)""",
+    f"""CREATE INDEX {TASK_ID_NOCASE_INDEX} ON tasks(id COLLATE NOCASE)""",
     """CREATE INDEX tasks_queue ON tasks(project_id,archived,status,due,id)""",
     """CREATE INDEX tasks_working_attention ON tasks(project_id,archived,updated_at DESC,id)""",
     """CREATE INDEX tasks_parent ON tasks(project_id,parent_id) WHERE parent_id IS NOT NULL""",
@@ -141,6 +148,7 @@ BEGIN SELECT RAISE(ABORT,'A recorded snooze wake is retained'); END""",
     UNIQUE(move_id,task_id),
     CHECK(source_project_id IS NOT destination_project_id)
 )""",
+    f"""CREATE INDEX {TASK_MOVE_ID_NOCASE_INDEX} ON task_moves(task_id COLLATE NOCASE)""",
     """CREATE INDEX task_moves_source ON task_moves(source_project_id,task_id,seq)""",
     """CREATE INDEX task_moves_destination ON task_moves(destination_project_id,task_id,seq)""",
     """CREATE TRIGGER task_moves_immutable_update BEFORE UPDATE ON task_moves

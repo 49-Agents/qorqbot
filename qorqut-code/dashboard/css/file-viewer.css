@@ -79,6 +79,7 @@ button { font: inherit; }
 .fv-md th, .fv-csv th { background: var(--elevated); }
 .fv-md details.frontmatter { color: var(--fg-2); font-size: 13px; }
 .fv-md details.frontmatter pre { font-size: 12px; }
+.fv-md img { max-width: 100%; height: auto; }
 
 /* Plain text, CSV, diff, frame */
 .fv-text { margin: 0; padding: 14px 16px; overflow: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
@@ -107,6 +108,25 @@ button { font: inherit; }
 .fv-history .meta small { display: block; color: var(--fg-2); }
 .fv-history label { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); font-size: 13px; }
 .fv-history-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* Editing a content file: a plain textarea holding the file's exact text, with Save and Cancel above it. */
+.fv-edit { display: flex; flex-direction: column; gap: 10px; }
+.fv-edit .fv-banner { margin: 0; }
+.fv-edit-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.fv-edit-bar .fv-muted { flex: 1 1 220px; min-width: 0; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.fv-editor { width: 100%; min-height: 60vh; padding: 14px 16px; resize: vertical; color: var(--fg); background: var(--surface);
+  border: 1px solid var(--line-2); border-radius: 8px; font: 13px/1.55 var(--mono); tab-size: 4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fv-embedded .fv-editor { font-size: 11px; }
+
+/* Editing the text of an HTML page: the page keeps running in its own frame, and a small editor floats over it. */
+.fv-page-frame { position: relative; }
+.fv-page-editor { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 8px; width: min(320px, 90%);
+  padding: 10px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--elevated);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }
+.fv-page-input { width: 100%; min-height: 84px; padding: 8px 10px; resize: vertical; color: var(--fg); background: var(--surface);
+  border: 1px solid var(--line-2); border-radius: 6px; font: 13px/1.5 var(--sans); }
+.fv-page-editor-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.fv-edit .fv-page-frame .fv-frame { min-height: 60vh; }
 
 .fv-toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); padding: 8px 16px; border-radius: 999px;
   background: var(--accent); color: var(--accent-fg); font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s; }

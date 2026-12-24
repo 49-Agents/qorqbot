@@ -1,8 +1,9 @@
 """Bounded, inert previews of one file's bytes: Markdown, text, CSV and static HTML.
 
 Everything here is a pure function of bytes. User content never becomes
-executable DOM: Markdown is rendered with raw HTML disabled, images removed and
-only http(s), mailto and in-viewer links kept; CSV is parsed into plain string
+executable DOM: Markdown is rendered with raw HTML disabled, only http(s),
+mailto and in-viewer links kept, and its local images embedded as data URIs
+(any other image shows its alt text); CSV is parsed into plain string
 cells (a formula is just text); HTML is returned as source for a sandboxed,
 script-less frame whose prefix carries a restrictive content security policy.
 """
@@ -35,7 +36,7 @@ FRAME_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src data:; font
 FRAME_PREFIX = f'<!doctype html><meta http-equiv="Content-Security-Policy" content="{FRAME_CSP}"><base target="_blank">'
 
 _markdown = MarkdownIt("commonmark", {"html": False, "linkify": False, "typographer": False})
-_markdown.enable(["table", "strikethrough"]).disable("image")
+_markdown.enable(["table", "strikethrough"])
 
 
 def extension(name):
@@ -202,10 +203,19 @@ def build_preview(name, data, *, truncated, size, base_dir=None, embed_images=No
             return {"kind": "csv", "text": text, **common, **table}
         return {"kind": "text", "text": text, "csv_unparseable": True, **common}
     if kind == "markdown":
+        from .inline_images import images_as_text
         rendered = render_markdown(text, base_dir)
         if len(rendered) > MAX_RENDERED_CHARS:
             return {"kind": "markdown", "text": text, "html": None, **common}
-        return {"kind": "markdown", "text": text, "html": rendered, **common}
+        payload = {"kind": "markdown", "text": text, **common}
+        if embed_images is not None and not truncated:
+            payload["html"], payload["images"] = embed_images(rendered)
+        else:
+            payload["html"] = rendered
+        # Markdown is rebuilt in the reader's document, not in a frame that blocks requests: an image that was not embedded
+        # (remote, absolute, missing, oversized, beyond the limits, or a saved version's) keeps only its alt text.
+        payload["html"] = images_as_text(payload["html"])
+        return payload
     if kind == "html":
         payload = {"kind": "html", "text": text, "frame_prefix": FRAME_PREFIX, **common}
         if embed_images is not None and not truncated:

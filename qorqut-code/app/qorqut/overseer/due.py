@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 
-from qorqut_operations.application.plans import PlanBuilder, apply_records, schema
+from qorqut_operations.application.plans import UUID, PlanBuilder, apply_records, schema
 from qorqut_operations.background.programs import ProgramResult
 from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_hash, new_id, plain, utc_now
 from qorqut_operations.storage.repositories import decode_row
@@ -35,7 +35,7 @@ CAPABILITY = "manage_agentic_layer"
 # The exact program arguments: the registered Overseer UUID, its already saved continuing conversation, and an optional
 # A002 evidence selection. Installation chooses these values later; no time, timezone or conversation is hardcoded.
 ARGUMENTS = schema({
-    "agent_id": {"type": "string", "format": "uuid"},
+    "agent_id": UUID,
     "conversation_id": {"type": "string", "minLength": 1, "maxLength": 200},
     "selection": {"type": ["object", "null"]},
 }, ("agent_id", "conversation_id"))

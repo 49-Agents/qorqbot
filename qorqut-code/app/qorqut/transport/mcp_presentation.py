@@ -121,6 +121,92 @@ def reminder_item(value):
     return pointer
 
 
+# An internal id the agent reads in place of nothing: the UUID every UUID-keyed record is keyed by, and the eight
+# hexadecimal characters of a timeline entry or question (timeline/filing.py), which no UUID can be confused with.
+INTERNAL_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+TIMELINE_ID = re.compile(r"[0-9a-f]{8}")
+# The operations whose results carry timeline entry and question ids.
+TIMELINE_OPERATIONS = frozenset({"timeline_get", "timeline_file", "timeline_file_answer"})
+# A field that holds a Task's id is named by that Task's public id, like a Task's own id and the Tasks it names.
+TASK_ID_FIELDS = frozenset({"task_id", "task_ids", "parent_task_id", "worker_task_id", "worker_task_ids"})
+# A Task read always carries these two; a Task's own id and the Tasks it names sit under these keys.
+TASK_OBJECT_FIELDS = frozenset({"title", "status"})
+TASK_REFERENCE_FIELDS = frozenset({"id", "parent_id", "blocked_by", "blocks", "blockers"})
+# The keys a timeline result carries its entry and question ids under: the state's entries and questions, a page of
+# history, the rows a filing wrote, and the ids they removed, answered or repeated.
+TIMELINE_ID_FIELDS = frozenset({"id", "removes_id", "question_id", "removed_by", "answer_entry_id", "entry_id", "stands_as",
+                                "entries", "questions", "closed"})
+
+
+def _named_id(operation, key, value, *, task):
+    """The kind whose public id names ``value`` under ``key``, or None when it is shown as it is."""
+    if key in TASK_ID_FIELDS or (task and key in TASK_REFERENCE_FIELDS):
+        return "task"
+    if INTERNAL_ID.fullmatch(value):
+        return "record"
+    if operation in TIMELINE_OPERATIONS and key in TIMELINE_ID_FIELDS and TIMELINE_ID.fullmatch(value):
+        return "timeline"
+    return None
+
+
+def _walk(value, key, operation, task, name_of):
+    """``value`` with each string the walk names replaced; ``name_of(kind, value)`` answers the replacement or None."""
+    if isinstance(value, dict):
+        # A Task read carries its title and status, and an item names its Task by type: inside either, the id keys name Tasks.
+        inside_task = TASK_OBJECT_FIELDS <= value.keys() or value.get("type") == "task"
+        return {child_key: (child if child_key in BOUND_PROTECTED_KEYS
+                            else _walk(child, child_key, operation, inside_task, name_of))
+                for child_key, child in value.items()}
+    if isinstance(value, list):
+        return [_walk(item, key, operation, task, name_of) for item in value]
+    if isinstance(value, str):
+        kind = _named_id(operation, key, value, task=task)
+        name = name_of(kind, value) if kind is not None else None
+        return value if name is None else name
+    return value
+
+
+def internal_ids(value, operation=None):
+    """The ``(kind, internal id)`` pairs an agent-facing result shows, each once, in reading order.
+
+    Every 36-character UUID string value is one, at the kind its field names (a Task id field at ``task``, the rest at
+    ``record``). A timeline result's eight-hexadecimal entry and question ids are another. Text stays text, and byte
+    payloads are not looked at."""
+    found, seen = [], set()
+
+    def collect(kind, identity):
+        if identity not in seen:
+            seen.add(identity)
+            found.append((kind, identity))
+        return None
+
+    _walk(value, None, operation, False, collect)
+    return found
+
+
+def internal_text_ids(text):
+    """The internal ids a host text was written with, each once, in reading order."""
+    return [("record", identity) for identity in dict.fromkeys(INTERNAL_ID.findall(text))]
+
+
+def named(value, names, operation=None):
+    """``value`` with every internal id the agent would read replaced by its public id.
+
+    ``names`` is ``{internal id: public id}`` for the pairs ``internal_ids`` finds; a value it does not name is shown as it
+    is, so a result never loses an entry to naming. This runs after the operation and before the result is cut for size, so
+    the shorter ids are measured as they are sent."""
+    if not names:
+        return value
+    return _walk(value, None, operation, False, lambda kind, identity: names.get(identity))
+
+
+def named_text(text, names):
+    """``text`` a host wrote with internal ids in it, every one replaced by its public id; nothing else in it changes."""
+    if not names:
+        return text
+    return INTERNAL_ID.sub(lambda match: names.get(match.group(0), match.group(0)), text)
+
+
 class _TextDumper(yaml.SafeDumper):
     pass
 

@@ -25,7 +25,7 @@ import json
 from dataclasses import replace
 from datetime import datetime, timezone
 
-from qorqut_operations.application.plans import schema
+from qorqut_operations.application.plans import UUID, schema
 from qorqut_operations.contracts import DomainError, InvocationOptions, canonical_bytes
 from qorqut_operations.documents.journal_access import JOURNAL_KINDS
 from qorqut_operations.items import UNAVAILABLE as ITEM_UNAVAILABLE
@@ -802,7 +802,7 @@ class Inventory:
 
 
 def list_schema():
-    return schema({"project_id": {"type": "string", "format": "uuid"},
+    return schema({"project_id": UUID,
                    "scope": {"enum": ["project", "global"]},
                    "section": {"enum": list(SECTIONS)}, "root_tasks_only": {"type": "boolean"},
                    "include_closed": {"type": "boolean"}, "include_archived": {"type": "boolean"},

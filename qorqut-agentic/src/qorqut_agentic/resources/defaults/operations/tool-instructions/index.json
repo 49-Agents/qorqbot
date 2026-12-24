@@ -1237,6 +1237,11 @@
       "line": 31
     },
     {
+      "id": "records-list-list-the-records-of-given-extension-record-types",
+      "source": "qorqut-code/qorqut-operations/qorqut_operations/tasks/records_list.py",
+      "line": 89
+    },
+    {
       "id": "types-person-or-company-for-a-customer-a-new",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/tasks/types.py",
       "line": 31

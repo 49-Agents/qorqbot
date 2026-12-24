@@ -16,7 +16,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 from dataclasses import replace
 from datetime import datetime, timezone
 
-from qorqut_operations.application.plans import PlanBuilder, schema
+from qorqut_operations.application.plans import UUID, PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.conversations import SUMMARY
@@ -59,7 +59,7 @@ LEGACY_FORM = schema({"title": {**TEXT, "maxLength": 200}, "explanation": TEXT,
     "choices": {"type": "array", "items": CHOICE, "maxItems": 26},
     "selection_required": {"type": "boolean"}, "notes_required": {"type": "boolean"},
     "draft_fields": {"type": "array", "minItems": 1, "maxItems": 12, "items": DRAFT_FIELD},
-    "previous_review_id": {"type": "string", "format": "uuid"}},
+    "previous_review_id": UUID},
     ("title", "explanation", "kind", "selection_mode"))
 FORM = {"oneOf": [LEGACY_FORM, questions.FORM]}
 SCOPE = {"scope": {"enum": ["project", "global"]}}

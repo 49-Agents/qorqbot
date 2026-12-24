@@ -816,7 +816,8 @@ def _wanted(manifest, switches, agent_id, role) -> bool:
 class InstalledExtension:
     """One found extension as the registry reports it. A refused one has the status ``needs_attention`` with its first
     finding as the note; one that cannot run here has ``unsupported``. ``status`` is None only before ``sync``.
-    ``agents`` are the agents that exist that it is in effect for, or would be once it is ready."""
+    ``agents`` are the agents that exist that it is in effect for, or would be once it is ready, and ``roles`` are their
+    role ids."""
     id: str
     folder: Path
     delivery: str
@@ -829,6 +830,7 @@ class InstalledExtension:
     package_id: str | None
     name: str | None = None
     summary: str | None = None
+    roles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1040,11 +1042,14 @@ class ExtensionRegistry:
             status, note = row["status"], row["note"]
         else:
             status = note = None
+        wanted = self._wanted_by(row, agents) if row else ()
+        roles = {agents[agent] for agent in wanted if agents.get(agent)}
         return InstalledExtension(
             item.id, item.folder, item.delivery, item.manifest, item.manifest.version if item.manifest else None,
-            status, note, self._wanted_by(row, agents) if row else (), findings,
+            status, note, wanted, findings,
             extension_package.package_id(item.id) if row is not None and row["package_revision"] else None,
-            item.manifest.name if item.manifest else None, item.manifest.summary if item.manifest else None)
+            item.manifest.name if item.manifest else None, item.manifest.summary if item.manifest else None,
+            tuple(sorted(roles)))
 
     # ----- reads ---------------------------------------------------------------------------------------------------
 

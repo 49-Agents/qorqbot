@@ -34,6 +34,7 @@ from typing import Callable
 
 from qorqut_operations.contracts import DomainError, Principal
 from qorqut_operations.inbox_nudges import Binding, InboxNudges, Observation, Outcome, Reservation, Waiting, source_key
+from qorqut_operations.storage.database import labelled
 
 from . import store
 from .arbiter import StaleSession
@@ -117,13 +118,61 @@ def paced(seconds: float, call: Callable, *, monotonic: Callable[[], float] = ti
     return run
 
 
+# What a slow pass is made of. The reconcile unit can hold the writer for a second or more, and the log alone would not
+# say which of its parts did that, so the pass keeps its own timings and prints them once when it is slow. Timing only:
+# no query, no extra unit and nothing that can change what the pass does.
+SLOW_UNIT_SECONDS = 1.0     # the unit's body, the longest of its runs; the hold adds the commit
+SLOW_PART_SECONDS = 0.05    # a part worth naming is at least this long
+BOARD_PART = 'attention_boards'   # every board of the pass counted as this one part
+
+
+class PassTiming:
+    """The parts of one pass and how long the unit's body took, for the one slow-pass line."""
+
+    def __init__(self):
+        self.parts: dict[str, float] = {}
+        self.runs = 0
+        self.total = 0.0
+
+    def reset(self) -> None:
+        self.parts, self.runs, self.total = {}, 0, 0.0
+
+    def part(self, subject: str, seconds: float) -> None:
+        name = BOARD_PART if subject.startswith('Board reminder reconcile') else subject
+        self.parts[name] = self.parts.get(name, 0.0) + seconds
+
+    def body(self, seconds: float) -> None:
+        """One run of the unit's body: the pass may run it twice (an abandoned attempt, then the writer-held one)."""
+        self.runs += 1
+        self.total = max(self.total, seconds)
+
+    def summary(self) -> str:
+        """The parts worth naming, longest first; the total is the log line's own figure."""
+        named = sorted(((name, seconds) for name, seconds in self.parts.items() if seconds >= SLOW_PART_SECONDS),
+                       key=lambda pair: -pair[1])
+        return ' '.join(f"{name}:{seconds * 1000:.0f}ms" for name, seconds in named) or 'none'
+
+
+_LOCAL = threading.local()
+
+
+def pass_timing() -> PassTiming:
+    """This thread's timings: one pass runs on one thread, so another thread's parts never enter this pass's line."""
+    timing = getattr(_LOCAL, 'timing', None)
+    if timing is None:
+        timing = _LOCAL.timing = PassTiming()
+    return timing
+
+
 def isolated(uow, subject: str, call: Callable, *, savepoint: str = "reconcile_part") -> bool:
     """Run one part of a reconcile pass in its own savepoint; report whether it completed.
 
     The pass is one write unit shared by every timed duty and every agent's board, so a part that raises would
     otherwise discard all of them, on every pass, for as long as its cause lasts. Only that part is rolled back and
-    reported here, and the rest of the pass commits. A failure that ends the whole pass is still raised."""
+    reported here, and the rest of the pass commits. A failure that ends the whole pass is still raised. The part's own
+    time is recorded for the slow-pass line; timing it cannot fail the pass."""
     from qorqut.reminders.service import savepoint as scope
+    started = time.monotonic()
     try:
         with scope(uow, savepoint):
             call()
@@ -135,6 +184,8 @@ def isolated(uow, subject: str, call: Callable, *, savepoint: str = "reconcile_p
     except Exception as error:
         FAILURES.failed(subject, error)
         return False
+    finally:
+        pass_timing().part(subject, time.monotonic() - started)
     FAILURES.passed(subject)
     return True
 
@@ -325,7 +376,7 @@ class NudgeBackend:
         self.runtime.require_authority()
         self._run_hook()
         self.reconcile_reservations()
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.nudges.run_once'), self.database.read() as uow:
             agents = store.observed_agents(uow.connection, self.runtime.paths)
         due = set(self.engine.candidates([profile["agent_id"] for profile in agents]))
         for profile in agents:
@@ -379,12 +430,20 @@ class NudgeBackend:
                 LOG.debug("Inbox nudge deferred for %s", profile["agent_id"], exc_info=True)
 
     def _reconcile_unit(self, uow) -> None:
-        self.runtime.application.ensure_writes_open(uow)
-        self.reconcile(uow)
+        started = time.monotonic()
+        try:
+            self.runtime.application.ensure_writes_open(uow)
+            self.reconcile(uow)
+        finally:
+            pass_timing().body(time.monotonic() - started)
 
     def _run_hook(self) -> None:
         if self.reconcile is None:
             return
+        # One timing record per pass: the try below covers both the unit and everything around it, and the line is
+        # written only after the pass, so a fast pass pays two dictionary clears and no log work at all.
+        timing = pass_timing()
+        timing.reset()
         try:
             # A snooze reconciliation writes events, so it is an admitted writer: the actual write admission first (a pass
             # begun before refusal settles, one begun after it writes nothing), the SQLite transaction inside it.
@@ -402,6 +461,11 @@ class NudgeBackend:
             LOG.warning("Inbox nudge reconcile hook failed: %s", error.code)
         except Exception:
             LOG.warning("Inbox nudge reconcile hook failed", exc_info=True)
+        if timing.total >= SLOW_UNIT_SECONDS:
+            # Which parts made this pass hold the writer. ``runs`` is 2 when the unit's first write was refused and the
+            # database layer ran its body again holding the writer.
+            LOG.warning("inbox_nudges.reconcile slow: total_ms=%.0f runs=%d parts=%s",
+                        timing.total * 1000, timing.runs, timing.summary())
 
     # ----- restart reconciliation ------------------------------------------------------------------------------------
 
@@ -414,7 +478,7 @@ class NudgeBackend:
         for attempt in self.engine.unsettled(states=("prepared",)):
             agent_id = attempt["agent_id"]
             with self.locks(agent_id):
-                with self.database.read() as uow:
+                with labelled(self.database, 'native_chat.nudges.reconcile_reservations'), self.database.read() as uow:
                     row = store.input_by_key(uow.connection, agent_id, attempt["source_key"])
                 binding = Binding.of(attempt["binding"])
                 if row is None:
@@ -455,7 +519,7 @@ class NudgeBackend:
         """Reserve and send at most one notice for this agent now. Returns a stable code for what happened."""
         agent_id = profile["agent_id"]
         with self.locks(agent_id):
-            with self.database.read() as uow:
+            with labelled(self.database, 'native_chat.nudges.step'), self.database.read() as uow:
                 fingerprint, session = self._fingerprint(uow.connection, agent_id)
                 chat_waiting = bool(store.waiting_inputs(uow.connection, agent_id))
                 owner = uow.connection.execute("SELECT desired_state FROM native_session_owners WHERE agent_id=?", (agent_id,)).fetchone()
@@ -508,7 +572,7 @@ class NudgeBackend:
         if not events:
             return False
         from qorqut.management.identity import configured_ordubashy
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.nudges.carries_message'), self.database.read() as uow:
             coordinator = configured_ordubashy(uow)
             if coordinator is None or coordinator == reservation.agent_id:
                 return False
@@ -556,7 +620,7 @@ class NudgeBackend:
         Nothing here starts or resumes a session."""
         if not isinstance(consumer_id, str) or not consumer_id:
             raise DomainError("validation_error", "A recovery notice names the conversation it is for")
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.nudges.recovery_notice'), self.database.read() as uow:
             live = store.live_session(uow.connection, agent_id)
         if live is None or live["conversation_id"] != consumer_id:
             return {"state": RESULT_DEFERRED, "reason": "session_not_current", "input_id": None, "binding": None}
@@ -574,7 +638,7 @@ class NudgeBackend:
         not ``submitted`` because an earlier conversation was told. An agent with no live native session and anything
         authorized pending is ``pending`` with reason ``asleep`` (managed, on: it is opened for the notice) or ``offline`` (off, or not
         openable), whatever an earlier conversation was told; with nothing pending it stays ``idle``."""
-        with self.database.read() as uow:
+        with labelled(self.database, 'native_chat.nudges.status'), self.database.read() as uow:
             live = store.live_session(uow.connection, agent_id)
         if live is not None:
             return self.engine.status(agent_id, binding=binding_of(live))

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from qorqut.experience.flares import Flares
 from qorqut.trace import store
 from qorqut_operations.contracts import new_id, plain
+from qorqut_operations.records import public_ids
 from test_experience import ExperienceCase
 
 
@@ -36,6 +37,20 @@ class FlaresTests(ExperienceCase):
             self.assertEqual(self.call('flare_raise', {'items': items}, ctx=self.runtime.worker).status, 'error')
         session = replace(self.runtime.worker, inbox_session_id='native-session')
         self.assertEqual(self.raise_(ctx=session)['flare']['conversation_id'], 'native-session')
+
+    def test_raise_names_a_signoff_by_its_id_or_public_id(self):
+        signoff = self.proposed()[2]['approval_request']['signoff_id']
+        title = 'Delta proposal 1: Check the record before reporting work as done'
+        expected = [{'kind': 'signoff', 'id': signoff, 'title': title}]
+        by_id = self.raise_({'items': [{'kind': 'signoff', 'id': signoff}]})
+        self.assertEqual((by_id['dropped'], by_id['flare']['items']), ([], expected))
+        with self.runtime.database.transaction() as uow:
+            public = public_ids.public_id(uow.connection, 'record', signoff)
+        # Agents see the six-character name; either form, in any case, names the same Signoff once.
+        both = self.raise_({'items': [{'kind': 'signoff', 'id': public.upper()}, {'kind': 'signoff', 'id': signoff}]})
+        self.assertEqual((both['dropped'], both['flare']['items']), ([], expected))
+        missing = self.raise_({'items': [{'kind': 'signoff', 'id': 'zzzzzz'}]})
+        self.assertEqual(missing['dropped'], [{'kind': 'signoff', 'id': 'zzzzzz', 'reason': 'not found'}])
 
     def test_list_and_close(self):
         first = self.raise_()['flare']['id']

@@ -99,11 +99,17 @@ class WorkspaceRegistry:
 
 
 class WorkspaceService:
-    """Presentation state for a permitted workspace; never the workspace's content."""
+    """Presentation state for a permitted workspace; never the workspace's content.
 
-    def __init__(self, application, *, types=(), clock=utc_clock):
+    ``hosted`` is the optional provider of the pane's record-list types that installed extensions declare
+    (``qorqut.extension_workspaces``): they are offered by ``workspace_types`` alone, with no presentation state and no
+    field or action of their own, so they are not part of the registry above.
+    """
+
+    def __init__(self, application, *, types=(), hosted=None, clock=utc_clock):
         self.app, self.clock = application, clock
         self.workspaces = WorkspaceRegistry((*WORKSPACE_TYPES, *types))
+        self.hosted = hosted
 
     def register(self, registry):
         common = dict(supports_signoff=False, scope_kinds=frozenset({"project"}),
@@ -186,7 +192,10 @@ class WorkspaceService:
     def read_types(self, ctx, args, uow):
         role_id = args.get("role_id")
         selected = self.workspaces.for_role(role_id) if role_id else self.workspaces.all()
-        return {"types": [item.view() for item in selected], "role_id": role_id}
+        hosted = self.hosted.types(connection=uow.connection) if self.hosted is not None else ()
+        if role_id:
+            hosted = tuple(item for item in hosted if role_id in item.supported_roles)
+        return {"types": [item.view() for item in (*selected, *hosted)], "role_id": role_id}
 
     def read(self, ctx, args, uow):
         key = args["workspace"]

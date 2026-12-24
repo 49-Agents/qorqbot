@@ -319,6 +319,21 @@ same-origin `/extensions/<id>/assets/<file>.js|.css` path of that extension and 
 loaded once; a failed or malformed entry leaves its workspace unsupported. A server
 without the endpoint, or with an empty list, is core-only and loads nothing.
 
+The built-in `record_lists` renderer (`js/record-lists.js`, `css/record-lists.css`)
+draws a pane tab an extension declares in its manifest (`workspace`,
+[EXTENSION-CONTRACT](../docs/EXTENSION-CONTRACT.md) section 6), so the extension ships
+no asset of its own for it. Its type key is `ext_` and the extension's id (a
+namespace the pane's own view keys cannot take), its tab wears the workspace's `name`
+and the icon of its first list, it is offered while the extension is ready and on for
+the agent's role, and it carries the declared `lists`. The tab copies
+the Focus row's launchers (one per list, the first selected), then reads the selected
+list's `record_types` through the owner-only `tasks_records_list` read, grouped by
+project, with a Story's children nested under it, a "Show closed" toggle and an "Open
+file" button for a record whose `fields.file` is a path. The Focus row's signoff queue
+is mounted above the lists, filtered to the pending signoffs whose source is a record in
+any of the tab's lists. With no extension declaring a workspace, nothing in the pane
+changes.
+
 ### Viewbox
 
 Every registered agent's pane has a Viewbox tab (`js/agent-viewbox.js`,

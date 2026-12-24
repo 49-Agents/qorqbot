@@ -35,6 +35,7 @@ from qorqut_operations.timeline.schema import ENTRIES, ITEM_TYPES, KINDS, QUESTI
 
 from qorqut.domains.projects.access import project_participant
 from qorqut.management.identity import configured_ordubashy, installation_owner
+from qorqut.composition import public_ids as host_public_ids
 
 GET_DESCRIPTION = (
     "Reads the timeline of a Task or a Project: what holds now, or its whole history. item names it: type (task or project) "
@@ -239,6 +240,14 @@ class Timeline:
 
     # -- reading ---------------------------------------------------------------------------------------------------
 
+    @staticmethod
+    def state_names(uow, held, waiting=()):
+        """The public ids the state text shows in place of internal ones: every standing decision, fact and open question
+        it lists, and each filing waiting for the owner's review."""
+        standing = [*held["decisions"], *held["facts"], *held["questions"]]
+        return host_public_ids.names(uow, [("timeline", row["id"]) for row in standing]
+                                     + [("record", row["id"]) for row in waiting])
+
     def get(self, ctx, args, options, uow):
         item = args["item"]
         self.grounded(item, NO_GLOBAL_READ)
@@ -251,10 +260,12 @@ class Timeline:
         if waiting:
             result["waiting_for_review"] = waiting
         if not args.get("history"):
-            text = timeline_state.render(held, title, self.further_reading(item, uow))
+            names = self.state_names(uow, held, waiting)
+            text = timeline_state.render(held, title, self.further_reading(item, uow), names)
             if waiting:
                 text += "\nFilings waiting for the owner's review (already submitted; do not file them again):\n" + "\n".join(
-                    f"- [{row['id'][:8]}] " + "; ".join(self.sentence(line) for line in row["changes"]) for row in waiting)
+                    f"- [{names.get(row['id'], row['id'])}] " + "; ".join(self.sentence(line) for line in row["changes"])
+                    for row in waiting)
             return {**result, "state": held, "text": text}
         entries, after = timeline_state.history(uow.connection, item, args.get("limit", 50), cursor)
         return {**result, "entries": entries, "next_cursor": str(after) if after else None,
@@ -406,7 +417,7 @@ class Timeline:
         made = filing.write(uow.connection, item, args["changes"], args.get("sources", []), created_by=principal_id, at=timestamp())
         held = timeline_state.state(uow.connection, item)
         result = {"item": held["item"], "revision": held["revision"], "filed": made, "state": held,
-                  "text": timeline_state.render(held, title, self.further_reading(item, uow))}
+                  "text": timeline_state.render(held, title, self.further_reading(item, uow), self.state_names(uow, held))}
         size = timeline_state.standing_size(held, title)
         if size > timeline_state.WARNING_CHARACTERS:
             result["warning"] = (f"This item's standing state is now {size} characters; about {timeline_state.WARNING_CHARACTERS} "

@@ -6,8 +6,18 @@ let ntFilingPoll = null;
 
 // notes view state
 let ntSel = null;                   // selected note id, or null for the homepage
-let ntNotes = [];                   // cache of the last /notes fetch
+let ntNotes = [];                   // cache of the /notes fetch
 let ntSearch = "";                  // detail sidebar search (in-memory filter)
+let ntNext = null;                  // cursor of the next navigation page (null: every page is loaded)
+let ntTotal = null;                 // pages the server counts, when it has told us
+let ntLoadedPages = 0;              // pages of NT_PAGE held now: a refresh reloads as many as were scrolled to
+let ntPageRequest = null;           // the page request in flight (one at a time)
+let ntRenaming = null;              // the row being renamed in place: {id, value, start, end, focused, toBody}
+let ntLastRowClick = null;          // {id, at} of the last row click: a second one is a double-click even
+                                    // when the first repainted the list out from under the second one
+let ntSplitDispose = null;          // releases the navigation divider's observer (see ntSplitMount)
+const NT_PAGE = 30;                 // the navigation asks for this many pages of rows at a time
+const NT_NAV_W = 280, NT_NAV_MIN = 240, NT_NAV_MAX = 520, NT_NAV_KEY = 'qorqbot.journalNavWidth';
 const ntContentZoom = new Map();    // per scope/page, retained during this browser session
 
 // ---- host
@@ -80,24 +90,91 @@ function ntPageDate(n) {
 
 
 // ---- data
+// One navigation page of rows: the server's own order (pinned, newest edit, id) and a cursor.
+const ntPageUrl = (project, cursor = null) => `${ntEndpoint(project)}?limit=${NT_PAGE}`
+  + (project !== '/root' ? `&target_project_id=${encodeURIComponent(ntProjectId(project))}` : '')
+  + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : '');
 async function ntFetch() {
-  if (!ntScope()) { ntNotes = []; ntLoadedScope = null; return; }
+  if (!ntScope()) { ntNotes = []; ntNext = null; ntTotal = null; ntLoadedPages = 0; ntLoadedScope = null; return; }
   const key = ntListKey(), project = ntScope(), owner = ntMount, generation = ntGeneration;
   if (ntTargetMissing(project)) throw new Error('This project is unavailable.');
-  const r = await api(ntEndpoint(project) + (project !== '/root' ? `?target_project_id=${encodeURIComponent(ntProjectId(project))}` : ''));
-  // The read belongs to the editor that started it: once that mount is gone the response can neither
-  // replace this list nor be painted into a later mount (both mounts read the same Global scope).
-  if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key) return;
-  if (!Array.isArray(r)) {
-    if ([401, 403].includes(r?.httpStatus)) { ntNotes = []; ntLoadedScope = null; }
-    throw new Error(r?.error || "Couldn't load notes.");
+  // The first page, then as many further pages as the owner had already scrolled through: a refresh after an
+  // edit leaves the list as far as it was, instead of jumping back to the newest page.
+  const wanted = Math.max(1, ntLoadedPages);
+  const rows = [], seen = new Set();
+  let cursor = null, next = null, total = null, loaded = 0;
+  for (let page = 0; page < wanted; page++) {
+    const r = await api(ntPageUrl(project, cursor));
+    // The read belongs to the editor that started it: once that mount is gone the response can neither
+    // replace this list nor be painted into a later mount (both mounts read the same Global scope).
+    if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key) return;
+    if (!Array.isArray(r?.items)) {
+      if ([401, 403].includes(r?.httpStatus)) { ntNotes = []; ntNext = null; ntTotal = null; ntLoadedPages = 0; ntLoadedScope = null; }
+      throw new Error(r?.error || "Couldn't load notes.");
+    }
+    for (const row of r.items) if (!seen.has(row.id)) { seen.add(row.id); rows.push(row); }
+    loaded++;
+    next = r.next_cursor || null; total = Number.isFinite(r.total) ? r.total : total;
+    cursor = next;
+    if (!cursor) break;
   }
-  const changed = ntLoadedScope !== key || JSON.stringify(ntNotes) !== JSON.stringify(r);
-  ntNotes = r; ntLoadedScope = key;
-  if (project === '/root' && changed && typeof focusJournal !== 'undefined') focusJournal.remember(r);
+  const changed = ntLoadedScope !== key || JSON.stringify(ntNotes) !== JSON.stringify(rows);
+  ntNotes = rows; ntLoadedScope = key; ntNext = next; ntTotal = total; ntLoadedPages = loaded;
+  if (project === '/root' && changed && typeof focusJournal !== 'undefined') focusJournal.remember(rows);
+  // The open page can be older than the loaded pages: a refresh keeps it in the list instead of dropping it.
+  if (ntSel && !ntById(ntSel)) await ntEnsurePage(ntSel);
   return changed;
 }
 const ntById = id => ntNotes.find(n => n.id === id);
+// A page remembered from an earlier visit (or named by another view) can be older than the loaded pages: it is
+// read by id and kept, so the selection survives the first page. A page the server no longer answers falls back.
+async function ntEnsurePage(id) {
+  const project = ntScope(), owner = ntMount, generation = ntGeneration, key = ntListKey();
+  if (!project || !id) return false;
+  if (ntById(id)) return true;
+  if (ntTargetMissing(project)) return false;
+  try {
+    const r = await api(`${ntEndpoint(project)}/${encodeURIComponent(id)}`
+      + (project !== '/root' ? `?target_project_id=${encodeURIComponent(ntProjectId(project))}` : ''));
+    if (ntMount !== owner || ntGeneration !== generation || ntListKey() !== key) return false;
+    if (!r || r.error || !r.id) return false;
+    if (!ntById(r.id)) ntNotes = [r, ...ntNotes];
+    return true;
+  } catch (_) { return false; }
+}
+// The next navigation page, appended: one request at a time, and a failed one is simply tried again on the next
+// scroll (nothing is toasted). The list is re-painted around the position it was scrolled to.
+async function ntLoadMore() {
+  if (!ntNext || ntPageRequest) return;
+  const key = ntListKey(), project = ntScope(), owner = ntMount, generation = ntGeneration, cursor = ntNext;
+  const live = () => ntMount === owner && ntGeneration === generation && ntListKey() === key;
+  const request = (async () => {
+    const r = await api(ntPageUrl(project, cursor));
+    if (!live()) return;
+    if (!Array.isArray(r?.items)) throw new Error(r?.error || "Couldn't load more pages.");
+    const seen = new Set(ntNotes.map(n => n.id));
+    ntNotes = [...ntNotes, ...r.items.filter(n => !seen.has(n.id))];
+    ntNext = r.next_cursor || null;
+    if (Number.isFinite(r.total)) ntTotal = r.total;
+    ntLoadedPages += 1;
+  })();
+  ntPageRequest = request;
+  if (ntActive()) ntPatchSidebar();          // only the faint "Loading…" line, below what is already listed
+  try { await request; } catch (_) { /* the next scroll tries again */ }
+  if (ntPageRequest === request) ntPageRequest = null;
+  if (live() && ntActive()) ntPatchSidebar();
+}
+// While the search box has text, every remaining page is read (a match in an older page must still be found).
+// Clearing the search stops it: the loop checks the box between pages.
+async function ntLoadAll() {
+  const key = ntListKey(), generation = ntGeneration;
+  while (ntNext && ntSearch.trim() && ntGeneration === generation && ntListKey() === key) {
+    const before = ntNext;
+    await ntLoadMore();
+    if (ntNext === before) break;    // that page failed: the next scroll or keystroke tries again
+  }
+  if (ntActive() && ntGeneration === generation && ntListKey() === key) ntPatchSidebar();
+}
 async function ntCreate(fields, project = ntScope()) {
   if (ntTargetMissing(project)) { toast("Couldn't save. Try again"); return null; }
   const r = await post(ntEndpoint(project), {...(fields || {}), ...ntTarget(project)});
@@ -149,14 +226,17 @@ function ntLoadError() {
 function ntOpenView() {
   if (ls("ntlistoff") == null && ntPaneWidth() <= 760) ntListOff = true;
   if (ntScope() && ntRestoredProject !== ntListKey()) {
-    if (ntLoadedScope !== ntListKey()) { ntNotes = []; ntLoadedScope = null; }
+    if (ntLoadedScope !== ntListKey()) { ntNotes = []; ntLoadedScope = null; ntNext = null; ntTotal = null; ntLoadedPages = 0; }
     ntSel = null; ntSearch = '';
     ntRestoredProject = ntListKey();
     const saved = ls(ntKey());
     if (saved) ntSel = saved;
   }
   if (!ntScope()) { ntRender(); return; }
-  if (ntLoadedScope === ntListKey()) ntRender();
+  // A remembered page outside the loaded pages (the navigation holds only the first ones) is read by id, so the
+  // list is not painted open on the homepage first and then jumped into the page.
+  const wanted = ntSel && !ntById(ntSel) ? ntSel : null;
+  if (ntLoadedScope === ntListKey() && !wanted) ntRender();
   else {
     const body = nt$("#tbody");
     if (body) { body.className = 'tbody nt'; body.setAttribute('aria-busy', 'true'); body.innerHTML = ntLoadingHtml(); }
@@ -166,8 +246,14 @@ function ntOpenView() {
   // Until the session lands the owner is assumed; repaint if this viewer only reads.
   if (ntProjectScope() && !state.session && typeof loadSession === "function")
     loadSession().then(() => { if (current() && ntLoadedScope === key && ntReadOnly() && !ntEditState?.dirty) ntRender(); }).catch(() => {});
-  ntFetch().then(changed => {
-    if (current() && changed && !ntEditState?.dirty && !ntEditState?.saving) ntRender();
+  ntFetch().then(async changed => {
+    if (!current()) return;
+    if (wanted) {
+      const landed = await ntEnsurePage(wanted);
+      if (!current()) return;
+      if (landed || ntById(wanted)) ntSetSel(wanted); else ntSel = null;   // gone: no selection, as before
+    }
+    if ((changed || wanted) && !ntEditState?.dirty && !ntEditState?.saving) ntRender();
   }).catch(() => { if (current()) ntLoadError(); });
 }
 // force-save whatever's dirty in the open editor, reading the DOM/model before it's torn down by a
@@ -184,6 +270,7 @@ async function ntFlush() {
 // ---- render dispatch
 function ntRender() {
   const body = nt$("#tbody"); if (!body) return;
+  ntSplitDispose?.(); ntSplitDispose = null;   // the divider belongs to the detail being rebuilt
   const arriving = !!body.querySelector('.nt-loading');
   body.removeAttribute('aria-busy');
   if (!ntScope()) { body.className = "tbody"; body.innerHTML = `<div class="tempty"><div class="ic">${SVG_TINBOX}</div><p class="t">Pick a project first.</p></div>`; return; }
@@ -266,8 +353,13 @@ function ntFilterNotes() {
   return capped.filter(n => (n.title || "").toLowerCase().includes(q) || (n.content || "").toLowerCase().includes(q));
 }
 function ntRowHtml(n) {
+  // A row being renamed is rendered as its own field: no repaint (a save, a page of rows, the selection) can
+  // destroy what is being typed, because the list is painted from that rename state every time.
+  const title = ntRenaming && ntRenaming.id === n.id
+    ? `<input class="ntrttl-in" type="text" aria-label="Page title" autocomplete="off" spellcheck="false" value="${esc(ntRenaming.value)}">`
+    : `<span class="ntrttl">${esc(n.title && n.title.trim() ? n.title : "Untitled")}</span>`;
   return `<div class="ntrow ${n.id === ntSel ? "on" : ""}" data-id="${esc(n.id)}">
-    <span class="ntrttl">${esc(n.title && n.title.trim() ? n.title : "Untitled")}</span><span class="ntrtime">${esc(ntShortTime(n.updatedAt))}</span>
+    ${title}<span class="ntrtime">${esc(ntShortTime(n.updatedAt))}</span>
     ${ntReadOnly() ? "" : `<button class="ntrowdel" type="button" data-id="${esc(n.id)}" aria-label="Archive page" data-tip="Archive page">${aicon('archive','currentColor',16)}</button>`}
   </div>`;
 }
@@ -286,23 +378,75 @@ function ntListHtml() {
   const filtered = ntFilterNotes();
   let html = ntListGroups(filtered).map(g => `<div class="ntgroup">${esc(g.label)}</div>` + g.rows.map(ntRowHtml).join("")).join("");
   if (!filtered.length) html += `<div class="ntfaint ntfaint-pad">No pages found.</div>`;
+  if (ntPageRequest) html += `<div class="ntmore" role="status">Loading…</div>`;   // the next page, quietly
   return html;
 }
 function ntWireListRows(list) {
   if (!list) return;
   list.querySelectorAll(".ntrow").forEach(row => {
-    row.onclick = e => { if (e.target.closest(".ntrowdel")) return; ntSelect(row.dataset.id); };
+    row.onclick = e => {
+      if (e.target.closest(".ntrowdel, .ntrttl-in")) return;
+      // A click selects; the second click of a double-click renames. The row is tracked by id because the
+      // selection repaints the list, so the browser's own dblclick may land on a row that no longer exists.
+      const now = Date.now(), last = ntLastRowClick;
+      ntLastRowClick = {id: row.dataset.id, at: now};
+      if (last && last.id === row.dataset.id && now - last.at < 500) { ntStartRename(row.dataset.id); return; }
+      ntSelect(row.dataset.id);
+    };
+    row.ondblclick = e => { if (e.target.closest(".ntrowdel")) return; ntStartRename(row.dataset.id); };
     row.oncontextmenu = e => { e.preventDefault(); ntCtxMenu(e.clientX, e.clientY, row.dataset.id); };
   });
   list.querySelectorAll(".ntrowdel").forEach(b => b.onclick = e => { e.stopPropagation(); ntDeleteFlow(b.dataset.id); });
+  const input = list.querySelector(".ntrttl-in");
+  if (input) {
+    input.oninput = () => { if (ntRenaming) { ntRenaming.value = input.value; ntRenaming.start = input.selectionStart; ntRenaming.end = input.selectionEnd; } };
+    input.onkeydown = event => {
+      if (event.key === "Enter") { event.preventDefault(); event.stopPropagation(); void ntFinishRename(true, ntRenaming?.toBody); }
+      else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); void ntFinishRename(false, ntRenaming?.toBody); }
+    };
+    input.onblur = () => {
+      // A repaint takes this field out of the document; the same field comes back with the caret from the
+      // rename state, so that blur is not the owner leaving it. Only a still-connected field saves.
+      const id = ntRenaming?.id;
+      queueMicrotask(() => {
+        if (!input.isConnected) { ntRestoreRename(); return; }
+        if (!ntRenaming || ntRenaming.id !== id) return;
+        void ntFinishRename(true);                           // leaving the field saves, like the old dialog's Save
+      });
+    };
+    input.onclick = event => event.stopPropagation();
+  }
 }
+// The list is patched in place (a save, a pin, the next page). A row being renamed is painted from its rename
+// state and its caret put back, so a repaint can never swallow the title being typed.
 function ntPatchSidebar() {
   const list = nt$("#ntlist"); if (!list) return;
   const scroll = list.scrollTop;
+  const live = list.querySelector(".ntrttl-in");
+  if (live && ntRenaming && live.closest(".ntrow")?.dataset.id === ntRenaming.id) {
+    ntRenaming.value = live.value; ntRenaming.start = live.selectionStart; ntRenaming.end = live.selectionEnd;
+    ntRenaming.focused = document.activeElement === live;
+  }
   list.innerHTML = ntListHtml();
   list.scrollTop = scroll;
   ntWireListRows(list);
-  const foot = nt$("#ntfoot"); if (foot) foot.textContent = `${ntNotes.length} ${ntNotes.length === 1 ? "page" : "pages"}`;
+  ntPaintFoot();
+  ntRestoreRename();
+}
+// The field a rename owns gets the caret back after a repaint (or the selection the rename started with).
+function ntRestoreRename() {
+  const state = ntRenaming; if (!state || !state.focused) return;
+  const input = nt$(".ntrttl-in"); if (!input) return;
+  input.focus({preventScroll: true});
+  try { input.setSelectionRange(state.start, state.end); } catch (_) { /* the list moved on */ }
+}
+// The navigation's count: every page the server counts, not just the ones loaded so far.
+function ntFootHtml() {
+  const total = Number.isFinite(ntTotal) ? ntTotal : ntNotes.length;
+  return `${total} ${total === 1 ? "page" : "pages"}`;
+}
+function ntPaintFoot() {
+  const foot = nt$("#ntfoot"); if (foot) foot.textContent = ntFootHtml();
 }
 
 // ---- detail: editor chrome (meta line, save pill) — patchable without touching the lines editor
@@ -356,7 +500,7 @@ function ntDetailHtml(n) {
       </div>
       <div class="ntdivider"></div>
       <div class="ntlist" id="ntlist">${ntListHtml()}</div>
-      <div class="ntfoot" id="ntfoot">${ntNotes.length} ${ntNotes.length === 1 ? "page" : "pages"}</div>
+      <div class="ntfoot" id="ntfoot">${ntFootHtml()}</div>
     </div>
     <div class="nteditor" id="nteditor" tabindex="-1">
       <div class="ntedinner">
@@ -387,6 +531,61 @@ function ntDetailHtml(n) {
     </div>
   </div>`;
 }
+// The navigation's width: a divider over its right border, dragged like the Explorer's list/reader split
+// (agentSplitMount in js/agent-explorer.js). The width is applied to the Journal root as --nt-side-w, kept in
+// localStorage, reset to the default by a double-click, Home or Escape, and stepped by the arrow keys.
+function ntSplitMount(layout, side) {
+  if (!layout || !side) return () => {};
+  const root = ntRoot();
+  const handle = document.createElement('div');
+  handle.className = 'ntsplit';
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-orientation', 'vertical');
+  handle.setAttribute('aria-label', 'Resize navigation');
+  handle.tabIndex = 0;
+  layout.appendChild(handle);
+  let width = null;
+  try { const saved = Number.parseFloat(localStorage.getItem(NT_NAV_KEY)); if (Number.isFinite(saved) && saved > 0) width = saved; } catch (_) { /* works without storage */ }
+  // Never wider than 60% of the Journal, and never over the reader it leaves: the same shape as the Explorer's.
+  const bounds = () => {
+    const total = root.clientWidth || layout.clientWidth || 0, min = NT_NAV_MIN;
+    return {min, max: Math.max(min, Math.min(NT_NAV_MAX, Math.round(total * 0.6)))};
+  };
+  const clamp = value => { const b = bounds(); return Math.min(b.max, Math.max(b.min, Math.round(value))); };
+  const sync = () => {
+    const b = bounds(), shown = clamp(width === null ? NT_NAV_W : width);
+    root.style.setProperty('--nt-side-w', shown + 'px');
+    handle.setAttribute('aria-valuemin', String(b.min));
+    handle.setAttribute('aria-valuemax', String(b.max));
+    handle.setAttribute('aria-valuenow', String(Math.round(side.getBoundingClientRect().width) || shown));
+  };
+  const save = () => { try { if (width === null) localStorage.removeItem(NT_NAV_KEY); else localStorage.setItem(NT_NAV_KEY, String(width)); } catch (_) { /* works without storage */ } };
+  const set = value => { width = value === null ? null : clamp(value); sync(); save(); };
+  let drag = null;
+  handle.addEventListener('pointerdown', event => {
+    if (event.button > 0) return;
+    event.preventDefault();
+    drag = {x: event.clientX, w: side.getBoundingClientRect().width};
+    try { handle.setPointerCapture(event.pointerId); } catch (_) { /* not every pointer can be captured */ }
+    handle.classList.add('dragging'); layout.classList.add('nt-resizing');
+  });
+  handle.addEventListener('pointermove', event => { if (drag) set(drag.w + event.clientX - drag.x); });
+  const end = () => { drag = null; handle.classList.remove('dragging'); layout.classList.remove('nt-resizing'); };
+  handle.addEventListener('pointerup', end); handle.addEventListener('pointercancel', end); handle.addEventListener('lostpointercapture', end);
+  handle.addEventListener('dblclick', () => set(NT_NAV_W));
+  handle.addEventListener('keydown', event => {
+    const now = side.getBoundingClientRect().width;
+    if (event.key === 'ArrowLeft') set(now - 16);
+    else if (event.key === 'ArrowRight') set(now + 16);
+    else if (event.key === 'Home' || event.key === 'Escape') set(NT_NAV_W);
+    else return;
+    event.preventDefault();
+  });
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(sync) : null;
+  if (observer) observer.observe(root); else window.addEventListener('resize', sync);
+  sync();
+  return () => { observer?.disconnect(); window.removeEventListener('resize', sync); handle.remove(); };
+}
 function ntWireDetail(root, n) {
   const editor = root.querySelector('#nteditor'), content = root.querySelector('#ntlinewrap');
   const navigation = root.querySelector('#ntside'), toggle = root.querySelector('#ntnavtoggle');
@@ -402,6 +601,9 @@ function ntWireDetail(root, n) {
   navigation.onkeydown = event => {
     if(event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setNavigation(true); toggle.focus(); }
   };
+  // The navigation's divider is part of the Journal host only: the project Notes tab keeps its fixed drawer.
+  ntSplitDispose?.(); ntSplitDispose = null;
+  if (ntMount && ntRoot().matches?.('.agent-journal-host')) ntSplitDispose = ntSplitMount(root.querySelector('.nted'), navigation);
   const zoomKey = JSON.stringify([ntScope(), n.id]);
   content.style.zoom = (ntContentZoom.get(zoomKey) || 100) / 100;
   editor.onkeydown = e => {
@@ -479,7 +681,7 @@ function ntWireDetail(root, n) {
   };
   titleEl.onblur = event => { if (ntEditState && ntEditState.dirty && !event.relatedTarget?.closest('#nterror, #ntdiscard')) ntSaveNow(); };
 
-  const create = root.querySelector("#ntnew2"); if (create) create.onclick = () => ntCreateNew();
+  const create = root.querySelector("#ntnew2"); if (create) create.onclick = () => ntCreateNew(true);
   const archive = root.querySelector("#ntdel"); if (archive) archive.onclick = () => ntDeleteFlow(n.id);
   root.querySelector("#ntdiscard").onclick = () => ntDiscard();
   const visibility = root.querySelector("#ntvisibility");
@@ -499,8 +701,19 @@ function ntWireDetail(root, n) {
   const search = root.querySelector("#ntsearch");
   let searchT = null;
   const searchGeneration = ntGeneration;
-  search.oninput = () => { clearTimeout(searchT); searchT = setTimeout(() => { if (ntGeneration !== searchGeneration) return; ntSearch = search.value; ntPatchSidebar(); }, 80); };
+  search.oninput = () => { clearTimeout(searchT); searchT = setTimeout(() => {
+    if (ntGeneration !== searchGeneration) return;
+    ntSearch = search.value; ntPatchSidebar();
+    // A match in an older page must still be found: while the box has text, the rest of the pages are read.
+    if (ntSearch.trim()) void ntLoadAll();
+  }, 80); };
+  // The next page is read as the list is scrolled near its end (one request at a time; see ntLoadMore).
+  const pages = root.querySelector("#ntlist");
+  if (pages) pages.onscroll = () => {
+    if (ntNext && !ntPageRequest && pages.scrollTop + pages.clientHeight >= pages.scrollHeight - 200) void ntLoadMore();
+  };
   ntWireListRows(root.querySelector("#ntlist"));
+  ntRestoreRename();    // a full repaint re-creates the field a rename owns: put its caret back
 
   ntWireUpload(); ntWatchFiling();
   ntPaintSaveState();   // the wrapper's innerHTML was built before ntEditState existed — patch it now
@@ -572,17 +785,21 @@ function ntDiscard() {
 async function ntSelect(id) {
   if (id === ntSel) return;
   if(!await ntFlush())return;
+  // A page opened from elsewhere can be older than the loaded pages: read it, or open nothing.
+  if (id && !ntById(id) && !await ntEnsurePage(id)) { ntSetSel(null); ntRender(); return; }
   ntSetSel(id);
   ntRender();
 }
 const ntGoHome = () => ntSelect(null);
-async function ntCreateNew() {
+async function ntCreateNew(rename = false) {
   if(!await ntFlush())return;
   const r = await ntCreate({title: ntProjectScope() ? 'Project note' : 'Daily'});
   if (!r) return;
   await ntFetch();
   ntSetSel(r.id);
   ntRender();
+  // The "+" opens the new page's navigation row for renaming straight away; its title is the only headline.
+  if (rename) ntStartRename(r.id, {toBody: true});
 }
 
 // ---- pin / rename / delete
@@ -596,34 +813,43 @@ function ntTogglePin(n) {
     ntRenderCurrent();
   });
 }
-function ntRenameFlow(n) {
-  const version = {expected_revision:n.revision,expected_content_hash:n.content_hash}, project=ntScope();
-  const body = `<input id="ntrenamein" class="inp" type="text" value="${esc(n.title || "")}" autocomplete="off" spellcheck="false">`;
-  const commit = async (close, el) => {
-    const inp = el.querySelector("#ntrenamein");
-    const v = inp ? inp.value.trim() : "";
-    close();
-    const r = await ntPatch(project, n.id, { title: v,...version });
-    if (!r) return;
-    await ntFetch();
-    if (ntSel === n.id) {
-      ntPatchMeta();
-      const t = nt$("#nttitle"); if (t) { t.value = v; ntGrow(t); }
-      if (ntEditState && ntEditState.id === n.id) {ntEditState.title0=v;ntEditState.title=v;ntEditState.revision=r.revision;ntEditState.content_hash=r.content_hash;}
-    }
-    ntPatchSidebar();
-  };
-  modal({
-    title: "Rename page", body, width: 420,
-    onOpen: el => { const inp = el.querySelector("#ntrenamein"); inp.select(); },
-    actions: [
-      { label: "Cancel", onClick: close => close() },
-      { label: "Save", primary: true, onClick: commit },
-    ],
-  });
-  const inp = document.getElementById("ntrenamein");
-  if (inp) inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); const b = document.querySelector(".modal .mfoot .primary"); if (b) b.click(); } };
+// Rename in place, in the navigation itself: a double-click on a row (or the menu's Rename) turns its title into
+// an input with the text selected. Enter or leaving the field saves, Escape cancels, and an empty title is saved
+// as it is (the row then reads "Untitled", exactly as the old dialog did). The title field it used to open is
+// hidden in the Journal, so this is the only place a page is named.
+function ntStartRename(id, {toBody = false} = {}) {
+  const n = ntById(id);
+  if (!n || ntReadOnly()) return;
+  const title = n.title || "";
+  // The row is painted as a field holding the title, selected, from here until the rename ends.
+  ntRenaming = {id, value: title, start: 0, end: title.length, focused: true, toBody};
+  ntPatchSidebar();
+  ntRestoreRename();
 }
+// Enter (save) or Escape (cancel) end the rename; leaving the field saves it. The untouched title is not sent,
+// and a refused save leaves the stored title alone without a toast.
+async function ntFinishRename(save, moveToBody = false) {
+  const state = ntRenaming; if (!state) return;
+  const n = ntById(state.id);
+  const input = nt$(".ntrttl-in");
+  const value = input ? input.value.trim() : String(state.value || "").trim();
+  ntRenaming = null;
+  ntPatchSidebar();                                       // the stored title is back until the save answers
+  if (moveToBody) requestAnimationFrame(() => { try { ntEditor?.focusLine(0, 0); } catch (_) { /* no open page */ } });
+  if (!save || !n || value === (n.title || "").trim()) return;
+  const project = ntScope();
+  const r = await ntPatch(project, n.id, {title: value, expected_revision: n.revision, expected_content_hash: n.content_hash});
+  if (!r) return;                                         // refused: the old title stays
+  await ntFetch();
+  if (ntSel === n.id) {
+    ntPatchMeta();
+    const field = nt$("#nttitle"); if (field) { field.value = value; ntGrow(field); }
+    if (ntEditState && ntEditState.id === n.id) { ntEditState.title0 = value; ntEditState.title = value; ntEditState.revision = r.revision; ntEditState.content_hash = r.content_hash; }
+  }
+  ntPatchSidebar();
+}
+// Kept callable under its old name: the page menu's Rename now starts the in-place rename.
+function ntRenameFlow(n) { ntStartRename(n.id); }
 function ntDeleteFlow(id) {
   const n = ntById(id); if (!n) return;
   const version = {revision:n.revision,content_hash:n.content_hash}, project = ntScope();
@@ -654,7 +880,7 @@ function ntCtxMenu(x, y, id) {
   ctxMenu(x, y, [
     { label: "Rename", icon: ICO_PENCIL, onClick: () => ntRenameFlow(n) },
     { label: n.pinned ? "Unpin" : "Pin", icon: n.pinned ? NT_ICO_PINOFF : ICO_PIN, onClick: () => ntTogglePin(n) },
-    ...(ntMount && ntMount.root.closest && ntMount.root.closest(".agfocus-notes") ? [] : [{ label: "Add to Context", icon: ICO_UPLOAD, onClick: () => ntDoUpload(n.id) }]),
+    ...(ntMount && ntMount.root.closest && ntMount.root.closest(".agent-journal-host") ? [] : [{ label: "Add to Context", icon: ICO_UPLOAD, onClick: () => ntDoUpload(n.id) }]),
     ...(ntProjectScope() && typeof recordMoveOpen === 'function' ? [{ label: "Move to project…", icon: RECORD_MOVE_ICON,
       onClick: () => recordMoveOpen({kind: 'note', record: {id: n.id, title: n.title}, sourceSlug: ntScope(), sourceProjectId: ntProjectId(ntScope()),
         onMoved: async () => { await ntFetch(); if (ntSel === n.id) ntSetSel(null); ntRender(); }}) }] : []),
@@ -840,7 +1066,7 @@ function journalMount(root, options = {}) {
   // Keep the last successful list for this same scope so reopening paints immediately.
   // Responses still belong to their original generation; drafts and timers remain mount-owned.
   ntClearTimers(); clearTimeout(ntFilingPoll); ntFilingPoll = null;
-  if (ntLoadedScope !== mount.scope) { ntNotes = []; ntLoadedScope = null; }
+  if (ntLoadedScope !== mount.scope) { ntNotes = []; ntLoadedScope = null; ntNext = null; ntTotal = null; ntLoadedPages = 0; }
   ntSel = null; ntSearch = ''; ntRestoredProject = null;
   if (ntEditState && !ntEditState.dirty) ntEditState = null;   // an unsaved draft stays until its own entry is shown
   root.innerHTML = '<section id="tbody" class="tbody nt" aria-label="Journal"></section>';
@@ -865,6 +1091,8 @@ function journalDispose() {
   mount.dead = true;
   ntGeneration++;   // retire the read generation with the mount
   ntEditor?.destroy(); ntEditor = null;
+  ntSplitDispose?.(); ntSplitDispose = null;
+  ntRenaming = null;
   ntClearTimers(); clearTimeout(ntFilingPoll); ntFilingPoll = null;
   const edit = ntEditState;
   const finish = saved => {

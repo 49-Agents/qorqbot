@@ -17,7 +17,7 @@ import json
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
-from qorqut_operations.application.plans import PlanBuilder, schema, timestamp, utc_clock
+from qorqut_operations.application.plans import PlanBuilder, UUID, schema, timestamp, utc_clock
 from qorqut_operations.conversations import SUMMARY, author, normalize_summary, participants
 from qorqut_operations.discussion.threads import RELAY, attribution, read_attribution, save_attribution
 from qorqut_operations.records.references import KINDS, Ref, References
@@ -33,7 +33,7 @@ SOURCE = schema({'type': {'enum': ['task', 'signoff', 'reference', 'project', 't
                  'id': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                  'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
 # `agent_id` and `peer_role` only restate the one Ordubashy channel; any other value is refused (see `participants`).
-FIELDS = {'agent_id': {'type': 'string', 'format': 'uuid'}, 'peer_role': {'enum': ['ordubashy']}, 'scope': {'enum': ['project', 'global']}, 'source': SOURCE}
+FIELDS = {'agent_id': UUID, 'peer_role': {'enum': ['ordubashy']}, 'scope': {'enum': ['project', 'global']}, 'source': SOURCE}
 # Every refusal that means "this coordinator cannot read that source now".
 # `context_refresh_required` belongs here: one stale card must not abort the
 # whole inbox page that lists it. `record_moved` is a Task that left this scope: its old-scope channel is unavailable

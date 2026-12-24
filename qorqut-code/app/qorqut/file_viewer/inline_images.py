@@ -4,6 +4,9 @@ The preview frame allows only data images, so a page's sibling image files would
 relative image is read through the same descriptor-anchored resolver as every file view (no symlinks, nothing outside
 the operations root) and substituted into its tag. Scripts, styles, CSS ``url()`` values and other attributes are never
 touched; an image that cannot be embedded is left exactly as written, which the frame blocks, and is only counted.
+
+Rendered Markdown has no frame to block a request, so there every image that was not embedded is replaced by its alt
+text instead (``images_as_text``): a markdown preview never names a resource the browser could go on to fetch.
 """
 
 from __future__ import annotations
@@ -75,16 +78,46 @@ def _rebuilt(attrs, closed):
     return f"<img{body}{' /' if closed else ''}>"
 
 
+def _offsets(text):
+    """The index of each line's first character, so an ``HTMLParser`` position can be mapped onto ``text``."""
+    offsets, position = [0], 0
+    for line in text.split("\n"):
+        position += len(line) + 1
+        offsets.append(position)
+    return offsets
+
+
+def images_as_text(text):
+    """``text`` with every ``<img>`` that does not already carry a ``data:image/`` src replaced by its alt text.
+
+    A markdown preview is rebuilt in the reader's own document, where nothing stops a tag from being fetched. Whatever
+    was not embedded (a remote, protocol-relative or absolute reference, a missing or oversized file, an image beyond
+    the limits, or every image of a saved version) keeps only its words, HTML-escaped."""
+    parser = _Tags()
+    parser.feed(text)
+    parser.close()
+    offsets, edits = _offsets(text), []
+    for line, column, raw, attrs, closed in parser.found:
+        source = next(value for name, value in attrs if name == "src")
+        if source.strip().startswith("data:image/"):
+            continue
+        start = offsets[line - 1] + column
+        if text[start:start + len(raw)] != raw:  # the parser's position did not land on its tag; leave it alone
+            continue
+        alt = next((value for name, value in attrs if name == "alt"), None) or ""
+        edits.append((start, start + len(raw), htmllib.escape(alt)))
+    for start, end, replacement in reversed(edits):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
 def inline_images(text, base_dir, open_file):
     """``(html, counts)``: ``text`` with local images embedded. ``open_file(path)`` opens a root-relative file, or is None
     when no file may be read (a saved version must not pick up today's sibling files)."""
     parser = _Tags()
     parser.feed(text)
     parser.close()
-    offsets, position = [0], 0
-    for line in text.split("\n"):
-        position += len(line) + 1
-        offsets.append(position)
+    offsets = _offsets(text)
     loaded, total, edits = {}, 0, []
     counts = {"inlined": 0, "unavailable": 0}
 

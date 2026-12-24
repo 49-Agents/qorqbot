@@ -8,7 +8,7 @@ reminder_id. Optional delivery adapters own admission of historical queued trans
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import PlanBuilder, page_position, schema
+from qorqut_operations.application.plans import PlanBuilder, UUID, page_position, schema
 from qorqut_operations.project_lifecycle import in_active_project
 from qorqut_operations.contracts import DomainError, plain
 from qorqut.management.identity import installation_owner, is_active_installation_owner
@@ -36,7 +36,7 @@ class LegacyReminders:
             "action": {"enum": ["schedule", "list", "update", "cancel"]},
             "text": {"type": "string", "minLength": 1, "maxLength": 240},
             "at": {"type": "string", "format": "date-time", "description": instruction_text('legacy-when-to-remind-the-owner-include-a-timezone')},
-            "reminder_id": {"type": "string", "format": "uuid"},
+            "reminder_id": UUID,
             "revision": {"type": "integer", "minimum": 1},
         }, ("action",)), supports_signoff=False, exposure=frozenset({"mcp", "dashboard"}),
             scope_kinds=frozenset({"project", "global"}),
@@ -45,7 +45,7 @@ class LegacyReminders:
             prepare=self.prepare, apply=self.apply, replay_validator=self.replay))
         self.app.registry.register(OperationDescriptor(READ, schema({
             "scope": {"enum": ["project", "global"]},
-            "reminder_id": {"type": "string", "format": "uuid"},
+            "reminder_id": UUID,
             "cursor": {"type": "string", "maxLength": 2000},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE}}),
             effect_kind="read", supports_signoff=False, exposure=frozenset({"dashboard", "worker"}),

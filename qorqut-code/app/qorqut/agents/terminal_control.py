@@ -11,6 +11,7 @@ from qorqut_operations.contracts import DomainError, new_id, utc_now, plain
 from qorqut_operations.application.plans import PlanBuilder, UUID, TEXT, schema, apply_records, ref
 from qorqut.management.identity import require_protected_control
 from qorqut.managed_runtime import mode
+from qorqut_operations.storage.database import labelled
 from . import terminal_actions
 from .global_scope import active_global
 from .roles import ORDUBASHY_ROLE
@@ -191,7 +192,7 @@ class TerminalControl:
             opener.managed.close(agent_id, 'now')
             return 'Managed session closed; the agent stays off until it is started again'
         from qorqut.native_chat import store
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'agents.terminal_control.execute'), self.runtime.database.read() as uow:
             profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
         if profile is None:
             raise DomainError('not_delivered', 'The agent is not active')
@@ -369,7 +370,7 @@ class TerminalControl:
             return self._tick()
 
     def _has_queued(self):
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'agents.terminal_control.has_queued'), self.runtime.database.read() as uow:
             return uow.connection.execute("SELECT 1 FROM terminal_actions WHERE state='queued' LIMIT 1").fetchone() is not None
 
     def _tick(self):

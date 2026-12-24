@@ -12,6 +12,7 @@ import logging
 from uuid import uuid4
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.database import labelled
 from qorqut_system import private_files
 
 
@@ -651,14 +652,14 @@ class AttentionRuntime:
         agent = profile['agent_id']
         chat = self.runtime.native_chat
         with chat.arbiter.locks(agent):
-            with self.runtime.database.read() as uow:
+            with labelled(self.runtime.database, 'agents.attention_delivery.send_due'), self.runtime.database.read() as uow:
                 receipts = uow.connection.execute("SELECT r.*,a.registration_id FROM attention_reminders r "
                     'JOIN agent_activity a ON a.agent_id=r.agent_id AND a.session_id=r.claim_consumer_id '
                     "WHERE r.agent_id=? AND r.route='hook' AND r.state IN ('claimed','uncertain') "
                     'AND r.emission_started_at IS NOT NULL ORDER BY r.updated_at LIMIT 10', (agent,)).fetchall()
             for receipt in receipts:
                 self.hook_settle(agent, receipt['registration_id'], dict(receipt))
-            with self.runtime.database.read() as uow:
+            with labelled(self.runtime.database, 'agents.attention_delivery.send_due'), self.runtime.database.read() as uow:
                 from qorqut.agents.attention import enrolled_board
                 if not enrolled_board(uow, agent):
                     return
@@ -677,7 +678,7 @@ class AttentionRuntime:
             # Keep catalog loading and board projection out of SQLite's sole
             # writer. The existing checkpoint revalidates this exact claim
             # immediately before the native input is submitted.
-            with self.runtime.database.read() as uow:
+            with labelled(self.runtime.database, 'agents.attention_delivery.send_due'), self.runtime.database.read() as uow:
                 if kind in ('board_normal', 'board_reassess'):
                     text, key = self._text(uow, agent, kind, with_board_key=True)
                 else:

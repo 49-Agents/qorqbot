@@ -47,6 +47,7 @@ import time
 from qorqut.native_archive import CaptureError, TranscriptArchive
 from qorqut.native_archive._types import encode_component
 from qorqut.native_chat import captures
+from qorqut_operations.storage.database import labelled
 
 from . import records as records_producer, store, transcripts
 
@@ -161,7 +162,7 @@ class TraceIndexer:
     # ----- the operations database (read only) ---------------------------------------------------------------------------
 
     def _captures(self) -> list:
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'trace.indexer.captures'), self.runtime.database.read() as uow:
             return [tuple(row) for row in uow.connection.execute(
                 "SELECT agent_id, provider, conversation_id, receipt_id, captured_length FROM native_captures "
                 "WHERE receipt_id IS NOT NULL AND captured_length > 0 ORDER BY updated_at DESC, conversation_id")]
@@ -171,7 +172,7 @@ class TraceIndexer:
         now = self._clock()
         if now - self._names_at > NAMES_REFRESH_SECONDS:
             try:
-                with self.runtime.database.read() as uow:
+                with labelled(self.runtime.database, 'trace.indexer.directory'), self.runtime.database.read() as uow:
                     self._names = {str(name).lower(): agent for agent, name in uow.connection.execute(
                         "SELECT agent_id, name FROM agent_profiles") if name}
             except Exception:
@@ -182,7 +183,7 @@ class TraceIndexer:
     def _native_path(self, agent_id: str, conversation: str) -> str | None:
         """The native transcript path the app last bound this conversation to (its ``tool-results/`` folder lies beside it)."""
         try:
-            with self.runtime.database.read() as uow:
+            with labelled(self.runtime.database, 'trace.indexer.native_path'), self.runtime.database.read() as uow:
                 row = uow.connection.execute(
                     "SELECT transcript_path FROM native_sessions WHERE agent_id=? AND conversation_id=? "
                     "AND transcript_path IS NOT NULL ORDER BY observed_at DESC LIMIT 1", (agent_id, conversation)).fetchone()
@@ -419,7 +420,7 @@ class _Reader:
         self.runtime = runtime
 
     def execute(self, sql, params=()):
-        with self.runtime.database.read() as uow:
+        with labelled(self.runtime.database, 'trace.indexer.execute'), self.runtime.database.read() as uow:
             return _Rows(uow.connection.execute(sql, params).fetchall())
 
 

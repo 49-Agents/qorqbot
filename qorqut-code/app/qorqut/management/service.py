@@ -6,7 +6,7 @@ import json
 from qorqut_operations.conversations import SUMMARY, normalize_summary
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
-from qorqut_operations.application.plans import PlanBuilder, schema, timestamp, utc_clock, ref, require_revision
+from qorqut_operations.application.plans import PlanBuilder, UUID, schema, timestamp, utc_clock, ref, require_revision
 from qorqut_operations.tasks.scope import task_namespace
 from qorqut.agents.global_scope import active_project_participant, reaches_project
 from .identity import configured_ordubashy, installation_owner, ordubashy_profile, owner_messages, require_coordinator
@@ -15,7 +15,6 @@ from dataclasses import replace
 from datetime import datetime
 import uuid
 
-UUID = {'type': 'string', 'format': 'uuid'}
 SCOPE = {'scope': {'enum': ['project', 'global']}}
 
 # Shared owner-attention predicate. Immutable eligibility and the canonical
