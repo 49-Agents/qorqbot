@@ -16,6 +16,11 @@ reads by (``inbox_*`` tables, ``agent_messages``,
 ``focus_cards``), it is left unmapped rather than guessed onto the nearest
 kind: no ETag'd route (PR3) currently declares a dependency on it.
 
+Tables with no capture trigger and no kind at all can be counted one by one: ``watch_tables`` registers them, the write unit
+(`Database._unit`) records which of them a commit changed, and ``tables_version`` answers whether any of some tables changed.
+A read that depends on a known set of such tables is versioned by that instead of by the global write counter. A registered
+table can also raise a coarse kind, so a dashboard that listens for it is pushed.
+
 Scope attribution is also incomplete for some trigger-covered tables, not
 only for the coarse ones: `signoff_attention`'s capture trigger and
 `agent_profiles`/`principals`' capture triggers (migration 035) never
@@ -44,6 +49,7 @@ import time
 from collections import deque
 
 from qorqut_operations.contracts import new_id
+from qorqut_operations.storage.assembly import TABLE_NAME
 
 LOGGER = logging.getLogger(__name__)
 
@@ -123,6 +129,11 @@ COARSE_KIND_BY_OPERATION_PREFIX = (
 # Signoff families. A conservative extra bump is acceptable; a missed one is a stale status.
 CONTEXT_QUEUE_KIND = "context_queue"
 CONTEXT_QUEUE_OPERATION_PREFIXES = ("context_", "actions_", "notes_upload", "journal_upload_to_filer", "job", "learning", "signoff")
+
+# What the owner's replies show changed: raised, at the global scope, by a commit that touches a table registered for it with
+# ``watch_tables(..., kind=ATTENTION_KIND)`` (the reply sources, see ``qorqut.attention_queue.watch``). The dashboard's reply
+# notifications read again when it arrives; their own polling stays.
+ATTENTION_KIND = "attention"
 
 # Kinds with no trigger-covered table at all (see COARSE_KIND_BY_OPERATION_PREFIX):
 # every bump lands at GLOBAL_SCOPE, so a route depending on one must check
@@ -219,6 +230,12 @@ class ChangeFeed:
         self._seq = itertools.count(1)
         self._ring: deque = deque(maxlen=RING_SIZE)
         self._versions: dict[tuple[str, str], int] = {}
+        # Tables the write unit records per commit (see `watch_tables`): table -> the coarse kinds it raises, and the
+        # commit's sequence number of the last write to it.
+        self._watched: dict[str, frozenset[str]] = {}
+        self._watched_names: frozenset[str] = frozenset()
+        self._watch_kinds: frozenset[str] = frozenset()
+        self._table_versions: dict[str, int] = {}
         self._wildcard_seq = 0
         self._commits = 0
         # Writable commits that changed at least one row, of any table, tracked by a kind or not (see `database_version`).
@@ -269,8 +286,10 @@ class ChangeFeed:
         return captured
 
     # -- publish ---------------------------------------------------------
-    def publish_commit(self, *, captured, operation, project_id, wrote=True):
+    def publish_commit(self, *, captured, operation, project_id, wrote=True, touched_tables=()):
         """Called once per successful writable commit. Never raises.
+
+        ``touched_tables`` names the watched tables (``watch_tables``) the commit changed; the write unit records them.
 
         Counts every writable commit unconditionally, including one that
         publishes nothing below -- the external-writer ticker compares this
@@ -291,14 +310,15 @@ class ChangeFeed:
                     self.publish_failures += 1
                 LOGGER.exception("commit_listener_failed")
         try:
-            self._publish_commit(captured, operation, project_id, wrote)
+            self._publish_commit(captured, operation, project_id, wrote, touched_tables)
         except Exception:
             with self._lock:
                 self.publish_failures += 1
             LOGGER.exception("change_feed_publish_failed operation=%s", operation)
 
-    def _publish_commit(self, captured, operation, project_id, wrote):
+    def _publish_commit(self, captured, operation, project_id, wrote, touched_tables=()):
         tables = sorted({row["table"] for row in captured})
+        touched = frozenset(touched_tables)
         kinds_by_scope: dict[str, set[str]] = {}
         for row in captured:
             kinds_by_scope.setdefault(row["scope"], set()).update(row["kinds"])
@@ -327,10 +347,18 @@ class ChangeFeed:
             # the handoff rules out. Global-only over-bumps every project's
             # dependency on this kind instead, which is always safe.
             kinds_by_scope.setdefault(GLOBAL_SCOPE, set()).update(coarse_kinds)
-        if not tables and not coarse_kinds:
+        if not tables and not coarse_kinds and not touched:
             return  # A committed unit that touched nothing this feed tracks.
         with self._lock:
             seq = next(self._seq)
+            for name in touched:
+                self._table_versions[name] = seq
+            # A watched table registered with a kind raises that kind, always at the global scope like a coarse kind.
+            watch_kinds = {kind for name in touched for kind in self._watched.get(name, ())}
+            if watch_kinds:
+                kinds_by_scope.setdefault(GLOBAL_SCOPE, set()).update(watch_kinds)
+            if not tables and not coarse_kinds and not watch_kinds:
+                return  # Only watched tables with no kind: their versions moved, and no event is worth a push.
             for scope, kinds in kinds_by_scope.items():
                 for kind in kinds:
                     self._versions[(kind, scope)] = seq
@@ -396,6 +424,44 @@ class ChangeFeed:
         with self._lock:
             return self._writes, self._wildcard_seq
 
+    def watch_tables(self, names, kind=None):
+        """Count the writes of these tables one by one, for reads that depend on tables no kind names.
+
+        The write unit of the database (``Database._unit``) records which watched tables a commit changed and hands the
+        names to ``publish_commit``; ``tables_version`` then answers whether any of some tables changed since it was last
+        read. A table that does not exist yet is picked up once it does. ``kind``, when given, is a coarse kind that every
+        commit touching one of these tables also publishes at the global scope (a read that listens for it is pushed). A
+        name may be registered again with another kind; the kinds add up. Register at start-up, before the first request."""
+        names = frozenset(names)
+        for name in names:
+            if not isinstance(name, str) or not TABLE_NAME.fullmatch(name):
+                raise ValueError("A watched table is a plain table name")
+        with self._lock:
+            for name in names:
+                self._watched[name] = self._watched.get(name, frozenset()) | ({kind} if kind else frozenset())
+            if kind:
+                self._watch_kinds |= {kind}
+            if not names <= self._watched_names:
+                # A new object, so a connection compares what it has set up by identity.
+                self._watched_names = self._watched_names | names
+
+    def watched_tables(self):
+        """The names registered with ``watch_tables``; a different object whenever one was added."""
+        return self._watched_names
+
+    def tables_version(self, names):
+        """A value that changes whenever one of these watched tables is written by a commit of this process, and whenever
+        another process writes the database (the wildcard). The same names in any order give the same value.
+
+        A name that nobody watches cannot be told apart from an unchanged table, so such a read follows
+        ``database_version``'s write counter instead: correct, but it changes on every write. Read it before the read it
+        versions, like ``database_version``."""
+        names = sorted(set(names))
+        with self._lock:
+            unwatched = any(name not in self._watched for name in names)
+            return (self._wildcard_seq, self._writes if unwatched else 0,
+                    *(self._table_versions.get(name, 0) for name in names))
+
     def route_versions(self, kinds, scope):
         """(kind, scope) -> version for PR3's ETag, expanding GLOBAL_ONLY_KINDS
         and ALSO_GLOBAL_KINDS to the extra scope their bump side actually
@@ -419,7 +485,7 @@ class ChangeFeed:
             resolved_scope = scope or GLOBAL_SCOPE
             out = {}
             for kind in kinds:
-                scopes = (GLOBAL_SCOPE,) if kind in GLOBAL_ONLY_KINDS else (
+                scopes = (GLOBAL_SCOPE,) if kind in GLOBAL_ONLY_KINDS or kind in self._watch_kinds else (
                     (resolved_scope, GLOBAL_SCOPE) if kind in ALSO_GLOBAL_KINDS and resolved_scope != GLOBAL_SCOPE else (resolved_scope,))
                 for one in scopes:
                     out[(kind, one)] = max(self._versions.get((kind, one), 0), wildcard)

@@ -41,23 +41,17 @@ class ClockBackoffTests(unittest.TestCase):
         # A reminder that came early because of a change no longer remembered also starts over.
         self.assertEqual(self.step(135, event='delivered', backoff={'previous_delivery_at': at(130), 'changed_at': None}), at(165))
 
-    def test_an_unfocused_board_backs_off_the_same_way(self):
+    def test_a_delivered_unfocused_board_does_not_rearm(self):
         quiet = lambda previous: {'previous_delivery_at': previous, 'changed_at': None}
         self.assertEqual(self.step(0, focused=False, backoff=quiet(None)), at(3))
-        self.assertEqual(self.step(3, event='delivered', focused=False, backoff=quiet(None)), at(33))
-        self.assertEqual(self.step(33, event='delivered', focused=False, backoff=quiet(at(3))), at(273))
+        self.assertIsNone(self.step(3, event='delivered', focused=False, backoff=quiet(None)))
 
-    def test_a_board_of_parked_work_goes_from_thirty_minutes_straight_to_two_hundred_forty(self):
+    def test_a_delivered_board_of_parked_work_does_not_rearm(self):
         self.state['board_mode'] = 'reassess'
         quiet = lambda previous: {'previous_delivery_at': previous, 'changed_at': None}
         step = lambda minutes, **more: self.step(minutes, focused=False, mode='reassess', **more)
         self.assertEqual(step(0, backoff=quiet(None)), at(30))
-        self.assertEqual(step(30, event='delivered', backoff=quiet(None)), at(270))
-        self.assertEqual(step(270, event='delivered', backoff=quiet(at(30))), at(510))
-        # A change brings the next one forward to thirty minutes after it, and the long wait follows again.
-        changed = {'previous_delivery_at': at(270), 'changed_at': at(300)}
-        self.assertEqual(step(301, backoff=changed), at(330))
-        self.assertEqual(step(330, event='delivered', backoff=changed), at(570))
+        self.assertIsNone(step(30, event='delivered', backoff=quiet(None)))
 
     def test_the_clock_without_back_off_input_keeps_the_five_minute_focus_interval(self):
         self.step(0)

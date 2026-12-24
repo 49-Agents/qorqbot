@@ -360,16 +360,34 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
         except (OSError, ValueError, DomainError):
             diagnostics.write('Preparation recovery state could not be recorded.\n')
         diagnostics.write(reason + "\n")
-        replacement = False
+        replacement, marker = False, None
         if (hook.get("hook_event_name") == "UserPromptSubmit" and registration
                 and registration.get("runtime_mode") != "terminal"):
             from . import compaction_opening
             try:
-                replacement = compaction_opening.pending(registration["workspace"], hook.get("session_id"),
-                                                         hook.get("prompt")) is not None
+                marker = compaction_opening.pending(registration["workspace"], hook.get("session_id"), hook.get("prompt"))
+                replacement = marker is not None
             except (OSError, ValueError, KeyError, TypeError):
                 replacement = True
-        if hook.get("hook_event_name") == "UserPromptSubmit" and (denial or replacement):
+        if isinstance(marker, dict) and not denial:
+            # The exact staged opening needs no bootstrap answer: the agent's instructions are in its start file. Admit it
+            # once with the failure notice, so a slow or pending refresh cannot keep the replacement from starting.
+            from . import compaction_opening
+            try:
+                released = compaction_opening.release(registration["workspace"], marker, hook["session_id"])
+            except (OSError, ValueError, KeyError, TypeError):
+                released = False
+            if released:
+                result = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": reason}}
+                stream.write(json.dumps(result, separators=(",", ":")) + "\n")
+                stream.flush()
+                try:
+                    compaction_opening.publish(registration["workspace"], marker["handoff"], hook["session_id"])
+                except (OSError, ValueError):
+                    diagnostics.write("The opening was emitted; its publication receipt could not be saved.\n")
+                return 0
+            result = {"decision": "block", "reason": reason}
+        elif hook.get("hook_event_name") == "UserPromptSubmit" and (denial or replacement):
             result = {"decision": "block", "reason": reason}
         else:
             result = {"hookSpecificOutput": {"hookEventName": hook.get("hook_event_name", "SessionStart"), "additionalContext": reason}}

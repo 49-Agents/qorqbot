@@ -1,0 +1,24 @@
+'use strict';
+// node --test qorqut-code/dashboard/tests/update-card-only.test.js
+// The corner shows one kind of notification card, the update card. Every other note is dropped, and the update callers mark theirs.
+const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
+const source=name=>fs.readFileSync(path.join(__dirname,'../js',name),'utf8');
+test('notify shows a note only when it is marked as an update card',()=>{
+  class Node {constructor(){this.listeners={};this.style={setProperty(){}};this.classList={add(){},remove(){}};} addEventListener(n,f){this.listeners[n]=f} setAttribute(){} remove(){} }
+  const box={children:[],appendChild(n){this.children.push(n)}};
+  const ctx={document:{createElement:()=>new Node()},$:()=>box,esc:String,agentGlyph:()=>'',requestAnimationFrame(){},setTimeout:()=>0,clearTimeout(){},Date,Promise};
+  vm.createContext(ctx);const s=source('core.js');vm.runInContext(s.slice(s.indexOf('const NOTE_MAX'),s.indexOf('// ---------------------------------------------------------------- byte formatting'))+'\nthis.notify=notify;this.toast=toast;',ctx);
+  ctx.notify('plain text');ctx.toast('a toast');ctx.notify({text:'Reply',replyAgentId:'a'});ctx.notify({text:'Due',reminder:true});ctx.notify({text:'Event',icon:'<svg/>'});
+  assert.equal(box.children.length,0,'nothing but an update card is shown');
+  ctx.notify({text:'Qorqbot 2.0 is ready',update:true,sub:'New version',actions:[{label:'Later',run(){}}]});
+  assert.equal(box.children.length,1);assert.match(box.children[0].innerHTML,/Qorqbot 2\.0 is ready/);assert.match(box.children[0].className,/has-actions/);
+});
+test('both update callers mark their note as an update card',()=>{
+  assert.match(source('account-gate.js'),/notify\(\{update: true, text: notice\.text, sub: 'New version'/);
+  assert.match(source('app-update.js'),/notify\(\{update: true, text, sub: 'Update'/);
+});
+test('the other corner surfaces stay hidden: the setup notices and the Signoff notice host',()=>{
+  const css=fs.readFileSync(path.join(__dirname,'../app.css'),'utf8');
+  assert.match(css,/\.setup-notices, #sg-toast-host \{ display: none !important; \}/);
+  assert.match(fs.readFileSync(path.join(__dirname,'../css/file-viewer.css'),'utf8'),/\.fv-toast \{ display: none !important; \}/);
+});

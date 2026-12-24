@@ -1,0 +1,305 @@
+'use strict';
+// node --test qorqut-code/dashboard/tests/signoff-queue-groups.test.js
+// Five kinds of pending Signoff collapse into one queue chip each, with a count; the other kinds keep one chip apiece.
+const {test}=require('node:test'), assert=require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm'), path=require('node:path');
+const tick=async()=>{for(let i=0;i<6;i++)await new Promise(resolve=>setImmediate(resolve));};
+const at=n=>new Date(1_700_000_000_000+n*1000).toISOString();
+const sig=(id,extra,n=0)=>({id,title:id,state:'pending',operation_name:'x',proposal_revision:1,payload_hash:'h'+id,created_at:at(n),...extra});
+const kinds={
+  browser:(id,n)=>sig(id,{asks:'browser_action'},n), message:(id,n)=>sig(id,{operation_name:'telegram_send'},n),
+  email:(id,n)=>sig(id,{operation_name:'email_send'},n), learning:(id,n)=>sig(id,{asks:'request',request_key:'agentic-delta-proposal:p:1'},n),
+  read:(id,n)=>sig(id,{to_read:true},n), question:(id,n)=>sig(id,{asks:'question'},n), approval:(id,n)=>sig(id,{},n)};
+function rig(list){
+  let rows=list;const posts=[],urls=[],opened=[],viewed=new Set(),state={handles:[]};
+  const key=s=>`signoff:${s.id}:1:h${s.id}`;
+  const queue=()=>({items:rows.filter(s=>!viewed.has(key(s))).map(s=>({id:key(s),kind:'signoff',signoff_id:s.id,viewed_ids:[key(s)]}))});
+  const host={isConnected:true,innerHTML:'',hidden:false,listeners:{},contains:()=>true,addEventListener(t,fn){this.listeners[t]=fn;},removeEventListener(){},
+    // aria-current marks, keyed like chipKey, for the chips in the markup
+    currents:new Set(),querySelectorAll(){return [...this.innerHTML.matchAll(/data-signoff-(group|key)="([^"]+)"/g)].map(([,t,v])=>{
+      const id=t==='group'?`group:${v}`:`signoff:${v}`,host=this;return {dataset:t==='group'?{signoffGroup:v}:{signoffKey:v},setAttribute(){host.currents.add(id);},removeAttribute(){host.currents.delete(id);}};});}};
+  // A small fake Focus surface: opening replaces (disposes) the current one, as the real surface does.
+  let current=null;const surfaces=[],focus={id:null,focused:null};
+  const makeSurface=title=>{current?.close();const cleanups=[];const sf={title,actions:[],cleanups,closed:false,box:null,listeners:{},
+    isCurrent:()=>current===sf,setTitle(t){sf.title=t;},addHeaderAction(n){sf.actions.push(n);},setBeforeLeave(){},onDispose(fn){cleanups.push(fn);},
+    close:async()=>{if(current!==sf)return false;current=null;sf.closed=true;cleanups.forEach(fn=>fn());return true;}};current=sf;surfaces.push(sf);return sf;};
+  const focusExpansion={open:async spec=>{const sf=makeSurface(spec.title);const rowsOf=()=>[...(sf.box.innerHTML.matchAll(/data-queue-id="([^"]+)"/g))].map(m=>({dataset:{queueId:m[1]},focus(){focus.focused=m[1];}}));
+    sf.box={innerHTML:'',contains:()=>true,addEventListener(t,fn){sf.listeners[t]=fn;},querySelectorAll:()=>rowsOf()};spec.mount(sf.box,sf);return sf;}};
+  const context={document:{addEventListener(){},hidden:false,get activeElement(){return focus.id?{dataset:{queueId:focus.id}}:null;},
+      createElement:()=>({listeners:{},addEventListener(t,fn){this.listeners[t]=fn;}})},window:{addEventListener(){},focusExpansion},remAttempts:new Map(),remVerifiedOwner:async()=> 'owner',
+    api:async url=>url.startsWith('/root/signoffs')?{items:rows.map(s=>({...s})),next_cursor:null}:queue(),
+    post:async(url,change)=>{urls.push(url);posts.push(JSON.parse(JSON.stringify(change)));(change.viewed||[]).forEach(id=>viewed.add(id));(change.unviewed||[]).forEach(id=>viewed.delete(id));return queue();},
+    AbortController,coreData:x=>x,esc:String,sgReadSignoff:async(base,id)=>({...rows.find(s=>s.id===id),status_revision:3,review_project_id:null}),newRequestId:()=>'key-1',URLSearchParams,setTimeout:()=>0,clearTimeout(){},accessLost:()=>false,toast(){},Date,Promise,Map,Set};
+  vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../js/attention-queue.js'),'utf8')+'\nthis.queue=attentionQueue;',context);
+  const opener=(item,hooks)=>{opened.push(item.id);const handle=makeSurface(item.title);state.handles.push({handle,hooks});return handle;};
+  const dispose=context.queue.mountSignoffs(host,null,opener);
+  const listSf=()=>current?.box?current:null;
+  return {host,context,posts,urls,opened,state,viewed,surfaces,focus,list:listSf,current:()=>current,
+    rows:()=>[...(listSf()?.box.innerHTML.matchAll(/<button[^>]*data-queue-id="([^"]+)"[^>]*>/g)||[])].map(m=>m[1]),
+    row:id=>listSf()?.box.innerHTML.match(new RegExp(`<button[^>]*data-queue-id="${id}"[^>]*>.*?</button>`))?.[0],
+    clickRow:async id=>{listSf().listeners.click({target:{closest:s=>s==='[data-queue-id]'?{dataset:{queueId:id}}:null}});await tick();},
+    clickApprove:async id=>{listSf().listeners.click({target:{closest:s=>s==='[data-approve-id]'?{dataset:{approveId:id}}:null}});await tick();},
+    rightClickRow:id=>{const e={target:{closest:s=>s==='[data-queue-id]'?{dataset:{queueId:id}}:null},preventDefault(){this.prevented=true;}};listSf().listeners.contextmenu(e);return e;},
+    currentGroups:()=>[...host.currents].filter(k=>k.startsWith('group:')).map(k=>k.slice(6)),set:next=>{rows=next;},dispose,
+    chips:()=>[...host.innerHTML.matchAll(/<button type="button" class="focus-signoff-chip[^"]*"([^>]*)>/g)].map(m=>m[1]),
+    group:kind=>host.innerHTML.match(new RegExp(`<button[^>]*data-signoff-group="${kind}"[^>]*>.*?</button>`))?.[0],
+    click:async target=>{const chip={dataset:target,closest:s=>s.includes(Object.keys(target)[0]==='signoffGroup'?'[data-signoff-group]':'[data-signoff-key]')?chip:null};host.listeners.click({target:chip,currentTarget:host});await tick();},
+    rightClick:target=>{const chip={dataset:target,closest:s=>s.includes(Object.keys(target)[0]==='signoffGroup'?'[data-signoff-group]':'[data-signoff-key]')?chip:null};const e={target:chip,currentTarget:host,preventDefault(){this.prevented=true;}};host.listeners.contextmenu(e);return e;}};
+}
+
+test('each grouped kind is one chip with its count (even one), in the fixed order; other kinds stay single', async()=>{
+  const r=rig([kinds.read('r1',1),kinds.email('e1',2),kinds.question('q1',3),kinds.message('m1',4),kinds.message('m2',5),kinds.approval('a1',6),
+    kinds.learning('l1',7),kinds.browser('b1',8),kinds.browser('b2',9),kinds.browser('b3',10)]);
+  await tick();await tick();
+  const order=r.chips().map(c=>c.match(/data-signoff-(?:group|key)="([^"]+)"/)[1]);
+  assert.deepEqual(order,['q1','a1','browser','message','email','learning','read']);
+  for(const [kind,count] of [['browser',3],['message',2],['email',1],['learning',1],['read',1]]){
+    const chip=r.group(kind);assert.ok(chip,kind);
+    assert.match(chip,new RegExp(`<span class="focus-group-count">${count}</span>`));
+    assert.match(chip,new RegExp(`aria-label="[^"]*· ${count}[ "·]`));
+  }
+  assert.match(r.group('browser'),/aria-label="Browser actions · 3/);assert.match(r.group('read'),/title="To read \(1\)/);
+  assert.equal((r.host.innerHTML.match(/data-signoff-key=/g)||[]).length,2,'question and approval keep their own chips');
+  r.dispose();
+});
+
+test('a queue chip is absent with no Signoff of the kind, and the count follows the list', async()=>{
+  const r=rig([kinds.message('m1',1),kinds.message('m2',2)]);await tick();await tick();
+  assert.match(r.group('message'),/focus-group-count">2</);assert.equal(r.group('email'),undefined);
+  r.set([kinds.message('m1',1)]);await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  assert.match(r.group('message'),/focus-group-count">1</);
+  r.set([]);await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  assert.equal(r.group('message'),undefined);r.dispose();
+});
+
+test('the badge is unread when any Signoff in the queue is unread, seen when all are, and blocking when any is', async()=>{
+  const r=rig([kinds.email('e1',1),kinds.email('e2',2),{...kinds.message('m1',3),attention:{blocking:true}}]);await tick();await tick();
+  assert.match(r.group('email'),/data-unread="true"/);assert.match(r.group('email'),/· Unread/);assert.doesNotMatch(r.group('email'),/data-blocking/);
+  assert.match(r.group('message'),/data-blocking="true"/);assert.match(r.group('message'),/· Blocking/);
+  // The queue chip reads every Signoff in it, so its badge turns to seen.
+  r.rightClick({signoffGroup:'email'});await tick();await tick();
+  assert.match(r.group('email'),/data-unread="false"/);assert.doesNotMatch(r.group('email'),/· Unread/);
+  r.dispose();
+});
+
+test('right-click on a queue chip marks every Signoff read when any is unread, otherwise every one unread', async()=>{
+  const r=rig([kinds.email('e1',1),kinds.email('e2',2)]);await tick();await tick();
+  assert.equal(r.rightClick({signoffGroup:'email'}).prevented,true);await tick();await tick();
+  assert.deepEqual(r.posts.at(-1).viewed.filter(id=>id.startsWith('signoff:')),['signoff:e1:1:he1','signoff:e2:1:he2']);
+  assert.match(r.group('email'),/data-unread="false"/);assert.match(r.group('email'),/Right-click to mark unread/);
+  r.rightClick({signoffGroup:'email'});await tick();await tick();
+  assert.deepEqual(r.posts.at(-1),{unviewed:['signoff:e1:1:he1','signoff:e2:1:he2']});
+  assert.match(r.group('email'),/data-unread="true"/);
+  r.dispose();
+});
+
+test('clicking a queue chip opens a list of the kind, oldest first, titled with the count; no Signoff opens', async()=>{
+  const r=rig([kinds.approval('a1',0),kinds.message('m3',30),kinds.message('m1',10),kinds.message('m2',20),kinds.email('e1',5)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});
+  assert.deepEqual(r.opened,[]);assert.equal(r.current().title,'Messages · 3');
+  assert.deepEqual(r.rows(),['m1','m2','m3']);
+  r.dispose();
+});
+
+test('a row shows the title, who asked, the unread dot and the blocking look; the aria-label carries all of it', async()=>{
+  const r=rig([{...kinds.message('m1',10),title:'Reply to Ada',proposer_display_name:'Ordubashy',attention:{blocking:true}},{...kinds.message('m2',20),title:'Second',initiated_by_display_name:'Agent X'},kinds.message('m3',30)]);await tick();await tick();
+  r.rightClick({signoffGroup:'message'});await tick();await tick();// all read
+  r.rightClick({signoffGroup:'message'});await tick();await tick();// all unread again
+  await r.click({signoffGroup:'message'});
+  const m1=r.row('m1'),m2=r.row('m2'),m3=r.row('m3');
+  assert.match(m1,/focus-queue-title">Reply to Ada</);assert.match(m1,/Ordubashy/);assert.match(m1,/data-blocking="true"/);assert.match(m1,/data-unread="true"/);assert.match(m1,/focus-queue-dot/);
+  assert.match(m1,/aria-label="Message: Reply to Ada, from Ordubashy, \d+d ago, Blocking, Unread"/);
+  assert.match(m2,/aria-label="Message: Second, from Agent X, \d+d ago, Unread"/);assert.doesNotMatch(m2,/data-blocking/);
+  assert.match(m3,/aria-label="Message: m3, \d+d ago, Unread"/);assert.match(m3,/focus-queue-meta">\d+d ago</);
+  r.dispose();
+});
+
+test('a read Signoff has no unread dot', async()=>{
+  const r=rig([kinds.email('e1',1),kinds.email('e2',2)]);await tick();await tick();
+  r.rightClick({signoffGroup:'email'});await tick();await tick();
+  await r.click({signoffGroup:'email'});
+  assert.match(r.row('e1'),/data-unread="false"/);assert.doesNotMatch(r.row('e1'),/focus-queue-dot|Unread/);
+  r.dispose();
+});
+
+test('the open list repaints in place: rows added and removed, the count follows, focus stays on a surviving row, and it closes when empty', async()=>{
+  const r=rig([kinds.message('m1',10),kinds.message('m2',20)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});
+  const sf=r.current();r.focus.id='m2';
+  r.set([kinds.message('m1',10),kinds.message('m2',20),kinds.message('m0',5)]);await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  assert.deepEqual(r.rows(),['m0','m1','m2']);assert.equal(sf.title,'Messages · 3');assert.equal(r.focus.focused,'m2');
+  r.set([kinds.message('m2',20)]);await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  assert.deepEqual(r.rows(),['m2']);assert.equal(sf.title,'Messages · 1');assert.equal(r.current(),sf,'the same surface is repainted, not reopened');
+  r.set([]);await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  assert.equal(sf.closed,true);assert.equal(r.current(),null);
+  r.dispose();
+});
+
+test('the queue chip is current while its list is open; clicking it again closes the list; another chip replaces it', async()=>{
+  const r=rig([kinds.message('m1',1),kinds.message('m2',3),kinds.email('e1',2),kinds.email('e2',4)]);await tick();await tick();
+  const currentChips=()=>r.currentGroups();
+  await r.click({signoffGroup:'message'});
+  assert.deepEqual(currentChips(),['message']);
+  const first=r.current();await r.click({signoffGroup:'message'});
+  assert.equal(first.closed,true,'the chip closes its own list');assert.equal(r.surfaces.length,1);assert.deepEqual(currentChips(),[]);
+  await r.click({signoffGroup:'message'});const again=r.current();assert.equal(r.surfaces.length,2);assert.deepEqual(currentChips(),['message']);
+  await r.click({signoffGroup:'email'});
+  assert.equal(again.closed,true);
+  assert.equal(r.current().title,'Emails · 2');assert.deepEqual(currentChips(),['email']);
+  r.current().close();await tick();assert.deepEqual(currentChips(),[],'closing the list clears the current mark');
+  r.dispose();
+});
+
+test('a row opens that Signoff; the queue chip stays current; the back action reopens the list', async()=>{
+  const r=rig([kinds.message('m1',10),kinds.message('m2',20)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});const list=r.current();
+  await r.clickRow('m2');
+  assert.deepEqual(r.opened,['m2']);assert.equal(list.closed,true);assert.deepEqual(r.currentGroups(),['message']);
+  const view=r.current();assert.equal(view.actions.length,1);
+  const back=view.actions[0];assert.equal(back.textContent,'← Messages');assert.equal(back.type,'button');
+  back.listeners.click();await tick();await tick();
+  assert.equal(r.current().title,'Messages · 2');assert.deepEqual(r.rows(),['m1','m2']);
+  r.dispose();
+});
+
+test('deciding a Signoff opens the next one of the same kind; deciding the last one opens nothing', async()=>{
+  const r=rig([kinds.approval('a1',0),kinds.message('m1',10),kinds.message('m2',20),kinds.email('e1',30)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});await r.clickRow('m1');
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['m1','m2'],'the next message opens at once, oldest first');
+  assert.equal(r.current().actions.length,1,'with the back button to the list');
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.equal(r.current(),null,'with none left, Focus (the notes) shows');assert.deepEqual(r.opened,['m1','m2'],'it does not move on to another kind');
+  assert.equal(r.group('message'),undefined);assert.ok(r.group('email'));
+  r.dispose();
+});
+
+test('a grouped Signoff reached another way also steps to the next of its kind when it is decided', async()=>{
+  const r=rig([kinds.approval('a1',0),kinds.email('e1',10),kinds.email('e2',20)]);await tick();await tick();
+  await r.click({signoffKey:'e1'});assert.deepEqual(r.opened,['e1']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['e1','e2']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.equal(r.current(),null);
+  r.dispose();
+});
+
+test('a single kind keeps its own chip and today\'s stepping, skipping grouped kinds', async()=>{
+  const r=rig([kinds.approval('a1',1),kinds.message('m1',2),kinds.question('q1',3),kinds.email('e1',4)]);await tick();await tick();
+  await r.click({signoffKey:'a1'});assert.deepEqual(r.opened,['a1']);
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['a1','q1'],'steps past the message to the next single');
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.deepEqual(r.opened,['a1','q1'],'grouped Signoffs are reached through their list, not by stepping');
+  r.dispose();
+});
+
+test('the filings chip carries its count as the top-right badge and an unread mark', async()=>{
+  const f=(id,n)=>sig(id,{operation_name:'timeline_file'},n);
+  const r=rig([f('f1',1),f('f2',2)]);await tick();await tick();
+  const chip=r.host.innerHTML.match(/<button[^>]*data-filings-group[^>]*>.*?<\/button>/)[0];
+  assert.match(chip,/data-unread="true"/);assert.match(chip,/<span class="focus-filings-count">2<\/span>/);
+  const css=fs.readFileSync(path.join(__dirname,'../css/agent-focus.css'),'utf8');
+  assert.match(css,/\.focus-group-count,\.focus-filings-count\{position:absolute;top:2px;right:2px;[^}]*height:14px/);
+  r.dispose();
+});
+
+// Message and email rows show the recipient, read once per Signoff revision from its preview.
+function recipientRig(list,recipientOf){
+  const r=rig(list),reads=[],pending=[];let flight=0,peak=0;
+  r.context.sgReadSignoff=(base,id)=>{reads.push({base,id});flight++;peak=Math.max(peak,flight);
+    return new Promise((resolve,reject)=>pending.push({id,resolve:()=>{flight--;resolve({id});},fail:()=>{flight--;reject(new Error('x'));}}));};
+  r.context.sgSignoffRecipient=read=>recipientOf[read.id]||'';
+  return {...r,reads,pending,peak:()=>peak,settle:async(id,how='resolve')=>{pending.filter(p=>p.id===id).forEach(p=>p[how]());pending.splice(0,pending.length,...pending.filter(p=>p.id!==id));await tick();}};
+}
+const rowTitle=html=>html.match(/focus-queue-title">([^<]*)</)[1];
+test('a list row shows the recipient once its read arrives, keeping the title in the label and the hover text', async()=>{
+  const r=recipientRig([{...kinds.message('m1',1),title:'Send personal WhatsApp message',proposer_display_name:'Ordubashy',attention:{blocking:true}},kinds.email('e1',2),kinds.message('m2',3),kinds.email('e2',4)],
+    {m1:'Dana Fielding',m2:'+15551234567',e1:'ivor@example.com +2',e2:'bo@example.com'});
+  await tick();await tick();
+  assert.equal(r.reads.length,0,'no reads for the chip row');
+  await r.click({signoffGroup:'message'});
+  assert.deepEqual(r.reads.map(x=>x.id).sort(),['m1','m2']);assert.equal(r.reads[0].base,'/root/signoffs');
+  assert.equal(rowTitle(r.row('m1')),'Send personal WhatsApp message','title while the read is in flight');
+  await r.settle('m1');await r.settle('m2');
+  const m1=r.row('m1');assert.equal(rowTitle(m1),'Dana Fielding');assert.equal(rowTitle(r.row('m2')),'+15551234567');
+  assert.match(m1,/aria-label="Message to Dana Fielding: Send personal WhatsApp message, from Ordubashy, \d+d ago, Blocking, Unread"/);
+  assert.match(m1,/ title="Send personal WhatsApp message">/);assert.match(m1,/focus-queue-meta">Ordubashy · \d+d ago</);
+  assert.equal(r.reads.length,2);
+  await r.current().close();await r.click({signoffGroup:'email'});
+  assert.deepEqual(r.reads.map(x=>x.id),['m1','m2','e1','e2']);await r.settle('e1');
+  assert.equal(rowTitle(r.row('e1')),'ivor@example.com +2');assert.match(r.row('e1'),/aria-label="Email to ivor@example.com \+2: e1, \d+d ago, Unread"/);
+  r.dispose();
+});
+test('an unknown recipient or a failed read leaves the title, and is not retried; reopening and repainting read nothing more', async()=>{
+  const r=recipientRig([kinds.message('m1',1),kinds.message('m2',2),kinds.message('m3',3)],{m1:'Ada'});
+  await tick();await r.click({signoffGroup:'message'});
+  await r.settle('m1');await r.settle('m2');await r.settle('m3','fail');
+  assert.equal(rowTitle(r.row('m1')),'Ada');assert.equal(rowTitle(r.row('m2')),'m2');assert.equal(rowTitle(r.row('m3')),'m3');
+  assert.match(r.row('m3'),/aria-label="Message: m3, \d+d ago, Unread"/);
+  await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  await r.current().close();await r.click({signoffGroup:'message'});await tick();
+  assert.equal(r.reads.length,3);assert.equal(r.pending.length,0);
+  r.dispose();
+});
+test('a new revision is read again; at most four reads run at once; other kinds never read', async()=>{
+  const many=[1,2,3,4,5,6].map(n=>kinds.message('m'+n,n));
+  const r=recipientRig([...many,kinds.browser('b1',7),kinds.read('r1',8),kinds.learning('l1',9)],{m1:'A',m2:'B',m3:'C',m4:'D',m5:'E',m6:'F'});
+  await tick();await r.click({signoffGroup:'message'});
+  assert.equal(r.reads.length,4);await r.settle('m1');assert.equal(r.reads.length,5);assert.equal(r.peak(),4);
+  for(const id of ['m2','m3','m4','m5','m6'])await r.settle(id);
+  assert.equal(r.reads.length,6);assert.equal(r.peak(),4);
+  r.set([{...kinds.message('m1',1),proposal_revision:2},...many.slice(1)]);await r.context.queue.refreshSignoffs(false,['signoffs']);await tick();
+  assert.equal(r.reads.filter(x=>x.id==='m1').length,2);assert.equal(r.reads.length,7);
+  for(const kind of ['browser','learning','read']){await r.current()?.close();await r.click({signoffGroup:kind});await tick();}
+  assert.equal(r.reads.length,7);
+  r.dispose();
+});
+test('without the Signoff reader loaded, rows keep their titles and nothing is read', async()=>{
+  const r=rig([kinds.message('m1',1),kinds.message('m2',2)]);await tick();await r.click({signoffGroup:'message'});
+  assert.equal(rowTitle(r.row('m1')),'m1');r.dispose();
+});
+
+test('a queue of one opens its only Signoff at once, with no list; two or more still open the list', async()=>{
+  const r=rig([kinds.approval('a1',0),kinds.email('e1',10),kinds.message('m1',20),kinds.message('m2',30)]);await tick();await tick();
+  await r.click({signoffGroup:'email'});
+  assert.deepEqual(r.opened,['e1'],'the only email opens directly');
+  assert.equal(r.list(),null,'no list was opened');
+  r.state.handles.at(-1).hooks.onResolved();await tick();await tick();
+  assert.equal(r.current(),null,'with none left Focus shows');
+  await r.click({signoffGroup:'message'});
+  assert.deepEqual(r.opened,['e1'],'two messages: the list opens, not a Signoff');assert.ok(r.list());
+  r.dispose();
+});
+
+test('ages are compact: Just now, 5m ago, 3h ago, 2d ago, with no space before the unit', async()=>{
+  const now=Date.now(),ago=ms=>new Date(now-ms).toISOString();
+  const r=rig([{...kinds.message('a'),created_at:ago(20_000)},{...kinds.message('b'),created_at:ago(5*60_000+5000)},{...kinds.message('c'),created_at:ago(3*3600_000+60_000)},{...kinds.message('d'),created_at:ago(2*86400_000+60_000)}]);
+  await tick();await tick();await r.click({signoffGroup:'message'});
+  assert.match(r.row('a'),/focus-queue-meta">Just now</);assert.match(r.row('b'),/focus-queue-meta">5m ago</);
+  assert.match(r.row('c'),/focus-queue-meta">3h ago</);assert.match(r.row('d'),/focus-queue-meta">2d ago</);
+  r.dispose();
+});
+
+test('a message or email row has an Approve button for hover; other kinds have none; it approves the current revision', async()=>{
+  const r=rig([kinds.message('m1',10),kinds.message('m2',20),kinds.browser('b1',30),kinds.browser('b2',40)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});
+  assert.match(r.list().box.innerHTML,/<div class="focus-queue-item" data-approvable="true">.*data-approve-id="m1"[^>]*>Approve<\/button>/);
+  assert.equal([...r.list().box.innerHTML.matchAll(/data-approve-id=/g)].length,2);
+  await r.clickApprove('m1');await tick();
+  const at=r.urls.indexOf('/root/signoffs/m1/approve');assert.ok(at>=0,'posts the approval of that Signoff');
+  assert.deepEqual(r.posts[at],{proposal_revision:1,payload_hash:'hm1',expected_status_revision:3,feedback:null,idempotency_key:'key-1'});
+  assert.deepEqual(r.opened,[],'approving from the row does not open the Signoff');
+  await r.click({signoffGroup:'browser'});
+  assert.doesNotMatch(r.list().box.innerHTML,/data-approve-id|focus-queue-approve/);
+  r.dispose();
+});
+
+test('right-click on a Signoff row clears its notification, and sets it again on a second click', async()=>{
+  const r=rig([kinds.message('m1',10),kinds.message('m2',20)]);await tick();await tick();
+  await r.click({signoffGroup:'message'});
+  assert.match(r.row('m1'),/data-unread="true"/);
+  const e=r.rightClickRow('m1');await tick();await tick();assert.equal(e.prevented,true);
+  assert.match(r.row('m1'),/data-unread="false"/);assert.match(r.row('m2'),/data-unread="true"/,'only that row');
+  r.rightClickRow('m1');await tick();await tick();assert.match(r.row('m1'),/data-unread="true"/);
+  r.dispose();
+});

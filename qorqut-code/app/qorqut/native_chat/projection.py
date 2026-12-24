@@ -67,6 +67,7 @@ KIND_NATIVE = "native_id"
 KIND_RAW = "raw_range"
 
 MARKER_TAG = "qorqut-system-input"
+HANDOFF_REQUEST = "<qorqut-handoff-request>"
 _MARKER = re.compile(r'<' + MARKER_TAG + r'\s+id="([A-Za-z0-9_-]{8,120})"(?:\s+type="([a-z_]{1,40})")?\s*>')
 _LEADING_SPACE = " \t\n\r\x0b\x0c"
 _OPENING_TAG = re.compile(r"<[A-Za-z].*>", re.S)
@@ -320,10 +321,13 @@ class ProjectorState:
     origin: str | None = None
     work: bool = False  # a genuine, non-notice native user input took part in the open turn; a later notice cannot clear it
     bound: bool = False  # Codex: this rollout's ``session_meta`` named this conversation (so later records are its own)
+    handoff_seen: bool = False
+    handoff_hidden: bool = False
 
     def dump(self) -> dict:
         return {"turn_open": self.turn_open, "turn_done": self.turn_done, "candidate": self.candidate, "origin": self.origin,
-                "work": self.work, "bound": self.bound, "provenance_version": PROVENANCE_VERSION}
+                "work": self.work, "bound": self.bound, "handoff_seen": self.handoff_seen,
+                "handoff_hidden": self.handoff_hidden, "provenance_version": PROVENANCE_VERSION}
 
     def end_turn(self) -> tuple[str, bool]:
         """The origin and work of the turn that just ended, with both reset for the next one."""
@@ -339,7 +343,7 @@ class ProjectorState:
         origin = value.get("origin")
         return cls(bool(value.get("turn_open")), bool(value.get("turn_done")), candidate if isinstance(candidate, dict) else None,
                    origin if origin in {ORIGIN_USER, ORIGIN_NUDGE, ORIGIN_SYSTEM} else None, bool(value.get("work")),
-                   bool(value.get("bound")))
+                   bool(value.get("bound")), bool(value.get("handoff_seen")), bool(value.get("handoff_hidden")))
 
 
 @dataclass
@@ -351,6 +355,8 @@ class Result:
     completion: Completion | None = None
     hidden: bool = False
     extra: tuple[Entry, ...] = ()
+    handoff_start: bool = False
+    handoff_end: bool = False
 
     @property
     def entries(self) -> tuple[Entry, ...]:
@@ -382,8 +388,9 @@ class Projector:
     marker still displays as a notice, but it never changes who started a turn or whether the turn included user work."""
 
     def __init__(self, provider: str, conversation_id: str, state: ProjectorState | None = None,
-                 resolver: MarkerResolver | None = None):
+                 resolver: MarkerResolver | None = None, *, hide_handoff: bool = True):
         self.provider, self.conversation_id, self.resolver = provider, conversation_id, resolver
+        self.hide_handoff = hide_handoff
         self.state = state or ProjectorState()
         self.bound = provider != "codex" or self.state.bound or self.state.turn_open or self.state.candidate is not None
 
@@ -440,7 +447,7 @@ class Projector:
             if final:
                 self.state.end_turn()  # the turn ended without a visible reply; the next one starts fresh
             return Result()
-        hidden = internal_notification(text)
+        hidden = internal_notification(text) or (self.hide_handoff and self.state.handoff_hidden)
         entry = Entry(identity[0], identity[1], SPEAKER_AGENT, _entry_text(text), record.offset, record.length, _timestamp(value),
                       partial=not final)
         if hidden:
@@ -459,6 +466,12 @@ class Projector:
         if not text.strip():
             return Result()
         stripped = text.lstrip(_LEADING_SPACE)
+        if self.hide_handoff and stripped.startswith(HANDOFF_REQUEST):
+            first = not self.state.handoff_seen
+            if first:
+                self.state.handoff_seen = self.state.handoff_hidden = True
+                self.state.candidate = None
+            return Result(hidden=True, handoff_start=first)
         if _INTERRUPT_RECORD.fullmatch(text.strip()):
             self.state.end_turn()
             return Result(hidden=True)
@@ -469,13 +482,19 @@ class Projector:
             name = command.group(1) if command.group(1).startswith("/") else "/" + command.group(1)
             typed = (name + " " + (command.group(2) or "").strip()).strip()
             # Shown, but not a turn: commands such as /compact or /clear get no assistant reply to end one.
+            ended = self.hide_handoff and self.state.handoff_hidden
+            if ended:
+                self.state.handoff_hidden = False
             return Result(entry=replace(_user_entry(identity[0], identity[1], typed, value, record.offset, record.length),
-                                        command=True))
+                                        command=True), handoff_end=ended)
         if stripped.startswith(_COMMAND_PREFIXES):
             return Result(hidden=True)
         entry = _user_entry(identity[0], identity[1], text, value, record.offset, record.length)
         if entry.speaker == SPEAKER_USER and internal_notification(text):
             return Result(hidden=True)
+        ended = self.hide_handoff and self.state.handoff_hidden and entry.speaker == SPEAKER_USER
+        if ended:
+            self.state.handoff_hidden = False
         system = self._proven_type(entry)
         if system is None:
             # Genuine user input: a plain entry, or text that only looks like a marker (nothing the application stored). It is
@@ -484,7 +503,7 @@ class Projector:
         if self.state.origin is None:
             # The first input of a turn names who started it; a later one (steering) does not change that.
             self.state.origin = ORIGIN_USER if system is None else ORIGIN_NUDGE if system == NUDGE_TYPE else ORIGIN_SYSTEM
-        return Result(entry=entry)
+        return Result(entry=entry, handoff_end=ended)
 
     @staticmethod
     def _record_entries(identity, receipts, inputs, value, record) -> Result:
@@ -556,6 +575,9 @@ class Projector:
             if payload.get("channel") == "analysis":
                 return Result()
             text = text_blocks(payload.get("content"))
+            if self.hide_handoff and state.handoff_hidden:
+                state.candidate = None
+                return Result(hidden=bool(text.strip()))
             if not text.strip() or internal_notification(text):
                 return Result(hidden=bool(text.strip()))
             native = payload.get("id") if isinstance(payload.get("id"), str) and payload.get("id") else None
@@ -579,6 +601,8 @@ class Projector:
         candidate, state.candidate = state.candidate, None
         done, state.turn_open, state.turn_done = state.turn_done, False, False
         origin, work = state.end_turn()
+        if self.hide_handoff and state.handoff_hidden:
+            return Result(hidden=True)
         if done:
             return Result()
         if candidate:

@@ -23,6 +23,8 @@ setInterval(() => { if (rtGlobal() && rtVisible()) rtRefresh(); }, 60000);
 loadProject().then(() => accountGate.boot()).then(() => { try { return Promise.resolve(agentClients.preflight()).catch(() => null); } catch (_) { return null; } }).then(() => onboarding.boot());
 replyNotifications.start();
 connectEvents();
+// The extensions' scripts load while the browser is idle, so the first Signoff to open never waits for them.
+if (typeof extensionsLoad === 'function') (typeof requestIdleCallback === 'function' ? requestIdleCallback : fn => setTimeout(fn, 0))(() => { void extensionsLoad(); });
 }
 
 // Tab navigation stays native. The retired double-Tab drawer has no shortcut.

@@ -59,8 +59,7 @@ class StartupInventory:
 
     def page(self, after=None, *, limit=25):
         self.limit = limit
-        self.binding = canonical_hash({'agent': self.identity, 'scopes': self.scopes,
-            'limit': limit})
+        self.binding = canonical_hash({'agent': self.identity, 'scopes': self.scopes})
         positions = self.position(after)
         result = {'agent_id': self.identity, 'tasks': [], 'signoffs': [], 'inbox': [],
                   'unavailable': [], 'read_only': True}

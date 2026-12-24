@@ -60,6 +60,10 @@ class AttentionTests(unittest.TestCase):
         self.delivery._verified_consumer = Mock(return_value=True)
         self.delivery._text = lambda *_: 'Current task reminder'
         self.attention.board_mode = Mock(return_value='normal')
+        def counted(uow, agent):
+            mode = self.attention.board_mode(uow, agent)
+            return [] if mode == 'empty' else [{'ref': {'id': 'task'}, 'task': {'status': 'open'}, 'mode': mode}]
+        self.attention.counted_tasks = Mock(side_effect=counted)
         self.attention.reminder_eligible = lambda *_a, **_k: True
         self.addCleanup(patch.stopall)
         patch('qorqut.agents.attention.enrolled_board', return_value=True).start()
@@ -395,7 +399,7 @@ class AttentionTests(unittest.TestCase):
         self.assertEqual(focus('second')['type'], 'workflow')            # a workflow focus keeps its own rules
         self.assertEqual(focus('third')['id'], 'two')                    # a focus on another Task is untouched
 
-    def test_a_paused_task_cannot_take_a_plain_task_focus(self):
+    def test_a_task_needing_input_cannot_take_a_plain_task_focus(self):
         task = {'type': 'task', 'id': 'one', 'project_id': 'acme'}
         self.agent('first')
         attention = self.attention
@@ -410,13 +414,118 @@ class AttentionTests(unittest.TestCase):
         uow = NS(connection=self.conn)
         validate = lambda focus: attention.validate('attention_focus_set', ctx, {'focus': focus, 'task': task}, uow)
         validate(task)                                                   # a Task being worked takes focus
-        for status, label in (('blocked', 'blocked'), ('waiting', 'waiting'), ('needs_input', 'needs input')):
+        for status in ('blocked', 'waiting'):
             stored['status'] = status
+            validate(task)
+        stored['status'] = 'needs_input'
+        for requests, message in (
+                ([{'title': 'Choose a date'}], 'This Task needs input: it waits for the owner\'s answer on "Choose a date". '
+                                              'It can be worked on again when that is answered.'),
+                ([{'title': 'Choose a date'}, {'title': 'Confirm details'}, {'unavailable': True}],
+                 'This Task needs input: it waits for the owner\'s answer on "Choose a date" and 2 more. '
+                 'It can be worked on again when that is answered.'),
+                ([{'unavailable': True}], 'This Task needs input: it waits for the owner\'s answer on a request you cannot read. '
+                                          'It can be worked on again when that is answered.')):
+            stored['input_requests'] = requests
             with self.assertRaises(DomainError) as raised:
                 validate(task)
             self.assertEqual(raised.exception.code, 'validation_error')
-            self.assertIn(f'This Task is {label}', str(raised.exception))
-            self.assertIn('set its status to working first', str(raised.exception))
+            self.assertEqual(str(raised.exception), message)
+
+    def test_focus_tools_offer_optional_revision_and_explain_their_behavior(self):
+        descriptors = {}
+        self.runtime.application.registry = NS(register=lambda desc: descriptors.update({desc.name: desc}),
+                                               get=lambda name: descriptors[name])
+        self.runtime.application.signoffs = None
+        self.attention.register()
+        for name in ('attention_focus_set', 'attention_focus_clear'):
+            self.assertNotIn('expected_revision', descriptors[name].input_schema['required'])
+        self.assertEqual(descriptors['attention_focus_set'].description,
+            'Point your todo_focus at the Task you are working on: pass the same Task reference as focus and task. '
+            'An open, waiting or blocked Task is marked working in the same write; a Task that needs input cannot take a '
+            'focus until its request is answered. expected_revision is optional: when given, the call is refused only if '
+            'your own todo_focus changed since that revision.')
+        self.assertEqual(descriptors['attention_focus_clear'].description,
+            'Clear your todo_focus. expected_revision is optional: when given, the call is refused only if your own '
+            'todo_focus changed since that revision.')
+
+    def test_focus_revisions_track_pointer_changes_not_unrelated_board_writes(self):
+        self.agent('first')
+        self.conn.execute("UPDATE agent_attention SET focus_json=NULL,focus_generation=0 WHERE agent_id='first'")
+        task = {'type': 'task', 'id': 'one', 'project_id': None}
+        stored = {'created_at': EARLIER, 'archived': False, 'status': 'working'}
+        ctx = NS(principal_kind='agent', principal_id='first')
+        attention = self.attention
+        attention.context = lambda *_: (ctx, 'first')
+        attention.board_task = lambda *_a, **_k: stored
+        attention.task_membership = lambda *_: {'task_created_at': EARLIER}
+        attention.board_context = Mock()
+        attention.resolve = Mock()
+        attention.start_work = Mock()
+        uow = NS(connection=self.conn)
+        attention.read = lambda *_: attention.state(uow, 'first')
+        patch('qorqut.agents.attention.configured_ordubashy', return_value='coordinator').start()
+        patch('qorqut.agents.attention.board_agent', return_value=True).start()
+        def apply(operation, **args):
+            return attention.apply(ctx, NS(operation_name=operation, arguments=args), uow)
+        first = apply('attention_focus_set', focus=task, task=task)
+        self.assertEqual(first['focus_revision'], first['revision'])
+        read_revision = first['revision']
+        other = {'id': 'other', 'project_id': None, 'created_at': EARLIER, 'archived': 0, 'status': 'open'}
+        attention.follow_task(uow, {'row': {**other, 'worker_ids_json': '[]'}},
+                              {'row': {**other, 'worker_ids_json': '["first"]'}}, 'second')
+        same = apply('attention_focus_set', focus=task, task=task, intent='Continue', expected_revision=read_revision)
+        self.assertGreater(same['revision'], read_revision)
+        self.assertEqual(same['focus_revision'], read_revision)
+        cleared = apply('attention_focus_clear', expected_revision=read_revision)
+        self.assertEqual(cleared['focus_revision'], cleared['revision'])
+        with self.assertRaises(DomainError) as raised:
+            apply('attention_focus_set', focus=task, task=task, expected_revision=read_revision)
+        self.assertEqual(raised.exception.code, 'revision_conflict')
+        self.assertEqual(str(raised.exception), 'Your todo_focus changed since you last read your Todo; reread it')
+        self.assertEqual(raised.exception.to_dict()['current_revision'], cleared['revision'])
+        apply('attention_focus_set', focus=task, task=task)
+        apply('attention_focus_clear')
+
+    def test_a_pause_clears_focus_and_invalidates_a_stale_focus_write(self):
+        self.agent('first')
+        task = {'type': 'task', 'id': 'one', 'project_id': None}
+        self.conn.execute("UPDATE agent_attention SET focus_json=?,work_task_json=?,revision=7 WHERE agent_id='first'",
+                          (json.dumps(task), json.dumps(task)))
+        uow = NS(connection=self.conn)
+        row = {'id': 'one', 'project_id': None, 'created_at': EARLIER, 'worker_ids_json': '[]',
+               'archived': 0, 'status': 'waiting'}
+        self.attention.follow_task(uow, None, {'row': row}, 'second')
+        state = self.attention.state(uow, 'first')
+        self.assertIsNone(state['focus_json'])
+        self.assertEqual(state['focus_revision'], state['revision'])
+        ctx = NS(principal_kind='agent', principal_id='first')
+        self.attention.context = lambda *_: (ctx, 'first')
+        with self.assertRaises(DomainError) as raised:
+            self.attention.validate('attention_focus_set', ctx, {'focus': task, 'task': task, 'expected_revision': 7}, uow)
+        self.assertEqual(raised.exception.code, 'revision_conflict')
+
+    def test_focusing_open_waiting_or_blocked_marks_only_status_working(self):
+        ref = {'type': 'task', 'id': 'one', 'project_id': None}
+        uow = NS(connection=self.conn)
+        ctx = NS(principal_kind='agent', principal_id='first')
+        for status in ('open', 'waiting', 'blocked'):
+            with self.subTest(status=status):
+                stored = {'status': status, 'revision': 3, 'snoozed_until': 'later', 'due': 'later', 'blocked_by': ['other']}
+                self.attention.task = Mock(return_value=stored)
+                self.attention.write_task = Mock()
+                self.attention.start_work(ctx, uow, ref)
+                self.attention.write_task.assert_called_once_with(ctx, uow, ref, 3, {'status': 'working'})
+
+    def test_a_parked_board_reminder_never_requests_a_wake(self):
+        self.agent('first')
+        uow = NS(connection=self.conn)
+        for kind in ('board_reassess', 'board_normal', 'focus'):
+            self.conn.execute("INSERT INTO attention_reminders(id,agent_id,kind,focus_generation,sequence,due_at,not_before,"
+                "state,created_at,updated_at) VALUES(?,'first',?,1,0,?,?,'pending',?,?)", (kind, kind, EARLIER, EARLIER, EARLIER, EARLIER))
+            advice = {'chat_eligible': True, 'kind': kind, 'due_at': EARLIER, 'reminder_sequence': 0}
+            with self.subTest(kind=kind), patch('qorqut.agents.attention_delivery.clock_advice', return_value=advice):
+                self.assertEqual(self.delivery._due_for_chat(uow, 'first', NOW), kind != 'board_reassess')
 
     def test_a_manager_clears_a_boards_stale_focus_but_never_sets_it(self):
         self.agent('first')

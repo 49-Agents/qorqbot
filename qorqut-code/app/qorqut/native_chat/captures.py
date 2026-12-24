@@ -303,6 +303,7 @@ class Indexer:
             return
         projector = Projector(session["provider"], session["conversation_id"],
                               ProjectorState.load(saved), self._resolver(session))
+        hidden_from, hidden_until = saved.get("hidden_from"), saved.get("hidden_until")
         completions, turns, consumed, count = [], [], start, 0
         if start < receipt.record_boundary:
             with archive.iter_records(receipt, offset=start) as records:
@@ -310,6 +311,10 @@ class Indexer:
                     if record.kind == "partial" or record.end > receipt.record_boundary:
                         break
                     outcome = projector.feed(record)
+                    if outcome.handoff_start and hidden_from is None:
+                        hidden_from = record.offset
+                    if outcome.handoff_end and hidden_from is not None and hidden_until is None:
+                        hidden_until = record.offset
                     if outcome.completion:
                         completions.append(outcome.completion)
                     turns.extend(_user_turns(outcome.entries))
@@ -319,7 +324,10 @@ class Indexer:
                         break
         result.more = consumed < receipt.record_boundary
         finalized = bool(final and receipt.final is not None and not result.more)
-        state = json.dumps(projector.state.dump(), separators=(",", ":"))
+        state = projector.state.dump()
+        if hidden_from is not None:
+            state.update(hidden_from=hidden_from, hidden_until=hidden_until)
+        state = json.dumps(state, separators=(",", ":"))
         # A conversation resumed by a later binding is already finalized on its capture row; the binding's own end still has to be
         # recorded once.
         unmarked = finalized and session.get("final_captured_at") is None
@@ -383,7 +391,7 @@ class Indexer:
         start = replay.get("offset", 0)
         target = capture["indexed_offset"]
         projector = Projector(session["provider"], session["conversation_id"],
-                              ProjectorState.load(replay.get("state")), self._resolver(session))
+                              ProjectorState.load(replay.get("state")), self._resolver(session), hide_handoff=False)
         consumed = start
         with archive.iter_records(receipt, offset=start) as records:
             for count, record in enumerate(records, 1):

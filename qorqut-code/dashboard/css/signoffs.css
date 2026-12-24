@@ -42,6 +42,7 @@
 .sg .sg-command[hidden] { display:none; }
 .sg-error { color: #e9a09c; font-size: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 0; overflow-wrap: anywhere; }
 .sg-notice, .sg-meta { font-size: 12px; color: var(--fg-2); margin: 8px 0; }
+.sg .sg-notice.sg-changed { color: var(--fg); font-size: 14px; }
 .sg-empty { min-height: 54px; padding: 16px 0; color: var(--fg-3); font-size: 13px; margin: 0; }
 @media (max-width: 520px) {
   .tasks .tbody.sg-body { padding: 0 20px 40px; }
@@ -300,6 +301,7 @@
 .sg-focus .sg .sg-rowhead[aria-expanded="true"] { padding-bottom: 6px; }
 .sg-focus .sg .sg-rowhead[aria-expanded="true"] .sg-rowtitle { font-size: 18px; font-weight: 600; line-height: 1.35; }
 .sg-focus .sg-state, .sg-focus .sg-state time { color: var(--fg-3); }
+.sg-not-saved { color: var(--danger); font-size: 11px; }
 .sg-focus .sg .sg-row-actions { margin: 0 0 14px; }
 .sg-focus .sg .sg-detail { max-width: none; padding: 0 0 20px; }
 .sg-focus .sg-detail > * + * { margin-top: 20px; }
@@ -459,3 +461,18 @@
 .sg-attachment-fields dt { color:var(--fg-2); }
 .sg-attachment-fields dd { margin:0; overflow-wrap:anywhere; }
 .sg-attachment-overview { margin:0; }
+
+/* A connector call held for approval: the note, then the event or the labeled fields. */
+.sg-gate{display:grid;gap:14px;max-width:640px}
+.sg-gate-note{margin:0;font-size:13px;line-height:1.5;color:var(--fg-2)}
+.sg-gate-rows{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 18px;margin:0;font-size:14px;line-height:1.5}
+.sg-gate-rows dt{color:var(--fg-2)}
+.sg-gate-rows dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.sg-cal{display:grid;gap:12px;padding:18px 20px;border:1px solid var(--line);border-radius:var(--r);background:var(--wash)}
+.sg-cal-title{font-size:18px;font-weight:600;line-height:1.35;overflow-wrap:anywhere}
+.sg-cal-when{font-size:14px;color:var(--fg)}
+.sg-cal-zone{margin-left:6px;font-size:12px;color:var(--fg-2)}
+.sg-cal-guests{display:flex;flex-wrap:wrap;gap:6px}
+.sg-cal-guest{padding:3px 10px;border:1px solid var(--line-2);border-radius:999px;font-size:12.5px;color:var(--fg);overflow-wrap:anywhere}
+.sg-cal-about{font-size:13.5px;line-height:1.55;color:var(--fg-2);overflow-wrap:anywhere}
+.sg-cal .sg-gate-rows{padding-top:12px;border-top:1px solid var(--line);font-size:13px}

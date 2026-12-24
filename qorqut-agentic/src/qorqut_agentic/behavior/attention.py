@@ -108,12 +108,19 @@ def render(kind, snapshot, *, instructions):
     if snapshot['candidates'] is None:
         lines.append('Other board candidates: unavailable')
     else:
-        header = instructions.render('attention-handover' if team is not None else 'attention-candidates', COUNT=str(CANDIDATES))
+        board = kind.startswith('board_') and 'parked' in snapshot
+        header = instructions.render('attention-handover' if team is not None else 'attention-candidates',
+                                     COUNT=str(10 if board else CANDIDATES))
         if not snapshot['candidates']:
             header += instructions.render('attention-empty')
         lines.append(header)
         lines.extend('- ' + quote(candidate) for candidate in snapshot['candidates'])
-        if snapshot['more']:
+        if board and snapshot['parked']:
+            lines.append('Parked with nothing set to bring it back (set a snooze, a due time or a dependency, or resume it):')
+            lines.extend('- ' + quote(task) for task in snapshot['parked'])
+        if board and snapshot.get('board_more'):
+            lines.append('- and %d more' % snapshot['board_more'])
+        elif snapshot['more']:
             lines.append('- more candidates exist')
     lines.append(instructions.render('attention-more'))
     return '\n'.join(lines)

@@ -24,6 +24,7 @@ def skill_metadata(*, agentic_view=None):
     metadata = yaml.safe_load(content["SKILL.md"].decode().split("---", 2)[1])
     digest = files_digest(content)
     return {"id": SKILL_NAME, "name": SKILL_NAME, "description": metadata["description"],
+            "read_for": metadata.get("read_for"),
             "source_path": "qorqut-core:cleanup", "materialization_hash": digest,
             "owner": {"kind": "core", "id": "cleanup-workflow"}, "version": "1",
             "digest": digest, "generated_path": SKILL_DIRECTORIES[0] + "/SKILL.md",

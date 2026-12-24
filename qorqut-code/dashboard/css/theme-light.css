@@ -35,6 +35,8 @@
 :root[data-theme="light"] .agent-workspace-app .agpad .tind { background: var(--nav-selected); }
 :root[data-theme="light"] .agpad .ttab[data-attention="true"]::after { background: var(--fg); }
 :root[data-theme="light"] .chat-unread-dot { background: var(--fg); box-shadow: none; }
+:root[data-theme="light"] .focus-group-count,:root[data-theme="light"] .focus-filings-count{background:rgba(0,0,0,.08)}
+:root[data-theme="light"] .focus-group-chip[data-unread="true"] .focus-group-count,:root[data-theme="light"] .focus-filings-chip[data-unread="true"] .focus-filings-count{background:var(--fg);color:#fff;box-shadow:none}
 /* Unread markers on signoff chips, conversations and Focus rows are drawn white for the dark page. */
 :root[data-theme="light"] .focus-signoff-chip[data-unread="true"]::after,
 :root[data-theme="light"] .conversation-unread,
@@ -66,3 +68,4 @@
 :root[data-theme="light"] .jrheat { background: var(--wash); }
 :root[data-theme="light"] .ntrow:hover { background: rgba(0,0,0,.035); }
 :root[data-theme="light"] .ntrow.on { background: rgba(0,0,0,.06); }
+:root[data-theme="light"] .focus-queue-dot { background: var(--fg); box-shadow: none; }

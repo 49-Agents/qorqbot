@@ -22,6 +22,11 @@ function preview(preview, effects, operation) {
       + (sourceBody != null ? `<span class="sg-content-label">Source body</span>${sgTextBlock(sourceBody.slice('Source body:\n'.length), 'Source message body')}` : '')
       + (sourceFiles ? sgField('Source attachments', esc(sourceFiles)) : '') + `</div>` : '') + `</section>` };
 }
+// The addressee for a list row: the first To address (its name when given), then +N for the others.
+function recipient(preview) {
+  const f = sgFrozenFields(preview, 'gmail_account');
+  return f ? sgAddressRecipient(f.get('to')) : '';
+}
 function values(s) {
   const fields=sgFrozenFields(s.preview,'gmail_account');
   return fields && typeof fields.get('subject')==='string' && typeof fields.get('body')==='string'
@@ -36,5 +41,5 @@ function fieldError(key,value) {
   return '';
 }
 for (const operation of ['gmail_send','gmail_reply','gmail_forward'])
-  registerSignoffRenderer(operation, {preview,values,fieldError,email:true,message:true});
+  registerSignoffRenderer(operation, {preview,recipient,values,fieldError,email:true,message:true});
 })();

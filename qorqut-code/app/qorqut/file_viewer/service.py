@@ -22,6 +22,7 @@ from .inline_images import inline_images
 from .paths import Selector, normalize_path, viewer_url
 
 API = "/api/root/files"
+PAGE_EMBED_BYTES = 8 * 1024 * 1024  # A current HTML page up to this size has its local images embedded before it is served.
 DIFF_CHARS = 1024 * 1024
 HISTORY_LIMITS = {"before_version", "limit", "from_version", "to_version"}
 SYSTEM_AUTHORS = {BASELINE_AUTHOR: "History baseline (earlier edits were not recorded)",
@@ -237,7 +238,7 @@ class FileViewer:
         query = urlsplit(selector.url()).query
         result = {"view": selector.url(), "content": f"{API}/content?{query}", "download": f"{API}/download?{query}",
                   "copy": selector.url(), "image": f"{API}/image?{query}", "pdf": f"{API}/pdf?{query}",
-                  "video": f"{API}/video?{query}"}
+                  "video": f"{API}/video?{query}", "page": f"{API}/page?{query}"}
         if managed and managed["history_available"] and not selector.is_document:
             result["copy"] = managed["stable_url"]
         if selector.version is not None:
@@ -291,6 +292,29 @@ class FileViewer:
             if mime is None:
                 raise DomainError("validation_error", "This file is not a supported image")
             return mime, size, body
+        except BaseException:
+            if not isinstance(body, bytes):
+                body.close()
+            raise
+
+    def page(self, selector):
+        """``(filename, size, body)`` of an HTML file to run as a page in the viewer's sandboxed frame.
+
+        Decided by the name (HTML has no signature). A current file up to ``PAGE_EMBED_BYTES`` has its local images embedded
+        first, as the static preview does; anything larger is served as it is."""
+        name, size, body = self.download(selector)
+        try:
+            if name.rsplit(".", 1)[-1].lower() not in previews.HTML_EXTENSIONS:
+                raise DomainError("validation_error", "This file is not an HTML page")
+            if selector.version is None and size <= PAGE_EMBED_BYTES:
+                data = body if isinstance(body, bytes) else body.read_preview(PAGE_EMBED_BYTES)[0]
+                location = self.document(selector)[2] if selector.is_document else selector.path
+                text, _ = self._embed_images(data.decode("utf-8", "replace"), location)
+                if not isinstance(body, bytes):
+                    body.close()
+                out = text.encode("utf-8")
+                return name, len(out), out
+            return name, size, body
         except BaseException:
             if not isinstance(body, bytes):
                 body.close()

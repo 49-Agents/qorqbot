@@ -143,10 +143,10 @@ class AcknowledgeTests(unittest.TestCase):
         args = {'scope': 'global', 'consumer_id': ctx.principal_id, 'event_ids': ids, **({'note_refs': refs} if refs is not None else {})}
         try:
             with self.db.transaction() as uow:
-                self.inbox.apply(ctx, NS(operation_name='inbox_acknowledge', arguments=args), uow)
+                result = self.inbox.apply(ctx, NS(operation_name='inbox_acknowledge', arguments=args), uow)
         except DomainError as error:
             return OperationResult.failure(error)
-        return OperationResult.ok({'acknowledged': ids})
+        return OperationResult.ok(result)
 
     def pending(self, ctx):
         with self.db.read() as uow:
@@ -168,7 +168,8 @@ class AcknowledgeTests(unittest.TestCase):
             listed = self.inbox.pending(ctx, uow)['items']
         item = next(row for row in listed if row['id'] == event)
         self.assertTrue(item['has_owner_note'])
-        self.assertNotIn('Whom do we contact', repr(item))
+        # The comment's words come with the event; clearing it still needs the reference read from the Signoff.
+        self.assertEqual([entry['text'] for entry in item['entries']], ['Whom do we contact? Which ticket is which?'])
         failure = self.clear(ctx, [event])
         self.refused(failure, 'owner_note_unread')
         self.assertIn(str(event), failure.error['message'])
@@ -210,6 +211,40 @@ class AcknowledgeTests(unittest.TestCase):
         self.assertEqual(self.clear(ctx, [first, second], [{'event_id': first, 'message_id': first_note},
                                                            {'event_id': second, 'message_id': second_note}]).status, 'ok')
         self.assertEqual(self.pending(ctx), set())
+
+    def test_available_events_are_cleared_and_unavailable_ids_are_reported_in_order(self):
+        ctx = self.coordinator()
+        _, first, _ = self.answered(ctx, 'partial-one')
+        _, hidden, _ = self.answered(ctx, 'partial-hidden')
+        _, second, _ = self.answered(ctx, 'partial-two')
+        unknown, absent = 900001, 900002
+        self.inbox.event_visible = lambda caller, row, uow: row['id'] != hidden
+        self.inbox.host.active_event_claim = lambda agent, identity, uow: identity == hidden
+        result = self.clear(ctx, [unknown, second, hidden, absent, first], [{'event_id': hidden}, {'event_id': unknown}])
+        self.assertEqual(result.status, 'ok', result.error)
+        self.assertEqual(plain(result.data), {'acknowledged': [second, first], 'unavailable': [unknown, hidden, absent]})
+        self.assertEqual(self.pending(ctx), {hidden})
+        unavailable = self.clear(ctx, [unknown, hidden, absent])
+        self.refused(unavailable, 'not_found')
+        self.assertEqual(unavailable.error['message'], 'Inbox item is unavailable')
+        again = self.clear(ctx, [first, second])
+        self.assertEqual((again.status, plain(again.data)), ('ok', {'acknowledged': [first, second]}))
+
+    def test_available_events_keep_whole_batch_refusals(self):
+        ctx = self.coordinator()
+        _, blank, _ = self.answered(ctx, 'partial-blank')
+        _, commented, note = self.answered(ctx, 'partial-commented', 'Please check this.')
+        unknown = 900003
+        failure = self.clear(ctx, [unknown, blank, commented])
+        self.refused(failure, 'owner_note_unread')
+        self.assertEqual(self.pending(ctx), {blank, commented})
+        bad_reference = self.clear(ctx, [unknown, blank], [{'event_id': unknown + 1}])
+        self.refused(bad_reference, 'validation_error')
+        self.assertEqual(self.pending(ctx), {blank, commented})
+        self.inbox.host.active_event_claim = lambda agent, identity, uow: identity == blank
+        owned = self.clear(ctx, [unknown, blank, commented], [{'event_id': commented, 'message_id': note}])
+        self.refused(owned, 'event_owned_by_assignment')
+        self.assertEqual(self.pending(ctx), {blank, commented})
 
     def test_a_returned_report_needs_its_own_new_note(self):
         ctx = self.coordinator()

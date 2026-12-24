@@ -2,15 +2,21 @@
 move; a result or blocker on delegated work still reaches Ordubashy."""
 import json
 import sqlite3
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+import qorqut_agentic
 from qorqut.agents.attention import Attention, acts_on
 from qorqut.agents.attention_delivery import AttentionRuntime
 from qorqut.composition.attention import SCHEMA
 from qorqut.domains.tasks.ports import HostBoards, HostRouting
 from qorqut_operations.contracts import DomainError, InvocationContext, Principal
+from qorqut_agentic.behavior import attention as prompt
+from qorqut_agentic.behavior.instructions import from_catalog
 
 # Fixed canonical UUIDs in sorted order, so listings by agent id read COORDINATOR, OWNER, SCOUT, COMPASS, GUEST.
 COORDINATOR, OWNER, SCOUT, COMPASS, GUEST = (f'00000000-0000-4000-8000-00000000000{n}' for n in range(1, 6))
@@ -35,6 +41,11 @@ class DelegatedWorkBoardTests(unittest.TestCase):
         self.addCleanup(self.conn.close)
         for statement in SCHEMA:
             self.conn.execute(statement)
+        self.conn.executescript('''
+            CREATE TABLE tasks (id TEXT, project_id TEXT, status TEXT, archived INTEGER);
+            CREATE TABLE relationships (project_id TEXT, from_type TEXT, from_id TEXT,
+                                        to_type TEXT, to_id TEXT, role TEXT);
+        ''')
         self.tasks = {}
         self.uow = NS(connection=self.conn, repository=lambda name, project_id=None: NS(
             get=lambda identity, *a, **k: self.tasks.get(identity) if name == 'tasks' else None))
@@ -61,6 +72,52 @@ class DelegatedWorkBoardTests(unittest.TestCase):
     def member(self, agent, identity='task-1'):
         self.conn.execute('INSERT INTO attention_memberships(id,agent_id,task_project_id,task_id,task_created_at,created_at) '
                           'VALUES(?,?,NULL,?,?,?)', (agent + ':' + identity, agent, identity, CREATED, CREATED))
+
+    def reminder_runtime(self):
+        self.conn.executescript('''
+            CREATE TABLE native_session_owners (agent_id TEXT, consumer_id TEXT, generation INTEGER, desired_state TEXT);
+            CREATE TABLE agent_activity (agent_id TEXT, session_id TEXT, registration_id TEXT);
+            CREATE TABLE native_inputs (id TEXT, agent_id TEXT, source_key TEXT, state TEXT, reason TEXT,
+                                        evidence_json TEXT, attempt INTEGER);
+            CREATE TABLE inbox_events (id INTEGER PRIMARY KEY, actor_id TEXT, created_at TEXT);
+            CREATE TABLE inbox_deliveries (agent_id TEXT, event_id INTEGER, required INTEGER);
+        ''')
+        self.conn.execute("INSERT INTO agent_attention(agent_id,updated_at) VALUES(?,?)", (SCOUT, CREATED))
+        self.conn.execute("INSERT INTO native_session_owners VALUES(?, 'session', 1, 'running')", (SCOUT,))
+        self.conn.execute("INSERT INTO agent_activity VALUES(?, 'session', 'registration')", (SCOUT,))
+        self.now = '2026-11-18T12:00:00.000000Z'
+        self.attention.clock = lambda: datetime.fromisoformat(self.now.replace('Z', '+00:00'))
+        database = NS(read=lambda **_: nullcontext(self.uow), transaction=lambda **_: nullcontext(self.uow),
+                      write_if_needed=lambda body, **_: body(self.uow))
+        self.runtime.database = database
+        self.app.ensure_writes_open = lambda _: None
+        catalog = Path(qorqut_agentic.__file__).parent / 'resources/defaults/operations/runtime-instructions'
+        instructions = from_catalog(lambda name: (catalog / name).read_text())
+        view = NS(read_snapshot=nullcontext, runtime_instructions=lambda: instructions)
+        self.app.policy.agent_resolver = NS(require_agentic_view=lambda: view)
+        self.attention.reminder_eligible = Mock(return_value=True)
+        session = {'id': 'binding', 'conversation_id': 'session'}
+        self.native, self.sent, self.outcome = {}, [], 'submitted'
+        def admit(agent, source_key, text, **kwargs):
+            kwargs['on_checkpoint']()
+            self.sent.append(text)
+            self.native[source_key] = {'id': source_key, 'state': self.outcome,
+                'reason': 'not_typed:test' if self.outcome == 'failed' else None,
+                'evidence_json': '{}', 'settled_at': self.now, 'updated_at': self.now}
+            return {}
+        arbiter = NS(locks=lambda _: nullcontext(), admit_nudge=admit)
+        self.runtime.native_chat = NS(arbiter=arbiter, probe=NS(observe=lambda _: object()),
+                                      registry=NS(reconcile=lambda *_: NS(live=True, session=session)))
+        patch('qorqut.native_chat.store.live_session', return_value=session).start()
+        patch('qorqut.native_chat.store.waiting_inputs', return_value=[]).start()
+        patch('qorqut.native_chat.store.input_by_key', side_effect=lambda _conn, _agent, key: self.native.get(key)).start()
+        delivery = AttentionRuntime(self.runtime)
+        delivery._now = lambda: self.now
+        return delivery
+
+    def board_rows(self):
+        return [dict(row) for row in self.conn.execute("SELECT * FROM attention_reminders WHERE agent_id=? "
+                                                       "AND kind IN ('board_normal','board_reassess') ORDER BY sequence", (SCOUT,))]
 
     # -- assignment lists the Task on the worker's Todo ----------------------------------------------------------
 
@@ -139,6 +196,39 @@ class DelegatedWorkBoardTests(unittest.TestCase):
         self.assertEqual(mode(SCOUT, task('done', [SCOUT])), 'empty')
         self.assertEqual(mode(COORDINATOR, task('open', [SCOUT])), 'normal')
 
+    def test_board_mode_only_counts_work_that_needs_attention_now(self):
+        self.attention.clock = lambda: datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+        def mode(row, blocker=None):
+            self.conn.execute('DELETE FROM attention_memberships')
+            self.conn.execute('DELETE FROM relationships')
+            self.conn.execute('DELETE FROM tasks')
+            self.tasks = {row['id']: row}
+            self.member(SCOUT, row['id'])
+            if blocker:
+                self.conn.execute("INSERT INTO relationships VALUES(NULL,'task',?,'task','blocker','blocked_by')", (row['id'],))
+                if blocker != 'missing':
+                    status, archived = blocker
+                    self.conn.execute("INSERT INTO tasks VALUES('blocker',NULL,?,?)", (status, archived))
+            return self.attention.board_mode(self.uow, SCOUT)
+        cases = (
+            (task('open', [SCOUT], snoozed_until='2026-11-18T13:00:00.000000Z'), None, 'empty'),
+            (task('working', [SCOUT], snoozed_until='2026-11-18T11:00:00.000000Z'), None, 'normal'),
+            (task('waiting', [SCOUT], snoozed_until='2026-11-18T13:00:00.000000Z'), None, 'empty'),
+            (task('waiting', [SCOUT], due='2026-11-19'), None, 'empty'),
+            (task('waiting', [SCOUT], due='2026-11-18'), None, 'reassess'),
+            (task('blocked', [SCOUT]), ('open', 0), 'empty'),
+            (task('waiting', [SCOUT]), ('working', 0), 'empty'),
+            (task('blocked', [SCOUT]), ('done', 0), 'reassess'),
+            (task('blocked', [SCOUT]), ('cancelled', 0), 'reassess'),
+            (task('blocked', [SCOUT]), ('open', 1), 'reassess'),
+            (task('blocked', [SCOUT]), 'missing', 'reassess'),
+            (task('needs_input', [SCOUT]), None, 'empty'),
+            (task('waiting', [SCOUT]), None, 'reassess'),
+        )
+        for row, blocker, expected in cases:
+            with self.subTest(task=row, blocker=blocker):
+                self.assertEqual(mode(row, blocker), expected)
+
     def test_reminder_candidates_list_only_the_workers_own_tasks(self):
         self.tasks = {'mine': task('open', [SCOUT], 'mine'), 'unnamed': task('working', (), 'unnamed'),
                       'theirs': task('open', [COORDINATOR], 'theirs'), 'held': task('blocked', [SCOUT], 'held')}
@@ -152,6 +242,141 @@ class DelegatedWorkBoardTests(unittest.TestCase):
         # Ordubashy is offered what he could hand over: his own and unnamed Tasks, not one a worker already holds.
         with patch.object(self.attention, 'team', return_value={'available': [], 'stalled': [], 'stalled_count': 0}):
             self.assertEqual(listed(COORDINATOR), ['theirs', 'unnamed'])
+
+    def test_board_reminder_names_counted_active_and_parked_tasks_with_a_total_limit(self):
+        self.attention.clock = lambda: datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+        rows = [task('open', [SCOUT], f'active-{index:02}', title=f'Active {index}') for index in range(9)]
+        rows += [task('waiting', [SCOUT], f'parked-{index:02}', title=f'Parked {index}') for index in range(3)]
+        rows += [task('open', [SCOUT], 'snoozed', title='Snoozed', snoozed_until='2026-11-19T12:00:00.000000Z'),
+                 task('waiting', [SCOUT], 'future', title='Future', due='2026-11-19')]
+        self.tasks = {row['id']: row for row in rows}
+        for row in rows:
+            self.member(SCOUT, row['id'])
+        delivery = AttentionRuntime.__new__(AttentionRuntime)
+        delivery.runtime, delivery.attention = self.runtime, self.attention
+        snapshot = delivery._snapshot(self.uow, SCOUT, {}, None)
+        catalog = Path(qorqut_agentic.__file__).parent / 'resources/defaults/operations/runtime-instructions'
+        text = prompt.render('board_normal', snapshot, instructions=from_catalog(lambda name: (catalog / name).read_text()))
+        for index in range(9):
+            self.assertIn(f'"title":"Active {index}"', text)
+        self.assertIn('Parked with nothing set to bring it back (set a snooze, a due time or a dependency, or resume it):', text)
+        self.assertIn('"title":"Parked 0"', text)
+        self.assertIn('"id":"parked-00"', text)
+        self.assertIn('and 2 more', text)
+        for title in ('Parked 1', 'Parked 2', 'Snoozed', 'Future'):
+            self.assertNotIn(f'"title":"{title}"', text)
+
+    def test_coordinator_board_reminder_keeps_other_workers_tasks_out_of_both_lists(self):
+        self.tasks = {'own': task('open', [COORDINATOR], 'own'), 'mine': task('waiting', [COORDINATOR], 'mine'),
+                      'theirs': task('open', [SCOUT], 'theirs'), 'their-parked': task('blocked', [SCOUT], 'their-parked')}
+        for identity in self.tasks:
+            self.member(COORDINATOR, identity)
+        delivery = AttentionRuntime.__new__(AttentionRuntime)
+        delivery.runtime, delivery.attention = self.runtime, self.attention
+        with patch.object(self.attention, 'team', return_value={'available': [], 'stalled': [], 'stalled_count': 0}):
+            snapshot = delivery._snapshot(self.uow, COORDINATOR, {}, None)
+        self.assertEqual([item['id'] for item in snapshot['candidates']], ['own'])
+        self.assertEqual([item['id'] for item in snapshot['parked']], ['mine'])
+        self.assertEqual({item['ref']['id'] for item in self.attention.counted_tasks(self.uow, COORDINATOR)},
+                         {'own', 'mine', 'theirs', 'their-parked'})
+
+    def test_board_reminders_only_rearm_when_the_counted_set_changes(self):
+        self.tasks = {'first': task('open', [SCOUT], 'first', title='First')}
+        self.member(SCOUT, 'first')
+        delivery = self.reminder_runtime()
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.board_rows()[-1]['due_at'], '2026-11-18T12:03:00.000000Z')
+        self.now = '2026-11-18T12:03:00.000000Z'
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertEqual(len(self.sent), 1)       # the checkpoint accepts the key stored before sending
+        self.assertIsNotNone(self.attention.state(self.uow, SCOUT)['board_reminded_key'])
+        self.now = '2026-12-01T12:00:00.000000Z'
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertFalse(any(row['state'] == 'pending' for row in self.board_rows()))
+        self.tasks['added'] = task('open', [SCOUT], 'added', title='Added')
+        self.member(SCOUT, 'added')
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.board_rows()[-1]['due_at'], '2026-12-01T12:03:00.000000Z')
+        self.now = '2026-12-01T12:03:00.000000Z'
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertEqual(len(self.sent), 2)
+        self.tasks['snoozed'] = task('open', [SCOUT], 'snoozed', snoozed_until='2026-12-01T13:00:00.000000Z')
+        self.tasks['due'] = task('waiting', [SCOUT], 'due', due='2026-12-02')
+        self.member(SCOUT, 'snoozed')
+        self.member(SCOUT, 'due')
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertFalse(any(row['state'] == 'pending' for row in self.board_rows()))
+        self.now = '2026-12-01T13:00:00.000000Z'
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.board_rows()[-1]['due_at'], '2026-12-01T13:03:00.000000Z')
+        self.now = '2026-12-01T13:03:00.000000Z'
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertEqual(len(self.sent), 3)
+        self.now = '2026-12-02T00:00:00.000000Z'
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.board_rows()[-1]['due_at'], '2026-12-02T00:03:00.000000Z')
+        self.now = '2026-12-02T00:03:00.000000Z'
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertEqual(len(self.sent), 4)
+
+    def test_a_later_change_is_not_recorded_as_part_of_the_rendered_reminder(self):
+        self.tasks = {'first': task('open', [SCOUT], 'first', title='First')}
+        self.member(SCOUT, 'first')
+        delivery = self.reminder_runtime()
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.now = '2026-11-18T12:03:00.000000Z'
+        snapshot = delivery._snapshot
+        def add_after_snapshot(*args):
+            result = snapshot(*args)
+            self.tasks['later'] = task('open', [SCOUT], 'later', title='Later')
+            self.member(SCOUT, 'later')
+            delivery._snapshot = snapshot
+            return result
+        delivery._snapshot = add_after_snapshot
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn('"title":"Later"', self.sent[0])
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.board_rows()[-1]['due_at'], '2026-11-18T12:06:00.000000Z')
+        self.assertEqual(self.board_rows()[-1]['state'], 'pending')
+
+    def test_failed_board_delivery_clears_the_key_but_uncertain_delivery_keeps_it(self):
+        self.tasks = {'first': task('open', [SCOUT], 'first')}
+        self.member(SCOUT, 'first')
+        delivery = self.reminder_runtime()
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.now = '2026-11-18T12:03:00.000000Z'
+        self.outcome = 'failed'
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertIsNone(self.attention.state(self.uow, SCOUT)['board_reminded_key'])
+        self.assertEqual(self.board_rows()[-1]['state'], 'pending')
+        self.native.clear()
+        self.outcome = 'uncertain'
+        delivery.send_due({'agent_id': SCOUT})
+        key = self.attention.state(self.uow, SCOUT)['board_reminded_key']
+        self.assertIsNotNone(key)
+        self.assertEqual(self.board_rows()[-1]['state'], 'uncertain')
+        self.now = '2026-12-18T12:03:00.000000Z'
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.attention.state(self.uow, SCOUT)['board_reminded_key'], key)
+        self.assertFalse(any(row['state'] == 'pending' for row in self.board_rows()))
+
+    def test_an_empty_rendered_board_is_not_sent_and_keeps_the_previous_key(self):
+        self.tasks = {'first': task('open', [SCOUT], 'first')}
+        self.member(SCOUT, 'first')
+        delivery = self.reminder_runtime()
+        self.conn.execute("UPDATE agent_attention SET board_reminded_key='previous' WHERE agent_id=?", (SCOUT,))
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.now = '2026-11-18T12:03:00.000000Z'
+        snapshot = delivery._snapshot
+        def empty_before_snapshot(*args):
+            self.tasks.clear()
+            return snapshot(*args)
+        delivery._snapshot = empty_before_snapshot
+        delivery.send_due({'agent_id': SCOUT})
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.attention.state(self.uow, SCOUT)['board_reminded_key'], 'previous')
+        self.assertFalse(any(row['state'] in ('pending', 'claimed') for row in self.board_rows()))
 
     # -- results and blockers on delegated work reach Ordubashy --------------------------------------------------
 

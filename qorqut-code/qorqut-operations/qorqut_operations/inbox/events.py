@@ -252,6 +252,8 @@ class EventFinalizer:
                 group['actor'] = actor or group['actor']
                 if event_type not in group['types']: group['types'].append(event_type)
                 group['direct'].update(direct)
+                if table == 'signoffs' and capture['source_type'] == 'signoff_notes' and capture['after_json']:
+                    group.setdefault('note_ids', []).append(edge['id'])
         now = utc_now()
         for (project, table, identity, _capture_id), change in grouped.items():
             record, actor = change['record'], change['actor']
@@ -293,6 +295,8 @@ class EventFinalizer:
                     # The owner's comment that came with a read-and-acknowledge response (None for a blank one), recorded
                     # when the event is created so clearing the event can require that it was read.
                     visibility['response_note_id'] = note
+            if change.get('note_ids'):
+                visibility['note_ids'] = change['note_ids']
             # The decision already communicates a combined closing message; one
             # existing response event remains sufficient for consumers.
             event_types = change['types']

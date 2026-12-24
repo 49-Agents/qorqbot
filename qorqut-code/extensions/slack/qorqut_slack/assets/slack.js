@@ -1,11 +1,15 @@
 (()=>{
+// The conversation's name (# for channels); '' when it has none.
+function slKnownRecipient(f) {
+  const id = f && f.get('conversation_id'), name = f && f.get('conversation_name');
+  if (typeof id !== 'string' || typeof name !== 'string' || !name.trim() || name.trim() === id) return '';
+  return id.startsWith('C') ? '#' + name.trim().replace(/^#/, '') : name.trim();
+}
 function sgSlack(preview) {
   const f = sgFrozenFields(preview, 'slack_account');
   if (!f || !sgNonblank(f.get('conversation_id')) || !sgNonblank(f.get('text'))) return sgUnavailable('Slack message');
-  const id = f.get('conversation_id'), name = f.get('conversation_name'), workspace = f.get('workspace'), thread = f.get('thread_ts');
-  const named = typeof name === 'string' && name.trim() && name.trim() !== id;
-  const recipient = named ? (id.startsWith('C') ? '#' + name.trim().replace(/^#/, '') : name.trim())
-    : id.startsWith('D') ? 'Unnamed Slack direct message' : 'Unnamed Slack conversation';
+  const id = f.get('conversation_id'), workspace = f.get('workspace'), thread = f.get('thread_ts');
+  const recipient = slKnownRecipient(f) || (id.startsWith('D') ? 'Unnamed Slack direct message' : 'Unnamed Slack conversation');
   return { ok: true, hiddenResources: ['slack_account','jobs'], html: `<section class="sg-content sg-slack" aria-label="Proposed Slack message">`
     + sgField('To', `<strong class="sg-recipient-name">${esc(recipient)}</strong>`)
     + (sgNonblank(workspace) ? sgField('In', `<span class="sg-val-text">${esc(workspace.trim())}</span>`) : '')
@@ -15,6 +19,7 @@ function sgSlack(preview) {
 registerSignoffRenderer('slack_send', {
   message: true,
   preview: sgSlack,
+  recipient: preview => slKnownRecipient(sgFrozenFields(preview, 'slack_account')),
   values(s) {
     const text=sgFrozenFields(s.preview,'slack_account')?.get('text');
     return typeof text==='string'?{text}:null;

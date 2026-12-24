@@ -94,6 +94,7 @@ async function ntFetch() {
   }
   const changed = ntLoadedScope !== key || JSON.stringify(ntNotes) !== JSON.stringify(r);
   ntNotes = r; ntLoadedScope = key;
+  if (project === '/root' && changed && typeof focusJournal !== 'undefined') focusJournal.remember(r);
   return changed;
 }
 const ntById = id => ntNotes.find(n => n.id === id);
@@ -653,7 +654,7 @@ function ntCtxMenu(x, y, id) {
   ctxMenu(x, y, [
     { label: "Rename", icon: ICO_PENCIL, onClick: () => ntRenameFlow(n) },
     { label: n.pinned ? "Unpin" : "Pin", icon: n.pinned ? NT_ICO_PINOFF : ICO_PIN, onClick: () => ntTogglePin(n) },
-    { label: "Add to Context", icon: ICO_UPLOAD, onClick: () => ntDoUpload(n.id) },
+    ...(ntMount && ntMount.root.closest && ntMount.root.closest(".agfocus-notes") ? [] : [{ label: "Add to Context", icon: ICO_UPLOAD, onClick: () => ntDoUpload(n.id) }]),
     ...(ntProjectScope() && typeof recordMoveOpen === 'function' ? [{ label: "Move to project…", icon: RECORD_MOVE_ICON,
       onClick: () => recordMoveOpen({kind: 'note', record: {id: n.id, title: n.title}, sourceSlug: ntScope(), sourceProjectId: ntProjectId(ntScope()),
         onMoved: async () => { await ntFetch(); if (ntSel === n.id) ntSetSel(null); ntRender(); }}) }] : []),

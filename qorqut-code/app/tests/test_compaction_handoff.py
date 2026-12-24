@@ -6,7 +6,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 from uuid import uuid4
 
-from qorqut_operations.contracts import PolicyDecision, plain
+from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDecision, plain
 
 from qorqut.composition.delegation import HOST_REVIEW_EXCEPTIONS
 from qorqut.composition.policy import resolve_operation_policy
@@ -94,6 +94,169 @@ class HandoffCase(Fixture):
 
 class CompactionHandoffTests(HandoffCase):
     # -- filing -----------------------------------------------------------------------------------------------------
+
+    def test_unchanged_entries_after_whitespace_normalization_write_nothing_and_still_open(self):
+        self.say('Pay the creators today.', 10)
+        message = {'id': 'm1', 'status': 'partly', 'note': 'Half paid.', 'task_id': self.pay, 'next_step': 'Pay the rest'}
+        task = {'task_id': self.car, 'note': 'Call the shop.', 'next_step': 'Ask the shop'}
+        self.filed([message], tasks=[task])
+        before_pay, before_car = self.seen(self.pay), self.seen(self.car, self.project)
+        self.open()
+        again = {**message, 'note': ' Half   paid.\n', 'next_step': 'Pay\n the rest'}
+        again_task = {**task, 'note': 'Call  the shop.', 'next_step': ' Ask   the shop '}
+        result = self.filed([again], tasks=[again_task])
+        self.assertEqual(result['tasks'], [{'task_id': self.pay, 'set': 'nothing: unchanged since your last handoff'},
+                                           {'task_id': self.car, 'set': 'nothing: unchanged since your last handoff'}])
+        self.assertEqual((self.seen(self.pay), self.seen(self.car, self.project)), (before_pay, before_car))
+        filing = next(row['filing_json'] for row in self.rows() if row['opened_at'] is None)
+        self.assertEqual((filing['messages'][0]['note'], filing['messages'][0]['next_step']), (again['note'], again['next_step']))
+        self.assertEqual((filing['tasks'][0]['note'], filing['tasks'][0]['next_step']), (again_task['note'], again_task['next_step']))
+        self.assertIn('PARTLY:  Half   paid.', self.opening()['text'])
+
+    def test_unchanged_entries_allow_absent_steps_but_stopped_and_also_open_still_write(self):
+        self.say('Pay the creators today.', 10)
+        message = {'id': 'm1', 'status': 'remaining', 'note': 'Not started.', 'task_id': self.pay, 'next_step': 'Pay'}
+        task = {'task_id': self.car, 'note': 'Waiting.', 'next_step': 'Ask the shop'}
+        self.filed([message], tasks=[task])
+        before_pay, before_car = self.seen(self.pay), self.seen(self.car, self.project)
+        self.open()
+        other = self.task(self.lead, 'Another task')['id']
+        result = self.filed([{**message, 'note': '  unCHanged since last time', 'next_step': ''}],
+                            tasks=[{'task_id': self.car, 'note': 'Unchanged'}],
+                            stopped={**STOPPED, 'task_id': other, 'also_open': [{'task_id': other, 'pending': 'Check it'}]})
+        self.assertEqual(result['tasks'], [{'task_id': self.pay, 'set': 'nothing: unchanged since your last handoff'},
+                                           {'task_id': self.car, 'set': 'nothing: unchanged since your last handoff'},
+                                           {'task_id': other, 'set': 'note'}])
+        self.assertEqual((self.seen(self.pay), self.seen(self.car, self.project)), (before_pay, before_car))
+        notes = self.seen(other)[1]
+        self.assertEqual(len(notes), 1)
+        self.assertIn('conversation stopped here', notes[0])
+        self.assertIn('started and not finished: Check it', notes[0])
+
+    def test_unchanged_word_and_status_rules_are_applied_per_entry(self):
+        self.say('First request.', 10)
+        self.say('Second request.', 20)
+        self.say('Third request.', 30)
+        second = self.task(self.lead, 'Second task')['id']
+        third = self.task(self.lead, 'Third task')['id']
+        entries = [{'id': f'm{number}', 'status': 'remaining', 'note': 'Waiting.', 'task_id': task, 'next_step': 'Ask'}
+                   for number, task in enumerate((self.pay, second, third), 1)]
+        self.filed(entries)
+        self.open()
+        result = self.filed([{**entries[0], 'note': ' Waiting. '},
+                             {**entries[1], 'status': 'partly', 'note': 'Unchanged'},
+                             {**entries[2], 'note': 'Unchangedness is different.'}])
+        self.assertEqual([item['set'] for item in result['tasks']],
+                         ['nothing: unchanged since your last handoff', 'note and next step', 'note and next step'])
+        self.assertEqual([len(self.seen(task)[1]) for task in (self.pay, second, third)], [1, 2, 2])
+
+    def test_unchanged_entries_still_validate_and_changed_entries_write(self):
+        self.say('First request.', 10)
+        self.say('Second request.', 20)
+        self.say('Third request.', 30)
+        second = self.task(self.lead, 'Second task')['id']
+        third = self.task(self.lead, 'Third task')['id']
+        entries = [{'id': f'm{number}', 'status': 'remaining', 'note': 'Waiting.', 'task_id': task, 'next_step': 'Ask'}
+                   for number, task in enumerate((self.pay, second, third), 1)]
+        self.filed(entries)
+        self.open()
+        invalid = [{**entries[0], 'task_id': 'missing', 'note': 'Unchanged'}, *entries[1:]]
+        self.refused(self.file(invalid), 'Task missing: no Task has this id')
+        self.assertEqual([len(self.seen(task)[1]) for task in (self.pay, second, third)], [1, 1, 1])
+        result = self.filed([{**entries[0], 'note': 'New information.'}, {**entries[1], 'next_step': 'Call'}, entries[2]])
+        self.assertEqual([item['set'] for item in result['tasks']],
+                         ['note and next step', 'note and next step', 'nothing: unchanged since your last handoff'])
+        self.assertEqual([len(self.seen(task)[1]) for task in (self.pay, second, third)], [2, 2, 1])
+        self.assertEqual(self.seen(second)[0], 'Call')
+
+    def test_unchanged_entries_mixed_with_changes_write_only_the_changed_note(self):
+        self.say('First request.', 10)
+        self.say('Second request.', 20)
+        first = {'id': 'm1', 'status': 'partly', 'note': 'First is waiting.', 'task_id': self.pay, 'next_step': 'Ask'}
+        second = {'id': 'm2', 'status': 'partly', 'note': 'Second is waiting.', 'task_id': self.pay, 'next_step': 'Ask'}
+        other = {'task_id': self.car, 'note': 'The shop is waiting.'}
+        self.filed([first, second], tasks=[other])
+        self.open()
+        arguments = {'scope': 'global', 'messages': [{**first, 'note': 'Unchanged'}, {**second, 'note': 'Second is ready.'}],
+                     'tasks': [{**other, 'note': 'Unchanged'}], 'stopped': STOPPED, 'workers': ''}
+        with self.db.read() as uow:
+            plan = self.tool.prepare(self.ctx(self.lead), arguments, InvocationOptions(), uow)
+        markers = [(change.resource.resource_id, change.operation_name) for change in plan.changes
+                   if change.action == 'policy_effect']
+        self.assertEqual(markers, [(self.pay, 'tasks_update')])
+        result = plain(self.ok(self.app.invoke(self.ctx(self.lead), NAME, arguments, {'idempotency_key': str(uuid4())})))
+        self.assertEqual(result['tasks'][-1], {'task_id': self.car, 'set': 'nothing: unchanged since your last handoff'})
+        latest = self.seen(self.pay)[1][-1]
+        self.assertIn('Second is ready.', latest)
+        self.assertNotIn('Unchanged', latest)
+        self.assertEqual(len(self.seen(self.car, self.project)[1]), 1)
+
+    def test_unchanged_entry_keeps_the_original_validation_when_the_filtered_write_is_denied(self):
+        self.say('First request.', 10)
+        self.say('Second request.', 20)
+        first = {'id': 'm1', 'status': 'partly', 'note': 'First is waiting.', 'task_id': self.pay, 'next_step': 'Ask'}
+        second = {'id': 'm2', 'status': 'partly', 'note': 'Second is waiting.', 'task_id': self.pay}
+        self.filed([first, second])
+        before = self.seen(self.pay)
+        self.open()
+        prepare = self.tasks.prepare
+
+        def refuse_comment(operation, *args, **kwargs):
+            if operation == 'tasks_comment':
+                raise DomainError('validation_error', 'Filtered note was refused')
+            return prepare(operation, *args, **kwargs)
+
+        with mock.patch.object(self.tasks, 'prepare', side_effect=refuse_comment):
+            refusal = self.file([{**first, 'note': 'Unchanged'}, {**second, 'note': 'Second is ready.'}])
+        self.refused(refusal, f'Task {self.pay}: Filtered note was refused')
+        self.assertEqual(self.seen(self.pay), before)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_unchanged_entries_compare_the_resolved_task_ids(self):
+        self.say('First request.', 10)
+        message_task = self.task(self.lead, 'Message task', id='case-alpha')['id']
+        other_task = self.task(self.lead, 'Other task', id='case-beta')['id']
+        message = {'id': 'm1', 'status': 'remaining', 'note': 'Waiting.', 'task_id': message_task, 'next_step': 'Ask'}
+        task = {'task_id': other_task, 'note': 'Waiting too.', 'next_step': 'Check'}
+        self.filed([message], tasks=[task])
+        before = (self.seen(message_task), self.seen(other_task))
+        self.open()
+        result = self.filed([{**message, 'task_id': message_task.upper()}],
+                            tasks=[{**task, 'task_id': other_task.upper()}])
+        self.assertEqual(result['tasks'], [{'task_id': message_task, 'set': 'nothing: unchanged since your last handoff'},
+                                           {'task_id': other_task, 'set': 'nothing: unchanged since your last handoff'}])
+        self.assertEqual((self.seen(message_task), self.seen(other_task)), before)
+        filing = next(row['filing_json'] for row in self.rows() if row['opened_at'] is None)
+        self.assertEqual((filing['messages'][0]['task']['id'], filing['tasks'][0]['task']['id']), (message_task, other_task))
+
+    def test_handoff_note_writes_the_thread_and_hook_without_any_inbox_event(self):
+        self.say('Pay the creators today.', 10)
+        with self.db.read() as uow:
+            before = uow.connection.execute('SELECT count(*) FROM inbox_events').fetchone()[0]
+        with mock.patch.object(self.tasks, 'on_change', wraps=self.tasks.on_change) as changed:
+            result = self.file([{'id': 'm1', 'status': 'partly', 'note': 'Half paid.', 'task_id': self.pay,
+                                 'next_step': 'Pay the rest'}], who=self.worker)
+            self.ok(result)
+            changed.assert_called_once()
+        with self.db.read() as uow:
+            self.assertEqual(uow.connection.execute('SELECT count(*) FROM inbox_events').fetchone()[0], before)
+            self.assertEqual(uow.connection.execute('SELECT following,reason FROM thread_follows WHERE item_id=? AND principal_id=?',
+                                                    (self.pay, self.worker)).fetchone()[:], (1, 'commenter'))
+            kinds = [row[0] for row in uow.connection.execute('SELECT kind FROM thread_messages WHERE item_id=?', (self.pay,))]
+            self.assertIn('system', kinds)
+            self.assertIn('comment', kinds)
+        self.assertEqual(self.seen(self.pay)[0], 'Pay the rest')
+        self.ok(self.invoke(self.worker, 'tasks_comment', {'task_id': self.pay, 'text': 'An ordinary note.'}))
+        with self.db.read() as uow:
+            self.assertEqual(uow.connection.execute('SELECT count(*) FROM inbox_events').fetchone()[0], before + 1)
+
+    def test_handoff_instruction_wording_names_the_quiet_turn_and_unchanged_entries(self):
+        with self.db.transaction() as uow:
+            _, request = self.tool.ask(self.ctx(self.lead), uow)
+        self.assertIn('After it answers that the handoff is filed, stop without writing anything more: what you write in this '
+                      'turn is not shown to the owner.', request)
+        self.assertIn('An entry whose Task has not changed since your last handoff writes nothing on the Task: start its note '
+                      'with "Unchanged" and move on.', self.registry.get(NAME).description)
 
     def test_filing_writes_each_note_and_next_step_onto_its_task_and_keeps_the_handoff(self):
         self.say('Pay the creators today.', 10)

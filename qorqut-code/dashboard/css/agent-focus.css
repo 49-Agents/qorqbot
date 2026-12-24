@@ -182,6 +182,11 @@
 .agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip::after{display:none}
 .agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip[data-attention="true"]::after{display:block}
 .agfocus-surface-chip[data-attention="true"]{border-color:var(--fg)}
+/* Yellow dot at the top right of the Calendar launcher while a timed event starts within 30 minutes (set by attention-queue.js).
+   A disabled launcher dims its icon and label, not the dot. */
+.agent-workspace-app .agfocus .attention-queue .agfocus-surface-chip[data-calendar-soon="true"]::after{display:block;content:"";position:absolute;top:3px;right:3px;left:auto;width:7px;height:7px;border-radius:50%;background:#FFD60A;box-shadow:0 0 0 1px #1a1a1a;pointer-events:none}
+.agfocus-surfaces .agfocus-surface-chip[aria-disabled="true"][data-calendar-soon="true"]{opacity:1}
+.agfocus-surfaces .agfocus-surface-chip[aria-disabled="true"][data-calendar-soon="true"] > *{opacity:.45}
 
 .focus-signoff-queue{display:flex;flex-wrap:wrap;gap:5px;margin:0 0 14px;min-width:0}
 .focus-signoff-queue[hidden]{display:none}
@@ -190,10 +195,14 @@
 /* Retry and recovery buttons keep one line at their own width; squeezed by a long row they wrapped letter by letter and stretched it. */
 .agfocus .focus-signoff-queue > button:not(.focus-signoff-chip){flex:none;align-self:center;white-space:nowrap}
 .focus-signoff-chip .attention-signoff{width:18px;height:18px;border:0;border-radius:0}
-.focus-filings-count{position:absolute;right:3px;bottom:2px;font-size:10px;line-height:1;font-variant-numeric:tabular-nums}
 .focus-signoff-chip svg{width:18px;height:18px}
 .focus-signoff-chip{position:relative}
-.focus-calendar-chip[data-calendar-state="past"]{opacity:.7}
+.focus-signoff-chip[data-unconfirmed="true"]{opacity:.45;pointer-events:none}
+.focus-signoff-notsaved{position:absolute;left:50%;bottom:2px;transform:translateX(-50%);font-size:9px;line-height:1;white-space:nowrap;color:var(--danger);pointer-events:none}
+.focus-queue-notsaved{flex:none;font-size:11px;color:var(--danger);white-space:nowrap}
+.focus-group-count,.focus-filings-count{position:absolute;top:2px;right:2px;min-width:14px;height:14px;padding:0 3px;box-sizing:border-box;border-radius:7px;font:600 9.5px/14px Inter,system-ui,sans-serif;text-align:center;font-variant-numeric:tabular-nums;color:var(--fg-2);background:rgba(255,255,255,.08);pointer-events:none}
+.focus-group-chip[data-unread="true"] .focus-group-count,.focus-filings-chip[data-unread="true"] .focus-filings-count{background:#fff;color:#111;box-shadow:0 0 0 1px #777}
+.focus-signoff-chip.focus-group-chip[data-unread="true"]::after,.focus-signoff-chip.focus-filings-chip[data-unread="true"]::after{display:none}
 .focus-signoff-chip[data-unread="true"]::after{content:"";position:absolute;top:3px;right:3px;width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px #777;pointer-events:none}
 
 /* One row: fixed launchers, a quiet divider that shows only while the queue does, then the scrolling attention queue. */
@@ -340,3 +349,39 @@
 .agfocus-surface-body:has(> .agfocus-expansion-content > .calendar-recovery){border:0;border-radius:0;background:transparent}
 .agfocus-expansion-content:has(> .calendar-focus-content),.agfocus-expansion-content:has(> .calendar-recovery){padding:0}
 .agfocus-expansion-content > .calendar-recovery{padding:0}
+
+/* The queue list sits straight on the Focus board under the chips: no Close bar or title, no frame, no fill, no inset.
+   Clicking its chip again or Escape closes it. */
+.agfocus-surface:has(.agfocus-expansion-content > .focus-queue-list) > .agfocus-surface-bar{display:none}
+.agfocus-surface-body:has(> .agfocus-expansion-content > .focus-queue-list){border:0;border-radius:0;background:transparent}
+.agfocus-expansion-content:has(> .focus-queue-list){padding:0}
+
+/* The list behind a queue chip: one row per pending Signoff of the kind, oldest first. Rules sit under `.agfocus .focus-queue-list`
+   to outrank app.css's bordered-pill look for every Focus button (`.agfocus button:not(.btn)`). */
+.focus-queue-list{display:flex;flex-direction:column;gap:6px}
+.agfocus .focus-queue-list .focus-queue-row{position:relative;display:flex;align-items:center;gap:10px;width:100%;height:42px;min-height:42px;min-width:0;box-sizing:border-box;padding:0 12px;margin:0;background:var(--wash);border:1px solid var(--line);border-radius:var(--r);color:var(--fg);font:400 13px/1.4 var(--sans);text-align:left;cursor:pointer;transform:none}
+.agfocus .focus-queue-list .focus-queue-row:hover{background:var(--hover);border-color:var(--line-2);color:var(--fg);transform:none}
+.agfocus .focus-queue-list .focus-queue-row:active{transform:none}
+.agfocus .focus-queue-list .focus-queue-row:focus-visible{outline:2px solid var(--fg-2);outline-offset:2px}
+.agfocus .focus-queue-list .focus-queue-row[data-blocking="true"]{border-color:transparent;background:rgba(118,18,30,.38)}
+.agfocus .focus-queue-list .focus-queue-row[data-blocking="true"]:hover{border-color:transparent;background:rgba(118,18,30,.55)}
+.focus-queue-row .attention-signoff{flex:none;display:grid;place-items:center;width:18px;height:18px;border:0;border-radius:0;color:var(--fg-2)}
+.focus-queue-row .attention-signoff svg{width:15px;height:15px}
+.focus-queue-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.focus-queue-meta{flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fg-2);font-size:12px}
+/* A message or email row: on hover or keyboard focus the name and age fade out and an Approve button fades in at the right. */
+.focus-queue-meta,.focus-queue-dot{transition:opacity .18s ease}
+.focus-queue-item{position:relative;min-width:0}
+.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{position:absolute;top:50%;right:8px;transform:translateY(-50%);height:28px;padding:0 14px;margin:0;border:1px solid var(--line-2);border-radius:var(--r);background:var(--fg);color:var(--bg);font:500 12px/1 var(--sans);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .18s ease}
+.focus-queue-item:hover .focus-queue-meta,.focus-queue-item:focus-within .focus-queue-meta,.focus-queue-item:hover .focus-queue-dot,.focus-queue-item:focus-within .focus-queue-dot{opacity:0}
+.agfocus .focus-queue-list .focus-queue-item:hover .focus-queue-approve,.agfocus .focus-queue-list .focus-queue-item:focus-within .focus-queue-approve,.agfocus .focus-queue-list .focus-queue-item[data-busy="true"] .focus-queue-approve{opacity:1;pointer-events:auto}
+.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve:disabled{opacity:.6;cursor:default}
+@media (hover:none){.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{opacity:1;pointer-events:auto}.focus-queue-item[data-approvable] .focus-queue-meta,.focus-queue-item[data-approvable] .focus-queue-dot{opacity:0}}
+@media (prefers-reduced-motion:reduce){.focus-queue-meta,.focus-queue-dot,.agfocus .focus-queue-list .focus-queue-item .focus-queue-approve{transition:none}}
+.focus-queue-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#fff;box-shadow:0 0 0 1px #777}
+/* The notes area holds the Journal's pages (js/focus-journal.js), laid out like the Journal in the agent pane. */
+.agfocus-notes > .agfocus-journal{flex:1;min-width:0;min-height:0;display:flex;overflow:hidden;background:var(--bg)}
+.agfocus-notes > .agfocus-journal > .tbody.nt{flex:1;min-width:0;min-height:0;padding:0}
+
+/* Notes in the Focus area: no "Add to Context" button (page header; the page menu item is skipped in notes.js) */
+.agfocus-notes #ntuploadwrap { display: none; }

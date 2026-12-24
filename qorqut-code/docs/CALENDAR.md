@@ -98,8 +98,7 @@ operations ([shared reminders](REMINDERS.md)). `google_meet: true` creates a Mee
 conference creation can briefly remain pending, so reread for its link. Fastmail
 events can use a supplied meeting link in `location`.
 
-Invitations, changes, cancellations and RSVPs are delivered by the provider.
-Do not send a second email invitation. Reading a pending invitation does not
+Whether guests hear of an invitation, change or cancellation depends on the calendar connection: the write result's `invitations.sent` says if this connection sent it. Send no second invitation when it is true; when it is false the guest is only saved on the event. RSVPs are sent by the provider. Reading a pending invitation does not
 accept it. The role asks the owner before a new acceptance or independent commitment,
 but acts directly on the owner's explicit requests. Already accepted provider updates
 appear on the next read; no new scheduler or automatic invitation watcher exists.

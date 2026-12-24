@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from qorqut_operations.contracts import DomainError
 
@@ -317,7 +317,7 @@ class NativeCompactionTests(HandoffCase):
     def test_nothing_is_asked_below_the_limit_without_a_reading_or_while_it_is_off(self):
         self.say('Pay the creators today.', 10)
         self.step()                                        # the client has reported nothing yet
-        self.fill(299_999)
+        self.fill(249_999)
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
         self.fill(300_000)
@@ -339,7 +339,7 @@ class NativeCompactionTests(HandoffCase):
     def test_a_codex_session_is_asked_at_the_limit_and_not_below_it_in_each_mode_as_claude_codes(self):
         self.say('Pay the creators today.', 10)
         self.session.kind = 'codex'
-        self.fill(299_999, 828_400)                        # Codex's reported window with the raised setting: the limit stays 300,000
+        self.fill(249_999, 828_400)                        # Codex's reported window with the raised setting: the limit stays 300,000
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
         self.fill(300_000, 828_400)
@@ -355,6 +355,69 @@ class NativeCompactionTests(HandoffCase):
                 request, = host.sent
                 self.assertTrue(request.startswith('<qorqut-handoff-request>\nYour context is nearly full.'))
                 self.assertEqual(self.rows_of(agent_id)[0]['request_json']['limit'], 300_000)
+
+    def test_wrap_thresholds_send_the_exact_notice_without_a_flow(self):
+        self.assertEqual([compaction.wrap_limit(window) for window in (None, 1_000_000, 200_000, 100_000)],
+                         [250_000, 250_000, 90_000, None])
+        notice = ('Your conversation is getting full. Qorqut will soon ask you for a handoff and continue your work in a fresh '
+                  'conversation. Until then:\n'
+                  '- If the owner is waiting for an answer from you and it takes only a few more calls, finish it and answer now.\n'
+                  '- Start no new long piece of work. As you go, put what you found and decided on the Task that holds it.\n'
+                  '- Do not tell the owner about this notice or about the coming handoff.\n'
+                  'This notice needs no reply.')
+        self.fill(89_999, 200_000)
+        self.step()
+        self.assertEqual((self.session.sent, self.rows()), ([], []))
+        self.fill(90_000, 200_000)
+        self.step()
+        self.assertEqual(self.session.sent, [f'<qorqut-handoff-notice>\n{notice}\n</qorqut-handoff-notice>'])
+        self.assertEqual((self.rows(), self.controller._flows), ([], {}))
+
+    def test_wrap_is_once_per_conversation_with_a_fixed_uuid(self):
+        self.fill(250_000)
+        self.step()
+        expected = str(uuid5(NAMESPACE_URL, f'qorqut-compaction-wrap:{OLD}'))
+        self.assertEqual(list(self.session.ledger), [expected])
+        self.step()
+        self.step(controller=self.make())              # the host drops the fixed uuid after a controller restart
+        self.assertEqual(len(self.session.sent), 1)
+        replacement = self.join(self.lead, NEW)
+        self.fill(250_000, session=replacement)
+        self.step()
+        self.assertEqual(list(replacement.ledger), [str(uuid5(NAMESPACE_URL, f'qorqut-compaction-wrap:{NEW}'))])
+        other = self.join(self.worker, WORKER_OLD)
+        self.fill(250_000, session=other)
+        self.step()
+        self.assertEqual(list(other.ledger), [str(uuid5(NAMESPACE_URL, f'qorqut-compaction-wrap:{WORKER_OLD}'))])
+
+    def test_wrap_retries_send_failures_and_respects_the_mode_and_small_windows(self):
+        self.fill(250_000)
+        with mock.patch.object(self.session, 'send', side_effect=RuntimeError('not ready')) as send:
+            self.step(controller=self.make(mode='off'))
+            send.assert_not_called()
+            self.step()
+            send.assert_called_once()
+        self.session.refuse = True
+        self.step()
+        self.assertEqual(self.session.sent, [])
+        self.session.refuse = False
+        self.step()
+        self.assertEqual(len(self.session.sent), 1)
+        small = self.join(self.worker, WORKER_OLD)
+        self.fill(54_999, 100_000, session=small)
+        self.step()
+        self.assertEqual(small.sent, [])
+
+    def test_wrap_then_limit_sends_the_request_even_if_a_notice_was_sent(self):
+        self.fill(250_000)
+        self.step()
+        self.assertEqual(len(self.session.sent), 1)
+        self.assertTrue(self.session.sent[0].startswith('<qorqut-handoff-notice>'))
+        self.fill(300_000)
+        self.step()
+        self.assertEqual(len(self.session.sent), 2)
+        self.assertTrue(self.session.sent[1].startswith('<qorqut-handoff-request>'))
+        self.assertEqual(len(self.rows()), 1)
 
     def test_a_codex_conversation_is_replaced_with_the_last_messages_of_its_rollout(self):
         self.say('Pay the creators today.', 10)
@@ -501,6 +564,27 @@ class NativeCompactionTests(HandoffCase):
         self.assertEqual((self.managed.listed, self.managed.handled), (3, 4))
 
     # -- filed --------------------------------------------------------------------------------------------------------
+
+    def test_a_filing_with_parts_opens_the_next_conversation_through_the_controller(self):
+        self.say('Pay the creators and fix the car.', 10)
+        self.fill()
+        self.step()
+        self.filed([{'id': 'm1', 'status': 'on_tasks', 'note': 'Both started.', 'parts': [
+            {'task_id': self.pay, 'part': 'Pay the creators', 'next_step': 'Pay Sanzida'},
+            {'task_id': self.car, 'part': 'Fix the car'}]}])
+        self.session.end_turn()
+        self.step(1.0)
+        text, = self.opener.texts
+        self.assertIn('Pay the creators and fix the car.\n    ON TASKS: Both started.\n'
+                      f'      - Pay the creators Read: Task "Pay creators" ({self.pay}). Next step: Pay Sanzida\n'
+                      f'      - Fix the car Read: Task "Fix the car" ({self.car}).', text)
+        self.assertNotIn('NO STATUS', text)
+        self.step(1.0)
+        row, = self.rows()
+        self.assertEqual(row['opened_json'], {'unanswered': [], 'closed': OLD, 'session': NEW})
+        with self.db.read() as uow:
+            self.assertEqual(self.tool.continued(uow, self.lead, NEW), {'conversation_id': OLD, 'at': row['opened_at']})
+        self.assertEqual(self.form(), [])
 
     def test_once_filed_and_the_turn_has_ended_the_conversation_is_closed_and_a_fresh_one_gets_the_opening(self):
         self.say('Pay the creators today.', 10)
@@ -837,6 +921,61 @@ class NativeCompactionTests(HandoffCase):
             result = projector.feed(NS(kind='json', value={'type': 'event_msg', 'payload': {'type': 'user_message', 'message': text}},
                                        offset=offset, length=10, end=offset + 10))
             self.assertEqual((result.entries, result.hidden), ((), True))
+
+    def test_hidden_handoff_turn_for_claude_until_a_visible_owner_message(self):
+        projector = projection.Projector('claude', OLD)
+
+        def feed(kind, text, offset, final=False):
+            value = {'type': kind, 'sessionId': OLD, 'uuid': str(offset), 'message': {
+                'content': [{'type': 'text', 'text': text}], 'stop_reason': 'end_turn' if final else None}}
+            return projector.feed(NS(kind='json', value=value, offset=offset, length=10, end=offset + 10))
+
+        feed('user', 'Please do this.', 0)
+        before = feed('assistant', 'Doing it.', 10, final=True)
+        self.assertEqual((before.entry.text, before.completion.preview), ('Doing it.', 'Doing it.'))
+        request = '<qorqut-handoff-request>File now.</qorqut-handoff-request>'
+        self.assertEqual(feed('user', request, 20).entries, ())
+        projector = projection.Projector('claude', OLD, projection.ProjectorState.load(projector.state.dump()))
+        for kind, text, final in (('assistant', 'Filing.', False),
+                                  ('user', '<qorqut-handoff-notice>Internal.</qorqut-handoff-notice>', False),
+                                  ('assistant', 'Filed.', True), ('assistant', 'Still hidden.', True)):
+            result = feed(kind, text, 30, final=final)
+            self.assertEqual((result.entries, result.completion), ((), None))
+        self.assertEqual(feed('user', 'Are you there?', 40).entry.text, 'Are you there?')
+        after = feed('assistant', 'Yes.', 50, final=True)
+        self.assertEqual((after.entry.text, after.completion.preview), ('Yes.', 'Yes.'))
+
+    def test_hidden_handoff_turn_for_codex_including_the_turn_end_fallback(self):
+        projector = projection.Projector('codex', OLD)
+
+        def feed(value, offset):
+            return projector.feed(NS(kind='json', value=value, offset=offset, length=10, end=offset + 10))
+
+        def user(text):
+            return {'type': 'event_msg', 'payload': {'type': 'user_message', 'message': text}}
+
+        def assistant(text, channel='final'):
+            return {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'channel': channel,
+                    'content': [{'type': 'output_text', 'text': text}]}}
+
+        def end(text):
+            return {'type': 'event_msg', 'payload': {'type': 'task_complete', 'last_agent_message': text}}
+
+        feed({'type': 'session_meta', 'payload': {'id': OLD}}, 0)
+        feed(user('Please do this.'), 10)
+        before = feed(assistant('Doing it.'), 20)
+        self.assertEqual((before.entry.text, before.completion.preview), ('Doing it.', 'Doing it.'))
+        feed(end('Doing it.'), 30)
+        feed(user('<qorqut-handoff-request>File now.</qorqut-handoff-request>'), 40)
+        projector = projection.Projector('codex', OLD, projection.ProjectorState.load(projector.state.dump()))
+        for offset, value in ((50, assistant('Filing.', 'commentary')),
+                              (60, user('<qorqut-handoff-notice>Internal.</qorqut-handoff-notice>')),
+                              (70, assistant('Filed.')), (80, end('Filed.'))):
+            result = feed(value, offset)
+            self.assertEqual((result.entries, result.completion), ((), None))
+        self.assertEqual(feed(user('Are you there?'), 90).entry.text, 'Are you there?')
+        after = feed(end('Yes.'), 100)
+        self.assertEqual((after.entry.text, after.completion.preview), ('Yes.', 'Yes.'))
 
     def test_the_tail_keeps_the_newest_messages_within_its_bounds_and_is_empty_without_a_transcript(self):
         records = [{'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': f'step {number} ' + 'z' * 900}]}}

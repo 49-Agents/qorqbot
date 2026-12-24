@@ -147,11 +147,13 @@ class CalendarProvider:
     ``name`` is the ``provider`` value of a connection in the private calendar configuration; ``adapter`` is a class built
     as ``adapter(connection_id, config, transport=None)`` that is a context manager with the host's calendar provider
     methods (``qorqut.calendar.providers.Provider`` is its base). It grants nothing: access still requires the Global
-    calendar capability and the host's calendar authority."""
+    calendar capability and the host's calendar authority. ``sends_invitations`` says whether the provider itself tells
+    an event's guests about a new, changed or cancelled event."""
 
     name: str
     adapter: Callable
     connections: Callable | None = None
+    sends_invitations: bool = False
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not SOURCE_KEY.fullmatch(self.name):
@@ -466,6 +468,11 @@ class Extension:
         """Exact operation -> managed-text callback (agentic_view); composed only when that tool is available."""
         return {}
 
+    # The tables the ``signoff_outcomes`` callbacks read, as a collection of table names, so the Signoff detail's tag can follow
+    # those tables alone. ``None`` (the default) says nothing: while an extension with that hook has not said, the tag follows
+    # every write.
+    signoff_outcome_tables = None
+
     def signoff_outcomes(self):
         """Exact operation -> local read model callback (row, uow, detail); no provider calls."""
         return {}
@@ -481,6 +488,10 @@ class Extension:
     def owner_notifications(self):
         """Optional durable owner reminder transport; None leaves the reminder pending and visible."""
         return None
+
+    # The tables ``reply_notifications`` reads, as a collection of table names, so the owner's reply tags can follow those tables
+    # alone. ``None`` (the default) says nothing: while an extension with that hook has not said, the tags follow every write.
+    reply_notification_tables = None
 
     def reply_notifications(self, uow):
         """Owner-only reply cards, including their already-authorized body, from this extension's own source."""
@@ -584,6 +595,8 @@ class ExtensionSet:
         object.__setattr__(self, "mail_arrival_sources", tuple(arrival_sources))
         object.__setattr__(self, "package_validators", MappingProxyType(validators))
         object.__setattr__(self, "calendar_providers", MappingProxyType({name: item.adapter for name, item in calendars.items()}))
+        object.__setattr__(self, "calendar_sends_invitations", MappingProxyType(
+            {name: item.sends_invitations for name, item in calendars.items()}))
         object.__setattr__(self, "calendar_connections", MappingProxyType(
             {name: item.connections for name, item in calendars.items() if item.connections is not None}))
         object.__setattr__(self, "native_connections", MappingProxyType(connections))

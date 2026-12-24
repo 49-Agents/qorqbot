@@ -227,6 +227,7 @@ gives agents nothing of that extension, and the extension shows as `needs_attent
 - `read_for` is one line that names the kind of work and, in backticks, the tools the skill covers (`whatsapp_*` covers
   every tool with that start). Qorqbot already holds this line to 160 characters for every skill.
 - Every tool of the extension is covered by one skill. Qorqbot refuses a covered tool until the agent has read the skill.
+- Tool descriptions name only skills managed by Qorqbot; an agent's own installed skills can still be enforced by the gate without appearing in a description.
 
 **Instructions**
 

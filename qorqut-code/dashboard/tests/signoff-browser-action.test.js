@@ -59,12 +59,13 @@ browserTest('the chip opens the browser action panel: heading, live view, note a
     await page.goto(fixture);
     await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
     await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
-    const chipEl = page.locator('[data-signoff-key="browser"]');
+    const chipEl = page.locator('[data-signoff-group="browser"]');
     await chipEl.waitFor();
-    assert.equal(await chipEl.getAttribute('aria-label'), 'Browser action Sign in to Mercury');
+    assert.equal(await chipEl.getAttribute('aria-label'), 'Browser actions · 3');
+    assert.equal(await chipEl.locator('.focus-group-count').textContent(), '3');
     assert.equal(await chipEl.locator('.attention-signoff').getAttribute('data-signoff-kind'), 'browser');
     assert.equal(await chipEl.locator('svg').count(), 1);
-    await chipEl.click();
+    await chipEl.click();await page.locator('.focus-queue-row[data-queue-id="browser"]').click();
     await page.waitForSelector('.sg-row[data-id="browser"] .sg-actions [data-answer]:not([disabled])');
     const panel = await page.evaluate(() => {
       const row = document.querySelector('.sg-row[data-id="browser"]'), live = row.querySelector('.sg-browser-tab .aglive');
@@ -157,7 +158,7 @@ browserTest('the card\'s live view offers full screen: the tab moves to a window
     await page.goto(fixture);
     await page.addScriptTag({path: path.join(__dirname, '../js/attention-queue.js')});
     await page.evaluate(() => { const host = document.createElement('div'); host.className = 'focus-signoff-queue'; document.querySelector('.agfocus').prepend(host); attentionQueue.mountSignoffs(host); });
-    await page.locator('[data-signoff-key="browser"]').click();
+    await page.locator('[data-signoff-group="browser"]').click();await page.locator('.focus-queue-row[data-queue-id="browser"]').click();
     await page.waitForSelector('.sg-row[data-id="browser"] .sg-actions [data-answer]:not([disabled])');
     assert.equal(await page.evaluate(() => typeof liveMounts[0].expand), 'function', 'the live view is given the full-screen callback');
     // Pressing the button: the picked tab goes full screen, the card's own view is closed, the card says so.

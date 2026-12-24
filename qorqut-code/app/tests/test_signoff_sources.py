@@ -311,14 +311,15 @@ class SignoffSourceTests(unittest.TestCase):
         result = self.app.invoke(ctx, 'signoffs_input_create', {'scope': 'global', 'request_key': 'worker',
             'form': self.form, 'source': self.source}, {'idempotency_key': new_id()})
         self.assertEqual(result.status, 'ok', result.error)
+        # Work that waits on the owner's answer is not ready for the worker's attention: the board stays
+        # quiet whatever the snooze says, until the answer comes.
         with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'reassess')
-        # Parked work snoozed to a later time asks for no reassessment; once the time has passed it does again.
-        for until, mode in (('2999-01-01T00:00:00.000000Z', 'empty'), ('2000-01-01T00:00:00.000000Z', 'reassess')):
+            self.assertEqual(board.board_mode(uow, worker), 'empty')
+        for until in ('2999-01-01T00:00:00.000000Z', '2000-01-01T00:00:00.000000Z'):
             with self.db.transaction() as uow:
                 uow.connection.execute("UPDATE tasks SET snoozed_until=? WHERE project_id IS NULL AND id='work'", (until,))
             with self.db.read() as uow:
-                self.assertEqual(board.board_mode(uow, worker), mode)
+                self.assertEqual(board.board_mode(uow, worker), 'empty')
         self.answer(result.data['signoff'])
         with self.db.read() as uow:
             self.assertEqual(board.board_mode(uow, worker), 'normal')

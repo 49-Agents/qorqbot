@@ -362,6 +362,7 @@ async function paintAbout(pane) {
   host.querySelector('[data-account-signout]')?.addEventListener('click', async event => {
     event.target.disabled = true;
     try { await accountGate.send('logout', {}); } catch (_) { /* Repainted below either way. */ }
+    if (typeof attentionQueue !== 'undefined') attentionQueue.forgetSignoffs?.();
     paintAbout(pane);
     accountGate.enforce();
   });

@@ -398,7 +398,7 @@ function agviewboxSurfacesMount(p, host) {
     if (p.surface && await agpadSurfaceClose(p) === false) return;
     if (p.focusWorkspace?.isOpen?.()) await p.focusWorkspace.close();
     if (strip.dead || p.surface || p.focusWorkspace?.isOpen?.()) return;
-    if (typeof focusText !== 'undefined') focusText.focus(p);
+    (typeof focusJournal !== 'undefined' ? focusJournal : typeof focusText !== 'undefined' ? focusText : null)?.focus(p);
   };
   host.onclick = event => {
     const button = event.target.closest('button');

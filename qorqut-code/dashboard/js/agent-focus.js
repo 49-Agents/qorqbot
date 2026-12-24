@@ -3,7 +3,8 @@
 const AGFOCUS_POLL_MS = 60000;
 function agfocusPath(p) { return `/me/agents/${encodeURIComponent(p.agentId)}/focus`; }
 function agfocusText(el, value) { if (el && el.textContent !== value) el.textContent = value; }
-const agfocusTextHost=()=>typeof focusText!=='undefined'?focusText:null;
+// The notes area is the Journal's pages (js/focus-journal.js); without it, the older single text (js/focus-text.js).
+const agfocusTextHost=()=>typeof focusJournal!=='undefined'?focusJournal:typeof focusText!=='undefined'?focusText:null;
 
 function agfocusQueueMount(p,queue) {
   // An agent with Focus gets launchers and the attention queue in one row; other agents keep their views and queue.

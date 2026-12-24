@@ -3,8 +3,8 @@ const attentionQueue=(()=>{
   const visibleLimit=6;
   let items=[],loading=false,error='',timer,loadPromise=null,loadAgain=false,generation=0,saving=0,refreshAfterSave=false,writes=Promise.resolve();
   let queueRows=[];
-  // Calendar events join the strip an hour before they start and leave it two hours after they end, or when the owner discards
-  // them (saved on the server). The minute signoff refresh repaints, so a chip leaves within a minute of its retire time.
+  // Calendar events no longer have chips: the Calendar launcher wears a yellow dot in the 30 minutes before a timed event starts
+  // (repainted every minute). The rows still feed the pop-ups, which keep the one-hour lead, the two-hour tail and the owner's discards.
   let calendarRows=[],calendarCalendars=[],calendarError='',calendarLoaded=false,discardedKeys=new Set();
   const pendingDiscards=new Set();
   const mounts=new Set(),lists=new Set(),acknowledged=new Set(),signoffMounts=new Map();
@@ -12,6 +12,29 @@ const attentionQueue=(()=>{
   const pendingUnread=new Set();
   let queueOkAt=0;
   let signoffs=[],signoffsLoading=false,signoffsError='';
+  // The pending rows of the last good list read are kept in the browser's storage (only what the chips draw), and drawn again, dimmed and
+  // not clickable, when the page opens, until the first real read replaces them. Every storage access can fail and then changes nothing.
+  const rememberedKey='qorqbot-signoffs-remembered:'+(typeof location!=='undefined'?location.origin:'');
+  const rememberedFields=s=>({id:s.id,title:s.title,state:s.state,operation_name:s.operation_name,category:s.category,to_read:s.to_read,asks:s.asks,
+    request_key:s.request_key,input:s.input?.kind?{kind:s.input.kind}:undefined,platform:s.platform?.submission?.tool?{submission:{tool:s.platform.submission.tool}}:undefined,
+    proposal_revision:s.proposal_revision,payload_hash:s.payload_hash,status_revision:s.status_revision,review_project_id:s.review_project_id,created_at:s.created_at,
+    attention:s.attention?.blocking?{blocking:true}:undefined,proposer_display_name:s.proposer_display_name,initiated_by_display_name:s.initiated_by_display_name});
+  let rememberedText='';
+  function readRemembered(){
+    try{
+      const data=JSON.parse(localStorage.getItem(rememberedKey)||'null');
+      return Array.isArray(data?.rows)?data.rows.filter(row=>row && typeof row.id==='string' && row.state==='pending').slice(0,100):[];
+    }catch(_){return [];}
+  }
+  function writeRemembered(){
+    try{
+      const text=JSON.stringify({rows:signoffs.map(rememberedFields)});
+      if(text!==rememberedText){localStorage.setItem(rememberedKey,text);rememberedText=text;}
+    }catch(_){/* Nothing is kept this time. */}
+  }
+  signoffs=readRemembered();
+  // True while the strip still shows the remembered rows: the first list read that works (or a lost access) ends it.
+  let signoffsRemembered=signoffs.length>0;
   // Due reminders addressed to the owner. Opening or reading one never changes it; only an explicit dismiss/snooze/cancel does.
   let dueReminders=[],remindersError='',recoveryCount=0,recoveryError=false,recoveryGeneration=0;
   async function refreshReminderRecovery(){
@@ -22,6 +45,9 @@ const attentionQueue=(()=>{
   }
   let selected = null;
   const resolved = new Set();
+  // A decision leaves at once; if the server then refuses it the chip comes back where it was, marked "Not saved". `left` keeps what
+  // finishEntry took off the strip, `notSaved` the ids whose decision was refused.
+  const left = new Map(), notSaved = new Set();
   const entryKey = entry => `${entry.kind}:${entry.id}`;
   const occurrenceKey = entry => entry.kind === 'signoff'
     ? `${entryKey(entry)}:${entry.item.proposal_revision}:${entry.item.payload_hash}`
@@ -32,10 +58,19 @@ const attentionQueue=(()=>{
     ...[...signoffs.filter(s=>!toRead(s)),...signoffs.filter(toRead)]
       .map(item=>({kind:'signoff',id:item.id,item})),
   ];
-  const chipKey = chip => chip.dataset.reminderKey ? `reminder:${chip.dataset.reminderKey}` : `signoff:${chip.dataset.signoffKey}`;
+  const CHIP_SELECTOR = '[data-signoff-key],[data-reminder-group],[data-signoff-group]';
+  const chipKey = chip => chip.dataset.reminderGroup ? 'group:reminders' : chip.dataset.signoffGroup ? `group:${chip.dataset.signoffGroup}` : `signoff:${chip.dataset.signoffKey}`;
+  // A queue chip is current while its list, or an item opened from it, is open.
+  const chipCurrent = (chip,host) => {
+    if (selected?.host !== host) return false;
+    const group = chip.dataset.reminderGroup ? 'reminders' : chip.dataset.signoffGroup;
+    if (!group) return selected.key === chipKey(chip);
+    if (selected.kind === 'list') return selected.group === group;
+    return group === 'reminders' ? selected.entry.kind === 'reminder' : selected.entry.kind === 'signoff' && signoffKind(selected.entry.item) === group;
+  };
   function paintSelection() {
-    for (const host of signoffMounts.keys()) for (const chip of host.querySelectorAll?.('[data-signoff-key],[data-reminder-key]') || []) {
-      if (selected?.host === host && selected.key === chipKey(chip)) chip.setAttribute('aria-current','true');
+    for (const host of signoffMounts.keys()) for (const chip of host.querySelectorAll?.(CHIP_SELECTOR) || []) {
+      if (chipCurrent(chip,host)) chip.setAttribute('aria-current','true');
       else chip.removeAttribute('aria-current');
     }
   }
@@ -43,12 +78,23 @@ const attentionQueue=(()=>{
     if (selected !== session) return;
     selected = null; paintSelection();
   }
+  // The entry that opens after `order[index]` is decided: the next still-pending one that is not a queue kind, wrapping round. `without`
+  // leaves one entry (the one still open) out of the choice.
+  function stepTo(order,index,without) {
+    const pending = entries().filter(entry=>entryKey(entry)!==without && (entry.kind!=='signoff' || !groupKinds.includes(signoffKind(entry.item)))), candidates = [...order.slice(index+1),...order.slice(0,index)];
+    return candidates.map(key=>pending.find(entry=>entryKey(entry)===key)).find(Boolean) || pending[0];
+  }
   async function finishEntry(session) {
     if (session.resolved) return;
     session.resolved = true;
     const before = entries(), order = before.some(entry=>entryKey(entry)===session.key) ? before.map(entryKey) : session.order;
-    const index = order.indexOf(session.key);
+    const index = order.indexOf(session.key), kind = session.entry.kind === 'signoff' ? signoffKind(session.entry.item) : null;
     resolved.add(occurrenceKey(session.entry));
+    if (session.entry.kind === 'signoff') {
+      const at = signoffs.findIndex(item=>item.id===session.entry.id);
+      if (at >= 0) { left.set(session.entry.id,{item:signoffs[at],index:at}); if (left.size > 100) left.delete(left.keys().next().value); }
+      notSaved.delete(session.entry.id);
+    }
     dueReminders = dueReminders.filter(item=>!resolved.has(occurrenceKey({kind:'reminder',id:item.reminder_id,item})));
     signoffs = signoffs.filter(item=>!resolved.has(occurrenceKey({kind:'signoff',id:item.id,item})));
     paintSignoffs();
@@ -58,12 +104,35 @@ const attentionQueue=(()=>{
       await session.handle.close();
       if (!session.handle.isCurrent() && (!selected || selected === session)) {
         clearSelection(session);
-        const pending = entries(), candidates = [...order.slice(index+1),...order.slice(0,index)];
-        const next = candidates.map(key=>pending.find(entry=>entryKey(entry)===key)).find(Boolean) || pending[0];
+        // The next one of the same kind opens (oldest first, with its back button to the list); with none left, Focus and its notes show.
+        // Singles step among themselves.
+        if (session.entry.kind === 'reminder') {
+          const item = listItems('reminders')[0];
+          if (item) await selectEntry(listEntry('reminders',item),session.host,'reminders');
+        } else if (groupKinds.includes(kind)) {
+          const item = groupList(kind)[0];
+          if (item) await selectEntry(listEntry(kind,item),session.host,kind);
+        } else {
+        const next = stepTo(order,index);
         if (next) await selectEntry(next,session.host);
+        }
       }
     }
-    void refreshSignoffs(false,[session.entry.kind==='reminder'?'reminders':'signoffs']); void refresh();
+    // A reminder resolves with no Signoff change event behind it, so its sources are read again here, as they always were.
+    if (session.entry.kind === 'reminder') { void refreshSignoffs(false,['reminders']); void refresh(); }
+  }
+  // Once a card has painted and the browser is idle, the Signoff that would open next is read into the cache (js/signoffs.js sgPrefetch), so
+  // opening it paints at once. A queue kind reads the next one of its own kind.
+  const whenIdle = fn => typeof requestIdleCallback==='function' ? requestIdleCallback(fn) : setTimeout(fn,0);
+  function readAhead(session) {
+    if (session.readAhead || session.resolved || typeof sgPrefetch!=='function') return;
+    session.readAhead = true;
+    whenIdle(()=>{
+      if (selected!==session || session.resolved || session.entry.kind!=='signoff') return;
+      const kind = signoffKind(session.entry.item);
+      const next = groupKinds.includes(kind) ? (item=>item&&{kind:'signoff',id:item.id,item})(groupList(kind).find(s=>s.id!==session.entry.id)) : stepTo(session.order,session.order.indexOf(session.key),session.key);
+      if (next?.kind==='signoff') sgPrefetch('scope:global',next.id,next.item.review_project_id??null);
+    });
   }
   function selectedSignoff(session,item) {
     if (session.resolved || !item) return;
@@ -78,11 +147,125 @@ const attentionQueue=(()=>{
       paintSignoffs();
     }
   }
-  async function selectEntry(entry,host) {
+  // The list behind a queue chip: a Focus surface with one row per pending Signoff of the kind, oldest first, repainted by paintSignoffs.
+  const groupOne={browser:'Browser action',message:'Message',email:'Email',learning:'Learning',read:'To read',reminders:'Reminder'};
+  // Compact ages for the list rows: Just now, 5m ago, 3h ago, 2d ago.
+  const queueAge=s=>{const time=Date.parse(s.created_at);if(!Number.isFinite(time))return '';const m=Math.max(0,Math.floor((Date.now()-time)/60000));return m<1?'Just now':m<60?`${m}m ago`:m<1440?`${Math.floor(m/60)}h ago`:`${Math.floor(m/1440)}d ago`;};
+  // Message and email rows show who the Signoff is to. The recipient comes from one read of each Signoff (its preview), cached by revision, at most four reads at once.
+  const recipientKinds=['message','email'],recipients=new Map(),recipientBusy=new Set(),recipientKey=s=>`${s.id}:${s.proposal_revision}:${s.payload_hash}`;
+  const signoffBase=s=>{
+    if(s.review_project_id==null)return '/root/signoffs';
+    const slug=(typeof state!=='undefined'&&state?.projects||[]).find(b=>b.id===s.review_project_id||b.project_id===s.review_project_id)?.slug;
+    return slug?`/project/${encodeURIComponent(slug)}/signoffs`:null;
+  };
+  function fetchRecipients(ls){
+    if(!recipientKinds.includes(ls.group)||typeof sgReadSignoff!=='function'||typeof sgSignoffRecipient!=='function')return;
+    for(const s of groupList(ls.group)){
+      if(recipientBusy.size>=4)break;
+      const key=recipientKey(s);
+      if(recipients.has(key)||recipientBusy.has(key))continue;
+      const base=signoffBase(s);
+      if(base==null){recipients.set(key,'');continue;}
+      recipientBusy.add(key);
+      Promise.resolve().then(()=>sgReadSignoff(base,s.id)).then(read=>sgSignoffRecipient(read)||'',()=>'').then(text=>{
+        recipients.set(key,text);recipientBusy.delete(key);
+        if(selected?.kind==='list'&&recipientKinds.includes(selected.group))paintList(selected);
+      });
+    }
+  }
+  function queueRow(kind,s,name){
+    const title=name?.(s.id)||s.title||'Signoff',who=s.proposer_display_name||s.initiated_by_display_name||'',age=queueAge(s),unread=signoffUnread(s.id),blocking=signoffBlocking(s),unsaved=notSaved.has(s.id);
+    const to=recipientKinds.includes(kind)?recipients.get(recipientKey(s))||'':'';
+    const label=`${groupOne[kind]}${to?` to ${to}`:''}: ${title}${who?`, from ${who}`:''}${age?`, ${age}`:''}${blocking?', Blocking':''}${unread?', Unread':''}${unsaved?', Not saved':''}`;
+    const row=`<button type="button" class="focus-queue-row" data-queue-id="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${esc(label)}"${recipientKinds.includes(kind)?` title="${esc(title)}"`:''}>${signoffIcon(s)}<span class="focus-queue-title">${esc(to||title)}</span><span class="focus-queue-meta">${esc([who,age].filter(Boolean).join(' · '))}</span>${unsaved?'<span class="focus-queue-notsaved">Not saved</span>':''}${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
+    // A message or email waiting for approval shows an Approve button on hover, where the name and age were. A Signoff with unsaved edits does not.
+    if(!rowApprovable(kind,s)||unsaved)return row;
+    const busy=rowBusy.has(s.id);
+    return `<div class="focus-queue-item" data-approvable="true"${busy?' data-busy="true"':''}>${row}<button type="button" class="focus-queue-approve" data-approve-id="${esc(s.id)}" aria-label="${esc(`Approve: ${to||title}`)}"${busy?' disabled':''}>${busy?'Approving…':'Approve'}</button></div>`;
+  }
+  // Only messages and emails are approved from their row: their own card is a plain Approve or Reject of what will be sent.
+  const rowApprovable=(kind,s)=>recipientKinds.includes(kind)&&s.category!=='input_request'&&s.state==='pending';
+  const rowBusy=new Set();
+  // Approves exactly what the Signoff says now: a fresh read (following the owner's edits) supplies the revision and hash the server checks.
+  async function approveRow(group,id,ls){
+    const s=groupList(group).find(item=>item.id===id);
+    if(!s||rowBusy.has(id))return;
+    rowBusy.add(id);paintList(ls);
+    try{
+      const base=signoffBase(s);
+      if(base==null||typeof sgReadSignoff!=='function')throw new Error('Could not approve from the list.');
+      const read=await sgReadSignoff(base,id);
+      if(read.state!=='pending'||read.superseded_by_id)throw new Error('Already decided elsewhere.');
+      const data=coreData(await post(`${base}/${encodeURIComponent(read.id)}/approve`,{proposal_revision:read.proposal_revision,payload_hash:read.payload_hash,expected_status_revision:read.status_revision,feedback:null,idempotency_key:newRequestId()}));
+      if(!data.signoff||data.signoff.id!==read.id)throw new Error('The decision response could not be verified.');
+      if(typeof storeLocalChange==='function')storeLocalChange('signoffs',read.review_project_id??null);
+    }catch(error){toast(error.message||'Could not approve.');}
+    finally{rowBusy.delete(id);void refreshSignoffs(true);paintList(ls);}
+  }
+  // The reminders list is a sibling of the Signoff lists: the same surface, rows and repaint, fed by the due reminders (oldest due first).
+  const dueTime = r => Date.parse(r.due_at || r.at) || 0;
+  const listItems = group => group === 'reminders' ? [...dueReminders].sort((a,b)=>dueTime(a)-dueTime(b)) : groupList(group);
+  const listId = (group,item) => group === 'reminders' ? item.reminder_id : item.id;
+  const listEntry = (group,item) => group === 'reminders' ? {kind:'reminder',id:item.reminder_id,item} : {kind:'signoff',id:item.id,item};
+  function reminderRow(r) {
+    const age = r.due_at || r.at ? queueAge({created_at:r.due_at || r.at}) : '', unread = reminderUnread(r);
+    return `<button type="button" class="focus-queue-row" data-queue-id="${esc(r.reminder_id)}" data-unread="${unread}" aria-label="${esc(`Reminder: ${r.text}${age?`, due ${age}`:''}${unread?', Unread':''}`)}"><span class="attention-signoff" aria-hidden="true">${reminderIcon}</span><span class="focus-queue-title">${esc(r.text)}</span><span class="focus-queue-meta">${esc(age)}</span>${unread?'<span class="focus-queue-dot" aria-hidden="true"></span>':''}</button>`;
+  }
+  function paintList(ls) {
+    const session = ls.handle;
+    if (!session?.isCurrent?.()) return;
+    const list = listItems(ls.group);
+    if (!list.length) { void session.close(); return; }
+    session.setTitle(`${groupLabels[ls.group]} · ${list.length}`);
+    const html = `<div class="focus-queue-list">${list.map(s=>ls.group==='reminders'?reminderRow(s):queueRow(ls.group,s,signoffMounts.get(ls.host)?.name)).join('')}</div>`;
+    fetchRecipients(ls);
+    if (ls.html === html) return;
+    const focused = document.activeElement, id = ls.box.contains?.(focused) ? focused?.dataset?.queueId : null;
+    ls.box.innerHTML = html; ls.html = html;
+    if (id) [...(ls.box.querySelectorAll?.('[data-queue-id]') || [])].find(row=>row.dataset.queueId===id)?.focus({preventScroll:true});
+  }
+  async function openList(group,host) {
+    if (selected?.kind === 'list' && selected.group === group && selected.host === host && selected.handle?.isCurrent?.()) return;
+    if (!listItems(group).length) return;
+    const previous = selected, ls = {kind:'list',group,host,key:`list:${group}`,handle:null,box:null};
+    selected = ls; paintSelection();
+    const restore = () => { if (selected === ls) { selected = previous?.handle?.isCurrent?.()?previous:null; paintSelection(); } };
+    try {
+      const handle = await window.focusExpansion.open({title:`${groupLabels[group]} · ${listItems(group).length}`,mount(box,session) {
+        ls.box = box; ls.handle = session;
+        box.addEventListener('click',event=>{
+          const approve = event.target.closest?.('[data-approve-id]');
+          if (approve) { void approveRow(group,approve.dataset.approveId,ls); return; }
+          const row = event.target.closest?.('[data-queue-id]'), item = row && listItems(group).find(s=>listId(group,s)===row.dataset.queueId);
+          if (item) void selectEntry(listEntry(group,item),host,group);
+        });
+        // Right-click on a reminder row dismisses that reminder, as right-click on its bell did.
+        if (group === 'reminders') box.addEventListener('contextmenu',event=>{
+          const row = event.target.closest?.('[data-queue-id]'), reminder = row && dueReminders.find(r=>r.reminder_id===row.dataset.queueId);
+          if (!reminder) return;
+          event.preventDefault();
+          void remindersDismissDue(reminder).catch(error=>toast(error.message || 'Could not dismiss reminder.'));
+        });
+        // Right-click on a Signoff row clears its notification (the unread dot), or sets it again if it was already clear.
+        else box.addEventListener('contextmenu',event=>{
+          const row = event.target.closest?.('[data-queue-id]'), item = row && groupList(group).find(s=>s.id===row.dataset.queueId);
+          if (!item) return;
+          event.preventDefault();
+          toggleRead([item]);
+        });
+        session.onDispose(()=>clearSelection(ls));
+        paintList(ls);
+        if (typeof sgPrefetch==='function') whenIdle(()=>groupList(group).slice(0,3).forEach(s=>sgPrefetch('scope:global',s.id,s.review_project_id??null)));
+      }});
+      if (!handle) restore();
+    } catch (error) { restore(); toast(error.message); }
+  }
+  // fromList: the group whose list opened this Signoff; deciding returns to that list and a header button goes back to it.
+  async function selectEntry(entry,host,fromList) {
     if (selected?.host === host && selected.key === entryKey(entry) && selected.handle?.isCurrent?.()) return;
     const previous = selected, session = {entry,host,key:entryKey(entry),order:entries().map(entryKey),handle:null};
     selected = session; paintSelection();
-    const hooks = {onClose:()=>clearSelection(session),onResolved:()=>void finishEntry(session),onSelectedItem:item=>selectedSignoff(session,item)};
+    const hooks = {onClose:()=>clearSelection(session),onResolved:()=>void finishEntry(session),onSelectedItem:item=>{selectedSignoff(session,item);readAhead(session);}};
     session.opening = (async()=>{
       const item = entry.item, mount = signoffMounts.get(host);
       if (entry.kind === 'reminder') return remindersOpenDetail(item,{onClose:hooks.onClose,onChange:(next,op)=>{
@@ -93,16 +276,24 @@ const attentionQueue=(()=>{
         review_project_id:item.review_project_id??null,project_id:item.review_project_id??null,
         category:item.category,review_scope:item.review_scope,status_revision:item.status_revision},hooks);
       return sgFocusOpen(item.title || 'Signoff',{workspace:()=> 'scope:global',global:true,
-        category:item.category,item:()=>({id:session.entry.id,projectId:session.entry.item.review_project_id}),
+        category:item.category,item:()=>({id:session.entry.id,projectId:session.entry.item.review_project_id,statusRevision:session.entry.item.status_revision,row:session.entry.item}),
         waitingOnly:false,execution:true,onResolved:hooks.onResolved,onSelectedItem:hooks.onSelectedItem,
         ...(item.proposal_revision != null && item.payload_hash ? {expectedBinding:{signoff_id:item.id,
           proposal_revision:item.proposal_revision,payload_hash:item.payload_hash,actionable:item.actionable!==false}} : {})},
-        ()=>{hooks.onClose();void refreshSignoffs(false,['signoffs']);});
+        ()=>{hooks.onClose();});
     })();
     try {
       session.handle = await session.opening;
       if (!session.handle && selected === session) { selected = previous?.handle?.isCurrent?.()?previous:null; paintSelection(); }
-      else session.handle?.onDispose?.(hooks.onClose);
+      else {
+        session.handle?.onDispose?.(hooks.onClose);
+        if (fromList && session.handle?.addHeaderAction) {
+          const back = document.createElement('button');
+          back.type = 'button'; back.className = 'quiet focus-queue-back'; back.textContent = `← ${groupLabels[fromList]}`;
+          back.addEventListener('click',()=>void openList(fromList,host));
+          session.handle.addHeaderAction(back);
+        }
+      }
     } catch (error) {
       if (selected === session) { selected = previous?.handle?.isCurrent?.()?previous:null; paintSelection(); }
       toast(error.message);
@@ -161,12 +352,15 @@ const attentionQueue=(()=>{
   const timelineIcon=()=>typeof T_VIEW_ICON==='object' ? (T_VIEW_ICON.timeline || '').replace('<svg ','<svg width="15" height="15" ') : '';
   // A browser action wears the browser icon the Chat tab card uses.
   const browserIcon=()=>typeof CHAT_VIEW_ICONS==='object' ? (CHAT_VIEW_ICONS.browser || '').replace('<svg ','<svg width="15" height="15" ') : '';
+  // A Signoff's kind, in classification order: filing, browser, read, learning, question, request, rule, email, message, approval.
+  const restKind=s=>toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
+      || ['email.send','email.batch'].includes(s.platform?.submission?.tool) ? 'email'
+      : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message' : 'approval';
+  const signoffKind=s=>s.operation_name==='timeline_file' ? 'filing' : !toRead(s) && askKind(s)==='browser_action' ? 'browser' : restKind(s);
   const signoffIcon=s=>{
     if(s.operation_name==='timeline_file' && timelineIcon())return `<span class="attention-signoff" data-signoff-kind="filing" aria-hidden="true">${timelineIcon()}</span>`;
     if(!toRead(s) && askKind(s)==='browser_action' && browserIcon())return `<span class="attention-signoff" data-signoff-kind="browser" aria-hidden="true">${browserIcon()}</span>`;
-    const kind=toRead(s) ? 'read' : isDeltaProposal(s) ? 'learning' : asks(s) ? askKind(s) : s.operation_name==='experience_rule_check' ? 'rule' : (window.signoffMessageRenderer?.(s.operation_name)?.email || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || ''))
-      || ['email.send','email.batch'].includes(s.platform?.submission?.tool) ? 'email'
-      : (messageOperations.has(s.operation_name) || window.signoffMessageRenderer?.(s.operation_name)?.message) ? 'message' : 'approval';
+    const kind=restKind(s);
     // A question is the font's own bold "?"; every other kind is a drawn icon.
     const mark=kind==='question' ? '<text x="12" y="20" text-anchor="middle" font-family="Inter, system-ui, sans-serif" font-size="22" font-weight="600" fill="currentColor" stroke="none">?</text>' : `<path d="${signoffPaths[kind]}"/>`;
     return `<span class="attention-signoff" data-signoff-kind="${kind}" aria-hidden="true"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">${mark}</svg></span>`;
@@ -189,13 +383,40 @@ const attentionQueue=(()=>{
   const reminderKey=r=>`reminder:${r.reminder_id}:${r.occurrence_id}:${r.revision}`;
   const reminderUnread=r=>queueRows.some(item=>item.id===reminderKey(r) && unseen(item));
   function acceptQueue(data){queueRows=data.items || [];items=distinctDestinations(queueRows);discardedKeys=new Set(data.discarded || []);}
-  const calendarIcon=()=>typeof T_VIEW_ICON==='object' ? T_VIEW_ICON.calendar || '' : '';
   const calendarVisible=()=>{const now=Date.now();return calendarRows.filter(row=>row.appear<=now && !(row.retire<=now) && !discardedKeys.has(row.key) && !pendingDiscards.has(row.key));};
+  // The next timed event starting within 30 minutes (all-day events never; discards ignored): the Calendar launcher's yellow dot.
+  const CALENDAR_SOON_MS=30*60000;
+  const calendarSoon=now=>calendarRows.filter(row=>typeof row.event?.start==='string' && row.event.start.length!==10 && Date.parse(row.event.start)>now && Date.parse(row.event.start)-CALENDAR_SOON_MS<=now)
+    .sort((a,b)=>Date.parse(a.event.start)-Date.parse(b.event.start))[0];
+  // agent-viewbox.js rewrites the launcher's aria-label and title on every repaint, so the event rides on aria-description and data attributes it never touches.
+  function paintCalendarDot(host,now){
+    const launcher=host.closest?.('.agfocus-surfaces')?.querySelector?.('[data-focus-surface="calendar"]');
+    if(!launcher)return;
+    const row=calendarSoon(now);
+    if(!row){for(const name of ['data-calendar-soon','data-calendar-soon-label','aria-description'])if(launcher.hasAttribute(name))launcher.removeAttribute(name);return;}
+    const start=new Date(row.event.start),time=typeof calendarTime==='function'?calendarTime(start):start.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+    const text=`Event soon: ${row.event.title||'Untitled event'} at ${time}`;
+    launcher.setAttribute('data-calendar-soon','true');launcher.setAttribute('data-calendar-soon-label',text);launcher.setAttribute('aria-description',text);
+  }
   // The coordinator's timeline filings held for the owner's review: two or more collapse into one chip that opens them together.
   const isFiling=s=>s.operation_name==='timeline_file';
   // A pending Signoff that work is waiting on: its chip and its row carry a red frame.
   const signoffBlocking=s=>s?.state==='pending' && !!s.attention?.blocking;
-  const filingsChip=()=>{const list=signoffs.filter(isFiling);return `<button type="button" class="focus-signoff-chip focus-filings-chip" data-filings-group aria-label="Filings to review · ${list.length}" title="Filings to review (${list.length})">${signoffIcon(list[0])}<span class="focus-filings-count">${list.length}</span></button>`;};
+  // Five kinds collapse into one queue chip with a count; the oldest (created_at, else list order) opens first and stepping follows it.
+  const groupKinds=['browser','message','email','learning','read'];
+  const groupLabels={browser:'Browser actions',message:'Messages',email:'Emails',learning:'Learning',read:'To read',reminders:'Reminders'};
+  const groupList=kind=>{const at=s=>Date.parse(s.created_at);return signoffs.filter(s=>signoffKind(s)===kind).sort((a,b)=>at(a)-at(b)||0);};
+  const unconfirmed=()=>signoffsRemembered?' disabled data-unconfirmed="true"':'';
+  const groupChip=(kind,list)=>{
+    const unread=!signoffsRemembered && list.some(s=>signoffUnread(s.id)),blocking=list.some(signoffBlocking),unsaved=list.some(s=>notSaved.has(s.id)),label=groupLabels[kind];
+    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-signoff-group="${kind}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${label} · ${list.length}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${label} (${list.length})${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(list[0])}<span class="focus-group-count">${list.length}</span></button>`;
+  };
+  // Every due reminder is one bell chip with a count; its list opens on click.
+  const remindersChip=list=>{
+    const unread=list.some(reminderUnread);
+    return `<button type="button" class="focus-signoff-chip focus-group-chip" data-reminder-group="reminders" data-unread="${unread}" aria-label="Reminders · ${list.length}${unread?' · Unread':''}" title="Reminders (${list.length})">${reminderIcon}<span class="focus-group-count">${list.length}</span></button>`;
+  };
+  const filingsChip=()=>{const list=signoffs.filter(isFiling);return `<button type="button" class="focus-signoff-chip focus-filings-chip" data-filings-group data-unread="${!signoffsRemembered && list.some(s=>signoffUnread(s.id))}"${unconfirmed()} aria-label="Filings to review · ${list.length}" title="Filings to review (${list.length})">${signoffIcon(list[0])}<span class="focus-filings-count">${list.length}</span></button>`;};
   // Each filing has its own Approve and Reject with an optional note to the coordinator; Approve all calls the ordinary approve
   // route once per filing still waiting, in order. Each failure is reported against its own card.
   function filingsOpen(){
@@ -267,7 +488,7 @@ const attentionQueue=(()=>{
   }
   // Rows are updated in place: a chip keeps its element while its unread dot, label or title changes, so a repaint
   // landing between press and release (a reply refresh right after opening a thread) cannot turn the click into a miss.
-  const CHIP_KEYS=['data-reminder-key','data-calendar-key','data-signoff-key'];
+  const CHIP_KEYS=['data-reminder-group','data-signoff-key','data-signoff-group'];
   const chipIdentity=el=>{
     for(const name of CHIP_KEYS)if(el.hasAttribute(name))return name+'='+el.getAttribute(name);
     return el.tagName+'|'+el.className+'|'+[...el.attributes].map(a=>a.name).filter(n=>n.startsWith('data-')).sort().join(',');
@@ -294,27 +515,25 @@ const attentionQueue=(()=>{
   function paintSignoffs(){
     for(const [host,mount] of signoffMounts){
       if(!host.isConnected){signoffMounts.delete(host);continue;}
-      // Due reminders lead, oldest first; calendar events sit at the right end of the row, oldest first, each staying until two hours
-      // after its end or a discard.
-      const now=Date.now();
-      const bells=dueReminders.map(r=>{const unread=reminderUnread(r);return {at:Date.parse(r.due_at || r.at) || 0,html:`<button type="button" class="focus-signoff-chip focus-reminder-chip" data-reminder-key="${esc(r.reminder_id)}" data-reminder-state="due" data-unread="${unread}" aria-label="${esc('Reminder due: '+r.text)}${unread?' · Unread':''}" title="${esc(r.text)}">${reminderIcon}</button>`};});
-      const events=calendarVisible().map(row=>({at:row.appear,html:`<button type="button" class="focus-signoff-chip focus-calendar-chip" data-calendar-key="${esc(row.key)}" data-calendar-state="${row.appear+(row.event.start.length===10?0:3600000)<=now?'past':'upcoming'}" aria-label="${esc('Calendar: '+row.label)}" title="${esc(row.label+'\nRight-click to discard')}">${calendarIcon()}</button>`}));
-      const due=bells.sort((a,b)=>a.at-b.at).map(item=>item.html).join(''),agenda=events.sort((a,b)=>a.at-b.at).map(item=>item.html).join('');
+      // One bell chip for all due reminders leads the row; the Calendar launcher's dot is set here too.
+      paintCalendarDot(host,Date.now());
+      const due=dueReminders.length?remindersChip(dueReminders):'';
       const recovery=recoveryCount ? '<button type="button" class="quiet" data-reminder-recovery>Unconfirmed reminder changes</button>' : recoveryError ? '<button type="button" class="quiet" data-reminder-recovery-check>Retry reminder session</button>' : '';
       const grouped=signoffs.filter(isFiling).length>1;
-      const markup=due+recovery+(grouped?filingsChip():'')+[...signoffs.filter(s=>!toRead(s) && !(grouped && isFiling(s))),...signoffs.filter(toRead)].map(s=>{const title=mount.name?.(s.id)||s.title,unread=signoffUnread(s.id);const blocking=signoffBlocking(s);return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${blocking?' data-blocking="true"':''} aria-label="${toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review'} ${esc(title)}${blocking?' · Blocking':''}${unread?' · Unread':''}" title="${esc(title)}${blocking?' (blocking)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(s)}</button>`;}).join('')+agenda;
-      const html=markup+(signoffsError?'<button type="button" class="quiet" data-signoffs-retry>Retry signoffs</button>':'')+(remindersError?'<button type="button" class="quiet" data-reminders-retry>Retry reminders</button>':'')+(calendarError?'<button type="button" class="quiet" data-calendar-retry title="'+esc(calendarError)+'">Retry calendar</button>':'');
+      const markup=due+recovery+(grouped?filingsChip():'')+signoffs.filter(s=>!groupKinds.includes(signoffKind(s)) && !(grouped && isFiling(s))).map(s=>{const title=mount.name?.(s.id)||s.title,unread=!signoffsRemembered && signoffUnread(s.id),unsaved=notSaved.has(s.id);const blocking=signoffBlocking(s);return `<button type="button" class="focus-signoff-chip" data-signoff-key="${esc(s.id)}" data-unread="${unread}"${unconfirmed()}${blocking?' data-blocking="true"':''}${unsaved?' data-not-saved="true"':''} aria-label="${toRead(s)?'Read':askKind(s)==='question'?'Question':askKind(s)==='request'?'Request':askKind(s)==='browser_action'?'Browser action':'Review'} ${esc(title)}${blocking?' · Blocking':''}${unread?' · Unread':''}${unsaved?' · Not saved':''}" title="${esc(title)}${blocking?' (blocking)':''}${unsaved?' (not saved)':''}\nRight-click to mark ${unread?'read':'unread'}">${signoffIcon(s)}${unsaved?'<span class="focus-signoff-notsaved">Not saved</span>':''}</button>`;}).join('')+groupKinds.map(kind=>{const list=groupList(kind);return list.length?groupChip(kind,list):'';}).join('');
+      const html=markup+(signoffsError?'<button type="button" class="quiet" data-signoffs-retry>Retry signoffs</button>':'')+(remindersError?'<button type="button" class="quiet" data-reminders-retry>Retry reminders</button>':'');
       if(host._signoffHTML!==html){
-        const focused=document.activeElement, key=host.contains?.(focused) && focused?.matches?.('[data-signoff-key],[data-reminder-key]') ? chipKey(focused) : null;
+        const focused=document.activeElement, key=host.contains?.(focused) && focused?.matches?.(CHIP_SELECTOR) ? chipKey(focused) : null;
         patchChips(host,html);host._signoffHTML=html;
-        if(key)[...host.querySelectorAll('[data-signoff-key],[data-reminder-key]')].find(chip=>chipKey(chip)===key)?.focus({preventScroll:true});
+        if(key)[...host.querySelectorAll(CHIP_SELECTOR)].find(chip=>chipKey(chip)===key)?.focus({preventScroll:true});
       }
-      host.hidden=!markup && !signoffsError && !remindersError && !calendarError;
+      host.hidden=!markup && !signoffsError && !remindersError;
     }
     notifyCalendar();
     paintSelection();
+    if(selected?.kind==='list')paintList(selected);
     // The first Signoff after a first walkthrough gets the walkthrough's pointer once; onboarding decides whether it is due.
-    if(signoffs.length && typeof onboarding!=='undefined')onboarding.signoffHint();
+    if(!signoffsRemembered){if(signoffs.length && typeof onboarding!=='undefined')onboarding.signoffHint();}
   }
   async function loadSignoffs(){
     signoffsLoading=true;
@@ -329,7 +548,10 @@ const attentionQueue=(()=>{
         seen.add(cursor);
       }while(cursor);
       signoffs=[...new Map(rows.filter(s=>s.state==='pending' && !resolved.has(occurrenceKey({kind:'signoff',id:s.id,item:s}))).map(s=>[s.id,s])).values()];signoffsError='';sources.signoffs.okAt=Date.now();
-    }catch(e){signoffsError=e.message;if(accessLost(e)){signoffs=[];sources.signoffs.okAt=0;}}
+      signoffsRemembered=false;writeRemembered();
+      if(typeof sgPruneDetails==='function')sgPruneDetails(rows.filter(s=>s.state==='pending').map(s=>s.id));
+      for(const id of [...notSaved])if(!signoffs.some(s=>s.id===id))notSaved.delete(id);
+    }catch(e){signoffsError=e.message;if(accessLost(e)){signoffs=[];signoffsRemembered=false;sources.signoffs.okAt=0;}}
     finally{signoffsLoading=false;paintSignoffs();}
   }
   // A failed or denied reminder read keeps the last list; losing access hides reminders entirely.
@@ -379,26 +601,25 @@ const attentionQueue=(()=>{
   // Right-click on a Signoff chip toggles it read/unread. Read clears every new row about it (its own and replies on it);
   // unread forgets the current version's viewed marker so the server lists it as new again. Neither decides the Signoff.
   function signoffContextMenu(event){
-    const chip=event.target.closest('[data-signoff-key]');if(!chip || !event.currentTarget.contains(chip))return;
-    const s=signoffs.find(item=>item.id===chip.dataset.signoffKey);if(!s)return;
+    const chip=event.target.closest('[data-signoff-key],[data-signoff-group]');if(!chip || !event.currentTarget.contains(chip))return;
+    if(chip.dataset.unconfirmed)return;
+    const list=chip.dataset.signoffGroup ? groupList(chip.dataset.signoffGroup) : [signoffs.find(item=>item.id===chip.dataset.signoffKey)].filter(Boolean);
+    if(!list.length)return;
     event.preventDefault();
-    if(signoffUnread(s.id)){
-      if(pendingUnread.delete(s.id))paintSignoffs();
-      void acknowledge([`signoff:${s.id}:${s.proposal_revision}:${s.payload_hash}`,...signoffRows(s.id).flatMap(viewedIds)]);
+    toggleRead(list);
+  }
+  function toggleRead(list){
+    const keyOf=s=>`signoff:${s.id}:${s.proposal_revision}:${s.payload_hash}`;
+    // A queue chip with any unread Signoff marks the whole queue read; otherwise the whole queue unread.
+    if(list.some(s=>signoffUnread(s.id))){
+      if(list.map(s=>pendingUnread.delete(s.id)).includes(true))paintSignoffs();
+      void acknowledge(list.flatMap(s=>[keyOf(s),...signoffRows(s.id).flatMap(viewedIds)]));
       return;
     }
-    const key=`signoff:${s.id}:${s.proposal_revision}:${s.payload_hash}`;
-    acknowledged.delete(key);pendingUnread.add(s.id);paintSignoffs();
-    const settle=()=>pendingUnread.delete(s.id);
-    void persist({unviewed:[key]},settle,settle,'Could not mark unread');
-  }
-  function reminderContextMenu(event){
-    const calendar=event.target.closest('[data-calendar-key]');
-    if(calendar && event.currentTarget.contains(calendar)){event.preventDefault();void discardCalendar(calendar.dataset.calendarKey);return;}
-    const chip=event.target.closest('[data-reminder-key]'); if(!chip || !event.currentTarget.contains(chip)){signoffContextMenu(event);return;}
-    event.preventDefault();
-    const reminder=dueReminders.find(r=>r.reminder_id===chip.dataset.reminderKey);
-    if(reminder)void remindersDismissDue(reminder).catch(error=>toast(error.message || 'Could not dismiss reminder.'));
+    const keys=list.map(keyOf);
+    keys.forEach(key=>acknowledged.delete(key));list.forEach(s=>pendingUnread.add(s.id));paintSignoffs();
+    const settle=()=>list.forEach(s=>pendingUnread.delete(s.id));
+    void persist({unviewed:keys},settle,settle,'Could not mark unread');
   }
   // A strip event opens as a Signoff card; saving its status or "Got it" takes its chip off the strip.
   const openCalendarRow=(row,origin)=>Promise.resolve(calendarOpen(row.event,calendarCalendars,()=>{},row.event,origin,{card:true,onDone:()=>discardCalendar(row.key)}));
@@ -419,19 +640,23 @@ const attentionQueue=(()=>{
       }
     }catch(e){console.error(e);}
   }
+  // A repaint at least once a minute (on the minute) while a Focus strip is mounted, so the Calendar dot comes and goes on time.
+  let minuteTimer;
+  function armMinute(){clearTimeout(minuteTimer);minuteTimer=setTimeout(()=>{if(signoffMounts.size){paintSignoffs();armMinute();}},60050-Date.now()%60000);}
   function signoffClick(event){
     if(event.target.closest('[data-reminder-recovery-check]')){void refreshReminderRecovery();return;}
     if(event.target.closest('[data-reminder-recovery]')){void remindersOpenUnconfirmed();return;}
-    if(event.target.closest('[data-signoffs-retry],[data-reminders-retry],[data-calendar-retry]')){void refreshSignoffs();return;}
-    const calendarChip=event.target.closest('[data-calendar-key]');
-    if(calendarChip){
-      const row=calendarRows.find(item=>item.key===calendarChip.dataset.calendarKey);
-      // Provider writes made from the event dialog reach the strip through the calendar change listener.
-      if(row)void openCalendarRow(row,calendarChip).catch(e=>toast(e.message));
-      return;
-    }
+    if(event.target.closest('[data-signoffs-retry],[data-reminders-retry]')){void refreshSignoffs();return;}
+    const remembered=event.target.closest('[data-unconfirmed]');
+    if(remembered && remembered.dataset?.unconfirmed)return;
     if(event.target.closest('[data-filings-group]')){void filingsOpen().catch(e=>toast(e.message));return;}
-    const chip=event.target.closest('[data-reminder-key],[data-signoff-key]');
+    const queue=event.target.closest('[data-signoff-group],[data-reminder-group]');
+    // The list has no Close button: its chip toggles it.
+    if(queue){const group=queue.dataset.reminderGroup?'reminders':queue.dataset.signoffGroup;if(selected?.kind==='list' && selected.group===group && selected.host===event.currentTarget && selected.handle?.isCurrent?.()){void selected.handle.close();return;}
+      // A queue of one has nothing to choose from: its only item opens at once, with no list in between.
+      const only=listItems(group);if(only.length===1){void selectEntry(listEntry(group,only[0]),event.currentTarget);return;}
+      void openList(group,event.currentTarget);return;}
+    const chip=event.target.closest('[data-signoff-key]');
     const entry=chip && entries().find(item=>entryKey(item)===chipKey(chip));
     if(entry)void selectEntry(entry,event.currentTarget);
   }
@@ -496,6 +721,27 @@ const attentionQueue=(()=>{
     if(!key || pendingDiscards.has(key) || discardedKeys.has(key))return Promise.resolve();
     pendingDiscards.add(key);paintAll();
     return persist({discarded:[key]},()=>pendingDiscards.delete(key),()=>pendingDiscards.delete(key),'Could not discard calendar event');
+  }
+  // A decision that left at once was refused: its chip returns where it was and the server's next list confirms it. A decision that
+  // went through (or was decided elsewhere) drops what was kept for it.
+  function signoffNotSaved(id){
+    const kept=left.get(id);if(!kept)return false;
+    for(const key of [...resolved])if(key.startsWith(`signoff:${id}:`))resolved.delete(key);
+    if(!signoffs.some(s=>s.id===id))signoffs.splice(Math.min(kept.index,signoffs.length),0,kept.item);
+    notSaved.add(id);paintSignoffs();return true;
+  }
+  function signoffDecided(id){left.delete(id);if(notSaved.delete(id))paintSignoffs();}
+  // Sign-out: nothing read about this owner's Signoffs stays in the page.
+  function forgetSignoffs(){
+    left.clear();notSaved.clear();rememberedText='';
+    try{localStorage.removeItem(rememberedKey);}catch(_){/* Nothing was kept. */}
+    if(typeof sgForget==='function')sgForget();
+  }
+  // Opens a Signoff on the strip the way its chip does.
+  function openSignoff(id){
+    const entry=entries().find(item=>item.kind==='signoff' && item.id===id),host=[...signoffMounts.keys()].find(node=>node.isConnected);
+    if(!entry || !host)return false;
+    void selectEntry(entry,host);return true;
   }
   function signoffViewed(s,element){
     if(document.hidden)return;
@@ -565,10 +811,12 @@ const attentionQueue=(()=>{
   document.addEventListener('reply-notifications-changed',()=>{if(signoffMounts.size)paintSignoffs();if(mounts.size || signoffMounts.size)void refresh();});
   if(typeof onTabBack==='function')onTabBack(()=>{if(mounts.size || signoffMounts.size)void refresh();void refreshSignoffs();if(signoffMounts.size)void refreshReminderRecovery();});
   if(typeof onChange==='function')onChange(['signoffs'],null,()=>{void refreshSignoffs(false,['signoffs']);if(mounts.size || signoffMounts.size)void refresh();});
+  // Replies and other attention rows arrive as their own change kind; only the queue reads again, the chip sources do not.
+  if(typeof onChange==='function')onChange(['attention'],null,()=>{if(mounts.size || signoffMounts.size)void refresh();});
   // signoffIcon: Chat's Signoff rows (signoffs.js sgChatMount) wear the same icon as the chips here.
-  return {discardCalendar,signoffViewed,signoffIcon,reminderViewed,viewboxViewed,refresh,refreshSignoffs,paintSignoffs,
-    mountSignoffs(host,name,opener){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener});host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',reminderContextMenu);paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
-      return ()=>{if(typeof calendarChanges!=='undefined')calendarChanges.delete(calendarListener);if(selected?.host===host)clearSelection(selected);signoffMounts.delete(host);host.removeEventListener('click',signoffClick);host.removeEventListener('contextmenu',reminderContextMenu);delete host._signoffHTML;if(!signoffMounts.size){for(const source of Object.values(sources))clearTimeout(source.timer);if(!mounts.size)clearTimeout(timer);}};},
+  return {discardCalendar,signoffViewed,signoffNotSaved,signoffDecided,openSignoff,forgetSignoffs,signoffIcon,reminderViewed,viewboxViewed,refresh,refreshSignoffs,paintSignoffs,
+    mountSignoffs(host,name,opener){const calendarListener=()=>void refreshSignoffs(false,['calendar']);if(typeof calendarChanges!=='undefined')calendarChanges.add(calendarListener);signoffMounts.set(host,{name,opener,calendarListener});host.addEventListener('click',signoffClick);host.addEventListener('contextmenu',signoffContextMenu);armMinute();paintSignoffs();void refreshSignoffs(true);void refresh(true);void refreshReminderRecovery();
+      return ()=>{if(typeof calendarChanges!=='undefined')calendarChanges.delete(calendarListener);if(selected?.host===host)clearSelection(selected);signoffMounts.delete(host);host.removeEventListener('click',signoffClick);host.removeEventListener('contextmenu',signoffContextMenu);delete host._signoffHTML;if(!signoffMounts.size){clearTimeout(minuteTimer);for(const source of Object.values(sources))clearTimeout(source.timer);if(!mounts.size)clearTimeout(timer);}};},
     mount(host){mounts.add(host);host.addEventListener('click',clicks);host.addEventListener('contextmenu',dismiss);paint(host);void refresh(true);
     return ()=>{mounts.delete(host);host.removeEventListener('click',clicks);host.removeEventListener('contextmenu',dismiss);if(!mounts.size && !signoffMounts.size)clearTimeout(timer);};}};
 })();

@@ -47,6 +47,10 @@ class AttentionWriterTests(unittest.TestCase):
         self.delivery._verified_consumer = Mock(return_value=True)
         self.delivery._text = lambda *_: 'Current task reminder'
         self.attention.board_mode = Mock(return_value='normal')
+        def counted(uow, agent):
+            mode = self.attention.board_mode(uow, agent)
+            return [] if mode == 'empty' else [{'ref': {'id': 'task'}, 'task': {'status': 'open'}, 'mode': mode}]
+        self.attention.counted_tasks = Mock(side_effect=counted)
         self.attention.reminder_eligible = Mock(return_value=True)
         self.claim_unit = self.delivery._claim_due = Mock(wraps=self.delivery._claim_due)
         self.chat_unit = self.delivery._claim_chat = Mock(wraps=self.delivery._claim_chat)

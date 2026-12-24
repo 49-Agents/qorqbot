@@ -28,9 +28,9 @@ required fields. Missing details, completion decisions and revision conflicts
 still need a read. Merely knowing an ID or title is not completion evidence.
 
 Startup inventory returns 16-character opaque continuation handles in the
-existing `next_cursor` field. Pass them unchanged as `inventory_after`, keeping
-`inventory_limit` fixed. The process-local cache stores positions, never response
-bodies; handles bind agent, current scopes and page size. Its fixed lifetime is
+existing `next_cursor` field. Pass them unchanged as `inventory_after`;
+`inventory_limit` may change between pages. The process-local cache stores positions, never response
+bodies; handles bind agent and current scopes. Its fixed lifetime is
 15 minutes, with at most 4,096 entries. Replay is supported without extending the
 lifetime. On `inventory_cursor_expired` after expiry, eviction or service restart,
 restart without the cursor. Legacy base64 cursors remain accepted. These are

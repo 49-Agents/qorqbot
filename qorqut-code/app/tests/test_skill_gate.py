@@ -375,5 +375,46 @@ class DefaultSkillTests(unittest.TestCase):
                 self.assertEqual(len(policy.skill_gate_tools(phrase)), len(set(re.findall(r"`([^`]*)`", phrase))))
 
 
+class ManagedSkillMetadataTests(unittest.TestCase):
+    def test_managed_role_metadata_keeps_the_read_for_line(self):
+        from qorqut.agents import cleanup_workflow
+        from qorqut.agents.resolver import AgentConfigResolver
+
+        name = "qorqut-role-personal-record"
+        role = SimpleNamespace(kind="role", id="worker", version="1.0.0", digest="role",
+                               skills=[{"id": "personal-record", "name": name}])
+        view = SimpleNamespace(consistent=lambda read: read(),
+                               skill_files=lambda *args, **kwargs: {"SKILL.md": PERSONAL.read_bytes()})
+        resolver = SimpleNamespace(require_agentic_view=lambda: view, packages_for_profile=lambda profile: [role],
+                                   _extension_skills=lambda *args, **kwargs: ())
+        profile = SimpleNamespace(data={"role": {"id": role.id, "version": role.version}},
+                                  scope=SimpleNamespace(global_capabilities=()))
+        with (mock.patch.object(cleanup_workflow, "skill_metadata", return_value={"name": "cleanup"}),
+              mock.patch.object(cleanup_workflow, "skill_files", return_value={"SKILL.md": b"cleanup"})):
+            metadata, _ = AgentConfigResolver.managed_skills(resolver, profile, selection={})
+        found = next(item for item in metadata if item["name"] == name)
+        self.assertEqual(found["read_for"], skill_front_matter(PERSONAL.read_text())["read_for"])
+
+    def test_managed_extension_metadata_keeps_the_read_for_line(self):
+        from qorqut.agents.resolver import AgentConfigResolver
+
+        front = {"description": "Test work.", "read_for": "Test work (`sample_*`)"}
+        body = {"SKILL.md": b"test skill"}
+        view = SimpleNamespace(extension_skills=lambda package, selection: (
+            [("qorqut-plugin-sample", front, {"entry_id": "sample"}, body)], None))
+        resolver = AgentConfigResolver.__new__(AgentConfigResolver)
+        resolver.extensions = SimpleNamespace()
+        [(item, _)] = resolver._extension_skills(view, {"package_ids": ["sample"]},
+                                                  [("sample", "1.0.0", "digest")], taken=())
+        self.assertEqual(item["read_for"], front["read_for"])
+
+    def test_cleanup_metadata_keeps_the_read_for_line(self):
+        from qorqut.agents import cleanup_workflow
+
+        metadata = cleanup_workflow.skill_metadata()
+        front = skill_front_matter(cleanup_workflow.skill_files()["SKILL.md"].decode())
+        self.assertEqual(metadata["read_for"], front["read_for"])
+
+
 if __name__ == "__main__":
     unittest.main()

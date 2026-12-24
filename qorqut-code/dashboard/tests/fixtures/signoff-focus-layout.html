@@ -15,7 +15,13 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;
 const sjDateTime = d => String(d), aicon = () => '', newRequestId = () => 'req';
 const coreData = r => r.data;
 const calls=[]; let resolveWrite, resolveRead, holdRead=false;
-const post = (url,body) => { if(url==='/root/attention-queue')return Promise.resolve({data:{items:[]}}); calls.push({url,body}); return new Promise(resolve=>{resolveWrite=()=>{const parts=url.split('/'), id=parts.at(-2), action=parts.at(-1); const signoff={...items[id], state:action==='approve'?'approved':'rejected',status_revision:2,decision:{at:new Date().toISOString(),feedback:body.feedback}};items[id]=signoff; resolve({status:'ok',data:{signoff}});};}); };
+let failAmend=false;
+const post = (url,body) => { if(url==='/root/attention-queue')return Promise.resolve({data:{items:[]}}); calls.push({url,body});
+  // A saved edit answers at once with the next revision, which supersedes the one that was edited; failAmend makes the save refuse.
+  if(url.endsWith('/amend')){ if(failAmend)return Promise.reject(Object.assign(new Error('The server refused this edit.'),{code:'refused'}));
+    const id=url.split('/').at(-2), old=items[id], next={...old,id:id+'-2',supersedes_id:id,proposal_revision:old.proposal_revision+1,payload_hash:old.payload_hash+'-2',status_revision:1,
+      preview:{...old.preview,changes:old.preview.changes.map(c=>({...c,fields:c.fields.map(f=>Object.hasOwn(body.changes,f.path)?{...f,after:body.changes[f.path]}:f)}))}};
+    items[next.id]=next;items[id]={...old,state:'superseded',superseded_by_id:next.id};return Promise.resolve({status:'ok',data:{signoff:next}}); } return new Promise(resolve=>{resolveWrite=()=>{const parts=url.split('/'), id=parts.at(-2), action=parts.at(-1); const signoff={...items[id], state:action==='approve'?'approved':'rejected',status_revision:2,decision:{at:new Date().toISOString(),feedback:body.feedback}};items[id]=signoff; resolve({status:'ok',data:{signoff}});};}); };
 const longBody = Array.from({length: 12}, (_, i) => `Line ${i + 1} of the proposed email body.`).join('\n');
 const email = (id, body) => ({id, state: 'pending', category: 'operation', operation_name: 'fastmail_send', review_project_id: 'b1', status_revision: 1, proposal_revision: 1,
   payload_hash: 'h' + id, actionable: true, title: 'Send email to Ada', editable_fields: ['subject', 'body'], created_at: new Date(Date.now()-86400000).toISOString(), updated_at: new Date(Date.now()-300000).toISOString(),
@@ -35,6 +41,11 @@ const globalAgentProfile = () => null, globalAgentProfiles = [1], identityAvatar
 const taskProjectLabel = () => 'Demo', projectPortraitHtml = () => '';
 </script>
 <script src="../../js/relative-time.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
 <script src="../../js/signoffs.js"></script>
 <script src="../../../../extensions/qorqut-fastmail/qorqut_fastmail/assets/fastmail.js"></script>
 <script>
@@ -47,7 +58,7 @@ window.focusExpansion={async open({title,mount}){
   const host=document.querySelector('.agfocus-expansion-content');host.replaceChildren();
   const shell=host.closest('.agfocus-surface');shell.setAttribute('aria-label',title);shell.querySelector('.agfocus-surface-title').textContent=title;
   const listeners=[];
-  const session={host,isCurrent:()=>currentSession===session,setTitle(value){shell.querySelector('.agfocus-surface-title').textContent=value},setBeforeLeave(fn){leave=fn},onDispose(fn){listeners.push(fn)},async close(){if(!this.isCurrent() || leave && !await leave())return false;dispose?.();dispose=null;leave=null;currentSession=null;listeners.forEach(fn=>fn());host.replaceChildren();return true}};
+  const session={host,isCurrent:()=>currentSession===session,setTitle(value){shell.querySelector('.agfocus-surface-title').textContent=value},setBeforeLeave(fn){leave=fn},addHeaderAction(node){node.classList.add('agfocus-surface-action');shell.querySelector('.agfocus-surface-bar').append(node);listeners.push(()=>node.remove())},onDispose(fn){listeners.push(fn)},async close(){if(!this.isCurrent() || leave && !await leave())return false;dispose?.();dispose=null;leave=null;currentSession=null;listeners.forEach(fn=>fn());host.replaceChildren();return true}};
   currentSession=session;dispose=mount(host,session);return session;
 }};
 document.querySelector('.agfocus-close').onclick=()=>currentSession?.close();
@@ -57,5 +68,5 @@ items.long.preview.changes[0].fields.find(f=>f.path==='body').after=Array.from({
 items.action.preview.rationale='Long synthetic text '.repeat(500);
 window.openItem=id=>{return sgFocusOpen('Signoffs',{workspace:()=> 'demo',global:true,execution:true,item:()=>({id,projectId:'b1'})});};
 </script><script>
-window.testHarness={calls,holdRead(){holdRead=true},releaseRead(){holdRead=false;resolveRead?.()},releaseWrite(){resolveWrite?.()},openGeneric(){dispose?.();dispose=null;leave=null;const shell=document.querySelector('.agfocus-surface');shell.setAttribute('aria-label','Reminder');shell.querySelector('.agfocus-surface-title').textContent='Reminder';document.querySelector('.agfocus-expansion-content').replaceChildren(document.createTextNode('Reminder'));}};
+window.testHarness={calls,failAmend(){failAmend=true},holdRead(){holdRead=true},releaseRead(){holdRead=false;resolveRead?.()},releaseWrite(){resolveWrite?.()},openGeneric(){dispose?.();dispose=null;leave=null;const shell=document.querySelector('.agfocus-surface');shell.setAttribute('aria-label','Reminder');shell.querySelector('.agfocus-surface-title').textContent='Reminder';document.querySelector('.agfocus-expansion-content').replaceChildren(document.createTextNode('Reminder'));}};
 </script>

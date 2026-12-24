@@ -32,7 +32,14 @@ window.sgFocusOpen = (title, options, afterClose) => window.focusExpansion.open(
   session.setBeforeLeave(async()=>{
     if (confirmation) { notice.textContent='Finish or cancel the confirmation first.'; notice.hidden=false; return false; }
     if (view.hasPendingWrite()) { notice.textContent='Finish or check the pending signoff operation before leaving.'; notice.hidden=false; return false; }
-    if (view.hasUnsaved()) { notice.textContent='Save or discard your edits before leaving.'; notice.hidden=false; return false; }
+    // Leaving with an edit open saves it first instead of blocking; only a save that fails keeps the card, with the reason shown.
+    if (view.hasUnsaved()) {
+      notice.textContent='Saving your edits…'; notice.hidden=false;
+      let saved = false;
+      try { saved = await view.save(); } catch (_) { saved = false; }
+      if (!saved || view.hasUnsaved() || view.hasPendingWrite()) { notice.textContent='Your edits could not be saved, so they are kept here. Fix them or discard, then leave.'; notice.hidden=false; return false; }
+      notice.hidden=true;
+    }
     return true;
   });
   view.paint();
