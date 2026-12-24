@@ -53,7 +53,8 @@ DELEGATE = ("Hand a Task to the agent who will do it, in one write: that agent b
             "for. After the owner's assignment decision, put the permitted Operations and Context reading guide or "
             "a verified accessible index in brief. This is a shared Task comment. Keep private material out. "
             "Use plan or template for an existing authorized procedure when applicable. Position "
-            "places the Task in the worker's queue.")
+            "places the Task in the worker's queue. The result carries the timelines above the item (goal, decisions, "
+            "facts, progress), as tasks_get does.")
 
 
 def work(task) -> bool:

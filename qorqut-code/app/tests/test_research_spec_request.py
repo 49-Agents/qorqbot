@@ -24,7 +24,7 @@ class ResearchSpecRequestTests(unittest.TestCase):
 
     def payload(self, **changes):
         return {'scope': 'global', 'source': self.source, 'request_key': 'spec-turn-17', 'kind': 'spec',
-                'title': 'Requirements from the client calls',
+                'title': 'Garden shed quotes',
                 'owner_ask': 'Find the original quotes and compare the two sheds separately.',
                 'summary': 'Two sheds were offered; the second quote has not been read.',
                 'prompt': 'Start with the first quote, then check the Task.',
@@ -105,6 +105,25 @@ class ResearchSpecRequestTests(unittest.TestCase):
         self.assertEqual(replayed['id'], original['id'])
         self.assertEqual(replayed['input']['explanation'], original['input']['explanation'])
         self.assertEqual(self.submit({**args, 'request_key': 'new'}).status, 'error')
+        self.assertEqual(self.count('signoffs'), 1)
+
+    def test_title_is_two_or_three_words_with_no_kind_in_front(self):
+        self.assertEqual(self.ok(self.submit())['signoff']['input']['title'], 'Garden shed quotes')
+        for key, title in (('one', 'Requirements'), ('five', 'Requirements from the client calls')):
+            self.assertEqual(self.submit(self.payload(request_key=key, title=title)).error['code'], 'validation_error')
+        self.assertEqual(self.count('signoffs'), 1)
+
+    def test_retry_of_a_brief_named_with_its_kind_replays(self):
+        # Briefs filed before short names carry their kind in front and can be longer; a retry returns the same card.
+        from unittest.mock import patch
+        from qorqut_operations.signoffs import owner_brief
+        render = owner_brief.form_for
+        args, old = self.payload(title='Requirements from the client calls'), 'Spec brief: Requirements from the client calls'
+        with patch.object(owner_brief, 'form_for', lambda payload, **kw: render(payload, previous_title=old)):
+            original = self.ok(self.submit(args))['signoff']
+        self.assertEqual(original['input']['title'], old)
+        replay = self.ok(self.submit(args))['signoff']
+        self.assertEqual((replay['id'], replay['input']['title']), (original['id'], old))
         self.assertEqual(self.count('signoffs'), 1)
 
     def test_task_pointers_are_executable_in_their_original_scope(self):

@@ -66,10 +66,44 @@ function sgItemStatus(s, labels) {
   if (s.category === "platform_action") return sgPlatformStatus(s);
   const emailStatus = sgEmailStatus(s);
   if (emailStatus) return emailStatus;
+  if (s.operation_name === 'expert_message_send') {
+    if (s.state === 'approved') return 'Approved · Awaiting delivery';
+    if (s.state === 'applied' && (sgFrozenFields(s.preview, 'expert_message')?.has('session_id') || s.apply_result?.data?.session_id)) return 'Approved · Sent';
+    if (s.state === 'failed') return s.error?.effect_status === 'partial_or_uncertain' ? 'Approved · Check delivery' : 'Approved · Delivery failed';
+  }
   if (s.state === "applied" && ["queued", "dispatched", "completed", "canceled", "failed", "reconciliation_required"].includes(s.execution_state)) {
     return sgPlatformStatus(s);
   }
   return labels[s.state];
+}
+function sgExpertOutcomeHtml(s) {
+  if (!s || s.operation_name !== 'expert_message_send' || !['approved', 'applied', 'failed', 'conflicted'].includes(s.state)) return '';
+  const stage = s.state;
+  const hasSession = !!(sgFrozenFields(s.preview, 'expert_message')?.has('session_id') || s.apply_result?.data?.session_id);
+  if (stage === 'applied' && !hasSession) return '';
+  if (stage === 'failed' && s.error?.effect_status === 'partial_or_uncertain')
+    return '<p class="sg-notice" role="status">Check the conversation before sending again.</p>';
+  const status = stage === 'approved' ? 'Approved · Awaiting delivery'
+    : stage === 'applied' ? 'Sent'
+    : stage === 'failed' ? 'Approved · Delivery failed'
+    : 'Conflicted';
+  const err = s.error && typeof s.error === 'object' ? s.error : null;
+  const code = sgOutcomeText(err?.code, 80);
+  const retryable = err?.retryable === true;
+  const note = stage === 'approved' ? 'Waiting to be delivered to the Expert session.'
+    : stage === 'applied' ? 'The Expert session accepted the message.'
+    : stage === 'failed' ? (
+      ['busy_elsewhere', 'still_open_elsewhere'].includes(code)
+        ? 'Let the active answer finish or close that client, then click Retry.'
+        : retryable ? 'Fix the issue, then click Retry.'
+        : 'This message could not be delivered and cannot be retried.'
+    )
+    : 'This proposal cannot be applied in its current state.';
+  const codes = [];
+  if (code) codes.push(`Error: ${code}${retryable ? ' (retryable)' : ''}`);
+  return `<div class="sg-outcome" data-stage="${esc(stage)}"><p class="sg-notice" role="status"><strong>${esc(status)}</strong></p>`
+    + (note ? `<p class="sg-notice sg-outcome-note">${esc(note)}</p>` : '')
+    + (codes.length ? `<p class="sg-notice sg-outcome-codes">${codes.map(esc).join(' · ')}</p>` : '') + `</div>`;
 }
 function sgIsDraftReview(s) { return s.category === 'input_request' && s.input?.kind === 'draft_review'; }
 // A report or document to read: one Acknowledge button and no answer. Its conversation is the thread of the Task it belongs to.
@@ -548,14 +582,34 @@ registerSignoffRenderer('experience_rule_check', {
 
 registerSignoffRenderer('expert_message_send', {
   message: true,
-  recipient(preview) { return sgFrozenFields(preview, 'expert_message')?.get('class_title') || ''; },
+  recipient(preview) {
+    const fields = sgFrozenFields(preview, 'expert_message');
+    if (!fields) return '';
+    const sessionId = sgNonblank(fields.get('session_id')) ? fields.get('session_id').trim() : '';
+    const sessionName = sgNonblank(fields.get('session_name')) ? fields.get('session_name').trim() : '';
+    const type = sgNonblank(fields.get('class_title')) ? fields.get('class_title').trim() : '';
+    const session = sessionName && sessionId && sessionName !== sessionId
+      ? `${sessionName} (${sessionId})`
+      : sessionName || sessionId;
+    if (session && type && session !== type) return `${session} · ${type}`;
+    return session || type;
+  },
   preview(preview) {
     const fields = sgFrozenFields(preview, 'expert_message');
-    if (!fields || !sgNonblank(fields.get('class_title')) || !sgNonblank(fields.get('class_id')) || !sgNonblank(fields.get('message')))
+    const classId = fields?.get('class_id'), classTitle = fields?.get('class_title'), message = fields?.get('message');
+    const sessionId = fields?.get('session_id'), sessionName = fields?.get('session_name');
+    const hasSession = !!fields && (fields.has('session_id') || fields.has('session_name'));
+    if (!fields || !sgNonblank(classTitle) || !sgNonblank(classId) || !sgNonblank(message)
+        || (hasSession && (!sgNonblank(sessionId) || !sgNonblank(sessionName))))
       return sgUnavailable('Expert and message');
+    const typeText = classTitle !== classId ? `${esc(classTitle)} (${esc(classId)})` : esc(classTitle);
+    const targetFields = hasSession
+      ? sgField('To', sessionName !== sessionId ? `${esc(sessionName)} (${esc(sessionId)})` : esc(sessionName))
+        + sgField('Type', typeText)
+      : sgField('To', typeText);
     return {ok: true, hiddenResources: ['expert_message'], html: '<section class="sg-content sg-expert-message">'
-      + sgField('To', esc(fields.get('class_title'))) + '<span class="sg-content-label">Message</span>'
-      + sgTextBlock(fields.get('message'), 'Message') + '</section>'};
+      + targetFields + '<span class="sg-content-label">Message</span>'
+      + sgTextBlock(message, 'Message') + '</section>'};
   },
   values() { return null; },
   fieldError() { return 'This field cannot be edited.'; }
@@ -604,7 +658,7 @@ const SG_STATE_LABELS = { pending: "Pending", approved: "Approved, applying", ap
 const sgShared = { drafts: new Map(), choices: new Map(), questionDrafts: new Map(), busy: new Map(), receipts: new Map(), refreshed: new Set(), executions: new Map(),
   notSaved: new Map(), reviewKept: new Map() };
 // What a refused decision is called in the note that says it was not saved.
-function sgDecisionNoun(action, s) { return action === 'approve' ? 'Approval' : action === 'reject' ? 'Rejection' : sgIsAcknowledge(s) ? 'Acknowledgement' : 'Answer'; }
+function sgDecisionNoun(action, s) { return action === 'approve' ? 'Approval' : action === 'reject' ? 'Rejection' : action === 'retry' ? 'Retry' : sgIsAcknowledge(s) ? 'Acknowledgement' : 'Answer'; }
 // The browser finishes a keepalive request after the page is gone, up to 64 KB of them at a time; a decision body under this size asks for it.
 const SG_KEEPALIVE_MAX = 60000;
 const sgKeepalive = body => new TextEncoder().encode(JSON.stringify(body)).length < SG_KEEPALIVE_MAX;
@@ -693,6 +747,9 @@ function sgCreateView(options) {
   const path = (slug, id = "") => `${options.global ? "/root" : "/project/" + encodeURIComponent(slug)}/signoffs${id ? "/" + encodeURIComponent(id) : ""}`;
   const binding = s => `${s.id}:${s.proposal_revision}:${s.payload_hash}`;
   const expected = s => s.actionable !== false && (!options.expectedBinding || (!options.readOnly && s.id === options.expectedBinding.signoff_id && s.proposal_revision === options.expectedBinding.proposal_revision && s.payload_hash === options.expectedBinding.payload_hash && !s.superseded_by_id && options.expectedBinding.actionable));
+  const expertExpected = s => !!s && s.operation_name === 'expert_message_send' && !s.superseded_by_id && (!options.expectedBinding || (!options.readOnly && s.id === options.expectedBinding.signoff_id && s.proposal_revision === options.expectedBinding.proposal_revision && s.payload_hash === options.expectedBinding.payload_hash && options.expectedBinding.actionable));
+  const expertRetryable = s => expertExpected(s) && s.state === "failed" && s.error?.retryable === true && (!s.decision || s.decision.kind === "approve") && s.decision_state !== "rejected";
+  const serverSettled = (receipt, s) => receipt.action === "retry" ? s.state !== "failed" || s.status_revision !== receipt.body.expected_status_revision : s.state !== "pending";
   const busyKey = (slug, s) => `${sgIsQuestionnaire(s) ? 'questions:'+owner()+':'+(s.review_project_id || 'global') : slug}:${binding(s)}`;
   const owner = () => sg.session && sg.session.principal_kind === "human" && sg.session.is_owner === true && sg.session.principal_id;
   const draftKey = s => owner() && (sg.projectId || options.global) ? `sgdraft:${owner()}:${options.global ? "scope:global" : sg.projectId}:${options.expectedBinding ? `${options.expectedBinding.signoff_id}:${options.expectedBinding.proposal_revision}:${options.expectedBinding.payload_hash}` : binding(s)}` : null;
@@ -1189,7 +1246,8 @@ function sgCreateView(options) {
     const emailContext=detail.querySelector('.sg-email-context');
     if(s.email_context)historicalEmailMount(emailContext);else emailContext.replaceChildren();
     detail.setAttribute("aria-busy", String(!!busy || sg.detailLoading === s.id));
-    const notice = !expected(s) && options.expectedBinding ? `<p class="sg-notice">This question is read-only or has changed. Open the current change to review it.</p>` : error ? errorHtml(error, "detail") : !verified ? `<p class="sg-notice">${sg.detailLoading === s.id ? "Loading prepared change..." : "This detail is out of date."}</p>` : !completePreview(s) && s.platform?.available !== false ? errorHtml("The proposal could not be loaded completely. Reload it before approving.", "detail") : "";
+    const expertOutcomeView = expertExpected(s) && ['approved', 'applied', 'failed'].includes(s.state);
+    const notice = !expected(s) && !expertOutcomeView && options.expectedBinding ? `<p class="sg-notice">This question is read-only or has changed. Open the current change to review it.</p>` : error ? errorHtml(error, "detail") : !verified ? `<p class="sg-notice">${sg.detailLoading === s.id ? "Loading prepared change..." : "This detail is out of date."}</p>` : !completePreview(s) && s.platform?.available !== false ? errorHtml("The proposal could not be loaded completely. Reload it before approving.", "detail") : "";
     html(detail.querySelector(".sg-detailnotice"), notice);
     const attention = s.attention || {};
     // Focus shows the reason, deadline and snooze here; priority flags, their author and submission time move to Details.
@@ -1207,7 +1265,7 @@ function sgCreateView(options) {
         ? `<div class="sg-actions"><button type="button" class="sg-approve sg-primary-action" data-sg="approve" disabled>${SVG_CHECK}Approve</button><button type="button" class="sg-reject" data-sg="reject" disabled>${SVG_X}Reject</button></div>` : "");
       return;
     }
-    if(!messageEdits.has(s.id) || !detail.querySelector(".sg-message-editor"))html(detail.querySelector(".sg-preview"), sgEmailOutcomeHtml(s) + previewHtml(s));
+    if(!messageEdits.has(s.id) || !detail.querySelector(".sg-message-editor"))html(detail.querySelector(".sg-preview"), sgEmailOutcomeHtml(s) + sgExpertOutcomeHtml(s) + previewHtml(s));
     const reportTimeline = detail.querySelector('[data-report-timeline]');
     if (reportTimeline && !reportTimeline.dataset.mounted) void ownerTimelineReportMount(reportTimeline);
     // The files, tables and records the text links to are shown under it; an inline card keeps them as links.
@@ -1294,6 +1352,13 @@ function sgCreateView(options) {
     } else if (s.state !== "pending" && s.category !== "platform_action" && s.execution?.error?.message) {
       controls += `<p class="sg-notice">${esc(s.execution.error.message)}</p>`;
     }
+    if (s.operation_name === "expert_message_send" && s.state !== "pending" && s.error?.message && s.error.message !== s.execution?.error?.message) {
+      controls += `<div class="sg-error" role="alert"><span>${esc(s.error.message)}</span></div>`;
+    }
+    if (expertRetryable(s) && owner()) {
+      const retryDisabled = !verified || !!sg.error || !!error || !!busy ? " disabled" : "";
+      controls += `<div class="sg-actions"><button type="button" class="sg-approve sg-primary-action" data-sg="retry"${retryDisabled}>Retry</button></div>`;
+    }
     const changedNote = sg.changed.has(s.id) && s.state === 'pending' ? '<p class="sg-notice sg-changed" role="status">This Signoff changed while you were reading it.</p>' : '';
     html(detail.querySelector('.sg-changed-host'), changedNote);
     html(detail.querySelector(".sg-actionarea"), (messageEdits.has(s.id) ? messageEditControls(s) : reviewEdits.has(s.id) ? reviewEditControls(s, canReview, busy) : controls));
@@ -1312,7 +1377,7 @@ function sgCreateView(options) {
     // queue, so render from that unified result instead of duplicating attention
     // summaries (which used to produce a broken, non-actionable urgent toast).
     // The selected account-email Signoff stays visible after approval so its send outcome can be read; deselecting drops it.
-    const retainedEmail = s => !options.execution && s.id === sg.selected && s.state !== "pending" && (s.outcome?.kind === "account_email" || sgIsDraftReview(s) || sgIsQuestionnaire(s));
+    const retainedEmail = s => !options.execution && s.id === sg.selected && s.state !== "pending" && (s.outcome?.kind === "account_email" || s.operation_name === "expert_message_send" || sgIsDraftReview(s) || sgIsQuestionnaire(s));
     const urgentLocal = s => s.state === 'pending' && (s.attention?.urgent || s.attention?.blocking);
     // Something to read is not a decision: it has its own group, and stays there while selected after it is acknowledged.
     const toRead = s => sgIsAcknowledge(s) && (s.state === 'pending' || (!options.execution && s.id === sg.selected && s.state === 'answered'));
@@ -1400,7 +1465,7 @@ function sgCreateView(options) {
       if (merge(s)) {
         sg.verified.set(s.id, s.status_revision);
         const receipt = sg.busy.get(busyKey(c.slug, s));
-        if (receipt && s.state !== "pending") finishReceipt(receipt, s);
+        if (receipt && serverSettled(receipt, s)) finishReceipt(receipt, s);
         appliedRefresh(s, c.slug);
       }
     } catch (error) {
@@ -1442,7 +1507,7 @@ function sgCreateView(options) {
     sg.items.clear(); sg.order = []; sg.verified.clear(); sg.provisional.clear(); sg.detailLoading = null;
     merge(item); sg.selected = item.id; sg.verified.set(item.id, item.status_revision); seedRefused(item);
     const receipt = sg.busy.get(busyKey(c.slug, item));
-    if (receipt && item.state !== 'pending') finishReceipt(receipt, item);
+    if (receipt && serverSettled(receipt, item)) finishReceipt(receipt, item);
     sg.nextCursor = null; sg.error = null; sg.loaded = true;
     appliedRefresh(item, c.slug);
   }
@@ -1612,7 +1677,7 @@ function sgCreateView(options) {
     reviewEdits.delete(receipt.id); sg.reviewKept.delete(receipt.id); sg.notSaved.delete(receipt.id); sg.changed.delete(receipt.id); sgDetails.delete(receipt.id);
     sg.choices.delete(receipt.draftKey);
     if (typeof attentionQueue !== 'undefined') attentionQueue.signoffDecided?.(receipt.id);
-    if (s.state !== 'pending' && !receipt.resolvedNotified) {
+    if (receipt.action !== 'retry' && s.state !== 'pending' && !receipt.resolvedNotified) {
       receipt.resolvedNotified = true;
       // Run after the receipt has cleared the native pending-write and draft guards.
       queueMicrotask(() => options.onResolved?.(s));
@@ -1625,7 +1690,7 @@ function sgCreateView(options) {
       const data = coreData(await api(path(receipt.slug, receipt.id)));
       const s = data.signoff;
       if (!s || s.id !== receipt.id || binding(s) !== receipt.binding || s.review_project_id !== receipt.projectId) throw new Error("The saved decision could not be verified.");
-      if (s.state !== "pending") {
+      if (serverSettled(receipt, s)) {
         finishReceipt(receipt, s);
         if (workspace() === receipt.slug && sg.slug === receipt.slug) {
           merge(s); sg.verified.set(s.id, s.status_revision); sg.detailErrors.delete(s.id); appliedRefresh(s, receipt.slug);
@@ -1651,7 +1716,7 @@ function sgCreateView(options) {
       storeLocalChange('signoffs', s.review_project_id ?? null);
     } catch (error) {
       const s = error.details && error.details.signoff;
-      if (s && s.id === receipt.id && (!options.expectedBinding || binding(s) === receipt.binding) && s.state !== "pending") {
+      if (s && s.id === receipt.id && (!options.expectedBinding || binding(s) === receipt.binding) && serverSettled(receipt, s)) {
         finishReceipt(receipt, s);
         if (receipt.instant) {
           // Already gone from the screen: it stays resolved, and the note says it was someone else's decision.
@@ -1715,12 +1780,14 @@ function sgCreateView(options) {
   }
   function decide(action, answer) {
     const s = sg.items.get(sg.selected);
-    if (!active() || !s || !expected(s) || !owner() || !completePreview(s) || sg.error || sg.detailErrors.has(s.id) || sg.verified.get(s.id) !== s.status_revision || s.superseded_by_id) return;
-    if (messageEdits.has(s.id))return;
+    if (!s) return;
     const talkFirst = action === 'talk-first';
     if (talkFirst && !sgIsAsk(s)) return;
     if (talkFirst) action = 'respond';
-    if (!["approve", "reject", "respond"].includes(action) || s.state !== "pending") return;
+    if (!["approve", "reject", "respond", "retry"].includes(action)) return;
+    const allowed = action === "retry" ? expertRetryable(s) : (!!s && expected(s) && s.state === "pending");
+    if (!active() || !allowed || !owner() || !completePreview(s) || sg.error || sg.detailErrors.has(s.id) || sg.verified.get(s.id) !== s.status_revision || s.superseded_by_id) return;
+    if (messageEdits.has(s.id))return;
     const key = busyKey(sg.slug, s);
     if (sg.busy.has(key)) return;
     const body = { proposal_revision: s.proposal_revision, payload_hash: s.payload_hash, expected_status_revision: s.status_revision, idempotency_key: newRequestId() };
@@ -1757,14 +1824,14 @@ function sgCreateView(options) {
           html(notice, errorHtml('Complete the required answer before submitting.')); return;
         }
       }
-    } else {
+    } else if (action !== "retry") {
       body.feedback = draft(s).trim() || null;
       if(action==='reject' && rejectionNeedsMessage(s) && !body.feedback) {
         messageRequired();return;
       }
     }
     const receipt = { key, slug: sg.slug, projectId: s.review_project_id || null, id: s.id, binding: binding(s), draftKey: sgIsQuestionnaire(s) ? questionKey(s) : draftKey(s), action, body, unknown: false };
-    const atOnce = instantView() && !liveBrowserMounted(s);
+    const atOnce = action !== "retry" && instantView() && !liveBrowserMounted(s);
     if (atOnce) leaveAtOnce(receipt, s);
     ownedWrites.add(key); sg.busy.set(key, receipt);
 

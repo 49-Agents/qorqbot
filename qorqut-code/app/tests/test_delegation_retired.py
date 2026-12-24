@@ -3,6 +3,7 @@ role skill, the dispatcher routes and the host process are gone, adoption takes 
 published before the retirement still loads."""
 import inspect
 from pathlib import Path
+import re
 import unittest
 from uuid import uuid4
 
@@ -52,7 +53,7 @@ class CapabilityTest(unittest.TestCase):
 class ShippedRoleTest(unittest.TestCase):
     def test_the_role_is_above_the_live_version_and_has_no_delegation(self):
         text = ROLE.read_text()
-        self.assertIn("version: 1.113.0\n", text)
+        self.assertGreaterEqual(tuple(map(int, re.search(r"^version: (\d+)\.(\d+)\.(\d+)$", text, re.M).groups())), (1, 114, 0))
         for gone in ("delegated_assignment", "operations-delegation"):
             self.assertNotIn(gone, text)
 

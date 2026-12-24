@@ -9,6 +9,7 @@ const XC_PAGE = 30;             // the newest page the state route answers
 const XC_OLDER = 10;            // one older page per scroll to the top, as the agent chat reads them
 const XC_SEEN_DELAY = 400;      // the read mark waits for the render to settle, like the agent chat's
 const XC_MAX = 20000;           // the composer's limit; the server checks the text again
+const XC_WAIT_MS = 3000;        // a message another client is answering waits for that turn, then goes again
 
 // ---- the chat area the two hooks work on
 // The mounted Ordubashy chat's host inside the left column (js/global-chat.js `mountAgentView`): its children are the main
@@ -98,11 +99,28 @@ function xcOwnerCount(entries, text) {
   const wanted = String(text ?? '').trim();
   return (entries || []).filter(entry => entry?.speaker === 'user' && String(entry.text ?? '').trim() === wanted).length;
 }
-const XC_PENDING_LABEL = {sending: 'Sending…', sent: '', failed: 'Not sent'};
+const XC_PENDING_LABEL = {sending: 'Sending…', sent: '', failed: 'Not sent', waiting: ''};
 function xcPendingItem(item) {
-  const failed = item.state === 'failed';
-  return {key: item.key, speaker: 'user', text: item.shown ?? item.text, state: item.state, stateLabel: XC_PENDING_LABEL[item.state] || '',
-    resendable: failed, actions: failed ? [{key: 'resend', label: 'Resend'}, {key: 'dismiss', label: 'Dismiss'}] : []};
+  const failed = item.state === 'failed', waiting = item.state === 'waiting';
+  return {key: item.key, speaker: 'user', text: item.shown ?? item.text, state: item.state,
+    stateLabel: item.stateLabel || XC_PENDING_LABEL[item.state] || '', resendable: failed,
+    actions: failed ? [{key: 'resend', label: 'Resend'}, {key: 'dismiss', label: 'Dismiss'}]
+      : waiting ? [{key: 'cancel', label: 'Cancel'}] : []};
+}
+// The app that is answering the conversation the owner's message would take over: the refusal names it, in the words the
+// line above the box uses.
+function xcWaitingApp(error) {
+  const app = String(error?.details?.app || '');
+  if (app === 'terminal') return 'the terminal';
+  if (app === 'claude-app') return 'the Claude app';
+  return /terminal/i.test(String(error?.serverMessage || '')) ? 'the terminal' : 'the Claude app';
+}
+function xcWaitingLabel(app) { return 'Waiting for it to finish in ' + app + '…'; }
+// The app the chat's own state says is answering the conversation now, in the same words; empty when none is.
+function xcSessionApp(session) {
+  const held = session?.elsewhere;
+  if (!held || !held.busy) return '';
+  return held.app === 'terminal' ? 'the terminal' : 'the Claude app';
 }
 // A sent message leaves the pending list when the conversation shows it, or a minute after it was sent once no turn runs
 // (a message the client rewrote is never matched word for word).
@@ -162,14 +180,16 @@ function xcChatMount(id, session, host, area) {
   const chat = {session: {...session, id}, entries: [], byKey: new Map(), older: null, olderLoaded: false,
     working: false, banner: '', seen: xcSeenReply(id), loading: false, again: false, olderBusy: false, sending: false,
     stopping: false, attempt: null, files: [], reconnecting: false, dead: false, pending: [], activity: ''};
-  let stream = null, seenTimer = null, retryTimer = null, retryDelay = 1000, titles = new Map();
+  let stream = null, seenTimer = null, retryTimer = null, retryDelay = 1000, titles = new Map(), waitTimer = null;
   let activityLine = null, activityText = null;   // the status line above the box, made once the composer exists
+  let elsewhereLine = null, elsewhereText = null; // the line for a conversation another client holds
   const live = () => !chat.dead && node.isConnected;
 
-  // The head: the session's name (the model may have given it one since the row) and its class's title.
+  // The head: the name the row reads as (the model may have given it one since the row) and its class's title.
   function paintHead() {
     if (chat.dead) return;
-    const name = String(chat.session?.name || '').trim(), classId = String(chat.session?.class || '');
+    const name = String(chat.session?.display_name || chat.session?.name || '').trim();
+    const classId = String(chat.session?.class || chat.session?.group || '');
     nameNode.textContent = name || 'Untitled';
     nameNode.title = name;
     classNode.textContent = titles.get(classId) || classId;
@@ -181,14 +201,25 @@ function xcChatMount(id, session, host, area) {
       pending: chat.pending.map(xcPendingItem),
       composer: {inputDisabled: false, sendDisabled: chat.sending, filesDisabled: chat.sending,
         attachments: chat.files.map(file => ({key: file.key, name: file.file.name})),
-        stop: chat.working, stopDisabled: chat.stopping, stopTitle: chat.stopping ? 'Stopping…' : 'Stop this session',
+        // Stop only ends a turn this host runs; while another app answers the conversation it stops nothing.
+        stop: chat.working && !chat.session?.elsewhere?.busy, stopDisabled: chat.stopping,
+        stopTitle: chat.stopping ? 'Stopping…' : 'Stop this session',
         placeholder: 'Message…'},
       older: {visible: chat.older != null, disabled: chat.olderBusy},
       banner: {text: chat.banner, role: 'status'},
       empty: {text: chat.entries.length ? '' : 'No messages yet.'},
     }, {scroll});
     paintActivity();
+    paintElsewhere();
     checkSeen();
+  }
+  // While another client holds the conversation, one line above the box says where it is open and that the next message
+  // continues it here: the first message sent from Qorqbot takes it over.
+  function paintElsewhere() {
+    if (!elsewhereLine) return;
+    const held = chat.session?.elsewhere;
+    elsewhereLine.hidden = !held;
+    if (held) elsewhereText.textContent = `Open in ${held.app === 'terminal' ? 'the terminal' : 'the Claude app'}. Your next message continues it here.`;
   }
   // The line above the box while the session works: what it last said it is doing, as Ordubashy's chat shows it.
   function paintActivity() {
@@ -289,23 +320,64 @@ function xcChatMount(id, session, host, area) {
   // ---- sending: the files go to the session's own uploads folder first, then the message, which carries their references
   // The message shows at once in the conversation as "Sending…", and the box is free for the next one. A send that fails
   // stays there as "Not sent" with Resend, which goes again with the same key, the same text and the same files.
-  async function submit(text, again = null) {
+  // A conversation another app answers takes one message at a time: messages wait in the order they were sent, the next
+  // only once the one before it was sent or cancelled, and a message typed while others wait joins the end.
+  const waiting = () => chat.pending.filter(item => item.state === 'waiting');
+  const waitingLabel = () => { const app = xcSessionApp(chat.session); return app ? xcWaitingLabel(app) : ''; };
+  function armWaiting() {
+    if (waitTimer || chat.dead || !live() || !waiting().length) return;
+    waitTimer = setTimeout(() => { waitTimer = null; sendNextWaiting(); }, XC_WAIT_MS);
+  }
+  function sendNextWaiting() {
+    if (chat.dead || !live()) return;
+    const next = waiting()[0];
+    if (!next) return;
+    if (chat.sending) { armWaiting(); return; }        // a send is running: the wait continues, nothing is dropped
+    void submit(null, next, {quiet: true});
+  }
+  // A message typed while another one waits goes behind it; its files belong to it, not to the next message.
+  function enqueue(typed, files) {
+    const attempt = {text: typed, key: newRequestId(), saved: []};
+    const shown = [typed.trim(), ...files.map(file => `📎 ${file.file.name}`)].filter(Boolean).join('\n');
+    chat.pending = [...chat.pending, {key: attempt.key, attempt, text: typed, shown, files,
+      state: 'waiting', stateLabel: waitingLabel()}];
+    chat.files = [];
+    view.setDraft('');
+    xcSaveDraft(id, '');
+    showBanner('');
+    paint();
+    armWaiting();
+  }
+  async function submit(text, again = null, {quiet = false} = {}) {
     const typed = again ? again.text : String(text ?? '');
-    if (chat.dead || chat.sending || (!typed.trim() && !chat.files.length)) return;
-    chat.attempt = again ? again.attempt : xcAttempt(chat.attempt, typed, newRequestId);
-    const attempt = chat.attempt;
-    const shown = [typed.trim(), ...chat.files.map(item => `📎 ${item.file.name}`)].filter(Boolean).join('\n');
-    const item = again || {key: attempt.key, attempt, text: typed, shown};
-    Object.assign(item, {state: 'sending'});
-    if (!chat.pending.includes(item)) chat.pending = [...chat.pending.filter(held => held.key !== item.key), item];
-    if (!again) { view.setDraft(''); xcSaveDraft(id, ''); }
+    const files = again ? (again.files || []) : [...chat.files];
+    if (chat.dead || (!typed.trim() && !files.length)) return;
+    if (!again) {
+      if (chat.sending || waiting().length) { enqueue(typed, files); return; }
+      chat.attempt = xcAttempt(chat.attempt, typed, newRequestId);
+    } else if (!quiet && (chat.sending || waiting().some(held => held !== again))) {
+      again.state = 'waiting';                          // asked for again, but it waits its turn with the others
+      again.stateLabel = waitingLabel();
+      again.files = again.files || files;
+      paint();
+      armWaiting();
+      return;
+    }
+    if (chat.sending) return;
+    const attempt = again ? again.attempt : chat.attempt;
+    const shown = again ? again.shown : [typed.trim(), ...files.map(file => `📎 ${file.file.name}`)].filter(Boolean).join('\n');
+    const item = again || {key: attempt.key, attempt, text: typed, shown, files};
+    if (!quiet) Object.assign(item, {state: 'sending', stateLabel: ''});
+    if (!chat.pending.includes(item)) chat.pending = [...chat.pending, item];
+    // The files belong to this message now: the composer is empty for the next one, and a retry keeps this message's own.
+    if (!again) { chat.files = []; view.setDraft(''); xcSaveDraft(id, ''); }
     chat.sending = true;
     showBanner('');
-    paint('auto');
-    view.scrollToBottom();
+    if (quiet) paint('preserve'); else { paint('auto'); view.scrollToBottom(); }
+    let sent = false;
     try {
       const references = [];
-      for (const file of chat.files) {
+      for (const file of files) {
         const saved = attempt.saved.find(entry => entry.key === file.key);
         if (saved) { references.push(saved.reference); continue; }
         const answer = coreData(await api(routes.attachments, {method: 'POST', headers: {
@@ -321,22 +393,49 @@ function xcChatMount(id, session, host, area) {
       if (!live()) return;
       // Confirmed: what comes next is a new message, with a key of its own.
       if (chat.attempt === attempt) chat.attempt = null;
-      chat.files = [];
-      Object.assign(item, {state: 'sent', sentAt: Date.now()});
+      sent = true;
+      Object.assign(item, {state: 'sent', stateLabel: '', sentAt: Date.now()});
       applyState(data);
-      paint('auto');
     } catch (error) {
-      // A failure the server did not answer leaves the send where it was: the same key and the same text go again.
-      item.state = 'failed';
-      if (live()) showBanner(uiFailure(error));
+      // Another client is answering the conversation: the message keeps its place and its words, and goes again by
+      // itself, with the same key. Any other failure leaves the send where it was: Resend sends it again with that key.
+      if (String(error?.code || '') === 'busy_elsewhere') waitForTurn(item, error);
+      else {
+        item.state = 'failed';
+        item.stateLabel = '';
+        if (live()) showBanner(uiFailure(error));
+      }
     } finally {
       chat.sending = false;
-      if (live()) paint();
+      // A retry never scrolls the view or flashes "Sending…" every few seconds: it keeps the waiting label until it goes.
+      if (live()) paint(quiet ? 'preserve' : (sent ? 'auto' : 'preserve'));
+      if (sent) {
+        clearTimeout(waitTimer);
+        waitTimer = null;
+        sendNextWaiting();                            // the next waiting message may go at once
+      } else if (waiting().length) armWaiting();
     }
+  }
+  // A message held for another client's turn keeps its place in the queue and goes again while this chat is open.
+  function waitForTurn(item, error) {
+    item.state = 'waiting';
+    item.stateLabel = xcWaitingLabel(xcWaitingApp(error));
+    if (!live()) return;
+    paint();
+    armWaiting();
   }
   function pendingAction(action, key) {
     const item = chat.pending.find(held => held.key === key);
-    if (!item || item.state !== 'failed') return;
+    if (!item) return;
+    if (item.state === 'waiting' && action === 'cancel') {
+      clearTimeout(waitTimer);
+      waitTimer = null;
+      chat.pending = chat.pending.filter(held => held !== item);
+      if (live()) paint();
+      armWaiting();
+      return;
+    }
+    if (item.state !== 'failed') return;
     if (action === 'resend') void submit(null, item);
     else if (action === 'dismiss') { chat.pending = chat.pending.filter(held => held !== item); paint(); }
   }
@@ -422,7 +521,7 @@ function xcChatMount(id, session, host, area) {
   // The model and effort pill sits at the bottom left of this composer too, mounted the way the agent chat mounts its own
   // (js/chat-model-picker.js). Its base is this session's chat route: the session's client is fixed at creation, so only its
   // model and effort change, and a value set reaches an open session from the next message (`applied`).
-  const label = String(session?.name || '').trim() || 'this session';
+  const label = String(session?.display_name || session?.name || '').trim() || 'this session';
   const form = view?.elements?.composer;
   const picker = form && typeof chatModelPicker !== 'undefined'
     ? chatModelPicker.mount({base: routes.chat, label, read: async path => coreData(await api(path)),
@@ -440,6 +539,13 @@ function xcChatMount(id, session, host, area) {
     activityText.className = 'mchat-activity-text';
     activityLine.append(activityText);
     form.before(activityLine);
+    elsewhereLine = document.createElement('div');
+    elsewhereText = document.createElement('span');
+    elsewhereLine.className = 'xchat-elsewhere';
+    elsewhereLine.setAttribute('role', 'status');
+    elsewhereLine.hidden = true;
+    elsewhereLine.append(elsewhereText);
+    form.before(elsewhereLine);
   }
   view.setDraft(xcReadDraft(id));
   document.addEventListener('visibilitychange', onVisibility);
@@ -448,10 +554,11 @@ function xcChatMount(id, session, host, area) {
     if (chat.dead) return;
     chat.dead = true;
     closeStream();
-    clearTimeout(seenTimer); clearTimeout(retryTimer);
+    clearTimeout(seenTimer); clearTimeout(retryTimer); clearTimeout(waitTimer);
     document.removeEventListener('visibilitychange', onVisibility);
     picker?.dispose();
     activityLine?.remove();
+    elsewhereLine?.remove();
     view.dispose();
     node.remove();
   }

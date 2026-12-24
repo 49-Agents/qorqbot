@@ -466,6 +466,68 @@ class TimelineTests(Fixture):
         self.assertEqual(self.code(self.file(self.lead, self.item, changes)), 'validation_error')
         self.assertEqual(self.rows('SELECT COUNT(*) FROM timeline_entries'), [(1,)])
 
+    # -- the stale check after a decision ----------------------------------------------------------------------------
+
+    def subproject(self, name='Furniture'):
+        """A subproject of the test project, in the coordinator's reach."""
+        identity = str(uuid4())
+        with self.db.transaction() as uow:
+            uow.repository('projects').insert({'id': identity, 'name': name, 'slug': name.lower(), 'workspace': name.lower(),
+                                               'parent_id': self.project_id})
+        self.current = frozenset({self.project_id, identity})
+        return {'type': 'project', 'id': identity, 'project_id': identity}
+
+    def project_task(self, item, title, **extra):
+        """A Task created in the project the item names, as the item that names its timeline."""
+        made = self.app.invoke(replace(self.ctx(self.lead), project_id=item['id']), 'tasks_create', {'title': title, **extra},
+                               {'idempotency_key': str(uuid4())})
+        return {'type': 'task', 'id': self.ok(made)['task']['id'], 'project_id': item['id']}
+
+    def project_done(self, item):
+        """The Task closed as done, in its own project's scope."""
+        self.ok(self.app.invoke(replace(self.ctx(self.lead), project_id=item['project_id']), 'tasks_complete',
+                                {'task_id': item['id']}, {'idempotency_key': str(uuid4())}))
+
+    def test_a_decision_on_a_project_asks_for_the_open_work_below_it(self):
+        sub = self.subproject()
+        for title in ('Order the new office chairs', 'Ask about the delivery'):
+            self.project_task(self.project, title)
+        self.project_task(sub, 'Ask the warehouse')
+        self.project_done(self.project_task(self.project, 'Measure the front rooms'))
+        archived = self.project_task(self.project, 'Old order')
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE tasks SET archived=1 WHERE id=?', (archived['id'],))
+        result = self.filed(self.project, [{'action': 'add', 'kind': 'decision', 'text': 'Done with all the suppliers.'}])
+        # Two open Tasks in the Project and one in its subproject; the done one and the archived one are not counted.
+        self.assertEqual(result['check_stale'],
+                         'You recorded a decision on Project "Example project". Check now whether any open item in this Project '
+                         'or below it (its subprojects, their Tasks and subtasks) is stale under it: no longer needed, or '
+                         'going against it. Close or change those. Open items below it now: 3 Tasks.')
+
+    def test_a_filing_without_a_decision_asks_for_no_stale_check(self):
+        for number, kind in enumerate(('goal', 'fact', 'progress')):
+            self.assertNotIn('check_stale', self.filed(self.item, [{'action': 'add', 'kind': kind, 'text': f'{kind} {number}.'}]))
+        entry = self.add('fact', 'The hold was cleared.')
+        self.assertNotIn('check_stale', self.filed(self.item, [{'action': 'remove', 'entry_id': entry}]))
+
+    def test_a_decision_that_only_repeats_what_stands_asks_for_no_stale_check(self):
+        first = self.filed(self.project, [{'action': 'add', 'kind': 'decision', 'text': 'Done with all the suppliers.'}])
+        self.assertIn('check_stale', first)
+        again = self.filed(self.project, [{'action': 'add', 'kind': 'decision', 'text': 'done with all  the suppliers.'}])
+        self.assertEqual([row['kind'] for row in again['filed']['skipped']], ['decision'])
+        self.assertNotIn('check_stale', again)
+
+    def test_a_decision_on_a_task_counts_the_open_subtasks_below_it(self):
+        parent = self.project_task(self.project, 'Applications')
+        child = self.project_task(self.project, 'Ask the warehouse', parent_id=parent['id'])
+        self.project_task(self.project, 'Order the chairs', parent_id=child['id'])
+        self.project_done(self.project_task(self.project, 'Measure the front rooms', parent_id=parent['id']))
+        result = self.filed(parent, [{'action': 'add', 'kind': 'decision', 'text': 'Only oak ones now.'}])
+        self.assertEqual(result['check_stale'],
+                         'You recorded a decision on Task "Applications". Check now whether this Task or any open subtask '
+                         'below it is stale under it: no longer needed, or going against it. Close or change those. Open '
+                         'subtasks below it now: 2.')
+
 
 if __name__ == '__main__':
     unittest.main()

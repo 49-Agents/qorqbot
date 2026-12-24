@@ -43,9 +43,14 @@ class MessageHost:
         paths = getattr(getattr(self.inbox, 'resolver', None), 'paths', None)
         root = getattr(paths, 'expert_agents', None)
         if root is not None:
-            if class_for(root, recipient) is not None:
+            expert_class = class_for(root, recipient)
+            if expert_class is not None:
                 known = ', '.join(item.id for item in classes.load(root)[0]) or '(none)'
-                raise DomainError('forbidden', 'Use expert_message_send to message an Expert. Known classes: ' + known)
+                raise DomainError(
+                    'forbidden',
+                    f'Use expert_message_send with a session_id (or pass class_id="{expert_class.id}" to list active sessions) '
+                    'to message an Expert. Known classes: ' + known,
+                )
             if class_for(root, ctx.principal_id) is not None and recipient != configured_ordubashy(uow):
                 raise DomainError('forbidden', 'Experts may message only Ordubashy')
         if binding is None:

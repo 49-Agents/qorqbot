@@ -142,6 +142,8 @@ test('a reply that arrived before the chat was opened is marked seen once, and t
     await page.evaluate(() => expertAgentsCloseChat());
     await page.locator('#global-agent-chat [data-global-chat="agent-1"] .gchat-msg').first().waitFor();
     await page.evaluate(() => { window.requests.splice(0); });
+    // A second click on the same row within half a second renames it, so the chat is opened by a click after that.
+    await page.waitForTimeout(600);
     await page.click('.xa-row[data-id="s1"] .ntrttl');
     await page.locator('.xchat .gchat-agent').first().waitFor();
     await page.waitForTimeout(700);
@@ -241,11 +243,13 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
     };
     window.turnRunning = false;
     window.failSends = 0;
+    window.busySends = 0;
+    window.heldElsewhere = null;
     window.requests = [];
     window.expertStream = () => sources.filter(source => source.url.includes('/expert-agents/')).at(-1);
     window.chatState = sessionId => ({
       session: {id: sessionId, class: 'business-planner', name: sessionId === 's2' ? 'Quarterly plan' : 'Growth plan',
-        state: 'open', unread: false, open: true, turn_running: window.turnRunning},
+        state: 'open', unread: false, open: true, turn_running: window.turnRunning, elsewhere: window.heldElsewhere},
       state: 'live', provider: 'claude', conversation_id: `conversation-${sessionId}`, working: window.turnRunning,
       entries: (conversations[sessionId] || []).map(entry => ({...entry})), older: null,
     });
@@ -292,6 +296,15 @@ async function fixture(browser, {shell = false, screen = false} = {}) {
           window.failSends -= 1;
           const error = new Error('The reply to your message was lost.');
           error.code = 'network_unavailable';
+          throw error;
+        }
+        // Another client is answering the conversation: the route refuses to take it over for now.
+        if (window.busySends > 0) {
+          window.busySends -= 1;
+          const error = new Error('This session is answering in the Claude app.');
+          error.code = 'busy_elsewhere';
+          error.details = {app: 'claude-app'};
+          error.serverMessage = error.message;
           throw error;
         }
         conversations[messages[1]].push({key: `u${conversations[messages[1]].length}`, kind: 'message', speaker: 'user',
@@ -594,9 +607,11 @@ test('the unsent draft is kept per session, a sent message shows at once, and th
       expertStream().dispatchEvent(new Event('changed'));
     });
     await page.locator('.xchat .xchat-activity', {hasText: 'Using context_find (qorqbot)'}).waitFor();
+    // The status line is the last line above the box; the line for a conversation held elsewhere sits under it, hidden.
     assert.equal(await page.evaluate(() => {
       const activity = document.querySelector('.xchat .xchat-activity'), form = document.querySelector('.xchat .gchat-composer');
-      return activity.nextElementSibling === form;
+      const above = [...form.parentNode.children].slice(0, [...form.parentNode.children].indexOf(form)).filter(node => !node.hidden);
+      return above.at(-1) === activity;
     }), true);
     await page.evaluate(() => { window.turnRunning = false; expertStream().dispatchEvent(new Event('changed')); });
     await page.waitForFunction(() => document.querySelector('.xchat .xchat-activity')?.hidden === true);
@@ -617,4 +632,90 @@ test('a sent message leaves the pending list once the conversation shows it, or 
   // Sending and failed messages stay until they are sent or dismissed.
   assert.equal(loaded.xcPrunePending([{...sent, state: 'sending'}, {...sent, state: 'failed'}], [], false, 1e9).length, 2);
   assert.deepEqual(JSON.parse(JSON.stringify(loaded.xcPendingItem({key: 'k', text: 't', state: 'failed'}).actions.map(a => a.key))), ['resend', 'dismiss']);
+  // A message held for another client's turn says so, keeps its text, and can only be cancelled.
+  const waiting = JSON.parse(JSON.stringify(loaded.xcPendingItem({key: 'k', text: 't', state: 'waiting',
+    stateLabel: 'Waiting for it to finish in the terminal…'})));
+  assert.equal(waiting.stateLabel, 'Waiting for it to finish in the terminal…');
+  assert.equal(waiting.resendable, false);
+  assert.deepEqual(waiting.actions.map(action => action.key), ['cancel']);
+});
+
+test('a message sent while another app answers the conversation waits for that turn, goes once, and can be cancelled', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan', state: 'open'}));
+    const box = page.locator('.xchat .gchat-composer textarea');
+    await box.waitFor();
+    // The conversation is held by the Claude app: one line above the box says where it is open.
+    await page.evaluate(() => { window.heldElsewhere = {app: 'claude-app', busy: true}; expertStream().dispatchEvent(new Event('changed')); });
+    await page.waitForFunction(() => !document.querySelector('.xchat .xchat-elsewhere')?.hidden);
+    assert.equal(await page.locator('.xchat .xchat-elsewhere').textContent(),
+      'Open in the Claude app. Your next message continues it here.');
+    // That app is answering the turn, so the message waits instead of failing, and is not lost.
+    await page.evaluate(() => { window.busySends = 1; });
+    await box.fill('Take over now');
+    await box.press('Enter');
+    await page.waitForFunction(() => /Waiting for it to finish in the Claude app…/.test(document.querySelector('.xchat .gchat-pending')?.textContent || ''));
+    assert.match(await page.locator('.xchat .gchat-pending').textContent(), /Take over now/);
+    const sends = () => page.evaluate(() => window.requests.filter(([method, url]) => method === 'POST' && url.endsWith('/chat/messages')).length);
+    assert.equal(await sends(), 1);
+    // Three seconds later it goes again by itself, with the same key, and the conversation holds it once.
+    await page.waitForFunction(() => window.requests.filter(([method, url]) => method === 'POST' && url.endsWith('/chat/messages')).length === 2,
+      null, {timeout: 6000});
+    const keys = await page.evaluate(() => window.requests.filter(([method, url]) => method === 'POST' && url.endsWith('/chat/messages')).map(([, , body]) => body.idempotency_key));
+    assert.equal(keys[0], keys[1]);
+    await page.waitForFunction(() => [...document.querySelectorAll('.xchat .gchat-user')].filter(node => /Take over now/.test(node.textContent)).length === 1);
+    assert.equal(await page.evaluate(() => conversations.s1.filter(entry => entry.speaker === 'user').length), 1);
+    // Cancel stops the next try while the chat stays open: nothing more goes out for that message.
+    await page.evaluate(() => { window.busySends = 1; window.requests.splice(0); });
+    await box.fill('Second try');
+    await box.press('Enter');
+    await page.waitForFunction(() => /Waiting for it/.test(document.querySelector('.xchat .gchat-pending')?.textContent || ''));
+    await page.locator('.xchat .gchat-pending [data-pending-action="cancel"]').click();
+    await page.waitForFunction(() => !document.querySelector('.xchat .gchat-pending'));
+    await page.waitForTimeout(3200);
+    assert.equal(await sends(), 1);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('messages waiting for another app go one at a time, in the order they were sent', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.evaluate(() => expertAgentsOpenChat({id: 's1', class: 'business-planner', name: 'Growth plan', state: 'open'}));
+    const box = page.locator('.xchat .gchat-composer textarea');
+    await box.waitFor();
+    // The conversation is held by the Claude app, and the first send is refused because that app is answering it.
+    await page.evaluate(() => {
+      window.heldElsewhere = {app: 'claude-app', busy: true};
+      window.busySends = 1;
+      expertStream().dispatchEvent(new Event('changed'));
+    });
+    await page.waitForFunction(() => !document.querySelector('.xchat .xchat-elsewhere')?.hidden);
+    await box.fill('First');
+    await box.press('Enter');
+    await page.waitForFunction(() => /Waiting for it to finish in the Claude app…/.test(document.querySelector('.xchat .gchat-pending')?.textContent || ''));
+    // A second message typed while the first waits joins the end: it is not sent ahead of it.
+    await box.fill('Second');
+    await box.press('Enter');
+    await page.waitForFunction(() => document.querySelectorAll('.xchat .gchat-pending[data-state="waiting"]').length === 2);
+    const pendingTexts = () => page.evaluate(() =>
+      [...document.querySelectorAll('.xchat .gchat-pending .gchat-text')].map(node => node.textContent));
+    const sends = () => page.evaluate(() => window.requests
+      .filter(([method, url]) => method === 'POST' && url.endsWith('/chat/messages'))
+      .map(([, , body]) => body.text));
+    assert.deepEqual(await pendingTexts(), ['First', 'Second']);
+    assert.deepEqual(await sends(), ['First'], 'the second message is not sent while the first waits');
+    // The first goes again three seconds after the refusal; the second follows it, never before it.
+    await page.waitForFunction(() => window.conversations.s1.filter(entry => entry.speaker === 'user').length === 2,
+      null, {timeout: 8000});
+    assert.deepEqual(await sends(), ['First', 'First', 'Second']);
+    assert.deepEqual(await page.evaluate(() =>
+      conversations.s1.filter(entry => entry.speaker === 'user').map(entry => entry.text)), ['First', 'Second']);
+    assert.deepEqual(await page.evaluate(() =>
+      [...document.querySelectorAll('.xchat .gchat-user .gchat-text')].map(node => node.textContent)), ['First', 'Second']);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
 });

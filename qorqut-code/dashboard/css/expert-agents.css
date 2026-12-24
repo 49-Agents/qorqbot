@@ -65,3 +65,35 @@
 .xa-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--fg-2); }
 .xa-field small { color: var(--fg-3); }
 .xa-field .inp, .xa-field select { width: 100%; }.xchat-activity { padding: 0 10px 8px; }
+
+/* The list is grouped by class: the Journal's group label, with its chevron, the number of sessions, and this group's New
+   chat. The group of everything else is drawn the same way. */
+.xa-group { display: flex; align-items: center; gap: 6px; padding: 14px 10px 4px; cursor: pointer; }
+.xa-group .xa-gchev { display: grid; place-items: center; flex: none; width: 12px; height: 12px; color: var(--fg-3); transition: transform .12s ease; }
+.xa-group .xa-gchev svg { width: 11px; height: 11px; }
+.xa-group .xa-gchev.open { transform: rotate(90deg); }
+.xa-group .xa-gtitle { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.xa-group .xa-gcount { flex: none; color: var(--fg-3); opacity: .7; font-variant-numeric: tabular-nums; }
+.xa-group .xa-gnew {
+  flex: none; display: grid; place-items: center; width: 22px; height: 22px; padding: 0; border: 0;
+  border-radius: var(--r-md, 8px); background: none; color: var(--fg-3); cursor: pointer; opacity: 0;
+  transition: opacity .15s ease, color .15s ease, background .15s ease;
+}
+.xa-group:hover .xa-gnew, .xa-group:focus-within .xa-gnew { opacity: 1; }
+.xa-group .xa-gnew:hover { background: rgba(255,255,255,.06); color: var(--fg); }
+.xa-group .xa-gnew svg { width: 13px; height: 13px; }
+.xa-group:focus-visible { outline: 2px solid var(--fg-2); outline-offset: -2px; border-radius: 6px; }
+/* A folded group with something new in it keeps the row's own unread dot, on its header. */
+.xa-group[data-unread="true"]::after {
+  content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 1px #777; pointer-events: none;
+}
+:root[data-theme="light"] .xa-group[data-unread="true"]::after { background: var(--fg); box-shadow: none; }
+/* Only a conversation Qorqbot found on disk and that sits in no class folder is dragged, onto another group. */
+.xa-row[draggable="true"] { cursor: grab; }
+.xa-row.dragging { opacity: .55; }
+.xa-group.xa-drop { background: rgba(255,255,255,.06); border-radius: 6px; }
+
+/* The line above the composer while another client holds the conversation: the first message continues it here. */
+.xchat-elsewhere { padding: 0 10px 6px; font: 400 11px/1.4 var(--sans); color: var(--fg-3); }
+.xchat-elsewhere span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

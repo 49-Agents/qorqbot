@@ -21,7 +21,7 @@ from .access import coordinator_principal
 
 COPIED = ("Projects", "Context Home", "Response Style", "User Preferences")
 # The live sections the snapshot renders, in the order its contract states: the ones this block reports when it leaves them out.
-LIVE = ("Waiting on you", "Recent decisions (last 14 days)")
+LIVE = ("Waiting on you", "Decisions that hold now")
 MAX_CHARACTERS = 60000
 UNAVAILABLE = "Not available at open: "
 UNAVAILABLE_TAIL = ". Read them with the tools."

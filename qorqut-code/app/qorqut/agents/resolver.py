@@ -415,12 +415,20 @@ class AgentConfigResolver:
     # -- AgentAuthority: what the Operations policy resolver asks of the agent registry -------------------------
 
     def policy_basis(self, context: InvocationContext, uow) -> AgentPolicyBasis:
-        """The agent's current profile overrides and pinned role defaults, read in the caller's transaction."""
+        """The agent's current profile overrides and pinned role defaults, read in the caller's transaction.
+
+        An Expert class has no profile: its defaults are its class's, derived now, so a class file or extension status
+        change takes effect at the next call. Every tool but the message is denied unless a group of the class gives it,
+        in the mode the tool's own declaration gives."""
+        from qorqut.expert_agents.access import group_grant
         from qorqut.expert_agents.identity import class_for
         root = getattr(getattr(self, 'paths', None), 'expert_agents', None)
-        if root is not None and class_for(root, getattr(context, 'principal_id', None)) is not None:
+        class_def = class_for(root, getattr(context, 'principal_id', None)) if root is not None else None
+        if class_def is not None:
             defaults = {entry.name: 'deny' for entry in self.registry.entries()}
             defaults['agents_message_send'] = 'allow'
+            # Extension readiness is read in the caller's own unit.
+            defaults.update(group_grant(class_def, getattr(self, 'database', None), self.registry, self, uow=uow).tools)
             return AgentPolicyBasis(defaults=defaults, overrides={}, role={'id': 'expert'}, revision=1)
         profile, _ = self.profile(context.principal, connection=uow.connection)
         role = self.catalog.get("role", plain(profile.data["role"]), connection=uow.connection)
@@ -437,14 +445,23 @@ class AgentConfigResolver:
 
     def operation_available(self, context: InvocationContext, basis: AgentPolicyBasis, descriptor, uow) -> bool:
         """False for a tool of a contract extension that is not in effect for the calling agent, read in the caller's
-        transaction, and for the tools that manage extensions while nothing is in use (``contract_tools_in_effect``)."""
+        transaction, and for the tools that manage extensions while nothing is in use (``contract_tools_in_effect``).
+
+        An Expert class is no registered agent: the tools its groups give are available while the owning extension is
+        installed and ready."""
         from qorqut.extension_operations import MANAGING
         extensions = getattr(self, "extensions", None)
         if descriptor.name in MANAGING:
             return extensions is not None and extensions.in_use()
         owner = extensions.extension_of(descriptor.name) if extensions is not None else None
-        return (owner is None
-                or extensions.is_on(owner, context.principal_id, connection=uow.connection, role=basis.role["id"])
+        if owner is None:
+            return True
+        if basis.role["id"] == 'expert':
+            try:
+                return getattr(extensions.get(owner, connection=uow.connection), "status", None) == "ready"
+            except DomainError:
+                return False
+        return (extensions.is_on(owner, context.principal_id, connection=uow.connection, role=basis.role["id"])
                 or descriptor.name in extensions.open_setup_tools(context.principal_id, connection=uow.connection,
                                                                   role=basis.role["id"]))
 

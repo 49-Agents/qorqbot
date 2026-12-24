@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 SLOW_TOOL_MS = 250
 # The Task operations whose result tells the coordinator whether the done Task they name has its Action.
 CLOSURE_ACTION_HINTS = frozenset({"tasks_get", "tasks_update", "tasks_complete"})
+TIMELINE_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_delegate", "signoffs_input_create"})
+# The operation whose result tells the coordinator to check the item, and what is below it, for work his Action makes stale.
+STALE_CHECK_OPERATION = "actions_record"
 
 
 @contextmanager
@@ -1005,8 +1008,12 @@ class MCPTransport:
                             presented = {**presented, "data": {**presented["data"], "timeline": chain}}
                 except Exception:
                     logger.exception("Timeline delivery failed for %s", request_id)
+            if canonical_name in TIMELINE_WRITES and result.status == "ok" and isinstance(self.caller, RegisteredAgentCaller):
+                presented = await self._write_timeline(presented, canonical_name, args, context, result, actor, request_id)
             if canonical_name in CLOSURE_ACTION_HINTS and result.status == "ok":
                 presented = await self._closure_action_hint(presented, context, result, request_id)
+            if canonical_name == STALE_CHECK_OPERATION and result.status == "ok":
+                presented = await self._stale_check_hint(presented, context, request_id)
             return await self._recoverable(presented, known_operation, name, renamed)
         except DomainError as exc:
             if result is None:
@@ -1030,6 +1037,37 @@ class MCPTransport:
                    DomainError("internal_error", "The operation failed; use its correlation ID for diagnosis"))
         return OperationResult.failure(failure, request_id=request_id).to_dict()
 
+    async def _write_timeline(self, presented, name, args, context, result, actor, request_id):
+        """The timelines above what a write names ride with its result, as with ``tasks_get``: the Task a Task write
+        created or changed, or the Task or Project a card waits on. Agent callers only, once per conversation, and best
+        effort after commit: a failure is logged and the result is returned as it was."""
+        try:
+            delivery = getattr(self.runtime, "timeline_delivery", None)
+            if not delivery or not isinstance(presented.get("data"), dict):
+                return presented
+            conversation = conversation_id(self.server.request_context.request.headers, self.server.request_context.meta)
+            agent = actor.principal.id
+            if name == "signoffs_input_create":
+                source = args.get("source")
+                if not isinstance(source, Mapping):
+                    return presented
+                chain = await anyio.to_thread.run_sync(delivery.source_chain, agent, conversation, source, context)
+            else:
+                task = result.data.get("task") if isinstance(result.data, Mapping) else None
+                if not isinstance(task, Mapping) or not isinstance(task.get("id"), str):
+                    return presented
+                if not {"project_id", "parent_id", "title"} <= task.keys():
+                    task = await anyio.to_thread.run_sync(delivery.task_row, task["id"], task.get("project_id"))
+                    if task is None:
+                        return presented
+                context = written_task(context, args, result)[0]
+                chain = await anyio.to_thread.run_sync(delivery.chain, agent, conversation, dict(task), context)
+            if chain:
+                presented = {**presented, "data": {**presented["data"], "timeline": chain}}
+        except Exception:
+            logger.exception("Timeline delivery failed for %s", request_id)
+        return presented
+
     async def _closure_action_hint(self, presented, context, result, request_id):
         """Tell the coordinator whether a done Task he read or wrote has its Action, after any hint already given.
 
@@ -1049,6 +1087,26 @@ class MCPTransport:
             return presented
         earlier = presented.get("agent_hint")
         return {**presented, "agent_hint": earlier + " " + hint if earlier else hint}
+
+    async def _stale_check_hint(self, presented, context, request_id):
+        """Tell the coordinator, after his own Action, to check the item he recorded on for work the Action makes stale.
+
+        Optional presentation after the call's own work, like the hints above: the item is the Action's Task, else its
+        Project, else Global, the lookup is a query or two off the event loop, and a failure leaves the result as it
+        was. The line is the result's own ``check_stale`` key, beside the Action it was recorded on."""
+        try:
+            data = presented.get("data")
+            action = data.get("action") if isinstance(data, Mapping) else None
+            if not isinstance(action, Mapping):
+                return presented
+            from qorqut.domains.stale_check import action_line
+            line = await anyio.to_thread.run_sync(action_line, self.runtime, context, action)
+        except Exception:
+            logger.exception("Stale check failed for %s", request_id)
+            return presented
+        if not line:
+            return presented
+        return {**presented, "data": {**data, "check_stale": line}}
 
     async def _recoverable(self, value, operation, name, renamed):
         """The result as the caller needs it to correct or learn from this call: which guessed argument names were

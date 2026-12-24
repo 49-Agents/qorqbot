@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import PropertyMock, patch
 from uuid import uuid4
 
-from qorqut_operations.contracts import Principal, plain
+from qorqut_operations.application.plans import UUID, schema
+from qorqut_operations.contracts import OperationResult, Principal, plain
 from qorqut.agents.resolver import AgentConfigResolver as AgentResolver
 from qorqut.composition import public_ids as host_public_ids
 from qorqut_operations.timeline import filing
@@ -484,6 +485,170 @@ class DeliveryTests(Fixture):
             self.assertNotIn('timeline', self.tasks_get(task['id'])['data'])
         self.assertEqual(self.recorded(), [])
         self.assertIn('Send campaign emails every 20 minutes.', self.chain(task['id']))
+
+
+    # -- the same chain rides with a write ----------------------------------------------------------------------------
+
+    def project_filed(self, text='Reusable cards for every shop.'):
+        self.file({'type': 'project', 'id': self.project, 'project_id': self.project}, 'decision', text)
+
+    def call(self, name, arguments, *, project=True, who=None):
+        """An agent write as the model receives it (the result), run in the Project or, with ``project=False``, in Global."""
+        context = self.ctx(self.worker)
+        if project:
+            context = replace(context, project_id=self.project, review_project_id=self.project)
+        self.transport.caller.ctx = context
+        value = asyncio.run(self.transport._single_result_timed(
+            name, {**arguments, 'idempotency_key': str(uuid4())}, NS(principal=Principal(who or self.worker, 'agent')), 'request', {}))
+        value = plain(value)
+        self.assertEqual(value['status'], 'ok', value)
+        return value
+
+    def in_project(self, title, **extra):
+        made = self.app.invoke(replace(self.ctx(self.lead), project_id=self.project), 'tasks_create', {'title': title, **extra},
+                               {'idempotency_key': str(uuid4())})
+        return self.ok(made)['task']
+
+    def stub_card(self):
+        """The card tool is not part of this fixture's engine: stand it in with a result shaped like its own."""
+        base = self.registry.get('tasks_create')
+        source = schema({'type': {'enum': ['task', 'table', 'project', 'reference']}, 'id': {'type': 'string'},
+                         'project_id': {'anyOf': [UUID, {'type': 'null'}]}}, ('type', 'id'))
+        self.registry.register(replace(base, name='signoffs_input_create', normalize_arguments=None, prepare=lambda *a: None, apply=lambda *a: None,
+            input_schema=schema({'scope': {'enum': ['global', 'project']}, 'request_key': {'type': 'string'},
+                                 'form': {'type': 'object'}, 'source': source}, ('request_key', 'form'))))
+        real = self.app.invoke
+        card = lambda *a, **k: OperationResult.ok({'signoff': {'id': str(uuid4()), 'title': 'Question', 'state': 'pending',
+                                                                'review_scope': {}}}, request_id='r')
+        patcher = patch.object(self.app, 'invoke', lambda context, name, *a, **k: (
+            card() if name == 'signoffs_input_create' else real(context, name, *a, **k)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_task_created_in_a_project_carries_the_project_decision(self):
+        self.project_filed()
+        self.conversation()
+        made = self.call('tasks_create', {'title': 'Email Harlow'})
+        self.assertIn('Reusable cards for every shop.', made['data']['timeline'])
+        self.assertIn('Task "Email Harlow"', made['data']['timeline'])
+        self.assertEqual(made['data']['task']['title'], 'Email Harlow')
+
+    def test_a_write_after_a_read_in_the_same_conversation_sends_the_project_level_as_an_unchanged_line(self):
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', 'Harlow replied.')
+        self.conversation()
+        self.assertIn('Reusable cards for every shop.', self.call('tasks_get', {'task_id': task['id']})['data']['timeline'])
+        made = self.call('tasks_create', {'title': 'Email Harlow'})
+        lines = made['data']['timeline'].split('\n\n')
+        self.assertEqual(lines[0], 'Project "Example project": unchanged since 14:02; timeline_get reads it again')
+        self.assertNotIn('Reusable cards for every shop.', made['data']['timeline'])
+        # The same Task written again: one short line per level.
+        again = self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}})
+        self.assertEqual(again['data']['timeline'].split('\n\n'), [
+            'Project "Example project": unchanged since 14:02; timeline_get reads it again',
+            'Task "Plan the cards": unchanged since 14:02; timeline_get reads it again'])
+
+    def test_an_update_and_a_delegation_carry_the_chain(self):
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', 'Harlow replied.')
+        self.conversation()
+        updated = self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}})
+        self.assertIn('Reusable cards for every shop.', updated['data']['timeline'])
+        self.assertIn('Harlow replied.', updated['data']['timeline'])
+        self.conversation(SECOND)
+        delegated = self.call('tasks_delegate', {'task_id': task['id'], 'worker_id': self.lead, 'brief': 'Please draft.'})
+        self.assertIn('Reusable cards for every shop.', delegated['data']['timeline'])
+        self.assertIn('Harlow replied.', delegated['data']['timeline'])
+
+    def test_a_card_carries_the_chain_of_its_task_or_the_levels_of_its_project_and_nothing_without_a_source(self):
+        self.stub_card()
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', 'Harlow replied.')
+        self.conversation()
+        form = {'title': 'Question', 'explanation': 'x'}
+        asked = self.call('signoffs_input_create', {'request_key': 'a', 'form': form,
+                                                    'source': {'type': 'task', 'id': task['id'], 'project_id': self.project}})
+        self.assertEqual(len(asked['data']['timeline'].split('\n\n')), 2)
+        self.assertIn('Reusable cards for every shop.', asked['data']['timeline'])
+        self.assertIn('Harlow replied.', asked['data']['timeline'])
+        self.conversation(SECOND)
+        asked = self.call('signoffs_input_create', {'request_key': 'b', 'form': form,
+                                                    'source': {'type': 'project', 'id': self.project}})
+        self.assertEqual(asked['data']['timeline'].split('\n\n')[0][:30], 'Project "Example project" — wh')
+        self.assertEqual(len(asked['data']['timeline'].split('\n\n')), 1)
+        self.assertIn('Reusable cards for every shop.', asked['data']['timeline'])
+        # A second card on the Project in the same conversation: one unchanged line.
+        again = self.call('signoffs_input_create', {'request_key': 'c', 'form': form, 'source': {'type': 'project', 'id': self.project}})
+        self.assertEqual(again['data']['timeline'], 'Project "Example project": unchanged since 14:02; timeline_get reads it again')
+        for source in ({}, {'source': {'type': 'table', 'id': 'prices'}}):
+            with self.subTest(source=source):
+                self.assertNotIn('timeline', self.call('signoffs_input_create', {'request_key': 'd', 'form': form, **source})['data'])
+
+    def test_a_card_whose_source_is_named_by_public_id_carries_the_stored_records_timeline(self):
+        self.stub_card()
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        self.file({'type': 'task', 'id': task['id'], 'project_id': self.project}, 'fact', 'Harlow replied.')
+        with self.db.transaction() as uow:
+            named = {identity: host_public_ids.records.public_id(uow.connection, 'record', identity)
+                     for identity in (self.project, task['id'])}
+        self.assertNotIn(self.project, named.values())
+        form = {'title': 'Question', 'explanation': 'x'}
+        self.conversation()
+        asked = self.call('signoffs_input_create', {'request_key': 'a', 'form': form,
+                                                    'source': {'type': 'project', 'id': named[self.project]}})
+        self.assertIn('Reusable cards for every shop.', asked['data']['timeline'])
+        self.assertIn('Example project', asked['data']['timeline'])
+        self.conversation(SECOND)
+        asked = self.call('signoffs_input_create', {'request_key': 'b', 'form': form, 'source': {
+            'type': 'task', 'id': named[task['id']], 'project_id': named[self.project]}})
+        self.assertIn('Reusable cards for every shop.', asked['data']['timeline'])
+        self.assertIn('Harlow replied.', asked['data']['timeline'])
+        self.assertEqual(len(asked['data']['timeline'].split('\n\n')), 2)
+        # A name that is no record's gets no timeline and no empty heading.
+        self.assertNotIn('timeline', self.call('signoffs_input_create', {'request_key': 'c', 'form': form, 'source': {
+            'type': 'project', 'id': 'zzzzzz'}})['data'])
+
+    def test_a_write_by_a_caller_that_is_not_an_agent_has_no_timeline(self):
+        self.project_filed()
+        self.conversation()
+        # The dashboard and internal callers write through the application itself.
+        self.assertNotIn('timeline', self.ok(self.app.invoke(replace(self.ctx(self.lead), project_id=self.project), 'tasks_create',
+                                                             {'title': 'Email Harlow'}, {'idempotency_key': str(uuid4())})))
+
+        class OwnerCaller:
+            scope = 'owner'
+            exposes = lambda self, descriptor: True
+            check_operation = validate_options = validate_arguments = lambda self, *a: None
+            identity = lambda self, actor: (actor.principal.id,)
+            invocation_context = lambda self, actor, **values: replace(self_.ctx(self_.worker), project_id=self_.project,
+                                                                      review_project_id=self_.project)
+        self_ = self
+        self.transport.caller = OwnerCaller()
+        value = plain(asyncio.run(self.transport._single_result_timed(
+            'tasks_create', {'title': 'From the owner', 'idempotency_key': str(uuid4())},
+            NS(principal=Principal(self.worker, 'agent')), 'request', {})))
+        self.assertEqual(value['status'], 'ok', value)
+        self.assertNotIn('timeline', value['data'])
+
+    def test_a_delivery_that_fails_leaves_the_write_as_it_was(self):
+        self.stub_card()
+        self.project_filed()
+        task = self.in_project('Plan the cards')
+        self.conversation()
+        form = {'title': 'Question', 'explanation': 'x'}
+        for target in ('chain', 'project_chain'):
+            with patch.object(TimelineDelivery, target, side_effect=RuntimeError('broken')), self.assertLogs('qorqut.transport.mcp', 'ERROR'):
+                made = self.call('tasks_create', {'title': 'Email Harlow'}) if target == 'chain' else self.call(
+                    'signoffs_input_create', {'request_key': 'a', 'form': form, 'source': {'type': 'project', 'id': self.project}})
+            self.assertNotIn('timeline', made['data'])
+        self.assertEqual(self.recorded(), [])
+        with patch.object(TimelineDelivery, 'chain', side_effect=RuntimeError('broken')), self.assertLogs('qorqut.transport.mcp', 'ERROR'):
+            updated = self.call('tasks_update', {'task_id': task['id'], 'changes': {'next_step': 'Draft it'}})
+        self.assertEqual((updated['data']['task']['id'], 'timeline' in updated['data']), (task['id'], False))
 
 
 if __name__ == '__main__':

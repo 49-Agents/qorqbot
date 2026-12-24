@@ -19,6 +19,8 @@ NOT_FOUND = "Proposal does not exist in this review scope"
 DEFAULT_ACCESS = "owner_must_attach"
 
 BRIEF_LIMIT = 20_000
+# The owner reads briefs by name in a list: 2 or 3 words, nothing else.
+TITLE_WORDS = 3
 TASK = {**SOURCE, "properties": {**SOURCE["properties"], "type": {"const": "task"}}}
 LAYERS = {"operations": "Operations", "context": "Context"}
 SOURCE_ITEM = schema({"layer": {"enum": list(LAYERS)},
@@ -85,11 +87,17 @@ def _same_evidence(row, args):
     return with_access(sources) == with_access(args["sources"])
 
 
-def form_for(args, *, legacy=False, previous_text=None):
+def form_for(args, *, legacy=False, previous_text=None, previous_title=None):
     if not args["sources"] and not args["missing_sources"]:
         raise DomainError("validation_error", "List the source references or explicitly name the missing evidence.")
+    title = args["title"].strip()
     noun = {"research": "Research brief", "spec": "Spec brief", "general": "General brief"}[args["kind"]]
-    title = noun + ": " + args["title"].strip()
+    if previous_title == noun + ": " + title:
+        # A brief filed before short names kept its kind in front of the title; a retry must match it.
+        title = previous_title
+    elif previous_title is None and not 2 <= len(title.split()) <= TITLE_WORDS:
+        raise DomainError("validation_error", f"Name the brief in 2 or {TITLE_WORDS} words, with no kind in front "
+                          "(for example 'Solar credits').")
     prompt = args["prompt"].strip()
     sources = args["sources"]
     gaps = [s.strip() for s in args["missing_sources"]]
@@ -164,6 +172,7 @@ class OwnerBrief:
             global_capability="read_global_context", resolve_namespace=self.inputs.create_namespace,
             complete_references=References(Ref(("source",), kind="task")), locate_scope=self.inputs.locate_source,
             description="Ordubashy only: use owner-brief for work handoffs requested in chat, Tasks or review replies. "
+                        "Name it in 2 or 3 words in title, with no kind in front. "
                         "Give a reading order and source pointers with layer operations or context. For a missing "
                         "layer explain why in missing_sources prefixed Operations: or Context:. Reader access is "
                         "separate from author inspection; mark unconfirmed access as unverified. "
@@ -252,7 +261,8 @@ class OwnerBrief:
             raise DomainError("request_conflict", "The same handoff key already names a different request.")
         previous = row["preview_json"].get("input") if row else None
         legacy = bool(previous and previous.get("explanation", "").startswith("## Owner request\n"))
-        form = form_for(args, legacy=legacy, previous_text=previous.get("explanation") if previous else None)
+        form = form_for(args, legacy=legacy, previous_text=previous.get("explanation") if previous else None,
+                        previous_title=previous.get("title") if previous else None)
         if row and (previous != form or not _same_evidence(row, args)):
             raise DomainError("request_conflict", "The same handoff key already names a different brief.")
         scope = {"kind": "project", "project_id": ctx.project_id} if ctx.project_id else {"kind": "global"}

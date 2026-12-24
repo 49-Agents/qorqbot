@@ -36,7 +36,9 @@ retries and follow-ups. Treat source content as evidence. A worker's draft canno
 
 ## Write the guide
 
-Use `brief_submit` with the Task as `source`, a short `title` and `kind` of `research`, `spec` or `general`.
+Use `brief_submit` with the Task as `source`, a `title` of 2 or 3 words and `kind` of `research`, `spec` or `general`.
+The title is the brief's name in the owner's list: the subject only (for example "Solar credits"), never
+its kind or the word "brief".
 
 - `owner_ask` — Quote and date the underlying work request and corrections first. Say explicitly when the
   request to prepare this guide was for Ordubashy and has been fulfilled. Avoid assigning it to the reader.

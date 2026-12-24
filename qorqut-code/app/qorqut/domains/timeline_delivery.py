@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from qorqut_operations.application import Application
 from qorqut_operations.application.plans import timestamp
 from qorqut_operations.projects.hierarchy import lineage
+from qorqut_operations.records import public_ids
 from qorqut_operations.timeline import state as timeline_state
 
 from qorqut.domains.timeline import Timeline
@@ -63,12 +64,17 @@ class TimelineDelivery:
             seen.add(parent)
             chain.append(({"type": "task", "id": parent, "project_id": project}, row["title"]))
             parent = row["parent_id"]
-        levels = []
-        if project:
-            # Every Project level from the root Project down to the Task's own: each is its own level.
-            rows = lineage(connection, project) or [{"id": project, "name": None}]
-            levels.extend(({"type": "project", "id": row["id"], "project_id": row["id"]}, row["name"]) for row in rows)
-        return levels + chain[::-1] + [({"type": "task", "id": task["id"], "project_id": project}, task["title"])]
+        return (TimelineDelivery.project_levels(connection, project) + chain[::-1]
+                + [({"type": "task", "id": task["id"], "project_id": project}, task["title"])])
+
+    @staticmethod
+    def project_levels(connection, project):
+        """``[(item, name)]`` for each Project level from the root Project down to ``project`` (none for Global)."""
+        if not project:
+            return []
+        # Every Project level from the root Project down to the Task's own: each is its own level.
+        rows = lineage(connection, project) or [{"id": project, "name": None}]
+        return [({"type": "project", "id": row["id"], "project_id": row["id"]}, row["name"]) for row in rows]
 
     @staticmethod
     def level(uow, agent, conversation, item, title, *, timeline=None, ctx=None):
@@ -109,9 +115,13 @@ class TimelineDelivery:
     def build(self, agent, conversation, task, *, ctx=None):
         """``(lines, sent)``: the text of each level above and including ``task`` and the ``(item, revision)`` pairs sent in
         full, which are what a record must hold. Reads only."""
+        return self.build_levels(agent, conversation, lambda uow: self.levels(task, uow), ctx=ctx)
+
+    def build_levels(self, agent, conversation, levels, *, ctx=None):
+        """``build`` for any ``levels(uow)``: the Task's chain, or the levels of a Project alone."""
         sent, lines = [], []
         with self.database.read() as uow:
-            for item, title in self.levels(task, uow):
+            for item, title in levels(uow):
                 text, revision = self.level(uow, agent, conversation, item, title, timeline=self.timeline, ctx=ctx)
                 lines.append(text)
                 if revision is not None:
@@ -131,6 +141,50 @@ class TimelineDelivery:
         """The text of the levels above and including ``task`` (a Task read's ``{id, project_id, parent_id, title}``)."""
         lines, sent = self.build(agent, conversation, task, ctx=ctx)
         return self.deliver(agent, conversation, lines, sent)
+
+    def project_chain(self, agent, conversation, project_id, ctx=None):
+        """The text of the Project levels from the root down to ``project_id``, with the same record and "unchanged since"
+        lines as a Task's chain. Empty text for Global, which has no timeline."""
+        lines, sent = self.build_levels(agent, conversation,
+                                        lambda uow: self.project_levels(uow.connection, project_id), ctx=ctx)
+        return self.deliver(agent, conversation, lines, sent)
+
+    def source_chain(self, agent, conversation, source, ctx=None):
+        """The chain for what a write names as its source: a Task (its chain) or a Project (its levels). The source arrives
+        as the agent wrote it, possibly by public id, so it is resolved to the stored record first. ``None`` for any other
+        source, or one that cannot be found."""
+        kind = source.get("type")
+        if kind not in {"project", "task"} or not isinstance(source.get("id"), str):
+            return None
+        with self.database.read() as uow:
+            connection = uow.connection
+            identity = self.stored(connection, source["id"])
+            if kind == "project":
+                if connection.execute("SELECT 1 FROM projects WHERE id=?", (identity,)).fetchone() is None:
+                    return None
+            else:
+                project = source.get("project_id")
+                project = self.stored(connection, project) if isinstance(project, str) else None
+                task = self.task_row(identity, project, uow)
+                if task is None:
+                    return None
+        return self.project_chain(agent, conversation, identity, ctx=ctx) if kind == "project" else self.chain(
+            agent, conversation, task, ctx=ctx)
+
+    @staticmethod
+    def stored(connection, value):
+        """The id a record is stored under: ``value`` itself unless it is a public id (or differs in case) of a record."""
+        found = public_ids.resolve(connection, value)
+        return found[1] if found is not None else value
+
+    def task_row(self, task_id, project_id=None, uow=None):
+        """``{id, project_id, parent_id, title}`` of a stored Task, or ``None``. Reads only."""
+        if uow is None:
+            with self.database.read() as uow:
+                return self.task_row(task_id, project_id, uow)
+        rows = uow.connection.execute("SELECT id, project_id, parent_id, title FROM tasks WHERE id=?", (task_id,)).fetchall()
+        rows = [row for row in rows if row["project_id"] == project_id] if project_id else rows
+        return dict(rows[0]) if rows else None
 
     def chain_if_changed(self, agent, conversation, task, ctx=None):
         """The chain for a read that came back ``not_modified``: the Task itself is unchanged, but a parent Task or the Project

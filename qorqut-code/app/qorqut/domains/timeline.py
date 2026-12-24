@@ -34,6 +34,7 @@ from qorqut_operations.tasks.scope import task_namespace
 from qorqut_operations.timeline import filing, state as timeline_state
 from qorqut_operations.timeline.schema import ENTRIES, ITEM_TYPES, KINDS, QUESTIONS
 
+from qorqut.domains import stale_check
 from qorqut.domains.projects.access import project_participant
 from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut.composition import public_ids as host_public_ids
@@ -64,8 +65,9 @@ FILE_DESCRIPTION = (
     "fits and keep what you file true. The result is a receipt: the ids it wrote (an add that repeated what already stands is "
     "listed under filed.skipped with the entry it stands as), the item's new revision and how much now stands. Read what holds "
     "now, with the entry ids, with timeline_get; response_detail=full returns the whole state and text. When the standing state "
-    "passes about 3,000 characters the receipt asks you to remove what no longer holds. The filing is applied at once, without "
-    "the owner's review.")
+    "passes about 3,000 characters the receipt asks you to remove what no longer holds. When a decision is filed, the "
+    "receipt's check_stale asks you to check the item and everything under it for stale work. The filing is applied at "
+    "once, without the owner's review.")
 ANSWER_DESCRIPTION = (
     "Coordinator write. Files the owner's answer to one of your question Signoffs on a timeline, at once and without review, "
     "since the words are the owner's: signoff_id is the answered question (signoffs_input_create, now answered), kind is "
@@ -74,7 +76,8 @@ ANSWER_DESCRIPTION = (
     "question asked about no Task or Project needs item, since Global has no timeline. The owner's own answer is quoted on "
     "the entry and linked to the Signoff. Each answer is filed once. The result is the same receipt as timeline_file: the ids "
     "it wrote, the item's new revision and how much now stands; timeline_get reads what holds now, with the entry ids, and "
-    "response_detail=full returns the whole state and text. File only "
+    "response_detail=full returns the whole state and text. When the answer is a decision, the receipt's check_stale asks "
+    "you to check the item and everything under it for stale work. File only "
     "an answer that settles a decision or fact; when the owner says the question is not needed or was settled already, file "
     "nothing. If unclear, please ask the user.")
 # Global has no timeline. A call that names it is told where its content belongs, so the caller is not left to guess.
@@ -454,6 +457,10 @@ class Timeline:
         further = self.further_reading(item, uow, briefs=briefs)
         result = {"item": held["item"], "revision": held["revision"], "filed": made, "state": held,
                   "text": timeline_state.render(held, title, further, self.state_names(uow, held))}
+        # Only the configured coordinator files (``permit`` above); when the filing recorded a decision, the receipt asks
+        # him to check the item and everything under it for the work that decision makes stale.
+        if stale_check.filed_a_decision(args["changes"], made):
+            result["check_stale"] = stale_check.line(uow.connection, item, title)
         size = timeline_state.standing_size(held, title)
         if size > timeline_state.WARNING_CHARACTERS:
             result["warning"] = (f"This item's standing state is now {size} characters; about {timeline_state.WARNING_CHARACTERS} "

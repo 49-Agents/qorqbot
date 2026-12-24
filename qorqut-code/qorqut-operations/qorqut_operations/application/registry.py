@@ -123,6 +123,8 @@ class OperationDescriptor:
     rejection_note_optional: bool = False
     # Provider calls run after authorization, outside any transaction, before apply's short write transaction.
     external: Callable | None = None
+    # Optional delivery phase for a prepared record action, called outside write transactions before apply.
+    deliver: Callable | None = None
     # Identity rows this operation re-derives in full inside validate_targets, so
     # the engine must not also compare their revision counters.  Declaring a type
     # here is a statement that approval re-checks the same facts from current
@@ -186,6 +188,8 @@ class OperationDescriptor:
             raise ValueError("Operation version must be positive")
         if self.external is not None and self.supports_signoff:
             raise ValueError("External provider phases cannot be staged for signoff")
+        if self.deliver is not None and (self.effect_kind != "records" or self.transport_only or self.external is not None):
+            raise ValueError("Delivery phases require a local record mutation without an external phase")
         if self.transport_only:
             if (self.exposure != {"mcp"} or self.supports_signoff or self.effect_kind != "compound"
                     or any(handler is not None for handler in (self.read, self.prepare, self.apply))):

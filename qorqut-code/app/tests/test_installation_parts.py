@@ -1771,6 +1771,64 @@ write("later", b"came late")
                 close_host(restored_state)
 
 
+class Transcribed(Case):
+    """The recorded expert conversations are saved with the rest of the expert agents, and one that grows while the
+    backup is made is saved whole instead of stopping it."""
+
+    ARCHIVE = "operations/expert-agents/transcripts/claude/11111111-1111-4111-8111-111111111111/"
+    INFO, PAYLOAD = ARCHIVE + "info.json", ARCHIVE + "payload.raw"
+
+    def transcribed(self, body=b'{"type": "user"}\n'):
+        """An archived conversation as the recording writes one: a payload and the note beside it."""
+        (self.paths.instance_root / self.ARCHIVE).mkdir(mode=0o700, parents=True)
+        self.addCleanup(remove, self.paths.instance_root / "operations/expert-agents/transcripts")
+        write(self.paths.instance_root, self.INFO, b'{"client": "claude-code"}\n').chmod(0o600)
+        payload = write(self.paths.instance_root, self.PAYLOAD, body)
+        payload.chmod(0o600)
+        return payload
+
+    def test_the_archive_is_saved_with_the_rest_and_comes_back_equal(self):
+        payload = self.transcribed()
+        metadata = self.create(103)
+        self.assertIs(metadata["complete"], True)
+        saved = {item["path"]: item for item in self.manifest(self.box / "backups" / uid(103))["files"]}
+        self.assertIn(self.PAYLOAD, saved)
+        self.assertIn(self.INFO, saved)
+        destination = self.box / "rehearsal"
+        self.addCleanup(remove, destination)
+        store = recovery.BackupStore(self.db, self.paths, self.box / "backups", extensions=NO_EXTENSIONS)
+        store.restore(uid(103), destination)
+        self.assertEqual(restored(destination, self.PAYLOAD).read_bytes(), payload.read_bytes())
+        self.assertEqual(restored(destination, self.INFO).read_bytes(), b'{"client": "claude-code"}\n')
+
+    def test_a_transcript_that_grows_or_appears_while_the_backup_is_made_does_not_stop_it(self):
+        payload = self.transcribed(b"x" * 1000)
+        late = "operations/expert-agents/transcripts/codex/01a00000-1111-7111-8111-111111111111/payload.raw"
+
+        def grow():
+            with open(payload, "ab") as stream:
+                stream.write(b"y" * 1000)
+        changes = [grow, lambda: write(self.paths.instance_root, late, b'{"type": "session_meta"}\n')]
+        pending = list(changes)
+
+        def check():
+            if list((self.box / "backups").glob(".incomplete-*/installation/files.tar")):
+                while pending:
+                    pending.pop(0)()
+
+        metadata = self.create(104, check=check)
+        self.assertEqual(pending, [])
+        self.assertIs(metadata["complete"], True)
+        # The file that grew after it was looked at is in the archive whole, and only the new folder is named.
+        archived = {member.name: body for member, body in members_of(self.box / "backups" / uid(104))}
+        self.assertEqual(len(archived[self.PAYLOAD]), 2000)
+        saved = next(item for item in self.manifest(self.box / "backups" / uid(104))["files"]
+                     if item["path"] == self.PAYLOAD)
+        self.assertEqual((saved["size"], saved["sha256"]),
+                         (2000, hashlib.sha256(archived[self.PAYLOAD]).hexdigest()))
+        self.assertEqual(metadata["not_saved"], [entry("operations/expert-agents/transcripts/codex", CHANGED)])
+
+
 class LocalTransport:
     """An unencrypted stand-in for restic: it keeps each path of a snapshot below one folder, as restic restores them."""
 

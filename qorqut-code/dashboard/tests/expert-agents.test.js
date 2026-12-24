@@ -15,7 +15,12 @@ const script = () => read('js/expert-agents.js');
 
 // The task ball's tables, as tasks.js defines them, and the two icons the tab draws.
 function context() {
-  return vm.createContext({window: {}, T_VIEW_LABEL: {}, T_VIEW_ICON: {}, AICONS: {zap: '<path d="zap"/>'},
+  const stored = new Map();
+  return vm.createContext({window: {}, localStorage: {
+      getItem: key => stored.has(String(key)) ? stored.get(String(key)) : null,
+      setItem: (key, value) => { stored.set(String(key), String(value)); },
+      removeItem: key => { stored.delete(String(key)); }},
+    T_VIEW_LABEL: {}, T_VIEW_ICON: {}, AICONS: {zap: '<path d="zap"/>'},
     aicon: name => `<svg data-icon="${name}"></svg>`,
     T_ORDER: ['open', 'working', 'waiting', 'done'],
     T_STATES: ['open', 'working', 'blocked', 'needs_input', 'waiting', 'done', 'cancelled'],
@@ -52,14 +57,28 @@ test('the tab is Ordubashy’s: named Expert agents, and the lightning glyph', (
 test('the row model, the ball’s cycle and the bodies the routes take', () => {
   const loaded = context();
   vm.runInContext(script(), loaded);
-  const row = {...loaded.expertAgentsRowModel({id: 'abc234', class: 'business-planner', name: '  Growth plan ',
-    summary: ' Plan\n the  quarter ', state: 'waiting', unread: true})};
-  assert.deepEqual(row, {id: 'abc234', classId: 'business-planner', name: 'Growth plan',
-    summary: 'Plan the quarter', state: 'waiting', unread: true});
+  const row = {...loaded.expertAgentsRowModel({id: 'abc234', class: 'business-planner', group: 'business-planner',
+    name: '  Growth plan ', display_name: ' Growth plan ', summary: ' Plan\n the  quarter ', state: 'waiting',
+    unread: true, active_at: '2026-12-15T10:00:00.000Z', folder: 'expert-agents/work/business-planner/abc234'})};
+  assert.deepEqual(row, {id: 'abc234', classId: 'business-planner', groupId: 'business-planner', name: 'Growth plan',
+    summary: 'Plan the quarter', second: 'Plan the quarter', state: 'waiting', unread: true, movable: false,
+    elsewhere: null, folder: 'expert-agents/work/business-planner/abc234',
+    activeAt: Date.parse('2026-12-15T10:00:00.000Z')});
+  // The second line is the summary, or else the day it was last active; where another client holds the conversation the
+  // line says so, and a row may be moved only when Qorqbot found it in no class folder.
+  const bare = {...loaded.expertAgentsRowModel({id: 'abc236', group: null, name: '', title: '',
+    active_at: '2026-12-15T10:00:00.000Z', movable: true, elsewhere: {app: 'claude-app', busy: true}})};
+  assert.equal(bare.name, 'Untitled');
+  assert.equal(bare.groupId, '');
+  assert.match(bare.second, /open in Claude app$/);
+  assert.equal(bare.movable, true);
+  assert.deepEqual({...bare.elsewhere}, {app: 'claude-app', busy: true});
+  assert.equal(loaded.expertAgentsRowModel({elsewhere: {app: 'terminal'}}).second, ' · open in terminal');
   // A session the model has not named reads as Untitled; a state the ball does not know reads as Open.
   const unnamed = {...loaded.expertAgentsRowModel({id: 'abc235', class: 'business-planner'})};
   assert.equal(unnamed.name, 'Untitled');
   assert.equal(unnamed.summary, '');
+  assert.equal(unnamed.second, '');
   assert.equal(unnamed.state, 'open');
   assert.equal(unnamed.unread, false);
   assert.equal(loaded.expertAgentsRowModel({id: 'abc236', state: 'not_a_state'}).state, 'open');
@@ -74,13 +93,39 @@ test('the row model, the ball’s cycle and the bodies the routes take', () => {
   assert.equal(state, 'open');
   assert.equal(loaded.expertAgentsBallNext('not_a_state'), 'open');
   assert.deepEqual([...loaded.xaStateMenu()], ['open', 'working', 'blocked', 'waiting', 'done', 'cancelled']);
-  // The state save carries the state alone; the rename carries the owner's trimmed name.
+  // The state save carries the state alone; the rename carries the owner's trimmed name; a move names only its group.
   assert.deepEqual({...loaded.expertAgentsStateBody('done')}, {state: 'done'});
   assert.deepEqual({...loaded.expertAgentsNameBody('  Quarterly plan  ')}, {name: 'Quarterly plan'});
   assert.deepEqual({...loaded.expertAgentsCreateBody({classId: 'business-planner', provider: 'claude', name: ' Q4 '})},
     {class: 'business-planner', provider: 'claude', name: 'Q4'});
   assert.deepEqual({...loaded.expertAgentsCreateBody({classId: 'business-planner', provider: '', name: '  '})},
     {class: 'business-planner'});
+  assert.deepEqual({...loaded.expertAgentsGroupBody('researcher')}, {group: 'researcher'});
+  assert.deepEqual({...loaded.expertAgentsGroupBody('')}, {group: null});
+});
+
+test('the groups are the loaded classes in their order, then everything else, newest active first', () => {
+  const loaded = context();
+  vm.runInContext(script(), loaded);
+  const groups = loaded.expertAgentsGroupList({groups: [
+      {id: 'business-planner', title: 'Business planner'}, {id: 'researcher', title: 'Researcher'}]},
+    [{id: 'a', group: 'business-planner', active_at: '2026-12-15T09:00:00.000Z'},
+     {id: 'b', group: 'business-planner', active_at: '2026-12-15T10:00:00.000Z'},
+     {id: 'c', group: null, active_at: '2026-12-15T11:00:00.000Z'},
+     {id: 'd', group: 'not-loaded', active_at: '2026-12-15T12:00:00.000Z'}]);
+  assert.deepEqual(Array.from(groups, group => [group.id, group.title, Array.from(group.rows, row => row.id)]), [
+    ['business-planner', 'Business planner', ['b', 'a']],
+    ['researcher', 'Researcher', []],
+    ['', 'Other', ['d', 'c']]]);
+  // With every session in a loaded class, the group of everything else is not drawn at all.
+  assert.deepEqual(Array.from(loaded.expertAgentsGroupList({groups: [{id: 'researcher', title: 'Researcher'}]},
+    [{id: 'a', group: 'researcher'}]), group => group.id), ['researcher']);
+  // A folded group is remembered by the browser, across the tab being left and opened again.
+  loaded.expertAgentsSaveFolded(new Set(['researcher']));
+  assert.deepEqual(Array.from(loaded.expertAgentsFolded()), ['researcher']);
+  const fresh = context();
+  vm.runInContext(script(), fresh);
+  assert.deepEqual(Array.from(fresh.expertAgentsFolded()), []);
 });
 
 async function fixture(browser, {pane = false} = {}) {
@@ -142,15 +187,22 @@ async function fixture(browser, {pane = false} = {}) {
     window.dropdowns = [];
     window.ctxMenu = (x, y, items) => { window.menus.push(items.map(item => item.label)); };
     window.dropdown = (anchor, items, pick, current) => { window.dropdowns.push({items: items.map(item => item.label), current, pick}); };
-    window.modal = () => ({el: document.body, close() {}});
+    window.modals = [];
+    window.modal = options => { window.modals.push({title: options?.title || '', body: String(options?.body || '')}); return {el: document.body, close() {}}; };
     window.opened = [];
     window.closeCalls = 0;
     window.expertAgentsOpenChat = session => { window.opened.push(session.id); };
     window.expertAgentsCloseChat = () => { window.closeCalls += 1; };
+    window.groups = [{id: 'business-planner', title: 'Business planner'}, {id: 'researcher', title: 'Researcher'}];
     window.sessions = [
-      {id: 's1', class: 'business-planner', name: 'Growth plan', summary: 'Plans the quarter with the owner.',
-        state: 'waiting', unread: true, open: true, turn_running: false},
-      {id: 's2', class: 'business-planner', name: '', summary: '', state: 'open', unread: false, open: false, turn_running: false},
+      {id: 's1', class: 'business-planner', group: 'business-planner', name: 'Growth plan', display_name: 'Growth plan',
+        summary: 'Plans the quarter with the owner.', state: 'waiting', unread: true, open: true, turn_running: false,
+        origin: 'own', folder: 'expert-agents/work/business-planner/s1', active_at: '2026-12-15T10:00:00.000Z',
+        movable: false, elsewhere: null},
+      {id: 's2', class: 'business-planner', group: 'business-planner', name: '', display_name: 'Untitled', summary: '',
+        state: 'open', unread: false, open: false, turn_running: false, origin: 'own',
+        folder: 'expert-agents/work/business-planner/s2', active_at: '2026-12-14T09:00:00.000Z', movable: false,
+        elsewhere: null},
     ];
     window.workfolder = {
       'expert-agents/work/business-planner/s1': [
@@ -165,7 +217,12 @@ async function fixture(browser, {pane = false} = {}) {
     window.writes = [];
     window.api = async url => {
       window.reads.push(url);
-      if (url === '/root/expert-agents/sessions') return {status: 'ok', data: {sessions: sessions.map(row => ({...row}))}};
+      if (url === '/root/expert-agents/sessions')
+        return {status: 'ok', data: {sessions: sessions.map(row => ({...row})), groups: groups.map(group => ({...group}))}};
+      if (url === '/root/expert-agents/classes')
+        return {status: 'ok', data: {classes: [{id: 'business-planner', title: 'Business planner'},
+          {id: 'researcher', title: 'Researcher'}], providers: [{id: 'claude', name: 'Claude Code', ready: true}],
+          default_provider: 'claude'}};
       if (url.startsWith('/root/files/directory?')) {
         const params = new URLSearchParams(url.slice(url.indexOf('?') + 1));
         const entries = (workfolder[params.get('path')] || []).map(entry => ({...entry}));
@@ -175,9 +232,14 @@ async function fixture(browser, {pane = false} = {}) {
     };
     window.post = async (url, body) => {
       window.writes.push([url, body]);
-      if (url === '/root/expert-agents/sessions/s2') return {status: 'ok', data: {...sessions[1], ...body}};
-      if (url === '/root/expert-agents/sessions/s1') return {status: 'ok', data: {...sessions[0], ...body}};
       if (url === '/root/expert-agents/sessions/s1/archive') return {status: 'ok', data: {...sessions[0]}};
+      const held = sessions.find(row => `/root/expert-agents/sessions/${row.id}` === url);
+      if (held) {
+        // The route answers the row as it now stands: an owner's name is also the name the row reads as.
+        const answer = {...held, ...body};
+        if ('name' in body) answer.display_name = body.name || held.display_name;
+        return {status: 'ok', data: answer};
+      }
       throw new Error('Unexpected write: ' + url);
     };
   });
@@ -243,45 +305,46 @@ async function paneFixture(browser, t) {
   return {page, errors, advance};
 }
 
-test('the pane timer refreshes visible Expert agents rows every ten seconds and stops on disposal', {skip: !available}, async t => {
+test('the pane timer refreshes visible Expert agents rows every three seconds and stops on disposal', {skip: !available}, async t => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
     const {page, errors, advance} = await paneFixture(browser, t);
     const title = page.locator('.xa-row[data-id="s1"] .ntrttl');
     assert.ok(await title.isVisible());
-    await page.evaluate(() => { sessions[0].name = 'Changed elsewhere'; });
-    await advance(9999, [0]);
+    await page.evaluate(() => { sessions[0].name = 'Changed elsewhere'; sessions[0].display_name = 'Changed elsewhere'; });
+    await advance(2999, [0]);
     assert.equal(await title.textContent(), 'Growth plan');
-    assert.equal(await page.evaluate(() => focusTicks), 10); // Mount and nine shared ticks.
-    await advance(1, [0, 10000]);
+    assert.equal(await page.evaluate(() => focusTicks), 3); // Mount and two shared ticks.
+    await advance(1, [0, 3000]);
     assert.equal(await title.textContent(), 'Changed elsewhere');
-    const first = [0, 10000, 20000];
-    await advance(10000, first);
+    const first = [0, 3000, 6000];
+    await advance(3000, first);
 
     await page.evaluate(() => { Object.defineProperty(document, 'hidden', {configurable: true, value: true}); });
-    await advance(20000, first);
+    await advance(6000, first);
     await page.evaluate(() => { delete document.hidden; });
-    const resumed = [...first, 41000];
+    const resumed = [...first, 13000];
     await advance(1000, resumed);
     await page.evaluate(() => { window.currentAgent = false; });
-    await advance(10000, resumed);
+    await advance(3000, resumed);
     await page.evaluate(() => { window.currentAgent = true; _agpad.open = false; agpadVisibility(_agpad); });
-    await advance(10000, resumed);
+    await advance(3000, resumed);
     await page.evaluate(() => { _agpad.open = true; agpadVisibility(_agpad); _agpad.el.remove(); });
-    await advance(10000, resumed);
+    await advance(3000, resumed);
     await page.evaluate(() => { document.body.append(_agpad.el); agpadSetView(_agpad, 'focus'); });
     assert.equal(await title.count(), 0);
-    await advance(10000, resumed);
+    await advance(3000, resumed);
 
     await page.evaluate(() => agpadSetView(_agpad, 'expert_agents'));
-    const remounted = [...resumed, 81000];
-    await advance(9999, remounted);
+    const remounted = [...resumed, 25000];
+    await advance(2999, remounted);
     assert.ok(await title.isVisible());
-    await advance(1, [...remounted, 91000]);
+    await advance(1, [...remounted, 28000]);
 
     // Hold a scheduled answer until the pane is disposed, with its old DOM still connected.
     await page.evaluate(() => {
       sessions[0].name = 'Late answer';
+      sessions[0].display_name = 'Late answer';
       const read = window.api;
       window.api = async url => {
         const answer = read(url);
@@ -289,17 +352,17 @@ test('the pane timer refreshes visible Expert agents rows every ten seconds and 
         return answer;
       };
     });
-    const last = [...remounted, 91000, 101000];
-    await advance(10000, last);
+    const last = [...remounted, 28000, 31000];
+    await advance(3000, last);
     await page.evaluate(() => { agpadDispose(); release(); });
-    await advance(20000, last);
+    await advance(6000, last);
     assert.equal(await title.textContent(), 'Changed elsewhere');
     assert.deepEqual(await page.evaluate(() => intervals), [1000]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
 
-test('the pane timer counts ten seconds from the immediate refresh when chat marks a reply seen', {skip: !available}, async t => {
+test('the pane timer counts three seconds from the immediate refresh when chat marks a reply seen', {skip: !available}, async t => {
   const browser = await chromium.launch({headless: true, executablePath: executable});
   try {
     const {page, errors, advance} = await paneFixture(browser, t);
@@ -326,14 +389,16 @@ test('the pane timer counts ten seconds from the immediate refresh when chat mar
     });
     await page.addScriptTag({path: path.join(root, 'js/expert-chat.js')});
     const row = page.locator('.xa-row[data-id="s1"]');
-    await advance(4600, [0]);
+    await advance(3000, [0, 3000]);
     await row.dispatchEvent('click');
-    await advance(399, [0]);
+    await advance(399, [0, 3000]);
     assert.equal(await row.getAttribute('data-unread'), 'true');
-    await advance(1, [0, 5000]);
+    await advance(1, [0, 3000, 3400]);
     assert.equal(await row.getAttribute('data-unread'), null);
-    await advance(9999, [0, 5000]);
-    await advance(1, [0, 5000, 15000]);
+    // The next poll counts from the refresh the mark asked for, not from the poll before it: three seconds later is
+    // the pane's tick at 7000 ms, since the one after the mark is at 3400 ms.
+    await advance(3599, [0, 3000, 3400]);
+    await advance(1, [0, 3000, 3400, 7000]);
     assert.deepEqual(await page.evaluate(() => writes), [['/root/expert-agents/sessions/s1/seen', {}]]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
@@ -350,7 +415,8 @@ test('the nav lists sessions with the ball, the name, one summary line and the u
       unread: row.hasAttribute('data-unread'),
     }))), [
       {name: 'Growth plan', summary: 'Plans the quarter with the owner.', ball: 'ball waiting', unread: true},
-      {name: 'Untitled', summary: '', ball: 'ball open', unread: false},
+      // A session with no summary shows the day it was last active instead.
+      {name: 'Untitled', summary: '14 Dec', ball: 'ball open', unread: false},
     ]);
     assert.equal(await page.locator('#xa-foot').textContent(), '2 sessions');
 
@@ -372,6 +438,121 @@ test('the nav lists sessions with the ball, the name, one summary line and the u
     assert.deepEqual(picker, {items: ['Open', 'Working', 'Blocked', 'Waiting', 'Done', 'Cancelled'], current: 'waiting'});
     await page.click('[data-id="s1"]', {button: 'right'});
     assert.deepEqual(await page.evaluate(() => menus.at(-1)), ['Rename', 'Archive']);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('a group folds its rows away, keeps the unread dot, and stays folded when the tab is opened again', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    // The loaded classes in their order, each header with its count; the group of everything else is not drawn here.
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.xa-group')].map(node => [
+      node.dataset.group, node.querySelector('.xa-gtitle').textContent, node.querySelector('.xa-gcount').textContent])),
+      [['business-planner', 'Business planner', '2'], ['researcher', 'Researcher', '0']]);
+    const header = page.locator('.xa-group[data-group="business-planner"]');
+    await header.click();
+    assert.equal(await header.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('.xa-row').count(), 0);
+    // A folded group with something new in it keeps the row's own unread dot.
+    assert.equal(await header.getAttribute('data-unread'), 'true');
+    // The group's + starts a new chat with that group's class chosen, and does not fold the group.
+    await page.click('.xa-group[data-group="researcher"] .xa-gnew');
+    await page.waitForFunction(() => window.modals.length === 1);
+    assert.equal(await page.evaluate(() => window.modals[0].title), 'New chat');
+    assert.match(await page.evaluate(() => window.modals[0].body), /<option value="researcher" selected>Researcher<\/option>/);
+    assert.equal(await page.locator('.xa-group[data-group="researcher"]').getAttribute('aria-expanded'), 'true');
+    // Leaving the tab and coming back keeps the fold.
+    await page.evaluate(() => { p.workspaceDispose(); expertAgentsMount(p); });
+    await page.locator('.xa-group[data-group="business-planner"]').waitFor();
+    assert.equal(await page.locator('.xa-group[data-group="business-planner"]').getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('.xa-row').count(), 0);
+    // Space on a focused header folds and unfolds it as a click does.
+    await page.locator('.xa-group[data-group="business-planner"]').focus();
+    await page.keyboard.press(' ');
+    assert.equal(await page.locator('.xa-group[data-group="business-planner"]').getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('.xa-row').count(), 2);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('a double-click renames in the row; a poll while typing keeps the text and Escape restores the name', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.locator('.xa-row[data-id="s1"]').dblclick();
+    const field = page.locator('.xa-row[data-id="s1"] .xa-namein');
+    await field.waitFor();
+    await field.fill('Quarterly plan');
+    // An answer with another session's change arrives while the name is being typed: the field keeps its text.
+    await page.evaluate(() => { sessions[1].summary = 'Changed elsewhere'; p.expertAgentsState.polledAt = 0; expertAgentsTick(p); });
+    await page.waitForFunction(() => document.querySelector('.xa-row[data-id="s2"] .xa-sum')?.textContent === 'Changed elsewhere');
+    assert.equal(await page.locator('.xa-row[data-id="s1"] .xa-namein').inputValue(), 'Quarterly plan');
+    // Escape puts the stored name back and sends nothing.
+    await page.keyboard.press('Escape');
+    await page.locator('.xa-row[data-id="s1"] .ntrttl').waitFor();
+    assert.equal(await page.locator('.xa-row[data-id="s1"] .ntrttl').textContent(), 'Growth plan');
+    assert.deepEqual(await page.evaluate(() => writes.filter(([url]) => url === '/root/expert-agents/sessions/s1')), []);
+    // Enter saves the owner's name, in the row too.
+    await page.locator('.xa-row[data-id="s1"]').dblclick();
+    await page.locator('.xa-row[data-id="s1"] .xa-namein').fill('Quarterly plan');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.writes.some(([url, body]) => url === '/root/expert-agents/sessions/s1' && body.name === 'Quarterly plan'));
+    await page.locator('.xa-row[data-id="s1"] .ntrttl').waitFor();
+    assert.equal(await page.locator('.xa-row[data-id="s1"] .ntrttl').textContent(), 'Quarterly plan');
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('a session that appears in the answer is drawn by the next poll, and a found one is dragged to a group', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    // A conversation Qorqbot found on disk: no class folder, so it is drawn in the group of everything else and may be
+    // dragged. The answer changes; the next poll draws it without a reload.
+    await page.evaluate(() => {
+      sessions.push({id: 's3', class: null, group: null, name: '', display_name: 'A terminal chat', summary: '',
+        title: '', state: 'open', unread: false, open: false, turn_running: false, origin: 'found', movable: true,
+        folder: 'expert-agents', active_at: '2026-12-15T12:00:00.000Z', elsewhere: null});
+      p.expertAgentsState.polledAt = 0;
+      expertAgentsTick(p);
+    });
+    await page.locator('.xa-row[data-id="s3"]').waitFor();
+    assert.equal(await page.locator('.xa-row[data-id="s3"] .ntrttl').textContent(), 'A terminal chat');
+    assert.equal(await page.locator('.xa-group[data-group=""] .xa-gtitle').textContent(), 'Other');
+    assert.equal(await page.locator('.xa-row[data-id="s3"]').getAttribute('draggable'), 'true');
+    assert.equal(await page.locator('.xa-row[data-id="s1"]').getAttribute('draggable'), null,
+      'a session Qorqbot created is not dragged');
+    // Dropping it on another group's header saves that group and nothing else.
+    await page.evaluate(() => {
+      const source = document.querySelector('.xa-row[data-id="s3"]');
+      const target = document.querySelector('.xa-group[data-group="researcher"]');
+      const data = new DataTransfer();
+      source.dispatchEvent(new DragEvent('dragstart', {bubbles: true, dataTransfer: data}));
+      target.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: data}));
+      target.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: data}));
+      source.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: data}));
+    });
+    await page.waitForFunction(() => window.writes.some(([url, body]) => url === '/root/expert-agents/sessions/s3' && body.group === 'researcher'));
+    assert.deepEqual(await page.evaluate(() => writes.filter(([url]) => url === '/root/expert-agents/sessions/s3')),
+      [['/root/expert-agents/sessions/s3', {group: 'researcher'}]]);
+    // The row is drawn under the group it was dropped on, and the group of everything else is gone with its last row.
+    await page.waitForFunction(() => document.querySelector('.xa-row[data-id="s3"]')?.previousElementSibling?.dataset.group === 'researcher');
+    assert.equal(await page.locator('.xa-group[data-group=""]').count(), 0);
+    // A row of a group is a target too: dropping on one moves the conversation into that row's group.
+    await page.evaluate(() => {
+      const source = document.querySelector('.xa-row[data-id="s3"]');
+      const target = document.querySelector('.xa-row[data-id="s1"]');
+      const data = new DataTransfer();
+      source.dispatchEvent(new DragEvent('dragstart', {bubbles: true, dataTransfer: data}));
+      target.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: data}));
+      target.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: data}));
+      source.dispatchEvent(new DragEvent('dragend', {bubbles: true, dataTransfer: data}));
+    });
+    await page.waitForFunction(() => window.writes.filter(([url]) => url === '/root/expert-agents/sessions/s3').length === 2);
+    await page.waitForFunction(() => document.querySelector('.xa-row[data-id="s3"]')?.previousElementSibling?.dataset.group === 'business-planner');
+    assert.deepEqual(await page.evaluate(() => writes.filter(([url]) => url === '/root/expert-agents/sessions/s3').map(([, body]) => body)),
+      [{group: 'researcher'}, {group: 'business-planner'}]);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
@@ -412,7 +593,7 @@ test('the work folder is the selected session’s, read with the Files route and
     const before = await reads();
     await page.evaluate(() => expertAgentsTick(p));
     assert.equal(await reads(), before);
-    await page.evaluate(() => { p.expertAgentsState.polledAt -= 10000; expertAgentsTick(p); });
+    await page.evaluate(() => { p.expertAgentsState.polledAt -= 3000; expertAgentsTick(p); });
     await page.waitForFunction(count => window.reads.filter(url => url === '/root/expert-agents/sessions').length === count + 1, before);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }

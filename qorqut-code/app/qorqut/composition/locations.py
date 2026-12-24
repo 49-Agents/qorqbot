@@ -2,7 +2,9 @@
 
 A project is located by its registered ``slug``, which is its folder (a subproject by its stored ``folder``, inside its
 parent's folder); an agent by its registered
-agent identity. The stored ``workspace`` column, display names, tags and role names never select a
+agent identity. An Expert class is no registered row: its own folder is ``expert-agents/work/<class id>``, beside its
+sessions, and it is selected by the deterministic principal of a loaded class. The stored
+``workspace`` column, display names, tags and role names never select a
 location, and no probing of an older root happens here. Every function only derives and validates a path (symlinks
 of existing parts are refused by ``InstancePaths``); nothing is created.
 
@@ -46,8 +48,30 @@ def project_code(paths, project) -> Path:
 
 
 def agent_workspace(paths, agent_id) -> Path:
-    """The registered agent's workspace below ``operations/agents``."""
+    """The registered agent's workspace below ``operations/agents``, or an Expert class's own folder.
+
+    A class is no registered agent: the exports of the extensions it holds and every file it names live in its own folder,
+    ``expert-agents/work/<class id>``, which its sessions are beside. Every other identity keeps ``operations/agents``."""
+    class_id = _expert_class(paths, agent_id)
+    if class_id is not None:
+        return _selected(paths, lambda: paths.expert_workspace(class_id))
     return _selected(paths, lambda: paths.agent_workspace(agent_id))
+
+
+def _expert_class(paths, agent_id):
+    """The id of the Expert class whose principal ``agent_id`` is, or None.
+
+    The policy answers the same question the same way (``expert_agents.identity.class_for``): a directory listing of the
+    loaded classes, and a class is read only when one matches. A registered agent therefore never reaches a class folder."""
+    try:
+        root = getattr(paths, "expert_agents", None)
+    except InstancePathError:
+        return None
+    if root is None:
+        return None
+    from qorqut.expert_agents.identity import class_for
+    class_def = class_for(Path(root), agent_id)
+    return class_def.id if class_def is not None else None
 
 
 def reserve_graph_root(project, relative_path) -> None:

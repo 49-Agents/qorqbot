@@ -644,7 +644,8 @@ class SignoffService:
             "id": platform.get("id") or self.id_factory(), "category": descriptor.signoff_category,
             "execution_job_id": platform.get("execution_job_id"), "review_scope_kind": "global" if plan.review_project_id is None else "project",
             "proposer_principal_id": context.principal_id,
-            "proposer_agent_id": context.agent_id, "initiated_by_principal_id": context.initiated_by_principal_id,
+            "proposer_agent_id": self._proposer_agent_id(context, uow),
+            "initiated_by_principal_id": context.initiated_by_principal_id,
             "operation_name": plan.operation_name, "operation_version": plan.operation_version,
             "proposal_revision": revision, "payload_hash": plan.payload_hash, "change_set": plan.canonical,
             "preview_json": plain(plan.preview), "expected_targets_json": plain(plan.expected_targets),
@@ -665,6 +666,18 @@ class SignoffService:
         summary["review_scope"] = plain(plan.review_scope)
         summary["category"] = row["category"]
         return OperationResult(context.request_id, "signoff_required", signoff=summary)
+
+    def _proposer_agent_id(self, context, uow):
+        """The proposer's registered agent, or None for a principal no ``agent_profiles`` row names.
+
+        The row keeps the proposer's principal in every case, and the owner reads its name there. An Expert class proposes
+        as its own class principal and holds no agent registration, so the agent column stays empty for it; a registered
+        agent's proposal records its agent id exactly as before."""
+        agent = context.agent_id
+        if agent is None or uow.connection.execute(
+                "SELECT 1 FROM agent_profiles WHERE agent_id=?", (agent,)).fetchone() is None:
+            return None
+        return agent
 
     def _proposer_context(self, plan, uow):
         loader = getattr(self.app.policy, "context_for", None)
@@ -1040,7 +1053,7 @@ class SignoffService:
         """End an approval that was not applied, for a caller that runs while the service is stopped."""
         self._record_failure(signoff_id, error)
 
-    def _record_failure(self, signoff_id, error):
+    def _record_failure(self, signoff_id, error, *, delivery=False, delivered=False):
         with self.database.read() as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
             if not row or row["state"] != "approved":
@@ -1068,11 +1081,20 @@ class SignoffService:
                 unchanged = recognized = False
             if unchanged:
                 self.file_applier.release_unchanged(signoff_id, error)
+        if delivered:
+            message = (f"Delivery was accepted, but recording the final receipt failed: {error.message}"
+                       if error.message else "Delivery was accepted, but recording the final receipt failed")
+            error = DomainError(error.code, message, retryable=error.retryable,
+                                field_errors=error.field_errors, current_revision=error.current_revision,
+                                details=error.details)
         authority_conflict = error.code in CONFLICTS
-        state = "conflicted" if authority_conflict and unchanged else "failed"
-        retryable = recognized and not authority_conflict and error.code in {"busy", "file_apply_failed", "operation_failed", "storage_error", "maintenance"}
+        effect_unchanged = unchanged and not delivered
+        state = "conflicted" if authority_conflict and effect_unchanged else "failed"
+        retryable = recognized and not authority_conflict and (
+            error.code in {"busy", "file_apply_failed", "operation_failed", "storage_error", "maintenance"}
+            or (delivery and bool(error.retryable)))
         details = error.to_dict()
-        details.update(retryable=retryable, effect_status="none" if unchanged else "partial_or_uncertain")
+        details.update(retryable=retryable, effect_status="none" if effect_unchanged else "partial_or_uncertain")
         with self.database.transaction(operation="signoffs_apply.record_failure") as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
             if row["state"] != "approved":
@@ -1126,18 +1148,26 @@ class SignoffService:
                 raise
 
     def _run_claimed(self, signoff_id):
+        delivering = False
+        delivered = False
         try:
             with self.database.transaction(operation="signoffs_apply.run_claimed") as uow:
                 row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE id = ?", (signoff_id,)).fetchone())
                 if row is None or row["state"] != "approved":
                     return None
                 context, plan = self._validate(row, uow, approved=True)
+                descriptor = self.app.registry.get(plan.operation_name)
                 has_files = any(change.kind == "file" for change in plan.changes)
                 if has_files and self.file_applier is None:
                     raise DomainError("operation_unavailable", "Managed file executor is not installed")
                 ApplyReceipts(uow).claim_resources(signoff_id)
             if has_files:
                 self.file_applier.apply(signoff_id)
+            if descriptor.deliver is not None:
+                delivering = True
+                descriptor.deliver(context, plan)
+                delivering = False
+                delivered = True
             with self.database.transaction(operation="signoffs_apply.run_claimed") as uow:
                 row = uow.repository("signoffs", project_id=plan.review_project_id).get(signoff_id, required=True)
                 if row["state"] != "approved":
@@ -1150,10 +1180,11 @@ class SignoffService:
                     "apply_result_json": result.to_dict(), "error_json": None}, uow)
                 return self._dto(row, uow, ctx=context)
         except DomainError as exc:
-            self._record_failure(signoff_id, exc)
+            self._record_failure(signoff_id, exc, delivery=delivering, delivered=delivered)
         except Exception as exc:
             self.last_worker_error = type(exc).__name__
-            self._record_failure(signoff_id, DomainError("operation_failed", "Prepared application failed"))
+            self._record_failure(signoff_id, DomainError("operation_failed", "Prepared application failed"),
+                                 delivery=delivering, delivered=delivered)
         return None
 
     def run_pending(self, *, limit=50):

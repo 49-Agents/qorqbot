@@ -26,6 +26,7 @@ except ImportError:  # the service extras are not installed
 
 from qorqut.expert_agents import http
 from qorqut.expert_agents.http import ExpertHttp
+from qorqut.expert_agents.store import FOUND_FIELDS
 from qorqut.managed_runtime import state as layout
 
 OWNER = "owner-principal"
@@ -72,7 +73,9 @@ class FakeStore:
     def rename(self, session_id, name):
         self.calls.append(("rename", (session_id, name), {}))
         row = self._row(session_id)
-        row.update(name=name, name_by="owner")
+        row.update(name=name)
+        if "name_by" in row:                      # a store row of Qorqbot's own; a found row has no such field
+            row["name_by"] = "owner"
         return dict(row)
 
     def set_state(self, session_id, state):
@@ -113,6 +116,7 @@ class FakeRuntime:
     def __init__(self):
         self.calls, self.ticks = [], 0
         self.status_view = {"open": True, "turn_running": False, "client": "claude", "conversation_id": CONVERSATION}
+        self.option_defaults_view = None        # a found conversation's transcript model, when a test sets one
 
     def status(self, session_id):
         self.calls.append(("status", (session_id,), {}))
@@ -141,9 +145,12 @@ class FakeRuntime:
     def tick(self):
         self.ticks += 1
 
-    def role_defaults(self, provider):
-        self.calls.append(("role_defaults", (provider,), {}))
-        return {"claude": ("opus", "medium"), "codex": ("gpt-6-luna", "high")}[provider]
+    def option_defaults(self, row):
+        self.calls.append(("option_defaults", (), {"row": row}))
+        if self.option_defaults_view is not None:
+            return self.option_defaults_view
+        provider = row.get("provider") or row.get("client")
+        return {"claude": ("opus", "medium"), "codex": ("gpt-6-luna", "high")}.get(provider, (None, None))
 
     def apply_options(self, session_id, model=None, effort=None):
         self.calls.append(("apply_options", (session_id, model, effort), {}))
@@ -219,6 +226,19 @@ class RouteTest(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         layout.write_json_private(folder / "host.json", {"schema_version": 1, "state": "ready", "client": client,
                                                         "session_id": conversation, "transcript_path": str(transcript)})
+
+    def found_row(self, **overrides):
+        """One conversation found on disk, in the main folder: movable, in the group of everything else, no model of its own."""
+        row = {"id": "fnd234", "uuid": "33333333-3333-4333-8333-333333333333", "client": "claude",
+               "conversation_id": CONVERSATION, "home": str(self.folder / "claude"), "default_home": True,
+               "path": str(self.folder / "conversation.jsonl"), "cwd": str(self.classes_root), "class": None,
+               "group": None, "name": "", "title": "From the terminal", "first_message": "Hello", "state": "open",
+               "archived": False, "model": None, "effort": None, "created_at": "2026-12-08T09:00:00.000Z",
+               "updated_at": "2026-12-08T09:00:00.000Z", "last_active_at": "2026-12-08T10:00:00.000Z",
+               "last_reply_at": None, "seen_at": None}
+        row.update(overrides)
+        self.assertEqual(set(row), set(FOUND_FIELDS))
+        return row
 
     def transcript(self, records):
         path = self.folder / "transcript.jsonl"
@@ -326,9 +346,33 @@ class RouteTest(unittest.TestCase):
     def test_archive_closes_the_host_first_and_answers_the_row(self):
         self.runtime.status_view["open"] = True
         row = self.data(self.post(f"sessions/{SESSION}/archive"))
-        self.assertEqual(self.runtime.names(), ["close"])
+        self.assertEqual(self.runtime.names(), ["close", "status"])
         self.assertEqual(self.store.names(), ["archive"])
         self.assertTrue(row["archived"])
+        self.assertEqual(row["display_name"], "Quarter plan", "the answer is the row the list draws")
+
+    def test_every_change_answers_the_row_the_list_draws(self):
+        # The dashboard updates its row from this answer alone: it carries the presented fields, not the store's bare record.
+        fields = {"unread", "open", "turn_running", "origin", "group", "display_name", "folder", "active_at", "movable",
+                  "elsewhere"}
+        renamed = self.data(self.post(f"sessions/{SESSION}", {"name": "The plan"}))
+        self.assertLessEqual(fields, set(renamed), sorted(fields - set(renamed)))
+        self.assertEqual((renamed["display_name"], renamed["group"], renamed["origin"], renamed["movable"]),
+                         ("The plan", "business-planner", "own", False))
+        created = self.data(self.post("sessions", {"class": "business-planner", "name": "New"}))
+        self.assertLessEqual(fields, set(created))
+        self.assertEqual(created["display_name"], "New")
+        seen = self.data(self.post(f"sessions/{SESSION}/seen"))
+        self.assertLessEqual(fields, set(seen))
+        self.assertFalse(seen["unread"])
+        archived = self.data(self.post(f"sessions/{SESSION}/archive"))
+        self.assertLessEqual(fields, set(archived))
+        # A conversation found on disk answers with its own presentation: where it came from and whether it can move.
+        self.store.rows["fnd234"] = self.found_row()
+        found = self.data(self.post("sessions/fnd234", {"name": "From the terminal"}))
+        self.assertLessEqual(fields, set(found))
+        self.assertEqual((found["origin"], found["movable"], found["display_name"], found["group"]),
+                         ("found", True, "From the terminal", None))
 
     def test_seen_marks_the_row_seen_now(self):
         row = self.data(self.post(f"sessions/{SESSION}/seen"))
@@ -436,13 +480,20 @@ class RouteTest(unittest.TestCase):
         data = self.data(self.get(f"sessions/{SESSION}/chat/options"))
         self.assertEqual(data, {"client": "claude", "model": None, "effort": None,
                                 "default_model": "opus", "default_effort": "medium", "applied": False})
-        self.assertEqual(self.runtime.calls, [("role_defaults", ("claude",), {})])
+        self.assertEqual(self.runtime.names(), ["option_defaults"])
         self.assertEqual(self.store.names(), ["get"])
         # The client is the row's own, fixed at creation: a Codex session is offered Codex's defaults.
         self.store.rows[SESSION].update(provider="codex", model="gpt-6-astra", effort="low")
         codex = self.data(self.get(f"sessions/{SESSION}/chat/options"))
         self.assertEqual(codex, {"client": "codex", "model": "gpt-6-astra", "effort": "low",
                                  "default_model": "gpt-6-luna", "default_effort": "high", "applied": False})
+        # A conversation found on disk with no model of its own answers the model its transcript used last, by the same
+        # rule the start uses: the role's default is not the model it runs on.
+        self.store.rows["fnd234"] = self.found_row()
+        self.runtime.option_defaults_view = ("haiku", "medium")
+        found = self.data(self.get("sessions/fnd234/chat/options"))
+        self.assertEqual((found["client"], found["model"], found["default_model"], found["default_effort"]),
+                         ("claude", None, "haiku", "medium"))
 
     def test_a_set_model_and_effort_are_stored_and_handed_to_the_open_session(self):
         row = self.data(self.post(f"sessions/{SESSION}/chat/options", {"model": "sonnet", "effort": "high"}))
@@ -503,6 +554,13 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(data["client"], "claude")
         self.assertEqual([model["id"] for model in data["models"]], ["opus"])
         self.assertEqual(data["current"]["model"], "claude-test-1")
+        # A conversation found on disk without a model of its own shows the model its transcript used last, so the pill
+        # names the model the session goes on with.
+        self.store.rows["fnd234"] = self.found_row()
+        self.runtime.option_defaults_view = ("haiku", "medium")
+        with mock.patch.object(model_catalog, "catalog", lambda client: catalog):
+            found = self.data(self.get("sessions/fnd234/chat/models"))
+        self.assertEqual(found["current"]["model"], "haiku")
         # A client that could not be asked has no list, and nothing is made up for it.
         with mock.patch.object(model_catalog, "catalog", lambda client: None):
             empty = self.data(self.get(f"sessions/{SESSION}/chat/models"))

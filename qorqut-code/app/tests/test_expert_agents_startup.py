@@ -169,7 +169,7 @@ class StartupText(unittest.TestCase):
         text = self.text(copied=[("Projects", PROJECTS_BODY), ("User Preferences", "Use short lists.")],
                          live=[("Waiting on you", "One signoff waits.")])
         self.assertEqual(text.splitlines()[-1],
-                         "Not available at open: Context Home, Response Style, Recent decisions (last 14 days). "
+                         "Not available at open: Context Home, Response Style, Decisions that hold now. "
                          "Read them with the tools.")
         self.assertIn("## Waiting on you\nOne signoff waits.", text)
 
@@ -182,12 +182,12 @@ class StartupText(unittest.TestCase):
     def test_the_block_drops_whole_sections_from_its_end_until_it_fits(self):
         copied = [("Projects", "p" * 14500), ("Context Home", "c" * 14500), ("Response Style", "r" * 14500),
                   ("User Preferences", "u" * 14500)]
-        live = [("Waiting on you", "w" * 600), ("Recent decisions (last 14 days)", "d" * 1400)]
+        live = [("Waiting on you", "w" * 600), ("Decisions that hold now", "d" * 1400)]
         text = self.text(copied=copied, live=live)
         self.assertLessEqual(len(text), startup.MAX_CHARACTERS)
-        self.assertNotIn("## Recent decisions", text)
+        self.assertNotIn("## Decisions that hold now", text)
         self.assertIn("## Waiting on you", text)
-        self.assertTrue(text.endswith("Not available at open: Recent decisions (last 14 days) (too large). "
+        self.assertTrue(text.endswith("Not available at open: Decisions that hold now (too large). "
                                       "Read them with the tools."))
 
     def test_a_block_that_cannot_be_made_is_its_header_and_the_fallback_line(self):
@@ -351,7 +351,7 @@ class OwnerCallReads(unittest.TestCase):
         self.assertEqual(owner_data, mcp_data)
         public = mcp_data["state"]["decisions"][0]["id"]
         self.assertNotEqual(public, internal)
-        body = self.render(startup.owner_call(self.app))["Recent decisions (last 14 days)"]
+        body = self.render(startup.owner_call(self.app))["Decisions that hold now"]
         self.assertIn(f"(decision {public})", body)
         self.assertNotIn(internal, body)
 

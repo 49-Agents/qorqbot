@@ -10,17 +10,22 @@ The answers below match the real handlers:
   ``{item, revision, state, text}``; ``state`` is built by
   ``qorqut-code/qorqut-operations/qorqut_operations/timeline/state.py:76`` (``state``): ``goal`` and each ``decisions``
   entry carry ``{id, text, created_at, sequence}``.
+- ``tasks_list``: ``qorqut-code/qorqut-operations/qorqut_operations/tasks/operations.py:565`` (``list_tasks``), which
+  answers ``{tasks, next_cursor}`` and keeps only the statuses its ``statuses`` filter names (``schema.py:27``). The MCP
+  route compacts every row to ``TASK_INDEX_FIELDS`` (``mcp_presentation.py:160``).
 """
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from qorqut.expert_agents import snapshot
 
 NOW = datetime(2026, 12, 11, 12, 41, tzinfo=timezone.utc)
 PROJECTS = [{"id": "alpha", "name": "Alpha"}, {"id": "beta", "name": "Beta"}]
-FOOTER = 'Older or fuller: timeline_get(item={"type":"project","id":...}).'
+FOOTER = 'Older or fuller: timeline_get(item={"type":"project"|"task","id":...}).'
 WAITING_FOOTER = 'Full list: signoffs_list(states=["pending"]); details: signoffs_get(signoff_id).'
 NOTHING_WAITING = "Nothing is waiting on you."
+NOTHING_DECIDED = "No decision holds now."
+OPEN_STATUSES = ["open", "working", "waiting", "blocked"]
 
 
 def page(*rows, next_cursor=None):
@@ -54,20 +59,54 @@ def timeline(project, *, goal=None, decisions=()):
             "text": f'Project "{project}" — what holds now (revision 7)'}
 
 
-class Calls:
-    """A fake ``call``: it records each question and answers pages in order and timelines by project id."""
+def task_timeline(project, identity, *, decisions=(), goal=None):
+    """One ``timeline_get`` answer for a Task, which names its own project."""
+    item = {"type": "task", "id": identity, "project_id": project}
+    return {"item": item, "revision": 3,
+            "state": {"item": item, "revision": 3, "goal": goal, "decisions": list(decisions), "facts": [],
+                      "progress": None, "questions": []},
+            "text": f'Task "{identity}" — what holds now (revision 3)'}
 
-    def __init__(self, pages=(), timelines=None):
-        self.pages, self.timelines, self.asked = list(pages), dict(timelines or {}), []
+
+def task_page(*rows, next_cursor=None):
+    """One ``tasks_list`` answer, as the MCP route presents it."""
+    return {"tasks": list(rows), "next_cursor": next_cursor}
+
+
+def open_task(identity, title, *, project="alpha", status="open", updated=None):
+    """One compact ``tasks_list`` row for a Task its Project (or Global) holds."""
+    row = {"id": identity, "project_id": project, "revision": 2, "title": title, "status": status, "kind": "task",
+           "assignees": [], "workers": [], "unresolved_blockers": []}
+    if updated:
+        row["updated_at"] = updated
+    return row
+
+
+def asked_task_list(calls, project):
+    """The ``tasks_list`` question one scope was read with."""
+    return next(arguments for name, arguments in calls.asked
+                if name == "tasks_list" and arguments.get("project_id") == project)
+
+
+class Calls:
+    """A fake ``call``: it records each question and answers Signoff pages in order, Task lists by scope and timelines by
+    item id. As the real ``tasks_list`` does, it keeps only the statuses the question names."""
+
+    def __init__(self, pages=(), timelines=None, tasks=None):
+        self.pages, self.timelines, self.tasks, self.asked = list(pages), dict(timelines or {}), dict(tasks or {}), []
 
     def __call__(self, name, arguments):
         self.asked.append((name, arguments))
         if name == "signoffs_list":
             answer = self.pages.pop(0) if self.pages else page()
-            if isinstance(answer, Exception):
-                raise answer
-            return answer
-        answer = self.timelines[arguments["item"]["id"]]
+        elif name == "tasks_list":
+            answers = self.tasks.get(arguments.get("project_id"))
+            answer = answers.pop(0) if answers else task_page()
+            if isinstance(answer, dict) and arguments.get("statuses"):
+                statuses = set(arguments["statuses"])
+                answer = {**answer, "tasks": [row for row in answer.get("tasks", []) if row.get("status") in statuses]}
+        else:
+            answer = self.timelines[arguments["item"]["id"]]
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -83,15 +122,15 @@ class Snapshot(unittest.TestCase):
         calls = Calls([page(signoff("s1", "2026-12-10T08:00:00Z"))],
                       {"alpha": timeline("alpha"), "beta": timeline("beta")})
         self.assertEqual([title for title, _ in snapshot.render(calls, PROJECTS, NOW)],
-                         ["Waiting on you", "Recent decisions (last 14 days)"])
+                         ["Waiting on you", "Decisions that hold now"])
 
     def test_a_failed_signoff_read_leaves_the_section_out(self):
         calls = Calls([RuntimeError("unavailable")],
                       {"alpha": timeline("alpha", decisions=[decision("d1", "2026-12-05T08:00:00Z", "Ship it")]),
                        "beta": timeline("beta")})
         sections = self.sections(calls)
-        self.assertEqual(list(sections), ["Recent decisions (last 14 days)"])
-        self.assertEqual(sections["Recent decisions (last 14 days)"].splitlines(), [
+        self.assertEqual(list(sections), ["Decisions that hold now"])
+        self.assertEqual(sections["Decisions that hold now"].splitlines(), [
             "### Alpha",
             "- 2026-12-05 · Ship it (decision d1)",
             FOOTER])
@@ -199,26 +238,26 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(self.sections(calls)["Waiting on you"].splitlines()[0],
                          f"- 2026-12-10 · Alpha · {title[:120]}… (signoff s1; change)")
 
-    # -- section 2: the last 14 days of project decisions ------------------------------------------------------------
+    # -- section 2: every decision that holds now --------------------------------------------------------------------
 
-    def test_decisions_are_kept_for_exactly_fourteen_days(self):
+    def test_a_decision_from_thirty_days_ago_is_shown(self):
         calls = Calls([page()], {
             "alpha": timeline("alpha", decisions=[
-                decision("inside", "2026-11-27T12:41:00Z", "Exactly fourteen days old"),
-                decision("outside", "2026-11-27T12:40:59Z", "One second too old"),
-                decision("future", "2026-12-11T12:41:01Z", "Later than the open")]),
+                decision("old", (NOW - timedelta(days=30)).isoformat(), "Thirty days old"),
+                decision("older", "2026-01-04T08:00:00Z", "Eleven months old")]),
             "beta": timeline("beta")})
-        body = self.sections(calls)["Recent decisions (last 14 days)"]
-        self.assertIn("Exactly fourteen days old (decision inside)", body)
-        self.assertNotIn("One second too old", body)
-        self.assertNotIn("Later than the open", body)
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "- 2026-11-11 · Thirty days old (decision old)",
+            "- 2026-01-04 · Eleven months old (decision older)",
+            FOOTER])
 
     def test_decisions_are_grouped_by_project_and_newest_first_inside_each(self):
         calls = Calls([page()], {
             "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-01T08:00:00Z", "Alpha early"),
                                                   decision("a2", "2026-12-09T08:00:00Z", "Alpha late")]),
             "beta": timeline("beta", decisions=[decision("b1", "2026-12-05T08:00:00Z", "Beta middle")])})
-        self.assertEqual(self.sections(calls)["Recent decisions (last 14 days)"].splitlines(), [
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
             "### Alpha",
             "- 2026-12-09 · Alpha late (decision a2)",
             "- 2026-12-01 · Alpha early (decision a1)",
@@ -226,59 +265,146 @@ class Snapshot(unittest.TestCase):
             "- 2026-12-05 · Beta middle (decision b1)",
             FOOTER])
 
-    def test_a_project_with_nothing_in_the_window_has_no_heading(self):
+    def test_a_project_with_nothing_standing_has_no_heading(self):
         calls = Calls([page()], {
             "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-09T08:00:00Z", "Alpha late")]),
-            "beta": timeline("beta", decisions=[decision("old", "2026-11-01T08:00:00Z", "Beta old")])})
-        self.assertEqual(self.sections(calls)["Recent decisions (last 14 days)"].splitlines(), [
+            "beta": timeline("beta")})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
             "### Alpha",
             "- 2026-12-09 · Alpha late (decision a1)",
             FOOTER])
 
-    def test_the_goal_is_kept_only_inside_the_window(self):
+    def test_the_goal_comes_first_and_the_project_decisions_newest_first_after_it(self):
         goal = {"id": "g1", "text": "Build a reputation", "created_at": "2026-12-02T23:40:00Z", "sequence": 5}
-        old = {"id": "g0", "text": "Old goal", "created_at": "2026-11-27T12:40:59Z", "sequence": 3}
         calls = Calls([page()], {
-            "alpha": timeline("alpha", goal=goal, decisions=[decision("d1", "2026-12-05T08:00:00Z", "Ship it")]),
-            "beta": timeline("beta", goal=old)})
-        self.assertEqual(self.sections(calls)["Recent decisions (last 14 days)"].splitlines(), [
+            "alpha": timeline("alpha", goal=goal, decisions=[
+                decision("d1", "2026-12-05T08:00:00Z", "Ship it"),
+                decision("d2", "2026-12-09T08:00:00Z", "Ship it twice")]),
+            "beta": timeline("beta", goal={"id": "g0", "text": "An old goal", "created_at": "2025-11-27T12:40:59Z"})})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
             "### Alpha",
-            "- 2026-12-05 · Ship it (decision d1)",
             "- 2026-12-02 · Goal set: Build a reputation (goal g1)",
-            FOOTER])
-
-    def test_at_most_five_lines_per_project_and_the_rest_are_counted(self):
-        alpha = [decision(f"a{index:02d}", "2026-12-10T08:00:00Z", f"Alpha {index}") for index in range(8)]
-        beta = [decision(f"b{index:02d}", "2026-12-09T08:00:00Z", f"Beta {index}") for index in range(3)]
-        calls = Calls([page()], {"alpha": timeline("alpha", decisions=alpha),
-                                 "beta": timeline("beta", decisions=beta)})
-        lines = self.sections(calls)["Recent decisions (last 14 days)"].splitlines()
-        self.assertEqual(lines, [
-            "### Alpha",
-            "- 2026-12-10 · Alpha 0 (decision a00)",
-            "- 2026-12-10 · Alpha 1 (decision a01)",
-            "- 2026-12-10 · Alpha 2 (decision a02)",
-            "- 2026-12-10 · Alpha 3 (decision a03)",
-            "- 2026-12-10 · Alpha 4 (decision a04)",
-            "3 more in this window.",
+            "- 2026-12-09 · Ship it twice (decision d2)",
+            "- 2026-12-05 · Ship it (decision d1)",
             "### Beta",
-            "- 2026-12-09 · Beta 0 (decision b00)",
-            "- 2026-12-09 · Beta 1 (decision b01)",
-            "- 2026-12-09 · Beta 2 (decision b02)",
+            "- 2025-11-27 · Goal set: An old goal (goal g0)",
             FOOTER])
 
-    def test_at_most_eighty_decision_lines_and_the_projects_that_do_not_fit_are_named(self):
-        projects = [{"id": f"p{index:02d}", "name": f"Project {index:02d}"} for index in range(17)]
-        timelines = {project["id"]: timeline(project["id"], decisions=[
-            decision(f"{project['id']}-{line}", "2026-12-10T08:00:00Z", f"{project['name']} decision {line}")
-            for line in range(snapshot.PER_PROJECT)]) for project in projects}
-        calls = Calls([page()], timelines)
-        body = dict(snapshot.render(calls, projects, NOW))["Recent decisions (last 14 days)"]
-        lines = body.splitlines()
-        self.assertEqual(sum(1 for line in lines if line.startswith("- ")), snapshot.DECISION_LINES)
-        self.assertEqual(lines[-2:], ["Not shown (cap): Project 16.", FOOTER])
-        self.assertIn("### Project 15", lines)
-        self.assertNotIn("### Project 16", lines)
+    def test_an_open_task_decision_is_shown_under_its_project_with_the_task_line(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha"),
+            "beta": timeline("beta"),
+            "m4kx7p": task_timeline("alpha", "m4kx7p", decisions=[
+                decision("t1", "2026-12-08T08:00:00Z", "Send the chair order this week")])},
+            {"alpha": [task_page(open_task("m4kx7p", "Oak chairs: send the order now", status="working"))]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "#### Oak chairs: send the order now (task m4kx7p)",
+            "- 2026-12-08 · Send the chair order this week (decision t1)",
+            FOOTER])
+
+    def test_a_done_task_decision_is_not_shown(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha"),
+            "beta": timeline("beta"),
+            "m4kx7p": task_timeline("alpha", "m4kx7p", decisions=[
+                decision("t1", "2026-12-08T08:00:00Z", "Send the chair order this week")])},
+            {"alpha": [task_page(open_task("m4kx7p", "Oak chairs: send the order now", status="done"))]})
+        body = self.sections(calls)["Decisions that hold now"]
+        self.assertEqual(body.splitlines(), [NOTHING_DECIDED])
+        self.assertNotIn("m4kx7p", [arguments["item"]["id"] for name, arguments in calls.asked
+                                    if name == "timeline_get"])
+
+    def test_the_open_task_list_asks_only_for_the_open_statuses_and_the_snoozed_ones(self):
+        calls = Calls([page()], {"alpha": timeline("alpha"), "beta": timeline("beta")})
+        self.sections(calls)
+        self.assertEqual(asked_task_list(calls, "alpha"),
+                         {"scope": "project", "project_id": "alpha", "statuses": OPEN_STATUSES,
+                          "snooze_filter": "all", "limit": snapshot.TASK_PAGE})
+
+    def test_a_global_open_task_decision_is_shown_in_the_global_group(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-01T08:00:00Z", "Alpha early")]),
+            "beta": timeline("beta"),
+            "g7x2": task_timeline(None, "g7x2", decisions=[
+                decision("t2", "2026-12-07T08:00:00Z", "Renew the domain")])},
+            {None: [task_page(open_task("g7x2", "Renew the domains", project=None))]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "- 2026-12-01 · Alpha early (decision a1)",
+            "### Global",
+            "#### Renew the domains (task g7x2)",
+            "- 2026-12-07 · Renew the domain (decision t2)",
+            FOOTER])
+
+    def test_a_task_without_a_standing_decision_gets_no_task_line(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha"),
+            "beta": timeline("beta"),
+            "plain": task_timeline("alpha", "plain")},
+            {"alpha": [task_page(open_task("plain", "An untouched Task"))]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"], NOTHING_DECIDED)
+
+    def test_the_goal_and_the_project_decisions_come_before_the_tasks(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha", goal={"id": "g1", "text": "Build a reputation", "created_at": "2026-10-01T08:00:00Z"},
+                              decisions=[decision("d1", "2026-10-02T08:00:00Z", "Ship it")]),
+            "beta": timeline("beta"),
+            "task1": task_timeline("alpha", "task1", decisions=[
+                decision("t1", "2026-12-09T08:00:00Z", "Newest of all")])},
+            {"alpha": [task_page(open_task("task1", "The Task"))]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "- 2026-10-01 · Goal set: Build a reputation (goal g1)",
+            "- 2026-10-02 · Ship it (decision d1)",
+            "#### The Task (task task1)",
+            "- 2026-12-09 · Newest of all (decision t1)",
+            FOOTER])
+
+    def test_task_timelines_are_read_most_recently_updated_first(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha"),
+            "beta": timeline("beta"),
+            "old": task_timeline("alpha", "old", decisions=[decision("d-old", "2026-12-01T08:00:00Z", "Old")]),
+            "mid": task_timeline("alpha", "mid", decisions=[decision("d-mid", "2026-12-05T08:00:00Z", "Mid")]),
+            "new": task_timeline("alpha", "new", decisions=[decision("d-new", "2026-12-09T08:00:00Z", "New")])},
+            {"alpha": [task_page(open_task("old", "Old Task", updated="2026-12-01T08:00:00Z"),
+                                 open_task("mid", "Mid Task", updated="2026-12-05T08:00:00Z"),
+                                 open_task("new", "New Task", updated="2026-12-09T08:00:00Z"))]})
+        self.sections(calls)
+        self.assertEqual([arguments["item"]["id"] for name, arguments in calls.asked
+                          if name == "timeline_get" and arguments["item"]["type"] == "task"],
+                         ["new", "mid", "old"])
+
+    def test_at_most_three_hundred_task_timelines_are_read_and_the_rest_are_counted(self):
+        rows, timelines = [], {}
+        for index in range(snapshot.TASK_TIMELINE_READS + 1):
+            identity = f"t{index:03d}"
+            rows.append(open_task(identity, f"Task {index}",
+                                  updated=(NOW - timedelta(minutes=index)).isoformat()))
+            timelines[identity] = task_timeline("alpha", identity)
+        calls = Calls([page()], {"alpha": timeline("alpha"), "beta": timeline("beta"), **timelines},
+                      {"alpha": [task_page(*rows)]})
+        body = self.sections(calls)["Decisions that hold now"]
+        read = [arguments["item"]["id"] for name, arguments in calls.asked
+                if name == "timeline_get" and arguments["item"]["type"] == "task"]
+        self.assertEqual(len(read), snapshot.TASK_TIMELINE_READS)
+        self.assertEqual((read[0], read[-1]), ("t000", "t299"))  # the newest Tasks are the ones read
+        self.assertEqual(body.splitlines(), [NOTHING_DECIDED, "1 open Tasks not read (cap)"])
+
+    def test_the_body_cap_names_the_projects_left_out(self):
+        beta = [decision(f"b{index:02d}", "2026-12-05T08:00:00Z", "x" * 240) for index in range(76)]
+        calls = Calls([page()], {
+            "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-05T08:00:00Z", "Alpha stays")]),
+            "beta": timeline("beta", decisions=beta),
+            "g1": task_timeline(None, "g1", decisions=[decision("t1", "2026-12-05T08:00:00Z", "Global")])},
+            {None: [task_page(open_task("g1", "A Global Task", project=None))]})
+        body = self.sections(calls)["Decisions that hold now"]
+        self.assertLessEqual(len(body), snapshot.DECISION_CHARS)
+        self.assertIn("### Alpha", body.splitlines())
+        self.assertNotIn("### Beta", body.splitlines())
+        self.assertNotIn("### Global", body.splitlines())
+        self.assertEqual(body.splitlines()[-2:], ["Not shown (size cap): Beta, Global.", FOOTER])
 
     def test_long_decision_text_is_clipped_and_newlines_collapse(self):
         normalized = "Refurbishment of armchairs: " + "x" * 400
@@ -286,35 +412,92 @@ class Snapshot(unittest.TestCase):
             "alpha": timeline("alpha", decisions=[
                 decision("d1", "2026-12-10T08:00:00Z", "Refurbishment\nof armchairs: " + "x" * 400)]),
             "beta": timeline("beta")})
-        lines = self.sections(calls)["Recent decisions (last 14 days)"].splitlines()
-        self.assertEqual(lines, [
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
             "### Alpha",
             f"- 2026-12-10 · {normalized[:snapshot.DECISION_TEXT_CHARS]}… (decision d1)",
+            FOOTER])
+
+    def test_a_failed_task_is_skipped_and_named(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-01T08:00:00Z", "Alpha early")]),
+            "beta": timeline("beta"),
+            "gone": RuntimeError("unavailable")},
+            {"alpha": [task_page(open_task("gone", "An unreadable Task"))]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "- 2026-12-01 · Alpha early (decision a1)",
+            "Could not read: Alpha: An unreadable Task (task gone).",
+            FOOTER])
+
+    def test_a_failed_task_list_is_named_and_the_project_still_shows_its_decisions(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-01T08:00:00Z", "Alpha early")]),
+            "beta": timeline("beta")},
+            {"alpha": [RuntimeError("unavailable")]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "- 2026-12-01 · Alpha early (decision a1)",
+            "Could not read: Alpha (Tasks).",
             FOOTER])
 
     def test_a_failed_project_is_skipped_and_named_last(self):
         calls = Calls([page()], {
             "alpha": RuntimeError("unavailable"),
             "beta": timeline("beta", decisions=[decision("b1", "2026-12-05T08:00:00Z", "Beta middle")])})
-        self.assertEqual(self.sections(calls)["Recent decisions (last 14 days)"].splitlines(), [
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
             "### Beta",
             "- 2026-12-05 · Beta middle (decision b1)",
             "Could not read: Alpha.",
             FOOTER])
 
-    def test_no_decisions_in_the_window_says_so(self):
-        calls = Calls([page()], {
-            "alpha": timeline("alpha", decisions=[decision("old", "2026-11-01T08:00:00Z", "Old")]),
-            "beta": timeline("beta")})
-        self.assertEqual(self.sections(calls)["Recent decisions (last 14 days)"],
-                         "No project decisions were recorded in the last 14 days.")
+    def test_nothing_standing_says_so(self):
+        calls = Calls([page()], {"alpha": timeline("alpha"), "beta": timeline("beta")})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"], NOTHING_DECIDED)
 
-    def test_no_decisions_in_the_window_names_the_failed_project(self):
+    def test_nothing_standing_names_the_failed_project(self):
         calls = Calls([page()], {
             "alpha": RuntimeError("unavailable"),
-            "beta": timeline("beta", decisions=[decision("old", "2026-11-01T08:00:00Z", "Old")])})
-        self.assertEqual(self.sections(calls)["Recent decisions (last 14 days)"].splitlines(),
-                         ["No project decisions were recorded in the last 14 days.", "Could not read: Alpha."])
+            "beta": timeline("beta")})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(),
+                         [NOTHING_DECIDED, "Could not read: Alpha."])
+
+    def test_a_task_list_is_paged_and_every_page_is_read(self):
+        first = [open_task(f"p{index}", f"Task {index}") for index in range(snapshot.TASK_PAGE)]
+        timelines = {"alpha": timeline("alpha"), "beta": timeline("beta"),
+                     **{row["id"]: task_timeline("alpha", row["id"]) for row in first},
+                     "two": task_timeline("alpha", "two", decisions=[decision("d2", "2026-12-02T08:00:00Z", "Second")])}
+        calls = Calls([page()], timelines,
+                      {"alpha": [task_page(*first, next_cursor="page-2"), task_page(open_task("two", "Second Task"))]})
+        body = self.sections(calls)["Decisions that hold now"]
+        self.assertIn("#### Second Task (task two)", body.splitlines())
+        self.assertIn("- 2026-12-02 · Second (decision d2)", body.splitlines())
+        questions = [arguments for name, arguments in calls.asked
+                     if name == "tasks_list" and arguments.get("project_id") == "alpha"]
+        self.assertEqual(questions[1].get("cursor"), "page-2")
+
+    def test_a_page_that_promises_another_but_arrives_short_is_named(self):
+        calls = Calls([page()], {
+            "alpha": timeline("alpha", decisions=[decision("a1", "2026-12-01T08:00:00Z", "Alpha early")]),
+            "beta": timeline("beta"),
+            "one": task_timeline("alpha", "one", decisions=[decision("d1", "2026-12-01T08:00:00Z", "First")])},
+            {"alpha": [task_page(open_task("one", "First Task"), next_cursor="page-2")]})
+        self.assertEqual(self.sections(calls)["Decisions that hold now"].splitlines(), [
+            "### Alpha",
+            "- 2026-12-01 · Alpha early (decision a1)",
+            "Could not read: Alpha (Tasks).",
+            FOOTER])
+
+    def test_task_decision_text_is_clipped_without_its_task_line_being_clipped_away(self):
+        title = "A Task title " * 20
+        calls = Calls([page()], {
+            "alpha": timeline("alpha"),
+            "beta": timeline("beta"),
+            "one": task_timeline("alpha", "one", decisions=[decision("d1", "2026-12-01T08:00:00Z", "x" * 400)])},
+            {"alpha": [task_page(open_task("one", title.strip()))]})
+        lines = self.sections(calls)["Decisions that hold now"].splitlines()
+        self.assertEqual(lines[0], "### Alpha")
+        self.assertEqual(lines[1], f"#### {title.strip()[:snapshot.TASK_TITLE_CHARS]}… (task one)")
+        self.assertEqual(lines[2], f"- 2026-12-01 · {'x' * snapshot.DECISION_TEXT_CHARS}… (decision d1)")
 
 
 if __name__ == "__main__":

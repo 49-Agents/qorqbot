@@ -26,7 +26,7 @@ from qorqut_system import locks, private_files
 from qorqut_system.errors import PrivateFileError
 
 from qorqut.expert_agents import prepare as session_files
-from qorqut.expert_agents.store import INDEX_FILE, LOCK_FILE, SESSION_FILE, WORK_DIRECTORY, SessionStore
+from qorqut.expert_agents.store import FOUND_FILE, INDEX_FILE, LOCK_FILE, SESSION_FILE, WORK_DIRECTORY, SessionStore
 from qorqut.managed_runtime.state import LOCK_FILE as HOST_LOCK_FILE, lock_held
 from qorqut.migration.authority import AuthorityError
 from qorqut.migration.snapshots import SourceManifest, _digest, _fsync_directory, _relative
@@ -50,7 +50,11 @@ class Part(NamedTuple):
 
 _RUNTIME = "operations/.runtime/"
 _WORK = "operations/expert-agents/work/*/*/"  # one session's work folder: class, then session
+# The archived conversations of the expert sessions, one folder per provider and conversation; it grows as they do.
+_TRANSCRIPTS = "operations/expert-agents/transcripts"
 _INDEX = f"operations/expert-agents/{INDEX_FILE}"
+# The conversations Qorqbot found on disk: saved as read, like the list, and never a work folder of its own.
+_FOUND = f"operations/expert-agents/{FOUND_FILE}"
 _HOSTS = _RUNTIME + "expert-agents"  # one folder per open session, for its host's process
 # The owner's choices of WhatsApp chats that agents must not read, and the bound of the extension's reader.
 PRIVACY = "private/extensions/whatsapp/privacy.json"
@@ -78,7 +82,7 @@ SAVED = (
     Part("operations_git", ("operations/.git",), git=("operations/.git",), owner="History of changes"),
     Part("extension_folders", ("extensions",), skip=("extensions/telegram",), owner="Extensions"),
     Part("extension_guidance", ("operations/extensions",), owner="Extensions"),
-    Part("expert_agents", ("operations/expert-agents",), skip=(*_SESSION_KEYS, *_OWN_LOCKS),
+    Part("expert_agents", ("operations/expert-agents",), skip=(*_SESSION_KEYS, *_OWN_LOCKS, _TRANSCRIPTS + "/*/*/.lock"),
          owner="Expert agents and their work"),
     Part("context_questions", (_RUNTIME + "context-questions.sqlite3",),
          stores=(_RUNTIME + "context-questions.sqlite3",), owner="Context"),
@@ -334,6 +338,13 @@ def _in_work(relative):
     return len(names) > 3 and names[:3] == ["operations", "expert-agents", "work"]
 
 
+def _in_transcripts(relative):
+    """Whether ``relative`` is below ``expert-agents/transcripts``: the archive of the expert conversations, which grows
+    while the service records them, so a file of it is saved whole or named rather than stopping the backup."""
+    names = relative.split("/")
+    return len(names) > 3 and names[:3] == ["operations", "expert-agents", "transcripts"]
+
+
 def shown(name):
     """``name`` as a result or a message writes it: bytes that are not UTF-8 and unprintable characters written out."""
     text = name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
@@ -382,18 +393,26 @@ def _list_locked(root):
 
 
 def _index(paths):
-    """The list of sessions as it is now: its bytes, ``None`` when there is none, and its rows. Both are read under the
-    lock that every writer of the list holds, also while it makes the folder of a new session."""
+    """The list of sessions as it is now: its bytes, ``None`` when there is none, its own rows, and the file of the
+    conversations found on disk beside it. All are read under the lock that every writer of the list holds, also while
+    it makes the folder of a new session.
+
+    The rows are the ones Qorqbot created: a found conversation has no work folder of this installation's making, so it
+    is never one of the folders a complete backup must hold."""
     store = SessionStore(paths.expert_agents)
     if store.root.is_symlink() or not store.root.is_dir():
-        return None, []
+        return None, [], None
     try:
         with _list_locked(store.root):
             try:
                 data = (store.root / INDEX_FILE).read_bytes()
             except FileNotFoundError:
                 data = None
-            return data, store.list(include_archived=True)
+            try:
+                found = (store.root / FOUND_FILE).read_bytes()
+            except FileNotFoundError:
+                found = None
+            return data, store.own_rows(include_archived=True), found
     except BlockingIOError as error:
         raise _incomplete("expert_agents", "The part expert_agents holds a session index that is in use", _INDEX,
                           retryable=True) from error
@@ -582,7 +601,8 @@ def _look(paths, part, projects, sessions, *, hashes=True):
     The last two exist only below ``expert-agents/work``, so that no agent can stop every backup. Elsewhere, and where
     ``sessions`` (``_sessions``) says so, a link, a special file or a refused permission refuses the backup.
 
-    Below ``work`` what goes away during the look is left out, and without ``hashes`` no file there is read."""
+    Below ``work`` and below the recorded conversations' archive what goes away during the look is left out, and without
+    ``hashes`` no file there is read."""
     if part.name == "whatsapp_privacy":
         return {}
     found, longest = {}, _longest_path(paths.instance_root)
@@ -597,6 +617,7 @@ def _look(paths, part, projects, sessions, *, hashes=True):
         # In the work folders every file is an agent's, also one with the name of a temporary file.
         if _skipped(relative, part) or not in_work and name.startswith(TEMPORARY_PREFIXES):
             return ()
+        grows = in_work or _in_transcripts(relative)
         path, folder = paths.instance_root / relative, False
         if in_work and len(os.fsencode(path)) > longest:
             found[relative] = ("not_saved", "a path that is too long")  # the topmost one: nothing below it is entered
@@ -607,7 +628,7 @@ def _look(paths, part, projects, sessions, *, hashes=True):
             except FileNotFoundError:
                 return ()
             except NotADirectoryError:
-                if _in_work(relative):
+                if grows:
                     return ()
                 raise
             folder, reason = stat.S_ISDIR(info.st_mode), _unnameable(name)
@@ -623,7 +644,8 @@ def _look(paths, part, projects, sessions, *, hashes=True):
                 found[relative] = None
                 return names
             elif stat.S_ISREG(info.st_mode):
-                digest = (_digest(path) if not _in_work(relative) else
+                # A file that grows with the service is hashed up to the size that was looked at; everything else whole.
+                digest = (_digest(path) if not grows else
                           _work_digest(path, info.st_ino, info.st_size) if hashes else None)
                 found[relative] = (info.st_size, info.st_mtime_ns, info.st_ino, stat.S_IMODE(info.st_mode) & 0o777,
                                    digest)
@@ -642,8 +664,8 @@ def _look(paths, part, projects, sessions, *, hashes=True):
                 found[relative] = ("not_saved", "a socket" if stat.S_ISSOCK(info.st_mode)
                                    else "a pipe" if stat.S_ISFIFO(info.st_mode) else "a device")
         except OSError as error:
-            # An expert at work removes and replaces its files and folders.
-            if _in_work(relative) and isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            # An expert at work removes and replaces its files and folders, and the recording does the same in its archive.
+            if grows and isinstance(error, (FileNotFoundError, NotADirectoryError)):
                 return ()
             # Only a refused permission is the agent's doing. Another fault may be a damaged disk and stops the backup.
             kind = "folder" if folder else "file"
@@ -784,9 +806,10 @@ def capture(paths, database, destination, projects, check, *, full=False):
     The Agentic module's shared authoring lock and the history lock are held until the second look, and each store's
     ``data_version`` is read before the first look and after the second on one connection.
 
-    Expert sessions may work all along. The list of sessions is read once and saved as read. In the work folders a file
-    that changes while it is copied is tried once more, and what changes, appears or goes away there does not stop the
-    backup: it is saved whole or named in ``not_saved``."""
+    Expert sessions may work all along. The list of sessions is read once and saved as read, and their conversations are
+    recorded as the backup runs. In the work folders and in that archive a file that changes while it is copied is tried
+    once more, and what changes, appears or goes away there does not stop the backup: it is saved whole or named in
+    ``not_saved``."""
     with (Store(paths.agentic_runtime).lock(exclusive=False, timeout=10), history_for(database, paths).locked(),
           ExitStack() as opened):
         watched = {}
@@ -801,11 +824,11 @@ def capture(paths, database, destination, projects, check, *, full=False):
                         raise _incomplete(part.name, f"The part {part.name} holds a store that cannot be read",
                                           store) from error
         open_sessions = _open_sessions(paths)
-        index, rows = _index(paths)
+        index, rows, found = _index(paths)
         sessions = _sessions(rows)
         looks = {part.name: _look(paths, part, projects, sessions) for part in SAVED}
         # A session opened since the list was read has a folder and no entry in the list that is saved.
-        _, rows_now = _index(paths)
+        _, rows_now, _found_now = _index(paths)
         known = {row["id"] for row in rows}
         opened_since = [_session_folder(row) for row in rows_now if row["id"] not in known]
 
@@ -844,7 +867,7 @@ def capture(paths, database, destination, projects, check, *, full=False):
                 for part in SAVED:
                     for path, look in looks[part.name].items():
                         check()
-                        if path == _INDEX:
+                        if path in (_INDEX, _FOUND):
                             continue  # what was read is saved below, whatever the file holds now
                         if look is None:
                             folders.append({"part": part.name, "path": path, **_rights(paths.instance_root / path)})
@@ -869,7 +892,7 @@ def capture(paths, database, destination, projects, check, *, full=False):
                                 raise _incomplete(part.name, f"The part {part.name} holds a store that cannot be copied",
                                                   path) from error
                             item.update(store=True, size=copy.stat().st_size, sha256=_digest(copy))
-                        elif _in_work(path):
+                        elif _in_work(path) or _in_transcripts(path):
                             try:
                                 content = _open_unchanged(source, number) if digest else None
                                 with content or nullcontext():
@@ -885,12 +908,14 @@ def capture(paths, database, destination, projects, check, *, full=False):
                         else:
                             _add(archive, part.name, path, size, mode, source)
                         files.append(item)
-                if index is not None:
-                    info = tarfile.TarInfo(_INDEX)
-                    info.size, info.mode = len(index), 0o600
-                    archive.addfile(info, io.BytesIO(index))
-                    files.append({"part": "expert_agents", "path": _INDEX, "size": len(index), "mode": 0o600,
-                                  "sha256": hashlib.sha256(index).hexdigest()})
+                for path, content in ((_INDEX, index), (_FOUND, found)):
+                    if content is None:
+                        continue
+                    info = tarfile.TarInfo(path)
+                    info.size, info.mode = len(content), 0o600
+                    archive.addfile(info, io.BytesIO(content))
+                    files.append({"part": "expert_agents", "path": path, "size": len(content), "mode": 0o600,
+                                  "sha256": hashlib.sha256(content).hexdigest()})
                 if privacy is not None:
                     info = tarfile.TarInfo(PRIVACY)
                     info.size, info.mode = len(privacy), 0o600
@@ -939,7 +964,8 @@ def capture(paths, database, destination, projects, check, *, full=False):
                 raise _changed(part.name)
             appeared = None
             # Sorted by name after name, what lies below a folder follows it at once: the folder alone is named.
-            for path in sorted((path for path in now.keys() - before.keys() if _in_work(path)),
+            for path in sorted((path for path in now.keys() - before.keys()
+                                if _in_work(path) or _in_transcripts(path)),
                                key=lambda path: path.split("/")):
                 if of_a_new_session(path) or appeared and path.startswith(appeared + "/"):
                     continue
@@ -990,8 +1016,9 @@ def _below(path):
 
 
 def _outside_work(look):
-    """What of a look must not differ between the two looks."""
-    return {path: held for path, held in look.items() if not _in_work(path) and path != _INDEX}
+    """What of a look must not differ between the two looks: the places no agent and no recording writes."""
+    return {path: held for path, held in look.items()
+            if not _in_work(path) and not _in_transcripts(path) and path not in (_INDEX, _FOUND)}
 
 
 def _leaves_its_session(link):
