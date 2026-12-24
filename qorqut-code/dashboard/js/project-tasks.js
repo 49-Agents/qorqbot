@@ -29,10 +29,11 @@ function projectTasksLoad(more=false, current=()=>true) {
   const cached=uiReads.peek(key), same=(btQuery===null || btQuery===key) && state.tasksProject===project;
   if(!same) {
     state.tasks=cached?.tasks || [];state.tasksProject=cached?project:null;
-    btCursor=cached?.next_cursor || null;btCursors=new Set();btQuery=key;
+    btCursor=cached?.next_cursor || null;btCursors=new Set();
   }
   btQuery=key;
   const run={key,current};btLoad=run;btError=null;btMoreFailed=more;
+  const stale=()=>btLoad!==run || !current() || state.project!==project || projectTasksKey()!==key;
   projectTasksPaint();
   run.promise=(async()=>{
     try {
@@ -41,24 +42,25 @@ function projectTasksLoad(more=false, current=()=>true) {
       const read=()=>api(`/project/${encodeURIComponent(project)}/tasks?${params}`);
       const first=more?await read():await uiReads.read(key,read);
       const data={...first,tasks:[...first.tasks]}, visited=new Set(cursor?[cursor]:[]);
-      const depth=more?1:Math.max(1,btCursors.size+1);
-      let loaded=1;
-      while(!more && data.next_cursor && loaded<depth){
-        if(btLoad!==run || !current() || state.project!==project || projectTasksKey()!==key)return;
+      while(!more && data.next_cursor && visited.size<btCursors.size){
+        if(stale())return;
         if(visited.has(data.next_cursor))throw Error('Task pagination did not advance.');
         visited.add(data.next_cursor);params.set('cursor',data.next_cursor);
-        const page=await read();data.tasks.push(...page.tasks);data.next_cursor=page.next_cursor;loaded++;
+        const page=await read();data.tasks.push(...page.tasks);data.next_cursor=page.next_cursor;
       }
-      if(btLoad!==run || !current() || state.project!==project || projectTasksKey()!==key)return;
+      if(stale())return;
       if(!Array.isArray(data.tasks))throw Error('Invalid task page');
-      if(data.next_cursor && (data.next_cursor===cursor || visited.has(data.next_cursor) || more && btCursors.has(data.next_cursor)))throw Error('Task pagination did not advance.');
+      if(data.next_cursor && (visited.has(data.next_cursor) || more && btCursors.has(data.next_cursor)))throw Error('Task pagination did not advance.');
       if(!more)btCursors=visited;
       if(cursor)btCursors.add(cursor);
-      state.tasks=[...new Map((more?[...state.tasks,...data.tasks]:data.tasks).map(task=>[task.id,task])).values()];
+      const byId=new Map();
+      if(more)for(const task of state.tasks)byId.set(task.id,task);
+      for(const task of data.tasks)byId.set(task.id,task);
+      state.tasks=[...byId.values()];
       state.tasks.forEach(task=>Object.assign(task,taskStateObserve(project,task)));
       state.tasksProject=project;state.tasksError=null;btCursor=data.next_cursor;
     } catch(error) {
-      if(btLoad!==run || !current() || state.project!==project || projectTasksKey()!==key)return;
+      if(stale())return;
       btError=error;
       if(accessLost(error)){state.tasks=[];state.tasksProject=null;btCursor=null;uiReads.invalidate(key,{drop:true});}
       state.tasksError=project;

@@ -45,6 +45,16 @@ const connectorsPanel = (() => {
     // Each read of a list is numbered: only the answer to the newest one is painted, so an older answer that comes later
     // (a read started by focus beside the timer's) never paints over a newer one.
     let listRead = 0, accountsRead = 0;
+    // The panels an extension draws on its own card (js/extension-cards.js `registerConnectionPanel`) that are open now:
+    // the extension's id and the node its mount drew into. The node is kept across a repaint of the list, so the panel's
+    // content, the text typed in it and a request it has on its way all survive, and `mount` runs only when the owner
+    // opens the panel.
+    const openPanels = new Map();
+    const panelBox = id => root.querySelector(`[data-ext-panel="${CSS.escape(id)}"]`);
+    const panelExpanded = (id, open) => {
+      const button = root.querySelector(`[data-ext-action="panel"][data-cx-id="${CSS.escape(id)}"]`);
+      if (button) button.setAttribute('aria-expanded', String(open));
+    };
     // A request that got no answer from Qorqbot at all, as opposed to one it answered with a refusal.
     const unreached = failure => !failure?.code || failure.code === 'network_unavailable' || failure.code === 'invalid_response'
       || failure.httpStatus >= 500;
@@ -131,6 +141,9 @@ const connectorsPanel = (() => {
     }
     function paint() {
       if (!view) return;
+      // A repaint must not close an open panel or draw it again: its node is put back into the card (see below).
+      const keptPanels = [...openPanels];
+      const focusedBefore = document.activeElement;
       // A repaint must not close the fields form of a contract extension the owner is typing in.
       const openFields = root.querySelector('[data-ext-form]:not([hidden])');
       const fields = openFields && {id: openFields.dataset.extForm, focused: document.activeElement?.name,
@@ -143,6 +156,15 @@ const connectorsPanel = (() => {
         for (const [name, value] of fields.values) { const input = fieldsAgain.elements[name]; if (input) input.value = value; }
         if (fields.focused && fieldsAgain.elements[fields.focused]) fieldsAgain.elements[fields.focused].focus();
       }
+      for (const [id, box] of keptPanels) {
+        const fresh = panelBox(id);
+        if (!fresh) { openPanels.delete(id); continue; }   // the card is gone: the panel closes with it
+        if (fresh !== box) fresh.replaceWith(box);
+        box.hidden = false; panelExpanded(id, true);
+      }
+      // The panel kept its caret: put the focus back in it after its node was moved into the new card.
+      if (focusedBefore && typeof focusedBefore.focus === 'function' && keptPanels.some(([, box]) => box.contains?.(focusedBefore)))
+        focusedBefore.focus();
       options.onChange?.(view);
       root.dispatchEvent(new CustomEvent('connectors-painted', {bubbles: true}));
       watchPairing();
@@ -172,6 +194,25 @@ const connectorsPanel = (() => {
       view.connectors = view.connectors.map(item => item.kind === 'contract' && item.id === id
         ? {...item, result: text, failed: true, unreached: none} : item);
       paint();
+    }
+    // An extension's own panel on its card (js/extension-cards.js `registerConnectionPanel`): the button opens it inside
+    // the card and closes it again. The extension's mount draws it there, once, when the owner opens it.
+    function togglePanel(id) {
+      const open = openPanels.get(id);
+      if (!open) { openPanel(id); return; }
+      openPanels.delete(id);
+      open.hidden = true; open.replaceChildren(); panelExpanded(id, false);
+    }
+    // Draw the panel of an extension the owner just opened into its box on the card.
+    function openPanel(id) {
+      const box = panelBox(id);
+      const panel = typeof extensionCards === 'undefined' ? null : extensionCards.connectionPanel(id);
+      if (!box || !panel) return;
+      box.hidden = false; panelExpanded(id, true);
+      box.replaceChildren();
+      try { panel.mount(box, {post, coreData, esc}); }
+      catch (failure) { box.textContent = failure?.message || 'This panel could not be opened.'; }
+      openPanels.set(id, box);
     }
     // A pairing card that is setting up (js/extension-cards.js `pairingPolls`) reads its code image and its status again every
     // few seconds, the first time at once, only while the page is visible. Its answer replaces the card's entry, so the card
@@ -256,6 +297,10 @@ const connectorsPanel = (() => {
     }
     const signedIn = () => { if (live()) load(); };
     document.addEventListener('extension-sign-in-finished', signedIn);
+    // An extension's asset registers its own card panel after this page was drawn (assets load after the dashboard), so
+    // the list is read again to put the panel's button on the card.
+    const panelRegistered = () => { if (live()) load(); };
+    document.addEventListener('extension-panel-registered', panelRegistered);
     // A contract extension's action: one POST to its connection route, answered with its entry as it is then.
     async function connection(id, body) {
       const next = coreData(await post(extensionCards.path(id), body));
@@ -288,6 +333,7 @@ const connectorsPanel = (() => {
           panel.hidden = !panel.hidden;
           return;
         }
+        if (extAction.dataset.extAction === 'panel') { togglePanel(id); return; }
         // The two removal choices are one question: pressing either disables both until the answer is back.
         const pressed = extAction.closest('[data-ext-remove]') ? [...extAction.closest('[data-ext-remove]').querySelectorAll('[data-ext-action]')] : [extAction];
         pressed.forEach(button => { button.disabled = true; });
@@ -338,6 +384,7 @@ const connectorsPanel = (() => {
       pairRuns.forEach(run => clearTimeout(run.timer)); pairRuns.clear(); [...pairImages.keys()].forEach(forgetCode);
       window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', focus);
       document.removeEventListener('extension-sign-in-finished', signedIn);
+      document.removeEventListener('extension-panel-registered', panelRegistered);
     });
     watch.observe(container.ownerDocument.body, {childList: true, subtree: true});
     load(); loadBrowser(); loadAccounts();

@@ -27,6 +27,27 @@ const extensionCards = (() => {
   // Whether set-up can work, decided by the server (`can_set_up`): a refused folder or code part only shows its note.
   // Nothing is offered on a card while its change waits for Qorqbot to restart.
   const usable = item => !!item.setup && item.can_set_up === true && !item.restarting;
+  // An extension may draw a panel of its own on its card (WhatsApp's "Chat privacy"): one more button with the panel's
+  // label, and the panel inside the card. Its asset registers the panel, and assets load after this script, so a card
+  // decides the button when it is drawn and the panel is looked up when the button is pressed (js/connectors.js).
+  // Modelled on js/conversation.js's reference readers.
+  const PANELS = new Map();
+  function registerConnectionPanel(id, panel) {
+    if (typeof id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(id) || PANELS.has(id)
+        || !panel || typeof panel.label !== 'string' || !panel.label.trim() || typeof panel.mount !== 'function')
+      throw new Error('Invalid or duplicate connection panel');
+    PANELS.set(id, {label: panel.label, mount: panel.mount});
+    // The card may be drawn already: the Connections panel reads its list again when this fires.
+    if (typeof document !== 'undefined' && typeof CustomEvent === 'function')
+      document.dispatchEvent(new CustomEvent('extension-panel-registered', {detail: {id}}));
+  }
+  // The panel an extension registered, if any.
+  const connectionPanel = id => PANELS.get(id) || null;
+  // The button that opens it: only a ready extension has one, because only then can the panel be used.
+  const panelStep = item => {
+    const panel = item.status === 'ready' ? connectionPanel(item.id) : null;
+    return panel ? {kind: 'panel', label: panel.label} : null;
+  };
   // The requests the card sends (the shapes of qorqut.extension_connections.parse_action).
   const path = id => `/root/connections/${encodeURIComponent(id)}`;
   const request = {
@@ -150,11 +171,12 @@ const extensionCards = (() => {
   }
   // The card; `rows` draws it as a Settings row, otherwise as a grid card. `esc` is the dashboard's escaping function.
   function render(item, {rows = false, esc, image = null}) {
-    const shown = status(item), told = note(item);
-    const buttons = [...steps(item), ...downloads(item)].map(step => `<button type="button" class="${step.quiet ? 'quiet' : ''}" data-ext-action="${esc(step.kind)}" data-cx-id="${esc(item.id)}"${step.version ? ` data-ext-version="${esc(step.version)}"` : ''}>${esc(step.label)}</button>`).join('');
+    const shown = status(item), told = note(item), panel = panelStep(item);
+    const buttons = [...steps(item), ...(panel ? [panel] : []), ...downloads(item)].map(step => `<button type="button" class="${step.quiet ? 'quiet' : ''}" data-ext-action="${esc(step.kind)}" data-cx-id="${esc(item.id)}"${step.version ? ` data-ext-version="${esc(step.version)}"` : ''}${step.kind === 'panel' ? ' aria-expanded="false"' : ''}>${esc(step.label)}</button>`).join('');
     const title = `<h3>${esc(item.name)}</h3><span class="cx-status" data-tone="${shown.tone}">${esc(shown.label)}</span>`;
     const result = item.result ? `<p class="cx-note" data-tone="${item.failed ? 'warn' : 'info'}" data-ext-result>${noteHtml(item.result, esc)}</p>` : '';
-    const body = `${told ? `<p class="cx-note" data-tone="${told.tone}">${noteHtml(told.text, esc)}</p>` : ''}${result}${pairing(item, esc, image)}${form(item, esc)}${removal(item, esc)}${agentRows(item, esc)}`;
+    const panelBox = panel ? `<div class="cx-ext-panel" data-ext-panel="${esc(item.id)}" hidden></div>` : '';
+    const body = `${told ? `<p class="cx-note" data-tone="${told.tone}">${noteHtml(told.text, esc)}</p>` : ''}${result}${pairing(item, esc, image)}${form(item, esc)}${removal(item, esc)}${agentRows(item, esc)}${panelBox}`;
     const search = [item.name, item.summary, shown.label].join(' ').toLowerCase();
     if (rows) return `<div class="cx-row" data-cx-card="${esc(item.id)}" data-cx-contract data-tone="${shown.tone}" data-search="${esc(search)}">
       <span class="cx-icon">${icon}</span>
@@ -201,7 +223,9 @@ const extensionCards = (() => {
   // The result of the last sign-in that finished on this page, once; null when there is none.
   function takeSignInResult() { const result = finished; finished = null; return result; }
   return {STATUS, NOT_YET, REMOVE_AFTER, UNREACHED, PAIRING_EVERY, WAITING_FOR_CODE, status, steps, downloads, note, noteHtml,
-    switches, path, request, linked, pairingPolls, render, startSignIn, finishSignInFromAddress, takeSignInResult};
+    switches, path, request, linked, pairingPolls, render, startSignIn, finishSignInFromAddress, takeSignInResult,
+    registerConnectionPanel, connectionPanel, panelStep};
 })();
+if (typeof window !== 'undefined') window.registerConnectionPanel = extensionCards.registerConnectionPanel;
 if (typeof module !== 'undefined') module.exports = extensionCards;
 if (typeof window !== 'undefined' && typeof post === 'function') void extensionCards.finishSignInFromAddress();

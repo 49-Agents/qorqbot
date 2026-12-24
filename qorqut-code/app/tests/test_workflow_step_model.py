@@ -212,7 +212,8 @@ class DefinitionFormatTests(unittest.TestCase):
     def test_a_check_names_its_kind_and_only_its_own_target(self):
         for check in ({"kind": "tool", "tool": "p/t"}, {"kind": "review"}, {"kind": "signoff"},
                       {"kind": "signoff", "signoff_id": "s" * 100}, {"kind": "task"}, {"kind": "task", "task_id": "t1"},
-                      {"kind": "file"}, {"kind": "file", "path": "p" * 1000}):
+                      {"kind": "file"}, {"kind": "file", "path": "p" * 1000},
+                      {"kind": "file", "document_id": "d" * 100}):
             with self.subTest(check=check):
                 self.assertEqual(problems(with_step(0, check=check)), [])
         for check in ({}, {"kind": "command"}, {"kind": "tool"}, {"kind": "tool", "tool": "no-slash"},
@@ -221,7 +222,8 @@ class DefinitionFormatTests(unittest.TestCase):
                       {"kind": "task", "signoff_id": "x"}, {"kind": "file", "signoff_id": "x"},
                       {"kind": "signoff", "signoff_id": ""}, {"kind": "signoff", "signoff_id": "s" * 101},
                       {"kind": "task", "task_id": "t" * 101}, {"kind": "file", "path": "p" * 1001},
-                      {"kind": "file", "path": 3}, {"kind": "review", "extra": 1}, "review", ["review"]):
+                      {"kind": "file", "document_id": "d" * 101}, {"kind": "file", "path": 3},
+                      {"kind": "file", "path": "p", "document_id": "d"}, {"kind": "review", "extra": 1}, "review", ["review"]):
             with self.subTest(check=check):
                 self.assertTrue(problems(with_step(0, check=check)))
 

@@ -60,15 +60,20 @@ FILE_DESCRIPTION = (
     "(signoffs_input_create, its source the item), never on the timeline, and file the owner's answer with timeline_file_answer. "
     "sources is up to ten {quote, ref}: the owner's own words behind the change (at most 1000 "
     "characters each) and a link to the message. The entries are never edited or deleted, so file at the most general level that "
-    "fits and keep what you file true. The result is the item's new state; when it passes about 3,000 characters it asks you to "
-    "remove what no longer holds. The filing is applied at once, without the owner's review.")
+    "fits and keep what you file true. The result is a receipt: the ids it wrote (an add that repeated what already stands is "
+    "listed under filed.skipped with the entry it stands as), the item's new revision and how much now stands. Read what holds "
+    "now, with the entry ids, with timeline_get; response_detail=full returns the whole state and text. When the standing state "
+    "passes about 3,000 characters the receipt asks you to remove what no longer holds. The filing is applied at once, without "
+    "the owner's review.")
 ANSWER_DESCRIPTION = (
     "Coordinator write. Files the owner's answer to one of your question Signoffs on a timeline, at once and without review, "
     "since the words are the owner's: signoff_id is the answered question (signoffs_input_create, now answered), kind is "
     "decision or fact, text is the answer as it should hold (1 to 400 characters, one or two sentences). item names where it "
     "holds as in timeline_get; without it, the Task or Project the question was asked about, else the Signoff's Project. A "
     "question asked about no Task or Project needs item, since Global has no timeline. The owner's own answer is quoted on "
-    "the entry and linked to the Signoff. Each answer is filed once. File only "
+    "the entry and linked to the Signoff. Each answer is filed once. The result is the same receipt as timeline_file: the ids "
+    "it wrote, the item's new revision and how much now stands; timeline_get reads what holds now, with the entry ids, and "
+    "response_detail=full returns the whole state and text. File only "
     "an answer that settles a decision or fact; when the owner says the question is not needed or was settled already, file "
     "nothing. If unclear, please ask the user.")
 # Global has no timeline. A call that names it is told where its content belongs, so the caller is not left to guess.

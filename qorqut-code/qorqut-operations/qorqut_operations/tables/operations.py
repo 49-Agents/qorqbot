@@ -84,19 +84,20 @@ def archives(before, values):
 
 
 def columns_checked(columns):
-    ids, names = set(), set()
+    by_id, names = {}, set()
     for column in columns:
         identity, name = column["id"], column["name"].strip().casefold()
-        if not name or identity in ids or name in names:
+        if not name or identity in by_id or name in names:
             raise DomainError("validation_error", "Column IDs and names must be non-empty and unique")
-        ids.add(identity)
+        by_id[identity] = column
         names.add(name)
-    return {column["id"]: column for column in columns}
+    return by_id
 
 
 def cells_checked(cells, columns):
-    if set(cells) - columns.keys():
-        raise DomainError("validation_error", "Cells name an unknown column", details={"columns": sorted(set(cells) - columns.keys())})
+    unknown = set(cells) - columns.keys()
+    if unknown:
+        raise DomainError("validation_error", "Cells name an unknown column", details={"columns": sorted(unknown)})
     for key, value in cells.items():
         if value is None:
             continue
@@ -238,11 +239,20 @@ class TableOperations:
         if table["table_kind"] == "crm":
             return self.crm_service().list_entries(ctx, table, args, uow, operation)
         columns = columns_checked(table["columns_json"])
-        cells_checked(args.get("equals", {}), columns)
-        found = [row for row in self.table_rows(ctx, table["id"], uow)
-                 if all(key in row["cells_json"] and (row["cells_json"][key] == value if columns[key]["type"] == "number"
-                     else canonical_bytes(row["cells_json"][key]) == canonical_bytes(value)) for key, value in args.get("equals", {}).items())
-                 and (not args.get("query") or args["query"].casefold() in json.dumps(list(row["cells_json"].values()), ensure_ascii=False).casefold())]
+        equals = args.get("equals", {})
+        cells_checked(equals, columns)
+        # Numbers compare by value (1 == 1.0). JSON distinguishes e.g. true from 1.
+        filters = [(key, None, value) if columns[key]["type"] == "number"
+                   else (key, canonical_bytes, canonical_bytes(value)) for key, value in equals.items()]
+        query = (args.get("query") or "").casefold()
+
+        def matches(cells):
+            for key, encode, expected in filters:
+                if key not in cells or (encode(cells[key]) if encode else cells[key]) != expected:
+                    return False
+            return not query or query in json.dumps(list(cells.values()), ensure_ascii=False).casefold()
+
+        found = [row for row in self.table_rows(ctx, table["id"], uow) if matches(row["cells_json"])]
         key = lambda row: (row["position"], row["id"])
         if args.get("order_by"):
             column = columns.get(args["order_by"])
@@ -281,7 +291,6 @@ class TableOperations:
             values = {"id": identity, "title": args["title"].strip(), "description": args.get("description", ""),
                 "columns_json": columns, "tags_json": args.get("tags", {}), "archived": args.get("archived", False),
                 "created_by": ctx.principal_id, "created_at": builder.at, "updated_at": builder.at, **extra}
-            columns_checked(values["columns_json"])
             if not values["title"]:
                 raise DomainError("validation_error", "Table title must not be blank")
             resource = builder.record("data_tables", identity, None, values, label=values["title"])
@@ -319,24 +328,21 @@ class TableOperations:
                         found[0] for found in uow.connection.execute(
                             "SELECT DISTINCT stage_id FROM crm_entries WHERE project_id IS ? AND table_id=? AND stage_id IS NOT NULL",
                             (ctx.project_id, identity))})
-                if "columns_json" in values and crm:
-                    values["columns_json"] = crm_model.columns_validated(
-                        values["columns_json"], self.crm_service().field_definitions(ctx, uow), crm=True)
-                    crm_model.bindings_checked(current["columns_json"], values["columns_json"])
-                    local = columns_checked([column for column in values["columns_json"] if column.get("record_field") is None])
-                    for entry in self.table_children(ctx, current, uow):
-                        cells = {key: value for key, value in entry["cells_json"].items() if key in local}
-                        cells_checked(cells, local)
-                        if cells != entry["cells_json"]:
-                            builder.record("crm_entries", entry["id"], entry, {"cells_json": cells, "updated_by": ctx.principal_id})
-                elif "columns_json" in values:
-                    values["columns_json"] = crm_model.columns_validated(values["columns_json"], crm=False)
-                    columns = columns_checked(values["columns_json"])
+                if "columns_json" in values:
+                    definitions = self.crm_service().field_definitions(ctx, uow) if crm else None
+                    columns = crm_model.columns_validated(values["columns_json"], definitions, crm=crm)
+                    values["columns_json"] = columns
+                    if crm:
+                        crm_model.bindings_checked(current["columns_json"], columns)
+                        all_rows = self.table_children(ctx, current, uow)
+                    # Only local cells are stored. Validate retained values even on unchanged rows.
+                    local = {c["id"]: c for c in columns if c.get("record_field") is None}
+                    children = "crm_entries" if crm else "data_rows"
                     for row in all_rows:
-                        cells = {key: value for key, value in row["cells_json"].items() if key in columns}
-                        cells_checked(cells, columns)
+                        cells = {k: v for k, v in row["cells_json"].items() if k in local}
+                        cells_checked(cells, local)
                         if cells != row["cells_json"]:
-                            builder.record("data_rows", row["id"], row, {"cells_json": cells, "updated_by": ctx.principal_id})
+                            builder.record(children, row["id"], row, {"cells_json": cells, "updated_by": ctx.principal_id})
             else:
                 if current["archived"]:
                     raise DomainError("validation_error", "Unarchive the table before editing rows")

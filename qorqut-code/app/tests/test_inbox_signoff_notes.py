@@ -174,7 +174,10 @@ class SignoffInboxNotesTests(unittest.TestCase):
         rendered = serialize(present('inbox_list', self.inbox_result().to_dict(), 'text'))
         shown = yaml.safe_load(rendered)
         shown_item = next(row for row in shown['data']['items'] if row['id'] == item['id'])
-        self.assertEqual(shown_item['entries_more'], 2)
+        # The compact row previews the latest notes and counts the rest, named with the read that returns them.
+        self.assertEqual(shown_item['entries'], expected[-3:])
+        self.assertEqual(shown_item['entries_more'], 11)
+        self.assertEqual(shown_item['entries_read'], 'signoffs_notes_list')
 
     def test_presentation_capture_keeps_its_own_event_without_note_ids(self):
         signoff = self.posted(self.worker)

@@ -12,22 +12,29 @@ Context graph changes solely through ``context_edit`` and the filing queue, neve
 
 from __future__ import annotations
 
+import re
+import stat
+
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from uuid import UUID as UUIDValue, uuid5
+import re
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import (DATE, IDENTITY, PAGE, TEXT, UUID, PlanBuilder, apply_records, page,
                                                  ref, require_revision, rows, schema, utc_clock)
 from qorqut_operations.contracts import (DomainError, ExpectedTarget, ResourceRef, canonical_hash, plain)
-from qorqut_operations.documents.serialization import BODY, HASH, SLUG, slugify, split_document
+from qorqut_operations.documents.serialization import (BODY, HASH, MAX_TEXT_BYTES, SLUG, slugify, split_document)
 from qorqut_operations.project_lifecycle import owner_may_act
+from qorqut_operations.projects.hierarchy import SUBPROJECTS
 from qorqut_operations.records.associations import TASK_IDS, link_new_resource
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
 from qorqut_operations.records.vocabulary import document_type
 from qorqut_operations.relationships import create_edge
+from qorqut_operations.storage.safe_io import read_bytes as read_file_bytes
 from . import project_notes
 from .project_notes import KIND as PROJECT_NOTE, TARGET, require_target
 from .evidence import MATERIAL_TYPES
@@ -39,6 +46,16 @@ from .relationships import replace_targets
 
 NOTE_META = schema({"title": TEXT, "date": DATE, "pinned": {"type": "boolean"}, "tags": TAGS, "ordubashy_visible": {"type": "boolean"}, "statuses": {"type": "object", "maxProperties": 2000,
     "propertyNames": {"maxLength": 200000}, "additionalProperties": {"enum": ["todo", "white", "in_progress", "done", "blocked", "cancelled"]}}})
+# The date a note's own filename can carry as a prefix, as ``YYYY-MM-DD``.
+DATE_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})(?=[-_.]|$)")
+# A notes_create folder and a notes_update edits list: relative note paths and exact text replacements.
+FOLDER = {"type": "string", "minLength": 1, "maxLength": 256}
+FOLDER_SEGMENT = re.compile(r"[a-z0-9._-]+")
+FOLDER_DEPTH = 4
+NOTE_EDITS = {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "object",
+    "properties": {"old": {"type": "string", "minLength": 1, "maxLength": 200000},
+                   "new": {"type": "string", "maxLength": 200000}},
+    "required": ["old", "new"], "additionalProperties": False}}
 PERSON = {"name": TEXT, "aka": {"type": "array", "maxItems": 50, "items": TEXT, "uniqueItems": True},
           "role": TEXT, "org": TEXT, "about": BODY, "notes": BODY, "summary": BODY,
           "affiliation": AFFILIATION, "contact": CONTACT}
@@ -75,8 +92,11 @@ READS = {
 }
 MUTATIONS = {
     "notes_create": ({"title": TEXT, "body": BODY, "date": DATE, "pinned": {"type": "boolean"}, "tags": TAGS, "task_ids": TASK_IDS,
-        TARGET: UUID}, ("title", "body")),
-    "notes_update": ({"document_id": UUID, "body": BODY, "metadata": NOTE_META, "expected_content_hash": HASH, TARGET: UUID}, ("document_id",)),
+        "folder": FOLDER, TARGET: UUID}, ("title", "body")),
+    "notes_register": ({"path": TEXT, "title": TEXT, "date": DATE, "author_id": UUID,
+        TARGET: UUID}, ("path", TARGET)),
+    "notes_update": ({"document_id": UUID, "body": BODY, "edits": NOTE_EDITS, "append": BODY, "metadata": NOTE_META,
+        "expected_content_hash": HASH, TARGET: UUID}, ("document_id",)),
     "notes_delete": ({"document_id": UUID, "expected_content_hash": HASH, TARGET: UUID}, ("document_id",)),
     "context_document_update": ({"document_id": UUID, "body": BODY, "expected_content_hash": HASH}, ("document_id", "body")),
     "context_topics_create": (TOPIC, ("title", "slug")),
@@ -95,6 +115,7 @@ DESCRIPTIONS = {
     "notes_list": instruction_text('operations-list-your-own-notes-with-target-project-id'),
     "notes_delete": instruction_text('operations-archive-a-note-while-preserving-its-contents-and'),
     "notes_create": instruction_text('operations-create-your-private-note-with-target-project-id'),
+    "notes_register": instruction_text('operations-register-an-existing-note-file-under-notes-in'),
     "notes_update": instruction_text('operations-edit-a-note-with-expected-revision-a-project'),
     "context_people_affiliation_set": instruction_text('operations-set-a-person-internal-external-classification-using-current'),
     "context_people_update": instruction_text('operations-edit-person-details-including-contact-email-phone-notes'),
@@ -148,9 +169,38 @@ def own_namespace(ctx, args):
     return "agent:" + ctx.agent_id if ctx.agent_id else "project:" + ctx.project_id if ctx.project_id else "global"
 
 
+def note_folder(folder):
+    """The optional ``notes_create`` folder: a relative path of one to four ``[a-z0-9._-]`` segments under ``notes/``.
+
+    Absolute paths, ``..`` (and the ``.`` sibling), empty segments, any other characters and more than four levels are
+    refused, so the note's file always resolves inside its scope's ``notes/`` tree.
+    """
+    if folder is None:
+        return ""
+    segments = folder.split("/") if isinstance(folder, str) else None
+    if (segments is None or not segments or folder.startswith("/") or PurePosixPath(folder).is_absolute()
+            or any(segment in {"", ".", ".."} or not FOLDER_SEGMENT.fullmatch(segment) for segment in segments)
+            or len(segments) > FOLDER_DEPTH
+            or not PurePosixPath("notes", *segments).is_relative_to("notes")):
+        raise DomainError("validation_error",
+                          "folder must be a relative path of one to four [a-z0-9._-] segments under notes/")
+    return "/".join(segments)
+
+
 def identity_view(view, row, ctx, uow):
     """The presentation of a source-only caller: the view exactly as the store composed it."""
     return view
+
+
+def note_recency(row):
+    """A note's recency key: its own note date (metadata ``date``), else its creation time.
+
+    ``notes_list`` pages by this so a cap keeps the most recent notes by the date they carry, not by when they were
+    created or registered: a note registered late with an old date, or created today about an older day, cannot
+    displace a note with a newer date of its own. Kinds without a note date (journal entries, agent notes) keep the
+    creation-time order unchanged."""
+    date = (row.get("metadata_json") or {}).get("date")
+    return (date if isinstance(date, str) and date else str(row.get("created_at") or ""), row["id"])
 
 
 class DocumentSources:
@@ -280,6 +330,31 @@ class DocumentSources:
         self.add_indexes(builder, uow)
         return builder.build()
 
+    def note_update_body(self, args, row, uow):
+        """The body one ``notes_update`` writes: the full ``body``, exact ``edits`` or appended text — one of the three.
+
+        A call without any of them keeps its existing meaning (a metadata-only update, or the legacy journal
+        migration), and every mode rides the same ``expected_revision`` and outside-edit checks in ``edit_document``.
+        """
+        modes = [name for name in ("body", "edits", "append") if name in args]
+        if len(modes) > 1:
+            raise DomainError("validation_error", "notes_update takes one of body, edits or append")
+        if "edits" not in args and "append" not in args:
+            return args
+        current = split_document(self.store.read_bytes(row, uow))[1]
+        if "edits" in args:
+            body = current
+            for index, edit in enumerate(args["edits"]):
+                found = body.count(edit["old"])
+                if found != 1:
+                    raise DomainError("validation_error",
+                                      f"edits[{index}].old occurs {found} times in the current body; exactly one is required")
+                body = body.replace(edit["old"], edit["new"])
+        else:
+            appended = args["append"]
+            body = appended if not current else current + ("" if current.endswith("\n") else "\n") + appended
+        return {key: value for key, value in args.items() if key not in {"edits", "append"}} | {"body": body}
+
     def edit_document(self, builder, uow, row, args, options, *, namespace):
         """One registered document edit or archive: the single implementation behind note, document and instruction updates."""
         ctx = builder.ctx
@@ -323,37 +398,15 @@ class DocumentSources:
             if operation.startswith("context_") and row["kind"] not in CONTEXT_KINDS:
                 raise DomainError("validation_error", "Not a registered context document")
             return {"document": self.present(self.store.view(row, uow), row, ctx, uow)}
-        kinds = {"notes_list": {"agent_note", "project_note", "journal", "global_note"},
-            "content_list": {"content", "context_note"}, "context_people_list": {"context_person"},
-            "context_maps_get": {"context_map"}}.get(operation, CONTEXT_KINDS)
-        targeted_notes = operation == "notes_list" and TARGET in args
-        if operation == "notes_list" and not targeted_notes and ctx.project_id and not ctx.agent_id and not args.get("agent_id"):
-            raise DomainError("validation_error", "Project notes require target_project_id")
-        if targeted_notes:
-            found = self._project_notes(ctx, args, uow)
-        elif operation == "notes_list" and ctx.project_id is None and not ctx.agent_id and not args.get("agent_id"):
-            require_owner(ctx, uow)
-            found = journal_entries(uow)
+        notes = operation == "notes_list"
+        if notes:
+            found = self._list_notes(ctx, args, uow)
+            if "tag" in args:
+                found = [row for row in found if args["tag"] in row["metadata_json"].get("tags", [])]
         else:
-            found = self.store.collection(ctx, uow, kinds=kinds)
-        if operation != "notes_list":
-            found = [row for row in found if matches(classification(row), args)]
-        if operation == "notes_list" and not targeted_notes:
-            agent = args.get("agent_id", ctx.agent_id)
-            if agent:
-                profile = self.active_agent(ctx, uow, agent)
-                if ctx.project_id is not None:
-                    # Global agents keep private notes in their Global home. A
-                    # selected project is an attribution filter, not a storage
-                    # or access scope for those notes.
-                    found = [row for row in rows(uow, "documents", None) if row["kind"] == "agent_note"
-                             and row["metadata_json"].get("related_project_id") == ctx.project_id]
-                found = [row for row in found if row["owning_agent_id"] == agent]
-            if ctx.project_id is None and not agent:
-                # The owner's journal lists personal notes, not agent working notes.
-                found = [row for row in found if row["kind"] in JOURNAL_KINDS]
-        if operation == "notes_list" and "tag" in args:
-            found = [row for row in found if args["tag"] in row["metadata_json"].get("tags", [])]
+            kinds = {"content_list": {"content", "context_note"}, "context_people_list": {"context_person"},
+                     "context_maps_get": {"context_map"}}.get(operation, CONTEXT_KINDS)
+            found = [row for row in self.store.collection(ctx, uow, kinds=kinds) if matches(classification(row), args)]
         if args.get("topic_id"):
             topic = self.store.get(ctx, args["topic_id"], uow, kinds={"context_topic"})
             found = [row for row in found if topic["id"] in row["metadata_json"].get("topic_ids", [])]
@@ -363,8 +416,33 @@ class DocumentSources:
         if args.get("query"):
             needle = args["query"].casefold()
             found = [row for row in found if needle in (str(row["metadata_json"]) + " " + self.store.view(row, uow)["body"]).casefold()]
-        selected, cursor = page(found, args, ctx.project_id, operation)
+        ordering = {"key": note_recency} if notes else {}
+        selected, cursor = page(found, args, ctx.project_id, operation, **ordering)
         return {"items": [self.present(self.store.view(row, uow), row, ctx, uow) for row in selected], "next_cursor": cursor}
+
+    def _list_notes(self, ctx, args, uow):
+        if TARGET in args:
+            return self._project_notes(ctx, args, uow)
+        if not ctx.agent_id and not args.get("agent_id"):
+            if ctx.project_id:
+                raise DomainError("validation_error", "Project notes require target_project_id")
+            if ctx.project_id is None:
+                require_owner(ctx, uow)
+                return [row for row in journal_entries(uow) if row["kind"] in JOURNAL_KINDS]
+
+        found = self.store.collection(ctx, uow, kinds={"agent_note", "project_note", "journal", "global_note"})
+        agent = args.get("agent_id", ctx.agent_id)
+        if agent:
+            self.active_agent(ctx, uow, agent)
+            if ctx.project_id is not None:
+                # Project selection filters attribution. Agent notes live in Global.
+                found = [row for row in rows(uow, "documents", None)
+                         if row["kind"] == "agent_note" and not row.get("archived")
+                         and row["metadata_json"].get("related_project_id") == ctx.project_id]
+            return [row for row in found if row["owning_agent_id"] == agent]
+        if ctx.project_id is None:
+            return [row for row in found if row["kind"] in JOURNAL_KINDS]
+        return found
 
     def _project_notes(self, ctx, args, uow):
         """The selected project's own notes; private and related-project notes never qualify."""
@@ -387,8 +465,76 @@ class DocumentSources:
                     "author_id": ctx.principal_id, "pinned": bool(args.get("pinned", False))}
         if "tags" in args:
             metadata["tags"] = list(args["tags"])
-        path = self.store.free_path(uow, project_id, "notes", builder.at[:10] + "-" + slugify(args["title"]), builder=builder)
+        path = self.store.free_path(uow, project_id, str(PurePosixPath("notes", note_folder(args.get("folder")))),
+                                    builder.at[:10] + "-" + slugify(args["title"]), builder=builder)
         self.store.write(builder, uow, kind=PROJECT_NOTE, path=path, body=args["body"], metadata=metadata, project_id=project_id)
+
+    def _register_note(self, builder, uow, args):
+        """Register one existing ``notes/**.md`` of the selected project in place, through the store's adoption.
+
+        The same project-access rule as every project-note write applies; the file is read once here (its bytes are the
+        ones the derived metadata describes) and framed by ``adopt`` without changing the body. Per field, an explicit
+        argument beats a value the file's own front matter already carries, and that value beats a derived guess (title:
+        first ``# `` heading, then filename stem; date: ``YYYY-MM-DD`` filename prefix, then mtime)."""
+        ctx = builder.ctx
+        project_id = require_target(ctx, args, ctx.project_id)
+        path = args["path"]
+        relative = PurePosixPath(path)
+        if not path or path != str(relative) or relative.is_absolute():
+            raise DomainError("validation_error", "Note path must be a normalized relative path")
+        if SUBPROJECTS in relative.parts:
+            raise DomainError("validation_error", "Note path cannot sit inside a nested subproject folder")
+        if len(relative.parts) < 2 or relative.parts[0] != "notes":
+            raise DomainError("validation_error", "Note path must sit under the project's notes folder")
+        if not relative.name.endswith(".md"):
+            raise DomainError("validation_error", "Note path must name a Markdown file")
+        target = self.store.resolve_unregistered(uow, project_id, path)
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode):
+            raise DomainError("not_found", "No note file exists at that path")
+        try:
+            observed = read_file_bytes(target, limit=MAX_TEXT_BYTES)
+        except FileNotFoundError:
+            raise DomainError("not_found", "No note file exists at that path") from None
+        except DomainError as exc:
+            if exc.code == "invalid_configuration":
+                raise DomainError("validation_error", "Note file exceeds the text size limit") from None
+            raise
+        frontmatter, body = split_document(observed)
+        # A value the file itself already carries is never replaced by a guess: argument > front matter > derivation.
+        title = args.get("title") or frontmatter.get("title")
+        if not title:
+            for line in body.splitlines():
+                if line.startswith("# ") and line[2:].strip():
+                    title = line[2:].strip()[:2000]
+                    break
+        if not title:
+            title = relative.stem
+        note_date = args.get("date") or frontmatter.get("date")
+        if not note_date:
+            prefix = DATE_PREFIX.match(relative.name)
+            if prefix is not None:
+                try:
+                    datetime.strptime(prefix.group(1), "%Y-%m-%d")
+                except ValueError:
+                    pass
+                else:
+                    note_date = prefix.group(1)
+        if not note_date:
+            note_date = datetime.fromtimestamp(info.st_mtime, timezone.utc).date().isoformat()
+        taken = uow.connection.execute(
+            "SELECT id FROM documents WHERE (namespace=? AND path=?) OR (project_id IS NOT NULL AND project_id=? AND path=?)",
+            (project_id, path, project_id, path)).fetchone()
+        if taken is not None:
+            raise DomainError("conflict", "A registered document already occupies that path")
+        metadata = {"title": title, "date": note_date, "registered_from_file": True, "registered_by": ctx.principal_id}
+        if args.get("author_id"):
+            metadata["author_id"] = args["author_id"]
+        self.store.adopt(builder, uow, kind=PROJECT_NOTE, path=path, project_id=project_id,
+                         metadata=metadata, body_bytes_observed=observed)
 
     def _topic(self, builder, uow, args, *, operation_name=None):
         tree = CONTEXT_TREE
@@ -467,20 +613,23 @@ class DocumentSources:
         if operation == "notes_create" and TARGET in args:
             self._create_project_note(builder, uow, args)
         elif operation == "notes_create":
-            metadata = {key: value for key, value in args.items() if key not in {"body", "rationale", "task_ids"}}
+            metadata = {key: value for key, value in args.items() if key not in {"body", "rationale", "task_ids", "folder"}}
             metadata.update(created=builder.at, updated=builder.at, by=ctx.principal_id)
             if ctx.agent_id:
                 raise DomainError("forbidden", "Agents no longer create private notes; use a project note with target_project_id")
             require_owner(ctx, uow)
             if ctx.project_id is not None:
                 raise DomainError("scope_required", "Create personal entries in the Global journal")
-            prefix, kind, namespace = "notes", "global_note", "global"
+            prefix = str(PurePosixPath("notes", note_folder(args.get("folder"))))
+            kind, namespace = "global_note", "global"
             project_id, agent_id = ctx.project_id, None
             metadata["ordubashy_visible"] = True
             if kind in {"project_note", "global_note"}: metadata["date"] = args.get("date", builder.at[:10])
             path = self.store.free_path(uow, project_id, prefix, builder.at[:10] + "-" + slugify(args["title"]), builder=builder)
             self.store.write(builder, uow, kind=kind, path=path, body=args["body"], metadata=metadata,
                              agent_id=agent_id, project_id=project_id, namespace=namespace)
+        elif operation == "notes_register":
+            self._register_note(builder, uow, args)
         elif operation in {"notes_update", "notes_delete", "context_document_update"}:
             kinds = {"notes_update": NOTE_KINDS, "notes_delete": NOTE_KINDS,
                 "context_document_update": DOCUMENT_UPDATE_KINDS}[operation]
@@ -493,6 +642,8 @@ class DocumentSources:
             if operation == "context_document_update" and row["project_id"] != ctx.project_id:
                 raise DomainError("forbidden", "Shared project context must belong to the selected project")
             namespace = builder.namespace if row["project_id"] is None else None
+            if operation == "notes_update":
+                args = self.note_update_body(args, row, uow)
             self.edit_document(builder, uow, row, args, options, namespace=namespace)
         elif operation == "context_topics_create":
             self._topic(builder, uow, args)
@@ -692,4 +843,10 @@ class DocumentSources:
             row = uow.repository("principals").get(plan.arguments["document_id"], required=True)
             return {"person": person_details(row, uow, project_id=ctx.project_id)}
         self.refresh(plan, uow)
+        if plan.operation_name == "notes_register":
+            # The one note registration answers in the exact shape ``notes_get`` returns.
+            identity = next(change.resource.resource_id for change in plan.changes
+                            if change.resource.resource_type == "documents" and change.action == "insert")
+            row = uow.repository("documents", project_id=ctx.project_id).get(identity, required=True)
+            return {"document": self.present(self.store.view(row, uow), row, ctx, uow)}
         return self.result(ctx, plan, uow)

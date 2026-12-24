@@ -93,13 +93,14 @@ class NamedReportScope(unittest.TestCase):
     agent = acknowledgements.AcknowledgeTests.agent
     coordinator = acknowledgements.AcknowledgeTests.coordinator
 
-    def test_project_report_task_decides_scope_even_when_global_was_requested(self):
+    def test_global_report_names_a_project_task_and_stays_global(self):
+        # A report stays in the scope it was posted in and names the Task in the Task's own project.
         ctx = self.coordinator()
         for scope in ({}, {'scope': 'global'}):
             result = self.app.invoke(ctx, 'signoffs_input_create', {'request_key': new_id(), 'form': acknowledgements.REPORT,
                 'report_task': {'id': 'project-work'}, **scope}, {'idempotency_key': new_id()})
             self.assertEqual(result.status, 'ok', result.to_dict())
-            self.assertEqual(result.data['signoff']['review_project_id'], self.project)
+            self.assertIsNone(result.data['signoff']['review_project_id'])
             self.assertEqual(result.data['signoff']['report_task']['project_id'], self.project)
 
 

@@ -541,9 +541,11 @@ class Application:
         with self.database.read() as uow:
             # A public name the caller typed is translated to the internal id it names before the arguments validate, so
             # the operation, the plan and the idempotency hash all see the internal id (see ``records.public_inputs``).
+            # The operation's own reference declarations say which bare ids name a record of a fixed kind.
             arguments = self.registry.bind_arguments(
                 operation_name, {} if arguments is None else arguments,
-                translate=lambda values: public_inputs.translate(uow.connection, descriptor.input_schema, values))
+                translate=lambda values: public_inputs.translate(uow.connection, descriptor.input_schema, values,
+                                                                 references=descriptor.complete_references))
             if descriptor.effect_kind != "read" and options.idempotency_key is None:
                 raise DomainError("validation_error", "Mutations require an idempotency_key")
             context = self._options_context(self.current_context(context, uow), options)

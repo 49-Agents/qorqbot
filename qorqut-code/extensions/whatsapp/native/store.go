@@ -11,6 +11,7 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
+	"go.mau.fi/whatsmeow/types"
 )
 
 type message struct {
@@ -31,7 +32,23 @@ type message struct {
 	media *mediaDetails
 }
 
-type index struct{ db *sql.DB }
+type index struct {
+	db *sql.DB
+	// privacy is the owner's rule set, shared with the receiver. Every query that returns chats, messages or changes
+	// excludes the ids it covers, so a hidden chat's rows are never returned even when one survived a failed purge.
+	privacy *privacy
+	// chatMode resolves the owner's mode for a chat through every id it is known by; the receiver sets it. A send or a
+	// listing asked for an id the expanded set does not hold yet still sees the rule. Nil falls back to the set alone.
+	chatMode func(context.Context, string) string
+}
+
+// modeOf returns the owner's mode for one chat, through the receiver's resolver when it is set.
+func (s *index) modeOf(ctx context.Context, id string) string {
+	if s.chatMode != nil {
+		return s.chatMode(ctx, id)
+	}
+	return s.privacy.lookup(id)
+}
 
 func sqliteURL(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
@@ -72,7 +89,7 @@ CREATE TABLE IF NOT EXISTS send_requests (
 		db.Close()
 		return nil, err
 	}
-	return &index{db}, nil
+	return &index{db: db, privacy: &privacy{}}, nil
 }
 
 func (s *index) bindAccount(ctx context.Context, id string) error {
@@ -111,8 +128,12 @@ func (s *index) renameChat(ctx context.Context, id, name string) error {
 
 // chatListed is the one rule for a chat that can be sent to: its row exists in chats. Chat rows come only from
 // WhatsApp's own conversation list (nameChat) or from a stored message (put); address-book sync never creates one
-// (see renameChat). So this holds for every chat that whatsapp_read action chats can return.
+// (see renameChat). So this holds for every chat that whatsapp_read action chats can return. A hidden chat is never
+// listed, so a send to one is refused exactly like a send to an unknown chat.
 func (s *index) chatListed(ctx context.Context, id string) (bool, error) {
+	if s.modeOf(ctx, id) == modeHidden {
+		return false, nil
+	}
 	var listed bool
 	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chats WHERE id=?)", id).Scan(&listed)
 	return listed, err
@@ -193,6 +214,11 @@ type pageKey struct {
 func (s *index) messages(ctx context.Context, chat, query, before string, limit int) (messagePage, error) {
 	page := messagePage{Messages: []message{}}
 	where, args := []string{"1=1"}, []any{}
+	// A hidden or send-only chat never returns a message: the rule is part of the query, so page sizes and cursors
+	// count only rows the reader may see.
+	if cond, condArgs := s.privacy.excluding("m.chat_id", modeHidden, modeSendOnly); cond != "" {
+		where, args = append(where, cond), append(args, condArgs...)
+	}
 	if chat != "" {
 		where, args = append(where, "m.chat_id=?"), append(args, chat)
 	}
@@ -233,6 +259,11 @@ type chat struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
 	LastAt int64  `json:"last_message_at"`
+	// Aliases holds the chat's other ids, and SendOnly marks a chat the owner lets this installation send to but never
+	// read. IsGroup marks a group chat. All of them belong to the read contract; a hidden chat never appears at all.
+	Aliases  []string `json:"aliases"`
+	SendOnly bool     `json:"send_only,omitempty"`
+	IsGroup  bool     `json:"is_group"`
 }
 
 type chatPage struct {
@@ -240,25 +271,76 @@ type chatPage struct {
 	Next  string `json:"next_after,omitempty"`
 }
 
-func (s *index) chats(ctx context.Context, query, after string, limit int) (chatPage, error) {
+// chatKey is the position of one chat in the newest-activity-first listing: when its newest message arrived and its
+// id. It is the opaque next_after cursor, encoded like the messages page key so no reader depends on its shape.
+type chatKey struct {
+	Activity int64
+	ID       string
+}
+
+func (s *index) chats(ctx context.Context, query, after string, since int64, limit int) (chatPage, error) {
 	page := chatPage{Chats: []chat{}}
-	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.name,COALESCE(MAX(m.sent_at),0) FROM chats c
- LEFT JOIN messages m ON m.chat_id=c.id WHERE c.id>? AND (instr(lower(c.name),lower(?))>0 OR instr(c.id,?)>0)
- GROUP BY c.id ORDER BY c.id LIMIT ?`, after, query, query, limit+1)
+	var position *chatKey
+	if after != "" {
+		body, err := base64.RawURLEncoding.DecodeString(after)
+		if err != nil {
+			return page, errors.New("invalid after cursor")
+		}
+		var key chatKey
+		if json.Unmarshal(body, &key) != nil || key.ID == "" {
+			return page, errors.New("invalid after cursor")
+		}
+		position = &key
+	}
+	statement := `SELECT c.id,c.name,COALESCE(MAX(m.sent_at),0) FROM chats c
+ LEFT JOIN messages m ON m.chat_id=c.id`
+	args := []any{}
+	// A hidden chat is not listed at all. A send-only chat is listed by name and id, but never with a message time.
+	if cond, condArgs := s.privacy.excluding("m.chat_id", modeHidden, modeSendOnly); cond != "" {
+		statement += " AND " + cond
+		args = append(args, condArgs...)
+	}
+	statement += ` WHERE (instr(lower(c.name),lower(?))>0 OR instr(c.id,?)>0)`
+	args = append(args, query, query)
+	if cond, condArgs := s.privacy.excluding("c.id", modeHidden); cond != "" {
+		statement += " AND " + cond
+		args = append(args, condArgs...)
+	}
+	statement += ` GROUP BY c.id`
+	// Newest activity first: a page continues after the exact (last_message_at, id) it ended on, and since keeps only
+	// chats whose newest message is at or after it.
+	having := []string{}
+	if position != nil {
+		having = append(having, "(COALESCE(MAX(m.sent_at),0),c.id)<(?,?)")
+		args = append(args, position.Activity, position.ID)
+	}
+	if since > 0 {
+		having = append(having, "COALESCE(MAX(m.sent_at),0)>=?")
+		args = append(args, since)
+	}
+	if len(having) > 0 {
+		statement += " HAVING " + strings.Join(having, " AND ")
+	}
+	statement += ` ORDER BY COALESCE(MAX(m.sent_at),0) DESC,c.id DESC LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return page, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var c chat
+		c := chat{Aliases: []string{}}
 		if err = rows.Scan(&c.ID, &c.Name, &c.LastAt); err != nil {
 			return page, err
 		}
+		c.IsGroup = strings.HasSuffix(c.ID, "@"+string(types.GroupServer))
 		page.Chats = append(page.Chats, c)
 	}
 	if len(page.Chats) > limit {
 		page.Chats = page.Chats[:limit]
-		page.Next = page.Chats[limit-1].ID
+		last := page.Chats[limit-1]
+		body, _ := json.Marshal(chatKey{last.LastAt, last.ID})
+		page.Next = base64.RawURLEncoding.EncodeToString(body)
 	}
 	return page, rows.Err()
 }
@@ -277,8 +359,16 @@ type changePage struct {
 
 func (s *index) changes(ctx context.Context, after int64, limit int) (changePage, error) {
 	page := changePage{Changes: []change{}, Next: after}
-	rows, err := s.db.QueryContext(ctx, "SELECT c.cursor,c.recorded_at,"+messageColumns+` FROM changes c
- JOIN messages m ON m.chat_id=c.chat_id AND m.id=c.message_id WHERE c.cursor>? ORDER BY c.cursor LIMIT ?`, after, limit+1)
+	statement := "SELECT c.cursor,c.recorded_at," + messageColumns + ` FROM changes c
+ JOIN messages m ON m.chat_id=c.chat_id AND m.id=c.message_id WHERE c.cursor>?`
+	args := []any{after}
+	if cond, condArgs := s.privacy.excluding("c.chat_id", modeHidden, modeSendOnly); cond != "" {
+		statement += " AND " + cond
+		args = append(args, condArgs...)
+	}
+	statement += " ORDER BY c.cursor LIMIT ?"
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return page, err
 	}
@@ -298,4 +388,61 @@ func (s *index) changes(ctx context.Context, after int64, limit int) (changePage
 		page.Next = page.Changes[len(page.Changes)-1].Cursor
 	}
 	return page, rows.Err()
+}
+
+// groupSenders returns up to limit distinct non-empty sender names of a chat's stored incoming messages, the ones who
+// wrote most recently first. It serves the fallback name of a group with no stored subject, which is never stored.
+func (s *index) groupSenders(ctx context.Context, chat string, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.sender_name FROM messages m
+ WHERE m.chat_id=? AND m.from_me=0 AND m.sender_name<>'' GROUP BY m.sender_name ORDER BY MAX(m.sent_at) DESC LIMIT ?`, chat, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := []string{}
+	for rows.Next() {
+		var name string
+		if err = rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names = append(names, name)
+	}
+	return names, rows.Err()
+}
+
+// purge deletes every stored row of the given chat ids: messages, changes and media always, the chat row too when the
+// chat is hidden. Send receipts stay, because they hold no text. The write-ahead log is truncated afterwards so deleted
+// content does not linger in a file beside the index.
+func (s *index) purge(ctx context.Context, ids []string, deleteChats bool) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var list strings.Builder
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		if i > 0 {
+			list.WriteByte(',')
+		}
+		list.WriteByte('?')
+		args[i] = id
+	}
+	targets := []string{"messages WHERE chat_id IN (", "changes WHERE chat_id IN (", "media WHERE chat_id IN ("}
+	if deleteChats {
+		targets = append(targets, "chats WHERE id IN (")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, target := range targets {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM "+target+list.String()+")", args...); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	return err
 }

@@ -157,7 +157,7 @@ class AgentContext:
         result['context_hash'] = canonical_hash(result)
         return result
 
-    def bootstrap(self, principal, config):
+    def bootstrap(self, principal, config, *, include_material=False):
         ctx = self.resolver.invocation_context(principal, project_id=config.get('project_id'))
         with self.app.database.read() as uow:
             ctx = self.app.current_context(ctx, uow)
@@ -176,6 +176,9 @@ class AgentContext:
         remaining = max(0, MAX_CONTEXT_CHARACTERS - len(config['mandatory_context']['rendered']) - 200)
         if len(rendered) > remaining:
             rendered = ''
-        return {'rendered': rendered, 'character_count': len(rendered), 'bundle_hash': canonical_hash(context),
-                'read_only': True, 'context_hash': context.get('context_hash'), 'compact': True,
-                'omitted_for_budget': not rendered}
+        result = {'rendered': rendered, 'character_count': len(rendered), 'bundle_hash': canonical_hash(context),
+                  'read_only': True, 'context_hash': context.get('context_hash'), 'compact': True,
+                  'omitted_for_budget': not rendered}
+        if include_material:
+            result['material'] = context if rendered else None
+        return result

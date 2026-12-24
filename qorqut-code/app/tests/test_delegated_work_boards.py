@@ -319,6 +319,16 @@ class DelegatedWorkBoardTests(unittest.TestCase):
         delivery.send_due({'agent_id': SCOUT})
         self.assertEqual(len(self.sent), 4)
 
+    def test_a_task_the_agent_creates_for_itself_lands_on_its_board_and_arms_the_clock(self):
+        delivery = self.reminder_runtime()
+        own = task('open', [SCOUT], 'own-work', title='Own work', project_id=None)
+        self.tasks['own-work'] = own
+        # The create records the acting agent among the Task's Workers, and a board follows the recorded Workers.
+        self.attention.follow_task(self.uow, None, {'row': own}, SCOUT)
+        self.assertEqual(self.boards(), [SCOUT])
+        delivery.reconcile_board(self.uow, SCOUT, self.now)
+        self.assertEqual(self.board_rows()[-1]['due_at'], '2026-11-18T12:03:00.000000Z')
+
     def test_a_later_change_is_not_recorded_as_part_of_the_rendered_reminder(self):
         self.tasks = {'first': task('open', [SCOUT], 'first', title='First')}
         self.member(SCOUT, 'first')

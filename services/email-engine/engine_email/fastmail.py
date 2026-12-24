@@ -13,6 +13,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from ._message_shape import REQUEST_HEADER, internet_message_id, normalize_message as _normalize_message
 from .models import MAX_MESSAGE_BYTES, MAX_ATTACHMENT_BYTES
 
 CORE = "urn:ietf:params:jmap:core"
@@ -21,7 +22,6 @@ SUBMISSION = "urn:ietf:params:jmap:submission"
 VACATION = "urn:ietf:params:jmap:vacationresponse"
 MASKED_EMAIL = "https://www.fastmail.com/dev/maskedemail"
 SESSION = "https://api.fastmail.com/jmap/session"
-REQUEST_HEADER = "header:X-Qorqut-Request:asText"
 FIELDS = ["id", "threadId", "mailboxIds", "keywords", "messageId", "inReplyTo", "references",
     "from", "to", "cc", "bcc", "replyTo", "subject", "sentAt", "receivedAt", "hasAttachment",
     "textBody", "htmlBody", "bodyValues", "attachments", REQUEST_HEADER]
@@ -42,15 +42,6 @@ ACCOUNT_MAX_RESULTS = 100
 ACCOUNT_MIME_POLICY = SMTP.clone(max_line_length=998, cte_type="7bit")
 DIAGNOSTIC_TEXT_LIMIT = 300
 DIAGNOSTIC_PROPERTIES_LIMIT = 10
-
-
-def internet_message_id(value):
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    if value.startswith("<") and value.endswith(">"):
-        value = value[1:-1]
-    return "<" + value + ">" if re.fullmatch(r"[^<>\s@]+@[^<>\s@]+", value) else None
 
 
 def mime_content_digest(content):
@@ -899,27 +890,7 @@ class Fastmail:
 
     @staticmethod
     def normalize(raw):
-        address = lambda item: {"emailAddress": {"address": item.get("email", ""), "name": item.get("name") or ""}}
-        text = raw.get("textBody") or raw.get("htmlBody") or []
-        values = raw.get("bodyValues", {})
-        body = "\n".join(values.get(part["partId"], {}).get("value", "") for part in text)
-        attachments = [{"id": part["blobId"], "name": part.get("name") or "attachment",
-            "contentType": part.get("type") or "application/octet-stream", "size": part.get("size", 0),
-            "isInline": part.get("disposition") == "inline"} for part in raw.get("attachments") or []]
-        message_ids = raw.get("messageId") or []
-        return {"id": raw["id"], "conversationId": raw["threadId"], "mailboxIds": raw["mailboxIds"],
-            "subject": raw.get("subject") or "", "from": address((raw.get("from") or [{}])[0]),
-            **{key: [address(item) for item in raw.get(source) or []] for key, source in
-                (("toRecipients", "to"), ("ccRecipients", "cc"), ("bccRecipients", "bcc"), ("replyTo", "replyTo"))},
-            "body": {"contentType": "Text" if raw.get("textBody") else "HTML", "content": body},
-            "bodyTruncated": any(not values.get(part["partId"])
-                or values[part["partId"]].get("isTruncated")
-                or values[part["partId"]].get("isEncodingProblem") for part in text),
-            "keywords": raw.get("keywords", {}), "requestId": raw.get(REQUEST_HEADER), "isDraft": bool(raw.get("keywords", {}).get("$draft")),
-            "isRead": bool(raw.get("keywords", {}).get("$seen")), "hasAttachments": bool(attachments),
-            "attachments": attachments, "internetMessageId": "<" + message_ids[0].strip("<>") + ">" if message_ids else None,
-            "references": raw.get("references") or [], "inReplyTo": raw.get("inReplyTo") or [],
-            "receivedDateTime": raw.get("receivedAt"), "sentDateTime": raw.get("sentAt"), "webLink": None}
+        return _normalize_message(raw, REQUEST_HEADER)
 
     def delta(self, cursor=None):
         saved = json.loads(cursor) if cursor else {}

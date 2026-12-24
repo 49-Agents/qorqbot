@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from qorqut_context import engine
 from qorqut_context.engine import Context
 from qorqut_context.git_store import KEPT, Git, _Kept
 from qorqut_context.schema import ContextError
@@ -178,6 +179,7 @@ class PublishedViewTests(unittest.TestCase):
 
     def test_a_view_of_the_same_commit_is_built_without_reading_git_again(self):
         KEPT.clear()
+        engine._SNAPSHOTS.clear()
         first = self.context.snapshot()
         cold = self.counted.take()
         second = self.context.snapshot()
@@ -188,10 +190,11 @@ class PublishedViewTests(unittest.TestCase):
         self.assertEqual(["rev-parse", "rev-parse", "merge-base", "ls-tree", "cat-file", "log", "cat-file", "cat-file"],
                          cold)
         self.assertEqual(self.content(first), self.content(second))
-        self.assertIsNot(first.nodes, second.nodes)              # each view owns its records
-        node = next(iter(first.nodes))
-        self.assertIsNot(first.nodes[node], second.nodes[node])
+        # One commit is one read-only view, shared by every caller (engine._SNAPSHOTS); callers that change records work on
+        # deep copies (tools.py). Building it per tool call would stall the service on a large context.
+        self.assertIs(first, second)
         KEPT.clear()
+        engine._SNAPSHOTS.clear()
         self.assertEqual(self.content(first), self.content(self.context.snapshot()))
 
     def test_a_modified_event_is_still_refused(self):

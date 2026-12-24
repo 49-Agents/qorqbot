@@ -19,6 +19,10 @@ from qorqut_operations.storage.specs import TableSpec
 # the shared thread of a CRM table (the ``crm`` package guards which tables may have one).
 ITEM_TYPES = ("task", "action", "table")
 
+# The Task comments that carry references: a small part of the discussion, and the rows the Signoff recipient lookup
+# at event finalization searches (``qorqut_operations.inbox.events``).
+THREAD_REFS_INDEX = "thread_messages_task_refs"
+
 INBOX_SCHEMA = (
     """CREATE TABLE inbox_events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT REFERENCES projects(id),
@@ -75,6 +79,8 @@ THREAD_SCHEMA = (
 )""",
     """CREATE UNIQUE INDEX thread_messages_global_key ON thread_messages(id) WHERE project_id IS NULL""",
     """CREATE INDEX thread_messages_item ON thread_messages(project_id,item_type,item_id,created_at,id)""",
+    f"""CREATE INDEX {THREAD_REFS_INDEX} ON thread_messages(project_id,item_id)
+ WHERE item_type='task' AND kind='comment' AND refs_json<>'[]'""",
     """CREATE TRIGGER thread_messages_immutable_update BEFORE UPDATE ON thread_messages
 WHEN (OLD.event_id IS NOT NULL OR NEW.id IS NOT OLD.id OR NEW.project_id IS NOT OLD.project_id
  OR NEW.item_type IS NOT OLD.item_type OR NEW.item_id IS NOT OLD.item_id OR NEW.kind IS NOT OLD.kind

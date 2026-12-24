@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from qorqut_context.search import SearchRecord, SQLiteIndex
+from qorqut_context.search import IndexChanges, SearchRecord, SQLiteIndex, StaleIndex
 
 REVISION = "r1"
 
@@ -71,6 +71,22 @@ class SearchRankingTests(unittest.TestCase):
         self.assertEqual(mode, "any")
         for size in range(1, len(full) + 1):
             self.assertEqual(self.ids("who is Okoro Northwind bakery", limit=size), (full[:size], "any"))
+
+    def test_delta_replaces_fts_rows_and_rejects_a_stale_replay(self):
+        delta = IndexChanges(REVISION, "r2", (record("node", "zzzzz", "Zürich"),), ("note:nnnnn",))
+        self.index.apply(delta)
+        with self.assertRaises(StaleIndex):
+            self.index.apply(delta)
+        with self.assertRaises(StaleIndex):
+            self.index.search(REVISION, "Okoro")
+        self.assertEqual([hit.id for hit in self.index.search("r2", "Okoro")], ["aaaaa"])
+        self.assertEqual([hit.id for hit in self.index.search("r2", "zur")], ["zzzzz"])
+
+    def test_filters_distinguish_boolean_integer_and_float_in_partial_matches(self):
+        self.index.rebuild(REVISION, [record("node", key, "shared", tag=[value])
+                                     for key, value in (("flag", True), ("count", 1), ("real", 1.0))])
+        for key, value in (("flag", True), ("count", 1), ("real", 1.0)):
+            self.assertEqual(self.ids("shared absent", attributes={"tag": [value]}), ([key], "any"))
 
     def test_search_returns_the_same_hits_as_matched(self):
         self.assertEqual([hit.id for hit in self.index.search(REVISION, "Okoro")], self.ids("Okoro")[0])

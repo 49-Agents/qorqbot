@@ -1,6 +1,6 @@
 schema_version: 1
 id: learning-applier
-version: 1.35.0
+version: 1.37.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/learning-applier/BRIEF.md
@@ -78,10 +78,11 @@ default_tool_policy:
   roles_publish: signoff
   plugins_publish: signoff
   browser_turn: deny
-  notes_list: deny
-  notes_get: deny
-  notes_create: deny
-  notes_update: deny
+  notes_list: allow
+  notes_get: allow
+  notes_create: allow
+  notes_update: allow
+  notes_register: allow
   notes_delete: deny
   notes_move_to_project: deny
   notes_move_to_project_preview: deny

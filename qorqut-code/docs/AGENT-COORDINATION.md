@@ -39,8 +39,9 @@ sessions, work items, source task state and blockers, last-seen/work timestamps,
 and a continuation cursor. It defaults to the selected project; Global aggregates
 only authorized projects and Global agents. Source permissions are rechecked,
 including for authored descriptions about a task. Filters include `agent_id` and
-`role_id`; pages default to 100, maximum 200. Up to 20 recent sessions per agent are
-returned; old offline sessions are pruned after seven days, retaining the latest.
+`role_id`; pages default to 100, maximum 200. The compact result lists at most the three newest sessions of each agent,
+with `session_count` saying how many it has; `response_detail="full"` returns up to 20 recent sessions per agent. Old
+offline sessions are pruned after seven days, retaining the latest.
 
 The installation owner's `GET /api/me/agents/activity` uses this same scoped
 operation. Dashboard Global → Agent fleet and agent panes refresh every minute
@@ -61,10 +62,10 @@ signoffs, stories or tasks in the task's scope. Targets are checked when prepari
 and applying writes and again on reads. Inaccessible references reveal no identity
 or label. References are context, not approvals or implicit task dependencies.
 
-`tasks_get` includes the latest 20 notes, `note_count` and `notes_next_cursor`.
-`tasks_notes_list` pages older notes (each page chronological); cursors bind task,
-scope and principal. `tasks_list` omits history and includes its count, so a growing
-timeline does not enlarge routine lists. Existing exports preserve all notes.
+`tasks_get` returns a page of notes with `note_count` and `notes_next_cursor`; its compact default keeps the three newest
+plus every owner-word note and counts the rest in `notes_omitted`. `tasks_notes_list` pages older notes (each page
+chronological); cursors bind task, scope and principal. `tasks_list` omits history and its compact index rows carry no
+note count, so a growing timeline does not enlarge routine lists. Existing exports preserve all notes.
 
 Existing `blocked_by` edges remain authoritative. Task details also expose `blocks`
 for unfinished dependent tasks. Adding/changing an edge informs relevant assignees;

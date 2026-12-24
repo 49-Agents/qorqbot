@@ -109,6 +109,9 @@ def effective_tool_policy(profile: AgentProfile, role: Any, registry: Any, *, pa
             source = {"kind": "profile_override", "profile_revision": profile.revision}
         elif decision.provenance == "role_default":
             source = {"kind": "role_default", "role": role.ref}
+        elif decision.provenance == "worker_note_tools":
+            # The owner's standing worker grant, held above the profile override; the allow is the role's own.
+            source = {"kind": "role_default", "role": role.ref}
         elif decision.provenance == "core_default" or decision.provenance.startswith("global_table_"):
             source = {"kind": "core_default"}
         else:
@@ -254,21 +257,30 @@ class SnapshotReuse:
                 self._record = (revision, marker, at)
 
 
-def start_briefing(resolver, principal: Principal, data: dict) -> dict:
+def start_briefing(resolver, principal: Principal, data: dict, *, include_material=False) -> dict:
     """The live evidence a start carries beside the mandatory context: the startup inventory, and for Ordubashy the team's
     current work and the management intake. ``rendered`` is the text, within the room the mandatory context leaves.
     ``resolver`` is the resolver whose readers (``startup_context``, ``activity``, ``management``) compose it."""
     startup = getattr(resolver, 'startup_context', None)
-    briefing = startup.bootstrap(principal, data) if startup else resolver.briefing(principal, data)
+    briefing = (startup.bootstrap(principal, data, include_material=True) if include_material and startup else
+                startup.bootstrap(principal, data) if startup else resolver.briefing(principal, data))
     activity = getattr(resolver, 'activity', None)
     if not activity:
+        if include_material and briefing.get('material') is not None:
+            briefing['material'] = {'inventory': briefing['material'], 'team': [], 'management': None}
         return briefing
-    team = activity.startup(principal, data)
+    team_result = activity.startup(principal, data, include_material=True) if include_material else activity.startup(principal, data)
+    team, team_material = team_result if include_material else (team_result, None)
     management = getattr(resolver, 'management', None)
+    intake_material = None
     if management:
-        intake = management.startup(principal, data)
+        intake_result = (management.startup(principal, data, include_material=True) if include_material
+                         else management.startup(principal, data))
+        intake, intake_material = intake_result if include_material else (intake_result, None)
         if intake: team = (team+'\n\n'+intake).strip()
     if not team:
+        if include_material:
+            briefing['material'] = {'inventory': briefing.get('material'), 'team': team_material, 'management': intake_material}
         return briefing
     # Existing container helpers already render work_briefing.
     # Keep the summary usable without replacing their running image.
@@ -276,8 +288,14 @@ def start_briefing(resolver, principal: Principal, data: dict) -> dict:
     reserve = MAX_CONTEXT_CHARACTERS - len(data['mandatory_context']['rendered']) - 2048
     if len(rendered) > reserve:
         rendered = 'Before work, call agent_context_get(inventory=true) and follow next_cursor.\n\n' + team
+        if include_material:
+            briefing['material'] = None
     if len(rendered) > reserve:
         rendered = 'Before work, finish agent_context_get(inventory=true) and agents_activity_list continuation pages.'
+        if include_material:
+            briefing['material'] = None
+    if include_material and briefing.get('material') is not None:
+        briefing['material'] = {'inventory': briefing['material'], 'team': team_material, 'management': intake_material}
     return {**briefing, 'rendered': rendered, 'character_count': len(rendered),
             'bundle_hash': content_hash(rendered.encode())}
 
@@ -994,9 +1012,9 @@ class AgentConfigResolver:
                     "available": False}
         return builder.build(principal, config)
 
-    def start_briefing(self, principal: Principal, data: dict) -> dict:
+    def start_briefing(self, principal: Principal, data: dict, *, include_material=False) -> dict:
         """The live evidence a start carries beside the mandatory context (see ``start_briefing`` below)."""
-        return start_briefing(self, principal, data)
+        return start_briefing(self, principal, data, include_material=include_material)
 
     def bootstrap(self, principal: Principal, *, registration_id: str, session_id: str, event: str,
                   last_effective_config_id: str | None = None, runtime: str = "claude-code") -> dict:

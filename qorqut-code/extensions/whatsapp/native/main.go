@@ -65,7 +65,7 @@ type managedSend struct{ socket, secretFile string }
 
 func (m managedSend) enabled() bool { return m.socket != "" }
 
-func serve(ctx context.Context, dataDir, socket string, pair, pairOnly, enableSend bool, managed managedSend) error {
+func serve(ctx context.Context, dataDir, socket, privacyFile string, pair, pairOnly, enableSend bool, managed managedSend) error {
 	if err := privateDir(dataDir); err != nil {
 		return err
 	}
@@ -129,12 +129,27 @@ func serve(ctx context.Context, dataDir, socket string, pair, pairOnly, enableSe
 	client := whatsmeow.NewClient(device, waLog.Noop)
 	client.InitialAutoReconnect = true
 	client.SetMediaHTTPClient(cappedMediaClient())
-	r := &receiver{ctx: ctx, index: idx, client: client, media: client, managedSend: managed.enabled(), fatal: make(chan error, 1)}
+	r := &receiver{ctx: ctx, index: idx, client: client, media: client, groups: client, managedSend: managed.enabled(),
+		privacyPath: privacyFile, fatal: make(chan error, 1)}
+	// A send or a chat listing asked for an id the expanded rule set does not hold yet still resolves through the
+	// chat's other ids, exactly as a received message does.
+	idx.chatMode = r.mode
+	if privacyFile != "" {
+		// Before the read socket exists: an owner's rule file this side cannot use stops the helper, rather than let a
+		// chat the owner hid be served as if it were visible.
+		if err = r.loadPrivacy(ctx, privacyFile); err != nil {
+			return err
+		}
+	}
 	if enableSend {
 		r.writer = &textSender{index: idx, client: client}
 	}
 	defer r.stop()
 	client.AddEventHandler(r.event)
+	// The host nudges this process after it writes the rule file. SIGHUP only reloads: it must never end the helper.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 	var qr <-chan whatsmeow.QRChannelItem
 	if device.ID == nil {
 		qr, err = client.GetQRChannel(ctx)
@@ -183,6 +198,8 @@ func serve(ctx context.Context, dataDir, socket string, pair, pairOnly, enableSe
 			return nil
 		case err := <-r.fatal:
 			return err
+		case <-hup:
+			r.reloadPrivacy(ctx)
 		case err := <-serverErrors:
 			return err
 		case item, ok := <-qr:
@@ -213,16 +230,17 @@ func serve(ctx context.Context, dataDir, socket string, pair, pairOnly, enableSe
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: whatsapp-personal serve --data-dir PATH --socket PATH [--pair | --enable-send | --managed-send-socket PATH --managed-send-secret-file PATH] | mcp --socket PATH")
+		return errors.New("usage: whatsapp-personal serve --data-dir PATH --socket PATH [--privacy-file PATH] [--pair | --enable-send | --managed-send-socket PATH --managed-send-secret-file PATH] | mcp --socket PATH")
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	socket := fs.String("socket", "", "absolute local read socket path")
 	enableSend := fs.Bool("enable-send", false, "enable plain-text sending to chats listed by whatsapp_read (action chats)")
-	var dataDir, managedSocket, managedSecret *string
+	var dataDir, managedSocket, managedSecret, privacyFile *string
 	var pair *bool
 	var pairOnly *bool
 	if args[0] == "serve" {
 		dataDir = fs.String("data-dir", "", "private persistent directory outside source/release trees")
+		privacyFile = fs.String("privacy-file", "", "absolute path of the owner's chat privacy rules; reloaded on SIGHUP")
 		pair = fs.Bool("pair", false, "operator-only QR pairing when unlinked")
 		pairOnly = fs.Bool("pair-only", false, "exit after pairing; requires --pair")
 		managedSocket = fs.String("managed-send-socket", "", "absolute private socket for host-managed, authenticated sending; exclusive with --enable-send")
@@ -245,6 +263,9 @@ func run(ctx context.Context, args []string) error {
 	if *pairOnly && *enableSend {
 		return errors.New("--pair-only cannot enable sending")
 	}
+	if *privacyFile != "" && !filepath.IsAbs(*privacyFile) {
+		return errors.New("--privacy-file must be an absolute path")
+	}
 	managed := managedSend{socket: *managedSocket, secretFile: *managedSecret}
 	if (managed.socket == "") != (managed.secretFile == "") {
 		return errors.New("--managed-send-socket and --managed-send-secret-file are required together")
@@ -260,7 +281,7 @@ func run(ctx context.Context, args []string) error {
 			return errors.New("managed send needs its own absolute socket and an absolute secret file path")
 		}
 	}
-	return serve(ctx, *dataDir, *socket, *pair, *pairOnly, *enableSend, managed)
+	return serve(ctx, *dataDir, *socket, *privacyFile, *pair, *pairOnly, *enableSend, managed)
 }
 
 func main() {

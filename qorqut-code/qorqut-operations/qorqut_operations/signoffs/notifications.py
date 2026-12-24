@@ -61,7 +61,7 @@ class SignoffNotifications:
         context, projects = self._scopes(context, uow)
         rows = []
         for project, raw in self._pending_rows(context, projects, uow, include_managed=include_managed):
-            row = self.service._dto(decode_row(raw), uow, detail=False)
+            row = self.service._dto(decode_row(raw), uow, detail=False, ctx=context)
             row.update(project_slug=project['slug'], project_name=project['name'])
             rows.append(row)
         return context, projects, rows

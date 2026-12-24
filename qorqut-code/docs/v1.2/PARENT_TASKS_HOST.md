@@ -37,7 +37,8 @@ kind, table, alias, redirect or compatibility route.
   linked to the row's record (`signoffs/sources.py::decided`). `records_reconcile` stores the open CRM row records
   that are still typed as work as Customer records, 150 a call; `repairs` names the repairs to apply.
 * Group text is the Task's own fields and its thread. `tasks_get` returns `parent_id`, `parent {id,title,status}` and
-  `children`.
+  `children` (the compact default keeps the first five with `children_count` and `children_omitted`; full detail returns
+  up to fifty).
 
 ## Consumers
 

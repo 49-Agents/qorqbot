@@ -493,18 +493,28 @@ class StepRunner:
         nothing of a target the caller could not read with its ordinary tools."""
         check = field_of(step, 'check')
         kind, name = check['kind'], CHECK_TARGETS[check['kind']]
-        named = check.get(name)
-        target = named or (arguments.get('evidence') or {}).get(name)
+        # A ``file`` check names its target as a path or as a registered note's document_id; every other kind has one field.
+        fields = ('path', 'document_id') if kind == 'file' else (name,)
         this = f"Step {step['id']}"
-        if not target:
+        evidence = arguments.get('evidence') or {}
+        named = {field: check[field] for field in fields if check.get(field)}
+        given = named or {field: evidence[field] for field in fields if evidence.get(field)}
+        if len(given) > 1:
+            raise DomainError('validation_error', f"{this} is finished by a check: name one of "
+                              ' or '.join(f"evidence.{field}" for field in fields) + ', not both')
+        if not given:
             needed = {'signoff': 'the Signoff the owner responds to', 'task': 'the Task that must be done first',
-                      'file': 'the file it produces'}[kind]
-            raise DomainError('validation_error', f"{this} is finished by a check: name {needed} as evidence.{name}")
+                      'file': 'the file it produces or the note that holds it'}[kind]
+            raise DomainError('validation_error', f"{this} is finished by a check: name {needed} as "
+                              f"evidence.{' or evidence.'.join(fields)}")
+        field, target = next(iter(given.items()))
         with self.app.database.read() as uow:
             scoped = home.scoped(ctx, arguments, uow)
             if kind == 'file':
-                return {'check': kind, name: self.verify_file(this, target, self.file_scopes(scoped, home.project_id, uow),
-                                                              home.words)}
+                if field == 'document_id':
+                    return {'check': kind, 'document_id': self.verify_note(uow, this, target, home)}
+                return {'check': kind, 'path': self.verify_file(this, target, self.file_scopes(scoped, home.project_id, uow),
+                                                                home.words)}
             if kind == 'signoff':
                 self.verify_signoff(scoped, uow, this, target, bool(named), home.words)
             elif target == home.record_id:
@@ -609,6 +619,20 @@ class StepRunner:
         if not size:
             raise DomainError('validation_error', f"{this} is finished by the file {relative}, which is empty")
         return relative
+
+    def verify_note(self, uow, this, target, home):
+        """A registered, unarchived project note in the project this step belongs to."""
+        project_id = home.project_id
+        row = (uow.connection.execute(
+            "SELECT 1 FROM documents WHERE id=? AND project_id=? "
+            "AND kind IN ('project_owned_note','project_note') AND archived=0",
+            (target, project_id)).fetchone() if project_id and isinstance(target, str) else None)
+        if row is None:
+            shown = clip(target, TEXT_CLIP)
+            raise DomainError('validation_error', f"{this} is finished by a registered, unarchived project note in this "
+                                                  f"step's project; {shown} is not one. Name the note by its document_id, "
+                                                  'or name the output file by its path')
+        return target
 
     # -- the first stage: outside any transaction ---------------------------------------------------------------------
 

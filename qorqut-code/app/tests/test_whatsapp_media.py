@@ -147,7 +147,7 @@ def write_binding(root, agent_id, version=1):
         value.update(version=2, managed_send={"socket": str(binding.send_socket_path(root)),
                      "secret_file": str(binding.send_secret_path(root)), "account_ref": "cd" * 32})
     path = binding.root_binding(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    binding.make_private(root)     # the private chain an installation has, each level 0700 whatever the process's umask
     path.write_text(json.dumps(value))
     path.chmod(0o600)
 

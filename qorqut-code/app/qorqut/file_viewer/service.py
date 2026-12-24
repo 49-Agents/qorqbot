@@ -274,6 +274,7 @@ class FileViewer:
         location = self.document(selector)[2] if selector.is_document else selector.path
         opened = files.open_regular(self.root, location)
         try:
+            location = opened.relative
             data, truncated = opened.read_preview(previews.PREVIEW_BYTES)
             return {**previews.build_preview(opened.name, data, truncated=truncated, size=opened.size,
                                              base_dir=self.base_dir(location),
@@ -337,7 +338,7 @@ class FileViewer:
                 raise DomainError("validation_error", "The text is larger than 1 MiB")
         if not isinstance(expected_sha256, str) or not SHA256.fullmatch(expected_sha256):
             raise DomainError("validation_error", "expected_sha256 must be the file's sha256 as the page read it")
-        opened = files.open_regular(self.root, location)
+        opened = files.open_regular(self.root, location, redirect=False)
         try:
             place = self._editable(location, opened)
             if place is None:
@@ -407,7 +408,7 @@ class FileViewer:
                 raise DomainError("validation_error", "This file is not an HTML page")
             if selector.version is None and size <= PAGE_EMBED_BYTES:
                 data = body if isinstance(body, bytes) else body.read_preview(PAGE_EMBED_BYTES)[0]
-                location = self.document(selector)[2] if selector.is_document else selector.path
+                location = (self.document(selector)[2] if selector.is_document else selector.path) if isinstance(body, bytes) else body.relative
                 text, _ = self._embed_images(data.decode("utf-8", "replace"), location)
                 if not isinstance(body, bytes):
                     body.close()

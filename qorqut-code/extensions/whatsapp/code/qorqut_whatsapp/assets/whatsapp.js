@@ -71,4 +71,131 @@ registerSignoffRenderer('whatsapp_send', {
   }
 });
 
+// The owner's own panel on the WhatsApp card in Settings (js/extension-cards.js `registerConnectionPanel`): the chats no
+// agent may see at all, and the chats an agent may only send to after the owner's approval. The owner's dashboard is the
+// only page that loads this file, and `/root/extensions/whatsapp/privacy` answers only the owner. A chat's mode is one
+// of visible (no rule), send_only or hidden; a hidden chat also disappears from every agent's list.
+const WA_PRIVACY = '/root/extensions/whatsapp/privacy';
+const WA_MODES = new Map([['visible', 'Visible'], ['send_only', 'Send-only'], ['hidden', 'Hidden']]);
+const WA_PRIVACY_SAID = 'Hidden chats are invisible to every agent and their stored messages and downloads are deleted; '
+  + 'send-only chats can be messaged after your approval but never read.';
+const WA_HIDE_ASK = 'Hide this chat? Its stored messages and downloads are deleted, and no agent can see or read it after '
+  + 'that. This cannot be undone.';
+const WA_OFF = 'WhatsApp is not running, so its chats cannot be listed. The chats you hid or made send-only are kept.';
+const WA_NO_RULES = 'No chat is hidden or send-only yet.';
+const WA_NO_CHATS = 'No chats found.';
+const WA_SEARCH_EVERY = 250;
+const WA_LIST_FAILED = 'The chats could not be loaded.';
+const WA_SET_FAILED = 'That chat could not be changed.';
+// The mode a row shows: the route sends only the three, and anything else counts as visible.
+const waMode = value => WA_MODES.has(value) ? value : 'visible';
+// The name of a chat or a rule, else its id (a rule keeps the name the chat had when it was hidden).
+const waName = (entry, esc) => esc((typeof entry.name === 'string' ? entry.name.trim() : '') || entry.chat_id || entry.id || '');
+// One choice per row: the three modes with the one in effect marked, all posted for that chat.
+function waModeChoices(id, mode, esc) {
+  const buttons = [...WA_MODES].map(([value, label]) => `<button type="button" class="wa-mode" data-wa-mode="${value}"`
+    + ` data-wa-chat="${esc(id)}" aria-pressed="${value === mode}">${esc(label)}</button>`).join('');
+  return `<span class="wa-modes" role="group" aria-label="Who can see this chat">${buttons}</span>`;
+}
+// One row of either list; `row` is the attribute that names the row the route can find it by.
+function waRow(entry, id, row, esc) {
+  return `<li class="wa-row" ${row}="${esc(id)}"><span class="wa-name">${waName(entry, esc)}</span>`
+    + `${waModeChoices(id, waMode(entry.mode), esc)}</li>`;
+}
+// What the panel shows: the rules (always, so they can be undone while WhatsApp is off) and one page of chats.
+function waPrivacyBody(state, esc) {
+  const rules = (Array.isArray(state.rules) ? state.rules : []).filter(rule => rule && typeof rule.chat_id === 'string' && rule.chat_id);
+  const chats = (Array.isArray(state.chats) ? state.chats : []).filter(chat => chat && typeof chat.id === 'string' && chat.id);
+  const rulesHtml = '<h4 class="wa-head">Hidden and send-only</h4>' + (rules.length
+    ? `<ul class="wa-list">${rules.map(rule => waRow(rule, rule.chat_id, 'data-wa-rule', esc)).join('')}</ul>`
+    : `<p class="wa-said" data-wa-no-rules>${esc(WA_NO_RULES)}</p>`);
+  if (!state.connected) return rulesHtml;
+  const chatsHtml = '<h4 class="wa-head">Chats</h4>' + (chats.length
+    ? `<ul class="wa-list">${chats.map(chat => waRow(chat, chat.id, 'data-wa-chat-row', esc)).join('')}</ul>`
+    : `<p class="wa-said" data-wa-no-chats>${esc(WA_NO_CHATS)}</p>`);
+  const more = state.next ? `<div class="wa-actions"><button type="button" class="quiet" data-wa-more>More</button></div>` : '';
+  return rulesHtml + chatsHtml + more;
+}
+// Mounted by js/connectors.js inside the card of a ready WhatsApp, with the dashboard's `post`, `coreData` and `esc`
+// (the route answers the dashboard envelope `{status, data}`, so `coreData` unwraps it and throws on a refusal).
+function waPrivacyMount(container, helpers) {
+  const post = helpers && helpers.post, coreData = helpers && helpers.coreData, esc = helpers && helpers.esc;
+  if (!container || typeof post !== 'function' || typeof coreData !== 'function' || typeof esc !== 'function') return;
+  // The query last sent, the cursor of the last page, and the answer being shown.
+  const state = {query: '', next: '', connected: false, rules: [], chats: []};
+  let busy = false, searchTimer = 0, seen = false;
+  container.innerHTML = `<section class="wa-privacy" aria-label="Chat privacy">
+    <p class="wa-said">${esc(WA_PRIVACY_SAID)}</p>
+    <p class="wa-said wa-off" data-wa-off hidden>${esc(WA_OFF)}</p>
+    <p class="cx-note" data-wa-error role="alert" hidden></p>
+    <div class="wa-search" data-wa-search hidden><input type="search" data-wa-query placeholder="Search chats"
+      aria-label="Search chats" spellcheck="false" autocomplete="off"></div>
+    <div class="wa-body" data-wa-body><p class="wa-said">Loading…</p></div>
+  </section>`;
+  const body = container.querySelector('[data-wa-body]'), search = container.querySelector('[data-wa-search]');
+  const query = container.querySelector('[data-wa-query]'), off = container.querySelector('[data-wa-off]');
+  const error = container.querySelector('[data-wa-error]');
+  const say = text => { error.textContent = text || ''; error.hidden = !text; };
+  function paint() {
+    off.hidden = state.connected;
+    search.hidden = !state.connected;
+    body.innerHTML = waPrivacyBody(state, esc);
+  }
+  // One request at a time: its buttons wait for its answer, which shows as the panel's message when it is refused.
+  function waiting(on) {
+    busy = on;
+    for (const button of container.querySelectorAll('[data-wa-mode], [data-wa-more]')) button.disabled = on;
+  }
+  async function ask(request, append, failed) {
+    if (busy) return false;
+    waiting(true);
+    try {
+      const answer = coreData(await post(WA_PRIVACY, request));
+      state.connected = answer?.connected !== false;
+      state.rules = Array.isArray(answer?.rules) ? answer.rules : [];
+      state.chats = (append ? state.chats : []).concat(Array.isArray(answer?.chats) ? answer.chats : []);
+      state.next = typeof answer?.next_after === 'string' ? answer.next_after : '';
+      seen = true;
+      say(''); paint();
+      return true;
+    } catch (failure) {
+      // Nothing has arrived yet: the panel shows the refusal alone, not a request that is still on its way.
+      if (!seen) body.innerHTML = '';
+      say(failure?.message || failed);
+      return false;
+    } finally { waiting(false); }
+  }
+  const list = (after, append) => ask({action: 'list', query: state.query, after_chat: after}, append, WA_LIST_FAILED);
+  // A change answers with the list for an empty query, so the search box is cleared with it.
+  async function setMode(chatId, mode) {
+    state.query = ''; query.value = '';
+    await ask({action: 'set', chat_id: chatId, mode}, false, WA_SET_FAILED);
+  }
+  container.addEventListener('input', event => {
+    if (!event.target.closest('[data-wa-query]')) return;
+    clearTimeout(searchTimer);
+    // Typing waits: only the query that is still there after a pause is sent.
+    searchTimer = setTimeout(() => {
+      state.query = typeof query.value === 'string' ? query.value.trim() : '';
+      state.chats = []; state.next = '';
+      void list('', false);
+    }, WA_SEARCH_EVERY);
+  });
+  container.addEventListener('click', event => {
+    if (event.target.closest('[data-wa-more]')) { void list(state.next, true); return; }
+    const choice = event.target.closest('[data-wa-mode]');
+    if (!choice) return;
+    const chatId = choice.dataset.waChat, mode = choice.dataset.waMode;
+    if (typeof chatId !== 'string' || !chatId || !WA_MODES.has(mode)) return;
+    // Hiding deletes the chat's stored messages and downloads: the owner is asked first, and may say no.
+    if (mode === 'hidden' && (typeof window.confirm !== 'function' || !window.confirm(WA_HIDE_ASK))) return;
+    void setMode(chatId, mode);
+  });
+  void list('', false);
+}
+
+// The card of a ready WhatsApp offers one more button, "Chat privacy", which opens this panel inside the card.
+if (typeof registerConnectionPanel === 'function')
+  registerConnectionPanel('whatsapp', {label: 'Chat privacy', mount: waPrivacyMount});
+
 })();

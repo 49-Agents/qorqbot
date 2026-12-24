@@ -119,5 +119,5 @@ class OwnerBrief:
         if change.action == "brief_replay":
             # Do not reopen, renew notifications or resurrect a source link the owner has removed.
             row = self.service._row(ctx, change.resource.resource_id, uow)
-            return {"signoff": self.service._dto(row, uow), "replayed": True}
+            return {"signoff": self.service._dto(row, uow, ctx=ctx), "replayed": True}
         return self.inputs.apply(ctx, plan, uow)

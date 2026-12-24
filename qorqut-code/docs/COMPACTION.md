@@ -24,6 +24,11 @@ Paths are relative to `qorqut-code/app/qorqut/` unless they say otherwise.
 | The owner's messages | Quoted in their exact words from the records, each with a status the agent gave it. An agent gets the messages the owner sent to it; Ordubashy also gets the private owner threads. |
 | Where the agent stopped | Two or three lines the agent writes, plus the last messages word for word. |
 | Who holds which work | Ordubashy only: one paragraph he writes, plus the open Tasks each worker holds, from the records. |
+| The startup briefing (startup inventory, team current work, management intake) | Carried in the opening, composed when the opening is composed, in its own `<qorqut-startup-briefing>` block after the `<qorqut-handoff>` block. When it cannot be composed, is empty, or is longer than 20,000 characters, the block holds a fixed pointer text instead. |
+
+For an existing conversation, Qorqut's wake notice carries the same briefing block
+when the work state changed or the last delivered briefing is unknown. An owner
+Chat message opens the session as itself and carries no briefing.
 
 No model writes a summary of the conversation.
 
@@ -74,12 +79,15 @@ message id lets the host discard a repeat after a service restart.
    Task. Another agent may name none for those statuses, and a Task the agent may
    not write on is a reason in that list, not a bare denial.
 3. **Stop.** After the filing the controller waits for the turn to end. A turn
-   that goes on for two minutes is interrupted.
+   that goes on for two minutes is interrupted. The client ends a conversation
+   with the turn that filed the handoff, so a conversation that has gone is
+   replaced at once: nothing is waited for and nothing is stopped.
 4. **Replace.** `SessionOpener.replace` closes the host and starts a fresh
    conversation whose first message is the opening. Both happen under the agent's one open at a time, so no other input
-   can open the agent in between and resume the closed conversation. The
-   opening is written after the close, so an owner message that reached the
-   closing conversation is in it.
+   can open the agent in between and resume the closed conversation; while the
+   replacement runs, an ordinary open is refused with `session_starting`
+   (`SessionOpener._compaction_replacing`). The opening is written after the
+   close, so an owner message that reached the closing conversation is in it.
 5. **Record.** The row gets `opened_at` and the ids of the closed and the fresh
    conversation.
 
@@ -97,14 +105,18 @@ minutes, the conversation is replaced anyway. The opening then says no handoff
 was filed and gives every message without a status.
 
 The notice, request and opening start with tags (`<qorqut-handoff-notice>`,
-`<qorqut-handoff-request>`, `<qorqut-handoff>`), so Chat does not show them as
-the owner's words and the owner-turn index never holds them. Assistant text
+`<qorqut-handoff-request>`, `<qorqut-handoff>`), and the opening ends with the
+startup briefing's own `<qorqut-startup-briefing>` block, so Chat does not show
+them as the owner's words and the owner-turn index never holds them. Assistant text
 after the request is hidden until the next visible owner message, and produces
 no reply completion or unread notification. Tool calls are projected as usual.
 
 If the service restarts, the session closes or the owner ends it, the flow in
 memory is dropped. It continues from its row when the same conversation runs
-again. A request is never sent to another conversation.
+again. A filed handoff keeps its flow without a host: the replacement is owed
+whether or not a session runs, and a waiting input must find the fresh
+conversation rather than the one that filed. A request is never sent to another
+conversation.
 
 ## The filing
 

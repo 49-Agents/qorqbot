@@ -753,6 +753,15 @@
       "previous_source": "bootstrap/claude_session.py"
     },
     {
+      "id": "startup-briefing-pointer",
+      "path": "messages/startup-briefing-pointer.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "bootstrap/preparation.py",
+      "audience": "registered agent",
+      "previous_source": "qorqut-code/app/qorqut/bootstrap/preparation.py"
+    },
+    {
       "id": "startup-denied",
       "path": "messages/startup-denied.md",
       "parameters": [

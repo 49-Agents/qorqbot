@@ -84,8 +84,10 @@ def emit(hook, registration_path, runtime, output, stream, *, deliver=None):
             from qorqut_agentic.behavior.instructions import from_prepared
             text = from_prepared(registration_path).render("background-recovered")
         if text:
-            output = {'hookSpecificOutput': {'hookEventName': hook['hook_event_name'],
-                                             'additionalContext': text}}
+            specific = dict(output.get('hookSpecificOutput') or {})
+            specific['hookEventName'] = hook['hook_event_name']
+            specific['additionalContext'] = '\n\n'.join(filter(None, [specific.get('additionalContext'), text]))
+            output = {**output, 'hookSpecificOutput': specific}
         if deliver is None:
             stream.write(json.dumps(output, separators=(',', ':')) + '\n')
             stream.flush()

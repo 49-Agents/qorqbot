@@ -353,7 +353,10 @@ class ManagementService:
             raise DomainError('not_found', 'Management intake is unavailable')
         return {'routing': self._view(row, uow), 'coordinator': self.coordinator_dto(uow)}
 
-    def startup(self, principal, config):
+    def startup(self, principal, config, *, include_material=False):
+        def finished(text, material):
+            return (text, material) if include_material else text
+
         ctx = self.app.policy.agent_resolver.invocation_context(principal,project_id=config.get('project_id'))
         try:
             with self.app.database.read() as uow:
@@ -369,9 +372,9 @@ class ManagementService:
                         f"source {item['source_type']}/{item['source_id']}; deadline {item['deadline'] or 'none'}")
                 if result['next_cursor']:
                     lines.append('More requests: use management_list and follow next_cursor.')
-                return '\n'.join(lines)
+                return finished('\n'.join(lines), {'coordinator': health, 'items': result['items']})
         except DomainError:
-            return ''
+            return finished('', None)
 
     def first_conversation(self, principal):
         """For the configured Ordubashy: FIRST_CONVERSATION while the owner has never written to him, FIRST_MESSAGE once

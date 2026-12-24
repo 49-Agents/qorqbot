@@ -92,8 +92,8 @@ configuration and the skill files it is about to write, so the text is on disk
 before a client opens. It holds, in this order: the workspace text (identity,
 orientation, delegation, the software boundary, extension orientations, connection
 guidance, code roots); the managed rules; the startup context (the inbox session
-note, the mandatory context's own sections and the live briefing: startup
-inventory, team current work and management intake); the always-loaded skills, for
+note, the mandatory context's own sections and a fixed pointer line for the live
+briefing); the always-loaded skills, for
 the configured Ordubashy only; the skill discovery section; and, last, the work
 loop (`agents/role_workflow.py`, one text for every agent, in AGENTS.md only). The
 first-conversation line and the get-set-up skill are not in it: the start hook
@@ -103,13 +103,27 @@ client's command is meant, the text names both clients' commands.
 
 The managed runtime prepares an agent just before it starts the client, for a new
 conversation and for a resume, and the Terminals mode prepares when it opens the
-terminal, so the file is as current as that preparation. The live briefing is as old
-as that preparation. A change to the rules, the context or the skills while a
-conversation runs is not delivered to it; it reaches the next conversation through
-the next preparation. Preparation also removes `.qorqut/startup-instructions.md`,
-`.qorqut/startup-context.md` and `.qorqut/startup-skills.md`, where earlier
-versions kept this text; nothing reads or writes them now. AGENTS.md counts as a
-file of both clients when preparation checks for drift.
+terminal, so the file is as current as that preparation. The live briefing is not in
+the file: a fixed pointer line, the managed runtime-instructions message
+`startup-briefing-pointer`, says the briefing arrives in the opening message when a
+new conversation is opened by Qorqut and with its wake notice when the work state
+changed or the last briefing is unknown. An owner Chat message opens the session
+as itself and carries no briefing.
+Otherwise it is read with
+`agent_context_get` (inventory=true) and `agents_activity_list`. A change to the rules, the context or
+the skills while a conversation runs is not delivered to it; it reaches the next
+conversation through the next preparation. Preparation also removes
+`.qorqut/startup-instructions.md`, `.qorqut/startup-context.md` and
+`.qorqut/startup-skills.md`, where earlier versions kept this text; nothing reads or
+writes them now. AGENTS.md counts as a file of both clients when preparation checks
+for drift.
+
+Preparing the same agent again with nothing changed but live state writes a
+byte-identical AGENTS.md. Claude Code re-sends a changed AGENTS.md in full after each
+idle close (15 minutes) and resume, so a file that changes without need costs its
+whole length again on every resume. The guard test
+`tests/test_agents_md_stability.py` fails when AGENTS.md changes between two
+preparations with only live state changed.
 
 Codex reads at most `project_doc_max_bytes` of the file. The managed launcher
 passes 1,048,576 (`managed_runtime/clients.py`), and preparation refuses, with a
@@ -208,7 +222,7 @@ this exact session, binding and generation; old lock files do not establish an o
 the old conversation until recovery has been verified.
 
 Project creation is the Global `project_create` operation (the configured Ordubashy is its only caller), not a bootstrap
-step: it registers the project and makes the `projects/<slug>` folder with an empty `code` folder. It
+step: it registers the project and makes the `projects/<slug>` folder with empty `code` and `work` folders. It
 creates and prepares no agent, document, Task, routine or external registration; the global agents reach a
 new project at once with no profile write. There is no
 seed CLI or template scaffold. Existing preparation preserves current pins and authored content.
@@ -232,7 +246,11 @@ clear, compact, fork, prompt. Return the canonical status/data envelope. The
 response includes ready, effective_config_id, refresh_required, reload_skills,
 preparation, the full mandatory_context and a fresh work_briefing when required.
 The hook delivers none of that text: it uses mandatory_context for the hash of its
-receipt, and the text reaches the client through AGENTS.md (see the start file).
+receipt, and the mandatory context's own text reaches the client through AGENTS.md
+(see the start file). The briefing is not in AGENTS.md: a conversation that continues
+earlier work receives it in the compaction opening
+([Compaction](../../../docs/COMPACTION.md)); any other conversation reads it with
+its tools, as the file's pointer line says.
 Preparation retries temporary connection/gateway failures, maintenance and storage
 contention on a 30-second cadence within a 180-second window, with each request
 limited to 15 seconds and the remaining budget. Identity and payload remain the
@@ -301,8 +319,8 @@ new, the inbox binding's outcome (`Inbox notices are paused: <reason>.` when the
 binding failed), the `SESSION ID` line, the **Environment and credentials (names
 only)** section, and the start texts of the agent's extensions (what does not fit the
 hook's room goes to `.qorqut/extension-notes-start.md`). On Claude Code it also
-carries `reloadSkills`. It carries no rules, context, always-loaded skills, briefing
-or discovery section; those are in AGENTS.md. A failure or a pending
+carries `reloadSkills`. It carries no rules, context, always-loaded skills or
+discovery section; those are in AGENTS.md. A failure or a pending
 refresh emits a visible notice (and says the instructions already in the
 conversation stay in force); a recovered start adds the recovery sentence. Neither
 hook installs a second skills hook. The AGENTS.md budget

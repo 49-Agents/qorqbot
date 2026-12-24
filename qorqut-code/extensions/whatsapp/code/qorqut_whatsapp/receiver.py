@@ -5,7 +5,8 @@ import subprocess
 
 from qorqut.private_files import require_private_directory
 from qorqut_operations.contracts import DomainError
-from . import binding
+from qorqut_system import processes
+from . import binding, privacy
 
 
 def helper_environment(data: Path, temporary: Path) -> dict:
@@ -28,6 +29,11 @@ class Receiver:
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
+    def reload(self) -> bool:
+        """Ask the running helper to read the privacy rules again. Nothing happens while it is not running:
+        the helper loads the file at its next start. A helper that exits in that moment is no error."""
+        return self.process is not None and processes.ask_to_reload(self.process)
+
     def start(self):
         if self.running():
             return
@@ -39,6 +45,8 @@ class Receiver:
         settings = binding.load_binding(root)
         if settings is None or not binding.linked(root):
             return  # Dormant: not set up, or the phone is not linked yet. Nothing contacts WhatsApp.
+        from .__main__ import renew_helper
+        settings = renew_helper(root, settings)      # an update brings a newer helper than the copy made at linking
         ready, client = binding.launch(self.paths, {"agent_id": settings["agent_id"], "role": {"id": "ordubashy"},
                                                   "scope": {"kind": "ecosystem"}})
         if not ready or not ready["prepared"]:
@@ -55,7 +63,8 @@ class Receiver:
         data = require_private_directory(binding.data_path(root), create=True)
         temporary = require_private_directory(data / "tmp", create=True)
         log_directory = require_private_directory(root / "logs" / "whatsapp", create=True)
-        args = [client["command"], "serve", "--data-dir", str(data), "--socket", settings["socket"]]
+        args = [client["command"], "serve", "--data-dir", str(data), "--socket", settings["socket"],
+                "--privacy-file", str(privacy.path(root))]
         if send:
             args += ["--managed-send-socket", send["socket"], "--managed-send-secret-file", send["secret_file"]]
         self.log = open_log(log_directory / "receiver.log")

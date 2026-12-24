@@ -213,10 +213,11 @@ class InputRequests:
         return 'project:' + ctx.project_id
 
     def locate_source(self, ctx, args, uow):
-        source = args.get('source') or args.get('report_task')
-        if not source:
-            return args, None
-        kind = source.get('type') if 'source' in args else 'task'
+        if not args.get('source'):
+            # A report names the Task it reports on and nothing else waits on it (``locate_report_task``).
+            return self.locate_report_task(ctx, args, uow)
+        source = args['source']
+        kind = source.get('type')
         identity = source.get('id')
         table = {'task': 'tasks', 'table': 'data_tables', 'project': 'projects', 'reference': 'focus_cards'}.get(kind)
         if not table or not isinstance(identity, str):
@@ -251,6 +252,16 @@ class InputRequests:
             where = f'project {project_id} ({project_name})' if project_id else 'Global'
             raise DomainError('validation_error', f'{noun} {identity} is in {where}; select that project or none')
         return named_record_scope(ctx, args, project_id, noun, identity, project_name)
+
+    def locate_report_task(self, ctx, args, uow):
+        """A report's Task, found by the id it names: the report keeps whatever scope its caller posted it in, and the
+        Task's own read decides whether the link may name it (``reports.check``)."""
+        task = args.get('report_task')
+        if not acknowledges(args.get('form')) or not isinstance(task, dict) or not isinstance(task.get('id'), str):
+            # Not a report, or a reference the schema refuses: the operation's own checks answer it.
+            return args, None
+        found = self.service.reports.check(ctx, task, uow)
+        return ({**args, 'report_task': found} if found != task else args), None
 
     def prepare(self, name, ctx, args, options, uow):
         if args.get('scope') == 'global':
@@ -400,9 +411,8 @@ class InputRequests:
                 'affected_scope_json': plain(plan.affected_scope), 'state': 'pending',
                 'updated_sequence': uow.next_sequence('signoffs'), 'created_at': self.service.clock()})
             if acknowledges(form) and values.get('report_task'):
-                scoped = replace(ctx, project_id=change.resource.project_id, review_project_id=change.resource.project_id)
-                self.service.reports.check(scoped, values['report_task'], uow)
-                self.service.reports.link(ctx, identity, values['report_task'], uow)
+                # The Task is found by the id it names again here: the report's scope never has to match the Task's.
+                self.service.reports.link(ctx, identity, self.service.reports.check(ctx, values['report_task'], uow), uow)
         elif change.action == 'input_cancel':
             row = self.service._update(row, {'state': 'cancelled'}, uow)
         if 'attention' in values:
@@ -410,7 +420,7 @@ class InputRequests:
                                      once=acknowledges(row['preview_json'].get('input')))
             if existed and changed:
                 row = self.service._update(row, {}, uow)
-        result = {'signoff': self.service._dto(row, uow)}
+        result = {'signoff': self.service._dto(row, uow, ctx=ctx)}
         if tab:
             # The page as it is now, so the agent can check it is the one it told the owner about; the owner sees only its label.
             result['tab'] = tab

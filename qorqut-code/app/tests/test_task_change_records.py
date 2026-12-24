@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
-from qorqut.transport.mcp_presentation import present
+from qorqut.transport.mcp_presentation import INBOX_ENTRY_TEXT, present
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal
@@ -175,7 +175,9 @@ class TaskChangeRecordTests(unittest.TestCase):
         self.assertEqual(entries[1], {'kind': 'note', 'text': long_note.strip()[:ENTRY_TEXT], 'truncated': True, 'by': 'Scout'})
         shown = present('inbox_list', {'status': 'ok', 'data': {'items': [
             {'id': 1, 'source_type': 'tasks', 'source_id': task['id'], 'entries': entries, 'visibility_json': '{}'}]}})
-        self.assertEqual(shown['data']['items'][0]['entries'], entries)
+        # The pending row previews each entry's head; the rest stays on the Task's thread.
+        self.assertEqual(shown['data']['items'][0]['entries'],
+                         [entries[0], {**entries[1], 'text': long_note.strip()[:INBOX_ENTRY_TEXT]}])
 
     def test_holders_view_groups_open_work_by_who_must_act_next(self):
         held = self.create(worker_ids=[self.owner])

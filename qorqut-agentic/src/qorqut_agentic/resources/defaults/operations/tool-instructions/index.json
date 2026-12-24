@@ -707,9 +707,19 @@
       "line": 318
     },
     {
-      "id": "mcp-presentation-note-text-is-complete-omitted-per-note",
+      "id": "mcp-presentation-decision-view-of-one-task-identity-revision",
       "source": "qorqut-code/app/qorqut/transport/mcp_presentation.py",
-      "line": 320
+      "line": 696
+    },
+    {
+      "id": "mcp-presentation-holder-index-each-holder-s-counts-and-first",
+      "source": "qorqut-code/app/qorqut/transport/mcp_presentation.py",
+      "line": 697
+    },
+    {
+      "id": "mcp-presentation-work-review-compact-newest-items-and-counts",
+      "source": "qorqut-code/app/qorqut/transport/mcp_presentation.py",
+      "line": 699
     },
     {
       "id": "mcp-presentation-multiple-names-return-availability-mode-description-name",
@@ -869,12 +879,12 @@
     {
       "id": "media-open-one-whatsapp-image-voice-note-audio-file",
       "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/media.py",
-      "line": 41
+      "line": 42
     },
     {
       "id": "media-the-id-of-the-message-to-open-from",
       "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/media.py",
-      "line": 44
+      "line": 45
     },
     {
       "id": "models-optional-typed-evidence-of-the-result-url-commit",
@@ -1744,12 +1754,12 @@
     {
       "id": "operations-create-your-private-note-with-target-project-id",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/documents/operations.py",
-      "line": 93
+      "line": 107
     },
     {
       "id": "operations-edit-a-note-with-expected-revision-a-project",
       "source": "qorqut-code/qorqut-operations/qorqut_operations/documents/operations.py",
-      "line": 94
+      "line": 108
     },
     {
       "id": "operations-set-a-person-internal-external-classification-using-current",

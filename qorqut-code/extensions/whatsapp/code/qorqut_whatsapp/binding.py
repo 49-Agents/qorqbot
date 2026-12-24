@@ -27,6 +27,19 @@ from qorqut_operations.contracts import DomainError
 
 NAME = "whatsapp-personal"
 EXTENSION_ID = "whatsapp"
+HELPER_TOO_OLD = ("WhatsApp is off: its helper on this computer is too old or missing, and this version of Qorqbot brings no "
+                  "newer one.")
+HELPER_NOT_PLACED = ("WhatsApp is off: Qorqbot couldn't put its current WhatsApp helper in place. Check the free disk space, "
+                     "then try again.")
+STILL_LINKED = " Your phone stays linked."
+
+
+class HelperUnusable(DomainError):
+    """There is no helper this version can start. The message is the owner's sentence, ``reason`` is for the log."""
+
+    def __init__(self, message, reason):
+        super().__init__("operation_unavailable", message)
+        self.reason = reason
 
 
 

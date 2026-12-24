@@ -712,6 +712,20 @@ class EntriesAreLinkedRenamedAndOpened(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             private_files.make_link(target, link)
 
+    def test_a_link_inside_an_open_folder_stays_there_when_another_folder_takes_its_path(self):
+        place, moved = self.parent / "place", self.parent / "moved"
+        place.mkdir()
+        opened = private_files.open_folder(place)
+        self.addCleanup(opened.close)
+        try:
+            place.rename(moved)
+            place.mkdir()
+            private_files.make_link("target", "link", folder=opened)
+        except (OSError, NotImplementedError):
+            self.skipTest("This system makes no link inside an open folder")
+        self.assertEqual(private_files.read_link(moved / "link"), "target")
+        self.assertEqual(list(place.iterdir()), [])
+
     def test_a_link_is_replaced_by_another_one(self):
         """``current`` names the build in use; a new install moves it to the new build in one step."""
         for name in ("build-1", "build-2"):

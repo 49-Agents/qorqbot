@@ -39,7 +39,10 @@ type receiver struct {
 	media          mediaDownloader // opens a stored media file on request; nil where nothing can be opened
 	mediaMu        sync.Mutex      // one file is opened at a time: a whole file is held in memory
 	writer         *textSender
-	managedSend    bool // the separate managed send socket is on; this read side still never sends
+	groups         groupLister // lists the joined groups for the one-time subject backfill; the client in serve
+	groupNames     bool        // the joined groups' subjects were stored since this process started
+	managedSend    bool        // the separate managed send socket is on; this read side still never sends
+	privacyPath    string      // the owner's chat rule file; empty when this helper was started without one
 	errors         atomic.Int64
 	errorsByStage  [indexErrorStageCount]atomic.Int64
 	historyBatches atomic.Int64
@@ -174,6 +177,49 @@ func extract(evt *events.Message, source string, omitChat bool) (message, bool) 
 	return m, true
 }
 
+// groupLister lists the groups this account has joined; the WhatsApp client in serve, a fake in tests.
+type groupLister interface {
+	GetJoinedGroups(context.Context) ([]*types.GroupInfo, error)
+}
+
+// recordGroupSubject stores a group's subject as its chat name. A group with no subject and a hidden chat get no row.
+func (r *receiver) recordGroupSubject(ctx context.Context, jid types.JID, name *types.GroupName) {
+	if name == nil || name.Name == "" || jid.Server != types.GroupServer {
+		return
+	}
+	id := jid.ToNonAD().String()
+	if r.mode(ctx, id) == modeHidden {
+		// A hidden chat keeps no row at all, not even its group subject.
+		return
+	}
+	if err := r.index.nameChat(ctx, id, name.Name); err != nil {
+		r.failed(chatStore)
+	}
+}
+
+// backfillGroupNames stores the subject of every joined group, once per process. A listing that fails counts in the
+// chat_store stage and is tried again only at the next connect. It never creates a row for a hidden chat.
+func (r *receiver) backfillGroupNames(ctx context.Context) {
+	if r.groupNames || r.groups == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	groups, err := r.groups.GetJoinedGroups(ctx)
+	if err != nil {
+		r.failed(chatStore)
+		return
+	}
+	r.groupNames = true
+	for _, group := range groups {
+		if ctx.Err() != nil {
+			return
+		}
+		name := group.GroupName
+		r.recordGroupSubject(ctx, group.JID, &name)
+	}
+}
+
 func (r *receiver) failed(stage indexErrorStage) {
 	r.errors.Add(1)
 	r.errorsByStage[stage].Add(1)
@@ -233,6 +279,21 @@ func (r *receiver) record(ctx context.Context, evt *events.Message, source strin
 		return
 	}
 	r.normalizeSentMessage(ctx, &m)
+	switch r.mode(ctx, m.ChatID) {
+	case modeHidden:
+		// The owner hides this chat: nothing about it is stored, and no read action can ever return it.
+		return
+	case modeSendOnly:
+		// A send-only chat keeps nothing this reader could return. The one exception is the receipt of the owner's own
+		// send, which the host's Signoff needs; and its name may still be updated, because the chat stays listed.
+		if m.FromMe {
+			if err := r.index.confirmSentMessageAt(ctx, m); err != nil {
+				r.failed(messageStore)
+			}
+		}
+		r.nameFromEvent(ctx, evt, m.ChatID)
+		return
+	}
 	if err := r.index.put(ctx, m); err != nil {
 		r.failed(messageStore)
 		return
@@ -241,15 +302,22 @@ func (r *receiver) record(ctx context.Context, evt *events.Message, source strin
 		r.failed(messageStore)
 	}
 	r.lastReceived.Store(time.Now().Unix())
-	if !evt.Info.IsGroup {
-		fallback := ""
-		if !evt.Info.IsFromMe {
-			fallback = evt.Info.PushName
-		}
-		name := r.contactName(ctx, r.contactAliases(ctx, evt.Info.Chat), fallback)
-		if err := r.index.renameChat(ctx, m.ChatID, name); err != nil {
-			r.failed(chatStore)
-		}
+	r.nameFromEvent(ctx, evt, m.ChatID)
+}
+
+// nameFromEvent updates a chat's display name from one message event. A group carries its own name, and an address-book
+// name never creates a chat row (see renameChat).
+func (r *receiver) nameFromEvent(ctx context.Context, evt *events.Message, chatID string) {
+	if evt.Info.IsGroup {
+		return
+	}
+	fallback := ""
+	if !evt.Info.IsFromMe {
+		fallback = evt.Info.PushName
+	}
+	name := r.contactName(ctx, r.contactAliases(ctx, evt.Info.Chat), fallback)
+	if err := r.index.renameChat(ctx, chatID, name); err != nil {
+		r.failed(chatStore)
 	}
 }
 
@@ -269,11 +337,24 @@ func (r *receiver) event(evt any) {
 	switch e := evt.(type) {
 	case *events.Connected:
 		if r.account(ctx) {
+			// WhatsApp may have learned an id after the last expansion; purge again before anything is served.
+			r.refreshPrivacy(ctx)
+			r.backfillGroupNames(ctx)
 			r.refreshContactNames(ctx)
 		}
 	case *events.AppStateSyncComplete:
 		if e.Name == appstate.WAPatchCriticalUnblockLow && r.account(ctx) {
+			r.refreshPrivacy(ctx)
 			r.refreshContactNames(ctx)
+		}
+	case *events.GroupInfo:
+		if r.account(ctx) {
+			r.recordGroupSubject(ctx, e.JID, e.Name)
+		}
+	case *events.JoinedGroup:
+		if r.account(ctx) {
+			name := e.GroupName
+			r.recordGroupSubject(ctx, e.JID, &name)
 		}
 	case *events.Contact:
 		if r.account(ctx) {
@@ -307,12 +388,21 @@ func (r *receiver) event(evt any) {
 			if jid.Server != types.DefaultUserServer && jid.Server != types.HiddenUserServer && jid.Server != types.GroupServer {
 				continue
 			}
+			mode := r.mode(ctx, jid.ToNonAD().String())
+			if mode == modeHidden {
+				// Not even a chat row: a hidden chat must look unknown to every reader.
+				continue
+			}
 			name := c.GetName()
 			if jid.Server != types.GroupServer {
 				name = r.contactName(ctx, r.contactAliases(ctx, jid), name)
 			}
 			if err = r.index.nameChat(ctx, jid.ToNonAD().String(), name); err != nil {
 				r.failed(chatStore)
+			}
+			if mode == modeSendOnly {
+				// The chat is listed by name only; its history is never stored.
+				continue
 			}
 			for _, item := range c.GetMessages() {
 				if ctx.Err() != nil {

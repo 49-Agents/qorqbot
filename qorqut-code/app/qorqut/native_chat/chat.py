@@ -593,7 +593,7 @@ class NativeChat:
         if (self._terminals() or self.managed is None or self._managed_summary(profile)["open"]
                 or not self._asleep(profile)):
             return expected_binding  # a host that is up but not bound yet is the caller's ``binding_not_ready``, as before
-        return self.opener.open(profile, WAKE_TEXT, "upload:" + key)
+        return self.opener.open(profile, WAKE_TEXT, "upload:" + key, notice=True)
 
     def thread_upload_target(self, principal_id):
         from qorqut.management.identity import private_participants

@@ -1300,11 +1300,15 @@ def read_link(folder, name=None):
     return target
 
 
-def make_link(target, link, *, target_is_directory=False):
+def make_link(target, link, *, target_is_directory=False, folder=None):
     """Make ``link`` point at ``target``; an existing link is never replaced.
 
     The target is written with this system's separator. A link is followed with ``\\``, and a ``/`` inside a stored
-    target is not taken as one, so a target that goes through another link would stop the walk at that link."""
+    target is not taken as one, so a target that goes through another link would stop the walk at that link.
+
+    ``folder``, a name inside an open folder, has no Windows form here and is refused."""
+    if folder is not None:
+        raise NotImplementedError("A link cannot be made inside an open folder on Windows")
     os.symlink(str(target).replace("/", "\\"), _native(link), target_is_directory=target_is_directory)
 
 

@@ -646,3 +646,27 @@ func TestMediaRouteOverARealServer(t *testing.T) {
 		t.Errorf("GET image: %d %q %v", res.StatusCode, body, res.Header)
 	}
 }
+
+// A chat the owner hid or made send-only answers exactly like an unknown chat: the file is never opened, and the answer
+// gives a reader nothing to probe with.
+func TestMediaRouteRefusesRuleChats(t *testing.T) {
+	idx := testIndex(t)
+	putMediaMessage(t, idx, "IMG", &waE2E.Message{ImageMessage: imageContent("a cat")})
+	r := &receiver{index: idx, media: &fakeDownloader{connected: true, data: []byte("PIXELS")}}
+	for _, mode := range []string{modeHidden, modeSendOnly} {
+		idx.privacy.set(nil, map[string]string{chatWithMessage: mode})
+		query := url.Values{"chat_id": {chatWithMessage}, "id": {"IMG"}}.Encode()
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			rec := httptest.NewRecorder()
+			readHandler(r).ServeHTTP(rec, httptest.NewRequest(method, "/media?"+query, nil))
+			if rec.Code != http.StatusNotFound || rec.Header().Get("X-WhatsApp-Reason") != "not_found" {
+				t.Errorf("%s chat %s: %d reason %q; want not_found", mode, method, rec.Code, rec.Header().Get("X-WhatsApp-Reason"))
+			}
+		}
+	}
+	// Without a rule the same message still opens, so the refusal came from the rule alone.
+	idx.privacy.set(nil, nil)
+	if rec := askMedia(t, r, chatWithMessage, "IMG"); rec.Code != http.StatusOK {
+		t.Errorf("a visible chat must still open its file: %d %s", rec.Code, rec.Body.String())
+	}
+}

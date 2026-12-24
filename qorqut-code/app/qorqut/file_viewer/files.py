@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage import moved_files
 from qorqut_system import private_files
 
 CHUNK = 64 * 1024
@@ -165,8 +166,21 @@ class OpenedFile:
         self.stream.close()
 
 
-def open_regular(root, relative):
+def open_regular(root, relative, *, redirect=True):
     """Open ``relative`` (a normalized root-relative POSIX path) beneath ``root`` without following symlinks."""
+    try:
+        return _open_regular(root, relative)
+    except DomainError as error:
+        if error.code != "not_found" or not redirect:
+            raise
+        target = moved_files.destination(root, relative)
+        if target is None:
+            raise
+        # Exactly one hop: a missing or unsafe destination stays an error.
+        return _open_regular(root, target)
+
+
+def _open_regular(root, relative):
     names = relative.split("/")
     # The root itself is the folder the caller holds, so its own final link is followed; every name below it is refused.
     parent = private_files.open_folder(root, follow_link=True)

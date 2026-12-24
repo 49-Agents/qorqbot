@@ -13,14 +13,14 @@ for an agent.
 from pathlib import Path
 
 from qorqut.agentic.text import render
-from qorqut.extensions import Assets, Extension, ServiceDeclaration
+from qorqut.extensions import Assets, Extension, OwnerRoute, ServiceDeclaration
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.registry import CatalogEntry
 from qorqut_operations.application.plans import schema
 from qorqut_operations.background.programs import Program
-from qorqut_operations.contracts import DomainError, PolicyDecision
+from qorqut_operations.contracts import DomainError, OperationResult, PolicyDecision
 
-from . import file_operations, media, media_send, setup
+from . import file_operations, media, media_send, privacy, setup
 from .file_operations import WhatsAppFileOperations
 from .operations import WhatsAppSendOperations, OPERATION, PROGRAM, READ
 from .program import WhatsAppSendProgram
@@ -84,6 +84,7 @@ class WhatsApp(Extension):
     id = "whatsapp"
 
     def __init__(self):
+        self.paths = None
         self.operations = self.files = self.media = self.receiver = self.setup = self.handler = None
 
     def catalog(self):
@@ -112,7 +113,13 @@ class WhatsApp(Extension):
     def assets(self):
         return Assets(Path(__file__).parent / "assets", scripts=("whatsapp.js",), styles=("whatsapp.css",))
 
+    def owner_routes(self):
+        """The owner's chat privacy page: the one place the hidden and send-only rules are read or changed. It is not a
+        catalog entry, a policy rule, a guidance line or a tool, so no agent can list, read or change them."""
+        return (OwnerRoute("POST", ("root", "extensions", self.id, "privacy"), privacy_route(self)),)
+
     def install(self, runtime):
+        self.paths = runtime.paths
         self.operations = WhatsAppSendOperations(
             runtime.application, runtime.paths, runtime.programs,
             domains=getattr(runtime, "domains", None)).register(runtime.registry)
@@ -133,6 +140,32 @@ class WhatsApp(Extension):
         # The receiver is a child of this one service step, which the host runs only while WhatsApp is ready and in effect.
         return (ServiceDeclaration("whatsapp_receiver", self.setup, start_before="background", stop_before="background",
             running=lambda service: service.running()),)
+
+
+def privacy_route(extension):
+    """The owner's chat privacy actions, ``{"action": "list"|"set", ...}``, answered with the rule list and one page of
+    the helper's chats (``privacy.list``/``privacy.set``).
+
+    The transport runs an extension owner route only for the human installation owner, after the owner cookie, the same
+    origin and the authority check; the body can select no project. The work runs in a worker thread, never on the event
+    loop."""
+    async def handle(api, request, actor, request_id):
+        import anyio
+        from qorqut.transport.http import read_json, response, split_options
+        args, options = split_options(await read_json(request, limit=65536))
+        if options.project_id is not None:
+            raise DomainError("forbidden", "WhatsApp chat privacy cannot select a project")
+
+        def run():
+            action = args.get("action")
+            if action == "list":
+                return privacy.list(api.runtime.paths, args.get("query", ""), args.get("after_chat", ""))
+            if action == "set":
+                return privacy.set(api.runtime.paths, extension.receiver, args.get("chat_id"), args.get("mode"))
+            raise DomainError("validation_error", "action must be list or set")
+
+        return response(OperationResult.ok(await anyio.to_thread.run_sync(run), request_id=request_id))
+    return handle
 
 
 def create(config=None):

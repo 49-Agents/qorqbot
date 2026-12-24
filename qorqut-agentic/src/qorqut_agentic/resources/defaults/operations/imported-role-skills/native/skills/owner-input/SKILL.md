@@ -152,7 +152,8 @@ optional feedback. Choices and required notes work as they do for other input
 requests. A saved version is unfinished work: consume the content only once
 the request is `answered`, from `decision.draft_values`; `decision.draft_revision`
 identifies the returned version. The original and all saved versions remain
-available in `signoffs_get` (`draft_review` and paginated `draft_history`).
+available in `signoffs_get`: `draft_review` holds the current saved version, and
+`response_detail=full` returns the paginated `draft_history`.
 
 Keep one pending request per review, using its stable request key. Do not
 withdraw it merely because the owner saved an edit. For a further review round

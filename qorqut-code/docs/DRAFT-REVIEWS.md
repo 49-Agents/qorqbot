@@ -71,9 +71,11 @@ the current saved version, **Keep my edits** explicitly rebases local edits for
 a subsequent save. An uncertain save must be retried before another action.
 
 `signoffs_get` returns `draft_review` with current `revision`, `values`,
-`created_by` and `created_at`. `draft_history.items` is newest-first, 20 saved
-versions per page, with the original at revision 0 on the final page. Pass
-`draft_history_before` from `next_before` to `signoffs_get` for older versions.
+`created_by` and `created_at`. The compact result answers `draft_history` with
+the count of versions and `next_before`; request `response_detail=full` for
+`draft_history.items`, newest-first, 20 saved versions per page, with the
+original at revision 0 on the final page. Pass `draft_history_before` from
+`next_before` to `signoffs_get` for older versions.
 History is immutable; reads use the parent Signoff's current visibility. Raw
 version storage is not a separate public read interface.
 

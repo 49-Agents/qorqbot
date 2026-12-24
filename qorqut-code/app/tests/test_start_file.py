@@ -3,6 +3,7 @@ written; CLAUDE.md is its own paragraph and the inbox guidance, and imports it.
 
 The resolver and the agent configuration are the small stand-ins of ``test_preparation_modes``; the runtime instructions
 are the packaged ones, and every path is a temporary folder."""
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,25 +189,43 @@ class StartFile(PreparationFixture):
         self.assertNotIn("my-own", agents)
         self.assertNotIn("Filing my receipts", agents)
 
-    def test_the_inbox_note_and_the_briefing_are_part_of_the_context(self):
+    def test_the_inbox_note_and_the_briefing_pointer_are_part_of_the_context(self):
         self.resolver.start_briefing = lambda principal, data: {"rendered": "## Startup inventory\nOpen work.", "compact": True}
         self.data["tools"] = [{"canonical_operation": "inbox_list", "available": True, "exposed_aliases": []}]
+        pointer = self.instructions.render("startup-briefing-pointer").strip()
         agents = self.agents()
         self.assertEqual(agents.count(NOTE), 1)
-        order = [agents.index(part) for part in (RULES, NOTE, FACTS, "## Startup inventory\nOpen work.", "# Always-loaded skills")]
+        order = [agents.index(part) for part in (RULES, NOTE, FACTS, pointer, "# Always-loaded skills")]
         self.assertEqual(order, sorted(order))
+        # The live briefing is not in the file: it reaches the agent in the opening message and through its tools.
+        self.assertNotIn("## Startup inventory\nOpen work.", agents)
         self.data["tools"] = []
-        self.assertNotIn(NOTE, self.agents())
+        without_note = self.agents()
+        self.assertNotIn(NOTE, without_note)
+        self.assertIn(pointer, without_note)
 
-    def test_a_compact_briefing_that_would_pass_the_budget_is_left_out_and_a_failing_one_does_not_stop_preparation(self):
-        self.resolver.start_briefing = lambda principal, data: {"rendered": "## Startup inventory\nOpen work.", "compact": True}
-        with mock.patch.object(policy, "BOOTSTRAP_BUDGET", 10):
-            self.assertNotIn("Open work.", self.agents())
+    def test_the_briefing_pointer_is_indexed_and_declared_as_a_runtime_instruction(self):
+        index = json.loads((INSTRUCTIONS / 'index.json').read_text())
+        manifest = json.loads((INSTRUCTIONS / 'agentic.yaml').read_text())
+        indexed = [entry for entry in index['entries'] if entry['id'] == 'startup-briefing-pointer']
+        declared = [entry for entry in manifest['entries'] if entry['id'] == 'startup-briefing-pointer']
+        self.assertEqual(len(indexed), 1)
+        self.assertEqual(len(declared), 1)
+        self.assertEqual(indexed[0]['path'], declared[0]['path'])
+        body = (INSTRUCTIONS / indexed[0]['path']).read_text()
+        self.assertEqual(self.instructions.render('startup-briefing-pointer'), body)
+        from qorqut_agentic.behavior.seeds import runtime_defaults
+        self.assertEqual(runtime_defaults().render('startup-briefing-pointer'), body)
 
-        def fail(principal, data):
+    def test_preparation_never_asks_for_the_briefing(self):
+        calls = []
+
+        def start_briefing(principal, data):
+            calls.append((principal, data))
             raise DomainError("context_unavailable", "Working context is unavailable")
-        self.resolver.start_briefing = fail
+        self.resolver.start_briefing = start_briefing
         self.assertEqual(self.agents().count(FACTS), 1)
+        self.assertEqual(calls, [])
 
     def test_preparing_again_refreshes_the_context_in_agents_md(self):
         first = self.agents()

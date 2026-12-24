@@ -1222,6 +1222,11 @@ def stop_identified_process(pid, expected_identity, *, term_wait=3.0, kill_wait=
     return not _identified_alive(pid, expected_identity)
 
 
+def ask_to_reload(process):
+    """Never asked: Windows has no signal for it, so a program reads its configuration at its next start."""
+    return False
+
+
 def ignore_hangup():
     """Nothing to ignore: Windows has no hang-up signal, so a process started from a console is not ended with it.
     The Unix call sets a signal handler here; this answers by the platform having nothing to hang up on."""

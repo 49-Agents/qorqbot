@@ -265,9 +265,12 @@ func managedHandler(m *managedSender) http.Handler {
 				refuse(w, http.StatusServiceUnavailable, "index query failed")
 				return
 			}
-			if err := idx.db.QueryRowContext(ctx, "SELECT name FROM chats WHERE id=?", in.ChatID).Scan(&name); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				refuse(w, http.StatusServiceUnavailable, "index query failed")
-				return
+			// A chat that is not listed has no name to give: an unknown chat and a hidden one get the same answer.
+			if known {
+				if err := idx.db.QueryRowContext(ctx, "SELECT name FROM chats WHERE id=?", in.ChatID).Scan(&name); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					refuse(w, http.StatusServiceUnavailable, "index query failed")
+					return
+				}
 			}
 			json.NewEncoder(w).Encode(map[string]any{"known": known, "name": name})
 		case "/managed/receipt":

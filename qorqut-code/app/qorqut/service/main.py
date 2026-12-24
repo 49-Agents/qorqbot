@@ -135,7 +135,9 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     local = LocalFiles(runtime)
     from qorqut_context.integration.reading import PublishedContextText
     published_context = PublishedContextText(runtime.domains.shared_context)
-    runtime.resolver.context_home = published_context.home_text
+    # AGENTS.md gets the stable form (no revision, totals or counts): the graph grows between preparations without its
+    # text changing, so a resume does not re-send the whole file. The owner bootstrap and diagnostics keep the full text.
+    runtime.resolver.context_home = published_context.stable_home_text
     runtime.owner_bootstrap.context_home = published_context.home_text
     runtime.owner_bootstrap.context_status = published_context.status
     from qorqut_operations.storage.quiescence import KnownZeroWriters

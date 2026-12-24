@@ -62,14 +62,16 @@ class Entries:
         projected = {column["id"]: column for column in table["columns_json"] if column.get("record_field") is not None}
         return local, projected
 
-    def cells_for_write(self, table, cells):
-        """Local values only: a projected key is refused explicitly, unknown keys and type violations by the cell rules."""
+    def _checked_local(self, table, cells, projected_error):
         local, projected = self.split_columns(table)
         shown = sorted(set(cells) & projected.keys())
         if shown:
-            raise DomainError("validation_error", "These columns show Task fields; edit the record itself with tasks_update",
-                              details={"columns": shown})
-        cells_checked(cells, columns_checked(list(local.values())) if local else {})
+            raise DomainError("validation_error", projected_error, details={"columns": shown})
+        cells_checked(cells, columns_checked(local.values()))
+        return local, projected
+
+    def cells_for_write(self, table, cells):
+        self._checked_local(table, cells, "These columns show Task fields; edit the record itself with tasks_update")
         return cells
 
     @staticmethod
@@ -111,7 +113,7 @@ class Entries:
         cells, errors = access.render(entry, table["columns_json"], record,
                                       access.definitions(ctx, entry["record_project_id"], entry["record_task_id"], uow, cache,
                                                          record["record_type"]))
-        local = {column["id"] for column in table["columns_json"] if column.get("record_field") is None}
+        local = crm_model.local_ids(table["columns_json"])
         return {"id": entry["id"], "table_id": entry["table_id"], "project_id": entry["project_id"],
                 "revision": entry["revision"], "position": entry["position"], "stage_id": entry["stage_id"], "cells": cells,
                 "local_cells": {key: value for key, value in entry["cells_json"].items() if key in local},
@@ -126,17 +128,10 @@ class Entries:
             application = self.crm.application
             application.authorize(ctx, application.registry.get("crm_entries_list"), (), uow, namespace=table_namespace(ctx, args),
                                   arguments=args if ctx.delegation_assignment_id is not None else None)
-        columns = table["columns_json"]
-        local, projected = self.split_columns(table)
         equals, order_by = args.get("equals", {}), args.get("order_by")
-        shown = sorted(set(equals) & projected.keys())
-        if shown:
-            raise DomainError("validation_error", "Filter on local columns only; these columns show Task fields",
-                              details={"columns": shown})
-        cells_checked(equals, columns_checked(list(local.values())) if local else {})
+        local, projected = self._checked_local(table, equals, "Filter on local columns only; these columns show Task fields")
         if order_by is not None:
-            column = local.get(order_by) or projected.get(order_by)
-            if column is None or column["type"] == "json" or order_by in projected:
+            if order_by in projected or order_by not in local or local[order_by]["type"] == "json":
                 raise DomainError("validation_error", "Sort by a local text, number, boolean or date column; "
                                   "Task fields are not sortable because a Task edit does not change the Table")
         if args.get("stage_id") is not None and args["stage_id"] not in crm_model.stage_ids(table["crm_config_json"]):

@@ -720,6 +720,19 @@ def kill_process(process, *, group=True):
     _signal_process(process, signal.SIGKILL, group)
 
 
+def ask_to_reload(process):
+    """Ask a running program to read its configuration again, with the hang-up signal. Whether it was asked.
+
+    A program that has already gone, or goes before the signal, was not asked; that is not an error."""
+    if process.poll() is not None:
+        return False
+    try:
+        process.send_signal(signal.SIGHUP)
+    except OSError:
+        return False
+    return True
+
+
 def ignore_hangup():
     """Ignore a hang-up in this process, so one started from a terminal is not ended when the terminal closes."""
     signal.signal(signal.SIGHUP, signal.SIG_IGN)

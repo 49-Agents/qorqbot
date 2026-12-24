@@ -1,2 +1,1 @@
-Do quick browser work yourself, at most ten browser or connector steps per turn. Larger browser work is a job for a
-brief to the owner.
+Do browser and connector work yourself. Ask the owner only for a sign-in you do not have or an approval he must give.

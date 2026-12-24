@@ -1,4 +1,4 @@
-"""A project's files sit directly in its folder, and a new project's folder holds an empty code folder.
+"""A project's files sit directly in its folder, and a new project's folder holds an empty code folder and an empty work folder.
 
 Locations, the permissions prepared for an agent, the code a preparation leaves alone, the shape of a created project
 and full recovery of a project without a code folder."""
@@ -78,16 +78,17 @@ class Permissions(PreparationFixture):
         mine = [rule for rule in claude["allow"] if in_a_rule in rule]
         return mine, {path: mode for path, mode in codex.items() if below_projects in path}
 
-    def test_a_missing_code_folder_grants_nothing(self):
+    def test_a_missing_code_folder_grants_no_code_root(self):
         projection, claude, codex = self.prepared()
         allowed, filesystem = self.project_rules(claude, codex)
         self.assertEqual(allowed, [f"Read({rule_path(self.folder / name)}/**)" for name in ("context", "analytics", "assets")])
         self.assertNotIn("additionalDirectories", claude)
-        self.assertNotIn("write", filesystem.values())
+        # The project's work/ folder is Codex's one project write root; no code root without a code folder.
+        self.assertEqual({path for path, mode in filesystem.items() if mode == "write"}, {str(self.folder / "work")})
         self.assertEqual(projection.metadata["project_code_roots"], [])
         self.assertFalse((self.folder / "code").exists())
 
-    def test_an_existing_code_folder_is_the_only_project_write_root(self):
+    def test_an_existing_code_folder_is_a_project_write_root_beside_work(self):
         (self.folder / "code").mkdir(parents=True)
         projection, claude, codex = self.prepared()
         allowed, filesystem = self.project_rules(claude, codex)
@@ -95,7 +96,8 @@ class Permissions(PreparationFixture):
         self.assertEqual([rule for rule in allowed if rule.startswith("Edit(")],
                          [f"Edit({rule_path(self.folder / 'code')}/**)"])
         self.assertEqual(claude["additionalDirectories"], [str(self.folder / "code")])
-        self.assertEqual({path for path, mode in filesystem.items() if mode == "write"}, {str(self.folder / "code")})
+        self.assertEqual({path for path, mode in filesystem.items() if mode == "write"},
+                         {str(self.folder / "code"), str(self.folder / "work")})
         self.assertEqual(projection.metadata["project_code_roots"], [str(self.folder / "code")])
 
     def test_protected_entries_are_read_only_names_in_the_project_folder(self):
@@ -193,11 +195,11 @@ class PreparationLeavesCodeAlone(PreparationFixture):
 
 
 class CreatedProject(unittest.TestCase):
-    def test_creation_makes_the_project_folder_with_an_empty_code_folder(self):
-        self.assertEqual(project_creation.LAYOUT, ("code",))
-        self.assertEqual(checked_values(directory_values(project_creation.LAYOUT)), ("code",))
+    def test_creation_makes_the_project_folder_with_empty_code_and_work_folders(self):
+        self.assertEqual(project_creation.LAYOUT, ("code", "work"))
+        self.assertEqual(checked_values(directory_values(project_creation.LAYOUT)), ("code", "work"))
 
-    def test_the_created_code_folder_exists_and_is_empty(self):
+    def test_the_created_code_and_work_folders_exist_and_are_empty(self):
         root = Path(tempfile.mkdtemp(prefix="created project ")).resolve()
         self.addCleanup(shutil.rmtree, root, True)
         descriptor = private_files.open_folder(root)
@@ -205,9 +207,10 @@ class CreatedProject(unittest.TestCase):
             DirectoryEffects._build(descriptor, checked_values(directory_values(project_creation.LAYOUT)))
         finally:
             descriptor.close()
-        self.assertEqual(sorted(path.name for path in root.iterdir()), ["code"])
-        self.assertTrue((root / "code").is_dir())
-        self.assertEqual(list((root / "code").iterdir()), [])
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ["code", "work"])
+        for name in ("code", "work"):
+            self.assertTrue((root / name).is_dir())
+            self.assertEqual(list((root / name).iterdir()), [])
 
     def test_the_project_row_has_no_second_location(self):
         root = INSTANCE / "operations/projects"
@@ -229,10 +232,11 @@ class CreatedProject(unittest.TestCase):
         project = recorded[0][3]["project"]
         self.assertEqual(project["workspace"], str(root / "alpha"))
         self.assertEqual(set(project), {"id", "slug", "workspace", "name", "config_json"})
-        self.assertEqual(recorded[0][3]["directories"], ["code"])
-        self.assertEqual(checked_values(builder.changes[0].values), ("code",))
-        self.assertEqual(builder.previews[0].fields[0].after, ("projects/alpha", "projects/alpha/code"))
-        self.assertIn("an empty code folder", builder.effects[0])
+        self.assertEqual(recorded[0][3]["directories"], ["code", "work"])
+        self.assertEqual(checked_values(builder.changes[0].values), ("code", "work"))
+        self.assertEqual(builder.previews[0].fields[0].after,
+                         ("projects/alpha", "projects/alpha/code", "projects/alpha/work"))
+        self.assertIn("an empty code folder and an empty work folder", builder.effects[0])
 
 
 class CodeIsOptionalInFullRecovery(unittest.TestCase):

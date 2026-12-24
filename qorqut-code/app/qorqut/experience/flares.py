@@ -20,6 +20,8 @@ KINDS = {
     'broadcast': ('broadcasts', 'name', 'status'), 'document': ('documents', 'path', 'availability'),
 }
 RAISED = 'Flare raised. Nothing else to do: carry on with your work.'
+# The fixed title of a service-raised flare for notes an agent's activity hook found written as plain files.
+HOOK_NOTE = 'Notes written as plain files'
 DESCRIPTIONS = {
     'flare_raise': ('Any agent. Raise a flare at once when the owner is unhappy, corrects you or another agent, or asks for '
                     'a change in how agents work, and when a tool fails or something is off. The flare marks this moment for '
@@ -94,16 +96,24 @@ class Flares:
             raise DomainError('not_found', 'No flare has this id')
         return row
 
-    def raise_prepare(self, ctx, args, options, uow):
+    def raise_prepare(self, ctx, args, options, uow, *, hook_note=None, conversation_id=None):
         ctx = filer(self.app, ctx, uow)
         if any(not item['id'].strip() for item in args.get('items', [])):
             raise DomainError('validation_error', 'An item id cannot be blank')
         builder = self.experience.builder(ctx, 'flare_raise', args, 'Raise a flare')
         identity = new_id()
         builder.record(FLARES, identity, None, {'id': identity, 'agent_id': ctx.principal_id,
-                       'conversation_id': ctx.inbox_session_id, 'raised_at': builder.at, 'state': 'open',
-                       'closed_at': None, 'closed_by': None, 'run_id': None, 'note': None}, label='Flare')
+                       'conversation_id': conversation_id if hook_note is not None else ctx.inbox_session_id,
+                       'raised_at': builder.at, 'state': 'open', 'closed_at': None, 'closed_by': None,
+                       'run_id': None, 'note': hook_note}, label='Flare')
         return builder.build()
+
+    def raise_for_hook(self, ctx, project, paths, conversation_id, uow):
+        """Use the normal flare_raise handlers, with the hook's title and paths on the flare."""
+        arguments = {'items': [{'kind': 'project', 'id': project['id']}]}
+        plan = self.raise_prepare(ctx, arguments, {}, uow,
+                                  hook_note=HOOK_NOTE + ': ' + ', '.join(paths), conversation_id=conversation_id)
+        return self.raise_apply(ctx, plan, uow)['flare']
 
     def raise_apply(self, ctx, plan, uow):
         filer(self.app, ctx, uow)
@@ -144,8 +154,11 @@ class Flares:
         run = uow.connection.execute(f"SELECT id FROM {RUNS} WHERE agent_id=? AND kind='extraction' AND state='running' "
                                      'ORDER BY started_at DESC LIMIT 1', (ctx.principal_id,)).fetchone()
         builder = self.experience.builder(ctx, 'flare_close', args, 'Close a flare')
+        note = args.get('note', '').strip() or None
+        if (row['note'] or '').startswith(HOOK_NOTE + ': '):
+            note = row['note'] + ('\n' + note if note else '')
         builder.record(FLARES, row['id'], row, {'state': 'closed', 'closed_at': builder.at, 'closed_by': ctx.principal_id,
-                       'run_id': run['id'] if run else None, 'note': args.get('note', '').strip() or None}, label='Flare')
+                       'run_id': run['id'] if run else None, 'note': note}, label='Flare')
         return builder.build()
 
     @staticmethod

@@ -253,7 +253,8 @@ class SignoffService:
                                              "project_id": row["source_project_id"]})
         return found
 
-    def _dto(self, row, uow, *, detail=True, draft_history_before=None):
+    def _dto(self, row, uow, *, detail=True, draft_history_before=None, ctx=None):
+        """The row as this reader may see it; ``ctx`` is that reader, so a report names only the Tasks it may read."""
         names = {item["id"]: item["display_name"] for item in uow.connection.execute(
             "SELECT id, display_name FROM principals WHERE id IN (?, ?)",
             (row["proposer_principal_id"], row["initiated_by_principal_id"]))}
@@ -274,7 +275,7 @@ class SignoffService:
             value["input_kind"] = value["input"].get("kind")
             if acknowledges(value["input"]):
                 # The Task a report belongs to; None for a report posted before reports had one.
-                value["report_task"] = self.reports.view(row, uow)
+                value["report_task"] = self.reports.view(ctx, row, uow)
             if (detail and browser_action(value["input"]) and self.ports.tabs is not ABSENT
                     and row["state"] == "pending" and not row["superseded_by_id"]):
                 # The tab as the browser lists it now, for the owner to open. Only a detail read of a request still waiting
@@ -346,7 +347,7 @@ class SignoffService:
         context = self._context(context, uow)
         self._review_selector(context, arguments)
         row = self._row(context, arguments["signoff_id"], uow)
-        result = {"signoff": self._dto(row, uow, draft_history_before=arguments.get('draft_history_before'))}
+        result = {"signoff": self._dto(row, uow, draft_history_before=arguments.get('draft_history_before'), ctx=context)}
         submission = self.submissions.view(row, uow, arguments['submission_id']) if arguments.get('submission_id') else None
         if submission is not None:
             result['submission'] = submission
@@ -440,7 +441,7 @@ class SignoffService:
             last = rows[-1]
             next_cursor = self._cursor("browse", binding, [0 if last["state"] == "pending" else 1,
                                                          last["created_at"], last["id"]])
-        items = [self._dto(row, uow, detail=False) for row in rows]
+        items = [self._dto(row, uow, detail=False, ctx=context) for row in rows]
         sources = self._sources([item["id"] for item in items], uow)
         return {"review_scope": {"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"},
                 "review_project_id": context.project_id,
@@ -468,7 +469,7 @@ class SignoffService:
         count = uow.connection.execute(f"SELECT COUNT(*) FROM signoffs s WHERE {clause}", params).fetchone()[0]
         rows = uow.connection.execute(f"SELECT s.* FROM signoffs s WHERE {clause} ORDER BY s.{column} DESC, s.id DESC LIMIT ?",
                                       [*params, limit]).fetchall()
-        return {"count": count, "items": [self._dto(decode_row(row), uow, detail=False) for row in rows]}
+        return {"count": count, "items": [self._dto(decode_row(row), uow, detail=False, ctx=context) for row in rows]}
 
     def latest_acknowledge(self, context, uow):
         """The newest read-and-acknowledge request the caller may read, whatever its state; None when there is none."""
@@ -476,7 +477,7 @@ class SignoffService:
         clause, params = self._visibility(context, uow)
         row = uow.connection.execute(f"SELECT s.* FROM signoffs s WHERE {clause} AND {ACKNOWLEDGE_SQL} "
                                      "ORDER BY s.created_at DESC, s.id DESC LIMIT 1", params).fetchone()
-        return self._dto(decode_row(row), uow, detail=False) if row else None
+        return self._dto(decode_row(row), uow, detail=False, ctx=context) if row else None
 
     def get(self, context, signoff_id, **arguments):
         return self.app.invoke(context, "signoffs_get", {**arguments, "signoff_id": signoff_id, **({"scope": "global"} if context.project_id is None else {})})
@@ -625,7 +626,7 @@ class SignoffService:
 
     def _decision_result(self, context, row, uow, *, replayed=False):
         return OperationResult(context.request_id, "accepted" if row["state"] == "approved" else "ok",
-                               data={"signoff": self._dto(row, uow), "replayed": replayed})
+                               data={"signoff": self._dto(row, uow, ctx=context), "replayed": replayed})
 
     def _same_submission(self, decision, submitted_input, uow):
         original = uow.connection.execute('SELECT payload_json FROM signoff_submissions WHERE id=?',
@@ -648,7 +649,7 @@ class SignoffService:
                        data={**data, 'replayed': True} if isinstance(data, dict) else data)
 
     def _stale(self, context, row, uow, message, cause=None):
-        details = {"signoff": self._dto(row, uow)} | ({"cause": cause} if cause else {})
+        details = {"signoff": self._dto(row, uow, ctx=context)} | ({"cause": cause} if cause else {})
         return DomainError("stale_signoff", message, details=details)
 
     @staticmethod
@@ -1051,7 +1052,7 @@ class SignoffService:
                 ApplyReceipts(uow).finish(signoff_id, result.to_dict())
                 row = self._update(row, {"state": "applied", "applied_at": self.clock(),
                     "apply_result_json": result.to_dict(), "error_json": None}, uow)
-                return self._dto(row, uow)
+                return self._dto(row, uow, ctx=context)
         except DomainError as exc:
             self._record_failure(signoff_id, exc)
         except Exception as exc:

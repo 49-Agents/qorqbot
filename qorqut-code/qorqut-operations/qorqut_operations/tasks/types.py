@@ -87,9 +87,10 @@ RECORD_TYPE_SCHEMA = {"anyOf": [{"type": "string", "pattern": TYPE_ID.pattern}, 
 STEP_FIELDS = ("notify", "check", "context", "hooks")
 NOTIFY_TAGS = ("start", "done", "both")
 # What finishes a step besides the worker's word, and the one field that may name the check's target. A ``tool`` check
-# names a package tool, ``package-id/entry-id``: the engine runs it when the step is marked done.
+# names a package tool, ``package-id/entry-id``: the engine runs it when the step is marked done. A ``file`` check
+# names its target either as a path or as a registered note's ``document_id``, never both.
 CHECK_TARGETS = {"review": None, "signoff": "signoff_id", "task": "task_id", "file": "path", "tool": "tool"}
-TARGET_LIMITS = {"signoff_id": 100, "task_id": 100, "path": 1000}
+TARGET_LIMITS = {"signoff_id": 100, "task_id": 100, "path": 1000, "document_id": 100}
 # A reference to an entry of the instruction store, as the workflow engine writes it (restated, as the other limits are).
 REF = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}")
 REF_PATTERN = REF.pattern
@@ -118,7 +119,8 @@ CHECK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["k
                                "signoff: the owner has responded to the Signoff signoff_id (approved or answered it, "
                                "whatever the answer says; a rejected or cancelled one never passes). task: another Task, "
                                "task_id, is done. file: the file at path exists in the worker's own agent folder or the "
-                               "Task's project folder and is not empty. tool: the package tool named in tool, "
+                               "Task's project folder and is not empty, or the note named by document_id is a registered, "
+                               "unarchived note of the Task's project. tool: the package tool named in tool, "
                                "package-id/entry-id, is run when the worker marks the step done and must pass it; its "
                                "feedback comes back to the worker when it does not. Name only the field of the chosen kind; "
                                "left out, the worker names it as evidence when marking the step done (not for tool, which "
@@ -201,9 +203,11 @@ def normalize_check(value):
     if not isinstance(value, Mapping) or not isinstance(value.get("kind"), str) or value["kind"] not in CHECK_TARGETS:
         raise DomainError("validation_error", "A step's check names its kind: " + ", ".join(CHECK_TARGETS))
     kind, target = value["kind"], CHECK_TARGETS[value["kind"]]
-    extra = sorted(set(value) - {"kind", target})
+    # A ``file`` check names its target as a path or as a registered note's document_id; every other kind has one field.
+    fields = ("path", "document_id") if kind == "file" else ((target,) if target else ())
+    extra = sorted(set(value) - {"kind", *fields})
     if extra:
-        allowed = f"takes only {target} besides its kind" if target else "takes nothing besides its kind"
+        allowed = "takes only " + " or ".join(fields) + " besides its kind" if fields else "takes nothing besides its kind"
         raise DomainError("validation_error", f"A {kind} check {allowed}; remove {', '.join(map(str, extra))}")
     if kind == "tool":
         # A tool check always names its tool: nothing the worker says when marking the step done could.
@@ -211,12 +215,16 @@ def normalize_check(value):
         if not REF.fullmatch(named):
             raise DomainError("validation_error", "A tool check names its tool as package-id/entry-id")
         return {"kind": kind, "tool": named}
-    if target is None or value.get(target) is None:
+    given = [name for name in fields if value.get(name) is not None]
+    if len(given) > 1:
+        raise DomainError("validation_error", f"A {kind} check names one of {' or '.join(fields)}, not both")
+    if not given:
         return {"kind": kind}
-    named = value[target].strip() if isinstance(value[target], str) else ""
-    if not named or len(named) > TARGET_LIMITS[target]:
-        raise DomainError("validation_error", f"A {kind} check's {target} is text of at most {TARGET_LIMITS[target]} characters")
-    return {"kind": kind, target: named}
+    name = given[0]
+    named = value[name].strip() if isinstance(value[name], str) else ""
+    if not named or len(named) > TARGET_LIMITS[name]:
+        raise DomainError("validation_error", f"A {kind} check's {name} is text of at most {TARGET_LIMITS[name]} characters")
+    return {"kind": kind, name: named}
 
 
 def reference(value, what):

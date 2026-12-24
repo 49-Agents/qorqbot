@@ -78,6 +78,11 @@ shipped copy of this folder. A computer with no helper for its platform shows th
 nothing. The helper is GPL-3.0-only; see `LICENSE-SCOPE.md` and `SOURCE-AVAILABILITY.md`. The wire protocol between Qorqbot and
 the helper is in [native/README.md](native/README.md).
 
+A linked installation runs its own copy of the helper, below `runtime/connectors/whatsapp-personal/`. When a later version
+brings another helper, WhatsApp's next start copies it beside the old one and points `binding.json` at it; the phone stays
+linked. The old copy stays, so the version before can be started again. When there is no helper it can start, the card needs
+attention and says why; the helper is never started without the chat privacy rules.
+
 ## Installations made before the contract
 
 The launcher carries an older installation over once, before anything starts (`qorqut.bootstrap.whatsapp_carry_over`): the

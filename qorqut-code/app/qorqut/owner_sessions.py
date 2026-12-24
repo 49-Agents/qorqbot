@@ -53,7 +53,7 @@ WRITE_OPERATIONS = frozenset({
     "tables_create", "tables_update", "tables_rows_write", "tables_history_retry",
     "crm_entries_add", "crm_entries_update", "crm_entries_remove",
     "data_uploads_upload", "assets_upload", "assets_update", "assets_delete",
-    "notes_create", "notes_update", "notes_delete", "notes_upload",
+    "notes_create", "notes_register", "notes_update", "notes_delete", "notes_upload",
     "actions_record", "project_config_update", "project_config_patch", "environment_set",
     "agents_message_send",
 })

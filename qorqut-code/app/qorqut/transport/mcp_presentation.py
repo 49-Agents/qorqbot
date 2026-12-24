@@ -26,8 +26,12 @@ INDEX_READS = frozenset({"signoffs_list", "signoffs_get", "inbox_list", "agents_
     "tasks_get", "tasks_notes_list", "operations_describe"})
 # Already-lean reads gain default elision and the full-detail escape hatch only.
 ELIDE_ONLY_READS = frozenset({"tasks_overview", "assignees_list", "tables_list"})
+# Reads and two writes whose whole answer is too much for the next step: the account's capability view, the conversation's
+# followed-by and a timeline filing's state are each read in full through response_detail=full (and by their own reads).
+CONCISE_RESULT_OPERATIONS = frozenset({"fastmail_capabilities_get", "conversation_history_search", "timeline_file",
+                                       "timeline_file_answer"})
 COMPACT_OPERATIONS = (TASK_WRITES | RECEIPT_WRITES | INDEX_READS | SIGNOFF_COMPLETION_WRITES
-    | ELIDE_ONLY_READS | {"tasks_list", "tables_rows_write", "agent_config_get"})
+    | ELIDE_ONLY_READS | CONCISE_RESULT_OPERATIONS | {"tasks_list", "work_review_get", "tables_rows_write", "agent_config_get"})
 SUMMARY_OPERATIONS = frozenset({"agents_activity_list"})
 DETAIL_SCHEMA = {"enum": ["compact", "full", "text"], "default": "compact",
     "description": instruction_text('mcp-presentation-compact-receipt-index-by-default-platform-defaults')}
@@ -61,11 +65,29 @@ SECTIONS_SCHEMA = {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems"
 TASK_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "input_needed", "input_requests", "input_version", "input_request_missing", "due", "follow_up", "snoozed_until", "snoozed", "assignee_ids", "assignees", "blocked_by", "blockers",
     "unresolved_blockers", "blocks", "parent", "kind", "closed", "paused", "archived", "tags", "created_by", "updated_at",
     "worker_ids", "status_line", "next_step", "stalled")
-SIGNOFF_FIELDS = ("id", "review_project_id", "review_scope", "proposal_revision", "payload_hash", "status_revision",
-    "state", "decision_state", "actionable", "execution_state", "category", "input_kind", "operation_name", "operation_version",
-    "title", "report_task", "proposer_principal_id", "proposer_agent_id", "proposer_display_name",
-    "initiated_by_principal_id", "initiated_by_display_name", "attention", "job_id",
-    "created_at", "updated_at", "updated_sequence", "supersedes_id", "superseded_by_id", "legacy_review_routing")
+# A Task write's receipt: identity and state to carry into the next call, the values this
+# call set as they were stored, and what the write itself reported (a note, closed children,
+# a delegate's handoff). Notes, children, plans and the rest stay behind detail="full".
+TASK_RECEIPT_STATE = ("due", "snoozed_until", "snoozed", "unresolved_blockers", "input_requests",
+    "input_needed", "input_request_missing", "archived")
+# A write's argument spelling beside the record key that shows the same value as stored: the
+# domain normalizes (snooze time, labels, holder and parent names), so the receipt is its answer.
+TASK_WRITE_FIELDS = (("title", "title"), ("task_type", "task_type"), ("record_type", "record_type"),
+    ("kind", "kind"), ("status", "status"), ("due", "due"), ("snoozed_until", "snoozed_until"),
+    ("next_step", "next_step"), ("overview", "overview"), ("status_line", "status_line"), ("tags", "tags"),
+    ("fields", "fields"), ("archived", "archived"), ("customer_kind", "customer_kind"),
+    ("customer_state", "customer_state"), ("customer_profile", "customer_profile"),
+    ("email_conversation_id", "email_conversation_id"), ("parent_id", "parent"),
+    ("assignee_ids", "assignees"), ("worker_ids", "workers"), ("blocked_by", "blockers"),
+    ("plan", "plan"), ("plan_template", "plan_template"))
+# A write that carries its own discussion entry says so by naming one of these.
+TASK_NOTE_ARGUMENTS = ("note", "text", "brief", "result", "relay", "summary")
+TASK_RECEIPT_CHILD_LIMIT = 10
+# Prose longer than this is the caller's own text: the receipt confirms it by size, not by repeating it.
+TASK_RECEIPT_TEXT_LIMIT = 200
+# A created Signoff's receipt: what it is and where it is reviewed. No later agent call passes its revisions or hash
+# back (cancel, comment and attention take the id alone), so the receipt carries neither them nor the stored alert.
+SIGNOFF_FIELDS = ("id", "title", "state", "review_scope", "report_task")
 MESSAGE_RECEIPT_FIELDS = ("id", "event_id", "thread_id", "created_at", "recipient_id", "recipient_name")
 # Index rows keep identities/revisions the agent passes back and the human-readable
 # columns; duplicated identity spellings, per-row attribution and echoed parent IDs
@@ -74,8 +96,27 @@ SIGNOFF_INDEX_FIELDS = ("id", "review_scope", "proposal_revision", "status_revis
     "decision_state", "actionable", "execution_state", "category", "input_kind", "operation_name", "title", "report_task",
     "proposer_agent_id", "proposer_display_name", "initiated_by_display_name",
     "attention", "job_id", "outcome", "created_at", "updated_at", "supersedes_id", "superseded_by_id")
+# A Signoff read answers the decision it records: the bindings a later call passes back, the owner's answer whole, and
+# the question it answers. The proposal preview and the submitted form are bounded indexes that name the full read.
+SIGNOFF_ATTENTION_FLAGS = ("notify", "urgent", "blocking")
+# The attention settings signoffs_attention_set sends back, besides the flags: why, by when, and an owner snooze.
+SIGNOFF_ATTENTION_TERMS = ("reason", "deadline", "snoozed_until")
+SIGNOFF_CHANGES = 5
+SIGNOFF_CHANGE_FIELDS = 8
+SIGNOFF_CHOICES = ("id", "label")
+SIGNOFF_PREVIEW_MORE = 'response_detail=full for the whole preview'
+SIGNOFF_FORM_MORE = 'response_detail=full for the submitted form'
+SIGNOFF_HISTORY_MORE = 'response_detail=full for the saved versions'
 INBOX_EVENT_FIELDS = ("id", "source_type", "source_id", "event_type", "summary", "created_at",
-    "project_id", "project_slug", "actor_name", "message", "source", "entries", "entries_more")
+    "project_id", "actor_name", "message", "source", "entries", "entries_more")
+# A pending event keeps the id it is acknowledged by, what it is about, who acted, one timestamp and the summary; the
+# project has one spelling, the id the follow-up calls take back. Its thread entries are history: the latest few, each
+# bounded, the count of the rest, and the source read that returns them whole.
+INBOX_ENTRY_LIMIT, INBOX_ENTRY_TEXT = 3, 300
+ENTRY_READS = {"tasks": "tasks_get", "signoffs": "signoffs_notes_list"}
+# A message keeps the owner's own body whole (an authenticated instruction is never shortened) and bounds any other
+# body, and the recipient's acknowledgement outcome, to its head; the cut names the full length and the read for it.
+MESSAGE_TEXT_LIMIT = 300
 # A reminder event's compact pointer: the identities the reminder operations take back, the due time, the explicit urgency and
 # the recipient-authorized link. The text is already the event summary.
 REMINDER_POINTER_FIELDS = ("reminder_id", "occurrence_id", "revision", "due_at", "time_critical", "project_id")
@@ -84,7 +125,7 @@ REMINDER_VALUE_LIMIT = 200
 MESSAGE_ITEM_FIELDS = ("id", "event_id", "thread_id", "reply_to", "sender_id", "sender_name",
     "recipient_id", "recipient_name", "current_sender_id", "current_sender_name", "current_recipient_id",
     "current_recipient_name", "counterpart_id", "body", "summary", "created_at", "acknowledged_at", "outcome",
-    "delegation_attribution", "author_id", "recorder_id", "recorder_name", "attribution")
+    "delegation_attribution", "author_id", "recorder_id", "recorder_name", "attribution", "is_owner")
 ACTIVITY_AGENT_FIELDS = ("agent_id", "name", "role_id", "project_id", "project_slug",
     "state", "last_seen_at", "sessions", "inbox", "current_work")
 ACTIVITY_SESSION_FIELDS = ("session_id", "runtime", "state", "last_seen_at", "work_revision",
@@ -93,19 +134,232 @@ RECIPIENT_FIELDS = ("agent_id", "name", "role_id", "project_id", "project_slug",
 TABLE_ROW_FIELDS = ("id", "position", "revision", "cells")
 TASK_NOTE_FIELDS = ("id", "body", "created_by_name", "author_id", "recorder_id", "recorder_name", "attribution", "created_at", "refs",
                     "audience")
+# A capability view names the account, what it advertises and the two lists the mail operations take ids from: each folder by
+# its id, name and role (counts the engine already reports, and only those), each sending identity by its id, address and name.
+# Folder rights, parents and ordering and an identity's reply-to and bcc are read through the folder and identity lists.
+FASTMAIL_FOLDER_FIELDS = ("id", "name", "role")
+FASTMAIL_FOLDER_COUNTS = ("totalEmails", "unreadEmails", "totalThreads", "unreadThreads")
+FASTMAIL_IDENTITY_FIELDS = ("id", "email", "name")
+# An agent that ran many sessions costs the most: its newest ones are where its current work is, and the rest are counted.
+ACTIVITY_SESSIONS = 3
+# A Task read is the decision view: identity/revision, state, holders, blocked/due/snooze, the pending owner input, the
+# parent and the bounded children, the plan's current step and counts, and the owner's words; every other field is complete
+# in full detail.
+TASK_DECISION_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
+    "created_by", "created_by_name",
+    "input_needed", "input_requests", "input_version", "input_request_missing", "due", "snoozed", "snoozed_until",
+    "assignee_ids", "assignees", "worker_ids", "workers", "blocked_by", "blockers", "unresolved_blockers",
+    "parent_id", "parent", "status_line", "next_step", "note_count")
+# An index row is what picking the next Task needs: identity/revision, state, holders, blocked state, due/snooze, project
+# and a bounded next step. It carries no note, plan or authored text; those come from tasks_get or full detail.
+TASK_INDEX_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
+    "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step")
+TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name")
+TASK_NEXT_STEP_LIMIT = 120
+TASK_CHILD_PREVIEW = 5
+TASK_NOTE_PREVIEW = 3
+# Notes written by a person, or an agent relaying the owner's own words (discussion.threads.OWNER_RELAYS), are kept whole.
+OWNER_NOTE_KINDS = frozenset({"explicit_owner_statement", "owner_intent"})
+HOLDER_TASK_PREVIEW = 5
+WORK_REVIEW_PREVIEW = 3
 
 
 def select(value, keys):
     return {key: value[key] for key in keys if key in value}
 
 
+def cut_text(value, key, limit):
+    """Bound one long text to its head; the cut names its full length and the read that returns it whole."""
+    text = value.get(key)
+    if not isinstance(text, str) or len(text) <= limit:
+        return value
+    value[key] = text[:limit]
+    value[f"{key}_cut"] = {"characters": len(text), "read": "response_detail=full"}
+    return value
+
+
+def inbox_entry(entry):
+    """One thread entry, its text bounded; the documented truncated marker says the rest is at the source."""
+    if not isinstance(entry, dict):
+        return entry
+    entry = dict(entry)
+    text = entry.get("text")
+    if isinstance(text, str) and len(text) > INBOX_ENTRY_TEXT:
+        entry["text"] = text[:INBOX_ENTRY_TEXT]
+        entry["truncated"] = True
+    return entry
+
+
+def inbox_entries(value):
+    """A pending event's latest thread entries, each bounded, and the count and read of the rest."""
+    entries = value.get("entries")
+    if not isinstance(entries, list):
+        return {}
+    latest = [inbox_entry(entry) for entry in entries[-INBOX_ENTRY_LIMIT:]]
+    further = len(entries) + (value.get("entries_more") if isinstance(value.get("entries_more"), int) else 0) - len(latest)
+    result = {"entries": latest}
+    if further:
+        result["entries_more"] = further
+        if value.get("source_type") in ENTRY_READS:
+            result["entries_read"] = ENTRY_READS[value["source_type"]]
+    return result
+
+
+def bounded_text(value, limit):
+    """``(text, cut)``: ``value`` cut to at most ``limit`` characters with a visible mark when it had to be shortened."""
+    if not isinstance(value, str) or len(value) <= limit:
+        return value, False
+    return value[:limit - 1] + "…", True
+
+
+def task_note(value):
+    """One Task note without a second spelling of the same author.
+
+    The recorder is kept only when it differs from the author (an owner relay recorded by an agent); a note the author
+    recorded has one identity, so its recorder fields would repeat the author's.
+    """
+    note = select(value, TASK_NOTE_FIELDS)
+    if (note.get("recorder_id") == note.get("author_id")
+            and note.get("recorder_name") == note.get("created_by_name")):
+        note.pop("recorder_id", None)
+        note.pop("recorder_name", None)
+    return note
+
+
+def owner_note(value):
+    """Whether a Task note holds a person's words: written by a human, by the installation owner, or relayed from them."""
+    attribution = value.get("attribution")
+    return (value.get("author_kind") == "human" or value.get("is_owner") is True
+            or (isinstance(attribution, dict) and attribution.get("kind") in OWNER_NOTE_KINDS))
+
+
+def _task_notes(task):
+    """The newest notes plus every other returned note that holds the owner's words, verbatim; the rest is counted."""
+    notes = task.get("notes")
+    if not isinstance(notes, list):
+        return {}
+    shown = [note for index, note in enumerate(notes)
+             if index >= len(notes) - TASK_NOTE_PREVIEW or (isinstance(note, dict) and owner_note(note))]
+    result = {"notes": [task_note(note) if isinstance(note, dict) else note for note in shown]}
+    if len(shown) < len(notes):
+        result["notes_omitted"] = len(notes) - len(shown)
+        result["notes_omitted_read"] = ('response_detail="full" returns every note this read returned; '
+                                        'tasks_notes_list(task_id=<this Task\'s id>) pages older notes')
+    return result
+
+
+def _task_children(task):
+    """The first children with a count; the rest is one tasks_list call."""
+    children = task.get("children")
+    if not isinstance(children, list) or not children:
+        return {}
+    result = {"children": children[:TASK_CHILD_PREVIEW], "children_count": len(children),
+              "children_read": "tasks_list(parent_id=<this Task's id>, include_closed=true) lists every child"}
+    if task.get("children_has_more"):
+        result["children_has_more"] = True
+    if len(children) > TASK_CHILD_PREVIEW:
+        result["children_omitted"] = len(children) - TASK_CHILD_PREVIEW
+    return result
+
+
+def _task_plan(task):
+    """The plan's current step and counts of the rest; the handed-over plan itself when no step reading came with it."""
+    steps = task.get("plan_steps")
+    if isinstance(steps, list) and steps:
+        return {"plan": {"total": len(steps),
+                         "states": dict(Counter(step.get("state") for step in steps if isinstance(step, dict))),
+                         **({"current": next(step for step in steps if isinstance(step, dict) and step.get("current"))}
+                            if any(isinstance(step, dict) and step.get("current") for step in steps) else {})}}
+    return {"plan": {"steps": task["plan"]}} if task.get("plan") else {}
+
+
+def task_decision(value):
+    """The decision view of one Task; omitted fields and notes are complete in full detail."""
+    result = select(value, TASK_DECISION_FIELDS)
+    for key in ("assignees", "workers"):
+        if isinstance(result.get(key), list):
+            result[key] = [select(person, TASK_PERSON_FIELDS) if isinstance(person, dict) else person
+                           for person in result[key]]
+    result.update(_task_children(value))
+    result.update(_task_plan(value))
+    result.update(_task_notes(value))
+    for key in ("notes_next_cursor", "notes_hidden"):
+        if value.get(key) is not None:
+            result[key] = value[key]
+    return result
+
+
+def task_index(value):
+    """One index row for a Task list: state, holders, blocked state, due/snooze and a bounded next step."""
+    result = select(value, TASK_INDEX_FIELDS)
+    for key in ("assignees", "workers"):
+        if isinstance(result.get(key), list):
+            result[key] = [select(person, TASK_PERSON_FIELDS) if isinstance(person, dict) else person
+                           for person in result[key]]
+    if "next_step" in result:
+        result["next_step"], cut = bounded_text(result["next_step"], TASK_NEXT_STEP_LIMIT)
+        if cut:
+            result["next_step_truncated"] = True
+    return result
+
+
+def bounded_holders(data):
+    """Each holder's first Tasks, with the count of the rest of the page; full detail keeps the whole page."""
+    bounded, holders = 0, []
+    for group in data.get("holders", []):
+        tasks = group.get("tasks") if isinstance(group, dict) else None
+        if isinstance(tasks, list) and len(tasks) > HOLDER_TASK_PREVIEW:
+            group = {**group, "tasks": tasks[:HOLDER_TASK_PREVIEW],
+                     "tasks_not_shown": len(tasks) - HOLDER_TASK_PREVIEW}
+            bounded += group["tasks_not_shown"]
+        holders.append(group)
+    result = {**data, "holders": holders}
+    if bounded:
+        result["holders_bounded"] = {
+            "tasks_per_holder": HOLDER_TASK_PREVIEW, "tasks_not_shown": bounded,
+            "read": 'response_detail="full" shows the rest of this page; next_cursor continues to the next page'}
+    return result
+
+
+def _bounded_review_section(section):
+    """One work-review list cut to its newest rows, and how many rows the compact view left out."""
+    result = dict(section)
+    omitted = 0
+    items = section.get("items")
+    if isinstance(items, list) and len(items) > WORK_REVIEW_PREVIEW:
+        omitted = len(items) - WORK_REVIEW_PREVIEW
+        result["items"] = items[-WORK_REVIEW_PREVIEW:]
+        result["items_omitted"] = omitted
+    for key, value in section.items():
+        if isinstance(value, dict):
+            result[key], nested = _bounded_review_section(value)
+            omitted += nested
+    return result, omitted
+
+
+def bounded_review(data):
+    """Every work-review list keeps its newest rows and its counts; full detail returns the read's whole page."""
+    result, omitted = _bounded_review_section(data)
+    if omitted:
+        result["items_bounded"] = {
+            "items_per_list": WORK_REVIEW_PREVIEW, "items_omitted": omitted,
+            "read": 'response_detail="full" returns every item this read returned; a larger limit reads older ones'}
+    return result
+
+
 def message_item(value):
-    """Compact message; current participants appear only when they differ from the originals."""
+    """Compact message; current participants appear only when they differ from the originals.
+
+    The owner's own body stays whole. Any other body, and the acknowledgement outcome, keeps its head, and the cut
+    names the whole length and the read that returns it."""
     item = select(value, MESSAGE_ITEM_FIELDS)
     for side in ("sender", "recipient"):
         if item.get(f"current_{side}_id") == item.get(f"{side}_id"):
             item.pop(f"current_{side}_id", None)
             item.pop(f"current_{side}_name", None)
+    if not value.get("is_owner"):
+        cut_text(item, "body", MESSAGE_TEXT_LIMIT)
+    cut_text(item, "outcome", MESSAGE_TEXT_LIMIT)
     return item
 
 
@@ -454,6 +708,127 @@ def preview_change(change):
     return change
 
 
+def _bounded_names(names, limit):
+    names = list(names)
+    return [*names[:limit], f"+{len(names) - limit} more"] if len(names) > limit else names
+
+
+def signoff_attention(value):
+    """The few attention settings a Signoff read answers with: what the owner is told, why, by when, and an owner snooze.
+
+    ``signoffs_attention_set`` takes these flags back complete, so a read keeps exactly them; the reminder schedule,
+    the priority attribution and the row's own id and timestamps are not settings and stay in the full-detail read.
+    """
+    if not isinstance(value, dict):
+        return value
+    kept = {key: value[key] for key in SIGNOFF_ATTENTION_FLAGS if key in value}
+    for key in SIGNOFF_ATTENTION_TERMS:
+        if value.get(key) not in (None, "", False):
+            kept[key] = value[key]
+    return kept
+
+
+def signoff_change(change):
+    """One line for one prepared change: the record it moves and the fields, or how much text, and nothing authored.
+
+    The before/after values are the reviewed proposal itself, which the owner reads and the full-detail read returns;
+    an unchanged change is marked as such rather than losing its place in the count."""
+    change = preview_change(change)
+    if not isinstance(change, dict):
+        return change
+    resource = change.get("resource") if isinstance(change.get("resource"), dict) else {}
+    line = {key: resource[key] for key in ("label", "resource_type", "resource_id") if key in resource}
+    if "kind" in change:
+        line["kind"] = change["kind"]
+    if isinstance(change.get("fields"), list):
+        line["fields"] = _bounded_names((field.get("path") for field in change["fields"] if isinstance(field, dict)),
+                                        SIGNOFF_CHANGE_FIELDS)
+    elif isinstance(change.get("diff"), str):
+        line["changed_lines"] = sum(1 for row in change["diff"].splitlines()
+                                    if row[:1] in "+-" and not row.startswith(("+++", "---")))
+    if change.get("unchanged"):
+        line["unchanged"] = True
+    return {key: item for key, item in line.items() if item not in (None, "", [])}
+
+
+def signoff_preview(value):
+    """A prepared proposal as a count, one line per change, and how to read it whole.
+
+    An input request's preview only repeats the title, explanation and submitted form the read already carries once, so
+    it is left out rather than summarized; nothing is lost with it."""
+    if not isinstance(value, dict):
+        return value
+    changes, effects = value.get("changes"), value.get("effects")
+    if not isinstance(changes, list):
+        return {}
+    result = {"change_count": len(changes),
+              "changes": [signoff_change(change) for change in changes[:SIGNOFF_CHANGES]],
+              "read": SIGNOFF_PREVIEW_MORE}
+    if isinstance(effects, list) and effects:
+        # Effects are one-line consequences the proposer wrote, not history: all of them, bounded with their count.
+        result["effects"] = _bounded_names(effects, SIGNOFF_CHANGES)
+    return result
+
+
+def signoff_form(value):
+    """The submitted form as the owner was asked it: the question text, the choices, and each draft field's label.
+
+    Choice explanations, selection policy and the draft text the agent itself supplied are schema-like detail the
+    full-detail read returns; what the owner returned is in the decision."""
+    if not isinstance(value, dict):
+        return value
+    kept = {key: value[key] for key in ("kind", "title", "explanation", "tab") if value.get(key) not in (None, "")}
+    if isinstance(value.get("choices"), list) and value["choices"]:
+        kept["choices"] = [select(choice, SIGNOFF_CHOICES) if isinstance(choice, dict) else choice for choice in value["choices"]]
+    if isinstance(value.get("questions"), list):
+        kept["questions"] = [{key: item for key, item in
+                              {"id": question.get("id"), "prompt": question.get("prompt"),
+                               "choices": [select(choice, SIGNOFF_CHOICES) if isinstance(choice, dict) else choice
+                                           for choice in question.get("choices") or []]}.items()
+                              if item not in (None, "")}
+                             for question in value["questions"] if isinstance(question, dict)]
+    if isinstance(value.get("draft_fields"), list):
+        kept["draft_fields"] = [select(field, SIGNOFF_CHOICES) if isinstance(field, dict) else field
+                                for field in value["draft_fields"]]
+    kept["read"] = SIGNOFF_FORM_MORE
+    return kept
+
+
+def signoff_detail(value):
+    """A Signoff read: the bindings and the owner's decision whole, the proposal and form bounded, once.
+
+    ``payload_hash`` and the proposal/status revisions stay because ``signoffs_reject``,
+    ``signoffs_input_answer_delegated`` and a platform approval pass them back; ``decision`` stays whole because it is
+    the owner's own answer. What repeats another field (the review project beside its scope, the affected scope, the
+    proposer's two id spellings) and what only the full read needs are left to ``response_detail=full``."""
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    for key in ("updated_sequence", "operation_version", "expected_targets",
+                "proposer_principal_id", "initiated_by_principal_id", "review_project_id"):
+        result.pop(key, None)
+    if result.get("affected_scope") == result.get("review_scope"):
+        result.pop("affected_scope", None)
+    if isinstance(value.get("execution"), dict) and "error" not in value["execution"]:
+        result.pop("execution", None)
+    if isinstance(value.get("attention"), dict):
+        result["attention"] = signoff_attention(value["attention"])
+    if isinstance(value.get("preview"), dict):
+        result["preview"] = signoff_preview(value["preview"])
+    if isinstance(value.get("input"), dict):
+        result["input"] = signoff_form(value["input"])
+    elif "input" in result:
+        # Only an input request carries a submitted form; a prepared proposal has none, and absence says so.
+        result.pop("input")
+    history = value.get("draft_history")
+    if isinstance(history, dict) and isinstance(history.get("items"), list):
+        # The current saved version stays in draft_review; older ones are history: their count and the next cursor.
+        result["draft_history"] = {"count": len(history["items"]),
+            **({"next_before": history["next_before"]} if history.get("next_before") else {}),
+            "read": SIGNOFF_HISTORY_MORE}
+    return result
+
+
 def elide(value, *, preserved_keys=ELIDE_PRESERVED_KEYS):
     """Drop empty/default fields from a compact projection; absence means default."""
     if isinstance(value, dict):
@@ -515,6 +890,76 @@ def sectioned_context(mandatory, requested):
     return result
 
 
+def task_receipt_value(value):
+    """A value this call set, as stored. Prose the caller already has is reported by its size rather than
+    repeated, and lists or maps a receipt cannot carry whole name how to read them in full."""
+    if isinstance(value, str) and len(value) > TASK_RECEIPT_TEXT_LIMIT:
+        return {"characters": len(value), "read": "response_detail=full"}
+    return bounded_preview_value(value)
+
+
+def task_receipt(name, task, arguments):
+    """One Task write's receipt, built from the returned record and the call's own arguments.
+
+    The identity and state a caller carries into its next call stay whole; the fields the call
+    set show the stored value (an asked-for snooze time as it was kept, holders and parent as
+    names beside their ids), and long authored values are bounded with the way to read them.
+    Everything the write did not touch stays out of the receipt and is read through detail="full".
+    """
+    arguments = arguments if isinstance(arguments, dict) else {}
+    changes = arguments.get("changes") if isinstance(arguments.get("changes"), dict) else {}
+    set_fields = set(arguments) if name == "tasks_create" else set(changes)
+    if name == "tasks_assign":
+        set_fields.add("assignee_ids")
+    elif name == "tasks_complete":
+        set_fields.add("status")            # completion defaults to done
+        if "result" in arguments:
+            set_fields.add("status_line")   # the outcome becomes the status line
+    elif name == "tasks_delegate":
+        set_fields.add("worker_ids")        # the worker the hand-off names
+        if "plan" in arguments or "template" in arguments:
+            set_fields.update(("plan", "plan_template"))
+    receipt = select(task, ("id", "revision", "status"))
+    receipt["work_status"] = task.get("work_status") or task.get("status")
+    for field in TASK_RECEIPT_STATE:
+        if task.get(field):
+            receipt[field] = task[field]
+    if task.get("input_requests") and "input_version" in task:
+        receipt["input_version"] = task["input_version"]
+    for argument, field in TASK_WRITE_FIELDS:
+        if argument in set_fields:
+            receipt[field] = task_receipt_value(task.get(field))
+    if isinstance(changes.get("related_task"), dict):
+        # The link is validated as prepared, so its own answer is the effect; the record only pages links.
+        receipt["related_task"] = select(changes["related_task"], ("task_id", "project_id", "linked"))
+    if name == "tasks_create":
+        receipt.update(select(task, ("title", "project_id", "project_name")))
+        receipt["assignees"] = task.get("assignees") or []
+        if task.get("workers"):
+            receipt["workers"] = task["workers"]
+    elif name == "tasks_assign":
+        receipt["assignees"] = task.get("assignees") or []
+    elif name == "tasks_delegate" and task.get("workers"):
+        receipt["workers"] = task["workers"]
+    if any(key in arguments for key in TASK_NOTE_ARGUMENTS):
+        notes = task.get("notes") if isinstance(task.get("notes"), list) else []
+        if notes and isinstance(notes[0], dict):
+            # The newest comment is this write's own entry; the older ones stay in the record.
+            receipt["note"] = select(notes[0], ("id", "created_at"))
+            if "note_count" in task:
+                receipt["note_count"] = task["note_count"]
+    if name == "tasks_complete" and arguments.get("children") == "close":
+        children = [select(child, ("id", "title", "status")) for child in task.get("children") or ()
+                    if isinstance(child, dict)]
+        if children:
+            receipt["children"] = children[:TASK_RECEIPT_CHILD_LIMIT]
+            if len(children) > TASK_RECEIPT_CHILD_LIMIT:
+                receipt["children_more"] = len(children) - TASK_RECEIPT_CHILD_LIMIT
+            if task.get("children_has_more"):
+                receipt["children_has_more"] = True
+    return receipt
+
+
 def description(name):
     if name in TASK_WRITES or name == "tasks_list":
         return instruction_text('mcp-presentation-returns-a-compact-task-index-receipt-tasks')
@@ -535,7 +980,11 @@ def description(name):
     if name in SUMMARY_OPERATIONS:
         return instruction_text('mcp-presentation-compact-index-by-default-response-detail-summary')
     if name == "tasks_get":
-        return instruction_text('mcp-presentation-note-text-is-complete-omitted-per-note')
+        return instruction_text('mcp-presentation-decision-view-of-one-task-identity-revision')
+    if name == "tasks_overview":
+        return instruction_text('mcp-presentation-holder-index-each-holder-s-counts-and-first')
+    if name == "work_review_get":
+        return instruction_text('mcp-presentation-work-review-compact-newest-items-and-counts')
     if name == "operations_describe":
         return instruction_text('mcp-presentation-multiple-names-return-availability-mode-description-name')
     if name in INDEX_READS or name in ELIDE_ONLY_READS:
@@ -645,6 +1094,93 @@ def _activity_summary(data):
     return {**data, "agents": agents}
 
 
+def _session_bound(data):
+    """Each agent's newest ``ACTIVITY_SESSIONS`` sessions, with how many there are, when it has run more.
+
+    The domain lists them newest first and caps them at twenty; a current-work revision, the session id and the work items
+    of the newest ones sit there. Full detail reads every session.
+    """
+    agents = data.get("agents")
+    if not isinstance(agents, list):
+        return data
+    bounded, cut = [], False
+    for agent in agents:
+        sessions = agent.get("sessions") if isinstance(agent, dict) else None
+        if isinstance(sessions, list) and len(sessions) > ACTIVITY_SESSIONS:
+            cut = True
+            agent = {**agent, "session_count": len(sessions), "sessions": sessions[:ACTIVITY_SESSIONS]}
+        bounded.append(agent)
+    if not cut:
+        return {**data, "agents": bounded}
+    return {**data, "agents": bounded,
+            "sessions_bounded": f"at most the {ACTIVITY_SESSIONS} newest sessions of an agent; session_count says how many "
+                                "there are; response_detail=full reads every session"}
+
+
+def _followed_by(value):
+    """The reply and the first record change that followed one item; the rest is read with conversation_history_get(id)."""
+    if not isinstance(value, dict):
+        return value
+    records = value.get("records") if isinstance(value.get("records"), list) else []
+    more = value.get("more_records")
+    view = {"reply": value.get("reply"), "record_count": len(records) + (more if isinstance(more, int) else 0)}
+    if records:
+        view["first_record"] = records[0]
+    return view
+
+
+def _conversation_view(data):
+    """Each item with the hit itself (text or excerpt) and its bounded followed_by; the ids stay as they are."""
+    items = []
+    for item in data["items"]:
+        if isinstance(item, dict) and isinstance(item.get("followed_by"), dict):
+            item = {**item, "followed_by": _followed_by(item["followed_by"])}
+        items.append(item)
+    data["items"] = items
+    if any(isinstance(item, dict) and isinstance(item.get("followed_by"), dict) for item in items):
+        data["followed_by_read"] = ("bounded: the reply and the first record change of each item; "
+                                    "conversation_history_get(id) reads every record change")
+    return data
+
+
+def _fastmail_capability(data):
+    """The account, its advertised actions and capabilities, and each folder and identity by the ids the mail operations take."""
+    folders = data.get("folders")
+    identities = data.get("identities")
+    if not isinstance(folders, list) and not isinstance(identities, list):
+        return data
+    if isinstance(folders, list):
+        data["folders"] = [_fastmail_folder(item) if isinstance(item, dict) else item for item in folders]
+    if isinstance(identities, list):
+        data["identities"] = [select(item, FASTMAIL_IDENTITY_FIELDS) if isinstance(item, dict) else item
+                              for item in identities]
+    data["not_included"] = ["folder rights, parents and ordering", "identity reply-to and bcc"]
+    data["next_read"] = ("fastmail_folders_list or fastmail_identities_list read whole records; "
+                         "response_detail=full reads the whole capability view")
+    return data
+
+
+def _fastmail_folder(folder):
+    view = select(folder, FASTMAIL_FOLDER_FIELDS)
+    for key in FASTMAIL_FOLDER_COUNTS:
+        count = folder.get(key)
+        if isinstance(count, int) and not isinstance(count, bool):
+            view[key] = count
+    return view
+
+
+def _timeline_receipt(data):
+    """A filing's receipt: the ids it wrote or skipped, the item's new revision and what now stands as counts."""
+    held = data.pop("state", None)
+    data.pop("text", None)
+    if isinstance(held, dict):
+        data["standing"] = {"goal": bool(held.get("goal")), "decisions": len(held.get("decisions") or []),
+                            "facts": len(held.get("facts") or []), "progress": bool(held.get("progress")),
+                            "questions": len(held.get("questions") or [])}
+    data["next_read"] = "timeline_get reads what holds now, with the ids timeline_file removes, answers and drops by"
+    return data
+
+
 def _config_summary(config):
     result = select(config, ("schema_version", "agent_id", "profile_revision", "name", "display_name",
         "status", "runtime", "project_id", "project_revision", "configuration_revision",
@@ -681,16 +1217,24 @@ def _config_summary(config):
 def _preserved_keys(name, detail):
     preserved = set(ELIDE_PRESERVED_KEYS)
     if name in {"signoffs_get", "signoffs_list"}:
+        # The owner's answer and the frozen form are authored data: an empty note, an empty choice list and an
+        # unanswered question are part of the answer, not platform defaults.
         preserved.update({"input", "decision"})
+    if name == "signoffs_get":
+        # One canonical owner submission: every answer field is read as it was stored, empty ones included.
+        preserved.add("submission")
     # Task custom fields are authored data, but structured signoff previews use
     # a controlled `fields` list whose unchanged entries are intentionally
     # compacted by preview_change(). Keep those rules operation-specific.
-    if name in {"tasks_get", "tasks_list", "tasks_overview"}:
+    if name in TASK_WRITES or name in {"tasks_get", "tasks_list", "tasks_overview"}:
         preserved.update({"fields", "custom_fields"})
     if name in SIGNOFF_COMPLETION_WRITES:
         preserved.update({"error", "apply_result"})
     if name == "agents_activity_list":
         preserved.update({"items", "item_keys"})
+    if name == "conversation_history_search":
+        # The followed-by is already bounded; its nulls say something (no reply; a Global Task's null project_id).
+        preserved.add("followed_by")
     if detail == "summary" and name == "agents_activity_list":
         preserved.update({"items", "checkpoint_findings", "context", "reference", "scope"})
         preserved.update({"next_cursor", "next_offset", "has_more"})
@@ -715,7 +1259,8 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         return {"message": message_item(item["message"])} if isinstance(item.get("message"), dict) else {}
 
     def inbox_view(item):
-        return {**message_view(item), **({"reminder": reminder_item(item["reminder"])} if isinstance(item.get("reminder"), dict) else {})}
+        return {**message_view(item), **inbox_entries(item),
+                **({"reminder": reminder_item(item["reminder"])} if isinstance(item.get("reminder"), dict) else {})}
 
     def session_views(item):
         if not isinstance(item.get("sessions"), list):
@@ -723,16 +1268,10 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         return {"sessions": [select(row, ACTIVITY_SESSION_FIELDS) if isinstance(row, dict) else row
                              for row in item["sessions"]]}
 
-    def note_views(item):
-        if not isinstance(item.get("notes"), list):
-            return {}
-        return {"notes": [select(row, TASK_NOTE_FIELDS) if isinstance(row, dict) else row
-                          for row in item["notes"]]}
-
     data = dict(original)
     if detail == "summary":
         if name == "agents_activity_list":
-            data = _activity_summary(data)
+            data = _session_bound(_activity_summary(data))
         elif name == "agent_config_get" and isinstance(data.get("effective_config"), dict):
             data["effective_config"] = _config_summary(data["effective_config"])
             data.pop("work_briefing", None)
@@ -740,32 +1279,40 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
     if name in SIGNOFF_COMPLETION_WRITES and isinstance(data.get("signoff"), dict):
         data["signoff"] = _signoff_completion(data["signoff"])
     elif name == "signoffs_list":
-        rows("items", SIGNOFF_INDEX_FIELDS)
+        # The alert as the flags a list decides by, rather than its stored record.
+        rows("items", SIGNOFF_INDEX_FIELDS,
+             lambda item: {"attention": signoff_attention(item["attention"])}
+             if isinstance(item.get("attention"), dict) else {})
     elif name == "signoffs_get" and isinstance(data.get("signoff"), dict):
-        # Decision bindings (payload_hash, revisions) and approval evidence
-        # (input, platform, decision) stay whole; the preview keeps one
-        # encoding per change and marks bounded values explicitly.
-        signoff = dict(data["signoff"])
-        preview = signoff.get("preview")
-        if isinstance(preview, dict) and isinstance(preview.get("changes"), list):
-            signoff["preview"] = {**preview, "changes": [preview_change(item) for item in preview["changes"]]}
-        data["signoff"] = signoff
+        data["signoff"] = signoff_detail(data["signoff"])
     elif name == "inbox_list":
         rows("items", INBOX_EVENT_FIELDS, inbox_view)
     elif name == "agents_messages_list" and isinstance(data.get("items"), list):
         data["items"] = [message_item(item) if isinstance(item, dict) else item for item in data["items"]]
     elif name == "agents_activity_list":
         rows("agents", ACTIVITY_AGENT_FIELDS, session_views)
+        data = _session_bound(data)
+    elif name == "conversation_history_search" and isinstance(data.get("items"), list):
+        data = _conversation_view(data)
+    elif name == "fastmail_capabilities_get":
+        data = _fastmail_capability(data)
+    elif name in {"timeline_file", "timeline_file_answer"} and isinstance(data.get("filed"), dict):
+        data = _timeline_receipt(data)
     elif name in {"agents_message_recipients", "broadcast_recipients"}:
         rows("items", RECIPIENT_FIELDS)
     elif name == "tables_rows_list":
         rows("items", TABLE_ROW_FIELDS)
         rows("rows", TABLE_ROW_FIELDS)
     elif name == "tasks_get" and isinstance(data.get("task"), dict):
-        data["task"] = {**data["task"], **note_views(data["task"])}
+        data["task"] = task_decision(data["task"])
     elif name == "tasks_notes_list":
-        rows("notes", TASK_NOTE_FIELDS)
-        rows("items", TASK_NOTE_FIELDS)
+        for key in ("notes", "items"):
+            if isinstance(data.get(key), list):
+                data[key] = [task_note(note) if isinstance(note, dict) else note for note in data[key]]
+    elif name == "tasks_overview" and data.get("view") == "holders" and isinstance(data.get("holders"), list):
+        data = bounded_holders(data)
+    elif name == "work_review_get":
+        data = bounded_review(data)
     elif name == "operations_describe" and isinstance(data.get("tools"), list):
         # A multi-tool probe answers availability/permission; the exact schema
         # comes from a single-name call or full detail.
@@ -773,12 +1320,9 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
             data["tools"] = [{key: item for key, item in tool.items() if key != "input_schema"}
                              if isinstance(tool, dict) else tool for tool in data["tools"]]
     elif name in TASK_WRITES and isinstance(data.get("task"), dict):
-        task = data["task"]
-        data["task"] = select(task, TASK_FIELDS)
-        data["task"]["note_count"] = task.get("note_count", len(task.get("notes", [])))
+        data["task"] = task_receipt(name, data["task"], arguments)
     elif name == "tasks_list" and isinstance(data.get("tasks"), list):
-        data["tasks"] = [{**select(task, TASK_FIELDS), "note_count": task.get("note_count", len(task.get("notes", [])))}
-                         for task in data["tasks"]]
+        data["tasks"] = [task_index(task) if isinstance(task, dict) else task for task in data["tasks"]]
     elif name == "agents_message_send" and isinstance(data.get("message"), dict):
         data["message"] = select(data["message"], MESSAGE_RECEIPT_FIELDS)
     elif name in {"signoffs_input_create", "brief_submit"} and isinstance(data.get("signoff"), dict):

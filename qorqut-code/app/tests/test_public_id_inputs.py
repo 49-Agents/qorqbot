@@ -18,6 +18,7 @@ from qorqut_operations.application.plans import IDENTITY, UUID
 from qorqut_operations.application.registry import OperationDescriptor, OperationRegistry
 from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal
 from qorqut_operations.records import public_ids
+from qorqut_operations.records.references import Ref, References
 from qorqut_operations.signoffs.prefix import SIGNOFF_ID
 from qorqut_operations.storage.database import Database
 
@@ -70,14 +71,20 @@ class PublicIdInputTests(unittest.TestCase):
         self.operation('focusing', {'focus': {'type': 'object', 'additionalProperties': False, 'required': ['type', 'id'],
             'properties': {'type': {'enum': ['task']}, 'id': {'type': 'string'},
                            'project_id': {'type': ['string', 'null']}}}}, ('focus',))
+        # A reference the operation declares with a fixed kind: its bare ``id`` names a Task and states no ``type``, as
+        # signoffs_input_create's report_task does.
+        self.operation('reporting', {'report': {'type': 'object', 'additionalProperties': False, 'required': ['id'],
+            'properties': {'id': {'type': 'string', 'minLength': 1},
+                           'project_id': {'anyOf': [UUID, {'type': 'null'}]}}}}, ('report',),
+            complete_references=References(Ref(('report',), kind='task')))
 
-    def operation(self, name, properties, required=()):
+    def operation(self, name, properties, required=(), **declared):
         """A read operation that only reports the arguments and the context it was called with."""
         def read(ctx, arguments, options, uow):
             self.calls.append((name, dict(arguments), ctx))
             return {}
         self.registry.register(OperationDescriptor(name, schema(properties, required), effect_kind='read',
-                                                   supports_signoff=False, read=read))
+                                                   supports_signoff=False, read=read, **declared))
 
     def call(self, name, arguments, **options):
         result = self.app.invoke(self.ctx, name, arguments, options or None)
@@ -190,6 +197,18 @@ class PublicIdInputTests(unittest.TestCase):
         # An unknown value and a null keep their exact form.
         self.assertEqual(self.call('focusing', {'focus': {'type': 'task', 'id': 'abcde', 'project_id': None}})['focus'],
                          {'type': 'task', 'id': 'abcde', 'project_id': None})
+
+    def test_a_declared_reference_names_its_task_by_public_id(self):
+        # A Task whose stored key is a UUID is shown under the name the fill drew for it; a report names it in a bare
+        # ``id`` because the operation's own reference declaration already says the id is a Task's.
+        legacy = str(uuid4())
+        self.task(legacy)
+        named, project = self.name('task', legacy), self.name('record', self.project)
+        self.assertEqual(self.call('reporting', {'report': {'id': named, 'project_id': project}})['report'],
+                         {'id': legacy, 'project_id': self.project})
+        # The stored key is taken as it always was, and a name of another kind or of nothing stays exactly as given.
+        for value in (legacy, project, 'zzzzzz'):
+            self.assertEqual(self.call('reporting', {'report': {'id': value}})['report']['id'], value)
 
     def test_the_id_schemas_accept_a_public_id_beside_what_they_accept_today(self):
         checker = jsonschema.FormatChecker()

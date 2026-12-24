@@ -12,6 +12,7 @@ quotes the query.
 from __future__ import annotations
 
 import base64
+from datetime import datetime
 import http.client
 import json
 from urllib.parse import urlencode
@@ -23,6 +24,7 @@ ACTIONS = ("status", "chats", "messages", "changes")
 RESPONSE_LIMIT = 16 << 20
 TIMEOUT = 15.0
 DEFAULT_LIMIT = 50
+BOUNDS = "invalid query or page bounds"
 UNAVAILABLE = "personal WhatsApp reader is unavailable; check the connector service"
 FAILED = "personal WhatsApp read failed; check arguments and connector status"
 INVALID = "invalid connector response"
@@ -33,24 +35,49 @@ def check_arguments(args: dict) -> dict:
 
     The rules are the connector's (``native/api.go``): an action of the four, a page size of 1 to 100 (50 when not given),
     a cursor of 0 or more, bounded text, and for ``messages`` a chat or a query. A ``before`` cursor must be the connector's
-    own page key."""
+    own page key. ``since`` belongs to ``chats`` only: Unix seconds or an ISO-8601 time with a UTC offset, sent as the
+    normalized number of seconds."""
     action = args.get("action")
     if action not in ACTIONS:
         raise DomainError("validation_error", "invalid action")
     chat_id, query = args.get("chat_id", ""), args.get("query", "")
     before, after_chat = args.get("before", ""), args.get("after_chat", "")
     after, limit = args.get("after", 0), args.get("limit") or DEFAULT_LIMIT
+    since = args.get("since")
     texts = (chat_id, query, before, after_chat)
     if (not all(isinstance(value, str) for value in texts) or type(after) is not int or type(limit) is not int
             or not 1 <= limit <= 100 or after < 0 or len(query) > 256 or len(chat_id) > 256 or len(before) > 1024
-            or len(after_chat) > 256):
-        raise DomainError("validation_error", "invalid query or page bounds")
+            or len(after_chat) > 1024):
+        raise DomainError("validation_error", BOUNDS)
     if action == "messages" and not chat_id and not query:
         raise DomainError("validation_error", "messages requires chat_id or query")
     if before and not _page_key(before):
         raise DomainError("validation_error", "invalid before cursor")
-    return {"action": action, "chat_id": chat_id, "query": query, "before": before, "after_chat": after_chat,
-            "after": after, "limit": limit}
+    request = {"action": action, "chat_id": chat_id, "query": query, "before": before, "after_chat": after_chat,
+               "after": after, "limit": limit}
+    if since is not None:
+        if action != "chats":
+            raise DomainError("validation_error", BOUNDS)
+        request["since"] = _since_seconds(since)
+    return request
+
+
+def _since_seconds(value) -> int:
+    """A ``chats`` bound as Unix seconds: an integer of 0 or more, or an ISO-8601 time that carries a UTC offset.
+
+    A naive time, a date alone, a bool, a float or a time before 1970 is refused with the one fixed bounds sentence."""
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str):
+        try:
+            moment = datetime.fromisoformat(value)
+            if moment.tzinfo is not None:
+                seconds = int(moment.timestamp())
+                if seconds >= 0:
+                    return seconds
+        except (ValueError, OSError, OverflowError):
+            pass
+    raise DomainError("validation_error", BOUNDS)
 
 
 def _page_key(cursor: str) -> bool:

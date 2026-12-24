@@ -359,9 +359,11 @@ def read_link(folder, name=None):
     return os.readlink(path, dir_fd=directory)
 
 
-def make_link(target, link, *, target_is_directory=False):
-    """Make ``link`` point at ``target``; an existing link is never replaced."""
-    os.symlink(target, link, target_is_directory=target_is_directory)
+def make_link(target, link, *, target_is_directory=False, folder=None):
+    """Make ``link`` point at ``target``; an existing link is never replaced.
+
+    With ``folder``, an open folder, ``link`` is a name inside it, wherever its path leads by now."""
+    os.symlink(target, link, target_is_directory=target_is_directory, dir_fd=None if folder is None else _descriptor(folder))
 
 
 def replace_link(target, link):

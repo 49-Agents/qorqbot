@@ -178,6 +178,13 @@ class TaskProjectLookupTests(Harness):
         comment = self.call('tasks_comment', {'task_id': task['id'], 'text': 'Drafted.'}, idempotency_key=key)
         self.assertEqual(comment.status, 'ok', comment.to_dict())
         self.assertEqual(self.comments(task['id']), [(self.alpha, 'Drafted.')])
+        thread = self.call('tasks_thread_get', {'task_id': task['id']}).data
+        notes = self.call('tasks_notes_list', {'task_id': task['id']}).data
+        self.assertIn('participants', thread)
+        self.assertNotIn('participants', notes)
+        self.assertEqual(thread['thread_id'], notes['thread_id'])
+        self.assertEqual([note['body'] for note in notes['notes']], ['Drafted.'])
+        self.assertEqual(list(notes['notes']), [note for note in thread['notes'] if note['kind'] == 'comment'])
         self.assertEqual(self.receipts(key), ['project:' + self.alpha])
         updated = self.call('tasks_update', {'task_id': task['id'], 'changes': {'due': '2026-12-01'}},
                             expected_revision=comment.data['task']['revision'])

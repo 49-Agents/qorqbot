@@ -83,7 +83,8 @@ STEP_TEXT = {'type': 'string', 'minLength': 1, 'maxLength': PLAN_TEXT_LIMIT}
 EVIDENCE = {'type': 'object', 'additionalProperties': False,
             'properties': {name: {'type': 'string', 'minLength': 1, 'maxLength': limit} for name, limit in TARGET_LIMITS.items()},
             'description': "What shows the step is finished, when the step has a check that does not name it: signoff_id "
-                           "for a signoff check, task_id for a task check, path for a file check."}
+                           "for a signoff check, task_id for a task check, path for a file check, or document_id for a "
+                           "registered note in the Task's project."}
 DESCRIPTIONS = {
     'tasks_step_done': (
         "Mark one step of a Task's plan as done, with an optional short note of what came of it. Steps are done in "
@@ -91,8 +92,9 @@ DESCRIPTIONS = {
         "is only handed in: the coordinator is told, the step waits for his confirmation, and you go on with your next "
         "Task meanwhile. A step whose check is signoff, task or file is finished only when the owner has responded to "
         "that Signoff (approved or answered it; a rejected or cancelled one never passes), that other Task is done, or "
-        "that file exists in your own agent folder or the Task's project folder and is not empty; name it in evidence "
-        "when the step does not. A step whose check is tool is finished only when its check tool passes it: when it does "
+        "that file exists in your own agent folder or the Task's project folder and is not empty, or that a registered, "
+        "unarchived note belongs to the Task's project; name a file by path or a note by document_id in evidence when "
+        "the step does not. A step whose check is tool is finished only when its check tool passes it: when it does "
         "not, the step stays open and the hint carries the tool's feedback; when the check could not run, the hint says "
         "why. "
         "The answer shows the step in hand (next_step, and its entry in plan_steps) with its context, the sources "
