@@ -128,6 +128,11 @@ class FastmailClient:
             raise DomainError("not_found", "The provider message no longer exists")
         return result
 
+    def envelope(self, identity):
+        """A message without its body and attachments, or None when it is gone."""
+        result = self.call("messages/" + quote(identity, safe=""), params={"body": "false"}, missing=True)
+        return None if result is None else result["message"]
+
     def thread(self, identity, *, position=None, limit=None):
         params = {key: value for key, value in (("position", position), ("limit", limit)) if value is not None}
         return self.call("threads/" + quote(identity, safe=""), params=params or None)

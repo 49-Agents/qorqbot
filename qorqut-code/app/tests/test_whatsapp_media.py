@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationContext, InvocationOptions, Principal, plain
 from qorqut_system import private_files
+from qorqut.extension_contacts import ContactTimes
 
 from whatsapp_runtime import READ  # noqa: E402,F401  (puts the extension's package first on the import path)
 from qorqut_whatsapp import binding, media  # noqa: E402
@@ -490,7 +491,7 @@ class RegistrationTest(Base):
         extension = create()
         registry = builtin_registry(ExtensionSet((extension,)))
         extension.install(NS(paths=NS(instance_root=self.root), registry=registry, programs=ProgramRegistry(),
-                             application=NS(database=None)))
+                             application=NS(database=None), contact_times=ContactTimes(None)))
         descriptor = registry.get(media.OPERATION)
         self.assertEqual((descriptor.effect_kind, descriptor.supports_signoff, set(descriptor.exposure), set(descriptor.scope_kinds)),
                          ("read", False, {"mcp"}, {"global"}))

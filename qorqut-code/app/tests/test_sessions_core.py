@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 
@@ -77,7 +78,8 @@ class SessionMigrationTests(unittest.TestCase):
                                    "VALUES('session','session','Session','/session','{}','now','now')")
                 result = upgrade.apply(connection)
                 added = ['sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables',
-                         'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries']
+                         'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules', 'native_chat_held_inputs', 'inbox_deliveries',
+                         'outcome_reopening']
                 self.assertEqual((result['from'], result['added']), ('schedules', added))
                 connection.execute("INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,"
                                    "toolkits_json,client,model,folder,created_at) "
@@ -92,7 +94,7 @@ class SessionMigrationTests(unittest.TestCase):
                 self.assertEqual(reverted['dropped_rows'], {'sessions': 2, 'session_schedules': 0,
                                                             'delegation_columns': 0, 'delegation_tables': 0,
                                                             'viewbox_tables': 0, 'terminal_control_removal': 0,
-                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0, 'native_chat_held_inputs': 0, 'inbox_deliveries': 0})
+                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0, 'native_chat_held_inputs': 0, 'inbox_deliveries': 0, 'outcome_reopening': 0})
                 self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='manager'").fetchone(), ('Manager',))
                 self.assertEqual(upgrade.apply(connection)['added'], added)
 
@@ -172,8 +174,9 @@ from unittest.mock import patch
 from qorqut_operations.contracts import InvocationContext, InvocationOptions, Principal, new_id, plain
 
 from qorqut.instance_paths import InstancePaths
-from qorqut.sessions import folder as session_folder, store as session_store, types as session_types
-from qorqut.sessions.service import BROWSER_NOTE, CRASH_LINE, Sessions
+from qorqut.managed_runtime import session_models
+from qorqut.sessions import folder as session_folder, grants, store as session_store, types as session_types
+from qorqut.sessions.service import BROWSER_NOTE, CRASH_LINE, NO_TEXT, Sessions
 from qorqut.sessions.view import sessions_view
 
 from test_experience import SUNDAY, ExperienceCase
@@ -189,10 +192,10 @@ class FakeChat:
                           close=lambda agent, mode='graceful': self.closed.append(agent) or True,
                           forget=lambda agent: self.forgotten.append(('managed', agent)))
         self.opener = NS(open=self.open, turn_on=lambda agent: True, turn_off=lambda agent: True, managed=self.managed,
-                         forget=lambda agent: self.forgotten.append(('opener', agent)))
+                         forget=lambda agent: self.forgotten.append(('opener', agent)), busy=lambda agent: agent in self.restarting)
         self.arbiter = NS(submit=self.submit)
         self.locks = NS(forget=lambda agent: self.forgotten.append(('locks', agent)))
-        self.reply = 'It is finished.'
+        self.reply, self.said_at, self.restarting = 'It is finished.', '2026-11-22T03:04:59Z', set()
 
     def open(self, profile, text, key, new_conversation=False, **_):
         self.opened.append({'agent': profile['agent_id'], 'text': text, 'new': new_conversation})
@@ -205,10 +208,14 @@ class FakeChat:
         return NS(state='submitted')
 
     def state(self, owner, agent, limit=10):
-        return {'entries': [{'speaker': 'agent', 'text': self.reply}]}
+        return {'entries': [{'speaker': 'agent', 'text': self.reply, 'timestamp': self.said_at}]}
 
-    def end_turn(self, agent, at='2026-11-22T03:05:00Z'):
-        self.views[agent] = {'open': True, 'phase': 'idle', 'turn_finished_at': at}
+    def end_turn(self, agent, at='2026-11-22T03:05:00Z', **values):
+        self.views[agent] = {'open': True, 'phase': 'idle', 'turn_finished_at': at, **values}
+
+    def close(self, agent, **values):
+        self.hosts.discard(agent)
+        self.views[agent] = {'open': False, 'phase': 'closed', **values}
 
 
 class SessionCase(ExperienceCase):
@@ -297,7 +304,9 @@ class SessionServiceTests(SessionCase):
                     (task_id, title, self.runtime.owner.principal_id))
         long_brief = 'Find book fairs with stands that I can sign up for now. ' * 8
         args = {'title': 'Find book fair dates', 'brief': long_brief, 'task_ids': ['q7m4xk', 'ab12cd'],
-                'toolkits': ['held-kit', 'unheld-kit'], 'effort': 'high'}
+                'toolkits': ['held-kit'], 'effort': 'high'}
+        self.refused('sessions_start', {**args, 'toolkits': ['held-kit', 'unheld-kit']}, ctx=self.manager,
+                     says='unheld-kit (you do not hold it)')
         result = self.call('sessions_start', args, ctx=self.manager)
         self.assertEqual(result.status, 'ok', result.error and plain(result.error))
         self.assertIsNone(result.signoff)
@@ -470,24 +479,100 @@ class SessionServiceTests(SessionCase):
         self.assertEqual((self.chat.opened[-1]['new'], 'One more thing.' in self.chat.opened[-1]['text']), (False, True))
         self.assertEqual(self.row(identity)['state'], 'running')
 
-    def test_model_set_changes_a_running_session_through_the_host_and_stores_it(self):
-        identity = self.start()['id']
-        self.tickle()
+    def host(self, *, confirms=True, closes=True):
+        """A running host that notes what it is asked: ``confirms`` a live change, ``closes`` after the turn."""
         calls = []
 
         def command(name, model=None, effort=None, timeout=None):
             calls.append((name, model, effort))
-            return {'status': 'ok', 'accepted': True}
-        self.chat.managed.handle = lambda agent: NS(client=NS(command=command)) if agent in self.chat.hosts else None
+            return {'status': 'ok', 'accepted': confirms}
+
+        def close(mode='graceful', timeout=None):
+            calls.append(('close', mode))
+            if not closes:
+                raise RuntimeError('no host')
+            return {'status': 'ok', 'state': 'ready'}
+        self.chat.managed.handle = lambda agent: NS(client=NS(command=command, close=close)) if agent in self.chat.hosts else None
+        return calls
+
+    def models(self, *entries):
+        file = session_models.path(self.runtime.paths)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps({'default': 'sonnet', 'models': [
+            {'name': 'sonnet', 'client': 'claude', 'model': 'claude-sonnet-5-5'},
+            {'name': 'haiku', 'client': 'claude', 'model': 'claude-haiku-5-5'}, *entries]}))
+
+    def test_model_set_within_a_provider_is_live_only_when_the_client_confirms(self):
+        identity = self.start()['id']
+        self.tickle()
+        calls = self.host()
         out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'haiku', 'effort': 'low'}, ctx=self.manager)
         self.assertEqual(calls, [('model', 'claude-haiku-5-5', 'low')])
         self.assertTrue(out['applied_live'])
         self.assertEqual((self.row(identity)['model'], self.row(identity)['effort']), ('haiku', 'low'))
+        calls = self.host(confirms=False)
+        out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'sonnet'}, ctx=self.manager)
+        self.assertEqual(calls, [('model', 'claude-sonnet-5-5', None), ('close', 'after_turn')])
+        self.assertEqual((out['applied_live'], out['takes_effect'].startswith('After the current turn')), (False, True))
+
+    def test_a_model_of_another_provider_closes_the_process_and_continues_the_conversation(self):
+        self.models({'name': 'bridge', 'client': 'claude', 'command': sys.executable})
+        identity = self.start()['id']
+        self.tickle()
+        calls = self.host()
+        out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'bridge'}, ctx=self.manager)
+        self.assertEqual(calls, [('close', 'after_turn')])
+        self.assertEqual((out['applied_live'], self.row(identity)['model']), (False, 'bridge'))
+        self.chat.hosts.discard(identity)                                       # the turn ended and the host closed
+        self.chat.views[identity] = {'open': False, 'phase': 'closed'}
+        self.tickle(3)
+        self.assertEqual(self.row(identity)['state'], 'waiting')
+        self.ok('sessions_send', {'session_id': identity, 'text': 'Go on.'}, ctx=self.manager)
+        self.tickle()
+        self.assertFalse(self.chat.opened[-1]['new'])
+        self.assertEqual(self.row(identity)['state'], 'running')
+        self.host(closes=False)
+        self.refused('sessions_model_set', {'session_id': identity, 'model': 'sonnet'}, ctx=self.manager, code='operation_unavailable')
+        self.assertEqual(self.row(identity)['model'], 'bridge')                 # not reached: nothing was changed
+
+    def test_a_model_that_cannot_continue_the_conversation_is_refused(self):
+        self.models({'name': 'elsewhere', 'client': 'claude', 'model': 'x', 'home': '/other/home'},
+                    {'name': 'text', 'client': 'claude', 'model': 'y', 'pictures': False})
+        identity = self.start()['id']
+        self.tickle()
+        self.host()
+        self.refused('sessions_model_set', {'session_id': identity, 'model': 'elsewhere'}, ctx=self.manager, says='another folder')
+        transcript = self.root / 'talk.jsonl'
+        picture = {'type': 'tool_result', 'content': [{'type': 'image', 'source': {'type': 'base64', 'data': 'aGk='}}]}
+        transcript.write_text(json.dumps({'type': 'user', 'message': {'content': [picture]}}, separators=(',', ':')) + '\n')
+        with patch('qorqut.native_chat.store.agent_captures', lambda conn, agent: [{'transcript_path': str(transcript)}]):
+            self.refused('sessions_model_set', {'session_id': identity, 'model': 'text'}, ctx=self.manager, says='holds some')
+            transcript.write_text('{"type":"user","message":{"content":"a text about \\"type\\":\\"image\\""}}\n')
+            self.assertFalse(self.ok('sessions_model_set', {'session_id': identity, 'model': 'text'}, ctx=self.manager)['applied_live'])
+
+    def test_the_types_list_names_the_models_and_what_each_cannot_do(self):
+        self.models({'name': 'text', 'client': 'claude', 'model': 'y', 'pictures': False, 'web_search': False,
+                     'context_tokens': 200000, 'note': 'For long plain work.'})
+        models = {item['name']: item for item in self.ok('sessions_types_list', {}, ctx=self.manager)['models']}
+        self.assertEqual(models['sonnet'], {'name': 'sonnet', 'client': 'claude', 'default': True})
+        self.assertEqual(models['text']['limits'], ['takes no pictures and no PDF pages', 'has no web search',
+                                                    'holds 200,000 tokens', 'For long plain work.'])
+
+    def test_tools_a_workflow_names_and_the_session_lacks_are_found(self):
+        def plugin_of(name):
+            if name not in ('film_make', 'film_check', 'tasks_get'):
+                raise DomainError('not_found', name)
+            return None
+        extensions = NS(extension_of=lambda name: 'film' if name.startswith('film_') else None)
+        text = 'Call mcp__qorqut__film_make, then film_check on some_file_name and tasks_get.'
+        self.assertEqual(grants.missing_tools(NS(required_plugin_for=plugin_of), extensions, text, {'other'}),
+                         {'film': ['film_check', 'film_make']})
+        self.assertEqual(grants.missing_tools(NS(required_plugin_for=plugin_of), extensions, text, {'film'}), {})
 
     def test_model_set_on_a_session_without_a_host_only_stores_and_refuses_unknown_or_other_client(self):
         identity = self.start()['id']                                # queued: no host yet
         out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'haiku'}, ctx=self.manager)
-        self.assertFalse(out['applied_live'])
+        self.assertEqual((out['applied_live'], out['takes_effect']), (False, 'When the session starts.'))
         self.assertEqual(self.row(identity)['model'], 'haiku')
         self.refused('sessions_model_set', {'session_id': identity, 'model': 'no-such-model'}, ctx=self.manager)
         self.refused('sessions_model_set', {'session_id': identity}, ctx=self.manager)
@@ -616,7 +701,8 @@ class SessionServiceTests(SessionCase):
         data = sessions_view(self.runtime, 'all')['sessions']
         self.assertEqual([item['id'] for item in data], [second, first])
         self.assertEqual(sorted(data[0]), sorted(['id', 'title', 'type', 'state', 'manager_id', 'task_ids', 'client', 'model',
-                                                 'created_at', 'started_at', 'ended_at', 'end_reason', 'last_update']))
+                                                 'created_at', 'started_at', 'ended_at', 'end_reason', 'last_update',
+                                                 'reason', 'last_activity_at']))
         self.assertEqual([item['id'] for item in sessions_view(self.runtime, 'active')['sessions']], [second])
         from qorqut.sessions.view import require_not_session
         with self.assertRaises(DomainError) as caught:
@@ -730,35 +816,6 @@ class SessionRepairTests(SessionCase):
     def updates(self, identity):
         with self.runtime.database.read() as uow:
             return session_store.updates_of(uow.connection, identity)
-
-    def test_a_restart_never_crashes_a_running_session(self):
-        identity = self.start()['id']
-        self.tickle()
-        self.chat.hosts.discard(identity)                                    # a restart closes every host on purpose
-        self.chat.views[identity] = {'open': False, 'phase': 'closed'}       # a requested close leaves no closed_reason
-        self.tickle(4)
-        self.assertEqual(self.row(identity)['state'], 'waiting')
-        self.assertNotIn('crashed', [item['kind'] for item in self.updates(identity)])
-
-    def test_the_first_pass_of_a_new_process_resumes_without_telling_anyone(self):
-        running, starting = self.start(title='One')['id'], self.start(title='Two')['id']
-        self.tickle()
-        with self.runtime.database.transaction() as uow:
-            session_store.change(uow.connection, starting, state='starting')
-        for identity in (running, starting):
-            self.chat.hosts.discard(identity)
-            self.chat.views[identity] = {'open': False, 'phase': 'closed', 'closed_reason': 'host_gone'}
-        self.sessions.booted = False
-        self.sessions.paused.clear()
-        self.sessions.step()
-        self.assertEqual((self.row(running)['state'], self.row(starting)['state']), ('waiting', 'queued'))
-        self.assertEqual((self.updates(running), self.updates(starting)), ([], []))
-        self.tickle()
-        self.assertEqual(self.row(starting)['state'], 'running')             # opened again, brief intact
-        self.ok('sessions_send', {'session_id': running, 'text': 'Carry on.'}, ctx=self.manager)
-        self.assertEqual(self.row(running)['state'], 'queued')               # its host is gone: the message reopens it
-        self.tickle()
-        self.assertEqual((self.chat.opened[-1]['new'], 'Carry on.' in self.chat.opened[-1]['text']), (False, True))
 
     def test_a_starting_row_nobody_opens_is_queued_again_and_does_not_use_the_cap(self):
         ids = [self.start(title=f'W{number}')['id'] for number in range(2)]
@@ -884,6 +941,252 @@ class SessionRepairTests(SessionCase):
         (agents / 'general' / 'sessions' / 'stray').symlink_to(self.root)
         with self.assertRaises(DomainError):
             list(recovery._walk(agents))
+
+
+class SessionStateTests(SessionCase):
+    """What the manager is shown and told about a session is true, and the same in both places."""
+
+    ERROR = 'API Error: 400 Only text content is supported by this deployment'
+
+    def setUp(self):
+        super().setUp()
+        self.sessions.booted = True
+
+    def opened(self, **values):
+        identity = self.start(**values)['id']
+        self.tickle()
+        return identity
+
+    def told(self, identity):
+        with self.runtime.database.read() as uow:
+            return [(item['kind'], item['text']) for item in reversed(session_store.updates_of(uow.connection, identity))]
+
+    def kinds(self, identity):
+        return [kind for kind, _ in self.told(identity)]
+
+    def seen(self, identity):
+        return self.ok('sessions_get', {'session_id': identity}, ctx=self.manager)['session']
+
+    def log(self, identity, *events):
+        """The event log the session's process leaves behind: ``(minutes after three, type, fields)``."""
+        from qorqut.managed_runtime import state as host_state
+        folder = host_state.agent_state(self.runtime.paths, identity)
+        folder.mkdir(parents=True, exist_ok=True)
+        for part in (folder.parent, folder):
+            part.chmod(0o700)
+        path = folder / host_state.EVENTS_FILE
+        path.write_text(''.join(json.dumps({'seq': number, 'ts': f'2026-11-22T03:{minute:02d}:00.500Z', 'type': kind, **fields}) + '\n'
+                                for number, (minute, kind, fields) in enumerate(events, 1)))
+        path.chmod(0o600)
+
+    def restart(self, *identities):
+        """The service stops, every process with it, and a new one starts."""
+        for identity in identities:
+            self.chat.close(identity)
+        self.sessions.booted = False
+        self.sessions.paused.clear()
+        self.now += timedelta(seconds=30)
+        self.sessions.step()
+
+    CLOSED = ('host_state', {'state': 'closing', 'reason': 'requested'})
+    STOPPED = ('turn_finished', {'status': 'interrupted'})
+
+    def test_a_turn_cut_by_a_restart_is_told_once_also_when_a_second_restart_follows(self):
+        identity, starting = self.opened(title='One'), self.opened(title='Two')
+        self.log(identity, (1, 'turn_started', {}), (2, *self.CLOSED), (2, *self.STOPPED))
+        with self.runtime.database.transaction() as uow:
+            session_store.change(uow.connection, starting, state='starting')
+        self.now += timedelta(minutes=2)
+        self.restart(identity, starting)
+        self.assertEqual((self.kinds(identity), self.seen(identity)['state']), (['cut'], 'cut'))
+        self.assertEqual((self.told(starting), self.row(starting)['state']), ([], 'queued'))       # opened again, brief intact
+        self.restart(identity)
+        self.tickle(3)
+        self.assertEqual(self.kinds(identity), ['cut'])
+        self.assertEqual([item['agent'] for item in self.chat.opened].count(identity), 1)           # its work is not started again
+        with self.runtime.database.read() as uow:
+            body = uow.connection.execute('SELECT body FROM agent_messages WHERE sender_id=?', (identity,)).fetchone()['body']
+        self.assertTrue(body.startswith(f'Session "One" ({identity}): cut'))
+        self.ok('sessions_send', {'session_id': identity, 'text': 'Carry on.'}, ctx=self.manager)
+        self.tickle()
+        self.assertEqual((self.chat.opened[-1]['new'], 'Carry on.' in self.chat.opened[-1]['text']), (False, True))
+        self.restart(identity)                                               # the new turn is cut too: that is news
+        self.assertEqual(self.kinds(identity), ['cut', 'cut'])
+
+    def test_a_restart_says_nothing_of_a_session_that_ended_its_turn_asked_or_is_done(self):
+        idle, asked, done = (self.opened(title=title) for title in ('Idle', 'Asked', 'Done'))
+        self.chat.end_turn(idle)
+        self.tickle()
+        self.ok('session_report', {'kind': 'question', 'text': 'Which?'}, ctx=self.ctx_of(asked))
+        self.ok('session_report', {'kind': 'done', 'text': 'Written.'}, ctx=self.ctx_of(done))
+        self.log(idle, (1, 'turn_started', {}), (5, 'turn_finished', {'status': 'completed'}), (6, *self.CLOSED))
+        for identity in (asked, done):
+            self.log(identity, (1, 'turn_started', {}), (2, *self.CLOSED), (2, *self.STOPPED))
+        self.now += timedelta(minutes=5)
+        self.restart(idle, asked, done)
+        self.tickle(3)
+        self.assertEqual([self.kinds(identity) for identity in (idle, asked, done)], [['reply'], ['question'], ['done']])
+        self.assertEqual([self.seen(identity)['state'] for identity in (idle, asked, done)], ['turn_ended', 'question', 'done'])
+
+    def test_a_turn_the_program_started_is_shown_as_work_and_its_cut_is_told(self):
+        identity = self.opened()
+        self.chat.end_turn(identity)
+        self.tickle()
+        self.assertEqual(self.seen(identity)['state'], 'turn_ended')
+        self.chat.views[identity].update(activity='Reading a file', last_activity_at='2026-11-22T03:06:30.000Z')
+        seen = self.seen(identity)
+        self.assertEqual((seen['state'], seen['last_activity_at']), ('running', '2026-11-22T03:06:30.000Z'))
+        self.assertEqual(sessions_view(self.runtime, 'active')['sessions'][0]['state'], 'running')
+        self.log(identity, (1, 'turn_started', {}), (5, 'turn_finished', {'status': 'completed'}), (6, 'activity', {}), (7, *self.CLOSED))
+        self.now += timedelta(minutes=8)
+        self.restart(identity)
+        self.assertEqual(self.kinds(identity), ['reply', 'cut'])
+
+    def test_background_work_after_a_turn_is_running_and_a_question_stays_a_question(self):
+        identity, asked = self.opened(title='Builds'), self.opened(title='Asks')
+        self.ok('session_report', {'kind': 'question', 'text': 'Which?'}, ctx=self.ctx_of(asked))
+        for each in (identity, asked):
+            self.chat.end_turn(each, background=1)
+        self.tickle()
+        self.assertEqual([self.seen(each)['state'] for each in (identity, asked)], ['running', 'question'])
+        self.assertEqual(self.kinds(identity), ['reply'])                    # the turn itself has ended
+        self.chat.views[identity]['background'] = 0
+        self.assertEqual(self.seen(identity)['state'], 'turn_ended')
+        self.log(identity, (1, 'turn_started', {}), (2, 'background_tasks', {'count': 1}), (5, 'turn_finished', {'status': 'completed'}),
+                 (7, *self.CLOSED))
+        self.now += timedelta(minutes=8)
+        self.restart(identity)
+        self.restart(identity)
+        self.assertEqual(self.kinds(identity), ['reply', 'cut'])
+
+    def test_a_model_change_that_closes_the_process_after_the_turn_cuts_nothing(self):
+        for told_first in (True, False):
+            identity = self.opened(title=f'Told {told_first}')
+            at = (self.now + timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+            self.chat.said_at, self.now = at, self.now + timedelta(minutes=2)
+            if told_first:
+                self.chat.end_turn(identity, at)
+                self.tickle()
+            minute = int(at[14:16])
+            self.log(identity, (minute, 'background_tasks', {'count': 1}), (minute, 'turn_finished', {'status': 'completed'}),
+                     (minute, 'host_state', {'state': 'closing', 'reason': 'after_turn'}))
+            self.chat.close(identity)
+            self.tickle(3)
+            self.assertEqual((self.kinds(identity), self.seen(identity)['state']), (['reply'], 'turn_ended'))
+            self.assertTrue(self.ok('sessions_send', {'session_id': identity, 'text': 'Go on.'}, ctx=self.manager)['reopened'])
+            self.tickle()
+            self.assertEqual((self.chat.opened[-1]['agent'], self.chat.opened[-1]['new']), (identity, False))
+
+    def test_a_restart_the_program_makes_by_itself_is_no_cut(self):
+        identity = self.opened()
+        self.chat.close(identity)
+        self.chat.restarting.add(identity)
+        self.tickle(4)
+        self.assertEqual((self.told(identity), self.seen(identity)['state']), ([], 'running'))
+        self.chat.restarting.clear()                                         # it never opened again
+        self.tickle(2)
+        self.assertEqual(self.kinds(identity), ['cut'])
+
+    def test_the_updater_closing_the_processes_first_still_gives_the_true_end(self):
+        cut, over = self.opened(title='Cut'), self.opened(title='Over')
+        self.chat.said_at = '2026-11-22T02:10:00Z'                           # said before the turn that is reported
+        self.log(cut, (1, 'turn_started', {}), (2, *self.CLOSED))
+        self.log(over, (1, 'turn_started', {}), (2, 'turn_finished', {'status': 'error', 'error': 'The server is busy'}), (3, *self.CLOSED))
+        for identity in (cut, over):
+            self.chat.close(identity)
+        self.tickle(3)
+        self.assertEqual(self.kinds(cut), ['cut'])
+        self.assertEqual([(kind, 'The server is busy' in text) for kind, text in self.told(over)], [('failed', True)])
+
+    def test_an_update_carries_only_text_of_its_own_turn(self):
+        identity = self.opened()
+        self.chat.said_at = '2026-11-22T02:10:00Z'
+        self.chat.end_turn(identity)
+        self.now += timedelta(minutes=4, seconds=35)
+        self.tickle()
+        self.assertEqual(self.told(identity), [])                            # its text may still be on the way
+        self.assertEqual(self.seen(identity)['state'], 'turn_ended')
+        self.now += timedelta(seconds=30)
+        self.tickle()
+        self.assertEqual(self.told(identity), [('reply', NO_TEXT)])
+
+    def test_a_turn_that_fails_after_an_earlier_report_is_told_as_a_failure(self):
+        def end(**values):
+            self.now += timedelta(minutes=1)
+            self.chat.end_turn(identity, self.sessions.now(), **values)
+            self.now += timedelta(minutes=1)
+        for still_open in (True, False):
+            identity = self.opened(title=f'Open {still_open}')
+            self.ok('session_report', {'kind': 'blocked', 'text': 'No access.'}, ctx=self.ctx_of(identity))
+            end()
+            self.tickle()
+            if not still_open:
+                self.chat.close(identity)
+            self.ok('sessions_send', {'session_id': identity, 'text': 'Try now.'}, ctx=self.manager)
+            self.tickle()
+            self.assertEqual((self.kinds(identity), self.seen(identity)['state']), (['blocked'], 'running'))
+            end(last_turn_status='error', turn_error='The server is busy')
+            self.assertEqual(self.seen(identity)['state'], 'failed')
+            self.tickle(2)
+            self.assertEqual(self.kinds(identity), ['blocked', 'failed'])
+            seen = self.seen(identity)
+            self.assertEqual((seen['state'], 'The server is busy' in seen['reason'], seen['updates'][0]['output']), ('failed', True, None))
+            waited = self.ok('sessions_wait', {'session_id': identity, 'seconds': 1}, ctx=self.manager)['update']
+            self.assertEqual(waited['kind'], 'blocked')
+            self.assertEqual(self.ok('sessions_wait', {'session_id': identity, 'seconds': 1}, ctx=self.manager)['update']['kind'], 'failed')
+
+    def test_a_question_stays_open_while_the_program_wakes_the_session(self):
+        identity = self.opened()
+        self.ok('session_report', {'kind': 'question', 'text': 'Which?'}, ctx=self.ctx_of(identity))
+        for at in ('2026-11-22T03:05:00Z', '2026-11-22T03:09:00Z'):
+            self.chat.end_turn(identity, at)
+            self.tickle()
+        self.assertEqual((self.kinds(identity), self.seen(identity)['state']), (['question'], 'question'))
+
+    def test_a_refused_picture_closes_the_session_to_messages_until_it_has_another_model(self):
+        identity = self.opened()
+        self.chat.end_turn(identity, last_turn_status='error', turn_error=self.ERROR)
+        self.tickle()
+        self.assertEqual((self.kinds(identity), self.seen(identity)['state']), (['cannot_continue'], 'cannot_continue'))
+        self.chat.end_turn(identity, '2026-11-22T03:09:00Z', last_turn_status='error', turn_error=self.ERROR)      # woken by the program
+        self.tickle()
+        self.assertEqual(self.kinds(identity), ['cannot_continue'])
+        self.refused('sessions_send', {'session_id': identity, 'text': 'Go on.'}, ctx=self.manager,
+                     code='invalid_transition', says='refuses a picture')
+        self.assertEqual((self.chat.sent, len(self.chat.opened)), ([], 1))
+        self.chat.close(identity)
+        self.ok('sessions_model_set', {'session_id': identity, 'model': 'haiku'}, ctx=self.manager)
+        self.assertTrue(self.ok('sessions_send', {'session_id': identity, 'text': 'Go on.'}, ctx=self.manager)['reopened'])
+
+    def test_a_full_conversation_is_work_while_it_is_replaced_and_the_end_when_it_cannot_be(self):
+        flows, blocked = set(), set()
+        self.runtime.compaction = NS(enabled=True, under_way=lambda agent: agent in flows, blocked=lambda agent: agent in blocked)
+        self.addCleanup(delattr, self.runtime, 'compaction')
+        identity = self.opened()
+        full = {'last_turn_status': 'error', 'turn_error': 'Prompt is too long', 'turn_error_kind': 'context_full'}
+        self.chat.end_turn(identity, **full)
+        self.tickle()
+        flows.add(identity)
+        self.now += timedelta(minutes=10)
+        self.tickle(3)
+        self.assertEqual((self.told(identity), self.seen(identity)['state']), ([], 'running'))
+        flows.clear()
+        blocked.add(identity)                                                # the fresh conversation was full at once too
+        self.tickle()
+        self.assertEqual((self.kinds(identity), self.seen(identity)['state']), (['cannot_continue'], 'cannot_continue'))
+        self.refused('sessions_send', {'session_id': identity, 'text': 'Go on.'}, ctx=self.manager,
+                     code='invalid_transition', says='too long')
+
+    def test_stopping_a_session_that_has_ended_answers_its_state(self):
+        identity = self.opened()
+        self.ok('session_report', {'kind': 'done', 'text': 'Written.'}, ctx=self.ctx_of(identity))
+        self.refused('sessions_send', {'session_id': identity, 'text': 'One more.'}, ctx=self.manager,
+                     code='invalid_transition', says='reported done')
+        self.chat.end_turn(identity)
+        self.tickle()
+        self.assertEqual(self.ok('sessions_stop', {'session_id': identity}, ctx=self.manager),
+                         {'session_id': identity, 'state': 'done', 'already_ended': True})
+        self.assertEqual(self.row(identity)['end_reason'], 'done')
 
 
 class SessionModelListTests(unittest.TestCase):

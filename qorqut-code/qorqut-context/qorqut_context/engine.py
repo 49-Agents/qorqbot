@@ -629,8 +629,9 @@ class Context:
             record["id"] = object_id
             record = (note_record(record, job["source_bytes"]) if kind == "note"
                       else object_record(kind, record))
+            staged = {item["id"]: item["record"] for item in job["draft"].values() if item["kind"] == "node"}
             personal.validate_change(snapshot, kind, object_id, snapshot.records(kind).get(object_id), record,
-                                     controlled_edit=controlled.binding(job))
+                                     {**snapshot.nodes, **staged}, controlled_edit=controlled.binding(job))
             key = f"{kind}:{object_id}"
             if object_id not in snapshot.records(kind) and key not in job["draft"]:
                 if object_id in snapshot.used_ids or object_id in job["reserved_ids"]:
@@ -665,7 +666,7 @@ class Context:
             snapshot = self.snapshot(job["base_revision"])
             key = f"{kind}:{object_id}"
             personal.validate_change(snapshot, kind, object_id, snapshot.records(kind).get(object_id), None,
-                                     controlled_edit=controlled.binding(job))
+                                     snapshot.nodes, controlled_edit=controlled.binding(job))
             if object_id not in snapshot.records(kind) and key not in job["draft"]:
                 raise ContextError(f"No draft/current {kind} with this ID")
             if object_id not in snapshot.records(kind):
@@ -785,7 +786,6 @@ class Context:
             if (not record_changed and support.get((kind, object_id), []) == draft["support_after"]
                     and not draft["developments"]):
                 continue
-            personal.validate_change(snapshot, kind, object_id, old, record, controlled_edit=controlled_edit)
             operation = "remove" if record is None else ("add" if old is None else "edit")
             details = {k: v for k, v in draft.items() if k != "record"}
             changes.append({**details, "operation": operation})
@@ -808,6 +808,11 @@ class Context:
                         if type(value) in (str, bool) and value_key(value) not in keys:
                             known.append(value)
                             keys.add(value_key(value))
+        # After the whole draft is applied: a relationship may be staged before the node it leads to.
+        for change in changes:
+            kind, object_id = change["kind"], change["id"]
+            personal.validate_change(snapshot, kind, object_id, snapshot.records(kind).get(object_id),
+                                     objects[kind].get(object_id), objects["node"], controlled_edit=controlled_edit)
         for record in objects["node"].values():
             object_record("node", record)
         for edge in objects["edge"].values():

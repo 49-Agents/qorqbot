@@ -64,6 +64,7 @@
 .cbrain-canvas { position: absolute; inset: 0; }
 .cbrain-status { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--fg-2); font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
 .cbrain-status[hidden] { display: none; }
+.cbrain-status.cbrain-note { inset: 10px 0 auto; width: fit-content; max-width: calc(100% - 24px); margin: 0 auto; padding: 5px 10px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: var(--elevated); color: var(--fg); text-align: center; }
 .cbrain .cbrain-fit { position: absolute; right: 12px; bottom: 12px; background: var(--bg); }
 .cbrain .cbrain-fit[hidden] { display: none; }
 .cbrain-tip { position: absolute; z-index: 4; max-width: 280px; padding: 6px 9px; border: 1px solid var(--line-2); border-radius: var(--r-sm);

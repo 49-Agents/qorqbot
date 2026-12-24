@@ -38,12 +38,12 @@ class RolePackageTest(unittest.TestCase):
         self.assertIn(WATCHER_ROLE, SUPPORTED_GLOBAL_ROLES)
         self.assertNotIn(WATCHER_ROLE, REPEATABLE_GLOBAL_ROLES, "one active holder at most")
         manifest = yaml.safe_load((ROLE_SOURCE / MANIFEST).read_text(encoding="utf-8"))
-        self.assertEqual((manifest["schema_version"], manifest["id"], manifest["version"]), (1, WATCHER_ROLE, "1.0.0"))
+        self.assertEqual((manifest["schema_version"], manifest["id"], manifest["version"]), (1, WATCHER_ROLE, "1.1.0"))
         self.assertEqual((manifest["scope_kinds"], manifest["scope_brief"]), (["ecosystem"], "ecosystem-agent"))
         self.assertEqual(manifest["skills"], [])
         self.assertEqual(manifest["default_tool_policy"], {}, "the role package decides no tool by itself")
         package = load_package(ROLE_SOURCE, MANIFEST, "role", builtin_registry())
-        self.assertEqual((package.id, package.version, package.skills), (WATCHER_ROLE, "1.0.0", ()))
+        self.assertEqual((package.id, package.version, package.skills), (WATCHER_ROLE, "1.1.0", ()))
 
     def test_the_brief_is_the_contract_text(self):
         if not CONTRACT.is_file():

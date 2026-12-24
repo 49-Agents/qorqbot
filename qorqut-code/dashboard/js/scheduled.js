@@ -1,5 +1,6 @@
-// The read-only Scheduled tab: everything recurring and future across session schedules, broadcasts, reminders, routines,
-// task snoozes, task due dates and system timers, plus recent firing history. No mutating controls and no links to editors.
+// The read-only Scheduled tab: what will happen next, what repeats, and what already ran, across session schedules, broadcasts,
+// reminders, routines, approved messages with a send time, task snoozes, task due dates and system timers. One line per item, grouped
+// by day; opening a row shows the rest. No mutating controls; a message opens its Signoff, where it is sent now or cancelled.
 const SCHED_ENDPOINT = '/root/scheduled';
 const SCHED_POLL_MS = 30000;
 
@@ -7,15 +8,9 @@ T_VIEW_LABEL.scheduled = 'Scheduled';
 T_VIEW_ICON.scheduled = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
 
 const SCHED_VIEWS = [
-  { id: 'all', label: 'All' },
-  { id: 'due_now', label: 'Due now' },
-  { id: 'upcoming', label: 'Upcoming (7d)' },
-  { id: 'later', label: 'Later' },
-  { id: 'recurring', label: 'Recurring' },
-  { id: 'due_dates', label: 'Due dates' },
-  { id: 'system', label: 'System' },
-  { id: 'ended', label: 'Ended (30d)' },
-  { id: 'history', label: 'History' },
+  { id: 'upcoming', label: 'Upcoming', empty: 'Nothing scheduled.' },
+  { id: 'repeating', label: 'Repeating', empty: 'Nothing repeats.' },
+  { id: 'history', label: 'History', empty: 'Nothing has run yet.' },
 ];
 
 const SCHED_KIND_LABEL = {
@@ -23,25 +18,21 @@ const SCHED_KIND_LABEL = {
   broadcast: 'Broadcast',
   reminder: 'Reminder',
   routine: 'Routine',
+  send: 'Message',
   task_snooze: 'Snoozed task',
-  task_due: 'Due date',
+  task_due: 'Task due date',
   system: 'System',
 };
 
-const SCHED_KIND_PATHS = {
-  session: 'M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z',
-  broadcast: 'm3 11 18-5v12L3 14v-3zM11.6 16.8a3 3 0 1 1-5.8-1.6',
-  reminder: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4',
-  routine: 'M3 12a9 9 0 0 1 15.36-6.36L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.36 6.36L3 16M8 16H3v5',
-  task_snooze: 'M12 7v5l3 2',
-  task_due: 'M16 3v4M8 3v4M3 11h18',
-  system: 'M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2',
+const SCHED_COLLAPSE_LABEL = {
+  browser_cleanup: count => count === 1 ? 'Daily tab cleanup' : `${count} daily tab cleanups`,
+  calendar_alert: (count, only) => count === 1 ? only : `${count} calendar alerts`,
 };
 
-const SCHED_COLLAPSE_LABEL = {
-  browser_cleanup: count => `${count} daily tab cleanup${count === 1 ? '' : 's'}`,
-  calendar_alert: count => `${count} calendar alert${count === 1 ? '' : 's'}`,
-};
+const SCHED_ENDED = ['ended', 'cancelled', 'dismissed', 'retired'];
+// Outcomes that need no word on the row: it ran, or it was dealt with.
+const SCHED_QUIET_OUTCOMES = ['done', 'succeeded', 'filed', 'published', 'sent', 'delivered', 'dismissed', 'snoozed', 'woken', 'ended', 'claimed'];
+const SCHED_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 function scheduledSafeEsc(value) {
   if (typeof esc === 'function') return esc(value);
@@ -50,21 +41,6 @@ function scheduledSafeEsc(value) {
 
 function scheduledOperationalZone(data) {
   return data?.operational_timezone || (typeof SJ_ZONE === 'string' && SJ_ZONE) || 'UTC';
-}
-
-function scheduledKindIcon(kind) {
-  const label = SCHED_KIND_LABEL[kind] || kind || 'Item';
-  let inner;
-  if (kind === 'task_snooze') {
-    inner = `<circle cx="12" cy="12" r="9"/><path d="${SCHED_KIND_PATHS.task_snooze}"/>`;
-  } else if (kind === 'task_due') {
-    inner = `<rect x="3" y="5" width="18" height="16" rx="2"/><path d="${SCHED_KIND_PATHS.task_due}"/>`;
-  } else if (kind === 'system') {
-    inner = `<rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="${SCHED_KIND_PATHS.system}"/>`;
-  } else {
-    inner = `<path d="${SCHED_KIND_PATHS[kind] || SCHED_KIND_PATHS.reminder}"/>`;
-  }
-  return `<span class="sched-kind-icon" title="${scheduledSafeEsc(label)}" aria-label="${scheduledSafeEsc(label)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg></span>`;
 }
 
 function scheduledZoneParts(value, zoneName) {
@@ -117,23 +93,74 @@ function scheduledFormatDateOnly(dateStr) {
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
-function scheduledWhenWords(item) {
-  let text = String(item?.when_words || '').trim();
+// Minutes a zone is ahead of UTC at one instant.
+function scheduledZoneOffset(ms, zoneName) {
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+      timeZone: zoneName, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric',
+    }).formatToParts(new Date(ms)).map(p => [p.type, Number(p.value)]));
+    return Math.round((Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute) - ms) / 60000);
+  } catch (_) {
+    return null;
+  }
+}
+
+function scheduledJoinWords(list) {
+  return list.length < 3 ? list.join(' and ') : `${list.slice(0, -1).join(', ')} and ${list[list.length - 1]}`;
+}
+
+// The repeat in plain words. The server words clock times in the schedule's own zone; every other time in this tab is in the
+// owner's zone, so they are moved to it here.
+function scheduledWhenWords(item, zoneName) {
+  const text = String(item?.when_words || '').trim();
   if (!text) return '';
-  if (/^Cron\s+/i.test(text)) return 'Recurring';
-  if (/^Wakes up at scheduled time$/i.test(text)) return 'Snoozed';
+  if (/^Wakes up at scheduled time$/i.test(text)) return '';
   const dueMatch = /^Due\s+(\d{4}-\d{2}-\d{2})$/.exec(text);
   if (dueMatch) return `Due ${scheduledFormatDateOnly(dueMatch[1])}`;
-  text = text.replace(/(^|[\s,(–-])(\d{1,2}):(\d{2})\b/g, (whole, lead, h, m) => {
-    const formatted = scheduledFormatClock12(h, m);
-    return formatted ? `${lead}${formatted}` : whole;
-  });
-  text = text.replace(/\bat\s+((?:\d{1,2}(?::\d{2})?\s+[AP]M)(?:,\s*\d{1,2}(?::\d{2})?\s+[AP]M)+)$/, (_m, list) => {
-    const items = list.split(/,\s*/);
-    if (items.length === 2) return `at ${items[0]} and ${items[1]}`;
-    return `at ${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
-  });
-  return text;
+
+  let shift = 0;
+  if (item.timezone && zoneName && item.timezone !== zoneName) {
+    const at = Number.isFinite(Date.parse(item.next_at)) ? Date.parse(item.next_at) : Date.now();
+    const from = scheduledZoneOffset(at, item.timezone), to = scheduledZoneOffset(at, zoneName);
+    if (from == null || to == null) return `${text} (${item.timezone})`;
+    shift = to - from;
+  }
+  const move = clock => {
+    const [h, m] = clock.split(':').map(Number);
+    const total = h * 60 + m + shift;
+    return { day: Math.floor(total / 1440), minutes: ((total % 1440) + 1440) % 1440 };
+  };
+  const words = minutes => scheduledFormatClock12(Math.floor(minutes / 60), minutes % 60);
+
+  const stepped = /^Cron (\d+) (\d+)-(\d+)\/(\d+) \* \* \*$/.exec(text);
+  if (stepped) return `Every ${stepped[4]} hours, ${words(move(`${stepped[2]}:${stepped[1]}`).minutes)} to ${words(move(`${stepped[3]}:${stepped[1]}`).minutes)}`;
+  if (/^Cron\s+/i.test(text)) return 'Repeats';
+  const range = /^Daily every hour (\d{1,2}:\d{2})–(\d{1,2}:\d{2})$/.exec(text);
+  if (range) return `Hourly, ${words(move(range[1]).minutes)} to ${words(move(range[2]).minutes)}`;
+  const fixed = /^(.+) at (\d{1,2}:\d{2}(?:, \d{1,2}:\d{2})*)$/.exec(text);
+  if (!fixed) return text;
+  const moved = fixed[2].split(', ').map(move);
+  const times = scheduledJoinWords(moved.map(t => t.minutes).sort((x, y) => x - y).map(words));
+  if (fixed[1] === 'Daily') return `Daily at ${times}`;
+  const days = fixed[1].split(', ').map(day => SCHED_DAYS.indexOf(day));
+  // Times that land on different days have no short wording in the owner's zone.
+  if (days.includes(-1) || moved.some(t => t.day !== moved[0].day)) return `${text} (${item.timezone})`;
+  return `${days.map(day => SCHED_DAYS[(day + moved[0].day + 7) % 7]).join(', ')} at ${times}`;
+}
+
+// The repeat without its clock time, for a row that already shows the time.
+function scheduledCadence(item, zoneName) {
+  if (!scheduledRepeats(item)) return '';
+  const words = scheduledWhenWords(item, zoneName);
+  const [, lead, times] = /^(.+?) at (.+)$/.exec(words) || [];
+  if (!lead || times.startsWith(':')) return words;
+  const count = times.split(/, | and /).length;
+  if (lead === 'Daily') return count > 1 ? `${count} times a day` : 'Daily';
+  return lead.includes(',') ? lead : 'Weekly';
+}
+
+function scheduledRepeats(item) {
+  return ['cron', 'interval'].includes(item?.when_raw?.kind);
 }
 
 function scheduledFormatInstantWords(value, zoneName) {
@@ -144,39 +171,10 @@ function scheduledFormatInstantWords(value, zoneName) {
   return `${parts.monthLabel}, ${parts.exactTime}`;
 }
 
-function scheduledFormatNextRelative(value, zoneName, now = Date.now()) {
-  if (!value) return '';
-  if (/^\d{4}-\d{2}-\d{2}$/.test(String(value))) {
-    const today = scheduledZoneParts(now, zoneName)?.dateKey || new Date(now).toISOString().slice(0, 10);
-    const diffDays = Math.round((Date.parse(`${value}T12:00:00Z`) - Date.parse(`${today}T12:00:00Z`)) / 86400000);
-    if (diffDays === 0) return 'today';
-    if (diffDays === 1) return 'tomorrow';
-    if (diffDays === -1) return 'yesterday';
-    if (diffDays > 1 && diffDays < 7) return `in ${diffDays} d`;
-    if (diffDays < -1) return `${-diffDays} d ago`;
-    return scheduledFormatDateOnly(value);
-  }
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) return '';
-  const diff = ms - now;
-  const parts = scheduledZoneParts(ms, zoneName);
-  const nowParts = scheduledZoneParts(now, zoneName);
-  if (!parts || !nowParts) return '';
-  if (diff <= 0 && diff > -60000) return 'now';
-  if (diff > 0 && diff < 3600000) return `in ${Math.max(1, Math.round(diff / 60000))} min`;
-  if (diff >= 3600000 && diff < 6 * 3600000) return `in ${Math.round(diff / 3600000)} h`;
-  if (diff < 0) {
-    const ago = -diff;
-    if (ago < 3600000) return `${Math.max(1, Math.round(ago / 60000))} min ago`;
-    if (ago < 12 * 3600000) return `${Math.round(ago / 3600000)} h ago`;
-    if (parts.dateKey === nowParts.dateKey) return `today ${parts.exactTime}`;
-    if (parts.dateKey === scheduledAddDays(nowParts.dateKey, -1)) return `yesterday ${parts.exactTime}`;
-    return `${parts.monthLabel}, ${parts.shortTime}`;
-  }
-  if (parts.dateKey === nowParts.dateKey) return `today ${parts.exactTime}`;
-  if (parts.dateKey === scheduledAddDays(nowParts.dateKey, 1)) return `tomorrow ${parts.exactTime}`;
-  if (diff < 7 * 86400000) return `${parts.weekday} ${parts.shortTime}`;
-  return `${parts.monthLabel}, ${parts.shortTime}`;
+// A snoozed task's wake carries only its internal counter.
+function scheduledSummary(summary) {
+  const text = String(summary || '').trim();
+  return /^Generation \d+$/.test(text) ? '' : text;
 }
 
 function scheduledFormatLastWords(item, zoneName, now = Date.now()) {
@@ -205,7 +203,7 @@ function scheduledFormatLastWords(item, zoneName, now = Date.now()) {
 
   let channel = '';
   let detail = '';
-  const rawSummary = String(last.summary || '').trim();
+  const rawSummary = scheduledSummary(last.summary);
   if (rawSummary) {
     const viaMatch = /^via\s+(.+)$/i.exec(rawSummary);
     if (viaMatch) {
@@ -244,262 +242,273 @@ function scheduledAvatarHtml(actor) {
 function scheduledWhoHtml(whoList) {
   const e = scheduledSafeEsc;
   const list = (Array.isArray(whoList) ? whoList : []).filter(w => w && w.name);
-  if (!list.length) return '';
-  const items = list.map((w, i) => `<span class="sched-who-item">${scheduledAvatarHtml(w)}<span>${e(w.name)}${i < list.length - 1 ? ',' : ''}</span></span>`).join('');
-  return `<span class="sched-who">${items}</span>`;
+  if (!list.length) return '<span class="sched-who"></span>';
+  const names = list.map(w => w.name).join(', ');
+  return `<span class="sched-who" title="${e(names)}">${scheduledAvatarHtml(list[0])}<span class="sched-who-name">${e(list[0].name)}</span>${list.length > 1 ? `<span class="sched-who-more">+${list.length - 1}</span>` : ''}</span>`;
 }
 
 function scheduledFilterMatches(item, filters) {
   if (!item || typeof item !== 'object') return false;
-  if (filters.kind && item.kind !== filters.kind) return false;
-  if (filters.agent) {
-    const who = Array.isArray(item.who) ? item.who : [];
-    if (!who.some(w => w && w.id === filters.agent)) return false;
-  }
-  if (filters.project) {
-    if (filters.project === 'global') {
-      if (item.scope !== 'global' && item.project != null) return false;
-    } else if ((item.project?.id || '') !== filters.project) {
-      return false;
-    }
-  }
-  return true;
+  if (!filters?.agent) return true;
+  return (Array.isArray(item.who) ? item.who : []).some(w => w && w.id === filters.agent);
 }
 
-// Collapse browser cleanups into one line ("N daily tab cleanups") and calendar alerts into one line ("N calendar alerts").
-function scheduledGroupDisplayRows(items) {
+function scheduledNextAt(item) {
+  return item.next_at || (Array.isArray(item.next_times) && item.next_times[0]) || null;
+}
+
+function scheduledIsDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(value || ''));
+}
+
+function scheduledDayKey(value, zoneName) {
+  return scheduledIsDate(value) ? value : scheduledZoneParts(value, zoneName)?.dateKey || '';
+}
+
+function scheduledDayLabel(dayKey, todayKey) {
+  if (dayKey === todayKey) return 'Today';
+  if (dayKey === scheduledAddDays(todayKey, 1)) return 'Tomorrow';
+  if (dayKey === scheduledAddDays(todayKey, -1)) return 'Yesterday';
+  const weekday = SCHED_DAYS[new Date(`${dayKey}T12:00:00Z`).getUTCDay()];
+  return `${weekday}, ${scheduledFormatDateOnly(dayKey)}`;
+}
+
+// "Watcher: periodic watch" next to the agent Watcher reads "Periodic watch".
+function scheduledTitle(item) {
+  const name = String(item.name || item.text || item.id || '');
+  const lead = `${item.who?.[0]?.name || ''}: `;
+  if (lead.length < 3 || !name.startsWith(lead) || name.length === lead.length) return name;
+  const rest = name.slice(lead.length);
+  return rest.charAt(0).toUpperCase() + rest.slice(1);
+}
+
+function scheduledLastProblem(item) {
+  const outcome = String(item.last_firing?.outcome || '');
+  if (outcome === 'failed' || outcome === 'claim_failed') return 'last run failed';
+  if (outcome === 'skipped_invalid') return 'last run skipped';
+  return outcome === 'abandoned' ? 'last run abandoned' : '';
+}
+
+// What one opened row says, as label and value pairs. Everything the row itself leaves out is here.
+function scheduledItemDetails(item, zoneName, now) {
+  const words = scheduledWhenWords(item, zoneName);
+  const next = [...new Set([scheduledNextAt(item), ...(item.next_times || [])].filter(Boolean))].slice(0, 3);
+  const raw = words === 'Repeats' ? [item.when_raw?.cron || item.when_raw?.schedule, item.timezone].filter(Boolean).join(' ') : '';
+  const status = SCHED_ENDED.includes(item.status) || item.status === 'paused' || item.kind.startsWith('task_');
+  return [
+    ['Kind', SCHED_KIND_LABEL[item.kind] || item.kind],
+    ['Repeats', scheduledRepeats(item) ? raw || words : ''],
+    ['Next', item.status === 'paused' ? '' : next.map(at => scheduledFormatInstantWords(at, zoneName)).join(' · ')],
+    ['Last run', scheduledFormatLastWords(item, zoneName, now).replace(/^last (?=\S)/, '')],
+    ['Status', status ? [item.status, item.status_reason].filter(Boolean).join(', ') : ''],
+    ['For', (item.who || []).map(w => w?.name).filter(Boolean).join(', ')],
+    ['Project', item.project?.name ? `${item.project.name}${item.project.archived ? ' (archived)' : ''}` : ''],
+    ['Created by', item.created_by && item.created_by !== 'unknown' ? item.created_by : ''],
+    ['Approved by', item.approved_by || ''],
+  ];
+}
+
+function scheduledHistoryDetails(entry, zoneName) {
+  return [
+    ['Kind', SCHED_KIND_LABEL[entry.kind] || entry.kind],
+    ['When', scheduledFormatInstantWords(entry.fired_at, zoneName)],
+    ['Result', [scheduledOutcomeWords(entry.outcome), scheduledSummary(entry.summary)].filter(Boolean).join(', ')],
+    ['Cost', typeof entry.cost_usd === 'number' ? `$${entry.cost_usd.toFixed(4)}` : ''],
+    ['For', (entry.who || []).map(w => w?.name).filter(Boolean).join(', ')],
+    ['Project', entry.project?.name || ''],
+  ];
+}
+
+// "claimed (running)" is the engine's wording for a session it started; the session's own state is the part that says something.
+function scheduledOutcomeWords(outcome) {
+  const text = String(outcome || '').replace(/_/g, ' ');
+  return /^claimed \((.+)\)$/.exec(text)?.[1] || text;
+}
+
+// One row: when, what, one quiet note, who. Opened, it shows its whole title, `text` (the wording behind the title), `lines` and
+// the `details` pairs.
+function scheduledRowHtml({ key, attrs = '', lead = '', title, note = '', problem = '', who, text = '', details = [], lines = [], signoff = '' }) {
+  const e = scheduledSafeEsc;
+  const pairs = details.filter(([, value]) => value).map(([label, value]) => `<dt>${e(label)}</dt><dd>${e(value)}</dd>`).join('');
+  return `<details class="sched-item" data-key="${e(key)}"${attrs}>
+    <summary class="sched-row">
+      <span class="sched-lead">${e(lead)}</span>
+      <span class="sched-title">${e(title)}</span>
+      ${problem ? `<span class="sched-problem">${e(problem)}</span>` : ''}
+      ${note ? `<span class="sched-note">${e(note)}</span>` : ''}
+      ${scheduledWhoHtml(who)}
+    </summary>
+    <div class="sched-detail">
+      ${text ? `<p>${e(text)}</p>` : ''}
+      ${lines.length ? `<ul>${lines.map(line => `<li>${e(line)}</li>`).join('')}</ul>` : ''}
+      ${pairs ? `<dl>${pairs}</dl>` : ''}
+      ${signoff ? `<button type="button" class="quiet" data-sched-signoff="${e(signoff)}">Open the Signoff</button>` : ''}
+    </div>
+  </details>`;
+}
+
+// Browser cleanups and calendar alerts come in numbers: more than one in a section is one row that lists them when opened.
+function scheduledSectionRows(items, renderOne, zoneName, timeOf) {
   const rows = [];
-  const collapsed = { browser_cleanup: [], calendar_alert: [] };
-  for (const item of Array.isArray(items) ? items : []) {
-    const tag = item?.collapse_group;
-    if (tag === 'browser_cleanup' || tag === 'calendar_alert') {
-      collapsed[tag].push(item);
-    } else {
-      rows.push({ collapsed: false, item });
-    }
-  }
-  for (const tag of ['browser_cleanup', 'calendar_alert']) {
-    if (collapsed[tag].length) {
-      rows.push({ collapsed: true, tag, count: collapsed[tag].length, items: collapsed[tag] });
-    }
-  }
-  return rows;
-}
-
-function scheduledRawLabel(item) {
-  const raw = item?.when_raw;
-  if (!raw || typeof raw !== 'object') return '';
-  if (raw.cron) return raw.cron;
-  if (raw.schedule) return raw.schedule;
-  if (raw.kind === 'interval' && raw.every_seconds) return `every ${raw.every_seconds}s`;
-  if (raw.kind === 'due_date' && raw.due) return raw.due;
-  if (raw.at) return raw.at;
-  if (raw.snoozed_until) return raw.snoozed_until;
-  return '';
-}
-
-function scheduledRowTooltip(item, tz) {
-  const bits = [];
-  const raw = scheduledRawLabel(item);
-  if (raw) bits.push(raw);
-  if (item.timezone && item.timezone !== tz) bits.push(`Zone: ${item.timezone}`);
-  const nextVal = item.next_at || (Array.isArray(item.next_times) && item.next_times[0]);
-  if (nextVal) bits.push(`Next: ${scheduledFormatInstantWords(nextVal, tz) || nextVal}`);
-  if (item.created_by) bits.push(`Created by ${item.created_by}`);
-  if (item.approved_by) bits.push(`Approved by ${item.approved_by}`);
-  return bits.join(' · ');
-}
-
-function scheduledRenderItemRow(item, tz, now = Date.now()) {
-  const e = scheduledSafeEsc;
-  const title = item.name || item.text || item.id;
-  const whoHtml = scheduledWhoHtml(item.who);
-  const projectText = item.project?.name ? `${item.project.name}${item.project.archived ? ' (archived)' : ''}` : '';
-  const whenText = scheduledWhenWords(item);
-  const lastText = scheduledFormatLastWords(item, tz, now);
-  const metaParts = [whoHtml, projectText ? `<span>${e(projectText)}</span>` : '', whenText ? `<span>${e(whenText)}</span>` : '', lastText ? `<span>${e(lastText)}</span>` : ''].filter(Boolean);
-  const metaHtml = metaParts.join('<span class="sched-sep" aria-hidden="true">·</span>');
-
-  const nextVal = item.next_at || (Array.isArray(item.next_times) && item.next_times[0]) || null;
-  const nextText = nextVal ? scheduledFormatNextRelative(nextVal, tz, now) : '';
-  const nextTip = nextVal ? scheduledFormatInstantWords(nextVal, tz) : '';
-
-  const cleanStatus = String(item.status || '').replace(/[^a-z0-9_-]/gi, '');
-  const statusClass = `sched-status sched-status-${cleanStatus}`;
-  const statusText = item.status_reason ? `${item.status} (${item.status_reason})` : (item.status || '');
-  const tip = scheduledRowTooltip(item, tz);
-
-  return `<div class="trow agwork-row sched-row" data-kind="${e(item.kind)}" data-id="${e(item.id)}"${tip ? ` title="${e(tip)}"` : ''}>
-    ${scheduledKindIcon(item.kind)}
-    <div class="agwork-main sched-main">
-      <p class="ttl">${e(title)}</p>
-      ${metaHtml ? `<small class="task-snooze-label agwork-line sched-line">${metaHtml}</small>` : ''}
-    </div>
-    ${(nextText || statusText) ? `<span class="agwork-tail sched-tail">
-      ${nextText ? `<span class="sched-next"${nextTip ? ` title="${e(nextTip)}"` : ''}>${e(nextText)}</span>` : ''}
-      ${statusText ? `<span class="${e(statusClass)}" title="${e(statusText)}">${e(statusText)}</span>` : ''}
-    </span>` : ''}
-  </div>`;
-}
-
-function scheduledRenderCollapsedRow(entry, tz, now = Date.now()) {
-  const e = scheduledSafeEsc;
-  const labelFn = SCHED_COLLAPSE_LABEL[entry.tag] || (n => `${n} items`);
-  const items = Array.isArray(entry.items) ? entry.items : [];
-  const titleText = labelFn(entry.count);
-  const nextTimes = items.map(i => i.next_at || (Array.isArray(i.next_times) && i.next_times[0])).filter(Boolean).sort();
-  const nextVal = nextTimes[0] || null;
-  const nextText = nextVal ? scheduledFormatNextRelative(nextVal, tz, now) : '';
-  const nextTip = nextVal ? scheduledFormatInstantWords(nextVal, tz) : '';
-  const kind = items[0]?.kind || 'reminder';
-
-  const seenWho = new Set();
-  const uniqueWho = [];
+  const byTag = new Map();
   for (const item of items) {
-    for (const w of Array.isArray(item.who) ? item.who : []) {
-      if (!w || !w.name) continue;
-      const key = `${w.kind || ''}:${w.id || w.name}`;
-      if (seenWho.has(key)) continue;
-      seenWho.add(key);
-      uniqueWho.push(w);
-    }
+    const tag = SCHED_COLLAPSE_LABEL[item.collapse_group] ? item.collapse_group : '';
+    if (!tag) { rows.push([item]); continue; }
+    if (byTag.has(tag)) { byTag.get(tag).push(item); continue; }
+    const group = [item];
+    byTag.set(tag, group);
+    rows.push(group);
   }
-  const whoHtml = scheduledWhoHtml(uniqueWho);
-  const metaParts = [whoHtml];
-  if (items.length === 1) {
-    const only = items[0];
-    const detail = entry.tag === 'calendar_alert' && only.name && only.name !== titleText ? only.name : '';
-    const whenText = scheduledWhenWords(only);
-    const lastText = scheduledFormatLastWords(only, tz, now);
-    if (detail) metaParts.push(`<span>${e(detail)}</span>`);
-    if (whenText && (!detail || !/^Once$/i.test(whenText))) metaParts.push(`<span>${e(whenText)}</span>`);
-    if (lastText) metaParts.push(`<span>${e(lastText)}</span>`);
-  } else if (items.length > 1) {
-    const whenTexts = [...new Set(items.map(i => scheduledWhenWords(i)).filter(Boolean))];
-    if (whenTexts.length) {
-      const whenSummary = whenTexts.length === 1
-        ? whenTexts[0]
-        : `${whenTexts.slice(0, 2).join(', ')}${whenTexts.length > 2 ? `, +${whenTexts.length - 2} more` : ''}`;
-      metaParts.push(`<span>${e(whenSummary)}</span>`);
-    }
-  }
-  const metaHtml = metaParts.filter(Boolean).join('<span class="sched-sep" aria-hidden="true">·</span>');
-
-  const statuses = [...new Set(items.map(i => i.status).filter(Boolean))];
-  const statusText = statuses.includes('due') ? 'due' : (statuses.length === 1 ? statuses[0] : '');
-  const cleanStatus = String(statusText).replace(/[^a-z0-9_-]/gi, '');
-  const tip = items.length === 1 ? scheduledRowTooltip(items[0], tz) : '';
-
-  return `<div class="trow agwork-row sched-row sched-collapsed" data-collapse-group="${e(entry.tag)}"${tip ? ` title="${e(tip)}"` : ''}>
-    ${scheduledKindIcon(kind)}
-    <div class="agwork-main sched-main">
-      <p class="ttl">${e(titleText)}</p>
-      ${metaHtml ? `<small class="task-snooze-label agwork-line sched-line">${metaHtml}</small>` : ''}
-    </div>
-    ${(nextText || statusText) ? `<span class="agwork-tail sched-tail">
-      ${nextText ? `<span class="sched-next"${nextTip ? ` title="${e(nextTip)}"` : ''}>${e(nextText)}</span>` : ''}
-      ${statusText ? `<span class="sched-status sched-status-${e(cleanStatus)}">${e(statusText)}</span>` : ''}
-    </span>` : ''}
-  </div>`;
+  return rows.map(group => {
+    const [first] = group;
+    const label = SCHED_COLLAPSE_LABEL[first.collapse_group]?.(group.length, scheduledTitle(first));
+    if (group.length === 1) return renderOne(first, label);
+    const who = [...new Map(group.flatMap(i => i.who || []).filter(w => w?.name).map(w => [w.id || w.name, w])).values()];
+    return scheduledRowHtml({
+      key: `group:${first.collapse_group}`, attrs: ` data-collapse-group="${scheduledSafeEsc(first.collapse_group)}"`,
+      lead: timeOf(first), title: label, who,
+      lines: group.map(i => [timeOf(i) || scheduledWhenWords(i, zoneName), (i.who || []).map(w => w?.name).filter(Boolean).join(', '), first.collapse_group === 'calendar_alert' ? i.name : ''].filter(Boolean).join(' · ')),
+    });
+  }).join('');
 }
 
-function scheduledRenderHistoryRow(entry, tz) {
+function scheduledItemRow(item, zoneName, now, { lead = '', full = false, label = '' } = {}) {
   const e = scheduledSafeEsc;
-  const whoHtml = scheduledWhoHtml(entry.who);
-  const projectText = entry.project?.name || '';
-  const whenText = scheduledFormatInstantWords(entry.fired_at, tz);
-  const summaryText = entry.summary ? String(entry.summary).slice(0, 120) : '';
-  const metaParts = [whoHtml, projectText ? `<span>${e(projectText)}</span>` : '', whenText ? `<span>${e(whenText)}</span>` : '', summaryText ? `<span>${e(summaryText)}</span>` : ''].filter(Boolean);
-  const costText = typeof entry.cost_usd === 'number' ? `$${entry.cost_usd.toFixed(4)}` : '';
-  const cleanOutcome = String(entry.outcome || '').replace(/[^a-z0-9_-]/gi, '');
-  return `<div class="trow agwork-row sched-row" data-kind="${e(entry.kind)}" data-history-id="${e(entry.id)}">
-    ${scheduledKindIcon(entry.kind)}
-    <div class="agwork-main sched-main">
-      <p class="ttl">${e(entry.name || entry.id)}</p>
-      ${metaParts.length ? `<small class="task-snooze-label agwork-line sched-line">${metaParts.join('<span class="sched-sep" aria-hidden="true">·</span>')}</small>` : ''}
-    </div>
-    ${(costText || entry.outcome) ? `<span class="agwork-tail sched-tail">
-      ${costText ? `<span class="sched-cost">${e(costText)}</span>` : ''}
-      ${entry.outcome ? `<span class="sched-status sched-status-${e(cleanOutcome)}">${e(entry.outcome)}</span>` : ''}
-    </span>` : ''}
-  </div>`;
+  const title = label || scheduledTitle(item);
+  let cadence = full ? scheduledWhenWords(item, zoneName) : scheduledCadence(item, zoneName);
+  // A repeat with no short wording says when it is next instead.
+  if (full && cadence === 'Repeats' && scheduledNextAt(item)) cadence = `Next ${scheduledFormatInstantWords(scheduledNextAt(item), zoneName)}`;
+  const paused = item.status === 'paused';
+  const reason = String(item.status_reason || '');
+  return scheduledRowHtml({
+    key: `${item.kind}:${item.id}`, attrs: ` data-kind="${e(item.kind)}" data-id="${e(item.id)}"`,
+    lead, title, who: item.who,
+    note: paused ? reason.charAt(0).toUpperCase() + reason.slice(1) || cadence : [item.project?.name, cadence].filter(Boolean).join(' · '),
+    problem: paused ? '' : scheduledLastProblem(item),
+    text: item.text === item.name ? '' : item.text || '', details: scheduledItemDetails(item, zoneName, now),
+    signoff: item.kind === 'send' ? item.id : '',
+  });
 }
 
-function scheduledItemKey(item) {
-  return `${item?.kind || ''}:${item?.id || ''}`;
+function scheduledSectionHtml(id, label, body, plain = false) {
+  const e = scheduledSafeEsc;
+  return `<section class="tsec sched-sec${plain ? ' sched-plain' : ''}" data-section="${e(id)}">
+    ${label ? `<div class="tsh"><h2>${e(label)}</h2></div>` : ''}
+    <div class="tsi sched-list">${body}</div>
+  </section>`;
 }
 
-function scheduledRenderSections(data, { view = 'all', filters = {}, now = Date.now() } = {}) {
+// Every live item once: the server lists one under each group it belongs to.
+function scheduledLiveItems(data, filters) {
+  const groups = data?.groups || {};
+  const seen = new Map();
+  for (const id of ['due_now', 'upcoming', 'later', 'recurring', 'system', 'due_dates']) {
+    for (const item of Array.isArray(groups[id]) ? groups[id] : []) {
+      const key = `${item?.kind}:${item?.id}`;
+      if (!seen.has(key) && scheduledFilterMatches(item, filters) && !SCHED_ENDED.includes(item.status)) seen.set(key, item);
+    }
+  }
+  return [...seen.values()];
+}
+
+function scheduledRenderUpcoming(data, filters, now) {
+  const tz = scheduledOperationalZone(data);
+  const today = scheduledDayKey(now, tz);
+  const items = scheduledLiveItems(data, filters);
+  const dueAt = item => item.when_raw?.due_at || item.last_firing?.at || item.when_raw?.at || '';
+  const due = items.filter(item => item.status === 'due').sort((x, y) => String(dueAt(x)).localeCompare(String(dueAt(y))));
+  // Paused repeats have no next time to list; they are on Repeating.
+  const paused = items.filter(item => item.status === 'paused' && !scheduledRepeats(item));
+  const waiting = items.filter(item => item.status !== 'due' && item.status !== 'paused' && scheduledNextAt(item))
+    .map(item => ({ item, at: scheduledNextAt(item), day: scheduledDayKey(scheduledNextAt(item), tz) }))
+    // A due date has no clock time; it leads its day.
+    .sort((x, y) => x.day.localeCompare(y.day) || scheduledIsDate(y.at) - scheduledIsDate(x.at) || Date.parse(x.at) - Date.parse(y.at));
+  const clock = at => scheduledIsDate(at) ? 'Due' : scheduledZoneParts(at, tz)?.exactTime || '';
+  const date = at => at ? (scheduledDayKey(at, tz) === today ? clock(at) : scheduledFormatDateOnly(scheduledDayKey(at, tz))) : '';
+
+  const blocks = [];
+  const add = (id, label, rows, timeOf, plain) => {
+    if (rows.length) blocks.push(scheduledSectionHtml(id, label, scheduledSectionRows(rows, (item, title) => scheduledItemRow(item, tz, now, { lead: timeOf(item), label: title }), tz, timeOf), plain));
+  };
+  add('due_now', 'Due now', due, item => date(dueAt(item)));
+  const weekEnd = scheduledAddDays(today, 7);
+  const days = new Map();
+  for (const entry of waiting) {
+    const id = entry.day < weekEnd ? entry.day : 'later';
+    if (!days.has(id)) days.set(id, []);
+    days.get(id).push(entry.item);
+  }
+  for (const [id, rows] of days) {
+    if (id === 'later') add(id, 'Later', rows, item => date(scheduledNextAt(item)));
+    else add(id, scheduledDayLabel(id, today), rows, item => clock(scheduledNextAt(item)));
+  }
+  add('paused', 'Paused', paused, () => '', true);
+  return blocks.join('');
+}
+
+function scheduledRenderRepeating(data, filters, now) {
+  const tz = scheduledOperationalZone(data);
+  const items = scheduledLiveItems(data, filters).filter(scheduledRepeats)
+    .sort((x, y) => scheduledTitle(x).localeCompare(scheduledTitle(y), 'en', { sensitivity: 'base' }));
+  const section = (id, label, rows) => rows.length
+    ? scheduledSectionHtml(id, label, scheduledSectionRows(rows, (item, title) => scheduledItemRow(item, tz, now, { full: true, label: title }), tz, () => ''), true) : '';
+  return section('repeating', '', items.filter(item => item.status !== 'paused')) + section('paused', 'Paused', items.filter(item => item.status === 'paused'));
+}
+
+function scheduledRenderHistory(data, filters, now) {
   const e = scheduledSafeEsc;
   const tz = scheduledOperationalZone(data);
-  const groups = data?.groups || {};
-  const sections = SCHED_VIEWS.filter(v => v.id !== 'all' && (view === 'all' || view === v.id));
-  const seenItems = new Set();
-  const blocks = [];
-  for (const sec of sections) {
-    const rawItems = Array.isArray(groups[sec.id]) ? groups[sec.id] : [];
-    const filtered = [];
-    const seenHistory = new Set();
-    for (const item of rawItems) {
-      if (!scheduledFilterMatches(item, filters)) continue;
-      if (sec.id === 'history') {
-        const hk = item.id || '';
-        if (hk && seenHistory.has(hk)) continue;
-        if (hk) seenHistory.add(hk);
-      } else {
-        const key = scheduledItemKey(item);
-        if (seenItems.has(key)) continue;
-        seenItems.add(key);
-      }
-      filtered.push(item);
-    }
-    if (view === 'all' && !filtered.length) continue;
-    let bodyHtml;
-    if (!filtered.length) {
-      bodyHtml = '<div class="sched-empty">Nothing in this view.</div>';
-    } else if (sec.id === 'history') {
-      bodyHtml = filtered.map(entry => scheduledRenderHistoryRow(entry, tz)).join('');
-    } else {
-      bodyHtml = scheduledGroupDisplayRows(filtered)
-        .map(row => row.collapsed ? scheduledRenderCollapsedRow(row, tz, now) : scheduledRenderItemRow(row.item, tz, now))
-        .join('');
-    }
-    blocks.push(`<section class="tsec sched-sec" data-section="${e(sec.id)}">
-      <div class="tsh"><h2>${e(sec.label)}</h2><span class="c">${filtered.length}</span></div>
-      <div class="tsi sched-list">${bodyHtml}</div>
-    </section>`);
+  const today = scheduledDayKey(now, tz);
+  const fired = (data?.groups?.history || []).filter(entry => scheduledFilterMatches(entry, filters));
+  const known = new Set((data?.groups?.history || []).map(entry => entry.schedule_id));
+  // A schedule that ended with nothing in the run log (cancelled before it fired, or older than the log) is listed on the day it ended.
+  const ended = (data?.groups?.ended || []).filter(item => scheduledFilterMatches(item, filters) && item.ended_at && !known.has(item.id))
+    .map(item => ({ ...item, fired_at: item.ended_at, outcome: item.status, summary: item.status_reason }));
+  const days = new Map();
+  const seen = new Set();
+  for (const entry of [...fired, ...ended].sort((x, y) => Date.parse(y.fired_at) - Date.parse(x.fired_at))) {
+    const key = `${entry.kind}:${entry.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const day = scheduledDayKey(entry.fired_at, tz);
+    if (!days.has(day)) days.set(day, []);
+    days.get(day).push(entry);
   }
-  if (!blocks.length) {
-    return '<div class="sched-empty">No scheduled items match the current filters.</div>';
-  }
-  return blocks.join('');
+  const timeOf = entry => scheduledZoneParts(entry.fired_at, tz)?.exactTime || '';
+  const row = (entry, label) => {
+    const outcome = scheduledOutcomeWords(entry.outcome);
+    const failed = /failed/.test(outcome);
+    const quiet = SCHED_QUIET_OUTCOMES.includes(outcome);
+    return scheduledRowHtml({
+      key: `history:${entry.id}`, attrs: ` data-kind="${e(entry.kind)}" data-history-id="${e(entry.id)}"`,
+      lead: timeOf(entry), title: label || scheduledTitle(entry), who: entry.who,
+      note: [entry.project?.name, quiet || failed ? '' : outcome].filter(Boolean).join(' · '), problem: failed ? outcome : '',
+      details: scheduledHistoryDetails(entry, tz),
+    });
+  };
+  return [...days].map(([day, rows]) => scheduledSectionHtml(day, scheduledDayLabel(day, today), scheduledSectionRows(rows, row, tz, timeOf))).join('');
+}
+
+function scheduledRenderSections(data, { view = 'upcoming', filters = {}, now = Date.now() } = {}) {
+  const render = { upcoming: scheduledRenderUpcoming, repeating: scheduledRenderRepeating, history: scheduledRenderHistory }[view];
+  const empty = filters.agent ? 'Nothing here for this agent.' : SCHED_VIEWS.find(v => v.id === view)?.empty;
+  return render(data, filters, now) || `<div class="sched-empty">${scheduledSafeEsc(empty)}</div>`;
 }
 
 function scheduledRenderShell(data, stateObj) {
   const e = scheduledSafeEsc;
-  const tz = scheduledOperationalZone(data);
-  const facets = data?.facets || {};
+  const agents = data?.facets?.agents || [];
   const viewTabs = SCHED_VIEWS.map(v =>
     `<button type="button" class="sched-vbtn" data-sched-view="${e(v.id)}" aria-pressed="${stateObj.view === v.id}">${e(v.label)}</button>`
   ).join('');
   const agentOpts = ['<option value="">All agents</option>',
-    ...(facets.agents || []).map(a => `<option value="${e(a.id)}"${stateObj.filters.agent === a.id ? ' selected' : ''}>${e(a.name)}</option>`)].join('');
-  const kindOpts = ['<option value="">All kinds</option>',
-    ...(facets.kinds || []).map(k => `<option value="${e(k)}"${stateObj.filters.kind === k ? ' selected' : ''}>${e(SCHED_KIND_LABEL[k] || k)}</option>`)].join('');
-  const projectOpts = ['<option value="">All scopes</option>',
-    `<option value="global"${stateObj.filters.project === 'global' ? ' selected' : ''}>Global</option>`,
-    ...(facets.projects || []).map(p => `<option value="${e(p.id)}"${stateObj.filters.project === p.id ? ' selected' : ''}>${e(p.name)}</option>`)].join('');
+    ...agents.map(a => `<option value="${e(a.id)}"${stateObj.filters.agent === a.id ? ' selected' : ''}>${e(a.name)}</option>`)].join('');
   return `<section class="sched" aria-label="Scheduled">
     <header class="sched-head">
       <div class="sched-views" role="group" aria-label="Scheduled views">${viewTabs}</div>
-      <div class="sched-filters">
-        <select class="sched-select" data-sched-filter="agent" aria-label="Filter by agent">${agentOpts}</select>
-        <select class="sched-select" data-sched-filter="kind" aria-label="Filter by kind">${kindOpts}</select>
-        <select class="sched-select" data-sched-filter="project" aria-label="Filter by project">${projectOpts}</select>
-        <span class="sched-tz muted small" title="Operational timezone">${e(tz)}</span>
-      </div>
+      ${agents.length > 1 ? `<select class="sched-select" data-sched-filter="agent" aria-label="Filter by agent">${agentOpts}</select>` : ''}
     </header>
-    <div class="sched-body">${data ? scheduledRenderSections(data, stateObj) : '<div class="sched-empty">Loading scheduled items…</div>'}</div>
+    <div class="sched-body">${data ? scheduledRenderSections(data, stateObj) : '<div class="sched-empty">Loading…</div>'}</div>
   </section>`;
 }
 
@@ -510,8 +519,8 @@ function scheduledMount(p) {
   host.classList.add('sched-host');
   const saved = p.scheduledState || {};
   const s = {
-    view: saved.view || 'all',
-    filters: { agent: saved.filters?.agent || '', kind: saved.filters?.kind || '', project: saved.filters?.project || '' },
+    view: saved.view || 'upcoming',
+    filters: { agent: saved.filters?.agent || '' },
     data: saved.data || null,
     error: null,
     closed: false,
@@ -532,13 +541,21 @@ function scheduledMount(p) {
       host.innerHTML = `<div class="sched-error">${scheduledSafeEsc(s.error)}</div>`;
       return;
     }
+    // The list repaints every half minute; the reader keeps their place and the rows they opened.
+    const shown = `${s.view}:${s.filters.agent}`;
+    const scroll = s.shown === shown ? host.querySelector('.sched-body')?.scrollTop || 0 : 0;
+    const open = s.shown === shown ? [...host.querySelectorAll('.sched-item[open]')].map(row => `${row.closest('.sched-sec').dataset.section} ${row.dataset.key}`) : [];
+    s.shown = shown;
     host.innerHTML = scheduledRenderShell(s.data, s);
+    for (const row of open.length ? host.querySelectorAll('.sched-item') : []) row.open = open.includes(`${row.closest('.sched-sec').dataset.section} ${row.dataset.key}`);
+    host.querySelector('.sched-body').scrollTop = scroll;
     host.querySelectorAll('[data-sched-view]').forEach(btn => {
       btn.onclick = () => {
-        s.view = btn.dataset.schedView || 'all';
+        s.view = btn.dataset.schedView || 'upcoming';
         paint();
       };
     });
+    host.querySelectorAll('[data-sched-signoff]').forEach(btn => { btn.onclick = () => void sgAttentionNavigate(null, btn.dataset.schedSignoff); });
     host.querySelectorAll('[data-sched-filter]').forEach(sel => {
       sel.onchange = () => {
         s.filters[sel.dataset.schedFilter] = sel.value || '';

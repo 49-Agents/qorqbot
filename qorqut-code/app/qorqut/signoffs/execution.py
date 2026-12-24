@@ -3,8 +3,46 @@
 An internal change is ``not_started`` until it settles as applied, conflicted or failed. A stored platform-action
 Signoff (the engine's generic state machine) reports the state its ``execution_json`` records."""
 
+from qorqut.background.unconfirmed_send import sent_nothing
+
 EXECUTION_STATES = ("not_applicable", "not_started", "applied", "conflicted", "failed", "awaiting_approval", "queued",
                     "dispatched", "completed", "canceled", "reconciliation_required")
+
+
+# The one word for an approved action. Its stored ``state`` is ``applied`` as soon as its job is queued, which says nothing
+# yet about what became of it.
+SHOWN = {"queued": "approved", "dispatched": "approved", "failed": "failed", "canceled": "cancelled",
+         "reconciliation_required": "not_confirmed"}
+WORDS = {"applied": "carried out", "conflicted": "outdated, nothing was carried out", "failed": "failed",
+         "cancelled": "cancelled, nothing was carried out",
+         "not_confirmed": "not confirmed, it may or may not have been carried out and is not repeated"}
+
+
+def shown_state(signoff):
+    """The state an agent reads for a Signoff read model: carried out, failed and not confirmed told apart."""
+    state = signoff.get("state")
+    return SHOWN.get(signoff.get("execution_state"), state) if state == "applied" else state
+
+
+def outcome_text(row):
+    """What came of a proposed action, with the reason, or None while nothing did. ``row`` is a decoded Signoff row."""
+    if row["category"] == "input_request" or row["state"] not in ("applied", "conflicted", "failed"):
+        return None
+    words = WORDS.get(shown_state({"state": row["state"], "execution_state": execution_state(row)}))
+    if words is None:
+        return None
+    reason = (row["error_json"] or (row["execution_json"] or {}).get("error") or {}).get("message")
+    return f"{words}: {reason}" if reason and words != WORDS["applied"] else words
+
+
+def job_state(job):
+    """The execution state a job that ended leaves on the Signoff that started it."""
+    if job["state"] == "succeeded":
+        return "completed"
+    if ((job["error_json"] or {}).get("code") == "external_unconfirmed"
+            or (job["result_json"] or {}).get("dispatch_intent") and not sent_nothing(job)):
+        return "reconciliation_required"
+    return "canceled" if job["state"] == "cancelled" else "failed"
 
 
 def _internal_change_execution_state(row):

@@ -1,4 +1,5 @@
 """Table filters and schema edits through the Operations API."""
+from qorqut_operations.contracts import plain
 from test_single_source import Fixture
 
 
@@ -25,6 +26,23 @@ class TableCellTests(Fixture):
         self.assertEqual(self.rows(equals={'j': 1}), cells[1:2])
         self.assertEqual(self.rows(equals={'n': None}), cells[2:3])
         self.assertEqual(self.rows(equals={'j': {'a': 1, 'b': 2}}), cells[3:])
+
+    def test_a_search_that_finds_nothing_names_what_equals_hid_or_how_it_may_be_spelled(self):
+        self.create([{'id': 'name', 'name': 'Name', 'type': 'text'}, {'id': 'city', 'name': 'City', 'type': 'text'}])
+        self.ok(self.write('tables_rows_write', rows=[{'cells': {'city': 'Aalen', 'name': 'Brennik'}}, {'cells': {'city': 'Boden', 'name': 'Ayla\nSorrel'}}]))
+        search = lambda **args: plain(self.ok(self.invoke(self.lead, 'tables_rows_list', {'table_id': self.table_id, **args})))
+        hidden = search(query='brennik', equals={'city': 'Boden'})
+        self.assertEqual(hidden['items'], [])
+        self.assertNotIn('near_spellings', hidden)
+        entry, = hidden['left_out']
+        self.assertEqual((entry['why'], entry['matches'], entry['without'], [place['title'] for place in entry['in']]),
+                         ('equals', 1, ['equals'], ['Brennik']))
+        self.assertEqual([row['id'] for row in search(query='brennik')['items']], [place['id'] for place in entry['in']])
+        alike = search(query='Brenik')
+        self.assertEqual([word['written'] for word in alike['near_spellings']['words']], ['Brennik'])
+        self.assertNotIn('left_out', alike)
+        for args in ({'query': 'sorrel'}, {'query': 'aalen'}, {'equals': {'city': 'Nowhere'}}):
+            self.assertEqual(set(search(**args)), {'items', 'next_cursor', 'table_revision'}, args)
 
     def test_projected_columns_cannot_be_used_as_local_cells(self):
         self.create([{'id': 'label', 'name': 'Label', 'type': 'text', 'record_field': 'title'}], 'crm')

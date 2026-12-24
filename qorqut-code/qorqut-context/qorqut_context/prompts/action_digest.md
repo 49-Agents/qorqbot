@@ -16,8 +16,8 @@ day of routine work usually produces a few updates or none. File only a lasting
 fact that a future reader would need, about:
 
 - people, companies and other organizations: who they are, roles, affiliations,
-  contact points they use, and their relationships to each other and to the
-  owner's projects;
+  contact points they use, and their relationships to each other, to the owner
+  (people the owner knows) and to the owner's projects;
 - projects, products and accounts: what they are, where they live, their
   current state when a line clearly establishes it (launched, registered,
   closed, renamed);

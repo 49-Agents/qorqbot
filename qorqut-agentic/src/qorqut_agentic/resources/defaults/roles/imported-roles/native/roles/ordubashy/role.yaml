@@ -1,6 +1,6 @@
 schema_version: 1
 id: ordubashy
-version: 1.133.0
+version: 1.136.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/ordubashy/BRIEF.md
@@ -149,9 +149,6 @@ default_tool_policy:
   context_queue_get: allow
   context_queue_retry: allow
   jobs_get: allow
-  learnings_extract: signoff
-  learnings_get: allow
-  learnings_list: allow
   notes_create: allow
   notes_delete: allow
   notes_get: allow
@@ -168,8 +165,8 @@ default_tool_policy:
   plugins_publish: signoff
   roles_get: allow
   roles_list: allow
-  skill_rules_list: allow
-  skill_rule_set: signoff
+  preferences_list: allow
+  preference_set: signoff
   roles_publish: signoff
   shared_instructions_update: signoff
   signoffs_get: allow

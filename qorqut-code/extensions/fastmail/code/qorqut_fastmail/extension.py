@@ -20,6 +20,7 @@ routes of an engine run on its own, named by an optional private file (``externa
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -33,6 +34,7 @@ from qorqut.extensions import Assets, CalendarProvider, Extension, OwnerRoute, o
 from . import external, operations, program, setup
 from .calendar import FastmailCalendar
 from .client import FastmailClient
+from .contacts import newest_mail
 from .outcome import email_outcome
 
 ID = "fastmail"
@@ -149,6 +151,7 @@ class Fastmail(Extension):
         self.operations.register(runtime.registry)
         self.program = program.register(runtime.programs, self)
         runtime.application.fastmail = self.operations      # the durable program rechecks authority through this
+        runtime.contact_times.provide(ID, partial(newest_mail, self.client()))
 
     def setup_handler(self):
         return self.handler

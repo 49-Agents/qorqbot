@@ -8,6 +8,7 @@ import math
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, canonical_bytes, new_id, plain
 from qorqut_operations.discussion.follows import ThreadItem, auto_follow
+from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
 from qorqut_operations.application.plans import (PAGE, TEXT, UUID, PlanBuilder, apply_records, page, prepare_job, ref,
                                                  require_revision, rows, schema, utc_clock)
 from qorqut_operations.records.associations import TASK_IDS, link_new_resource
@@ -120,6 +121,11 @@ def cells_checked(cells, columns):
         raise DomainError("validation_error", "A row must be at most 200 KB")
 
 
+def cell_text(cells):
+    """A row's values as words, each value on its own line."""
+    return "\n".join(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False) for value in cells.values() if value is not None)
+
+
 class TableOperations:
     def __init__(self, database, operations_root, project_root, *, clock=utc_clock, job_programs=None):
         self.database, self.clock, self.job_programs = database, clock, job_programs
@@ -149,7 +155,7 @@ class TableOperations:
             "tables_list": ({**PAGE, "query": TEXT, "include_archived": {"type": "boolean"},
                              "topic": LABEL, "table_kind": {"enum": list(crm_model.KINDS)}}, ()),
             "tables_get": ({"table_id": UUID}, ("table_id",)),
-            "tables_rows_list": ({**PAGE, "table_id": UUID, "query": TEXT, "equals": CELLS, "order_by": KEY, "descending": {"type": "boolean"}}, ("table_id",)),
+            "tables_rows_list": ({**PAGE, "table_id": UUID, "query": {**TEXT, "description": HELP}, "equals": CELLS, "order_by": KEY, "descending": {"type": "boolean"}}, ("table_id",)),
             "tables_history": ({**PAGE, "table_id": UUID}, ("table_id",)),
         }
         scoped = dict(scope_kinds=frozenset({"project", "global"}), global_capability="read_global_context", resolve_namespace=table_namespace)
@@ -246,13 +252,14 @@ class TableOperations:
                    else (key, canonical_bytes, canonical_bytes(value)) for key, value in equals.items()]
         query = (args.get("query") or "").casefold()
 
+        def equal(cells):
+            return all(key in cells and (encode(cells[key]) if encode else cells[key]) == expected for key, encode, expected in filters)
+
         def matches(cells):
-            for key, encode, expected in filters:
-                if key not in cells or (encode(cells[key]) if encode else cells[key]) != expected:
-                    return False
             return not query or query in json.dumps(list(cells.values()), ensure_ascii=False).casefold()
 
-        found = [row for row in self.table_rows(ctx, table["id"], uow) if matches(row["cells_json"])]
+        table_rows = self.table_rows(ctx, table["id"], uow)
+        found = [row for row in table_rows if equal(row["cells_json"]) and matches(row["cells_json"])]
         key = lambda row: (row["position"], row["id"])
         if args.get("order_by"):
             column = columns.get(args["order_by"])
@@ -262,7 +269,26 @@ class TableOperations:
                 value = row["cells_json"].get(args["order_by"])
                 return value is not None, value if value is not None else "", row["position"], row["id"]
         selected, cursor = page(found, {**args, "table_revision": table["revision"]}, ctx.project_id, operation, key=key, reverse=args.get("descending", False))
-        return {"items": [self.row_view(row) for row in selected], "next_cursor": cursor, "table_revision": table["revision"]}
+        result = {"items": [self.row_view(row) for row in selected], "next_cursor": cursor, "table_revision": table["revision"]}
+        if query and not args.get("cursor") and not any(stands(args["query"], cell_text(row["cells_json"])) for row in found):
+            left = [row for row in table_rows if matches(row["cells_json"]) and not equal(row["cells_json"])] if filters else []
+            result.update(self.unfound(args["query"], columns, table_rows, found, left))
+        return result
+
+    @staticmethod
+    def unfound(query, columns, table_rows, found, left):
+        """What a row search says when no row it found holds the text at the start of a word: the rows that do and that
+        ``equals`` left out, and when there are none the words of the table spelled alike."""
+        def place(row):
+            texts = (row["cells_json"].get(key) for key in columns)
+            return {"id": row["id"], "title": next((text[:180] for text in texts if isinstance(text, str) and text.strip()), "")}
+
+        holding = [row for row in left if stands(query, cell_text(row["cells_json"]))]
+        shown = holding or ([] if found else left)
+        near = None if holding else near_spellings(query, ((place(row), cell_text(row["cells_json"])) for row in table_rows))
+        return {**({"near_spellings": near} if near else {}),
+                **({"left_out": [{"why": "equals", "matches": len(shown), "without": ["equals"],
+                                  "in": [place(row) for row in shown[:PLACES]]}]} if shown else {})}
 
     def prepare(self, operation, ctx, args, options, uow):
         ctx = table_context(ctx, args, uow)

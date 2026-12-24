@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 import uuid
 
+from qorqut import account_state
 from .contracts import PROVIDER_RUNTIMES, OwnerInputOutcome
 
 SUBMITTED = "submitted"
@@ -123,6 +124,11 @@ class ManagedAdapter:
         refusal = self._refusal(hosts, agent_id, session, status, steer, closing=text.strip() == MANAGED_EXIT)
         if refusal is not None:
             return refusal
+        if text.strip() != MANAGED_EXIT:
+            # A client at its usage limit takes the message and refuses the turn: the input stays waiting until a turn gets through.
+            hosts.feed_account_state(agent_id, hosts.view_of(host, status))
+            if account_state.held(agent_id):
+                return OwnerInputOutcome(DEFERRED, "usage_limit")
         try:
             checkpoint()
         except Exception:  # noqa: BLE001 - nothing was sent

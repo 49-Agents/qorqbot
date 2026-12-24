@@ -342,7 +342,10 @@ queued with the open's own reason. Telegram input is idle-only: a running turn d
 steers a running turn; see `v1.2/NATIVE_CHAT_CHECKPOINT.md`.) Otherwise the input stays queued, with one status notice and a
 status diagnostic. Once a write may have happened, the delivery is `uncertain` and is never replayed. Once input was
 attempted, the row keeps a receipt (`receipt_json`: the client, the transport and the message id; never the text).
-Submission is not acknowledgement; the agent still handles the inbox event once.
+Submission is not acknowledgement; the agent still handles the inbox event once. The other way round, an owner message whose
+inbox event the agent has acknowledged before the input is typed is not typed any more: the input ends as `cancelled`
+(`inbox_acknowledged`), without a notice. Listing the inbox does not count, and a sensitive input or a Signoff reply is always
+typed.
 
 Limits: text over 16 000 characters gets a clear failure and is never truncated. Photos, documents, voice, and other
 media are not downloaded, and the owner gets one reply asking for text or the dashboard upload flow.

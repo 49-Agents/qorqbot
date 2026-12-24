@@ -14,6 +14,7 @@ import re
 
 import yaml
 
+from qorqut.signoffs.execution import shown_state
 from qorqut_operations.contracts import DomainError
 
 
@@ -96,7 +97,7 @@ MESSAGE_RECEIPT_FIELDS = ("id", "event_id", "thread_id", "created_at", "recipien
 # columns; duplicated identity spellings, per-row attribution and echoed parent IDs
 # are read through the full-detail escape hatch or the record's own read tool.
 SIGNOFF_INDEX_FIELDS = ("id", "review_scope", "proposal_revision", "status_revision", "state",
-    "decision_state", "actionable", "execution_state", "category", "input_kind", "operation_name", "title", "report_task",
+    "decision_state", "actionable", "execution_state", "held_until", "category", "input_kind", "operation_name", "title", "report_task",
     "proposer_agent_id", "proposer_display_name", "initiated_by_display_name",
     "attention", "job_id", "outcome", "created_at", "updated_at", "supersedes_id", "superseded_by_id")
 # A Signoff read answers the decision it records: the bindings a later call passes back, the owner's answer whole, and
@@ -173,6 +174,7 @@ TASK_NOTE_PREVIEW = 3
 OWNER_NOTE_KINDS = frozenset({"explicit_owner_statement", "owner_intent"})
 HOLDER_TASK_PREVIEW = 5
 WORK_REVIEW_PREVIEW = 3
+FOLLOWED_OUTCOMES = 3
 
 
 def select(value, keys):
@@ -316,7 +318,8 @@ def task_decision(value, *, include_settled=False):
     if value.get("outcomes_settled"):
         result["outcomes_settled"] = value["outcomes_settled"]
     result.update(_task_notes(value))
-    for key in ("notes_next_cursor", "notes_hidden"):
+    # ``associated`` is there only when the call asked for it.
+    for key in ("notes_next_cursor", "notes_hidden", "associated"):
         if value.get(key) is not None:
             result[key] = value[key]
     return result
@@ -371,8 +374,11 @@ def _bounded_review_section(section):
 
 
 def bounded_review(data):
-    """Every work-review list keeps its newest rows and its counts; full detail returns the read's whole page."""
-    result, omitted = _bounded_review_section(data)
+    """Every work-review list keeps its newest rows and its counts; full detail returns the read's whole page. What was carried
+    out stays whole: the review is read to find one person or send in it."""
+    whole = {key: data[key] for key in ("carried_out",) if key in data}
+    result, omitted = _bounded_review_section({key: value for key, value in data.items() if key not in whole})
+    result = {key: whole.get(key, result.get(key)) for key in data}
     if omitted:
         result["items_bounded"] = {
             "items_per_list": WORK_REVIEW_PREVIEW, "items_omitted": omitted,
@@ -874,6 +880,8 @@ def signoff_preview(value):
     result = {"change_count": len(changes),
               "changes": [signoff_change(change) for change in changes[:SIGNOFF_CHANGES]],
               "read": SIGNOFF_PREVIEW_MORE}
+    if value.get("not_before"):
+        result["not_before"] = value["not_before"]
     if isinstance(effects, list) and effects:
         # Effects are one-line consequences the proposer wrote, not history: all of them, bounded with their count.
         result["effects"] = _bounded_names(effects, SIGNOFF_CHANGES)
@@ -939,7 +947,7 @@ def signoff_detail(value):
     proposer's two id spellings) and what only the full read needs are left to ``response_detail=full``."""
     if not isinstance(value, dict):
         return value
-    result = dict(value)
+    result = {**value, "state": shown_state(value)}
     for key in ("updated_sequence", "operation_version", "expected_targets",
                 "proposer_principal_id", "initiated_by_principal_id", "review_project_id"):
         result.pop(key, None)
@@ -977,9 +985,10 @@ def signoff_full(value):
     """
     if not isinstance(value, dict):
         return value
+    value = {**value, "state": shown_state(value)}
     preview = value.get("preview")
     if not isinstance(preview, dict):
-        return dict(value)
+        return value
     form = value.get("input")
     removed = []
     updated = dict(preview)
@@ -991,7 +1000,7 @@ def signoff_full(value):
         updated.pop("explanation")
         removed.append("explanation")
     if not removed:
-        return dict(value)
+        return value
     updated["same_as_signoff"] = removed
     return {**value, "preview": updated}
 
@@ -1184,6 +1193,7 @@ def _signoff_completion(signoff):
     """
     result = select(signoff, ("id", "proposal_revision", "status_revision",
         "state", "decision_state", "execution_state"))
+    result["state"] = shown_state(signoff)
     for key in ("error", "apply_result"):
         if signoff.get(key) is not None:
             result[key] = signoff[key]
@@ -1296,14 +1306,14 @@ def _session_bound(data):
 
 
 def _followed_by(value):
-    """The reply and the first record change that followed one item; the rest is read with conversation_history_get(id)."""
-    if not isinstance(value, dict):
-        return value
-    records = value.get("records") if isinstance(value.get("records"), list) else []
-    more = value.get("more_records")
-    view = {"reply": value.get("reply"), "record_count": len(records) + (more if isinstance(more, int) else 0)}
+    """What was matched after one item: the reply, the first record change and the first outcomes, with how many there were;
+    the rest is read with conversation_history_get(id). What was not matched is left out, never shown as none."""
+    view = {name: value[name] for name in ("reply", "note") if value.get(name)}
+    records, outcomes = value.get("records") or [], value.get("outcomes") or []
     if records:
-        view["first_record"] = records[0]
+        view.update(record_count=len(records) + value.get("more_records", 0), first_record=records[0])
+    if outcomes:
+        view.update(outcome_count=len(outcomes) + value.get("more_outcomes", 0), outcomes=outcomes[:FOLLOWED_OUTCOMES])
     return view
 
 
@@ -1316,8 +1326,9 @@ def _conversation_view(data):
         items.append(item)
     data["items"] = items
     if any(isinstance(item, dict) and isinstance(item.get("followed_by"), dict) for item in items):
-        data["followed_by_read"] = ("bounded: the reply and the first record change of each item; "
-                                    "conversation_history_get(id) reads every record change")
+        data["followed_by_read"] = (f"bounded: the reply, the first record change and the first {FOLLOWED_OUTCOMES} outcomes of each "
+                                    "item; conversation_history_get(id) reads more. What is absent was not matched, which does not "
+                                    "show that it did not happen")
     return data
 
 
@@ -1479,10 +1490,16 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
     elif name in SIGNOFF_COMPLETION_WRITES and isinstance(data.get("signoff"), dict):
         data["signoff"] = _signoff_completion(data["signoff"])
     elif name == "signoffs_list":
+        # Counted by the state each card is shown with: an approved message that has not gone out is not carried out.
+        if "execution_counts" in data:
+            data["counts"] = dict.fromkeys(data["counts"], 0)
+            for found in data.pop("execution_counts"):
+                state = shown_state(found)
+                data["counts"][state] = data["counts"].get(state, 0) + found["n"]
         # The alert as the flags a list decides by, rather than its stored record.
         rows("items", SIGNOFF_INDEX_FIELDS,
-             lambda item: {"attention": signoff_attention(item["attention"])}
-             if isinstance(item.get("attention"), dict) else {})
+             lambda item: {"state": shown_state(item), **({"attention": signoff_attention(item["attention"])}
+                                                         if isinstance(item.get("attention"), dict) else {})})
     elif name == "signoffs_get" and isinstance(data.get("signoff"), dict):
         data["signoff"] = signoff_detail(data["signoff"])
         submission = data.get("submission")

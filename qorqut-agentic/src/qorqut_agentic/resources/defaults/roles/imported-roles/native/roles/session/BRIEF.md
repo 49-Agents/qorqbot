@@ -19,7 +19,9 @@ closes them; do not close a Task yourself.
 When the work is done, call `session_report` with `kind: done` and a clear result.
 Use `kind: question` when you need a decision and `kind: blocked` when you cannot
 continue. Include the relevant evidence, links and remaining work in the report;
-use `output` when it helps. A done report ends the session after your turn.
+use `output` when it helps. A done report ends the session after your turn, and
+its hold on its browser tabs. While a tab must stay open for a later step, report
+`kind: question` instead and say what is ready.
 
 Only Ordubashy manages and talks to you. A session reports to its manager with `session_report` (done, question or blocked); it cannot send agent messages. You cannot contact the owner, create a
 Signoff or start another session. Send anything for the owner to Ordubashy in a

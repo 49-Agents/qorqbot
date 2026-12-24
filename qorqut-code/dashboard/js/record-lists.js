@@ -80,8 +80,11 @@ function recordListsRow(record, group, depth) {
   const head = row.querySelector?.('.record-child-head');
   if (!head) return row;
   const fields = record.fields && typeof record.fields === 'object' && !Array.isArray(record.fields) ? record.fields : {};
-  const text = Object.entries(fields).filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value))
-    .map(([name, value]) => `${name}: ${String(value)}`).join(' · ');
+  // Each value goes by its record type's own field label; the id stands in while the type is not known.
+  const declared = taskRecordType(record)?.fields || [];
+  const label = name => declared.find(field => field.id === name)?.label || name;
+  const text = Object.entries(fields).filter(([, value]) => ['string', 'number', 'boolean'].includes(typeof value) && !taskContextRef(value))
+    .map(([name, value]) => `${label(name)}: ${String(value)}`).join(' · ');
   if (text) {
     const values = document.createElement('span');
     values.className = 'record-lists-fields muted';
@@ -90,7 +93,21 @@ function recordListsRow(record, group, depth) {
   }
   const file = fields.file;
   if (typeof file === 'string' && file.trim()) head.append(recordListsFileButton(file));
+  for (const [name, value] of Object.entries(fields)) if (taskContextRef(value)) head.append(recordListsContextButton(value, label(name)));
   return row;
+}
+
+// A field that names a Context object opens it in the Context view, not the record.
+function recordListsContextButton(ref, label) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'quiet record-lists-context';
+  button.textContent = 'Open in Context';
+  button.title = label;
+  button.setAttribute('aria-label', `Open in Context: ${label}`);
+  button.onclick = event => { event.stopPropagation(); routeTo(globalContextObjectRoute(ref)); };
+  button.onkeydown = event => event.stopPropagation();
+  return button;
 }
 
 // A record's ``file`` field is a path the owner's existing file reader opens in a Focus expansion.
@@ -244,6 +261,8 @@ function recordListsMount(p) {
   }
   p.workspaceDispose = () => recordListsDispose(p);
   recordListsLoad(p, s);
+  // The type list read when the page opened may have changed, and the rows take their field labels from it.
+  taskRecordTypesLoad().then(changed => { if (changed) recordListsPaint(p, s); });
 }
 
 async function recordListsLoad(p, s) {
@@ -364,7 +383,7 @@ function recordListsPaint(p, s) {
   // A failed reread keeps the rows that are shown, with the error line above them.
   if (s.error) return;
   // An unchanged list is never repainted, so an open button and the scroll position survive the poll.
-  const signature = JSON.stringify(groups);
+  const signature = JSON.stringify([groups, taskRecordTypes]);
   if (signature === s.signature) return;
   s.signature = signature;
   const scroll = n.panel.scrollTop;

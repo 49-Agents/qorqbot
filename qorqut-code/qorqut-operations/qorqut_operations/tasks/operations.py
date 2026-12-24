@@ -28,10 +28,11 @@ from qorqut_operations.discussion.threads import (AUDIENCE, BODY, FOR_OWNER, REL
                                                   read_messages, relay_refusal)
 from qorqut_operations.global_agents import global_agent_ids, is_global_agent
 from qorqut_operations.items import ItemResolver
+from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
 from qorqut_operations.relationships import create_edge, related_rows
 from qorqut_operations.records.references import Ref, References
 from qorqut_operations.records.references import _bound
-from qorqut_operations.records.locate import named_record_scope
+from qorqut_operations.records.locate import ScopeReach, named_record_scope
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.tags.catalog import LABELS_SCHEMA, distinct_labels, label_key, plan_item_tags
 from qorqut_operations.tasks import customers, events, lifecycle, links, progress
@@ -90,6 +91,18 @@ TASK_FIELDS = {
 CONFIG_RECORD_TYPES = (" Its record_types lists the record types extensions add, each with its base type and its extra fields. "
                        "Give one as record_type in tasks_create or tasks_update.")
 FOLLOW = schema({"task_id": IDENTITY, "following": {"type": "boolean"}}, ("task_id", "following"))
+
+# A typed attribute of a stored Task in SQL, and the lines a search reads besides its title, id and comments, each after a space.
+ATTRIBUTE = """COALESCE(json_extract(fields_json, '$."$task".{}'), '{}')"""
+LINES = {name: "' ' || " + ATTRIBUTE.format(name, "") for name in ("overview", "status_line", "next_step")}
+TASK_LINES = " || ".join(LINES.values())
+# The arguments that lift a filter a search ran under without being asked to narrow. Any other filter is one the caller
+# gave, lifted by calling again without it.
+LIFTED = {"archived": {"include_archived": True}, "snoozed": {"snooze_filter": "all"}, "not snoozed": {"snooze_filter": "all"},
+          "closed": {"include_closed": True}, "paused": {"include_paused": True}}
+# What a search that found nothing names at most: places with a match it left out, and a title's length.
+LEFT_OUT = 5
+TITLE_LENGTH = 180
 
 
 class TaskOperations:
@@ -168,7 +181,10 @@ class TaskOperations:
                            "email_conversation_id": IDENTITY,
                            "statuses": {"type": "array", "items": {"enum": list(STATES)}}, "tags": LABELS_SCHEMA,
                            "include_closed": {"type": "boolean"}, "include_paused": {"type": "boolean"}, "blocked": {"type": "boolean"},
-                           "due_before": DATE, "search": {"type": "string", "maxLength": 500},
+                           "due_before": DATE,
+                           "search": {"type": "string", "maxLength": 500, "description": "One text, found anywhere in the title, id, overview, "
+                                      "status line, next step or a comment. scope=global holds only the Global project's own Tasks, not "
+                                      "every project's. " + HELP},
                            "parent_id": {"anyOf": [IDENTITY, {"type": "null"}], "description": instruction_text('operations-children-of-this-parent-or-null-for-top')},
                            "snooze_filter": {"enum": ["active", "snoozed", "all"], "default": "active",
                                              "description": instruction_text('operations-defaults-to-not-currently-snoozed-snoozed-tasks-are')}},
@@ -233,7 +249,9 @@ class TaskOperations:
                 name, schema({**SCOPE, **properties, "rationale": TEXT}, required), **options,
                 normalize_arguments=normalize_arguments if name in {"tasks_create", "tasks_update"} else None,
                 prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
-                apply=self.apply, validate_targets=self.validate_prepared))
+                # A parent, a blocking Task and an assignee are checked again as they are now, whatever else changed on them.
+                apply=self.apply, validate_targets=self.validate_prepared,
+                rederived_basis=frozenset({"tasks", "principals", "agent_profiles", "installation"})))
         descriptors.append(OperationDescriptor(
             TASK_FOLLOW, schema({**SCOPE, **FOLLOW.get("properties", {})}, ("task_id", "following")),
             **{**common, "locate_scope": self.lookup,
@@ -457,7 +475,7 @@ class TaskOperations:
                     raise
                 found[name] = {"unavailable": error.code}
                 continue
-            found[name] = {"items": page_["items"], "next_cursor": page_["next_cursor"]}
+            found[name] = page_
             if page_["next_cursor"]:
                 follow_up = {"task_id": task["id"], "record_type": record_type, **scope}
                 found[name]["more"] = ("tasks_associated_records(" + ", ".join(f'{key}="{value}"' for key, value in follow_up.items())
@@ -490,58 +508,9 @@ class TaskOperations:
                               and not directed(ctx, row["id"], uow)]}
 
     def list_tasks(self, ctx, arguments, uow, configuration, now):
-        clauses, parameters = [], []
-        snooze_filter = arguments.get("snooze_filter", "active")
-        if snooze_filter != "all":
-            active = "(snoozed_until IS NULL OR snoozed_until<=?)"
-            clauses.append(active if snooze_filter == "active" else "NOT " + active)
-            parameters.append(now)
-        if "assignee_id" in arguments:
-            assignee = arguments["assignee_id"]
-            clauses.append(("" if assignee else "NOT ") + "EXISTS (SELECT 1 FROM relationships r WHERE r.project_id IS tasks.project_id "
-                           "AND r.from_type='task' AND r.from_id=tasks.id AND r.role='assigned_to'" + (" AND r.to_id=?" if assignee else "") + ")")
-            if assignee:
-                parameters.append(assignee)
-        if "parent_id" in arguments:
-            clauses.append("parent_id IS ?")
-            parameters.append(arguments["parent_id"])
-        if not arguments.get("include_archived"):
-            clauses.append("archived=0")
-        states = [name for name in STATES if (not arguments.get("statuses") or name in arguments["statuses"])
-                  and (arguments.get("include_closed", True) or name not in CLOSED_STATES)
-                  and (arguments.get("include_paused", True) or name not in PAUSED_STATES)]
-        if arguments.get("due_before"):
-            clauses.append("due IS NOT NULL AND due<=?")
-            parameters.append(arguments["due_before"])
-        attribute = """COALESCE(json_extract(fields_json, '$."$task".{}'), '{}')"""
-        if "task_type" in arguments:
-            clauses.append(attribute.format("task_type", "task") + "=?")
-            parameters.append(arguments["task_type"])
-        if "record_type" in arguments:
-            # Not checked against the active types, so records of a type whose extension is gone are still found.
-            clauses.append("""json_extract(fields_json, '$."$task".record_type')=?""")
-            parameters.append(arguments["record_type"])
-        if "email_conversation_id" in arguments:
-            clauses.append("""json_extract(fields_json, '$."$task".email_conversation_id') IS ?""")
-            parameters.append(arguments["email_conversation_id"])
-        for label in distinct_labels(arguments.get("tags") or ()):
-            clauses.append("EXISTS (SELECT 1 FROM item_tags i JOIN tags t ON t.id=i.tag_id WHERE i.project_id IS tasks.project_id "
-                           "AND i.item_type='task' AND i.item_id=tasks.id AND t.label_key=?)")
-            parameters.append(label_key(label))
-        if arguments.get("search"):
-            # Title, id, overview, status line, next step and comments, case-insensitively.
-            text = " || ' ' || ".join(["title", "id", *(attribute.format(name, "") for name in ("overview", "status_line", "next_step"))])
-            clauses.append(f"(instr(qorqut_casefold({text}), ?) > 0 OR EXISTS (SELECT 1 FROM thread_messages m "
-                           "WHERE m.project_id IS tasks.project_id AND m.item_type='task' AND m.item_id=tasks.id AND m.kind='comment' "
-                           "AND instr(qorqut_casefold(m.body), ?) > 0))")
-            parameters += [arguments["search"].casefold()] * 2
-        if "blocked" in arguments:
-            # A blocker counts while it exists and is not closed (its stored status, as ``unresolved_blockers`` reads it).
-            clauses.append(("" if arguments["blocked"] else "NOT ") + "EXISTS (SELECT 1 FROM relationships r JOIN tasks b "
-                           "ON b.project_id IS r.project_id AND b.id=r.to_id WHERE r.project_id IS tasks.project_id "
-                           "AND r.from_type='task' AND r.from_id=tasks.id AND r.to_type='task' AND r.role='blocked_by' "
-                           "AND b.status NOT IN ('done','cancelled'))")
-        where = " AND ".join(clauses)
+        filters = self.filters(arguments, now)
+        where, parameters = " AND ".join(sql for _, sql, _ in filters), [value for *_, values in filters for value in values]
+        states = [name for name in STATES if not self.state_filters(arguments, name)]
         if states == list(STATES):
             # No status filter: the Signoff projection cannot change which Tasks match, so SQL reads only the page.
             selected, cursor = newest_page(uow, "tasks", ctx.project_id, arguments, "tasks_list", where=where, parameters=parameters)
@@ -550,7 +519,149 @@ class TaskOperations:
             # Status is a projection of explicit pending Signoffs; filter before paging, in one batch.
             tasks = [task for task in self.project_input(ctx, tasks, uow) if task['status'] in states]
             selected, cursor = page(tasks, arguments, ctx.project_id, "tasks_list")
-        return {"tasks": self.details(ctx, selected, uow, now), "next_cursor": cursor}
+        result = {"tasks": self.details(ctx, selected, uow, now), "next_cursor": cursor}
+        if arguments.get("search") and not arguments.get("cursor") and not self.holds(ctx, arguments["search"], selected, uow):
+            result.update(self.unfound(ctx, arguments, filters, selected, uow))
+        return result
+
+    @staticmethod
+    def filters(arguments, now):
+        """The call's filters as ``(name, sql, values)``, save those on the status (see ``state_filters``)."""
+        filters = []
+        snooze_filter = arguments.get("snooze_filter", "active")
+        if snooze_filter != "all":
+            active = "(snoozed_until IS NULL OR snoozed_until<=?)"
+            filters.append(("snoozed", active, [now]) if snooze_filter == "active" else ("not snoozed", "NOT " + active, [now]))
+        if "assignee_id" in arguments:
+            assignee = arguments["assignee_id"]
+            filters.append(("assignee_id", ("" if assignee else "NOT ") + "EXISTS (SELECT 1 FROM relationships r WHERE r.project_id IS tasks.project_id "
+                            "AND r.from_type='task' AND r.from_id=tasks.id AND r.role='assigned_to'" + (" AND r.to_id=?" if assignee else "") + ")",
+                            [assignee] if assignee else []))
+        if "parent_id" in arguments:
+            filters.append(("parent_id", "parent_id IS ?", [arguments["parent_id"]]))
+        if not arguments.get("include_archived"):
+            filters.append(("archived", "archived=0", []))
+        if arguments.get("due_before"):
+            filters.append(("due_before", "due IS NOT NULL AND due<=?", [arguments["due_before"]]))
+        if "task_type" in arguments:
+            filters.append(("task_type", ATTRIBUTE.format("task_type", "task") + "=?", [arguments["task_type"]]))
+        if "record_type" in arguments:
+            # Not checked against the active types, so records of a type whose extension is gone are still found.
+            filters.append(("record_type", """json_extract(fields_json, '$."$task".record_type')=?""", [arguments["record_type"]]))
+        if "email_conversation_id" in arguments:
+            filters.append(("email_conversation_id", """json_extract(fields_json, '$."$task".email_conversation_id') IS ?""",
+                            [arguments["email_conversation_id"]]))
+        for label in distinct_labels(arguments.get("tags") or ()):
+            filters.append(("tags", "EXISTS (SELECT 1 FROM item_tags i JOIN tags t ON t.id=i.tag_id WHERE i.project_id IS tasks.project_id "
+                            "AND i.item_type='task' AND i.item_id=tasks.id AND t.label_key=?)", [label_key(label)]))
+        if arguments.get("search"):
+            # Title, id, overview, status line, next step and comments, case-insensitively.
+            filters.append(("search", f"(instr(qorqut_casefold(title || ' ' || id || {TASK_LINES}), ?) > 0 OR EXISTS (SELECT 1 FROM thread_messages m "
+                            "WHERE m.project_id IS tasks.project_id AND m.item_type='task' AND m.item_id=tasks.id AND m.kind='comment' "
+                            "AND instr(qorqut_casefold(m.body), ?) > 0))", [arguments["search"].casefold()] * 2))
+        if "blocked" in arguments:
+            # A blocker counts while it exists and is not closed (its stored status, as ``unresolved_blockers`` reads it).
+            filters.append(("blocked", ("" if arguments["blocked"] else "NOT ") + "EXISTS (SELECT 1 FROM relationships r JOIN tasks b "
+                            "ON b.project_id IS r.project_id AND b.id=r.to_id WHERE r.project_id IS tasks.project_id "
+                            "AND r.from_type='task' AND r.from_id=tasks.id AND r.to_type='task' AND r.role='blocked_by' "
+                            "AND b.status NOT IN ('done','cancelled'))", []))
+        return filters
+
+    @staticmethod
+    def state_filters(arguments, status):
+        """The names of the call's filters that leave a Task with this status out."""
+        return [name for name, hides in (("statuses", arguments.get("statuses") and status not in arguments["statuses"]),
+                                         ("closed", not arguments.get("include_closed", True) and status in CLOSED_STATES),
+                                         ("paused", not arguments.get("include_paused", True) and status in PAUSED_STATES)) if hides]
+
+    def holds(self, ctx, search, tasks, uow):
+        """Whether a listed Task holds the searched text at the start of a word: "art" is only inside "part"."""
+        return any(stands(search, " ".join([task["title"], task["id"], *(attributes(task)[name] or "" for name in LINES)]))
+                   for task in tasks) or bool(tasks) and any(stands(search, row["body"]) for row in self.comments_with(
+                       search, ctx.project_id, uow, [task["id"] for task in tasks]))
+
+    def unfound(self, ctx, arguments, filters, listed, uow):
+        """What a search says when no listed Task holds its text at the start of a word: ``left_out``, the Tasks that do and
+        that its scope or filters kept out, and when there are none ``near_spellings``, the words spelled alike.
+
+        Both look in every scope where the caller may list Tasks, and nowhere else. When nothing is listed and no Task holds
+        the text, those with it inside another word are left out, as the search itself would have listed them."""
+        search, needle = arguments["search"], arguments["search"].casefold()
+        reach = ScopeReach(self.application, ctx, uow, "tasks_list", lambda ctx, uow: task_context(ctx, {"scope": "global"}, uow))
+        # The selected scope first. An owner session stays in its project.
+        others = [] if ctx.owner_session_project_id is not None else [scope for scope in (None, *reach.names) if reach.can_read(scope)]
+        scopes = {scope: reach.names.get(scope, "this project") if scope else "Global" for scope in dict.fromkeys([ctx.project_id, *others])}
+        given = [entry for entry in filters if entry[0] != "search"]
+        tasks = [dict(row) for scope in scopes for row in uow.connection.execute(
+            f"SELECT id,title,project_id,status,{TASK_LINES} AS lines"
+            + "".join(f",({sql}) AS passes_{n}" for n, (_, sql, _) in enumerate(given))
+            + " FROM tasks WHERE project_id IS ? ORDER BY created_at DESC,id DESC", [*(value for *_, values in given for value in values), scope])]
+        said = {}
+        for scope in scopes:
+            for row in self.comments_with(search, scope, uow):
+                said[scope, row["item_id"]] = said.get((scope, row["item_id"])) or stands(search, row["body"])
+        holding, inside = [], []
+        for task in tasks:
+            text, comment = f"{task['title']} {task['id']}{task['lines']}", said.get((task["project_id"], task["id"]))
+            if comment or stands(search, text):
+                holding.append(task)
+            elif comment is not None or needle in text.casefold():
+                inside.append(task)
+        result = {}
+        if holding or inside and not listed:
+            result["left_out"] = self.left_out(ctx, arguments, given, holding or inside, scopes, uow)
+        near = near_spellings(search, ((self.place(task, scopes), task["title"] + task["lines"]) for task in tasks)) if not holding else None
+        if near:
+            # Comments are too many to compare, but one word of a longer search that a comment holds as written is not misspelled.
+            written = {asked for asked in {word["asked"] for word in near["words"]} - {search} if any(
+                stands(asked, row["body"]) for scope in scopes for row in self.comments_with(asked, scope, uow))}
+            words = [word for word in near["words"] if word["asked"] not in written]
+            result.update({"near_spellings": {**near, "words": words}} if words else {})
+        return result
+
+    @staticmethod
+    def comments_with(text, scope, uow, task_ids=()):
+        """The comments on one scope's Tasks, or on these Tasks of it, that hold the text anywhere."""
+        return uow.connection.execute(
+            "SELECT item_id,body FROM thread_messages WHERE project_id IS ? AND item_type='task' AND kind='comment' "
+            + (f"AND item_id IN ({','.join('?' * len(task_ids))}) " if task_ids else "") + "AND instr(qorqut_casefold(body), ?) > 0",
+            (scope, *task_ids, text.casefold()))
+
+    @staticmethod
+    def place(task, scopes):
+        title = task["title"] if len(task["title"]) <= TITLE_LENGTH else task["title"][:TITLE_LENGTH - 1] + "…"
+        return {"id": task["id"], "title": title, "project_id": task["project_id"], "project_name": scopes[task["project_id"]]}
+
+    def left_out(self, ctx, arguments, filters, tasks, scopes, uow):
+        """These Tasks by what kept them out of the list, with the arguments that show them.
+
+        First the selected scope, one entry per combination of filters that hid a Task, then each other scope, most titles
+        with the text first. ``with`` holds the arguments to give and ``without`` the ones to drop, together: a Task two
+        filters hid is shown by the one call. ``in`` names the first few, those with the text in their title first."""
+        groups = {}
+        for task in self.project_input(ctx, tasks, uow):
+            scope = task["project_id"]
+            hidden = dict.fromkeys([name for n, (name, *_) in enumerate(filters) if not task[f"passes_{n}"]]
+                                   + self.state_filters(arguments, task["status"]))
+            group = groups.setdefault((scope, tuple(hidden) if scope == ctx.project_id else None), {"hidden": {}, "titled": [], "other": []})
+            group["hidden"].update(hidden)
+            group["titled" if stands(arguments["search"], task["title"]) else "other"].append(self.place(task, scopes))
+        ordered = sorted(groups.items(), key=lambda entry: (entry[0][0] != ctx.project_id, -len(entry[1]["titled"]), -len(entry[1]["other"])))
+        entries = []
+        for (scope, _), group in ordered[:LEFT_OUT]:
+            here, hidden, found = scope == ctx.project_id, group["hidden"], group["titled"] + group["other"]
+            shown = {} if here else {"scope": "global"} if scope is None else {
+                "project_id": scope, **({"scope": "project"} if arguments.get("scope") == "global" else {})}
+            for name in hidden:
+                shown.update(LIFTED.get(name, {}))
+            dropped = [name for name in hidden if name not in LIFTED]
+            why = f"in {'project ' if scope else ''}{scopes[scope]}" if not here else ", ".join(hidden) or "further down this list"
+            entries.append({"why": why, "matches": len(found), **({"with": shown} if shown else {}),
+                            **({"without": dropped} if dropped else {}), "in": [{"id": task["id"], "title": task["title"]} for task in found[:PLACES]]})
+        if ordered[LEFT_OUT:]:
+            rest = ordered[LEFT_OUT:]
+            entries.append({"why": f"in {len(rest)} more places", "matches": sum(len(group["titled"] + group["other"]) for _, group in rest)})
+        return entries
 
     # -- writes ----------------------------------------------------------------------------------------------------
 
@@ -877,6 +988,34 @@ class TaskOperations:
         """The host lifecycle's one call: wake every passed snooze generation once, routed through this service's ``Routing`` port."""
         reconcile_outcomes(uow, self.ports.routing, now=now, limit=limit)
         return reconcile_snoozes(uow, self.ports.routing, now=now, limit=limit)
+
+    # -- measured values -------------------------------------------------------------------------------------------
+
+    def set_record_fields(self, uow, project_id, task_id, values, *, extension) -> bool:
+        """Set custom fields that ``extension``'s own record type declares, on one record of that type, in the caller's
+        write unit; True when something changed.
+
+        For a value the extension measures itself: the row is judged and written as by any Task write (the record types
+        in force, ``validate_task``, ``revision``, ``updated_at``), but it is not work, so nothing announces it: no event,
+        thread entry, wake-up or end of a snooze. ``not_found``: no such record in that scope. ``forbidden``: the record
+        or a field is not of a record type this extension declares."""
+        tasks = uow.repository("tasks", project_id=project_id)
+        task = tasks.get(task_id)
+        if task is None:
+            raise DomainError("not_found", "Task does not exist in this scope")
+        types = self.record_types.active(uow)
+        found = types.get(attributes(task)["record_type"])
+        if found is None or found.extension_id != extension or not set(values) <= set(found.fields):
+            raise DomainError("forbidden", "An extension sets only the fields its own record type declares, on its own records")
+        merged = {**task["fields_json"], **values}
+        if merged == task["fields_json"]:
+            return False
+        config = uow.repository("project_configs", project_id=project_id).get("tasks")
+        fields = stored_fields(plain(config["config_json"]) if config else DEFAULT_CONFIG)
+        validate_task({**task, "fields_json": merged}, fields, task, types=types)
+        tasks.update(task_id, {"fields_json": merged, "updated_at": timestamp(self.clock)},
+                     expected_revision=task["revision"])
+        return True
 
     # -- follows ---------------------------------------------------------------------------------------------------
 

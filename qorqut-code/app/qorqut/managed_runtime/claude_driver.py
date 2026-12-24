@@ -34,6 +34,9 @@ What the protocol was observed to do (Claude Code 2.1.269 and 2.1.327, see docs/
   ``cache_creation_input_tokens``, ``cache_read_input_tokens``, ``output_tokens``); the three input numbers together are the whole
   context that request sent. A subagent's records have a ``parent_tool_use_id`` and count its own context, not the session's.
   ``result`` carries ``modelUsage`` ``{<model>: {..., "contextWindow"}}``, the model's limit (Claude Code 2.1.328, captured).
+* ``system`` / ``background_tasks_changed`` carries the whole list of background commands and helpers each time it changes, an
+  empty one when the last has ended. The CLI then usually starts a turn by itself; ``init`` opens it like any other turn and is
+  sent at no other time (Claude Code 2.1.354, captured).
 
 Threads: a reader (stdout), a stderr drain, a writer (stdin), a waiter (process exit) and an event dispatcher. The reader
 never calls user code, so a slow ``on_event`` cannot fill the CLI's output pipe; the writer is the only thread that can block
@@ -606,11 +609,14 @@ class ClaudeSession:
         self._dropped = []
         self._pending_requests = {}
         self._interrupt_ids = {}
+        self._settings_answers = {}   # request id of a settings change -> None, then whether the CLI took it
+        self._settings_answered = threading.Condition(self._lock)
         self._interrupt_requested = False
         self._still_queued = None
         self._request_counter = 0
         self._announced_session = None
         self._last_activity = None
+        self._background = 0          # how many background commands and helpers the CLI says are running
         self._usage = None            # what the context holds after the latest model request of the session itself
         self._usage_told = 0          # its size when a ``usage`` event last said so
         self._model = self._context_window = None
@@ -709,11 +715,13 @@ class ClaudeSession:
     # ``claude --effort`` levels (Qorqbot's ``minimal`` is the lowest of them); a running session takes them as ``effortLevel``.
     _EFFORT_LEVELS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
     _MODEL_NAME = re.compile(r"^[A-Za-z0-9._:/\[\]-]{1,100}$")
+    SETTINGS_SECONDS = 4.0           # less than the host client's own timeout
 
     def update_settings(self, model=None, effort=None):
         """Use ``model`` and/or ``effort`` from the next model request on, without a restart: ``set_model`` and
-        ``apply_flag_settings`` ``{"effortLevel": ...}`` (checked against Claude Code 2.1.329: ``get_settings`` then reports the
-        new values as applied). False when the session is not running; ``ValueError`` for a value the CLI cannot take."""
+        ``apply_flag_settings`` ``{"effortLevel": ...}``. True only when the CLI answered that it took them; False when it refused
+        (it asks the provider about a model it does not know), did not answer within ``SETTINGS_SECONDS`` or is not running;
+        ``ValueError`` for a value the CLI cannot take."""
         if model is not None and (not isinstance(model, str) or not self._MODEL_NAME.match(model) or model.startswith("-")):
             raise ValueError("model is not a valid model name")
         if effort is not None and effort not in self._EFFORT_LEVELS:
@@ -725,13 +733,20 @@ class ClaudeSession:
                 return False
             requests = ([{"subtype": "set_model", "model": model}] if model is not None else []) + (
                 [{"subtype": "apply_flag_settings", "settings": {"effortLevel": self._EFFORT_LEVELS[effort]}}] if effort is not None else [])
+            asked = [self._next_request_id("settings") for _ in requests]
+            self._settings_answers.update(dict.fromkeys(asked))
             try:
-                for request in requests:
-                    self._transport.write({"type": "control_request", "request_id": self._next_request_id("settings"),
-                                           "request": request})
+                for request_id, request in zip(asked, requests):
+                    self._transport.write({"type": "control_request", "request_id": request_id, "request": request})
+                self._settings_answered.wait_for(
+                    lambda: self._state != "running" or all(self._settings_answers[item] is not None for item in asked),
+                    self.SETTINGS_SECONDS)
+                return all(self._settings_answers[item] for item in asked)
             except ClaudeSessionError:
                 return False
-            return True                  # the next assistant message reports the model in use (``_on_usage``)
+            finally:
+                for item in asked:
+                    del self._settings_answers[item]
 
     def answer(self, request_id, decision):
         """Reply to a ``permission_request`` or ``question``. ``decision`` is True/"allow" or False/"deny", or a dict:
@@ -943,6 +958,7 @@ class ClaudeSession:
                            blocked_message_uuids=list(self._blocked), session_id=self.session_id)
             self._blocked = []
             self._state = "closed"
+            self._settings_answered.notify_all()
             self._emit("exited", code=self._exit_code, unexpected=unexpected)
             self._stop_dispatcher()
 
@@ -982,6 +998,14 @@ class ClaudeSession:
                     if state == "queued":
                         self._mark_started(message_uuid)
                     break
+            if not self._inflight:       # a turn the CLI starts by itself; its first words may take a while
+                self._activity("Thinking")
+        elif subtype == "background_tasks_changed":
+            tasks = message.get("tasks")
+            count = sum(1 for task in tasks if isinstance(task, dict) and not task.get("ambient")) if isinstance(tasks, list) else 0
+            if count != self._background:
+                self._background = count
+                self._emit("background_tasks", count=count)
         elif subtype == "informational":
             outcome = message.get("prompt_submit_outcome")
             if isinstance(outcome, dict) and outcome.get("kind") == "blocked_by_hook":
@@ -1044,7 +1068,7 @@ class ClaudeSession:
     SAID_ACTIVITY_SECONDS = 1.0
     _said_at = float("-inf")
 
-    def _activity(self, text, said=False):
+    def _activity(self, text, said=False, **source):
         text = _bounded(text, 100)
         if said:
             if time.monotonic() - self._said_at < self.SAID_ACTIVITY_SECONDS:
@@ -1052,7 +1076,7 @@ class ClaudeSession:
             self._said_at = time.monotonic()
         if text and text != self._last_activity:
             self._last_activity = text
-            self._emit("activity", text=text)
+            self._emit("activity", text=text, **source)
 
     def _on_assistant(self, message):
         self._note_api_error(message)
@@ -1062,15 +1086,16 @@ class ClaudeSession:
             self._on_usage(body)
         if not isinstance(blocks, list):
             return
+        source = {"helper": True} if message.get("parent_tool_use_id") is not None else {}
         for block in blocks:
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "tool_use":
-                self._activity(_tool_activity(block.get("name"), block.get("input")))
+                self._activity(_tool_activity(block.get("name"), block.get("input")), **source)
             elif block.get("type") == "thinking":
-                self._activity("Thinking")
+                self._activity("Thinking", **source)
             elif block.get("type") == "text" and str(block.get("text") or "").strip():
-                self._activity(said_activity(block["text"]), said=True)   # the agent's latest words, on one line (``_activity`` cuts it short)
+                self._activity(said_activity(block["text"]), said=True, **source)   # the agent's latest words, on one line (``_activity`` cuts it short)
 
     def _note_api_error(self, message):
         """A request the CLI could not complete is written as an assistant message that names the failure (``error``, ``api_error``,
@@ -1160,6 +1185,10 @@ class ClaudeSession:
         response = message.get("response")
         response = response if isinstance(response, dict) else {}
         request_id = response.get("request_id")
+        if request_id in self._settings_answers:
+            self._settings_answers[request_id] = response.get("subtype") == "success"
+            self._settings_answered.notify_all()
+            return
         if request_id not in self._interrupt_ids:
             return
         del self._interrupt_ids[request_id]

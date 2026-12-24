@@ -132,15 +132,16 @@ function agpadWorkspaceView(view) { return !WORKSPACE_BASE_VIEWS.has(view); }
 const AGPAD_RETIRED_PANE_VIEWS = new Set(["project", "campaign_review", "status", "inbox", "activity", "attentionBoard", "viewbox"]);
 // Browser appears for any agent with a configured browser binding; the full
 // Desktop remains Ordubashy's alone (core also enforces this on the binding).
+// Ordubashy's views shown only while Testing mode is on; a mode that is still loading or cannot be read counts as off.
+const AGPAD_TESTING_VIEWS = new Set(["timeline", "journal", "files", "explorer", "expert_agents", "agentic_layer"]);
 function agentPaneViewAllowed(roleId, view) {
   // The Context graph is for Ordubashy and the Learning Applier in every mode.
   if (view === "context_graph") return roleId === "ordubashy" || roleId === "learning-applier";
-  // Testing mode only: Timeline, Journal, Files and Expert agents.
-  if (view === "files" || view === "timeline" || view === "journal" || view === "expert_agents") return roleId === "ordubashy" && typeof testingModeEnabled === "function" && testingModeEnabled();
-  if (view === "explorer" || view === "work" || view === "scheduled") return roleId === "ordubashy";
+  if (AGPAD_TESTING_VIEWS.has(view)) return roleId === "ordubashy" && typeof testingModeEnabled === "function" && testingModeEnabled();
+  if (view === "work" || view === "scheduled") return roleId === "ordubashy";
   // Calendar only while a calendar is known to be connected (js/global-calendar.js); unknown or none hides it.
   if (view === "calendar" && !(typeof calendarConnection === "object" && calendarConnection.connected())) return false;
-  return view !== "threads" && !(view === "journal" && roleId !== "ordubashy") && !AGPAD_RETIRED_PANE_VIEWS.has(view);
+  return view !== "threads" && !AGPAD_RETIRED_PANE_VIEWS.has(view);
 }
 function agentPaneViews(scope, roleId, base = [], browser = false, agentId = null) {
   const leading = [], trailing = [];

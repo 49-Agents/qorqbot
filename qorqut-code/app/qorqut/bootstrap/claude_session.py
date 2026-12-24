@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shlex
 import sys
 import time
 import uuid
@@ -99,37 +100,58 @@ def clear_skill_gate(workspace, session_id, names):
             skill_gate_save(gate, record)
 
 
-def owner_rules_context(response, workspace, session_id, is_prompt, runtime, client, limit):
-    """Stage this conversation's rule delivery and reset changed Claude skill reads.
+def preferences_read_with(workspace):
+    """How an agent reads its general preferences, as the start file's toolkit section names the helper."""
+    request = '{"operation":"catalog.read_entry","arguments":{"ref":"user-preferences/preferences"}}'
+    return f"send {request} on stdin to {shlex.quote(str(Path(workspace) / '.qorqut/agentic'))}"
 
-    A conversation with no delivered record gets the current-rules line at a start. A start against a saved
+
+def owner_rules_context(response, workspace, session_id, is_prompt, runtime, client, limit, source=None):
+    """Stage this conversation's preference delivery and reset changed Claude skill reads.
+
+    Skills: a conversation with no delivered record gets the current line at a start. A start against a saved
     record announces only the added, changed and removed skills. Either way the Claude gate entries of the skills
     that differ from the record are reset in the same step: a resumed conversation without a record may have read
-    a skill before it got its first rule. Nothing is staged unless the line was delivered (or a damaged record
-    needs a clean rewrite); otherwise the prompt hook retries the difference."""
-    from .owner_rules import delivery_record, notice, valid_rules
+    a skill before it got its first preference. General preferences: the text is given when what the conversation
+    holds (``owner_rules.held_preferences``; ``source`` is a start's lifecycle) is not the current one. Nothing is
+    recorded as given unless it was delivered; otherwise the prompt hook retries the difference."""
+    from .owner_rules import (delivery_record, held_preferences, notice, preferences_notice, valid_preferences,
+                              valid_rules)
     rules = valid_rules(response.get('owner_rules'))
-    if rules is None:
-        return ''  # Missing rules metadata is not an empty delivered map.
+    preferences = valid_preferences(response.get('preferences'))
+    if rules is None and preferences is None:
+        return ''  # Missing metadata is not an empty delivered map.
     path = workspace / '.qorqut/owner-rules' / (hashlib.sha256(session_id.encode()).hexdigest() + '.json')
-    if not rules and not path.exists():
+    if not rules and preferences is None and not path.exists():
         return ''
     try:
         with delivery_record(path) as record:
-            previous = record['rules']
-            changed = sorted(name for name in previous.keys() | rules.keys() if previous.get(name) != rules.get(name))
-            fresh = not record.present
-            names = sorted(rules) if fresh and not is_prompt else changed
-            line = notice(names, start=fresh and not is_prompt, limit=limit)
-            if names and not line:
-                return ''
-            if line or record.damaged:
-                client.owner_rules_delivery = (path, rules)
-            if names and runtime == 'claude-code':
+            previous, told = record['rules'], record.get('preferences')
+            keep, line, changed = previous, '', []
+            if rules is not None:
+                changed = sorted(name for name in previous.keys() | rules.keys() if previous.get(name) != rules.get(name))
+                fresh = not record.present
+                names = sorted(rules) if fresh and not is_prompt else changed
+                line = notice(names, start=fresh and not is_prompt, limit=limit)
+                if line or not names:
+                    keep = rules
+            text, holds = '', told
+            if preferences is not None:
+                current, body = preferences
+                holds = held_preferences(workspace, told, current, at_start=not is_prompt, resumed=source == 'resume',
+                                         codex_compaction=runtime == 'codex' and source == 'compact')
+                if holds != current:
+                    text = preferences_notice(body, preferences_read_with(workspace),
+                                              limit=limit - len(line) - 2 if line else limit)
+                    if text:
+                        holds = current
+            if line or text or record.damaged or holds != told:
+                client.owner_rules_delivery = (path, {'rules': keep, **({'preferences': holds} if holds else {})})
+            if line and runtime == 'claude-code':
                 client.owner_rules_gate = (workspace, session_id, changed)
     except (OSError, ValueError, TypeError, RecursionError):
         return ''
-    return line
+    return '\n\n'.join(filter(None, (line, text)))
 
 
 def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", client_factory: Callable = BootstrapClient) -> tuple[dict, dict | None, BootstrapClient | None]:
@@ -280,7 +302,7 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         inventory = bootstrap_environment_context(response.get("environment"), instructions=instructions, max_chars=2400)
         own = '\n\n'.join(filter(None, (resume_cut, first, skill, setup, inventory)))
         room = min(hook_limit, BOOTSTRAP_BUDGET) - len(own) - (2 if own else 0)
-        rules_notice = owner_rules_context(response, workspace, session_id, False, runtime, client, room)
+        rules_notice = owner_rules_context(response, workspace, session_id, False, runtime, client, room, source=lifecycle)
         context = '\n\n'.join(filter(None, (resume_cut, first, rules_notice, skill, setup, inventory)))
         # The start texts of the agent's extensions follow Qorqbot's own: what does not fit the hook's room goes to a file.
         context = extension_texts(response, "start", context, hook_limit, instructions, workspace, client)
@@ -348,11 +370,11 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
                 gate = getattr(client, 'owner_rules_gate', None)
                 if gate:
                     clear_skill_gate(*gate)
-                path, rules = rules_delivery
+                path, delivered = rules_delivery
                 with delivery_record(path):
-                    write_state(path, {'rules': rules})
+                    write_state(path, delivered)
             except (OSError, ValueError, TypeError, RecursionError):
-                diagnostics.write('Owner rules delivery could not be recorded.\n')
+                diagnostics.write('Preference delivery could not be recorded.\n')
         if opening:
             try:
                 compaction_opening.publish(registration["workspace"], opening["handoff"], hook["session_id"])

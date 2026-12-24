@@ -362,6 +362,16 @@ class ReadTests(Base):
 class BuildTests(Base):
     database = True
 
+    def test_a_reply_s_card_says_what_it_answers_and_who_else_gets_it_and_a_draft_needs_neither(self):
+        def facts(name):
+            with self.uow() as uow:
+                plan = self.rt.registry.get(name).prepare(self.context(), MUTATION_ARGS[name], None, uow)
+            return [(fact["label"], fact["text"]) for fact in plain(plan.preview)["facts"]]
+        answers, recipient, *_ = facts("google_gmail_reply")
+        self.assertEqual(answers, ("Answers", "S · sender@example.net: “Booking” Table for two"))
+        self.assertEqual(recipient[0], "Recipient")
+        self.assertEqual(facts("google_gmail_draft_create"), [])
+
     def test_a_proposal_asks_the_account_view_once_and_an_approval_asks_it_fresh(self):
         """prepare and validate_targets of one proposal share the engine's read unit, so its memo serves the second call;
         the owner's approval runs in a write unit, whose memo is never used, so it asks the engine again."""

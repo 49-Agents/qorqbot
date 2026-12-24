@@ -51,6 +51,7 @@ class ExecutionPresentation(Protocol):
     ``execution_state(row, uow=None)`` -> one of those names for a stored Signoff row.
     ``execution_sql("s")`` -> a fixed SQL expression over alias ``s`` that mirrors ``execution_state`` for filtering;
     the engine only embeds it (never caller values) and only to narrow a listing.
+    ``job_state(job)`` -> the one of those names that the ended background job of an approved change leaves on it.
     ``outcome(row, uow, *, detail)`` (optional) -> a bounded read model of the asynchronous work an approval started, or
     ``None``; ``detail`` is true for a detail read and false for a list row, which carries only the bounded summary.
     It is called only for a Signoff the caller's scope and visibility already admitted, so it must read nothing wider than
@@ -61,6 +62,8 @@ class ExecutionPresentation(Protocol):
     def execution_state(self, row: Mapping[str, Any], uow=None) -> str: ...
 
     def execution_sql(self, alias: str) -> str: ...
+
+    def job_state(self, job: Mapping[str, Any]) -> str: ...
 
 
 class PeerIdentities(Protocol):
@@ -234,7 +237,7 @@ class SignoffPorts:
                             ("references", self.references)):
             if value is None or value is ABSENT:
                 raise AssemblyError(f"Required Signoff port missing: {name}")
-        _check(self.execution, "execution", ("execution_state", "execution_sql"), ("execution_states",))
+        _check(self.execution, "execution", ("execution_state", "execution_sql", "job_state"), ("execution_states",))
         _check(self.peers, "peers", ("configured_ordubashy",))
         _check(self.tasks, "tasks", ("open_assigned_count",))
         _check(self.references, "references", ("task_namespace",), ("targets",))

@@ -10,11 +10,24 @@ STATES = ('queued', 'starting', 'running', 'waiting', 'ended', 'crashed')
 LIVE_STATES = ('starting', 'running', 'waiting')
 OPEN_STATES = ('queued', *LIVE_STATES)
 UPDATE_KINDS = ('done', 'question', 'blocked', 'reply', 'crashed')
+ASKED = ('question', 'blocked')
+# A turn that ended without a report is a ``reply`` row. When it did not end well, ``output_json`` holds which of these it was
+# (``turn``) and the model it ran on; every read below gives that word as the update's ``kind``.
+FAILED, CUT, CANNOT_CONTINUE = 'failed', 'cut', 'cannot_continue'
+BAD_ENDS = (FAILED, CUT, CANNOT_CONTINUE)
 JSON_COLUMNS = {'task_ids_json': list, 'arguments_json': dict, 'toolkits_json': list}
 
 
 def _dict(cursor, row):
     return dict(zip((column[0] for column in cursor.description), row))
+
+
+def _update(cursor, row):
+    found = _dict(cursor, row)
+    if found['kind'] == 'reply' and found['output_json']:
+        ended = json.loads(found['output_json'])
+        found.update(kind=ended['turn'], model=ended['model'], output_json=None)
+    return found
 
 
 def get(connection, session_id):
@@ -96,6 +109,8 @@ def has_acknowledged(connection) -> bool:
 
 
 def add_update(connection, *, update_id, session_id, kind, text, output=None, event_id=None, at):
+    if kind in BAD_ENDS:
+        kind, output = 'reply', {'turn': kind, 'model': get(connection, session_id)['model']}
     connection.execute('INSERT INTO session_updates(id,session_id,kind,text,output_json,event_id,created_at) VALUES(?,?,?,?,?,?,?)',
                        (update_id, session_id, kind, text, None if output is None else json.dumps(output, sort_keys=True),
                         event_id, at))
@@ -113,14 +128,25 @@ def update_view(row):
 def updates_of(connection, session_id, *, limit=50):
     cursor = connection.execute('SELECT * FROM session_updates WHERE session_id=? ORDER BY created_at DESC, id DESC LIMIT ?',
                                 (session_id, limit))
-    return [_dict(cursor, row) for row in cursor.fetchall()]
+    return [_update(cursor, row) for row in cursor.fetchall()]
+
+
+def update(connection, update_id):
+    cursor = connection.execute('SELECT * FROM session_updates WHERE id=?', (update_id,))
+    row = cursor.fetchone()
+    return _update(cursor, row) if row is not None else None
 
 
 def last_update(connection, session_id):
     cursor = connection.execute('SELECT * FROM session_updates WHERE session_id=? ORDER BY created_at DESC, id DESC LIMIT 1',
                                 (session_id,))
     row = cursor.fetchone()
-    return _dict(cursor, row) if row is not None else None
+    return _update(cursor, row) if row is not None else None
+
+
+def cannot_continue(row, last) -> bool:
+    """Whether the last turn of ``row`` showed that its conversation can take no further message on the model it still has."""
+    return last is not None and last['kind'] == CANNOT_CONTINUE and last['model'] == row['model']
 
 
 def settle_acknowledged(connection, at) -> int:
@@ -138,7 +164,7 @@ def unread(connection, *, manager_id, session_id=None):
         + ('AND u.session_id=? ' if session_id else '') + 'ORDER BY u.created_at, u.id LIMIT 1',
         (manager_id, session_id) if session_id else (manager_id,))
     row = cursor.fetchone()
-    return _dict(cursor, row) if row is not None else None
+    return _update(cursor, row) if row is not None else None
 
 
 def mark_read(connection, update, at) -> None:

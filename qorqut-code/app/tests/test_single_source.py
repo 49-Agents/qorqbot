@@ -94,7 +94,7 @@ class Fixture(unittest.TestCase):
         tables.bind_crm(CRMOperations(self.app, tables, self.tasks, items, clock=lambda: NOW).register(self.registry))
         self.app.signoffs = NS(sources=SignoffSources(NS(
             _context=lambda ctx, uow: ctx, _visibility=lambda ctx, uow: ('1=1', []), ports=NS(sources=object()),
-            app=NS(authorize=noop, registry=NS(get=lambda name: name)))))
+            app=NS(authorize=noop, registry=NS(get=lambda name: name)))), void_outdated_by=lambda plan, uow: ())
 
     # -- calls ----------------------------------------------------------------------------------------------------
 

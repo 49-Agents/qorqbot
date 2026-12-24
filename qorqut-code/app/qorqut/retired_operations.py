@@ -15,7 +15,7 @@ Only these names are in the table. Nothing else was renamed: the program ``gmail
 ``manage_gmail`` and the mail kind ``gmail`` keep their names.
 
 ``REMOVED`` is the other kind of retired name: tools no longer part of the application, including the Cloudflare helper,
-Content sessions, durable delegation tools, old schedule tools and ``agents_create``. Such a tool has no new name; an agent profile saved before the removal may
+Content sessions, durable delegation tools, old schedule tools, the capture of owner directives, ``skill_rules_list`` and ``agents_create``. Such a tool has no new name; an agent profile saved before the removal may
 still hold a per-tool setting for it, and ``without_removed`` reads the profile without that setting."""
 
 from __future__ import annotations
@@ -67,8 +67,12 @@ _TASK_PLANS = ("tasks_delegate", "tasks_step_done", "tasks_step_add", "tasks_ste
 _TODO_FOCUS = ("attention_focus_set", "attention_focus_clear", "attention_workflow_context",
                "attention_workflow_sync", "attention_workflow_update")
 
+# The capture of the owner's future preferences for a later review, and the read ``preferences_list`` replaced (its answer
+# differs, so it is no rename).
+_DIRECTIVES = ("owner_directive_capture", "owner_directives_list", "instruction_progress_get", "skill_rules_list")
+
 REMOVED = frozenset({*_CLOUDFLARE, *_CONTENT, *_DELEGATION, *_WORKFLOW_SCHEDULES, *_TERMINAL_CONTROL, *_BROADCASTS, *_REMINDERS, *_ROUTINES,
-                     *_TASK_PLANS, *_TODO_FOCUS, "viewbox_place", "agents_create", "brief_submit"})
+                     *_TASK_PLANS, *_TODO_FOCUS, *_DIRECTIVES, "viewbox_place", "agents_create", "brief_submit"})
 _LOGGER = logging.getLogger(__name__)
 _LOGGED: set[str] = set()
 _LOGGED_LOCK = threading.Lock()

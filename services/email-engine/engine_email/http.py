@@ -138,7 +138,8 @@ def create_app(service, *, background=True, settings=None, store=None, accounts=
                     raw = await anyio.to_thread.run_sync(lambda: provider.account_raw(identity, metadata=True))
                     return JSONResponse({"attachments": raw.get("attachments", [])})
                 if len(bits) == 2:
-                    return JSONResponse(await anyio.to_thread.run_sync(lambda: account.message(identity)))
+                    body = request.query_params.get("body") != "false"
+                    return JSONResponse(await anyio.to_thread.run_sync(lambda: account.message(identity, body=body)))
             if request.method == "GET" and path.startswith("threads/"):
                 identity = path.split("/", 1)[1]
                 limit = int(request.query_params.get("limit", "50"))

@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, prepare_job, schema
-from qorqut_operations.background.programs import Program, ProgramResult
+from qorqut_operations.background.programs import Program, ProgramPending, ProgramResult
 from qorqut_operations.contracts import (DomainError, FieldChange, InvocationContext, PreviewResource, Principal,
                                          StructuredPreview, plain)
 
@@ -252,8 +252,11 @@ class ExtensionTools:
                 or (job.get("action") == change.REMOVE) != removal):
             raise DomainError("invalid_plan", "The prepared extension change is invalid.")
         # Checked again as ``prepare`` checked it, as things are now: a change made since (by the owner's own click, say)
-        # refuses the approval with its plain sentence, and nothing is queued.
-        self.no_change_waiting(self.paths)
+        # refuses the approval with its plain sentence, and nothing is queued. A waiting change of another extension does
+        # not: the job waits for the restart and is carried out after it.
+        waiting = change.pending(self.paths)
+        if waiting is not None and waiting["id"] == job["extension"]:
+            raise DomainError("invalid_transition", change.WAITING)
         if removal:
             self.removal_target(job["extension"], uow.connection)
             return
@@ -441,6 +444,8 @@ class ChangeProgram:
             outcome = change.stage(paths, SimpleNamespace(id=args["extension"], version=args["version"]), bound,
                                    requested_by=asked, signoff_id=signoff_id, restart=self.tools.restart,
                                    counted=self.tools.counted())
+        if outcome.kind == "waiting":
+            return ProgramPending(retry_after=60)     # only one change can wait for a restart: this one comes after it
         if not outcome.staged:
             change.not_done(args["action"], args["extension"], asked, outcome.kind, args.get("delete_data", False))
             self.tools.not_staged(args["extension"], f"{self.tools.name_of(args['extension'])} was not "

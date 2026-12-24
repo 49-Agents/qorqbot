@@ -166,7 +166,7 @@ class SubmissionTests(unittest.TestCase):
         ack = self.ok(self.app.invoke(self.worker,'inbox_acknowledge',{'scope':'global','event_ids':[event['id']],
             'note_refs':[{'event_id':event['id'],'message_id':result['signoff']['decision']['message_id']}]}, {'idempotency_key':new_id()}))
         self.assertEqual((ack['acknowledged'],ack['still_pending']),([],[{'event_id':self.event_id(event),
-            'reason':'an owner response stays until signoffs_submission_handle'}]))
+            'reason':'an owner response stays until inbox_resolve has recorded every ask in it'}]))
         with self.db.read() as uow:
             received = uow.connection.execute('SELECT acknowledged_at,outcome FROM inbox_deliveries WHERE event_id=? AND agent_id=?',
                                                (self.event_id(event),self.worker.principal_id)).fetchone()

@@ -110,7 +110,7 @@ class TerminalOwnerInputTests(unittest.TestCase):
     def test_an_unreachable_arbiter_defers_with_the_terminal_code_only_in_terminals_mode(self):
         worker, row = self.inputs()
         worker.arbiter = lambda: None
-        worker._load = lambda row, now: ("text", {}, {})
+        worker._load = lambda row, now: ("text", {})
         reasons = []
         worker._defer = lambda row, reason, now: reasons.append(reason)
         worker.attempt({**row, "expires_at": None}, "now")

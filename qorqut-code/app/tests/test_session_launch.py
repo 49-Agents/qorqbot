@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -100,19 +101,13 @@ class LoaderTests(ModelListCase):
         self.assertEqual(by_name["pinned"]["model"], "claude-x-1")
         self.assertEqual(set(by_name), {"sonnet", "haiku", "gpt-6-luna", "acme-glm", "claude-opus-5-5", "pinned"})
 
-    def test_apply_live_sends_the_entrys_model_and_the_effort_through_the_host_command(self):
-        self.write(self.document())
-        sent = []
-
-        class Client:
-            def command(self, name, **arguments):
-                sent.append((name, arguments))
-                return {"status": "ok", "accepted": True}
-
-        self.assertTrue(session_models.apply_live(Client(), self.base, "terra", "high"))
-        self.assertTrue(session_models.apply_live(Client(), self.base, "glm", "low"))     # a wrapper has no model: effort only
-        self.assertFalse(session_models.apply_live(Client(), self.base, "glm"))
-        self.assertEqual(sent, [("model", {"model": "gpt-6.1-terra", "effort": "high"}), ("model", {"model": None, "effort": "low"})])
+    def test_an_entry_states_its_limits_as_plain_values(self):
+        limited = {"name": "text", "client": "claude", "model": "x", "pictures": False, "web_search": False,
+                   "context_tokens": 200_000, "note": "For long plain work."}
+        self.assertEqual(session_models.validate({"default": "text", "models": [limited]})["models"], [limited])
+        for bad in ({"pictures": "no"}, {"context_tokens": 5}, {"context_tokens": True}, {"note": "two\nlines"}):
+            with self.subTest(bad), self.assertRaises(DomainError):
+                session_models.validate({"default": "text", "models": [{**limited, **bad}]})
 
 
 class SessionLaunchTests(ManagerFixture, ModelListCase):
@@ -133,6 +128,45 @@ class SessionLaunchTests(ManagerFixture, ModelListCase):
         self.assertEqual(spec["executable"], str(self.cli))
         self.assertEqual((spec["client"], spec["model"], spec["effort"]), ("claude", "claude-sonnet-5-5", "high"))
         self.assertEqual(spec["args"][spec["args"].index("--model") + 1], "claude-sonnet-5-5")
+        self.assertNotIn("--append-system-prompt", spec["args"])                   # an entry without limits: as before
+
+    def test_a_model_with_limits_is_started_without_what_it_cannot_do_and_told_so(self):
+        document = self.document()
+        document["models"] += [
+            {"name": "text", "client": "claude", "model": "x", "pictures": False, "web_search": False, "note": "Plain work."},
+            {"name": "codex-text", "client": "codex", "model": "x", "web_search": False}]
+        self.write(document)
+        self.row.update(model="text")
+        args = self.spec()["args"]
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertIn("WebSearch", settings["permissions"]["deny"])
+        self.assertEqual({"PreToolUse", "PostToolUse"} - set(settings["hooks"]), set())
+        self.assertIn("takes no pictures and no PDF pages; has no web search; Plain work.",
+                      args[args.index("--append-system-prompt") + 1])
+        prepared = self.base / "prepared.json"
+        prepared.write_text(json.dumps({"permissions": {"deny": ["TodoWrite"]}, "hooks": {"Stop": []}}))
+        args = session_models.limited_arguments("claude", document["models"][-2], ["--settings", str(prepared)])
+        settings = json.loads(args[1])
+        self.assertEqual((settings["permissions"]["deny"], "Stop" in settings["hooks"]), (["TodoWrite", "WebSearch"], True))
+        args = session_models.limited_arguments("codex", document["models"][-1], [])
+        self.assertEqual(args[:3], ["-c", 'web_search="disabled"', "-c"])
+        self.assertIn("has no web search", args[3])
+
+    def test_a_picture_never_reaches_a_model_that_takes_none(self):
+        def hook(event):
+            done = subprocess.run([sys.executable, "-I", "-S", str(session_models.PICTURE_HOOK)], input=json.dumps(event),
+                                  capture_output=True, text=True, timeout=30, check=True)
+            return json.loads(done.stdout)["hookSpecificOutput"] if done.stdout else None
+        read = {"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "/w/Shot.PNG"}}
+        self.assertEqual(hook(read)["permissionDecision"], "deny")
+        self.assertIsNone(hook({**read, "tool_input": {"file_path": "/w/notes.md"}}))
+        text = {"type": "text", "text": "Saved."}
+        after = {"hook_event_name": "PostToolUse", "tool_name": "mcp__x__shot",
+                 "tool_response": [text, {"type": "image", "source": {"type": "base64", "data": "aGk="}}]}
+        kept, replaced = hook(after)["updatedToolOutput"]
+        self.assertEqual((kept, replaced["type"]), (text, "text"))
+        self.assertIn("takes no pictures", replaced["text"])
+        self.assertIsNone(hook({**after, "tool_response": [text]}))
 
     def test_a_wrapper_entry_runs_its_command_with_its_home_and_passes_no_model(self):
         self.row.update(model="glm", effort=None)

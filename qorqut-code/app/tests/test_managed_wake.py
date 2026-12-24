@@ -6,6 +6,7 @@ Runs over ``test_managed_chat_send``'s fakes: the real probe, registry, arbiter 
 process is ``test_managed_end_to_end``.
 """
 
+from datetime import datetime, timezone
 from pathlib import Path
 import json
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
+from qorqut import account_state
 from qorqut.composition.compactions import SCHEMA as COMPACTION_SCHEMA
 
 from qorqut.agents import activity as activity_module
@@ -23,7 +25,7 @@ from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, TYPE_DI
 from qorqut.managed_runtime import clients
 from qorqut.native_chat.opener import FAILURES, OpenFailures, START_TEXT, WAKE_TEXT
 
-from test_managed_chat_send import AGENT, CONVERSATION, OPEN_VIEW, OWNER, ChatCase
+from test_managed_chat_send import AGENT, CONVERSATION, OPEN_VIEW, OWNER, ChatCase, Sleeper
 
 
 class WakeCase(ChatCase):
@@ -121,6 +123,17 @@ class OpenerUnitTests(WakeCase):
             self.opener.wake(self.profile(), "inbox")
         self.assertEqual(refused.exception.code, "session_closed")
         self.assertEqual(self.managed.opened, [])
+
+    def test_an_agent_at_its_usage_limit_is_not_woken_for_what_can_wait(self):
+        account_state.reset_for_tests()
+        self.addCleanup(account_state.reset_for_tests)
+        account_state.observe_turn("claude", "usage_limit", None, None, datetime.now(timezone.utc), "error", agent_id=AGENT)
+        self.owner_row()
+        for source in ("inbox", "attention", "chat"):
+            with self.assertRaises(DomainError):
+                self.opener.wake(self.profile(), source)
+        self.assertEqual(self.managed.opened, [])
+        self.assertEqual(self.opener.wake(self.profile(), "telegram"), "waking")
 
     def test_an_asleep_agent_is_opened_with_the_neutral_notice_never_with_the_inputs_text(self):
         self.owner_row()
@@ -675,6 +688,73 @@ class SourceTests(WakeCase):
         self.managed.opened.clear()
         delivery._wake(self.chat, self.profile())
         self.assertEqual(self.managed.opened, [])
+
+
+class NextProcessTests(WakeCase):
+    """An owner Chat message that still waits when the agent's process stops goes to its next process."""
+
+    def stop_process(self):
+        """The client dies; the next open brings up another one."""
+        self.client.kill()
+        self.marker, self.managed.running = None, False
+        self.client = Sleeper(self)
+
+    def deliver(self):
+        while self.chat.arbiter.dispatch(AGENT):
+            pass
+
+    def states(self):
+        return [tuple(row) for row in self.db.connection.execute("SELECT state,reason FROM native_inputs ORDER BY sequence")]
+
+    def test_it_opens_the_next_process_and_is_delivered_once_in_its_order(self):
+        pin = self.open()
+        self.deliver()
+        for number in ("one", "two"):
+            self.chat.send(OWNER, AGENT, number, "key-wait-" + number, pin)
+        self.stop_process()
+        self.managed.first.clear()
+        self.deliver()                          # sees the stop: the messages open the next process with the plain notice
+        self.assertEqual(self.states()[1:], [("waiting", None)] * 2)
+        self.assertEqual([text for _, text, _ in self.managed.first if not text.startswith(WAKE_TEXT)], [])
+        self.assertEqual(self.managed.opened, [AGENT])
+        self.runtime.compaction_handoff.continued = lambda *_: None
+        with mock.patch.object(self.chat, "_entries", return_value=([], None, None, 0)):
+            shown = {item["body"]: item for item in self.chat.state(OWNER, AGENT)["inputs"]}
+        live = store.live_session(self.db.connection, AGENT)["id"]
+        self.assertNotEqual(live, pin)
+        self.assertEqual([(shown[text]["state"], shown[text]["binding"]["binding_id"]) for text in ("one", "two")],
+                         [("waiting", live)] * 2)
+        self.deliver()
+        self.assertEqual(self.delivered, ["open it", "one", "two"])
+        self.deliver()
+        self.assertEqual(len(self.delivered), 3)
+        self.assertEqual([state for state, _ in self.states()], ["submitted"] * 3)
+
+    def test_for_an_agent_the_owner_turned_off_it_waits_and_goes_before_the_message_that_turns_it_on(self):
+        pin = self.open()
+        self.deliver()
+        self.chat.send(OWNER, AGENT, "one", "key-wait-one", pin)
+        self.opener.turn_off(AGENT)
+        self.stop_process()
+        self.managed.first.clear()
+        self.deliver()
+        self.assertEqual((self.managed.opened, self.states()[1]), ([], ("waiting", None)))
+        self.chat.send(OWNER, AGENT, "two", "key-wait-two")
+        self.assertNotIn("two", [text for _, text, _ in self.managed.first])
+        self.deliver()
+        self.assertEqual(self.delivered, ["open it", "one", "two"])
+
+    def test_what_the_old_process_may_have_or_was_alone_meant_for_is_not_given_to_the_next_one(self):
+        self.managed.staged_uuid = lambda agent_id, text: "u" if text == "open it" else None
+        pin = self.open()                       # its text went to the process as its first message
+        self.chat.send(OWNER, AGENT, "/exit", "key-wait-exit", pin)
+        self.chat.arbiter.submit(InputRequest(AGENT, TYPE_NUDGE, "nudge:1", "an update note", wait=True))
+        self.stop_process()
+        self.deliver()
+        self.deliver()
+        self.assertEqual(self.states(), [("uncertain", "session_ended_during_submit"), ("undelivered", "session_ended"),
+                                         ("undelivered", "session_ended")])
+        self.assertEqual((self.delivered, self.managed.opened), ([], []))
 
 
 class ReaderTests(WakeCase):

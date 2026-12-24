@@ -184,6 +184,17 @@ class SearchTests(GmailCase):
         self.assertEqual(self.gmail.account_search({})["ids"], [inbox])
         self.assertEqual(self.gmail.account_search({"in_mailbox": "TRASH"})["ids"], [trashed])
 
+    def test_correspondent_is_mail_from_or_to_the_address_without_drafts_trash_and_spam(self):
+        received = self.google.add_message(mail(sender="an@example.test"), internal=T0)
+        copied = self.google.add_message(mail(sender=ADDRESS, to="other@example.test", cc="an@example.test"), ("SENT",),
+            internal=T0 + 1000)
+        for label in ("DRAFT", "TRASH", "SPAM"):
+            self.google.add_message(mail(sender="an@example.test"), (label,), internal=T0 + 9000)
+        self.google.add_message(mail(sender="else@example.test"), internal=T0 + 9000)
+        self.google.add_message(mail(sender="third@example.test", to=ADDRESS + ", an@example.test"), internal=T0 + 9000)
+        result = self.gmail.account_search({"correspondent": "an@example.test", "after": "2026-01-01T00:00:00Z"})
+        self.assertEqual(result["ids"], [copied, received])
+
 
 class MessageTests(GmailCase):
     def full_mail(self):
@@ -276,11 +287,13 @@ class MessageTests(GmailCase):
             "mimeType": "text/plain", "headers": [], "body": {"attachmentId": "big", "size": 5_000_000}}})
         self.assertTrue(Gmail.normalize(huge)["bodyTruncated"])
 
-    def test_without_body_the_text_is_left_out(self):
-        message_id = self.google.add_message(self.full_mail())
+    def test_without_body_only_the_headers_are_read_from_google(self):
+        message_id = self.google.add_message(self.full_mail(), ("INBOX",), internal=T0)
         message = self.gmail.account_message(message_id, body=False)["message"]
-        self.assertEqual(message["body"]["content"], "")
-        self.assertEqual(len(message["attachments"]), 2)
+        self.assertEqual(self.google.calls("GET", "^/messages/")[-1].param("format"), "metadata")
+        self.assertEqual((message["body"]["content"], message["attachments"]), ("", []))
+        self.assertEqual(message["receivedDateTime"], "2026-03-02T10:00:00Z")
+        self.assertEqual(message["from"]["emailAddress"]["address"], "zoe@example.test")
 
     def test_raw_metadata_keeps_attachments_and_drops_bodies(self):
         message_id = self.google.add_message(self.full_mail())

@@ -302,7 +302,6 @@ class Experience:
         from .flares import Flares
         Flares(self).register()
         self.instructions = instructions.Instructions(self)
-        self.instructions.register()
         trace_instructions.register(self)       # instruction_at: the Trace's lookup of past instruction texts
         self.runtime.experience = self
         return self

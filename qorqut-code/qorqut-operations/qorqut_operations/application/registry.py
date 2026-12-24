@@ -119,6 +119,8 @@ class OperationDescriptor:
     prepare: Callable | None = None
     apply: Callable | None = None
     validate_targets: Callable | None = None
+    # ``validate_targets`` reads this installation only, never a provider, so waiting approvals are checked with it too.
+    local_check: bool = False
     # Optional owner amendment: rebuild a pending plan, never apply or approve it.
     editable_fields: tuple[str, ...] = ()
     revise: Callable | None = None
@@ -165,6 +167,9 @@ class OperationDescriptor:
     server_retries: int = 0
     # False for a write that never reads ``expected_revision``: the tool schema then does not offer that option.
     takes_revision: bool = True
+    # The operation queues one job that sends a message or an email, so the call may say before which time it must not go
+    # out (``InvocationOptions.not_before``).
+    sends: bool = False
     # Read-only widening of the Global gate. A caller in the global namespace is admitted when it holds
     # ``global_capability`` OR one capability named here. The primary stays required of every declaration (it is what
     # project policy, catalogs and bindings continue to name); an empty set, the default, leaves a descriptor exactly as

@@ -2,17 +2,23 @@
 
 ``ClauseRules`` is the ``ClauseRule`` of ``intake_contracts``; ``check_evidence`` is its evidence check for a caller that
 has no owner input, such as ``tasks_update``. Both only read. An item that is not proven answers
-``ClauseVerdict('missing', fields)`` with contract field names, and a record the caller may not read answers exactly as
-one that does not exist. The caller translates public IDs into internal ones first; only a receipt keeps its public ID,
+``ClauseVerdict('missing', fields, why)`` with contract field names, and a record the caller may not read answers exactly
+as one that does not exist. The caller translates public IDs into internal ones first; only a receipt keeps its public ID,
 which the resolver takes.
+
+What proves an owner's request belongs to it (``_Subject``). An Action that belongs counts as the agent's own report of
+the work, which may have been done outside this program; one that also names a Signoff that was applied is verified. The
+evidence of a Task outcome (no owner input) settles nothing by itself, so there only an Action has to name the Task.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
 import json
+import re
 from types import SimpleNamespace
 
+from qorqut_operations.actions.models import EVIDENCE_KEYS
 from qorqut_operations.actions.operations import ActionOperations
 from qorqut_operations.actions.scope import links as action_links, reader_scope, visible
 from qorqut_operations.contracts import DomainError
@@ -30,14 +36,15 @@ from qorqut.intake_contracts import ClauseVerdict
 from qorqut.management.identity import configured_ordubashy, installation_owner
 
 ACCEPTED = ClauseVerdict("accepted")
+REPORTED = ClauseVerdict("accepted", reported=True)
 PROOF_LABELS = ("verified", "owner_confirmed")
 # A read that refuses the caller, or finds nothing, leaves the item unproven. Any other error is a real failure.
 REFUSED = task_links.HIDDEN | {"record_moved", "validation_error"}
 CHAIN_LIMIT = 100
 
 
-def missing(*fields) -> ClauseVerdict:
-    return ClauseVerdict("missing", tuple(fields))
+def missing(*fields, why="") -> ClauseVerdict:
+    return ClauseVerdict("missing", tuple(fields), why)
 
 
 def _moment(text):
@@ -200,13 +207,29 @@ class _Reads:
 # ----- answers -------------------------------------------------------------------------------------------------------
 
 
-def _answered(reads, reply_id) -> bool:
-    """Whether ``reply_id`` names a reply that answers this input."""
-    source = reads.input
-    if source.source_kind == "signoff_submission":
-        return _submission_answer(reads, reply_id)
-    own = {"owner_thread": _thread_answer, "owner_note": _note_answer, "owner_chat": _chat_answer}[source.source_kind]
-    return own(reads, reply_id) or _task_answer(reads, reply_id)
+ANSWERS = ("Accepted as reply_id, each written by an agent after the request: a to-read card, a note on a card, or a Task "
+           "comment with for_owner")
+CHAT_ANSWERS = "; also your chat reply as reply:<id>, or pending_reply: true in the turn whose reply is the answer"
+
+
+def _unanswered(reads, reply_id) -> str | None:
+    """Why ``reply_id`` does not answer this input, or ``None`` when it does."""
+    kind = reads.input.source_kind
+    own = {"owner_thread": _thread_answer, "owner_note": _note_answer, "owner_chat": _chat_answer}.get(kind)
+    if own is not None and own(reads, reply_id):
+        return None
+    why = _linked_answer(reads, reply_id)
+    return why and f"{why}. {answers(kind)}"
+
+
+def answers(source_kind) -> str:
+    """What may answer an owner message of this kind."""
+    return ANSWERS + (CHAT_ANSWERS if source_kind == "owner_chat" else "") + "."
+
+
+def not_in_chat(source_kind) -> str:
+    """Why ``pending_reply`` does not answer an owner message of this kind."""
+    return f"pending_reply is only for what the owner wrote in your own chat. {answers(source_kind)}"
 
 
 def _comment_task(reads, reply_id):
@@ -219,37 +242,29 @@ def _comment_task(reads, reply_id):
     return None
 
 
-def _submission_answer(reads, reply_id):
-    """A note on the original Signoff card or an owner-addressed Task comment, judged by ``require_reply``."""
+def _linked_answer(reads, reply_id):
+    """Why ``reply_id`` is no to-read card, card note or owner-addressed Task comment that answers the input, as
+    ``require_reply`` judges it; ``None`` when it is one."""
     source = reads.input
-    if source.signoff_id is None:
-        return False
-    if reads.connection.execute("SELECT 1 FROM signoff_notes WHERE signoff_id=? AND id=?",
-                                (source.signoff_id, reply_id)).fetchone():
-        if reads.signoff(source.signoff_id) is None:
-            return False
-        ref, project_id = {"type": "signoff", "id": source.signoff_id}, source.project_id
+    note = reads.connection.execute("SELECT signoff_id FROM signoff_notes WHERE id=?", (reply_id,)).fetchone()
+    card = note["signoff_id"] if note else reply_id
+    if reads.signoff(card) is not None:
+        ref, project_id = {"type": "signoff", "id": card}, source.project_id
     else:
         task = _comment_task(reads, reply_id)
         if task is None:
-            return False
+            return "reply_id names no card, card note or Task comment you can read"
         ref, project_id = {"type": "task", "id": task["id"]}, task["project_id"]
-    submission = {"signoff_id": source.signoff_id, "principal_id": source.owner_id, "created_at": source.input_at}
+    own = _source_signoffs(reads)
+    submission = {"signoff_id": next(iter(own), None), "principal_id": source.owner_id, "created_at": source.input_at}
     try:
         reads.service.submissions.require_reply(replace(reads.ctx, project_id=project_id), submission,
                                                 {"ref": ref, "reply_id": reply_id}, reads.uow)
     except DomainError:
-        return False
-    return True
-
-
-def _task_answer(reads, reply_id):
-    """For a note, thread or chat: also an owner-addressed comment on a Task the input may link to."""
-    task = _comment_task(reads, reply_id)
-    if task is None:
-        return False
-    reply = reads.owner_comment(task["project_id"], task["id"], reply_id)
-    return reply is not None and reads.by_agent(reply["recorder_id"], reply["created_at"])
+        if reply_id in own:
+            return "reply_id is the request's own card"
+        return "reply_id is not an answer an agent gave the owner after the request"
+    return None
 
 
 def _thread_answer(reads, reply_id):
@@ -306,14 +321,17 @@ def _note_answer(reads, reply_id):
 
 
 def _chat_answer(reads, reply_id):
-    """Ordubashy's reply, ``reply:<id>``, in the owner's Chat with that same agent. The native conversation does not
-    matter: a restart, /clear or compaction starts a new one."""
-    ask, reply = _named(reads.input.source_id, "chat"), _named(reply_id, "reply")
-    if ask is None or reply is None or not reads.reads_owner_conversations():
+    """Ordubashy's reply, ``reply:<id>``, in the owner's Chat with the agent the ask was sent to, in Chat (``chat:``) or as
+    a message to its inbox (``message:``). The native conversation does not matter: a restart, /clear or compaction starts a
+    new one."""
+    form, _, ask = reads.input.source_id.partition(":")
+    asked = {"chat": "SELECT agent_id FROM native_owner_turns WHERE id=?",
+             "message": "SELECT current_recipient_id FROM agent_messages WHERE id=?"}.get(form)
+    reply = _named(reply_id, "reply")
+    if asked is None or reply is None or not reads.reads_owner_conversations():
         return False
     row = reads.connection.execute(
-        "SELECT r.agent_id, r.completed_at FROM native_owner_turns t JOIN native_replies r ON r.agent_id=t.agent_id "
-        "WHERE t.id=? AND r.id=?", (ask, reply)).fetchone()
+        f"SELECT agent_id, completed_at FROM native_replies WHERE agent_id=({asked}) AND id=?", (ask, reply)).fetchone()
     return (row is not None and row["agent_id"] == configured_ordubashy(reads.uow)
             and reads.by_agent(row["agent_id"], row["completed_at"]))
 
@@ -321,6 +339,101 @@ def _chat_answer(reads, reply_id):
 def _named(identity, prefix):
     head, _, rest = identity.partition(":")
     return rest if head == prefix and rest else None
+
+
+# ----- what a request is about ---------------------------------------------------------------------------------------
+
+
+# The owner's words of a message and the Task they were written on, by the form of its ID. A submission's ID has none, and
+# the text of a chat turn is only in the archive.
+_MESSAGES = {
+    "": "SELECT payload_json, NULL FROM signoff_submissions WHERE id=?",
+    "task-note": "SELECT body, CASE item_type WHEN 'task' THEN item_id END FROM thread_messages WHERE id=?",
+    "signoff-note": "SELECT body, NULL FROM signoff_notes WHERE id=?",
+    "focus-note": "SELECT body, NULL FROM focus_notes WHERE id=?",
+    "thread": "SELECT m.body, CASE c.source_type WHEN 'task' THEN c.source_id END FROM owner_conversation_messages m "
+              "JOIN owner_conversations c ON c.id=m.conversation_id WHERE m.id=?",
+    "message": "SELECT body, NULL FROM agent_messages WHERE id=?",
+}
+_WORDS = re.compile(r"[^\s<>()\[\]{}\"'`|,]+")
+
+
+@dataclass(frozen=True)
+class _Subject:
+    """What proof must name to belong to a request: its cards, its Tasks or its own ID, all as internal IDs, or a link, file
+    or record that the card or the owner's words name."""
+
+    cards: frozenset
+    tasks: frozenset
+    own: frozenset
+    words: frozenset
+
+    @property
+    def records(self):
+        return self.cards | self.tasks | self.own
+
+    def named(self, connection, values) -> bool:
+        """Whether one of these IDs and links is the request's."""
+        for value in values:
+            found = public_ids.resolve(connection, value)
+            if (found[1] if found else value) in self.records:
+                return True
+            names = ((found[1], public_ids.registered(connection, found[1]) or value) if found
+                     else (value,) if "/" in value or "." in value else ())
+            if any(_word(name) in self.words for name in names):
+                return True
+        return False
+
+
+def _word(text):
+    """A word as two spellings of one link or ID are compared: without its closing punctuation and its case."""
+    return text.rstrip(".:;!?/").casefold()
+
+
+def _texts(value):
+    """Every text inside a JSON value."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for part in value.values() if isinstance(value, dict) else value:
+            yield from _texts(part)
+
+
+def _subject(reads, task_id) -> _Subject:
+    """The subject of the owner's input, or of ``task_id`` for a caller that has none."""
+    if reads.input is None:
+        return _Subject(frozenset(), frozenset({task_id} - {None}), frozenset(), frozenset())
+    source, connection = reads.input, reads.connection
+    cards, tasks, texts = _source_signoffs(reads), set(_linked_tasks(reads)), []
+    for card in cards:
+        tasks |= _card_tasks(connection, card)
+        shown = connection.execute("SELECT preview_json FROM signoffs WHERE id=?", (card,)).fetchone()[0]
+        texts += _texts(json.loads(shown or "null"))
+    form, _, message = source.source_id.rpartition(":")
+    row = connection.execute(_MESSAGES[form], (message,)).fetchone() if form in _MESSAGES else None
+    if row is not None:
+        texts += [row[0]] if form else _texts(json.loads(row[0]))
+        tasks |= {row[1]} - {None}
+    if source.source_kind == "signoff_submission":
+        tasks.update(task for task, in connection.execute(
+            "SELECT task_id FROM signoff_submission_tasks WHERE submission_id=?", (source.source_id,)))
+    return _Subject(frozenset(cards), frozenset(tasks), frozenset({source.source_id, message}),
+                    frozenset(_word(word) for text in texts for word in _WORDS.findall(text)))
+
+
+def _card_tasks(connection, card):
+    """The Tasks a card waits for or reports on."""
+    return {task for task, in connection.execute(
+        "SELECT source_id FROM signoff_source_links WHERE signoff_id=? AND source_type='task' "
+        "UNION SELECT task_id FROM signoff_report_tasks WHERE signoff_id=?", (card, card))}
+
+
+def _card_belongs(reads, subject, card):
+    """Whether a card is the request's, is on one of its Tasks, or proposes a change that names it."""
+    if card in subject.cards or _card_tasks(reads.connection, card) & subject.tasks:
+        return True
+    change = reads.connection.execute("SELECT change_set FROM signoffs WHERE id=?", (card,)).fetchone()[0]
+    return subject.named(reads.connection, _texts(json.loads(change)["arguments"]))
 
 
 # ----- evidence ------------------------------------------------------------------------------------------------------
@@ -335,18 +448,34 @@ def check_evidence(service, ctx, evidence, uow, *, not_before=None, record=None,
 
 def _proven(reads, evidence, not_before, task_id) -> ClauseVerdict:
     proof = {"receipt": _receipt, "reply": _reply, "outcome": _outcome, "action": _action}[evidence.kind]
-    return ACCEPTED if proof(reads, evidence.id, not_before, task_id) else missing("evidence")
+    return proof(reads, evidence.id, not_before, _subject(reads, task_id))
 
 
-def _receipt(reads, identity, not_before, task_id):
+def _unproven(reads, why) -> ClauseVerdict:
+    """Refused, with the proof that work of any kind can have."""
+    if reads.input is None:
+        return missing("evidence", why=f"{why}.")
+    name = next(iter(_source_signoffs(reads)), reads.input.source_id)
+    name = public_ids.registered(reads.connection, name) or name
+    return missing("evidence", why=f"{why}. Accepted for any finished work: the action_id of an Action recorded after the "
+                                   f"request with task_id (a Task of this request) or evidence.request {name}.")
+
+
+def _receipt(reads, identity, not_before, subject):
     found = resolve_receipt_id(reads.connection, reads.app.registry, identity)
-    if found is None or not found.complete or _older(found.saved_at, not_before):
-        return False
-    if found.principal_id == reads.ctx.principal_id:
-        return True
-    linked = [task_id] if reads.input is None else _linked_tasks(reads)
-    return any(found.principal_id in task["worker_ids"]
-               for task in map(reads.task, linked) if task is not None)
+    if found is None:
+        return _unproven(reads, "This is not the receipt ID of a saved change that can prove work")
+    if not found.complete:
+        return _unproven(reads, f"The change of this receipt is not finished ({found.state})")
+    if _older(found.saved_at, not_before):
+        return _unproven(reads, "This receipt is older than the request")
+    if found.principal_id != reads.ctx.principal_id and not any(
+            found.principal_id in task["worker_ids"] for task in map(reads.task, subject.tasks) if task is not None):
+        return _unproven(reads, "This receipt is of someone who is no Worker of a Task of this request")
+    if reads.input is None or not subject.records.isdisjoint(_texts(found.data)) or (
+            found.signoff_id is not None and _card_belongs(reads, subject, found.signoff_id)):
+        return ACCEPTED
+    return _unproven(reads, "This receipt is of a change to something other than the card or a Task of this request")
 
 
 def _linked_tasks(reads):
@@ -363,50 +492,58 @@ def _linked_tasks(reads):
     return list(dict.fromkeys(tasks))
 
 
-def _reply(reads, identity, not_before, task_id):
+def _reply(reads, identity, not_before, subject):
     if reads.input is not None:
-        if not _answered(reads, identity):
-            return False
-        return not _older(_reply_time(reads, identity), not_before)
-    task = reads.task(task_id)
-    if task is None:
-        return False
-    reply = reads.owner_comment(task["project_id"], task["id"], identity)
-    return reply is not None and reads.by_agent(reply["recorder_id"], reply["created_at"]) and not _older(reply["created_at"], not_before)
+        why = _unanswered(reads, identity)
+        return missing("evidence", why=why) if why else ACCEPTED
+    for task in filter(None, map(reads.task, subject.tasks)):
+        reply = reads.owner_comment(task["project_id"], task["id"], identity)
+        if reply is not None and reads.by_agent(reply["recorder_id"], reply["created_at"]) and not _older(reply["created_at"], not_before):
+            return ACCEPTED
+    return _unproven(reads, "This is no comment of an agent to the owner on the Task")
 
 
-def _reply_time(reads, identity):
-    """When an accepted reply was written; its ID names one message of one of these tables."""
-    named = identity.partition(":")[2] or identity
-    for table, column in (("thread_messages", "created_at"), ("signoff_notes", "created_at"), ("focus_notes", "created_at"),
-                          ("owner_conversation_messages", "created_at"), ("native_replies", "completed_at")):
-        row = reads.connection.execute(f"SELECT {column} FROM {table} WHERE id=?", (named,)).fetchone()
-        if row is not None:
-            return row[0]
-
-
-def _outcome(reads, identity, not_before, task_id):
+def _outcome(reads, identity, not_before, subject):
     outcome = reads.outcome(identity)
-    if outcome is None or outcome["state"] != "satisfied":
-        return False
+    if outcome is None:
+        return _unproven(reads, "No Task outcome you can read has this ID")
     row = reads.connection.execute("SELECT label, created_at FROM task_outcome_evidence WHERE id=?", (outcome["evidence_id"],)).fetchone()
-    return row is not None and row["label"] in PROOF_LABELS and not _older(row["created_at"], not_before)
+    if outcome["state"] != "satisfied" or row is None or row["label"] not in PROOF_LABELS:
+        return _unproven(reads, "This outcome is not verified and the owner did not confirm it")
+    if _older(row["created_at"], not_before):
+        return _unproven(reads, "This outcome was settled before the request")
+    asked_in = (outcome["source_ref"] or "").partition("#")[0].partition(":")[2]
+    if reads.input is None or outcome["task_id"] in subject.tasks or asked_in in subject.own:
+        return ACCEPTED
+    return _unproven(reads, "This outcome is on a Task that is not of this request")
 
 
-def _action(reads, identity, not_before, task_id):
+def _action(reads, identity, not_before, subject):
     action = reads.action(identity)
-    if action is None or action["withdrawn"] or _older(action["created_at"], not_before):
-        return False
-    named = action["refs_json"].get("signoff")
-    if not named:
-        return False
-    # An Action's refs are stored as the recorder wrote them, so this one may be the Signoff's public ID.
-    found = public_ids.resolve(reads.connection, named)
-    signoff = reads.signoff(found[1] if found else named)
-    return signoff is not None and signoff["state"] == "applied" and signoff_complete(reads.connection, signoff["id"])
+    if action is None or action["withdrawn"]:
+        return _unproven(reads, "No Action you can read has this ID")
+    if _older(action["created_at"], not_before):
+        return _unproven(reads, "This Action was recorded before the request")
+    refs = action["refs_json"]
+    # An Action's refs are stored as the recorder wrote them, so the Signoff may be named by its public ID.
+    found = public_ids.resolve(reads.connection, refs.get("signoff"))
+    card = reads.signoff(found[1] if found else refs.get("signoff"))
+    applied = card is not None and card["state"] == "applied" and signoff_complete(reads.connection, card["id"])
+    if card is not None and card["id"] not in subject.cards:
+        if not applied and card["category"] != "input_request":
+            return _unproven(reads, f"This Action names a Signoff whose change was not carried out ({card['state']})")
+        if applied and (reads.input is None or _card_belongs(reads, subject, card["id"])):
+            return ACCEPTED
+    if subject.named(reads.connection, [refs[key] for key in EVIDENCE_KEYS if refs.get(key)]):
+        return ACCEPTED if applied and card["id"] not in subject.cards else REPORTED
+    return _unproven(reads, "This Action names neither the card, a Task, a link or file, nor the ID of this request")
 
 
 # ----- waiting -------------------------------------------------------------------------------------------------------
+
+
+ENDED = ("ref names nothing that is still open: it must be a record you can read, not settled yet and not this request itself. "
+         "A to-read card with the answer is no dependency: send it as kind answer, with its ID as reply_id.")
 
 
 def _untracked(reads, item):
@@ -530,14 +667,17 @@ class ClauseRules:
                 # A same-turn answer in direct chat, before its reply row exists.
                 current = (reads.input.source_kind == "owner_chat"
                            and reads.ctx.principal_id == configured_ordubashy(reads.uow))
-                return ACCEPTED if current else missing("reply_id")
-            return ACCEPTED if _answered(reads, item.reply_id) else missing("reply_id")
+                return ACCEPTED if current else missing("reply_id", why=not_in_chat(reads.input.source_kind))
+            why = _unanswered(reads, item.reply_id)
+            return missing("reply_id", why=why) if why else ACCEPTED
         fields = _untracked(reads, item)
         if item.kind == "blocker" and not item.blocker.strip():
             fields.append("blocker")
+        why = ""
         if item.kind == "dependency" and not _waits_on(reads, item):
             fields.append("ref")
-        return missing(*fields) if fields else ACCEPTED
+            why = ENDED
+        return missing(*fields, why=why) if fields else ACCEPTED
 
 
-__all__ = ["ClauseRules", "check_evidence"]
+__all__ = ["ENDED", "ClauseRules", "check_evidence", "not_in_chat"]

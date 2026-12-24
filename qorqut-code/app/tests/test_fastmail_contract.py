@@ -238,9 +238,11 @@ class FastmailCase(Case):
         self.found = registry.ExtensionRegistry(found, changes=self.base.database.assembly.change_publisher, code=loaded)
         self.found.sync(self.base.database, layer)
         self.programs = ProgramRegistry()
+        self.contact_sources = {}
         profile = NS(data={"role": {"id": "ordubashy"}, "status": "active"}, scope=NS(kind="ecosystem"))
         runtime = NS(paths=NS(instance_root=self.instance), database=self.base.database, application=self.base.application,
                      programs=self.programs, resolver=NS(profile=lambda principal, connection=None: (profile, None)), native_chat=None,
+                     contact_times=NS(provide=self.contact_sources.__setitem__),
                      extension_private=lambda ext_id: PrivateFolder(self.instance, ext_id))
         registry.install_code(runtime, self.found, self.base.application.registry)
         self.programs.freeze()
@@ -300,6 +302,7 @@ class FreshTest(FastmailCase):
         self.assertEqual(set(registry_.extension_policy_rules) & set(TOOLS), set(SENDS))
         self.assertTrue(set(SENDS) <= set(registry_.extension_global_discovery))
         self.assertEqual({name for name in registry_.extension_operation_guidance if name in TOOLS}, set())
+        self.assertEqual(list(self.contact_sources), ["fastmail"])
 
     def test_the_members_follow_the_contract(self):
         extension = self.extension

@@ -538,7 +538,10 @@ class Gmail:
         return _normalize_message(raw, REQUEST_HEADER)
 
     def account_message(self, identity, *, body=True):
-        raw = self._jmap_like(self._get_message(identity, "full"), bodies=body)
+        # Without the body Gmail is asked for the headers alone, so no content is fetched at all.
+        raw = self._jmap_like(self._get_message(identity, "full" if body else "metadata"), bodies=body)
+        if not body:
+            raw.update(textBody=[], htmlBody=[], attachments=[])
         return {"message": self.normalize(raw), "expected_state": raw["historyId"] or None}
 
     def account_raw(self, identity, *, metadata=False):
@@ -579,6 +582,10 @@ class Gmail:
     def _quoted(value):
         return '"' + " ".join(str(value).replace('"', " ").split()) + '"'
 
+    def _address_term(self, field, value):
+        plain = re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_{}|~@-]+", value)
+        return f"{field}:" + (value if plain else self._quoted(value))
+
     @staticmethod
     def _epoch(value):
         try:
@@ -594,8 +601,15 @@ class Gmail:
             if key == "q":
                 terms.append(value)
             elif key in {"from", "to"}:
-                terms.append(f"{key}:" + (value if re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_{}|~@-]+", value)
-                    else self._quoted(value)))
+                terms.append(self._address_term(key, value))
+            elif key == "correspondent":
+                # Mail the address sent, or mail this account sent to it. Trash and spam stay out of a search by
+                # themselves; drafts have to be named.
+                # ASSUMED: ``{a b}`` is Gmail's "a or b" and ``(a b)`` its "a and b", and the two nest as written here
+                # (its search help names both; its API reference is silent).
+                received = self._address_term("from", value)
+                copied = " ".join(self._address_term(field, value) for field in ("to", "cc", "bcc"))
+                terms.append("{" + received + " (in:sent {" + copied + "})} -in:drafts")
             elif key == "subject":
                 terms.append("subject:" + self._quoted(value))
             elif key == "in_mailbox":

@@ -57,6 +57,7 @@ class NativeBackend:
         self._working = {}
         self.adopt = None
         self.release_held = None
+        self.usage_limits = None
         self.session_work = SessionWork()  # Chat's own replaces it (``NativeChat``)
         arbiter.wake = self.wake
 
@@ -163,6 +164,9 @@ class NativeBackend:
                     workflow_runs.step()
 
     def _start_session_work(self) -> None:
+        # The agents a usage limit stopped (``usage_limits.py``): those that are due are told to carry on. Never a wait.
+        if self.usage_limits is not None:
+            self.usage_limits.step()
         # Qorqut's own compaction of every agent's conversation (``compaction.py``): one stage per pass, never a wait.
         compaction = getattr(self.runtime, 'compaction', None)
         if compaction is not None:

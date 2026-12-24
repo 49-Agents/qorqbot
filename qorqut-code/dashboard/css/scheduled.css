@@ -1,13 +1,8 @@
-/* Read-only Scheduled tab (js/scheduled.js). Reuses list rows, headings and tokens from tasks.css / agent-work.css / global-tasks.css. */
+/* Read-only Scheduled tab (js/scheduled.js). Section headings and tokens are the Tasks page's (css/tasks.css). */
 .tasks .tbody.sched-host { padding: 0; overflow: hidden; }
-.sched { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--fg); }
-.sched-head {
-  display: flex; flex-direction: column; gap: 8px;
-  padding: 12px 18px 10px; border-bottom: 1px solid var(--line);
-}
-.sched-views {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
-}
+.sched { display: flex; flex-direction: column; height: 100%; min-height: 0; color: var(--fg); container-type: inline-size; }
+.sched-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 18px 10px; }
+.sched-views { display: flex; align-items: center; gap: 4px; }
 .sched .sched-head .sched-views button.sched-vbtn {
   height: 28px; min-height: 28px; padding: 0 9px;
   border: 1px solid transparent; border-radius: var(--r-sm, 6px);
@@ -15,64 +10,58 @@
   cursor: pointer; transform: none; box-shadow: none;
 }
 .sched .sched-head .sched-views button.sched-vbtn:hover { background: var(--hover); color: var(--fg); }
-.sched .sched-head .sched-views button.sched-vbtn[aria-pressed="true"] {
-  background: var(--nav-selected, var(--hover)); border-color: var(--line); color: var(--fg);
-}
-.sched-filters {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-}
+.sched .sched-head .sched-views button.sched-vbtn[aria-pressed="true"] { background: var(--nav-selected, var(--hover)); color: var(--fg); }
 .sched .sched-select {
-  height: 28px; max-width: 170px; padding: 0 26px 0 8px; border: 1px solid var(--line-2);
-  border-radius: var(--r-sm, 6px); background-color: var(--surface); color: var(--fg-2);
-  font: 400 12px/1.2 var(--sans);
+  height: 28px; min-width: 0; max-width: 150px; padding: 0 24px 0 8px; border: 0;
+  border-radius: var(--r-sm, 6px); background-color: transparent; color: var(--fg-2); font: 400 12px/1.2 var(--sans);
 }
-.sched-tz {
-  font: 400 11px/1.2 var(--sans); color: var(--fg-3); padding: 0 4px;
-}
-.sched-body {
-  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 12px 18px 40px;
-}
-.sched-body .tsec { margin-bottom: 26px; }
+.sched .sched-select:hover { background-color: var(--hover); color: var(--fg); }
+.sched-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 8px 18px 40px; }
+.sched-body .tsec { margin-bottom: 22px; }
 .sched-body .tsec:last-child { margin-bottom: 0; }
-.sched-body .tsh { padding: 0 12px; }
-.sched-row { cursor: default; }
+.sched-body .tsh { padding: 0 9px; }
+
+/* A row is one line: when, what, one quiet note, who. Times and agents keep to columns of one width, so rows line up. */
+.sched-item { border: 0; border-radius: var(--r-sm, 6px); }
+.sched-item[open] { background: var(--hover); }
+.sched .sched-row {
+  display: flex; align-items: center; gap: 12px; min-height: 34px; padding: 0 9px; border-radius: inherit;
+  font: 400 12px/1.3 var(--sans); color: var(--fg-2); cursor: pointer; list-style: none;
+}
+.sched-row::-webkit-details-marker { display: none; }
 .sched-row:hover { background: var(--hover); }
-.sched-kind-icon {
-  flex: none; display: inline-flex; align-items: center; justify-content: center;
-  width: 20px; height: 20px; color: var(--fg-2);
-}
-.sched-kind-icon svg { width: 15px; height: 15px; }
-.sched-main { min-width: 0; }
-.sched-line {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 0 5px;
-  margin-top: 2px; font: 400 11px/1.45 var(--sans); color: var(--fg-2);
-  white-space: normal;
-}
-.sched-sep { color: var(--fg-3); }
-.sched-who {
-  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0;
-}
-.sched-who-item {
-  display: inline-flex; align-items: center; gap: 4px; min-width: 0;
-}
-.sched-who .identity-avatar { width: 15px; height: 15px; font-size: 8.5px; }
+.sched-row:focus-visible { outline: 2px solid var(--fg-2); outline-offset: -2px; }
+.sched-lead { flex: none; width: 58px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sched-plain .sched-lead { display: none; }
+.sched-title { flex: 1; min-width: 0; font-size: 13px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Opened, the row shows its whole title. */
+.sched .sched-item[open] .sched-row { align-items: flex-start; padding-block: 8px; }
+.sched-item[open] .sched-title { white-space: normal; overflow-wrap: anywhere; }
+.sched-note { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-problem { flex: none; color: var(--danger); white-space: nowrap; }
+.sched-who { flex: none; display: flex; align-items: center; gap: 6px; width: 118px; min-width: 0; }
+.sched-who-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-who-more { flex: none; color: var(--fg-3); }
+.sched-who .identity-avatar { flex: none; width: 15px; height: 15px; font-size: 8.5px; }
 .sched-who .identity-avatar.identity-agent { border: 0; background: none; }
 .sched-who .identity-avatar svg { width: 13px; height: 13px; }
-.sched-tail { gap: 10px; }
-.sched-next {
-  font: 400 11px/1.2 var(--sans); font-variant-numeric: tabular-nums;
-  color: var(--fg-2); white-space: nowrap;
-}
-.sched-status {
-  font: 400 11px/1.2 var(--sans); color: var(--fg-3); white-space: nowrap;
-  max-width: 240px; overflow: hidden; text-overflow: ellipsis;
-}
-.sched-status-due { color: var(--warn); font-weight: 500; }
-.sched-status-failed, .sched-status-claim_failed { color: var(--danger); }
-.sched-status-succeeded, .sched-status-done, .sched-status-published, .sched-status-filed { color: var(--fg-2); }
-.sched-cost {
-  font: 400 11px/1.2 var(--mono); font-variant-numeric: tabular-nums;
-  color: var(--fg-2); white-space: nowrap;
-}
-.sched-empty { padding: 14px 12px; font: 400 12px/1.5 var(--sans); color: var(--fg-3); }
+
+/* Under an opened row: the wording behind the title, then the rest as label and value. */
+.sched-detail { padding: 0 9px 12px 79px; font: 400 12px/1.5 var(--sans); color: var(--fg-2); }
+.sched-plain .sched-detail { padding-left: 9px; }
+.sched-detail p { margin: 0 0 8px; max-width: 680px; color: var(--fg); white-space: pre-line; overflow-wrap: anywhere; }
+.sched-detail ul { margin: 0; padding: 0; list-style: none; }
+.sched-detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 14px; margin: 0; }
+.sched-detail dt { color: var(--fg-3); }
+.sched-detail dd { margin: 0; overflow-wrap: anywhere; }
+
+.sched-empty { padding: 14px 9px; font: 400 12px/1.5 var(--sans); color: var(--fg-3); }
 .sched-error { padding: 16px 18px; font: 400 12px/1.5 var(--sans); color: var(--fg-2); }
+
+/* Narrow panes: the agent is its icon only, and an opened row uses the full width. */
+@container (max-width: 560px) {
+  .sched-head, .sched-body { padding-inline: 10px; }
+  .sched-who { width: auto; }
+  .sched-who-name { display: none; }
+  .sched-detail { padding-left: 9px; }
+}

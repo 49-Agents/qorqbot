@@ -147,6 +147,7 @@ class Execution:
     execution_states = ("not_started", "applied")
     def execution_state(self, row, uow=None): return "applied" if row["state"] == "applied" else "not_started"
     def execution_sql(self, alias): return "'not_started'"
+    def job_state(self, job): return "completed"
 class Peers:
     def configured_ordubashy(self, uow): return None
 class Tasks:

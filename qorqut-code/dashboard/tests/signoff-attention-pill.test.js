@@ -51,6 +51,14 @@ test('a capsule names what is wanted: an approval, something to read, or a brows
   assert.equal(heading('browser_action'), 'Browser action needed');
 });
 
+test('the newest delivery is shown, though an older one is still open', () => {
+  const t = setup([{id: 'd1', kind: 'individual', items: [item('s1', 'p', 'Project')]}, {id: 'd2', kind: 'individual', items: [item('s2', 'p', 'Project')]}]);
+  assert.equal(t.host.dataset.delivery, 'd2');
+  t.context.sub.sgAttention.deliveries = [...t.context.sub.sgAttention.deliveries, {id: 'd3', kind: 'summary', items: [item('s1', 'p', 'Project')]}];
+  t.context.sub.sgAttentionPaint();
+  assert.equal(t.host.dataset.delivery, 'd3');
+});
+
 test('a grouped capsule opens its single project list, or lists projects in Focus', async () => {
   const one = setup([{id: 'd2', kind: 'group', items: [item('a', 'p', 'Project'), item('b', 'p', 'Project')]}]);
   await one.handlers.click({target: one.pill});

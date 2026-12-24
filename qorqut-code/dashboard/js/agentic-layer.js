@@ -74,7 +74,8 @@ function agenticLayerMount(root, options = {}) {
       if (!current() || ticket !== treeTicket) return;
       const expanded = new Set(Array.from(tree.querySelectorAll('details[open]'), el => el.dataset.path));
       tree.replaceChildren();
-      const picker = node('button', 'btn agentic-layer-rule-picker', 'New skill rule'); picker.type = 'button'; picker.onclick = () => { showPicker(); void refreshRules(); }; tree.append(picker);
+      const all = node('button', 'btn agentic-layer-rule-picker', 'Preferences for all agents'); all.type = 'button'; all.onclick = () => open('user-preferences/SKILL.md'); tree.append(all);
+      const picker = node('button', 'btn agentic-layer-rule-picker', 'Preferences for a skill'); picker.type = 'button'; picker.onclick = () => { showPicker(); void refreshRules(); }; tree.append(picker);
       paintTree(result.areas, tree, false, expanded);
     } catch (error) { if (current() && ticket === treeTicket) tree.textContent = error.serverMessage || error.message; }
   }
@@ -92,7 +93,7 @@ function agenticLayerMount(root, options = {}) {
       if (!matches.length) list.append(node('p', '', 'No skills found.'));
       for (const skill of matches) {
         const button = node('button', 'agentic-layer-entry'); button.type = 'button';
-        button.append(node('span', '', `${skill.name} · ${skill.key}${skill.has_rule ? ' · has rule' : ''}`));
+        button.append(node('span', '', `${skill.name} · ${skill.key}${skill.has_preferences ? ' · has preferences' : ''}`));
         button.onclick = () => { openRule(skill); picker.remove(); }; list.append(button);
       }
     };
@@ -102,9 +103,9 @@ function agenticLayerMount(root, options = {}) {
   async function refreshRules() {
     const ticket = ++rulesTicket;
     try {
-      const result = coreData(await post('/root/operations/skill_rules_list', {}));
+      const result = coreData(await post('/root/operations/preferences_list', {}));
       if (!current() || ticket !== rulesTicket) return;
-      skills = result.skills || []; rules = result.rules || []; rulesError = '';
+      skills = result.skills || []; rules = result.preferences || []; rulesError = '';
     } catch (error) { if (!current() || ticket !== rulesTicket) return; rulesError = error.serverMessage || error.message; }
     paintRuleDetails();
     const picker = tree.querySelector('.agentic-layer-picker');
@@ -115,14 +116,14 @@ function agenticLayerMount(root, options = {}) {
     const status = file.querySelector('[data-rule-status]');
     if (status) {
       const rule = rules.find(item => item.path === selected.path);
-      status.textContent = rulesError ? `Rule status unavailable: ${rulesError}` : rule ? `Rule status: ${rule.status}${rule.reason ? ' — ' + rule.reason : ''}` : selected.isNew ? 'New rule' : 'Rule status unavailable.';
+      status.textContent = rulesError ? `Status unavailable: ${rulesError}` : rule ? `Status: ${rule.status}${rule.reason ? ' — ' + rule.reason : ''}` : selected.isNew ? 'New preferences' : 'Status unavailable.';
     }
     const owner = file.querySelector('[data-owner-rule]');
     if (owner) {
       const matches = skills.filter(skill => skill.name === agenticLayerSkillName(saved));
       owner.hidden = !matches.length;
       if (matches.length) {
-        owner.textContent = matches.some(skill => skill.has_rule) ? 'Owner rule' : 'Add owner rule';
+        owner.textContent = matches.some(skill => skill.has_preferences) ? 'Preferences' : 'Add preferences';
         owner.onclick = () => { if (matches.length === 1) openRule(matches[0]); else showPicker(matches[0].name); };
       }
     }
@@ -140,7 +141,7 @@ function agenticLayerMount(root, options = {}) {
     const header = node('header', 'agentic-layer-head'), back = node('button', 'agentic-layer-back', '← Files');
     back.type = 'button'; back.onclick = () => shell.classList.remove('has-file');
     const title = node('strong', 'agentic-layer-title'); title.dataset.fileName = ''; header.append(back, title);
-    if (data.path.endsWith('/SKILL.md') && data.text) { const owner = node('button', 'btn', 'Add owner rule'); owner.type = 'button'; owner.dataset.ownerRule = ''; owner.hidden = true; header.append(owner); }
+    if (data.path.endsWith('/SKILL.md') && data.text) { const owner = node('button', 'btn', 'Add preferences'); owner.type = 'button'; owner.dataset.ownerRule = ''; owner.hidden = true; header.append(owner); }
     if (data.editable) {
       if (!data.isNew) { const remove = node('button', 'btn', 'Delete'); remove.type = 'button'; remove.dataset.delete = ''; remove.onclick = deleteFile; header.append(remove); }
       if (data.text) { const save = node('button', 'btn agentic-layer-save', 'Save'); save.type = 'button'; save.dataset.save = ''; save.onclick = saveFile; header.append(save); }
@@ -158,7 +159,7 @@ function agenticLayerMount(root, options = {}) {
   }
   function openRule(skill) {
     const path = rulePath(skill);
-    if (skill.has_rule) open(path);
+    if (skill.has_preferences) open(path);
     else {
       if (selected?.path === path) { shell.classList.add('has-file'); return; }
       if (!canLeave()) return;

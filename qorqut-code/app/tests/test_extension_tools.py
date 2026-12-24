@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 import no_real_clients  # noqa: F401 - before every product import
-from qorqut_operations.background import BackgroundAuthority, ProgramRegistry
+from qorqut_operations.background import BackgroundAuthority, ProgramPending, ProgramRegistry
 from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDecision, new_id, plain
 from qorqut_operations.storage.repositories import decode_row
 
@@ -331,6 +331,17 @@ class InstallTest(ToolsCase):
                                                                           .read_text())["extensions"][0], "platforms": ["mac"]}]})
         self.assertEqual(plain(self.ask(tools.INSTALL_TOOL).error)["message"], "It runs only on mac, not on linux.")
 
+    def test_two_approved_together_are_both_carried_out_one_after_the_other(self):
+        row = self.held(tools.INSTALL_TOOL)
+        first = change._new_change(change.REMOVE, "other", None, None, None, None, None)
+        change._write(self.paths, first, self.restart, "remove extension other", lambda: None)
+        job = self.approve(row)
+        self.assertIsInstance(self.run_job(job), ProgramPending)
+        self.assertEqual((change.pending(self.paths)["id"], self.notes(row["id"])), ("other", []))
+        self.next_start()
+        self.assertTrue(self.run_job(job).data["staged"])
+        self.assertEqual(change.pending(self.paths)["id"], "network")
+
     def test_another_change_waiting_is_refused(self):
         self.held(tools.INSTALL_TOOL)
         self.assertTrue(self.stage().staged)
@@ -391,7 +402,7 @@ class RemoveTest(ToolsCase):
         # replaced it, which is no outcome of its own.
         ordubashy = self.rt.coordinator.principal_id
         self.assertEqual(self.delivered(ordubashy, row["id"]), [])
-        self.assertEqual(self.delivered(ordubashy, new["id"])[-2:], ["action_outcome", "note_added"])
+        self.assertEqual(self.delivered(ordubashy, new["id"])[-1:], ["note_added"])
         self.assertEqual(self.signoff(row["id"])["state"], "conflicted")
 
     def test_the_owner_can_choose_nothing_else(self):

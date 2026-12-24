@@ -35,16 +35,18 @@ class RoleTextForOrdubashy(unittest.TestCase):
             return (messages / (name + ".md")).read_text(encoding="utf-8")
         core = message("ordubashy-core")
         self.assertNotIn("writing_style", core)
-        self.assertIn("owner_directive_capture", core)
-        self.assertIn("proposed_rule", core)
-        self.assertIn("Only the Learning Applier publishes", core)
+        self.assertIn("preference_set", core)
+        self.assertIn("preferences_list", core)
+        self.assertIn("owner approves the diff", core)
+        self.assertNotIn("owner_directive_capture", core)
         application = (root / "overseer/overseer-role-skills/native/skills/learning-application/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("instruction_behavior", application)
         self.assertIn("instruction_control", application)
         email = root / "operations/source-instructions/email/skills/email-management"
         for file in ("SKILL.md", "instance-template/SKILL.md", "instance-template/instructions.md"):
             guidance = (email / file).read_text(encoding="utf-8")
-            self.assertIn("owner_directive_capture", guidance)
+            self.assertIn("preference_set", guidance)
+            self.assertNotIn("owner_directive_capture", guidance)
             self.assertNotIn("as a flare", guidance.lower())
         review = (root / "overseer/overseer/instructions/record-direct-instruction.md").read_text(encoding="utf-8")
         self.assertIn("agentic_delta_proposal_get", review)
@@ -136,7 +138,7 @@ class OneCopy(unittest.TestCase):
         self.assertNotIn("Work loop", composition.SECTION_ORDER)
         with self.assertRaises(ValueError):
             composition.assemble_sections("", [("Role Work Loop", "a second copy")])
-        self.assertEqual(composition.INSTRUCTION_SECTIONS, frozenset(composition.SECTION_ORDER[:10]))
+        self.assertEqual(composition.INSTRUCTION_SECTIONS, frozenset(composition.SECTION_ORDER[:11]))
         # The sections that were rules before are still rules; the identity and what follows are still the context.
         self.assertIn("Engineering workspace and authority", composition.INSTRUCTION_SECTIONS)
         self.assertNotIn("Identity And Assignment", composition.INSTRUCTION_SECTIONS)

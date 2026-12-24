@@ -134,6 +134,7 @@ class RunCase(ExperienceCase):
         self.chat = chat = FakeChat()
         opener, applier_handle = self.opener, self.opener.handle
         opener.open, opener.turn_on, opener.turn_off, opener.forget = chat.open, chat.opener.turn_on, chat.opener.turn_off, chat.opener.forget
+        opener.busy = chat.opener.busy
         opener.managed = NS(snapshot=chat.managed.snapshot, close=chat.managed.close, forget=chat.managed.forget,
                             handle=lambda agent: chat.managed.handle(agent) or applier_handle(agent))
         self.runtime.native_chat.arbiter, self.runtime.native_chat.locks = chat.arbiter, chat.locks

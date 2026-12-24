@@ -52,8 +52,10 @@ the current record; only a change to the same field refuses it.
 The host permits only its currently configured Ordubashy to edit the profile or
 its incident relationships, through `personal_set` or `context_edit`, rechecking
 queued edits before publication. Other agents relay facts through the existing inbox. The ordinary
-propagator can read the node and link notes to it, but hands profile changes to
-Ordubashy. Its per-input operational-intake reminder includes automatic personal
+propagator can read the node and link notes to it, and maintains the owner's relationships with
+people: an edge in either direction between the record and another node whose `basic_entity_type`
+includes `person`, before and after the change. It hands every other profile change to Ordubashy.
+Its per-input operational-intake reminder includes automatic personal
 fact capture, sources and dates, explicit corrections and unresolved contradictions.
 Capture remains an agent responsibility; the hook does not verify factual accuracy
 or prove that a fact was saved. No profile UI is included; the first-conversation interview is the host's

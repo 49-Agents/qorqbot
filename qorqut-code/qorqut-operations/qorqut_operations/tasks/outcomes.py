@@ -2,7 +2,9 @@
 
 Authenticated owner decisions settle items through ``tasks_outcome_decide``. The
 agent that recorded an item may also settle it with a ``verified`` report naming
-what it checked; another agent (a worker) can only report progress.
+what it checked; another agent (a worker) can only report progress. A verified
+item that proves wrong is reopened by that agent or Ordubashy with a ``reopened``
+report naming the reason; one the owner settled is reopened by the owner alone.
 ``record_verified`` is a trusted host adapter port for provider readback.
 """
 from __future__ import annotations
@@ -15,6 +17,9 @@ from qorqut_operations.application.plans import DATE, IDENTITY, PlanBuilder, app
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
 from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.discussion.events import emit_event
+from qorqut_operations.discussion.follows import ThreadItem
+from qorqut_operations.discussion.threads import plan_comment
+from qorqut_operations.global_agents import is_coordinator
 from qorqut_operations.tasks import events
 from qorqut_operations.tasks.models import is_date, normalize_snooze
 from qorqut_operations.tasks.outcome_schema import PROJECT_UNRESOLVED_OUTCOMES, STALE_TASK_REOPEN
@@ -27,6 +32,7 @@ ENTRIES = tuple(CatalogEntry(name, False, 'records',
     owner_only=name == 'tasks_outcome_decide') for name in NAMES)
 SETTLED = ('satisfied', 'waived')
 NAMED_OUTCOMES = 20
+REOPENED = 'reopened'
 TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000}
 WHEN = {'type': 'string', 'maxLength': 64}
 REVISION = {'type': 'integer', 'minimum': 1}
@@ -138,7 +144,10 @@ def check_task_write(uow, change):
                               details={'outcome_ids': [row[0] for row in unresolved]})
     if task['status'] in ('done', 'cancelled') and proposed['status'] not in ('done', 'cancelled'):
         if uow.connection.execute(STALE_TASK_REOPEN.format(task_id='?'), (task['id'],)).fetchone():
-            raise DomainError('settled_outcomes', 'Reopen a named outcome with new authenticated owner direction, not a stale Task summary')
+            raise DomainError('settled_outcomes', 'The required results of this Task are settled; a status change alone does not reopen '
+                              'it. Reopen the wrong one: an agent with tasks_outcome_report label="reopened" and the reason in '
+                              'reference (ids: tasks_get include_settled_outcomes=true), the owner on the Task. What the owner '
+                              'settled, only they reopen.')
 
 
 class OutcomeOperations:
@@ -150,7 +159,7 @@ class OutcomeOperations:
                       resolve_namespace=task_namespace, locate_scope=self.tasks.lookup, supports_signoff=False,
                       description='Track each required outcome independently. A worker report or job acceptance is not completion. '
                                   'The agent that recorded an outcome settles it with '
-                                  'tasks_outcome_report label="verified" once it has checked the result itself; confirm/waive/reopen '
+                                  'tasks_outcome_report label="verified" once it has checked the result itself; confirm/waive '
                                   'requires the authenticated owner.')
         followup = {'next_actor_id': IDENTITY, 'next_check_at': WHEN}
         properties = {
@@ -159,7 +168,7 @@ class OutcomeOperations:
                        'due': DATE, **followup},
                       ('task_id', 'outcome_key', 'description', 'source_ref', 'evidence_key', 'evidence_requirement', 'next_actor_id', 'next_check_at')),
             NAMES[1]: ({'task_id': IDENTITY, 'outcome_id': IDENTITY, 'expected_outcome_revision': REVISION,
-                       'evidence_key': TEXT, 'reference': TEXT, 'label': {'enum': ['verified', 'worker_reported', 'unverified']},
+                       'evidence_key': TEXT, 'reference': TEXT, 'label': {'enum': ['verified', 'worker_reported', 'unverified', REOPENED]},
                        'blocker': TEXT, **followup},
                       ('task_id', 'outcome_id', 'expected_outcome_revision', 'evidence_key', 'reference', 'label')),
             NAMES[2]: ({'task_id': IDENTITY, 'outcome_id': IDENTITY, 'expected_outcome_revision': REVISION,
@@ -170,7 +179,9 @@ class OutcomeOperations:
                     **{**common, 'description': common['description'] + (
                         ' Use outcome_key on retry.' if name == NAMES[0] else
                         ' Copy outcome_id from id, expected_outcome_revision from revision, and evidence_key from the Task outcomes[].'
-                        ' For worker_reported or unverified, provide next_actor_id and next_check_at.' if name == NAMES[1] else '')},
+                        ' A verified result that proves wrong: label="reopened" with the reason in reference opens it and its'
+                        ' closed Task again; the Task keeps the reason.'
+                        ' For every label but verified, provide next_actor_id and next_check_at.' if name == NAMES[1] else '')},
                     **({'owner_only': True, 'owner_session': True, 'exposure': frozenset({'dashboard', 'worker'})}
                                if name == 'tasks_outcome_decide' else {}),
                     prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
@@ -187,6 +198,15 @@ class OutcomeOperations:
         return {'next_actor_id': args['next_actor_id'],
                 'next_check_at': normalize_snooze(args['next_check_at'], builder.at),
                 'check_attempts': 0, 'last_event_id': None}
+
+    @staticmethod
+    def require_reopenable(ctx, outcome, uow):
+        if outcome['state'] not in SETTLED:
+            raise DomainError('validation_error', 'Only a settled outcome needs reopening')
+        if uow.repository('task_outcome_evidence').get(outcome['evidence_id'], required=True)['label'] != 'verified':
+            raise DomainError('forbidden', 'The owner settled this outcome; only the owner reopens it, on the Task in the dashboard')
+        if ctx.principal_id != outcome['created_by'] and not is_coordinator(uow.connection, ctx.principal_id):
+            raise DomainError('forbidden', 'Only the agent that recorded this outcome, or Ordubashy, can reopen it; tell them the reason')
 
     def prepare(self, operation, ctx, args, options, uow):
         ctx = task_context(ctx, args, uow)
@@ -211,6 +231,7 @@ class OutcomeOperations:
             return builder.build()
         outcome = item(uow, task['id'], args['outcome_id'])
         require_revision(outcome, args['expected_outcome_revision'], argument='expected_outcome_revision')
+        reopening = args.get('decision') == 'reopen' or args.get('label') == REOPENED
         if operation == NAMES[2]:
             owner(ctx, uow)
             decision = args['decision']
@@ -225,9 +246,11 @@ class OutcomeOperations:
                 changes.update(self.next_check(ctx, args, uow, builder))
             reference = args['reason']
         else:
-            if outcome['state'] in SETTLED:
-                raise DomainError('revision_conflict', 'A report cannot reopen or overwrite a settled outcome',
-                                  current_revision=outcome['revision'])
+            if reopening:
+                self.require_reopenable(ctx, outcome, uow)
+            elif outcome['state'] in SETTLED:
+                raise DomainError('revision_conflict', 'This outcome is settled and a report does not change it. If the result is wrong, '
+                                  'reopen it with label="reopened" and the reason in reference', current_revision=outcome['revision'])
             if args['evidence_key'] != outcome['evidence_key']:
                 raise DomainError('validation_error', 'evidence_key does not match this outcome. Read this Task with '
                                   'tasks_get and use the current evidence_key and evidence_requirement for that outcome; '
@@ -240,15 +263,21 @@ class OutcomeOperations:
             else:
                 changes = dict(state='blocked' if args.get('blocker') else 'open', blocker=args.get('blocker'),
                                **self.next_check(ctx, args, uow, builder))
+            if reopening:
+                # The label says what holds now. The reason also stays in the Task's conversation, where the next report on
+                # this outcome does not replace it.
+                label, reference = 'unverified', 'Reopened: ' + reference
+                plan_comment(ctx, uow, builder, ThreadItem(ctx.project_id, 'task', task['id']), note=reference, summary=None,
+                             refs=(), relay=None, resolve=lambda refs: None, operation_name='tasks_comment', outcome=True)
         evidence_id = str(uuid4())
         builder.record('task_outcome_evidence', evidence_id, None, dict(id=evidence_id, outcome_id=outcome['id'],
                        outcome_revision=outcome['revision'], evidence_key=outcome['evidence_key'], label=label,
                        reference=reference, recorded_by=ctx.principal_id, created_at=builder.at), project_id=None)
         builder.record('task_outcomes', outcome['id'], outcome, {**changes, 'evidence_id': evidence_id, 'updated_at': builder.at}, project_id=None)
-        if operation == NAMES[2] and args['decision'] == 'reopen':
+        if reopening:
             # Preserve the named item's accountable ancestry. These container writes
-            # use the same authenticated, revision-pinned plan; no raw data repair,
-            # unrelated outcome transition, or sibling reopening is needed.
+            # use the same revision-pinned plan; no raw data repair, unrelated outcome
+            # transition, or sibling reopening is needed.
             container = task
             while container:
                 if container['status'] in ('done', 'cancelled') or container['archived']:
@@ -269,8 +298,10 @@ class OutcomeOperations:
         guard_plan(ctx, plan, uow)
         task_id = plan.arguments['task_id']
         self.tasks.require(ctx, uow, task_id)
-        before = {c.resource.resource_id: events.state(uow, ctx.project_id, c.resource.resource_id)
-                  for c in plan.changes if c.resource.resource_type == 'tasks' and c.action == 'update'}
+        comments = [plain(c.values) for c in plan.changes if c.resource.resource_type == 'thread_messages']
+        written = [c.resource.resource_id for c in plan.changes if c.resource.resource_type == 'tasks' and c.action == 'update']
+        before = {identity: events.state(uow, ctx.project_id, identity)
+                  for identity in dict.fromkeys([*written, *([task_id] if comments else [])])}
         apply_records(ctx, plan, uow)
         notice = None
         if plan.operation_name == NAMES[2]:
@@ -287,9 +318,10 @@ class OutcomeOperations:
                                 responsibility=True, **notice)
         for identity, prior in before.items():
             # Refresh history/boards for each container, but only the named
-            # Task gets an inbox event from this explicit owner decision.
-            self.tasks.announce(ctx, uow, plan, prior, events.state(uow, ctx.project_id, identity), [],
-                                emit=identity == task_id, outcome_notice=notice if identity == task_id else None)
+            # Task gets an inbox event from this explicit decision.
+            named = identity == task_id
+            self.tasks.announce(ctx, uow, plan, prior, events.state(uow, ctx.project_id, identity), comments if named else [],
+                                emit=named, outcome_notice=notice if named else None)
         return self.tasks.read('tasks_get', ctx, {'task_id': task_id}, uow)
 
 
@@ -359,8 +391,10 @@ def reconcile_outcomes(uow, routing, *, now=None, limit=500):
         else:
             next_check = None if exhausted else timestamp(lambda: datetime.fromisoformat(at.replace('Z', '+00:00')) + timedelta(minutes=5 * 2 ** (attempt - 1)))
             blocker = 'Verification delivery blocked: no eligible responsible agent' + ('; retry limit reached' if exhausted else '')
-        uow.repository('task_outcomes').update(outcome['id'], dict(next_check_at=next_check, check_attempts=attempt,
-            last_event_id=event_id, state='blocked' if exhausted or event_id is None else outcome['state'],
-            blocker=blocker, updated_at=at), expected_revision=outcome['revision'])
+        # A reminder reports nothing, so it leaves the revision alone: a report or an owner decision made from the earlier
+        # reading still counts. The row was read in this same writing transaction.
+        uow.connection.execute('UPDATE task_outcomes SET next_check_at=?,check_attempts=?,last_event_id=?,state=?,blocker=?,'
+            'updated_at=? WHERE id=?', (next_check, attempt, event_id,
+            'blocked' if exhausted or event_id is None else outcome['state'], blocker, at, outcome['id']))
         result.append({'task_id': task['id'], 'outcome_id': outcome['id'], 'event_id': event_id, 'blocked': exhausted or event_id is None})
     return result

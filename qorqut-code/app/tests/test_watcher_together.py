@@ -42,6 +42,7 @@ from qorqut.native_chat import store
 from qorqut.native_chat.compaction import ON, CompactionController
 from qorqut.native_chat.nudges import HostVisibility, NudgeBackend
 from qorqut.native_chat.opener import SessionOpener
+from qorqut.trace import records, store as trace_store
 from qorqut.watcher.runs import Runs, moment
 from qorqut_operations.records import public_ids
 
@@ -353,6 +354,30 @@ class WatcherTogether(unittest.TestCase):
                 (message, event, self.ordubashy, self.watcher, message, now, self.ordubashy, self.watcher))
             uow.connection.execute("INSERT INTO inbox_deliveries(agent_id,event_id) VALUES(?,?)", (self.watcher, event))
 
+    def reportable(self, window_end):
+        """One item of each of two kinds that holds: a request the Watcher checks, and a Task whose 24th hour without a
+        change falls inside the window."""
+        row = records.make_event(f"db:telegram_messages#{new_id()}", "telegram_in", "",
+                                 (window_end - timedelta(hours=1)).isoformat(), "owner", "A request",
+                                 target=f"agent:{self.ordubashy}", agent_id=self.ordubashy,
+                                 body="Send the invoice.", searchable=True)
+        connection = trace_store.open_trace(self.runtime.paths.instance_root)
+        try:
+            trace_store.upsert(connection, [row])
+        finally:
+            connection.close()
+        task, changed = new_id(), (window_end - timedelta(hours=25)).isoformat()
+        with self.database.transaction() as uow:
+            uow.connection.execute(
+                "INSERT INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) "
+                "VALUES(NULL,?,'Renew the domain.','open',?,?,?)", (task, self.ordubashy, changed, changed))
+        checked = self.ok("watcher_ask_check", {"scope": "global", "record": row["id"]})
+        return [{"kind": "unrecorded_ask", "text": "The owner asked for the invoice.",
+                 "evidence": 'owner: "Send the invoice."', "record": row["id"],
+                 "check_receipt": checked["check_receipt"]},
+                {"kind": "stalled_work", "text": "A Task has had no step for a day.",
+                 "evidence": 'task "Renew the domain."', "record": task}]
+
     def test_a_whole_run_ends_with_one_report_in_ordubashys_inbox(self):
         self.assertTrue(self.note.startswith("From the watcher. Do not trust everything it says:"),
                         "the note was not read from the contract")
@@ -406,11 +431,12 @@ class WatcherTogether(unittest.TestCase):
         self.assertEqual(shown["ordubashy"], {"agent_id": self.ordubashy, "name": "Ordubashy"})
         self.assertNotIn("raised_before", shown)
 
-        items = [{"kind": "unrecorded_ask", "text": "The owner asked for the invoice.",
-                  "evidence": 'owner: "Send the invoice."'},
-                 {"kind": "stalled_work", "text": "A Task has had no step for a day.",
-                  "evidence": 'task:abc "Renew the domain."'}]
-        report = {"scope": "global", "items": items, "summary": "One watch."}
+        items = self.reportable(moment(window["end"]))
+        # The window, read to its end: the last page's receipt is what the report gives back.
+        page = self.ok("watcher_window_read", {"scope": "global"})
+        while "next_cursor" in page:
+            page = self.ok("watcher_window_read", {"scope": "global", "cursor": page["next_cursor"]})
+        report = {"scope": "global", "items": items, "summary": "One watch.", "window_receipt": page["window_receipt"]}
         reported = self.invoke("watcher_report_send", report, write=True)
         self.assertEqual(reported.status, "ok", plain(reported.error) if reported.error else "")
         sent = plain(reported.data)
@@ -438,7 +464,8 @@ class WatcherTogether(unittest.TestCase):
         # The run is finished, with what was reported on it.
         self.assertEqual(done["state"], "done")
         self.assertEqual(done["result_json"], {"summary": "One watch.", "item_count": 2,
-                                               "message_id": message["id"], "body": message["body"]})
+                                               "message_id": message["id"], "body": message["body"],
+                                               "records": [item["record"] for item in items]})
 
         # The finished run's idle conversation is closed with nothing opened after it, and no handoff is asked of it.
         self.assert_no_handoff_is_asked(opener, chat)

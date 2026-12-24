@@ -166,8 +166,10 @@ class GoogleCase(Case):
         self.found = registry.ExtensionRegistry(found, changes=self.base.database.assembly.change_publisher, code=loaded)
         self.found.sync(self.base.database, layer)
         self.programs = ProgramRegistry()
+        self.contact_sources = {}
         runtime = NS(paths=NS(instance_root=self.instance), database=self.base.database, application=self.base.application,
                      programs=self.programs, resolver=None, native_chat=None,
+                     contact_times=NS(provide=self.contact_sources.__setitem__),
                      extension_private=lambda ext_id: PrivateFolder(self.instance, ext_id))
         registry.install_code(runtime, self.found, self.base.application.registry)
         retired_operations.apply_to(self.base.application.registry)         # what the runtime does right after
@@ -234,6 +236,7 @@ class FreshTest(GoogleCase):
         self.assertIn("manage_gmail", registry_.extension_global_capabilities)
         self.assertEqual(set(registry_.extension_policy_rules) & set(TOOLS), {"google_setup_start", "google_setup", *SENDS})
         self.assertIn("google_setup_start", registry_.extension_global_discovery)
+        self.assertEqual(list(self.contact_sources), ["google"])
 
     def test_the_card_is_drawn_from_the_manifest_and_carries_the_first_paragraph_of_the_guide(self):
         with self.base.database.read() as uow:

@@ -8,18 +8,24 @@ import base64
 from contextlib import nullcontext
 import json
 import logging
+import re
 from dataclasses import replace
 from threading import Event, RLock, Thread
 from time import monotonic
 
+from qorqut_operations.records.locate import ScopeReach
+from qorqut_operations.records.public_ids import public_for
 from qorqut_operations.records.receipt_ids import register_receipt_id, shown_receipt_id
 from qorqut_operations.application.catalog import CatalogContribution
 from qorqut_operations.application.engine import ApprovalBinding
+from qorqut_operations.application.plans import held_until
 from qorqut_operations.application.registry import CatalogEntry, OperationDescriptor
-from qorqut_operations.global_agents import is_coordinator
-from qorqut_operations.project_lifecycle import is_installation_owner, owner_may_act
+from qorqut_operations.global_agents import is_coordinator, watched_coordinator
+from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
+from qorqut_operations.project_lifecycle import is_archived_project, is_installation_owner, owner_may_act
 from qorqut_operations.contracts import (ChangeSet, DomainError, InvocationContext, InvocationOptions,
                                          OperationResult, Principal, canonical_bytes, canonical_hash, new_id, plain, utc_now)
+from qorqut_operations.errors import NotInEffect
 from qorqut_operations.storage.assembly import AssemblyError, StorageContribution
 from qorqut_operations.storage.executor import LASTING, application_claim
 from qorqut_operations.storage.locks import LockPaths
@@ -51,25 +57,49 @@ CATEGORIES = ("internal_change", "platform_action", "input_request")
 BRIEF_PAGE_CHARACTERS = 2000
 
 STATES = ("pending", "approved", "applied", "rejected", "conflicted", "failed", "answered", "cancelled")
+# A search reads the newest cards first, this many, and the older ones too when it finds nothing there.
+SEARCH_WINDOW = 20_000
+# Filters of signoffs_list that take one value: matches hidden behind different values are listed by different calls.
+ONE_VALUE_FILTERS = ("category", "operation_name", "proposer_principal_id", "initiated_by_principal_id", "responded")
 CONFLICTS = frozenset({"revision_conflict", "forbidden", "policy_denied", "inactive_agent",
                        "invalid_principal", "context_refresh_required", "plugin_unavailable",
                        "operation_unavailable", "profile_conflict", "document_conflict",
                        "artifact_conflict", "authority_held", "authority_conflict", "owner_authority_required"})
+# A waiting card that approval would refuse for one of these can never work again as it is: its records, its rules or its tool
+# changed. The other reasons can pass by themselves (a missing extension, a hold, a repair), so with them it goes on waiting.
+OUTDATED = frozenset({"revision_conflict", "forbidden", "policy_denied", "inactive_agent", "invalid_principal",
+                      "invalid_plan", "validation_error"})
 FILE_RECOVERY_INTERVAL = 5.0
+OUTDATED_INTERVAL = 60.0
 PLATFORM_UNAVAILABLE = "Platform action domain is not installed"
 UUID_SCHEMA = {"type": "string", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"}
 _UNSET = object()
 
 
-def _job_execution_state(job):
-    return {"succeeded": "completed", "cancelled": "canceled"}.get(job["state"], "failed")
+def _texts(value):
+    """Every text in a stored preview, without its keys."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _texts(item)
 
 
-def _job_note_text(row, job):
+def _known_by(preview):
+    """What a reader knows a card by: its title and the start of each field it shows (chat, recipient, subject, text)."""
+    fields = [field.get("after") for change in preview.get("changes") or () for field in change.get("fields") or ()]
+    values = [value for after in fields for value in (after if isinstance(after, list) else [after])]
+    return "\n".join([preview.get("title") or "", *(value[:200] for value in values if isinstance(value, str))])
+
+
+def _job_note_text(row, job, state):
     title = ((row.get("preview_json") or {}).get("title") or row.get("operation_name") or "approved action").strip()
     error = job.get("error_json") if isinstance(job.get("error_json"), dict) else {}
     message = (error.get("message") or error.get("code") or "").strip()
-    if job["state"] == "cancelled":
+    if state == "reconciliation_required":
+        return (f"It is not confirmed whether the approved {title} was carried out" + (f": {message}. " if message else ". ")
+                + "It is not repeated by itself.")
+    if state == "canceled":
         return f"The approved {title} was cancelled: {message}" if message else f"The approved {title} was cancelled."
     return f"The approved {title} failed: {message}" if message else f"The approved {title} failed."
 
@@ -174,7 +204,9 @@ class SignoffService:
                 description=instruction_text('service-read-a-proposal-and-owner-feedback-in-the') + ' ' + LOCATED),
             OperationDescriptor("signoffs_list", {"type": "object", "properties": {
                 **common, "responded": {"type": "boolean"}, "include_managed": {"type": "boolean"}, "category": {"enum": list(CATEGORIES)},
-                "execution_states": {"type": "array", "items": {"enum": list(self.ports.execution.execution_states)}, "uniqueItems": True},
+                "execution_states": {"type": "array", "items": {"enum": list(self.ports.execution.execution_states)}, "uniqueItems": True,
+                                     "description": "What came of an approved action. One that failed or is not confirmed "
+                                                    "(reconciliation_required) is found with this, not with states."},
                 "states": {"type": "array", "items": {"enum": list(STATES)}, "uniqueItems": True},
                 "proposer_principal_id": UUID_SCHEMA, "initiated_by_principal_id": UUID_SCHEMA,
                 "operation_name": {"type": "string", "minLength": 1, "maxLength": 200},
@@ -188,7 +220,7 @@ class SignoffService:
                 **scopes, effect_kind="read", supports_signoff=False, read=self._list_operation,
                 description=instruction_text('service-list-visible-proposals-in-the-selected-project-or') +
                 ' To find what was sent to someone, use operation_name and target (or query) with order: updated_desc; updated_after is an oldest-first sync cursor.'
-                ' Query searches preview text; target matches recipient fields and expected resource IDs exactly. Pass search_cursor to search further back.'),
+                ' Query searches preview text; target matches recipient fields and expected resource IDs exactly, so give a name as query. Pass search_cursor to search further back. ' + HELP),
             self.submission_tasks.descriptor(), *self.submissions.descriptors(), *self.notes.descriptors(), *self.inputs.descriptors(), *self.sources.descriptors(), *self.rejection.descriptors())
 
     def contribution(self) -> CatalogContribution:
@@ -217,11 +249,27 @@ class SignoffService:
             raise DomainError("forbidden", "Owner decisions are unavailable through agent MCP")
         return context
 
+    def _private_reader(self, context, uow):
+        """Whom three read rules judge: a card's global capability, a brief's proposer and an extension's own ``visible``.
+
+        The Watcher reads what the coordinator reads, so for the Watcher in person those three ask about the coordinator:
+        its id and the global capabilities its policy context holds now. Projects, scope and targets stay the caller's,
+        as does everything for every other caller. Only ``_visibility`` uses this: the Watcher is given no capability and
+        no write.
+        """
+        coordinator = (watched_coordinator(uow.connection, context.principal_id)
+                       if context.principal_kind == "agent" else None)
+        if not coordinator:
+            return context
+        held = self.app.policy.context_for(coordinator, project_id=None, review_project_id=None, uow=uow)
+        return replace(context, principal=held.principal, global_capabilities=held.global_capabilities)
+
     def _brief_readable(self, context, uow):
         """Whether this caller may read a historical owner brief.
 
         Historical owner briefs are stored as input Signoffs. Their original read restrictions still apply:
-        only the installation owner or the configured coordinator may see their owner words and source evidence.
+        only the installation owner or the configured coordinator (and the Watcher reading as it, ``_private_reader``)
+        may see their owner words and source evidence.
         """
         installation = uow.connection.execute(
             "SELECT owner_principal_id FROM installation WHERE id='service'"
@@ -231,7 +279,8 @@ class SignoffService:
 
     def _visibility(self, context, uow):
         # All fragments are fixed SQL. Caller values are exclusively parameters.
-        caps = sorted(context.global_capabilities)
+        reader = self._private_reader(context, uow)
+        caps = sorted(reader.global_capabilities)
         projects = sorted(context.allowed_project_ids)
         cap_marks = ",".join("?" for _ in caps) or "NULL"
         project_marks = ",".join("?" for _ in projects) or "NULL"
@@ -253,10 +302,10 @@ class SignoffService:
         params=[*scope_params, *caps, *projects]
         # Apply the same audience before counting, paging or returning a saved response. The immutable
         # proposer identifies the original coordinator even when an old brief has no structured evidence.
-        if (context.principal_kind == "agent"
-                and is_coordinator(uow.connection, context.principal_id)):
+        if (reader.principal_kind == "agent"
+                and is_coordinator(uow.connection, reader.principal_id)):
             clause += " AND (s.operation_name <> ? OR s.proposer_principal_id = ?)"
-            params.extend((BRIEF_SUBMIT, context.principal_id))
+            params.extend((BRIEF_SUBMIT, reader.principal_id))
         elif context.principal_kind != "human" or not is_installation_owner(uow.connection, context.principal_id):
             clause += " AND s.operation_name <> ?"
             params.append(BRIEF_SUBMIT)
@@ -267,9 +316,9 @@ class SignoffService:
         narrowing = self.ports.narrowing
         if narrowing is not ABSENT:
             # Opt-in host narrowing: one checked predicate appended last, so it can only remove rows from every reader.
-            extra, values = checked_narrowing(*narrowing.narrow(context, uow))
+            extra, values = checked_narrowing(*narrowing.narrow(reader, uow))
             clause += extra; params.extend(values)
-        if not self._brief_readable(context, uow):
+        if not self._brief_readable(reader, uow):
             clause += " AND s.operation_name <> ?"
             params.append("brief_submit")
         return clause, params
@@ -369,9 +418,12 @@ class SignoffService:
             except DomainError:
                 descriptor = None
             if descriptor and descriptor.revise:
-                value["editable_fields"] = list(descriptor.editable_fields)
+                value["editable_fields"] = [*descriptor.editable_fields, *(["not_before"] if descriptor.sends else [])]
         if row["execution_json"]:
             value["execution"] = row["execution_json"]
+        held = self.held_job(row, uow)
+        if held is not None:
+            value["held_until"] = held["next_retry_at"]
         if detail:
             value.update(preview=row["preview_json"], expected_targets=row["expected_targets_json"],
                          applied_at=row["applied_at"], apply_result=row["apply_result_json"],
@@ -466,9 +518,11 @@ class SignoffService:
         if arguments.get("execution_states"):
             clause += " AND " + self.ports.execution.execution_sql("s") + " IN (" + ",".join("?" for _ in arguments["execution_states"]) + ")"
             params.extend(sorted(arguments["execution_states"]))
-        counts = dict.fromkeys(STATES, 0)
-        for row in uow.connection.execute(f"SELECT s.state, COUNT(*) n FROM signoffs s WHERE {clause} GROUP BY s.state", params):
-            counts[row["state"]] = row["n"]
+        counts, executions = dict.fromkeys(STATES, 0), []
+        for row in uow.connection.execute(f"SELECT s.state, {self.ports.execution.execution_sql('s')} execution_state, COUNT(*) n "
+                                          f"FROM signoffs s WHERE {clause} GROUP BY 1, 2", params):
+            counts[row["state"]] += row["n"]
+            executions.append(dict(row))
         # Pending read-and-acknowledge requests inside ``counts["pending"]``: something to read, not a decision to make.
         to_read = uow.connection.execute(f"SELECT COUNT(*) FROM signoffs s WHERE {clause} AND s.state='pending' "
             f"AND s.superseded_by_id IS NULL AND {ACKNOWLEDGE_SQL}", params).fetchone()[0]
@@ -478,7 +532,7 @@ class SignoffService:
             if filters["states"]:
                 clause += " AND s.state IN (" + ",".join("?" for _ in filters["states"]) + ")"
                 params.extend(filters["states"])
-        for name in ("proposer_principal_id", "initiated_by_principal_id"):
+        for name in ("proposer_principal_id", "initiated_by_principal_id", "operation_name"):
             if name in filters:
                 clause += f" AND s.{name} = ?"
                 params.append(filters[name])
@@ -514,42 +568,30 @@ class SignoffService:
                         raise DomainError("validation_error", "Invalid browsing cursor position")
                     browse_clause = " AND (CASE WHEN s.state = 'pending' THEN 0 ELSE 1 END, s.created_at, s.id) > (?, ?, ?)"
                     browse_params.extend(position)
-        search_capped, search_cursor = False, None
-        source = "signoffs"
+        search_capped, search_cursor, oldest = False, None, None
         if searching:
-            search_binding = canonical_hash({"principal": context.principal_id, "project": context.project_id, "filters": filters})
-            window_clause, window_params = clause, list(params)
             if arguments.get("search_cursor"):
-                before = self._position(arguments["search_cursor"], "search", search_binding)
+                before = self._position(arguments["search_cursor"], "search", binding)
                 if type(before) is not int or before < 0:
                     raise DomainError("validation_error", "Invalid search cursor position")
-                window_clause += " AND s.updated_sequence < ?"
-                window_params.append(before)
-            window = f"SELECT s.* FROM signoffs s WHERE {window_clause} ORDER BY s.updated_sequence DESC LIMIT 2000"
-            boundary = uow.connection.execute(f"SELECT count(*), min(updated_sequence) FROM ({window})", window_params).fetchone()
-            search_capped = boundary[0] == 2000
-            if search_capped:
-                search_cursor = self._cursor("search", search_binding, boundary[1])
-            source = f"({window})"
-            clause, params = "1", list(window_params)
-            if "operation_name" in arguments:
-                clause += " AND s.operation_name = ?"
-                params.append(arguments["operation_name"])
-            if "target" in arguments:
-                clause += (" AND (EXISTS (SELECT 1 FROM json_each(s.expected_targets_json) t "
-                           "WHERE json_extract(t.value, '$.resource.resource_id')=?) OR EXISTS "
-                           "(SELECT 1 FROM json_tree(s.preview_json) f, json_tree(CASE WHEN f.type='object' THEN f.value ELSE '{}' END, '$.after') v "
-                           "WHERE f.type='object' AND json_extract(f.value, '$.path') IN "
-                           "('chat_id','conversation_id','recipient','recipient_id','target','target_id','to','cc','bcc') "
-                           "AND v.type='text' AND v.value=?))")
-                params.extend([arguments["target"]] * 2)
-            for word in arguments.get("query", "").split():
-                clause += " AND instr(lower(s.preview_json), lower(?)) > 0"
-                params.append(word)
-        clause += browse_clause
-        params.extend(browse_params)
-        rows = [decode_row(row) for row in uow.connection.execute(
-            f"SELECT s.* FROM {source} s WHERE {clause} ORDER BY {order} LIMIT ?", [*params, limit + 1])]
+                clause += " AND s.updated_sequence < ?"
+                params.append(before)
+            if sum(counts.values()) >= SEARCH_WINDOW:
+                oldest = uow.connection.execute(f"SELECT s.updated_sequence FROM signoffs s WHERE {clause} "
+                    "ORDER BY s.updated_sequence DESC LIMIT 1 OFFSET ?", [*params, SEARCH_WINDOW - 1]).fetchone()
+            matching, matching_params = self._matching(arguments)
+            clause += matching
+            params.extend(matching_params)
+
+        def read(window="", bounds=()):
+            return [decode_row(row) for row in uow.connection.execute(
+                f"SELECT s.* FROM signoffs s WHERE {clause}{window}{browse_clause} ORDER BY {order} LIMIT ?",
+                [*params, *bounds, *browse_params, limit + 1])]
+        rows = read(" AND s.updated_sequence >= ?", oldest) if oldest else read()
+        if oldest and rows:
+            search_capped, search_cursor = True, self._cursor("search", binding, oldest[0])
+        elif oldest:
+            rows = read(" AND s.updated_sequence < ?", oldest)
         has_more = len(rows) > limit
         rows = rows[:limit]
         next_cursor = None
@@ -559,13 +601,119 @@ class SignoffService:
             last = rows[-1]
             next_cursor = self._cursor("browse", binding, last["updated_sequence"] if arguments.get("order") == "updated_desc" else
                                        [0 if last["state"] == "pending" else 1, last["created_at"], last["id"]])
+        # A later page, or a sync of what changed, does not ask whether something exists.
+        hints = (self._search_hints(context, arguments, rows, uow)
+                 if searching and not {"cursor", "search_cursor", "updated_after"} & arguments.keys() else {})
         items = [self._dto(row, uow, detail=False, ctx=context) for row in rows]
         sources = self._sources([item["id"] for item in items], uow)
         return {"review_scope": {"kind": "project", "project_id": context.project_id} if context.project_id else {"kind": "global"},
                 "review_project_id": context.project_id,
                 "items": [{**item, "sources": sources.get(item["id"], [])} for item in items],
-                "counts": counts, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more,
-                **({"search_capped": search_capped, "search_cursor": search_cursor} if searching else {})}
+                "counts": counts, "execution_counts": executions, "to_read": to_read, "next_cursor": next_cursor, "updated_cursor": updated_cursor, "has_more": has_more,
+                **({"search_capped": search_capped, "search_cursor": search_cursor} if searching else {}), **hints}
+
+    @staticmethod
+    def _matching(arguments):
+        """The target and the query words of a search, as SQL over the stored card."""
+        clause, params = "", []
+        if "target" in arguments:
+            clause += (" AND (EXISTS (SELECT 1 FROM json_each(s.expected_targets_json) t "
+                       "WHERE json_extract(t.value, '$.resource.resource_id')=?) OR EXISTS "
+                       "(SELECT 1 FROM json_tree(s.preview_json) f, json_tree(CASE WHEN f.type='object' THEN f.value ELSE '{}' END, '$.after') v "
+                       "WHERE f.type='object' AND json_extract(f.value, '$.path') IN "
+                       "('chat_id','conversation_id','recipient','recipient_id','target','target_id','to','cc','bcc') "
+                       "AND v.type='text' AND v.value=?))")
+            params.extend([arguments["target"]] * 2)
+        for word in arguments.get("query", "").split():
+            clause += " AND instr(qorqut_casefold(s.preview_json), ?) > 0"
+            # As the word is written inside a stored JSON text.
+            params.append(json.dumps(word, ensure_ascii=False)[1:-1].casefold())
+        return clause, params
+
+    def _search_hints(self, context, arguments, rows, uow):
+        """What keeps a search that found nothing, or found the asked word only inside other words, from reading as "there
+        is no such card".
+
+        Read over the widest review the caller may list: Global, which holds every card it may read, or its own project
+        when it may not enter Global. ``near_spellings`` compares the cards of every such scope, the search's own first; the
+        cards its other filters hide are compared only when those have nothing spelled alike. ``left_out`` counts the
+        matches its scope and filters hide, with the arguments that list them."""
+        def holds(word, preview):
+            return any(stands(word, text) for text in _texts(preview))
+        asked_words = [word for word in re.findall(r"[^\W_]+", arguments.get("query", "")) if word.isalpha()]
+        words = [word for word in asked_words if not any(holds(word, row["preview_json"]) for row in rows)]
+        if rows and not words:
+            return {}
+        # What each filter of this search lets through.
+        asked = {name: arguments[name] if name in ("states", "execution_states") else [arguments[name]]
+                 for name in ("states", "execution_states", *ONE_VALUE_FILTERS) if arguments.get(name) not in (None, [])}
+        reader = context
+        reach = ScopeReach(self.app, context, uow, "signoffs_list", lambda ctx, uow: self._context(
+            replace(ctx, project_id=None, review_project_id=None), uow))
+        # An owner session stays in its project.
+        if (context.project_id is not None and context.owner_session_project_id is None
+                and "review_project_id" not in arguments and reach.can_read(None)):
+            reader = self._context(replace(context, project_id=None, review_project_id=None), uow)
+            asked["scope"] = [context.project_id]
+        clause, params = self._visibility(reader, uow)
+        if "operation_name" in asked and not {"query", "target"} & arguments.keys():
+            # The operation is what this search looks for, not a filter on it.
+            clause += " AND s.operation_name = ?"
+            params.extend(asked.pop("operation_name"))
+        managed = "0"
+        if context.principal_kind == "human" and self.ports.management is not ABSENT and not arguments.get("include_managed"):
+            asked["include_managed"], managed = [0], self.ports.management.managed_input_sql
+        matching, matching_params = self._matching(arguments) if asked else ("", [])
+        # The cards this search's filters let through in any scope, and those they hide: names, and the words none holds.
+        named, absent, hidden = ([], []), [words, words], {}
+        for card in uow.connection.execute(
+                "SELECT s.id, s.preview_json, s.review_project_id AS scope, s.state AS states, s.category, s.operation_name, "
+                "s.proposer_principal_id, s.initiated_by_principal_id, s.decision_json IS NOT NULL AS responded, "
+                f"{self.ports.execution.execution_sql('s')} AS execution_states, ({managed}) AS include_managed, "
+                f"(1{matching}) AS matches FROM signoffs s WHERE {clause} "
+                "ORDER BY coalesce(s.review_project_id = ?, 0) DESC, s.updated_sequence DESC",
+                [*matching_params, *params, context.project_id]):
+            missed = [name for name, values in asked.items() if card[name] not in values]
+            if not words and not (missed and card["matches"]):
+                continue
+            preview, folded = json.loads(card["preview_json"]), card["preview_json"].casefold()
+            place = {"id": card["id"], "title": preview.get("title"), "project_id": card["scope"],
+                     "project_name": reach.names.get(card["scope"]) if card["scope"] else "Global"}
+            if missed and card["matches"]:
+                inside_words = not all(holds(word, preview) for word in asked_words)
+                if not (rows and inside_words):
+                    hidden.setdefault(tuple(card[name] for name in ONE_VALUE_FILTERS if name in asked), []).append(
+                        (inside_words, {name: card[name] for name in asked}, place))
+            if words:
+                side = missed not in ([], ["scope"])
+                named[side].append((place, _known_by(preview)))
+                absent[side] = [word for word in absent[side] if word.casefold() not in folded or not holds(word, preview)]
+        near = absent[False] and (near_spellings(" ".join(absent[False]), named[False]) or
+                                  near_spellings(" ".join(word for word in absent[True] if word in absent[False]), named[True]))
+        left_out = self._left_out(asked, hidden.values())
+        return {**({"near_spellings": near} if near else {}), **({"left_out": left_out} if left_out else {})}
+
+    @staticmethod
+    def _left_out(asked, hidden):
+        """One entry per call that lists hidden matches: how many, the arguments to change, and the first of them."""
+        entries = []
+        for cards in sorted(hidden, key=len, reverse=True):
+            show = {}
+            for name, values in asked.items():
+                found = {card[name] for _, card, _ in cards}
+                if not found <= set(values):
+                    # The cards of one group share the value of each one-value filter.
+                    show[name] = ("global" if name == "scope" else True if name == "include_managed" else
+                                  sorted(found) if name in ("states", "execution_states") else
+                                  bool(found.pop()) if name == "responded" else found.pop())
+            change = {name: value for name, value in show.items() if value is not None}
+            # No value asks for a card without an initiator: that filter can only be dropped.
+            drop = [name for name in show if name not in change]
+            entries.append({
+                "why": "hidden by " + " and ".join("project_id" if name == "scope" else name for name in show), "matches": len(cards),
+                **({"with": change} if change else {}), **({"without": drop} if drop else {}),
+                "in": [place for _, _, place in sorted(cards, key=lambda entry: entry[0])[:PLACES]]})
+        return entries
 
     def recent_outcomes(self, context, uow, *, since, limit, until=None):
         """Newest decided proposals updated since a time (and before ``until``), with signoffs_list visibility."""
@@ -614,6 +762,38 @@ class SignoffService:
         note_write(uow, "signoff", row["id"], row, updated)
         return updated
 
+    def held_job(self, row, uow):
+        """The queued job of an approved card that waits for its send time and has never run, or None."""
+        job_id = ((row["apply_result_json"] or {}).get("data") or {}).get("job_id") if row["state"] == "applied" else None
+        return decode_row(uow.connection.execute("SELECT * FROM jobs WHERE id=? AND state='queued' AND attempts=0 AND next_retry_at>?",
+                                                 (job_id, self.clock())).fetchone()) if job_id else None
+
+    def cancel_held(self, row, job, reason, uow):
+        """End a held job before it runs: nothing goes out. Its outcome reaches the card as that of every other job."""
+        error = DomainError("cancelled", "it had not gone out yet" + (f"; {reason}" if reason else ""))
+        self.finish_job(uow.repository("jobs", project_id=job["project_id"]).update(
+            job["id"], {"state": "cancelled", "error_json": error.to_dict()}, expected_revision=job["revision"]), uow)
+
+    def change_held(self, context, signoff_id, *, cancel):
+        """The owner's choice on an approved card that waits for its send time: cancel it, or send it now."""
+        try:
+            with self.database.transaction(operation="signoffs_held_change") as uow:
+                context = self._context(context, uow, owner=True)
+                self.app.ensure_writes_open(uow)
+                row = self._row(context, signoff_id, uow)
+                job = self.held_job(row, uow)
+                if job is None:
+                    raise DomainError("invalid_transition", "This is not waiting for its send time any more")
+                if cancel:
+                    self.cancel_held(row, job, None, uow)
+                else:
+                    uow.repository("jobs", project_id=job["project_id"]).update(job["id"], {"next_retry_at": None},
+                                                                                 expected_revision=job["revision"])
+                    self.notes.append(context, row, "Chose to send it now.", uow)
+                return self._decision_result(context, self._row(context, signoff_id, uow), uow)
+        except DomainError as exc:
+            return OperationResult.failure(exc, request_id=context.request_id)
+
     def finish_job(self, job, uow):
         """Record a terminal background job outcome onto any internal_change Signoff that started it."""
         job_state = job["state"]
@@ -628,9 +808,9 @@ class SignoffService:
         for raw in rows:
             row = decode_row(raw)
             existing = dict(row["execution_json"] or {})
-            if existing.get("job_id") == job["id"] and existing.get("state") in {"completed", "failed", "canceled"}:
+            if existing.get("job_id") == job["id"] and existing.get("state") in {"completed", "failed", "canceled", "reconciliation_required"}:
                 continue
-            exec_state = _job_execution_state(job)
+            exec_state = self.ports.execution.job_state(job)
             execution = {**existing, "state": exec_state, "job_id": job["id"], "finished_at": job["updated_at"]}
             error = job.get("error_json")
             if job_state in {"failed", "cancelled"} and isinstance(error, dict):
@@ -642,9 +822,9 @@ class SignoffService:
             else:
                 execution.pop("error", None)
             updated = self._update(row, {"execution_json": execution}, uow)
-            self._append_job_note(updated, job, uow)
+            self._append_job_note(updated, job, exec_state, uow)
 
-    def _append_job_note(self, row, job, uow):
+    def _append_job_note(self, row, job, state, uow):
         if job["state"] not in {"failed", "cancelled"}:
             return
         prior = uow.connection.execute(
@@ -656,7 +836,7 @@ class SignoffService:
             return
         principal = uow.connection.execute("SELECT kind FROM principals WHERE id=?", (job["principal_id"],)).fetchone()
         ctx = InvocationContext(Principal(job["principal_id"], principal["kind"] if principal else "system"), source="worker")
-        self.notes.append(ctx, row, _job_note_text(row, job), uow)
+        self.notes.append(ctx, row, _job_note_text(row, job, state), uow)
 
     def stage(self, context, descriptor, plan, options, uow):
         uow.require_write()
@@ -749,13 +929,75 @@ class SignoffService:
         self.app.validate_prepared(context, plan, uow,
             approval=ApprovalBinding(row["id"], plan.payload_hash) if approved else None,
             receipt_id=receipt_id, allow_unverified_files=approved, require_approval=approved)
-        if not approved and any(change.kind == "file" for change in plan.changes):
+        if not approved:
+            self._check_files(plan)
+        return context, plan
+
+    def _check_files(self, plan):
+        if any(change.kind == "file" for change in plan.changes):
             if self.file_applier is None:
                 raise DomainError("operation_unavailable", "Managed file executor is not installed")
             for change in plan.changes:
                 if change.kind == "file" and self.file_applier.observed_hash(change) != change.values["before_hash"]:
                     raise DomainError("revision_conflict", "Managed file changed since preparation")
-        return context, plan
+
+    # ----- a waiting card that can no longer work ---------------------------------------------------------------------
+
+    def _waiting(self, uow, condition="1", parameters=()):
+        return [decode_row(row) for row in uow.connection.execute(
+            "SELECT s.* FROM signoffs s WHERE s.state='pending' AND s.category='internal_change' AND s.superseded_by_id IS NULL "
+            f"AND s.legacy_evidence_json IS NULL AND ({condition}) ORDER BY s.created_at, s.id", parameters)]
+
+    def _outdated(self, row, uow):
+        """The reason this waiting card can no longer be approved, or None."""
+        try:
+            plan = ChangeSet.from_bytes(row["change_set"], expected_hash=row["payload_hash"])
+            if any(is_archived_project(uow.connection, project_id) for project_id in
+                   {plan.review_project_id, *(target.resource.project_id for target in plan.expected_targets)}):
+                return None     # it works again when the project is restored
+            error = self.app.refusal(self._proposer_context(plan, uow), plan, uow)
+            if error is None:
+                self._check_files(plan)
+        except DomainError as exc:
+            error = exc
+        return error if error is not None and error.code in OUTDATED and not isinstance(error, NotInEffect) else None
+
+    def void_outdated_by(self, plan, uow):
+        """Void the waiting cards that this plan, just applied, outdated. Returns one sentence for each, for the call's answer."""
+        written = {change.resource for change in plan.changes if change.action not in {"insert", "policy_effect"}}
+        if not written:
+            return ()
+        scopes = {resource.project_id for resource in written} | {None}
+        voided = []
+        for project_id in sorted(scopes, key=lambda value: value or ""):
+            # Only a card that names one of these records, or whose proposer's own profile this changed.
+            for row in self._waiting(uow, "s.review_scope_kind=? AND s.review_project_id IS ? AND (s.proposer_agent_id IN "
+                    "(SELECT json_extract(w.value,'$[1]') FROM json_each(?) w WHERE json_extract(w.value,'$[0]')='agent_profiles') "
+                    "OR EXISTS (SELECT 1 FROM json_each(s.expected_targets_json) t JOIN json_each(?) w "
+                    "ON json_extract(t.value,'$.resource.resource_type')=json_extract(w.value,'$[0]') "
+                    "AND json_extract(t.value,'$.resource.resource_id')=json_extract(w.value,'$[1]')))",
+                    ("global" if project_id is None else "project", project_id,
+                     *(json.dumps(sorted([item.resource_type, item.resource_id] for item in written)),) * 2)):
+                error = self._outdated(row, uow)
+                if error is not None:
+                    self._void(row, error, uow)
+                    voided.append(f"This outdated the waiting approval card {public_for(uow.connection, row['id'], 'signoff')} "
+                                  f"\"{row['preview_json'].get('title')}\": {error.message}. Raise it again if it is still wanted.")
+        return tuple(voided)
+
+    def void_outdated(self):
+        """Void every waiting card that a release or a change of the rules outdated."""
+        with self.database.read() as uow:
+            found = [row["id"] for row in self._waiting(uow) if self._outdated(row, uow) is not None]
+        for signoff_id in found:
+            with self.database.transaction(operation="signoffs.void_outdated") as uow:
+                for row in self._waiting(uow, "s.id=?", (signoff_id,)):
+                    error = self._outdated(row, uow)
+                    if error is not None:
+                        self._void(row, error, uow)
+
+    def _void(self, row, error, uow):
+        self._update(row, {"state": "conflicted", "error_json": error.to_dict()}, uow)
 
     def _decision_result(self, context, row, uow, *, replayed=False):
         return OperationResult(context.request_id, "accepted" if row["state"] == "approved" else "ok",
@@ -825,20 +1067,27 @@ class SignoffService:
                         or not self._binding_matches(row, proposal_revision, payload_hash)):
                     raise self._stale(context, row, uow, "This proposal changed; reload it before editing")
                 descriptor = self.app.registry.get(row["operation_name"])
-                if not descriptor.revise or not changes or set(changes) - set(descriptor.editable_fields):
+                edits = {key: value for key, value in changes.items() if key != "not_before" or not descriptor.sends}
+                if not descriptor.revise or not changes or set(edits) - set(descriptor.editable_fields):
                     raise DomainError("validation_error", "These proposal fields cannot be edited")
                 proposer, original = self._validate(row, uow)
-                plan = descriptor.revise(proposer, original, changes, uow)
+                plan = descriptor.revise(proposer, original, edits, uow) if edits else original
+                if descriptor.sends:
+                    plan = held_until(plan, InvocationOptions(
+                        not_before=changes.get("not_before", original.preview.get("not_before"))).not_before)
                 if (plan.operation_name != original.operation_name or plan.principal_id != original.principal_id
                         or plan.target_namespace != original.target_namespace):
                     raise DomainError("invalid_plan", "Amended proposal changed its operation or owner")
                 decisions = self.app._decisions(proposer, descriptor, plan.expected_targets, plan.changes,
                                                uow, namespace=plan.target_namespace)
+                # The edit changes the wording; why it is proposed, whom it reaches and what came before stay on the card.
+                card, first = plain(plan.preview), plain(original.preview)
+                card.update({key: card.get(key) or first[key] for key in ("rationale", "facts") if first.get(key)})
                 plan = replace(plan, policy_binding=self.app._binding(proposer, decisions),
                     review_scope=self.app._review_scope(proposer, plan), review_project_id=original.review_project_id,
                     encoding_version=2, proposer_agent_id=proposer.agent_id,
                     initiated_by_principal_id=proposer.initiated_by_principal_id,
-                    preview={**plain(plan.preview), "owner_edit": {
+                    preview={**card, "owner_edit": {
                     "by": context.principal_id, "at": self.clock(), "previous_id": row["id"]}})
                 self.app.validate_prepared(proposer, plan, uow, require_approval=False)
                 staged = self.stage(proposer, descriptor, plan, InvocationOptions(
@@ -847,7 +1096,8 @@ class SignoffService:
                 # The operation may say in its revised preview what the owner's edit was; a message edit says the usual.
                 note = plain(plan.preview).get("amend_note")
                 self.notes.append(context, revised, note if isinstance(note, str) and note.strip()
-                                  else "Edited the proposed message. Approval is still required.", uow)
+                                  else ("Edited the proposed message" if edits else "Changed when it is sent")
+                                  + ". Approval is still required.", uow)
                 result = self._decision_result(context, revised, uow)
                 receipts.save(context.principal_id, namespace, "signoffs_amend", idempotency_key, input_hash, result)
             return result
@@ -909,7 +1159,10 @@ class SignoffService:
                     result = self._decision_result(context, row, uow, replayed=True)
                 else:
                     required_state = "failed" if decision == "retry" else "pending"
-                    if row["state"] != required_state or row["status_revision"] != expected_status_revision:
+                    # A late decision on a card voided as outdated: nothing is carried out, but what the owner wrote is kept.
+                    outdated = (decision != "retry" and row["state"] == "conflicted"
+                                and (row["error_json"] or {}).get("code") in OUTDATED)
+                    if not outdated and (row["state"] != required_state or row["status_revision"] != expected_status_revision):
                         raise self._stale(context, row, uow, "Proposal state changed; read its current outcome")
                     if decision == "retry" and (not previous or previous["kind"] != "approve"
                                                   or not (row["error_json"] or {}).get("retryable")):
@@ -919,10 +1172,12 @@ class SignoffService:
                         decision_record = self.submissions.capture(context, row, {'decision': decision, 'feedback': submitted_feedback},
                             {"kind": "reject", "by": context.principal_id, "at": self.clock(), "message_id": message_id}, uow, kind='decision')
                         decision_record = self.app.authority.resolve_submission(context, row, decision_record, uow)
-                        row = self._update(row, {"state": "rejected", "decision_json": decision_record}, uow)
+                        row = self._update(row, {"state": "rejected", "decision_json": decision_record, "error_json": None}, uow)
                         result = self._decision_result(context, row, uow)
                     else:
                         try:
+                            if outdated:
+                                raise DomainError(row["error_json"]["code"], row["error_json"]["message"])
                             if decision == "retry":
                                 # Inspection does not require an approved state; final apply always does.
                                 plan = ChangeSet.from_bytes(row["change_set"], expected_hash=row["payload_hash"])
@@ -1328,6 +1583,8 @@ class SignoffService:
             return
         self._stop.clear()
         self._next_file_recovery_tick = 0
+        # Not at once: right after a start, what a card needs may still be loading.
+        self._next_outdated_tick = monotonic() + OUTDATED_INTERVAL
         self._thread = Thread(target=self._work, name="operations-signoffs", daemon=True)
         self._thread.start()
 
@@ -1341,6 +1598,9 @@ class SignoffService:
                     # failure cannot turn the worker into a tight retry loop.
                     self._next_file_recovery_tick = now + FILE_RECOVERY_INTERVAL
                     self._recover_pending_files()
+                if monotonic() >= self._next_outdated_tick:
+                    self._next_outdated_tick = monotonic() + OUTDATED_INTERVAL
+                    self.void_outdated()
                 if monotonic() >= self._next_notification_tick:
                     self.notifications.tick()
                     self._next_notification_tick = monotonic() + 15

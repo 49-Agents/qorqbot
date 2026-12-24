@@ -5,7 +5,7 @@ description: Shared management guidance for explicitly authorized editors of the
 entries:
   - id: manage
     kind: skill
-    description: Submit standing instructions for owner Signoff and manage approved changes through the application workflow.
+    description: Submit preferences for owner Signoff and manage approved changes through the application workflow.
     when_to_use: When asked to create, correct, review, or maintain skills, instructions, preferences, tools, or workflows.
     path: skills/manage/SKILL.md
   - id: bootstrap

@@ -10,13 +10,16 @@ time window or the owner's last N messages:
 * ``note``: what the owner wrote personally in a Task or Table discussion, on a Signoff or on a Focus card.
 
 Each item is the exact text with its time and place and, where the records can tell, what followed it: the reply that
-came after it and the record changes the addressed agent wrote before the owner's next message there. That is matched by
-time and place, not by meaning; whether an ask was met is the reader's judgement.
+came after it, the record changes the addressed agent wrote and the outcomes: the cards (Signoffs) it raised and its Telegram
+messages to the owner, before the owner's next message there. What the owner wrote on a record is matched with the cards
+linked to that record instead, and on a card with that card. All this is matched by time and place, not by meaning; whether an
+ask was met is the reader's judgement, and where nothing was matched the item says that this proves nothing.
 
 With ``query`` it searches both sides of those places over a number of days, newest first: the owner's messages and
 Ordubashy's chat replies and thread messages. A reply is read from the archive at the position its completion
 (``native_replies``) recorded, exactly as an owner turn is. Only what the chat shows is searched: no tool call, no tool
-result, no message between agents and no reply of another agent.
+result, no message between agents and no reply of another agent. A search that finds nothing looks a little further, for a
+bounded time: it counts the messages its own arguments left out and names the words spelled like the ones asked for.
 
 A source the caller may not read now is left out, exactly as its own read would refuse it. A turn that may be a private
 input is returned without text. Nothing is written: no read position moves and nothing is acknowledged.
@@ -26,16 +29,20 @@ from __future__ import annotations
 import base64
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import cached_property, partial
 import hashlib
 import json
 import re
+from time import monotonic
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import UUID, schema, utc_clock
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.near_spelling import near_spellings
 
 from qorqut.agents.global_scope import active_global
 from qorqut.agents.roles import WORKER_ROLES
+from qorqut.domains.card_outcomes import TRIED_STATES, CardOutcomes
 from qorqut.inbox.private_conversations import UNAVAILABLE
 from qorqut.management.identity import configured_ordubashy, installation_owner
 from qorqut.native_archive import CaptureError
@@ -54,6 +61,17 @@ PAGE_CHARACTERS = 40_000
 PREVIEW = 180
 RECORDS_PER_ITEM = 5
 RECORD_SCAN = 2000
+NOTHING_MATCHED = ("Nothing was matched by time and place. That does not show that nothing followed: look for the person or the "
+                   "subject in work_review_get (carried_out), the Signoffs and the Task.")
+NOT_LOOKED_UP = "A possibly private message: what followed it was not looked up."
+SCAN_ENDED = ("More was recorded than one read covers: what followed after {} was not read. conversation_history_get(id) reads what "
+              "followed this message alone.")
+# What an agent sent the owner over Telegram. A message can leave in several parts; it is sent when all of them are.
+TELEGRAM = """
+SELECT m.agent_id AS actor, m.occurred_at AS at, m.id AS id, NULL AS replaced, CASE WHEN m.sensitive OR m.body_redacted THEN NULL ELSE m.body END AS body,
+       (SELECT CASE WHEN sum(o.state='sent')=count(*) THEN 'sent' WHEN sum(o.state IN ('failed','cancelled'))>0 THEN 'failed'
+        WHEN sum(o.state='uncertain')>0 THEN 'uncertain' ELSE 'queued' END FROM telegram_outbox o WHERE o.message_id=m.id) AS result
+FROM telegram_messages m WHERE m.direction='outbound' AND m.purpose IN ('reply','blocking_input','update')"""
 FIRST, LAST = "", "9999"
 SEARCH_DAYS = 4
 MAX_DAYS = MAX_HOURS // 24
@@ -61,6 +79,11 @@ SEARCH_LIMIT = 10
 SEARCH_MAX = 50
 # The newest messages one search reads. A period that holds more is searched from ``searched_from`` on.
 SEARCH_SCAN = 6000
+# A search that finds nothing looks this far back to say what its own arguments left out, and spends this long in the
+# archive on each of them: a month of messages there can take most of a minute.
+LOOK_DAYS = 30
+LOOK_SECONDS = 2
+LEFT_OUT = {"by": "other_side", "channels": "other_channels", "agent_id": "other_agents"}
 MAX_WORDS = 12
 EXCERPT = 240
 WORD = re.compile(r"\w+", re.UNICODE)
@@ -84,22 +107,27 @@ SEARCH_DESCRIPTION = (
     "before you rely on it or quote it. more: true means more messages matched than limit (10 by default, 50 at most): add a "
     "word or shorten the period. searched_from is the oldest moment that was searched. No items means only that no searched "
     "message of that period holds every word. It never means the thing was not said. "
+    "With no items the answer may add two things. left_out counts the messages your own arguments kept out: why (other_side, "
+    "other_channels, other_agents, or older, up to 30 days back), matches (at least that many when more is true) and with, "
+    "the complete call that shows them. near_spellings names words in the messages it read that are spelled like yours, and "
+    "where they stand; they are not matches and may be another name, so read the message first. "
     "WITHOUT query it lists: the owner's exact messages, oldest first, across every agent's chat (channel chat), the private "
     "owner threads (thread) and the owner's own notes in Task or Table discussions, on Signoffs and on Focus cards (note). "
     "Choose the period with hours (default 24), days, since/until or last_n (the newest N messages). Each item has id, at, "
     "channel, by (owner), via (chat only: chat, direct_message, or typed for text entered in the agent's "
     "terminal), the agent or source it was written to, text (cut at text_limit, 2000 by default; read the rest with "
     "conversation_history_get), chars, truncated, redacted (a possibly private input: no text) and followed_by: the reply "
-    "that came after it and the first of the record changes the addressed agent wrote before the owner's next message there, "
-    "with record_count saying how many record changes there were (conversation_history_get(id) reads them all; "
-    "response_detail=full returns the whole list). "
-    "followed_by is matched by time and place, not by meaning: read the records before you call an ask done. unanswered "
-    "counts the items with no reply after them. Follow next_cursor. "
+    "that came after it, the first of the record changes the addressed agent wrote before the owner's next message there "
+    "(record_count: how many) and outcomes: the cards it raised in that time and its Telegram messages to the owner, each "
+    "with who it went to, its result (completed or applied: carried out, at done_at; sent) and the owner's answer "
+    "(outcome_count: how many). For a message on a record, outcomes are the cards linked to that record. conversation_history_get(id) reads more. "
+    "followed_by is matched by time and place, not by meaning: read the records before you call an ask done, and never call "
+    "one undone because nothing was matched. nothing_matched counts the items where nothing was. Follow next_cursor. "
     "In both: chat_covered_from is when indexing of the owner's chat messages began; the owner's chat messages before it are "
     "not read. gaps names what could not be read. Changes nothing and marks nothing read.")
 GET_DESCRIPTION = (
     "One message by its id, with its full text (up to 200000 characters). The owner and Ordubashy read any message "
-    "conversation_history_search returned: an owner message comes with followed_by, and a chat reply with after, the owner "
+    "conversation_history_search returned: an owner message comes with followed_by (up to 100 lines of each kind), and a chat reply with after, the owner "
     "message it came after in that chat. A worker reads only what the owner wrote in that worker's own chat, by the id its "
     "handoff opening gives, and gets the message alone. Changes nothing.")
 
@@ -149,6 +177,10 @@ ROWS = {
     "thread": THREAD_ROWS + " AND m.author_role='owner'",
     "note": NOTE_ROWS,
 }
+# A message the owner sent to an agent's inbox, as one from Telegram is. Only its ID reads it: the lists hold the chat turn
+# that also types it into the conversation.
+MESSAGE_ROWS = ("SELECT 'message:' || m.id AS item, m.created_at AS at, m.body AS body, m.current_recipient_id AS agent_id "
+                "FROM agent_messages m WHERE m.sender_id=:owner AND m.current_sender_id=:owner")
 # Both sides, for the search: the owner's messages and what Ordubashy wrote. Every chat reply of Ordubashy is something the
 # owner was told. Another agent's reply is not searched.
 SEARCH_ROWS = {
@@ -165,7 +197,7 @@ SIDE_ROWS = {
 }
 # The channel an item id was written in, from its prefix: a note says on what it was written, and a ``reply:`` is a chat
 # reply (a search hit; the list of the owner's messages holds the owner's side only).
-CHANNEL_OF = {"chat": "chat", "reply": "reply", "thread": "thread", "task-note": "note", "signoff-note": "note",
+CHANNEL_OF = {"chat": "chat", "message": "message", "reply": "reply", "thread": "thread", "task-note": "note", "signoff-note": "note",
               "focus-note": "note"}
 
 
@@ -288,7 +320,7 @@ class OwnerInputs:
             next_cursor = _encode({**window, "after": [consumed["at"], consumed["item"]], "filters": _filters(args)})
         covered, gaps = self.coverage(reading, channels, window)
         return {"since": window["since"], "until": window["until"], "channels": channels, "items": items,
-                "unanswered": sum(1 for item in items if not item["redacted"] and item["followed_by"]["reply"] is None),
+                "nothing_matched": sum(1 for item in items if item["followed_by"].get("note") == NOTHING_MATCHED),
                 "chat_covered_from": covered, "gaps": gaps, "next_cursor": next_cursor}
 
     @staticmethod
@@ -307,18 +339,47 @@ class OwnerInputs:
             if name in args:
                 raise DomainError("validation_error", f"{name} belongs to the list. With query, give days, hours or since/until")
         words = Words(args["query"])
-        limit = args.get("limit", SEARCH_LIMIT)
-        if limit > SEARCH_MAX:
+        if args.get("limit", SEARCH_LIMIT) > SEARCH_MAX:
             raise DomainError("validation_error", f"With query, limit is at most {SEARCH_MAX}")
         window = self.window(args)
         channels = [name for name in CHANNELS if name in args.get("channels", CHANNELS)]
-        rows = reading.rows(channels, window, SEARCH_SCAN + 1, args.get("agent_id"), newest=True, both=True, by=args.get("by"))
-        capped = len(rows) > SEARCH_SCAN
-        rows = rows[-SEARCH_SCAN:]
-        items, more, broadcasts = [], False, set()
+        items, more, searched_from, read = self.find(reading, args, window, words)
+        unfound = {}
+        if not items:
+            searched_from, unfound = self.unfound(reading, args, window, words, searched_from, read)
+        covered, gaps = self.coverage(reading, channels, window)
+        # ``searched_from`` is later than ``since`` when the period held more messages than one search reads, and earlier
+        # when a search that found nothing looked further back and found nothing there either.
+        return {"query": args["query"], "words": list(words.all), "by": args.get("by", "both"), "since": window["since"],
+                "until": window["until"], "channels": channels, "order": "newest_first", "items": items, "more": more,
+                "searched_from": searched_from, "chat_covered_from": covered, "gaps": gaps, **unfound}
+
+    def find(self, reading, args, window, words, *, scan=SEARCH_SCAN, deadline=None):
+        """``(items, more, searched_from, read)``: the newest messages of the window that hold every word, whether there may be
+        more, the oldest moment searched, and the messages read as ``(row, text)``. With a ``deadline`` it opens the archive
+        only for what the index cannot settle; past it, it goes on without the archive until one message is found."""
+        limit = args.get("limit", SEARCH_LIMIT)
+        channels = [name for name in CHANNELS if name in args.get("channels", CHANNELS)]
+        rows = reading.rows(channels, window, scan + 1, args.get("agent_id"), newest=True, both=True, by=args.get("by"))
+        capped = len(rows) > scan
+        rows = rows[-scan:]
+        searched_from, reached = rows[0]["at"] if capped else window["since"], window["until"]
+        items, more, broadcasts, read, skipped = [], False, set(), [], False
         for row in reversed(rows):
-            text = reading.text(row)
-            if text is None or not words.held(text):
+            if skipped and items:
+                break
+            text = None if deadline is None else reading.indexed(row, words)
+            if text is None:
+                if deadline is not None and monotonic() >= deadline:
+                    skipped = True
+                    continue
+                text = reading.text(row)
+            if not skipped:
+                reached = row["at"]
+            if text is None:
+                continue
+            read.append((row, text))
+            if not words.held(text):
                 continue
             if row["channel"] == "chat" and not row["reply"] and row["via"] == "broadcast":
                 # One broadcast is a turn in every agent's chat: one hit.
@@ -331,11 +392,35 @@ class OwnerInputs:
             hit = reading.hit(row, text, words)
             if hit is not None:
                 items.append(hit)
-        covered, gaps = self.coverage(reading, channels, window)
-        # ``searched_from`` is later than ``since`` only when the period held more messages than one search reads.
-        return {"query": args["query"], "words": list(words.all), "by": args.get("by", "both"), "since": window["since"],
-                "until": window["until"], "channels": channels, "order": "newest_first", "items": items, "more": more,
-                "searched_from": rows[0]["at"] if capped else window["since"], "chat_covered_from": covered, "gaps": gaps}
+        return items, more or skipped, reached if skipped else searched_from, read
+
+    def unfound(self, reading, args, window, words, searched_from, read):
+        """What a search that found nothing can still say: ``(searched_from, {left_out, near_spellings})``, each only when
+        there is something to say. ``left_out`` counts the messages one of the search's own arguments kept out, found by the
+        very search its ``with`` describes. The words spelled alike are of the messages those arguments allow."""
+        left_out, asked = [], {name: value for name, value in args.items() if name not in ("hours", "days")}
+
+        def look(why, wider, period, **bounds):
+            items, more, reached, seen = self.find(reading, wider, period, words, deadline=monotonic() + LOOK_SECONDS, **bounds)
+            if items:
+                left_out.append({"why": why, "matches": len(items), **({"more": True} if more else {}), "with": wider})
+            return items, reached, seen
+
+        for name, why in LEFT_OUT.items():
+            if name in args:
+                look(why, {**{key: value for key, value in asked.items() if key != name}, "since": window["since"]}, window)
+        back = stamp(moment(window["until"], "until") - timedelta(days=LOOK_DAYS))
+        if back < window["since"] == searched_from and len(read) < SEARCH_SCAN:
+            older = {**asked, "since": back, "until": window["since"]}
+            found, reached, seen = look("older", older, {**window, "since": back, "until": window["since"]},
+                                        scan=SEARCH_SCAN - len(read))
+            read = read + seen
+            if not found:
+                searched_from = reached
+            elif len(found) < args.get("limit", SEARCH_LIMIT):
+                older["since"] = found[-1]["at"]        # the call that shows them need not read further back
+        near = reading.near(args["query"], words, read)
+        return searched_from, {**({"left_out": left_out} if left_out else {}), **({"near_spellings": near} if near else {})}
 
     def own(self, reading, identity):
         """One owner message in the calling worker's own chat, alone. Every other id gets one refusal, whether it exists or not."""
@@ -359,7 +444,7 @@ class OwnerInputs:
         if channel is None:
             raise DomainError("validation_error", "id must be an item id that conversation_history_search returned")
         # A thread message of either side has an id; the other channels are read as the list reads them.
-        table = SEARCH_ROWS if channel in ("reply", "thread") else ROWS
+        table = SEARCH_ROWS if channel in ("reply", "thread") else {**ROWS, "message": MESSAGE_ROWS}
         rows = reading.connection.execute(f"SELECT * FROM ({table[channel]}) WHERE item=:item",
                                           {"owner": reading.owner, "coordinator": reading.coordinator, "item": args["id"]}).fetchall()
         row = {**dict(rows[0]), "channel": "chat" if channel == "reply" else channel, "reply": channel == "reply"} if len(rows) == 1 else None
@@ -369,8 +454,8 @@ class OwnerInputs:
                 raise DomainError("operation_unavailable", "The text of this message cannot be read from the archive now",
                                   details={"gaps": list(reading.gaps.values())})
             raise DomainError("not_found", "This message does not exist or is not readable now")
-        if item["by"] == "owner":
-            reading.follow([item], stamp(self.clock()))
+        if item["by"] == "owner" and channel != "message":
+            reading.follow([item], stamp(self.clock()), PAGE_LIMIT)
         else:
             item.pop("_row", None)
         return {"item": item}
@@ -381,10 +466,11 @@ class OwnerInputs:
         not be read answer like one that does not exist."""
         reading = self.caller(ctx, uow)
         channel = {"owner_chat": "chat", "owner_thread": "thread", "owner_note": "note"}[kind]
-        rows = reading.connection.execute(f"SELECT * FROM ({ROWS[channel]}) WHERE item=:item",
+        table = MESSAGE_ROWS if channel == "chat" and channel_of(source_id) == "message" else ROWS[channel]
+        rows = reading.connection.execute(f"SELECT * FROM ({table}) WHERE item=:item",
                                           {"owner": reading.owner, "item": source_id}).fetchall()
         row = dict(rows[0]) if len(rows) == 1 else None
-        if row is None or (row["redacted"] if channel == "chat"
+        if row is None or (row.get("redacted") if channel == "chat"
                            else reading.source(row["source_type"], row["source_id"], row["project_id"]) is None):
             raise DomainError("not_found", "This message does not exist or is not readable now")
         return {"at": row["at"], "owner": reading.owner, "project_id": row.get("project_id"), "agent_id": row.get("agent_id"),
@@ -467,13 +553,18 @@ class OwnerInputs:
         return {"since": stamp(since), "until": stamp(until), "after": (FIRST, FIRST)}
 
 
+def has_telegram(connection):
+    """Whether this installation has the Telegram extension's tables."""
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='telegram_messages'").fetchone() is not None
+
+
 class _Reading:
     """One answer: the caller's identity, the sources already resolved and the archives already opened."""
 
     def __init__(self, service, ctx, uow, owner, coordinator):
         self.service, self.ctx, self.uow, self.owner, self.coordinator = service, ctx, uow, owner, coordinator
         self.connection = uow.connection
-        self.sources, self.agents, self.archives, self.gaps = {}, {}, {}, {}
+        self.sources, self.agents, self.archives, self.gaps, self.texts = {}, {}, {}, {}, {}
 
     # ----- rows ------------------------------------------------------------------------------------------------------
 
@@ -510,11 +601,14 @@ class _Reading:
             agent = self.agent(row["agent_id"])
             if row["redacted"]:
                 return {**base, "via": row["via"], "agent": agent, "text": None, "chars": None, "truncated": False,
-                        "redacted": True, "followed_by": {"reply": None, "records": []}, "_row": row}
+                        "redacted": True, "followed_by": {"reply": None, "records": [], "outcomes": [], "note": NOT_LOOKED_UP},
+                        "_row": row}
             text = self.turn_text(row)
             if text is None:
                 return None
             return {**base, "via": row["via"], "agent": agent, **_text(text, text_limit), "redacted": False, "_row": row}
+        if row["channel"] == "message":
+            return {**base, "agent": self.agent(row["agent_id"]), **_text(row["body"], text_limit), "redacted": False, "_row": row}
         source = self.source(row["source_type"], row["source_id"], row["project_id"])
         if source is None:
             return None
@@ -606,12 +700,36 @@ class _Reading:
     # ----- both sides, for the search --------------------------------------------------------------------------------
 
     def text(self, row):
-        """The text of one row of the search, or ``None`` when there is none to read now."""
+        """The text of one row of the search, or ``None`` when there is none to read now. The archive is read once for it."""
         if row["channel"] != "chat":
             return row["body"]
-        if row["reply"]:
-            return self.reply_text(row)
-        return None if row["redacted"] else self.turn_text(row)
+        if row["item"] not in self.texts:
+            self.texts[row["item"]] = (self.reply_text(row) if row["reply"] else
+                                       None if row["redacted"] else self.turn_text(row))
+        return self.texts[row["item"]]
+
+    def indexed(self, row, words):
+        """The text of a row without opening the archive, where that settles the search: one already read, the whole of a
+        short reply from its index entry, or a beginning that already holds every word. ``None`` when only the archive can
+        tell."""
+        if row["channel"] != "chat":
+            return row["body"]
+        text = self.texts.get(row["item"])
+        if text is None and row["reply"] and (len(row["preview"]) < store.PREVIEW_CHARS or words.held(row["preview"])):
+            text = row["preview"] or None
+        return text
+
+    def near(self, query, words, read):
+        """The words of these messages spelled like the asked ones, each with the id and time of messages it stands in. A
+        message the search would not return is not named, and neither is a word that stands only in such messages."""
+        rows = {row["item"]: (row, text) for row, text in read}
+        found = near_spellings(query, ((row["item"], text) for row, text in read))
+        named = []
+        for word in found["words"] if found else ():
+            hits = [self.hit(*rows[identity], words) for identity in word["in"]]
+            if any(hits):
+                named.append({**word, "in": [{"id": hit["id"], "at": hit["at"]} for hit in hits if hit is not None]})
+        return {**found, "words": named} if named else None
 
     def asked(self, row):
         """The owner's turn a chat reply came after in its conversation, or ``None``."""
@@ -673,21 +791,33 @@ class _Reading:
 
     # ----- what followed ---------------------------------------------------------------------------------------------
 
-    def follow(self, items, until):
-        """Add ``followed_by`` to each item and drop the private row it was built from."""
-        spans = []
+    def follow(self, items, until, limit=RECORDS_PER_ITEM):
+        """Add ``followed_by`` to each item, with at most ``limit`` lines of each kind, and drop the private row it was built from."""
+        spans, chats, matched, read_to = [], [], [], {}
         for item in items:
             row = item.pop("_row")
             if item["redacted"]:
                 continue
             reply, actor, ends = getattr(self, "_after_" + item["channel"])(row)
-            item["followed_by"] = {"reply": reply, "records": []}
+            item["followed_by"] = {"reply": reply, "records": [], "outcomes": []}
+            matched.append((item, ends or until))
             if actor is not None:
                 spans.append((item, actor, row["at"], ends or until))
-        for item, lines in self.records(spans):
-            item["followed_by"]["records"] = lines[:RECORDS_PER_ITEM]
-            if len(lines) > RECORDS_PER_ITEM:
-                item["followed_by"]["more_records"] = len(lines) - RECORDS_PER_ITEM
+            if item["channel"] == "chat":
+                chats.append(spans[-1])
+            else:
+                _add(item, "outcomes", self.linked(row, ends or until), limit)
+        for name, among in (("records", spans), ("outcomes", chats)):
+            found, read_to[name] = getattr(self, name)(among)
+            for item, lines in found:
+                _add(item, name, lines, limit)
+        ended = min(filter(None, read_to.values()), default=None)
+        for item, ends in matched:
+            followed = item["followed_by"]
+            if ended is not None and ended < ends:
+                followed["note"] = SCAN_ENDED.format(ended)
+            elif not (followed["reply"] or followed["records"] or followed["outcomes"]):
+                followed["note"] = NOTHING_MATCHED
 
     def _after_chat(self, row):
         place = (row["agent_id"], row["provider"], row["conversation_id"], row["archive_id"], row["raw_offset"])
@@ -726,27 +856,77 @@ class _Reading:
 
     def records(self, spans):
         """For each ``(item, actor, from, to)``: the record changes that actor wrote in that span, oldest first. One bounded
-        scan of the system lines serves the whole page; a line on a record the caller may not read is left out."""
+        scan of the system lines serves the whole page; a line on a record the caller may not read is left out. With them, the
+        time the scan ended at when the period holds more, else ``None``."""
         if not spans:
+            return [], None
+        lines, ended = _scanned(self.connection.execute(
+            "SELECT project_id,item_type,item_id,body,recorder_id AS actor,created_at AS at FROM thread_messages WHERE kind='system' "
+            "AND item_type IN ('task','table') AND recorder_id IN (SELECT value FROM json_each(?)) AND created_at>=? AND created_at<? "
+            "ORDER BY created_at LIMIT ?", (*_covering(spans), RECORD_SCAN + 1)).fetchall())
+
+        def shown(line):
+            source = self.source(line["item_type"], line["item_id"], line["project_id"])
+            return source and {"at": line["at"], "record": source, "change": cut(line["body"], 200)}
+        return [(item, [line for line in map(shown, own) if line is not None]) for item, own in _spread(spans, lines)], ended
+
+    @cached_property
+    def cards(self):
+        """The cards the caller may see; ``None`` when the caller's own Signoff read is refused."""
+        try:
+            return CardOutcomes(self.service.app, self.ctx, self.uow)
+        except DomainError as error:
+            if error.code not in UNAVAILABLE:
+                raise
+            return None
+
+    def outcomes(self, spans):
+        """For each ``(item, actor, from, to)``: the cards that actor raised and the Telegram messages it sent the owner in that
+        span, oldest first, read in one scan as ``records`` is."""
+        if not spans:
+            return [], None
+        actors, begins, ends = _covering(spans)
+        rows = self.connection.execute(f"SELECT * FROM ({TELEGRAM}) WHERE actor IN (SELECT value FROM json_each(?)) AND at>=? AND at<? "
+                                       "ORDER BY at LIMIT ?", (actors, begins, ends, RECORD_SCAN + 1)).fetchall() \
+            if has_telegram(self.connection) else []
+        if self.cards is not None:
+            rows += self.cards.rows(
+                "s.proposer_agent_id AS actor,s.created_at AS at,s.id AS id,s.superseded_by_id AS replaced,NULL AS result",
+                "s.proposer_agent_id IN (SELECT value FROM json_each(?)) AND s.created_at>=? AND s.created_at<?",
+                (actors, begins, ends), "ORDER BY s.created_at LIMIT ?", (RECORD_SCAN + 1,))
+        lines, ended = _scanned(sorted(rows, key=lambda row: row["at"]))
+        return [(item, self.outcome_lines(own)) for item, own in _spread(spans, lines)], ended
+
+    def outcome_lines(self, rows):
+        """What builds the line of each of these cards and messages, once each: a card that was replaced counts as the one that
+        replaced it. Only the lines an answer shows are built."""
+        found = {}
+        for row in rows:
+            card = self.cards.card(row["id"]) if row["replaced"] else None
+            found.setdefault(card["id"] if card else row["id"], row)
+        return [partial(self.outcome, identity, row) for identity, row in found.items()]
+
+    def outcome(self, identity, row):
+        if row["result"] is None:
+            card = self.cards.card(identity)
+            done = {"done_at": card["done_at"]} if card["state"] in TRIED_STATES else {}
+            return {"at": row["at"], **self.cards.line(card), **done}
+        said = f", “{cut(row['body'], 80)}”" if row["body"] else ""
+        return {"at": row["at"], "id": identity, "operation": "telegram_send", "about": "to the owner" + said, "result": row["result"]}
+
+    def linked(self, row, until):
+        """What became of the cards tied to a private thread or a note, oldest first: on a card, that card if anything happened
+        to it since; on another record, the cards raised from it before ``until``."""
+        if self.cards is None:
             return []
-        actors = sorted({actor for _, actor, _, _ in spans})
-        marks = ",".join("?" * len(actors))
-        lines = self.connection.execute(
-            "SELECT project_id,item_type,item_id,body,recorder_id,created_at FROM thread_messages WHERE kind='system' "
-            f"AND item_type IN ('task','table') AND recorder_id IN ({marks}) AND created_at>=? AND created_at<? "
-            "ORDER BY created_at LIMIT ?",
-            (*actors, min(span[2] for span in spans), max(span[3] for span in spans), RECORD_SCAN)).fetchall()
-        found = []
-        for item, actor, begins, ends in spans:
-            written = []
-            for line in lines:
-                if line["recorder_id"] != actor or not begins <= line["created_at"] < ends:
-                    continue
-                source = self.source(line["item_type"], line["item_id"], line["project_id"])
-                if source is not None:
-                    written.append({"at": line["created_at"], "record": source, "change": cut(line["body"], 200)})
-            found.append((item, written))
-        return found
+        kind = {"focus_card": "reference"}.get(row["source_type"], row["source_type"])
+        columns = "s.created_at AS at,s.id AS id,s.superseded_by_id AS replaced,NULL AS result"
+        if kind == "signoff":
+            return self.outcome_lines(self.cards.rows(columns, "s.id=? AND s.updated_at>=?", (row["source_id"], row["at"])))
+        return self.outcome_lines(self.cards.rows(
+            columns, "s.created_at>=? AND s.created_at<? AND s.id IN (SELECT signoff_id FROM signoff_source_links "
+            "WHERE source_type=? AND source_id=? AND source_project_id IS ?)",
+            (row["at"], until, kind, row["source_id"], row["project_id"]), "ORDER BY s.created_at"))
 
 
 def side(row):
@@ -763,6 +943,31 @@ def _text(text, limit):
 
 def _reply(at, text):
     return {"at": at, "preview": cut(text)}
+
+
+def _add(item, name, lines, limit):
+    """The first ``limit`` lines of ``name`` in the item's ``followed_by``, and how many more there are."""
+    item["followed_by"][name] = [line() if callable(line) else line for line in lines[:limit]]
+    if len(lines) > limit:
+        item["followed_by"]["more_" + name] = len(lines) - limit
+
+
+def _covering(spans):
+    """``(actors as JSON, earliest begin, latest end)`` of these spans."""
+    return json.dumps(sorted({span[1] for span in spans})), min(span[2] for span in spans), max(span[3] for span in spans)
+
+
+def _scanned(rows):
+    """The rows one scan covers and, when there were more, the time from which they were left out."""
+    if len(rows) <= RECORD_SCAN:
+        return rows, None
+    ended = rows[RECORD_SCAN]["at"]
+    return [row for row in rows if row["at"] < ended], ended
+
+
+def _spread(spans, rows):
+    """``(item, its actor's rows within its span)`` for each span."""
+    return [(item, [row for row in rows if row["actor"] == actor and begins <= row["at"] < ends]) for item, actor, begins, ends in spans]
 
 
 def _merge_broadcasts(items):

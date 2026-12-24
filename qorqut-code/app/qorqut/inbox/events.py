@@ -14,6 +14,7 @@ import json
 from qorqut.agents.global_scope import active_global, reaches_project
 from qorqut.composition.capture import CAPTURED as FEED_ONLY
 from qorqut.extensions import NO_SOURCES
+from qorqut.signoffs.execution import outcome_text
 from qorqut_operations.discussion import emit_event
 from qorqut_operations.inbox import EventFinalizer
 from qorqut_operations.inbox.events import assigned, row_for, source_summary
@@ -80,6 +81,11 @@ def focus_edit_targets(uow, data, actor):
     return [(table, record, actor, kind, set(recipients)) for kind in types]
 
 
+def decoded(row):
+    """A Signoff row with its JSON columns as values: a capture holds them as text, a repository read already as values."""
+    return {key: json.loads(value) if key.endswith('_json') and isinstance(value, str) else value for key, value in row.items()}
+
+
 class HostEventRouting:
     """The host's slices of the one event finalizer, each called at the point the finalizer always made it."""
 
@@ -115,9 +121,10 @@ class HostEventRouting:
         return None
 
     def terminal_signoff(self, data, before, after, terminal):
-        # Applying platform approval only queues execution; completion belongs
-        # to the later durable external receipt. Setup failures still notify.
-        if data.get('category') == 'platform_action' and after.get('state') == 'applied':
+        # An approval that only queues a job has no outcome yet: that comes with the end of the job, or with the later
+        # durable external receipt of a platform action. Setup failures still notify.
+        if after.get('state') == 'applied' and (data.get('category') == 'platform_action'
+                or ((decoded(after).get('apply_result_json') or {}).get('data') or {}).get('job_id')):
             return False
         # A proposal the owner changed (``signoffs.amend``) ends as superseded by its replacement in the same step. The
         # replacement goes to the same proposer and carries what happens next, so the ended one is no outcome of its own.
@@ -175,7 +182,8 @@ class HostEventRouting:
         return bool(allowed)
 
     def presentation_summary(self, record):
-        return record.get('focus_summary')
+        came = outcome_text(decoded(record)) if 'apply_result_json' in record else None
+        return f"{source_summary(record, 'signoffs')}: {came}" if came else record.get('focus_summary')
 
 
 def finalize_events(uow, sources=NO_SOURCES):

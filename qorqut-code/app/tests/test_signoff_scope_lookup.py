@@ -404,25 +404,27 @@ if __name__ == '__main__':
     unittest.main()
 
 class SignoffSearchTests(Harness):
-    def seed(self, count, *, operation='whatsapp_send', preview=None, target='edwin@example.com'):
+    def seed(self, count, *, operation='whatsapp_send', preview=None, target='edwin@example.com', project=None, state='pending'):
         import json
-        original = self.ask(None, key=str(uuid4()))
+        original = self.ask(project, key=str(uuid4()), ctx=self.owner_ctx if project == self.gamma else None)
         ids = [str(uuid4()) for _ in range(count)]
         with self.db.transaction() as uow:
             columns = [row[1] for row in uow.connection.execute('PRAGMA table_info(signoffs)')]
             substitutions = {'id': '?', 'updated_sequence': '?', 'operation_name': '?', 'preview_json': '?',
-                             'expected_targets_json': '?', 'request_key': 'NULL'}
+                             'expected_targets_json': '?', 'state': '?', 'request_key': 'NULL'}
             select = ','.join(substitutions.get(column, column) for column in columns)
             maximum = uow.connection.execute('SELECT MAX(updated_sequence) FROM signoffs').fetchone()[0]
             sql = f"INSERT INTO signoffs ({','.join(columns)}) SELECT {select} FROM signoffs WHERE id=?"
             uow.connection.executemany(sql, [(sid, operation,
-                json.dumps(preview or {'title': 'Sent message', 'explanation': 'Hello Edwin'}),
-                json.dumps([{'resource': {'resource_id': target}}]), maximum + n + 1, original['id']) for n, sid in enumerate(ids)])
+                json.dumps(preview or {'title': 'Sent message', 'explanation': 'Hello Edwin'}, ensure_ascii=False),
+                json.dumps([{'resource': {'resource_id': target}}]), state, maximum + n + 1, original['id'])
+                for n, sid in enumerate(ids)])
             uow.connection.execute("UPDATE change_sequences SET value=? WHERE name='signoffs'", (maximum + count,))
         return ids
 
-    def listed(self, **args):
-        result = self.call('signoffs_list', {'scope': 'global', **args})
+    def listed(self, project=None, **args):
+        result = (self.call('signoffs_list', args, project_id=project) if project else
+                  self.call('signoffs_list', {'scope': 'global', **args}))
         self.assertEqual(result.status, 'ok', result.to_dict())
         return plain(result.data)
 
@@ -444,12 +446,83 @@ class SignoffSearchTests(Harness):
         self.assertEqual([row['id'] for row in self.listed(target='chat-123')['items']], [chat])
         self.assertEqual(self.listed(target='not-a-recipient')['items'], [])
 
-    def test_search_cap_and_continuation(self):
-        old = self.seed(1, preview={'title': 'Needle'})[0]
-        self.seed(2000, preview={'title': 'Other'})
-        first = self.listed(query='needle')
-        self.assertEqual(first['items'], [])
-        self.assertTrue(first['search_capped'])
-        older = self.listed(query='needle', search_cursor=first['search_cursor'])
-        self.assertEqual([row['id'] for row in older['items']], [old])
-        self.assertFalse(older['search_capped'])
+    def test_the_window_bounds_a_search_that_finds_something_and_never_one_that_finds_nothing(self):
+        old = self.seed(2, preview={'title': 'Needle and thread'})
+        new = self.seed(1, preview={'title': 'Needle'})[0]
+        self.seed(3, preview={'title': 'Other'})
+        with patch('qorqut_operations.signoffs.service.SEARCH_WINDOW', 5):
+            first = self.listed(query='needle')
+            self.assertEqual([row['id'] for row in first['items']], [new])
+            self.assertTrue(first['search_capped'])
+            older = self.listed(query='needle', search_cursor=first['search_cursor'])
+            self.assertEqual({row['id'] for row in older['items']}, set(old))
+            self.assertFalse(older['search_capped'])
+            only_old = self.listed(query='thread', limit=1)
+            self.assertFalse(only_old['search_capped'])
+            rest = self.listed(query='thread', limit=1, cursor=only_old['next_cursor'])
+            self.assertEqual({row['id'] for page in (only_old, rest) for row in page['items']}, set(old))
+
+    # -- a search that finds nothing ---------------------------------------------------------------------------------
+
+    @staticmethod
+    def message(name, text='See you on Friday'):
+        return {'title': 'Send WhatsApp message', 'changes': [{'fields': [
+            {'path': 'chat_name', 'after': name}, {'path': 'text', 'after': text}]}]}
+
+    def test_a_name_is_found_in_any_case_and_offered_in_another_spelling(self):
+        sent = self.seed(1, preview=self.message('Çağla'))[0]
+        found = self.listed(query='ÇAĞLA')
+        self.assertEqual([row['id'] for row in found['items']], [sent])
+        self.assertNotIn('near_spellings', found)
+        self.assertNotIn('left_out', found)
+        place = {'id': sent, 'title': 'Send WhatsApp message', 'project_id': None, 'project_name': 'Global'}
+        for scope in ({}, {'scope': 'project'}):
+            nothing = self.listed(query='Cagla friday', **scope, project=self.alpha if scope else None)
+            self.assertEqual(nothing['items'], [])
+            self.assertEqual([(word['asked'], word['written'], word['in']) for word in nothing['near_spellings']['words']],
+                             [('Cagla', 'Çağla', [place])])
+
+    def test_a_hit_inside_another_word_still_offers_the_near_word(self):
+        self.seed(1, preview={'title': 'Ask Lorena'})
+        near = self.seed(1, preview={'title': 'Publish Ören'})[0]
+        found = self.listed(query='oren')
+        self.assertEqual(len(found['items']), 1)
+        self.assertEqual([(word['written'], word['in'][0]['id']) for word in found['near_spellings']['words']], [('Ören', near)])
+        # Once a card the search's own state filter hides holds the word itself, that is what the answer says.
+        hidden = self.seed(1, preview={'title': 'Where is Oren'}, project=self.beta, state='applied')[0]
+        found = self.listed(query='oren', states=['pending'])
+        self.assertEqual([(entry['matches'], entry['with'], [place['id'] for place in entry['in']]) for entry in found['left_out']],
+                         [(1, {'states': ['applied']}, [hidden])])
+
+    def test_every_offered_call_lists_the_cards_it_counts(self):
+        self.seed(2, preview=self.message('Bryn'), state='applied')
+        self.seed(1, preview=self.message('Bryn'), state='rejected', project=self.alpha)
+        self.seed(3, preview=self.message('Bryn'), operation='fastmail_send', project=self.beta)
+        self.seed(1, preview=self.message('Bryn'), project=self.gamma)
+        for project, filters, counts in (
+                (None, {'states': ['pending'], 'operation_name': 'whatsapp_send'}, [3, 3]),
+                (self.alpha, {'states': ['pending'], 'operation_name': 'whatsapp_send'}, [3, 3]),
+                (self.alpha, {'states': ['pending']}, [6]), (None, {'category': 'platform_action'}, [6]),
+                (self.alpha, {'responded': True}, [6])):
+            with self.subTest(project=project, filters=filters):
+                search = {'query': 'bryn', **filters}
+                nothing = self.listed(project=project, **search)
+                self.assertEqual(nothing['items'], [])
+                self.assertNotIn('near_spellings', nothing)
+                self.assertEqual([entry['matches'] for entry in nothing['left_out']], counts)
+                for entry in nothing['left_out']:
+                    shown = [row['id'] for row in self.listed(project=project, **{**search, **entry['with']})['items']]
+                    self.assertEqual(len(shown), entry['matches'])
+                    self.assertLessEqual({place['id'] for place in entry['in']}, set(shown))
+
+    def test_a_card_out_of_reach_is_neither_offered_nor_counted(self):
+        self.seed(1, preview=self.message('Çağla'), project=self.gamma)
+        self.seed(1, preview=self.message('Bryn'), project=self.beta)
+        for query in ('Cagla', 'çağla'):
+            nothing = self.listed(query=query, states=['applied'])
+            self.assertFalse({'near_spellings', 'left_out'} & nothing.keys())
+        # A caller that may not list Global hears of its own project only.
+        self.policy.modes[(self.agent, None, 'signoffs_list')] = 'deny'
+        for query in ('Brynn', 'bryn'):
+            nothing = self.listed(project=self.alpha, query=query)
+            self.assertFalse({'near_spellings', 'left_out'} & nothing.keys())

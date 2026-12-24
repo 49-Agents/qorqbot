@@ -36,8 +36,10 @@ def conversation():
         records = [{"at": f"2026-12-02T10:0{index}:00.000000Z",
                     "record": {"type": "task", "id": f"task-{index}", "project_id": None, "title": f"Task {index}"},
                     "change": f"Change {index} " + "x" * 200} for index in range(count)]
+        sent = [{"at": f"2026-12-02T10:1{index}:00.000000Z", "id": f"card-{index}", "operation": "whatsapp_send",
+                 "about": f"to Person {index}, “Hello”", "result": "completed"} for index in range(count)]
         return {"reply": {"at": "2026-12-02T10:09:00.000Z", "preview": "The reply " + "y" * 180} if reply else None,
-                "records": records, "more_records": 2 if count == 5 else 0}
+                "records": records, "outcomes": sent, **({"more_records": 2} if count else {"note": "Nothing was matched"})}
 
     return {"status": "ok", "data": {
         "since": "2026-12-02T00:00:00.000000Z", "until": "2026-12-03T00:00:00.000000Z", "channels": ["chat"],
@@ -49,7 +51,7 @@ def conversation():
              "via": "chat", "agent": {"id": "agent-1", "name": "Ordubashy"}, "text": "Never mind.",
              "chars": 11, "truncated": False, "redacted": False, "followed_by": followed(0, reply=False)},
         ],
-        "unanswered": 1, "chat_covered_from": "2026-11-13T00:00:00.000000Z", "gaps": [], "next_cursor": None}}
+        "nothing_matched": 1, "chat_covered_from": "2026-11-13T00:00:00.000000Z", "gaps": [], "next_cursor": None}}
 
 
 def filing():
@@ -120,9 +122,12 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(first["followed_by"]["record_count"], 7)
         self.assertEqual(first["followed_by"]["first_record"], full["data"]["items"][0]["followed_by"]["records"][0])
         self.assertNotIn("records", first["followed_by"])
-        self.assertEqual(second["followed_by"], {"reply": None, "record_count": 0})
+        self.assertEqual((first["followed_by"]["outcome_count"], [line["about"] for line in first["followed_by"]["outcomes"]]),
+                         (5, [f"to Person {index}, “Hello”" for index in range(3)]))
+        # Nothing matched is said as that, never as a missing reply or a count of none.
+        self.assertEqual(second["followed_by"], {"note": "Nothing was matched"})
         self.assertIn("conversation_history_get(id)", compact["followed_by_read"])
-        self.assertEqual(compact["unanswered"], 1)
+        self.assertEqual(compact["nothing_matched"], 1)
         self.assertNotIn("next_cursor", compact)
 
     def test_a_filing_returns_its_ids_and_what_stands_rather_than_the_whole_state(self):

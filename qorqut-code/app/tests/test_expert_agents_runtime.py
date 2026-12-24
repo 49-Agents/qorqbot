@@ -185,8 +185,8 @@ class Fixture(unittest.TestCase):
         for name in ("AGENTS.md", "CLAUDE.md", ".mcp.json", ".claude/settings.local.json", ".codex/config.toml",
                      ".codex/hooks.json", ".expert/credential", ".expert/launch-settings.json"):
             self.assertTrue((self.work / name).is_file(), name)
-        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n\n%s\n" %
-                         (self.work, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
+        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n\n%s\n\n%s\n" %
+                         (self.work, prepare_module.WORKING_RULES, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
         self.assertEqual((self.work / ".expert/credential").read_text(), "token-1")
         # The bearer the open issued is the one both client entries carry, so the first request is authorized.
         self.assertEqual(json.loads((self.work / ".mcp.json").read_text())["mcpServers"]["qorqbot"]["headers"],
@@ -308,16 +308,16 @@ class Fixture(unittest.TestCase):
         self.work = Path(store.work_folder(session_id))
         credential = (self.work / ".expert/credential").read_bytes()
         (self.work / "AGENTS.md").write_text("the owner's edit")
-        self.assertIn("Owner rules apply in these skills: send.", self.prompt(session_id, "SessionStart"))
+        self.assertIn("Preferences apply in these skills: send.", self.prompt(session_id, "SessionStart"))
         source.update(body="two", digit="b", marker=2)
         self.runtime.tick()
         self.assertEqual(self.held_skill(), ("two", "b"))
-        self.assertIn("Owner rules changed in: send.", self.prompt(session_id))
+        self.assertIn("Preferences changed in: send.", self.prompt(session_id))
         source.update(body="three", digit="", marker=3)
         self.runtime.tick()
         self.assertEqual(self.held_skill(), ("three", ""))
-        self.assertIn("Owner rules changed in: send.", self.prompt(session_id))
-        self.assertNotIn("Owner rules", self.prompt(session_id))
+        self.assertIn("Preferences changed in: send.", self.prompt(session_id))
+        self.assertNotIn("Preferences ", self.prompt(session_id))
         self.assertEqual(len(self.launcher.specs), 1, "no host was started")
         self.assertEqual((self.work / "AGENTS.md").read_text(), "the owner's edit")
         self.assertEqual((self.work / ".expert/credential").read_bytes(), credential)
@@ -482,8 +482,8 @@ class Fixture(unittest.TestCase):
         self.runtime.startup_context = lambda class_object: "# Startup context\n\n## Projects\nAlpha."
         self.runtime.open(SESSION)
         self.assertEqual((self.work / "AGENTS.md").read_text(),
-                         "Plan your work in %s.\n\n%s\n\n%s\n\n# Startup context\n\n## Projects\nAlpha.\n" %
-                         (self.work, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
+                         "Plan your work in %s.\n\n%s\n\n%s\n\n%s\n\n# Startup context\n\n## Projects\nAlpha.\n" %
+                         (self.work, prepare_module.WORKING_RULES, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
 
     def test_a_startup_context_that_raises_still_opens(self):
         def explode(class_object):
@@ -491,8 +491,8 @@ class Fixture(unittest.TestCase):
 
         self.runtime.startup_context = explode
         self.assertTrue(self.runtime.open(SESSION)["open"])
-        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n\n%s\n" %
-                         (self.work, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
+        self.assertEqual((self.work / "AGENTS.md").read_text(), "Plan your work in %s.\n\n%s\n\n%s\n\n%s\n" %
+                         (self.work, prepare_module.WORKING_RULES, prepare_module.FILE_LINKS, prepare_module.EXPERT_MESSAGING))
 
     def test_tick_ignores_sessions_that_were_never_opened(self):
         self.runtime.tick()

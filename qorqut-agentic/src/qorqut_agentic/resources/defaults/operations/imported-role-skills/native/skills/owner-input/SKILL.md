@@ -38,6 +38,8 @@ are not its response record. Use `form.response_policy: owner_only` for owner in
 Use `signoffs_input_create` for an owner response that is not an approval to
 execute a prepared action. Keep platform and internal-change approvals on their
 existing tools. An answer to a question does not bypass those approvals.
+A call that waits for the owner's approval takes a `reason`: one or two sentences on why now and what it answers.
+The card itself shows the content, the recipient and the earlier messages, so do not repeat them there.
 
 When work or a record thread is waiting, pass `source: {type, id}` at creation.
 Use the actual source identity (`task`, `table`, `project`, or `reference`): a reference is the
@@ -243,6 +245,16 @@ question in it, whatever button he pressed. Call `inbox_resolve` with the event�
 `dependency`, `blocker` or `information`), and `complete: true`. A plain approval
 with nothing else to act on is one `information` item.
 
+The evidence of a `result` must belong to the request. Work done elsewhere, such as on
+a website or in a repository, you record with `actions_record`, naming the request’s
+Task (`task_id`) or its card or message (`evidence.request`), and send that
+`action_id`; it is kept as your report. A
+receipt or a verified outcome counts for a change to the request’s own card or Task.
+An `answer` takes the ID of a note on a card, a to-read card you posted for it, a Task
+comment with `for_owner`, or your chat reply. When a call is refused, its message names
+each open item, what failed and what is accepted: send only those items again. An
+owner message without an event is named by `source` instead of `event_id`.
+
 | Owner input | What to do |
 | --- | --- |
 | Blank acknowledgement | Clear the event quietly. |
@@ -268,8 +280,10 @@ pass `{event_id, reviewed_history: true}`. A reference shows which input you rea
 answering it is still your work. On a retry, check the existing reply, Task or action
 record before repeating a reply or an external action.
 
-Set `attention.notify: true` when the item should notify the owner. Delivery
-uses the available notification connector; do not promise a fixed daily summary.
+Set `attention.notify: true` when the owner should get a message about the item: it
+goes out once, within a minute. Without it nothing is sent, but an item that still
+waits after a day is listed in the daily summary. The answer's `notification` says
+what is sent and when; tell the owner nothing else about it.
 Mark `urgent` when delay is time-sensitive, or `blocking` when work cannot
 continue; supply `reason` for either and `deadline` when relevant. A blocked low-priority task need
 not be described as urgent. The owner controls snooze. Do not create reminders

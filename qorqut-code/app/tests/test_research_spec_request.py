@@ -222,6 +222,7 @@ class ResearchSpecRequestTests(unittest.TestCase):
                 self.assertIsNone(result.data)
                 for private in (brief['id'], payload['title'], payload['owner_ask'], payload['summary'], 'Private reminder'):
                     self.assertNotIn(private, str(result.to_dict()))
+        current.pop('notification', None)      # said by the write alone
         self.assertEqual(self.invoke('signoffs_get', target, project=project), current)
         self.assertEqual(self.count('idempotency_receipts'), receipts)
         self.assertEqual(self.count('signoffs'), 1)

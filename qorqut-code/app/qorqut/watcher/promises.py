@@ -85,8 +85,8 @@ def _reason(record: Record, proof) -> str | None:
         return 'no_disposition'
     if record.disposition in ('answered', 'no_action'):     # a stored answer was checked against its reply when written
         return None
-    if record.disposition == 'done':
-        return None if proof and proof(record) else 'closed_without_proof'
+    if record.disposition == 'done':                        # with no proof rule the server does not know, so says nothing
+        return 'closed_without_proof' if proof and not proof(record) else None
     if record.disposition == 'tracked':
         return 'closed_without_proof' if task and (task.status == 'cancelled' or closed and outcome) else None
     if record.disposition == 'waiting':
@@ -96,7 +96,7 @@ def _reason(record: Record, proof) -> str | None:
 
 def unmet(records, proof: Callable[[Record], bool] | None = None) -> list[tuple[str, Record]]:
     """``(reason, record)`` for every promise that went wrong, newest first. ``proof`` says whether a ``done`` record is
-    proven; with none connected every ``done`` record is listed. An outcome a clause row already covers is not repeated."""
+    proven; with none connected no ``done`` record is listed. An outcome a clause row already covers is not repeated."""
     found = [(reason, record) for record in records if (reason := _reason(record, proof))]
     covered = {record.outcome.id for _, record in found if record.clause and record.outcome}
     found = [(reason, record) for reason, record in found if record.clause or record.outcome.id not in covered]

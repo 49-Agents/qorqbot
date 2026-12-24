@@ -23,7 +23,8 @@ ledger), ``task_outcomes`` (per-outcome acceptance and evidence), and ``signoff_
 follow-up bindings), ``signoff_recipients`` (the index behind the Signoff recipient lookup), ``instruction_receipts``
 (private owner directives and their append-only receipts), ``outbound_attempts``
 (the host-only record of outbound provider calls whose result must not be lost), and ``intake_ledger`` (clause labels,
-completeness and refusal counts per owner input, and the go-live time from which owner messages count). These additive
+completeness and refusal counts per owner input, and the go-live time from which owner messages count), and
+``outcome_reopening`` (the two guards that let a stated reason reopen a verified outcome). These additive
 Ordubashy transforms start empty: old cards, approvals and Tasks are never replayed or upgraded into fresh input,
 authority or evidence.
 
@@ -80,7 +81,8 @@ from qorqut.migration import (action_digest, attention_state, context_step_aside
                               native_chat_held_inputs,
                               schedules, sessions, session_schedules, delegation_columns, delegation_tables, delegation_leftovers,
                               viewbox_tables, retire_permanent_workers, terminal_control_removal, worker_current_work_removal,
-                              task_plans_removal, broadcasts_schedules, reminders_schedules, routines_schedules, inbox_deliveries)
+                              task_plans_removal, broadcasts_schedules, reminders_schedules, routines_schedules, inbox_deliveries,
+                              outcome_reopening)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -97,7 +99,8 @@ TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest,
               watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients,
               instruction_receipts, outbound_attempts, intake_ledger, schedules, sessions, session_schedules, delegation_columns,
               delegation_tables, viewbox_tables, terminal_control_removal, worker_current_work_removal,
-              broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries)
+              broadcasts_schedules, reminders_schedules, routines_schedules, native_chat_held_inputs, inbox_deliveries,
+              outcome_reopening)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 

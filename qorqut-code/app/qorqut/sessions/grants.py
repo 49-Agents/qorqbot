@@ -2,15 +2,18 @@
 
 ``toolkits`` are the plugin ids and the extension ids a session is asked to have. At ``sessions_start`` (in prepare, so the
 Signoff card shows it) the request is limited to what the manager holds at that moment: his plugin set, his extension
-switches (an extension that is in effect for him), and his tool modes. A toolkit he does not hold is dropped and named in
-the preview. The result is stored on the row (``toolkits_json``) and written once on the new agent: its plugin grants, its
-extension switches and, for each tool the role would give it above his own mode, an override down to his. A session cannot
-change its own switches (the tools are Ordubashy's and the owner's), and later changes of his grants never reach a running or
-reopened session."""
+switches (an extension that is in effect for him), and his tool modes. A start that asks for a toolkit he does not hold is
+refused with the reason. The result is stored on the row (``toolkits_json``) and written once on the new agent: its plugin
+grants, its extension switches and, for each tool the role would give it above his own mode, an override down to his. A
+session cannot change its own switches (the tools are Ordubashy's and the owner's), and later changes of his grants never
+reach a running or reopened session."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import re
+
+from qorqut_operations.contracts import DomainError
 
 # Tools of the session role itself; the manager holds none of them, and they are not compared.
 OWN_OPERATIONS = frozenset({'session_report'})
@@ -68,6 +71,19 @@ def toolkits(runtime, connection, manager_id, requested) -> Grant:
         # Inert without the switch and an allowed role: it lets the extension's own tools resolve for the session.
         grant.capabilities = sorted({*DEFAULT_CAPABILITIES, *(set(held.get('scope', {}).get('global_capabilities', ())) - BARRED)})
     return grant
+
+
+def missing_tools(registry, extensions, text, given) -> dict:
+    """The tools ``text`` names that come with a plugin or extension which is not in ``given``: ``{toolkit: [tools]}``."""
+    missing = {}
+    for name in sorted(set(re.findall(r'[a-z][a-z0-9]*(?:_[a-z0-9]+)+', text))):
+        try:
+            owner = registry.required_plugin_for(name) or (extensions.extension_of(name) if extensions is not None else None)
+        except DomainError:                 # not the name of a tool
+            continue
+        if owner and owner not in given:
+            missing.setdefault(owner, []).append(name)
+    return missing
 
 
 def _ranks(resolver, profile, connection) -> dict:

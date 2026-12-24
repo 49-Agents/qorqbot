@@ -9,6 +9,7 @@ database with the native Chat tables; the real probe, registry and arbiter bind 
 import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from unittest import mock
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.inbox_nudges.contracts import Binding as NudgeBinding, TRANSPORTS as NUDGE_TRANSPORTS
 
+from qorqut import account_state
 from qorqut.composition import compactions
 from qorqut.domains.compaction_handoff import CompactionHandoff
 from qorqut.managed_runtime.manager import CLOSED_VIEW, ManagedError, ManagedRuntime
@@ -302,6 +304,17 @@ class SendOpenTests(ChatCase):
         live = store.live_session(self.db.connection, AGENT)
         self.assertEqual((live["id"], live["transport"], live["conversation_id"]), (result["binding"]["binding_id"], "managed", CONVERSATION))
         self.assertEqual((result["input"]["session_id"], self.inputs()), (live["id"], 1))
+
+    def test_a_message_to_a_closed_agent_at_its_usage_limit_is_not_what_opens_it(self):
+        account_state.reset_for_tests()
+        self.addCleanup(account_state.reset_for_tests)
+        account_state.observe_turn("claude", "usage_limit", None, None, datetime.now(timezone.utc), "error", agent_id=AGENT)
+        self.managed.on_first = self.bring_up
+        sent = self.chat.send(OWNER, AGENT, "please look", "key-limit-0001")
+        self.assertEqual(sent["input"]["state"], STATE_WAITING)
+        self.assertEqual([text.startswith("<qorqut-wake>") for _, text, _ in self.managed.first], [True])
+        self.assertEqual(self.chat._managed_summary(self.profile())["account_problem"]["kind"], "usage_limit")
+        self.assertTrue(account_state.due(), "the owner's message is tried without waiting for the next hour")
 
     def test_the_open_waits_for_the_transcript_the_message_is_admitted_against(self):
         self.host_starts()

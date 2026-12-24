@@ -31,7 +31,8 @@ MCP = frozenset({'mcp'})
 # The operations the built-in catalog does not declare here: the watcher's own, the Trace reads (the service
 # runtime) and Ordubashy's role-keyed reads (their services).
 DECLARED = {name: 'read' for name in TRACE_READS}
-DECLARED.update({'watcher_run_get': 'read', 'watcher_promises_list': 'read', 'watcher_report_send': 'records',
+DECLARED.update({'watcher_run_get': 'read', 'watcher_window_read': 'read', 'watcher_promises_list': 'read',
+                 'watcher_stalled_list': 'read', 'watcher_ask_check': 'read', 'watcher_report_send': 'records',
                  'conversation_history_search': 'read', 'conversation_history_get': 'read',
                  'settings_get': 'read', 'extensions_list': 'read'})
 DECLARED.update({name: 'read' for name in WATCHER_HANDLER_REFUSED})
@@ -61,8 +62,10 @@ class WatcherPolicy(unittest.TestCase):
         return resolve_operation_policy(name, defaults or {}, overrides or {}, catalog or self.catalog,
                                         role_id=role, scope=scope)
 
-    def test_its_two_own_operations_are_allowed_and_nobody_elses(self):
-        self.assertEqual(WATCHER_WORK, frozenset({'watcher_run_get', 'watcher_promises_list', 'watcher_report_send'}))
+    def test_its_own_operations_are_allowed_and_nobody_elses(self):
+        self.assertEqual(WATCHER_WORK, frozenset({'watcher_run_get', 'watcher_window_read', 'watcher_promises_list',
+                                                  'watcher_stalled_list', 'watcher_ask_check',
+                                                  'watcher_report_send'}))
         for name in sorted(WATCHER_WORK):
             self.assertEqual(self.decision(name).mode, 'allow', name)
             for role in ('ordubashy', 'learning-applier', 'session', None):

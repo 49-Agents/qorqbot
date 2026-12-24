@@ -42,7 +42,7 @@ async function fixture(t) {
     window.fileContent = '---\\nname: compose\\n---\\n- bullet\\n';
     window.secondContent = 'Second file body';
     window.files = { 'roles/role/SKILL.md': {content:'---\\nname: compose\\n---\\nprotected', editable:false},
-      [rulePath]: {content:'Owner rule', editable:true} };
+      [rulePath]: {content:'Owner rule', editable:true}, 'user-preferences/SKILL.md': {content:'All agents preferences', editable:true} };
     window.ruleStatus = 'applied'; window.ruleReason = null;
     window.requests = []; window.conflict = false; window.createConflict = false; window.allowDiscard = false; window.confirmations = [];
     window.deleteError = null; window.deleteResult = null; window.saveError = null;
@@ -75,8 +75,8 @@ async function fixture(t) {
         const found = window.files[requested] || {content:'protected text', editable:false};
         return ok({path:requested, content:found.content, sha256:found.sha256 || 'protected', text:true, editable:found.editable, extension:null});
       }
-      if (url.endsWith('/skill_rules_list')) return ok({skills:[{name:'compose',key:'plugin/demo/compose',has_rule:!!window.files[rulePath]}, {name:'calendar',key:'role/demo/calendar',has_rule:false}],
-        rules:window.files[rulePath] ? [{path:rulePath,key:'plugin/demo/compose',status:window.ruleStatus,reason:window.ruleReason}] : []});
+      if (url.endsWith('/preferences_list')) return ok({skills:[{name:'compose',key:'plugin/demo/compose',has_preferences:!!window.files[rulePath]}, {name:'calendar',key:'role/demo/calendar',has_preferences:false}],
+        preferences:window.files[rulePath] ? [{path:rulePath,key:'plugin/demo/compose',status:window.ruleStatus,reason:window.ruleReason}] : []});
       if (url.endsWith('/create')) {
         if (window.createConflict) return refused(409, 'revision_conflict', 'A file already exists at this path');
         window.files[body.path] = {content:body.content, editable:true, sha256:'new'}; return ok({sha256:'new'});
@@ -172,7 +172,7 @@ async function mountLayer(page) {
     _agpad = {el:document.querySelector('#pane'), workspaceScope:'global', workspaceRole:'ordubashy', view:'agentic_layer'};
     agentWorkspaceMount(_agpad, 'agentic_layer');
   });
-  await page.getByRole('button', {name:'New skill rule'}).waitFor();
+  await page.getByRole('button', {name:'Preferences for a skill'}).waitFor();
 }
 
 test('new files create on save, preserve drafts on conflict and reload the existing file', browserOnly, async t => {
@@ -317,7 +317,7 @@ test('a failed write keeps an editable file after the stale open is discarded', 
 
 test('skill picker, protected skill link and rule status follow the rule catalogue', browserOnly, async t => {
   const page = await fixture(t); await mountLayer(page);
-  await page.getByRole('button', {name:'New skill rule'}).click();
+  await page.getByRole('button', {name:'Preferences for a skill'}).click();
   await page.getByLabel('Search skills').fill('calendar');
   await page.getByRole('button', {name:'calendar · role/demo/calendar'}).click();
   assert.equal(await page.locator('[data-file-name]').innerText(), 'user-preferences/scoped/skills/role/demo/calendar.md');
@@ -328,14 +328,30 @@ test('skill picker, protected skill link and rule status follow the rule catalog
   assert.match(await page.locator('[data-file-name]').innerText(), /calendar.md.*unsaved/);
   await page.evaluate(() => { window.allowDiscard = true; window.ruleStatus = 'invalid'; window.ruleReason = 'Bad rule'; });
   await page.getByRole('button', {name:'SKILL.md', exact:true}).click();
-  await page.getByRole('button', {name:'Owner rule', exact:true}).click();
+  await page.getByRole('button', {name:'Preferences', exact:true}).click();
   assert.equal(await page.locator('[data-file-name]').innerText(), 'user-preferences/scoped/skills/plugin/demo/compose.md');
-  assert.equal(await page.locator('[data-rule-status]').innerText(), 'Rule status: applied');
+  assert.equal(await page.locator('[data-rule-status]').innerText(), 'Status: applied');
   await page.locator('.agentic-layer-surface .ntdoc').click(); await page.keyboard.type('x');
   await page.getByRole('button', {name:'Save', exact:true}).click();
-  await page.getByText('Rule status: invalid — Bad rule').waitFor();
+  await page.getByText('Status: invalid — Bad rule').waitFor();
   await page.getByRole('button', {name:'Delete'}).click();
   await page.locator('.agentic-layer-empty').waitFor({state:'attached'});
-  await page.getByRole('button', {name:'New skill rule'}).click();
+  await page.getByRole('button', {name:'Preferences for a skill'}).click();
   await page.getByRole('button', {name:'compose · plugin/demo/compose', exact:true}).waitFor();
+});
+
+test('preferences shortcuts open the global file and skill picker at desktop and phone widths', browserOnly, async t => {
+  for (const width of [1200, 390]) {
+    const page = await fixture(t);
+    for (const css of ['app.css', 'css/theme-light.css']) await page.addStyleTag({path:path.join(dashboard, css)});
+    await page.setViewportSize({width, height:800});
+    await page.evaluate(width => { const pane = document.querySelector('#pane'); pane.style.width = width === 390 ? '100%' : '900px'; }, width);
+    await mountLayer(page);
+    await page.getByRole('button', {name:'Preferences for all agents'}).click();
+    assert.equal(await page.locator('[data-file-name]').innerText(), 'user-preferences/SKILL.md');
+    if (width === 390) await page.getByRole('button', {name:'← Files'}).click();
+    await page.getByRole('button', {name:'Preferences for a skill'}).click();
+    await page.getByRole('button', {name:'compose · plugin/demo/compose · has preferences'}).waitFor();
+    if (process.env.PREFERENCES_SHOTS) await page.screenshot({path:path.join(process.env.PREFERENCES_SHOTS, `agentic-layer-${width}.png`)});
+  }
 });

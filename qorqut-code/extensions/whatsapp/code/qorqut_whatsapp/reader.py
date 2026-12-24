@@ -21,6 +21,7 @@ import unicodedata
 from urllib.parse import urlencode
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.near_spelling import near_spellings, stands
 from qorqut_system import channel
 
 ACTIONS = ("status", "chats", "messages", "changes", "sent")
@@ -202,8 +203,35 @@ def message_view(args, page):
     return result
 
 
+def search_messages(client, args, rules):
+    """One page of the messages that hold the query. When a search of one chat or one period finds none, ``left_out``
+    counts what each of those limits kept out, by making the same read without it."""
+    from . import privacy
+
+    pages = {}
+
+    def read(request):
+        native = message_request(request)
+        key = json.dumps(native, sort_keys=True)
+        if key not in pages:        # the connector's page already holds what sent_from drops from it
+            pages[key] = privacy.filter_read("messages", client.read(native), rules)
+        return message_view(request, pages[key])
+
+    answer, left_out = read(args), []
+    if answer.get("messages") or answer.get("next_before") or args.get("before"):
+        return answer
+    for name in ("sent_from", "sent_until", "chat_id"):
+        if name in args:
+            wider = {key: value for key, value in args.items() if key != name}
+            page = read(wider)
+            if page.get("messages"):
+                left_out.append({"why": name, "matches": len(page["messages"]),
+                                 **({"more": True} if page.get("next_before") else {}), "with": wider})
+    return {**answer, "left_out": left_out} if left_out else answer
+
+
 _FOLD = str.maketrans({"ı": "i", "ə": "e", "æ": "ae", "ø": "o", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "ŋ": "n", "ħ": "h"})
-_MATCHES = ("exact", "folded", "prefix", "contains")
+_MATCHES = ("exact", "folded", "prefix", "contains", "words")
 
 
 def _fold(value):
@@ -222,26 +250,17 @@ def _match(query, name, identity):
         return 2
     if folded_query in folded_name or query in identity:
         return 3
+    words = folded_query.split()
+    if len(words) > 1 and all(stands(word, folded_name) for word in words):
+        return 4
     return None
 
 
-def search_chats(client, args, rules):
-    """Search all visible connector pages before ranking and merging aliases."""
+def _people(client, request, rules):
+    """Every visible chat of the connector's list as ``(ids, rows)``, one entry for all the ids of one person."""
     from . import privacy
 
-    checked = check_arguments(args)
-    query, limit, cursor = checked["query"], args.get("limit") or 10, checked["after_chat"]
-    fingerprint = hashlib.sha256(json.dumps([query, checked.get("since")], ensure_ascii=False).encode()).hexdigest()
-    offset = 0
-    if cursor:
-        try:
-            key = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-            if key.get("search") != fingerprint or type(key.get("offset")) is not int or key["offset"] < 0:
-                raise ValueError
-            offset = key["offset"]
-        except (ValueError, TypeError, AttributeError):
-            raise DomainError("validation_error", BOUNDS) from None
-    request = {**checked, "query": "", "after_chat": "", "limit": 100}
+    request = {**request, "query": "", "after_chat": "", "limit": 100}
     rows, seen = [], set()
     while True:
         page = privacy.filter_read("chats", client.read(request), rules)
@@ -264,21 +283,67 @@ def search_chats(client, args, rules):
             members.extend(group[1])
             groups.remove(group)
         groups.append((ids, members))
+    # A person the owner hid under one id is hidden under every other id too.
+    hidden = privacy.rule_ids(rules, (privacy.HIDDEN,))
+    return [group for group in groups if not group[0] & hidden]
+
+
+def _newest(members):
+    return max(members, key=lambda row: (row.get("last_message_at", 0), row["id"]))
+
+
+def _ranked(query, groups):
+    """The people whose name or id matches, the best match first and then the newest activity."""
     matches = []
     for ids, members in groups:
         kinds = [kind for row in members if (kind := _match(query, row.get("name", ""), row["id"])) is not None]
         if not kinds:
             continue
-        newest = max(members, key=lambda row: (row.get("last_message_at", 0), row["id"]))
+        newest = _newest(members)
         result = {**newest, "aliases": sorted(ids - {newest["id"]}), "match": _MATCHES[min(kinds)]}
         matches.append(result)
     matches.sort(key=lambda row: (-row.get("last_message_at", 0), row["id"]), reverse=False)
     matches.sort(key=lambda row: _MATCHES.index(row["match"]))
+    return matches
+
+
+def search_chats(client, args, rules):
+    """Search all visible connector pages before ranking and merging aliases. When no name holds the query, the answer names
+    the chats whose names are spelled alike, apart from the matches and without a ``match``, and says what ``since`` hid."""
+    checked = check_arguments(args)
+    query, limit, cursor = checked["query"], args.get("limit") or 10, checked["after_chat"]
+    fingerprint = hashlib.sha256(json.dumps([query, checked.get("since")], ensure_ascii=False).encode()).hexdigest()
+    offset = 0
+    if cursor:
+        try:
+            key = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            if key.get("search") != fingerprint or type(key.get("offset")) is not int or key["offset"] < 0:
+                raise ValueError
+            offset = key["offset"]
+        except (ValueError, TypeError, AttributeError):
+            raise DomainError("validation_error", BOUNDS) from None
+    people = _people(client, checked, rules)
+    matches = _ranked(query, people)
     answer = {"chats": matches[offset:offset + limit]}
     if offset + limit < len(matches):
         key = {"search": fingerprint, "offset": offset + limit}
         answer["next_after"] = base64.urlsafe_b64encode(json.dumps(key, separators=(",", ":")).encode()).decode().rstrip("=")
-    return answer
+    if offset or any(row["match"] == "words" or stands(_fold(query), _fold(row.get("name", ""))) for row in matches):
+        return answer
+    if not matches and checked.get("since"):
+        people = _people(client, {key: value for key, value in checked.items() if key != "since"}, rules)
+        if older := _ranked(query, people):
+            answer["left_out"] = [{"why": "since", "matches": min(len(older), limit),
+                                   **({"more": True} if len(older) > limit else {}),
+                                   "with": {key: value for key, value in args.items() if key != "since"}}]
+    matched, names = {row["id"] for row in matches}, []
+    for newest, members in sorted(((_newest(members), members) for _, members in people),
+                                  key=lambda person: -person[0].get("last_message_at", 0)):
+        if newest["id"] not in matched:
+            place = {"id": newest["id"], "name": newest.get("name", "")}
+            names.extend((place, row.get("name", "")) for row in members)
+    near = near_spellings(query, names)
+    return {**answer, "near_spellings": near} if near else answer
 
 
 class _UnixConnection(http.client.HTTPConnection):

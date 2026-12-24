@@ -1,27 +1,18 @@
-"""Private instruction intake and status derived from owner Signoffs and Overseer publications."""
+"""The status of an instruction, derived from owner Signoffs and Overseer publications. An instruction is an approved delta
+proposal; a directive is one captured before the preferences replaced the capture, and only its recorded review remains."""
 import copy
-import json
 import logging
-from dataclasses import replace
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
-from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import UUID, apply_records, ref, schema
-from qorqut_operations.contracts import DomainError, canonical_hash, plain, utc_now
+from qorqut_operations.contracts import DomainError, canonical_hash, utc_now
 from qorqut_agentic.errors import AgenticError
 from qorqut.catalog.packages import native_skill_frontmatter
 from qorqut.extension_package import package_id as extension_package_id
-from qorqut.inbox.private_conversations import UNAVAILABLE
 from qorqut.management.identity import installation_owner
-from .access import at_global
 from .schema import DIRECTIVES, PROPOSALS, RECEIPTS
 
 LOG = logging.getLogger(__name__)
-TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 200}
-NUMBER = {'type': 'integer', 'minimum': 0}
-SUBJECT = {'subject_kind': {'enum': ['directive', 'proposal']}, 'subject_id': UUID}
-CAPTURE = {'source_id': TEXT, 'clause_start': NUMBER, 'clause_end': NUMBER, 'scope_hint': TEXT}
 FIELDS = ('id', 'state', 'signoff_id', 'decided_at', 'decided_by', 'target_kind', 'target_name',
           'title', 'problem', 'change', 'requests')
 
@@ -88,185 +79,6 @@ class Instructions:
     def __init__(self, experience):
         self.experience, self.runtime = experience, experience.runtime
 
-    def register(self):
-        def add(name, description, fields, required, *, read=None, prepare=None):
-            self.runtime.registry.register(OperationDescriptor(
-                name, schema({'scope': {'const': 'global'}, **fields}, tuple(required)), description=description,
-                scope_kinds=frozenset({'global'}), global_capability='read_global_context', supports_signoff=False,
-                resolve_namespace=lambda ctx, args: 'global', effect_kind='read' if read else 'records',
-                read=read, prepare=prepare, apply=self.apply if prepare else None,
-                replay_validator=self.replay_capture if prepare else None,
-                exposure=frozenset({'mcp', 'dashboard'})))
-
-        add('owner_directive_capture', 'Record a future preference for owner review. Use the original owner message ID '
-            'from conversation_history_get or submission:<submission_id> for Signoff notes, feedback or comments. '
-            'For grouped answers append :answer:<zero-based index> and select from that answer’s notes. Give zero-based character '
-            'offsets (end exclusive). scope_hint describes '
-            'applicability only. Never include personal values. This does not activate a rule.'
-            ' Include proposed_rule for owner Signoff and replaces_id only for an explicit correction.',
-            {**CAPTURE, 'proposed_rule': {'type': 'string', 'minLength': 1, 'maxLength': 1500, 'pattern': r'\S'},
-             'replaces_id': UUID}, CAPTURE, prepare=self.capture)
-        add('owner_directives_list', 'List private owner directive references, newest first. Read the original message '
-            'before review. Follow next_offset even on an empty page. Pending preferences do not grant authority.',
-            {'offset': NUMBER, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
-             'pending_only': {'type': 'boolean'}}, (), read=self.list)
-        add('instruction_progress_get', 'Read the current status and dates of a directive or proposal.',
-            SUBJECT, SUBJECT, read=self.get)
-
-    def caller(self, ctx, uow):
-        ctx = at_global(self.experience.app, ctx, uow)
-        self.runtime.owner_inputs.caller(ctx, uow)
-        return ctx
-
-    def replay_capture(self, ctx, args, replay, uow):
-        ctx = self.caller(ctx, uow)
-        identity, _ = self.capture_reference(ctx, args, uow)
-        if identity != replay.data['directive_id'] or not uow.repository(DIRECTIVES).get(identity):
-            raise DomainError('stale_revision', 'The original source changed')
-
-    def canonical_source(self, ctx, identity, uow):
-        """A Signoff note can also be a projection of an immutable submission."""
-        if not identity.startswith('signoff-note:'):
-            return identity, None
-        # Check access to the note before revealing whether it represents a grouped answer.
-        note = self._original(ctx, identity, uow)
-        note_id = identity.partition(':')[2]
-        rows = uow.connection.execute(
-            """SELECT i.id, i.decision_json FROM signoff_notes n
-               JOIN signoff_submissions i ON i.signoff_id=n.signoff_id
-               WHERE n.id=? AND n.created_by=?""", (note_id, installation_owner(uow)))
-        for row in rows:
-            decision = json.loads(row['decision_json'])
-            if decision.get('message_id') == note_id:
-                return 'submission:' + row['id'], note
-            # Grouped notes also contain generated prompts and choice labels. Their
-            # offsets are not interchangeable with the original owner's answer.
-            for answer in decision.get('answers') or ():
-                if answer.get('message_id') == note_id:
-                    raise DomainError('validation_error', 'Select the original answer notes using '
-                                      'submission:<submission_id>:answer:<index>')
-        return identity, note
-
-    def _original(self, ctx, identity, uow):
-        app = self.experience.app
-        if not identity.startswith('submission:'):
-            app.authorize(ctx, app.registry.get('conversation_history_get'), (), uow, namespace='global')
-            return self.runtime.owner_inputs.get(ctx, {'id': identity}, None, uow)['item']
-        # Use the same current visibility check as signoffs_get, including private briefs.
-        submission_id, selector, index = identity.partition(':')[2].partition(':answer:')
-        row = uow.connection.execute(
-            """SELECT s.id, s.review_project_id FROM signoff_submissions i JOIN signoffs s ON i.signoff_id=s.id
-               WHERE i.id=? AND i.principal_role='owner' AND i.principal_id=?""",
-            (submission_id, installation_owner(uow))).fetchone()
-        if not row:
-            raise DomainError('not_found', 'Owner submission unavailable')
-        project = row['review_project_id']
-        selected = replace(ctx, project_id=project, review_project_id=project)
-        descriptor = app.registry.get('signoffs_get')
-        query = {'signoff_id': row['id'], 'submission_id': submission_id}
-        app.authorize(selected, descriptor, (), uow, namespace='project:' + project if project else 'global', arguments=query)
-        found = descriptor.read(selected, query, None, uow)['submission']
-        payload = found['payload']
-        if selector:
-            answers = payload.get('answers') or []
-            if not index.isascii() or not index.isdecimal() or str(int(index)) != index or int(index) >= len(answers):
-                raise DomainError('validation_error', 'Unknown answer index')
-            text = answers[int(index)].get('notes')
-        else:
-            field = {'comment': 'text', 'decision': 'feedback', 'response': 'notes'}[found['input_kind']]
-            text = payload.get(field)
-        return {'id': identity, 'at': found['created_at'], 'text': text, 'by': 'owner'}
-
-    def source(self, ctx, args, uow, *, alias=None):
-        item = alias if alias and alias['id'] == args['source_id'] else self._original(ctx, args['source_id'], uow)
-        if alias is not None and (alias.get('text') != item.get('text') or alias.get('truncated') or alias.get('redacted')):
-            raise DomainError('validation_error', 'Select the original submission text directly')
-        if (item['by'] != 'owner' or item.get('redacted') or item.get('truncated') or not item.get('text')
-                or item.get('via') == 'direct_message'):
-            raise DomainError('validation_error', 'Use a complete, readable original owner message')
-        start, end = args['clause_start'], args['clause_end']
-        if not isinstance(item['text'], str) or not (start < end <= len(item['text'])) or not item['text'][start:end].strip():
-            raise DomainError('validation_error', 'Select a nonempty clause within the source')
-        return canonical_hash([item['id'], item['at'], item['text']])
-
-    def capture_reference(self, ctx, args, uow):
-        fields = {field: args[field] for field in CAPTURE}
-        fields['source_id'], alias = self.canonical_source(ctx, args['source_id'], uow)
-        digest = self.source(ctx, fields, uow, alias=alias)
-        owner = installation_owner(uow)
-        identity = key(owner, fields['source_id'], digest, fields['clause_start'], fields['clause_end'])
-        return identity, {**fields, 'id': identity, 'owner_id': owner, 'recorded_by': ctx.principal_id, 'source_hash': digest}
-
-    def capture(self, ctx, args, options, uow):
-        ctx = self.caller(ctx, uow)
-        identity, values = self.capture_reference(ctx, args, uow)
-        previous = uow.repository(DIRECTIVES).get(identity)
-        if not args['scope_hint'].strip():
-            raise DomainError('validation_error', 'Describe the intended scope')
-        if previous and previous['scope_hint'] != args['scope_hint']:
-            raise DomainError('conflict', 'This clause already has a scope. Review it before replacing it.')
-        if args.get('replaces_id'):
-            self.get(ctx, {'subject_kind': 'directive', 'subject_id': args['replaces_id']}, None, uow)
-            if not args.get('proposed_rule') or identity == args['replaces_id']:
-                raise DomainError('validation_error', 'Identify the proposed replacement and the old rule separately')
-        builder = self.experience.builder(ctx, 'owner_directive_capture', args, 'Capture owner instruction reference')
-        if not previous:
-            builder.record(DIRECTIVES, identity, None, {**values, 'recorded_at': builder.at})
-        else:
-            builder.expect(ref(DIRECTIVES, identity, None), previous)
-        return builder.build()
-
-    def list(self, ctx, args, options, uow):
-        ctx = self.caller(ctx, uow)
-        limit, offset = args.get('limit', 50), args.get('offset', 0)
-        rows = uow.connection.execute(
-            """SELECT d.*, COALESCE(r.state,'pending') AS state FROM owner_directives d
-               LEFT JOIN instruction_receipts r ON r.id=(SELECT id FROM instruction_receipts
-               WHERE subject_kind='directive' AND subject_id=d.id ORDER BY sequence DESC LIMIT 1)
-               WHERE d.owner_id=? AND (?=0 OR r.id IS NULL OR r.state='pending') ORDER BY d.recorded_at DESC,d.id LIMIT ? OFFSET ?""",
-            (installation_owner(uow), int(args.get('pending_only', False)), limit + 1, offset)).fetchall()
-        # Page over stored references, never over the visible subset. Inaccessible
-        # sources may leave an empty page with a continuation.
-        visible = []
-        for row in rows[:limit]:
-            try:
-                if self.source(ctx, row, uow) == row['source_hash']:
-                    visible.append(dict(row))
-            except DomainError as error:
-                if error.code not in UNAVAILABLE and error.code not in ('permission_denied', 'scope_denied', 'access_denied'):
-                    raise
-        return {'directives': visible, 'next_offset': offset + limit if len(rows) > limit else None}
-
-    def get(self, ctx, args, options, uow):
-        ctx = self.caller(ctx, uow)
-        kind, identity = args['subject_kind'], args['subject_id']
-        directive = kind == 'directive'
-        row = uow.repository(DIRECTIVES if directive else PROPOSALS).get(identity)
-        if not row or (directive and row['owner_id'] != installation_owner(uow)):
-            raise DomainError('not_found', 'Unknown instruction reference')
-        if directive:
-            if self.source(ctx, row, uow) != row['source_hash']:
-                raise DomainError('stale_revision', 'Owner source changed')
-            subject, state = row, 'pending'
-        else:
-            subject = {field: row[field] for field in FIELDS}
-            subject['links'] = self.experience.links_of(uow, identity)
-            state = row['state']
-        dates = {}
-        signoff_id = row.get('signoff_id')
-        if not directive and state in ('approved', 'rejected'):
-            dates[state + '_at'] = row['decided_at']
-        digest = canonical_hash(subject)
-        for seq, entry in enumerate(uow.connection.execute(
-                "SELECT sequence,subject_hash,state,recorded_at,json_extract(evidence_json,'$.signoff_id') AS signoff_id FROM instruction_receipts "
-                'WHERE subject_kind=? AND subject_id=? ORDER BY sequence', (kind, identity)), 1):
-            if entry['sequence'] != seq or entry['subject_hash'] != digest:
-                raise DomainError('stale_revision', 'The previously reviewed subject has changed')
-            state = entry['state']
-            dates[state + '_at'] = entry['recorded_at']
-            signoff_id = entry['signoff_id'] or signoff_id
-        return {'subject': subject, 'state': state, 'signoff_id': signoff_id, **dates}
-
     def _subject(self, uow, kind, identity):
         """Read only the immutable subject for the journal. Never expose it to the publisher."""
         owner = installation_owner(uow)
@@ -289,44 +101,6 @@ class Instructions:
             'id': key(kind, identity, sequence), 'sequence': sequence, 'subject_kind': kind,
             'subject_id': identity, 'subject_hash': link['subject_hash'], 'actor_id': actor,
             'recorded_at': when, 'state': state, 'evidence_json': evidence})
-
-    def review(self, ctx, row, args, uow):
-        """Open exactly one owner-only review of the proposed public wording, keeping the source private."""
-        identity = row['id']
-        rule = args['proposed_rule'].strip()
-        previous = args.get('replaces_id')
-        fingerprint = canonical_hash([rule, previous])
-        review = latest(uow, 'directive', identity, state='pending')
-        sequence = 1
-        if review:
-            saved = review['evidence_json']
-            if saved['review_hash'] == fingerprint:
-                return saved['signoff_id']
-            current = uow.repository('signoffs', project_id=None).get(saved['signoff_id'])
-            decision = current['decision_json'] or {}
-            choices = decision.get('selected_choices') or []
-            clarification = not choices or (choices == ['approve'] and decision.get('message_id'))
-            if (current['state'] == 'pending' or not clarification
-                    or latest(uow, 'directive', identity)['id'] != review['id']):
-                raise DomainError('conflict', 'The clause already has a different review')
-            sequence = review['sequence'] + 1
-        explanation = f"Scope: {row['scope_hint']}\n\nProposed rule: {rule}"
-        if previous:
-            prior = latest(uow, 'directive', previous, state='pending')
-            if not prior or latest(uow, 'directive', previous)['state'] not in ('published', 'verified'):
-                raise DomainError('conflict', 'The previous rule is no longer active')
-            original = uow.repository('signoffs', project_id=None).get(prior['evidence_json']['signoff_id'])
-            explanation += '\n\nReplaces: ' + original['preview_json']['input']['explanation'].split('\n\nReplaces: ')[0]
-        form = {'title': 'Review a standing instruction', 'explanation': explanation,
-                'kind': 'request', 'selection_mode': 'single', 'response_policy': 'owner_only',
-                'selection_required': True, 'notes_required': False, 'choices': [
-                    {'id': 'approve', 'label': 'Approve', 'explanation': 'Approve without notes to queue for the Learning Applier. Notes request clarification. Publication needs a separate plan.'},
-                    {'id': 'reject', 'label': 'Reject', 'explanation': 'Leave the installed rules unchanged.'}]}
-        signoff_id = self.experience.owner_question(ctx, f'owner-directive:{identity}:{sequence}', form, uow)
-        link = {'subject_kind': 'directive', 'subject_id': identity, 'subject_hash': canonical_hash(row)}
-        self._append(uow, link, 'pending', ctx.principal_id, utc_now(),
-                     {'signoff_id': signoff_id, 'review_hash': fingerprint, 'replaces_id': previous})
-        return signoff_id
 
     def settle(self, uow):
         """Project committed owner decisions into the existing, dormant application queue."""
@@ -539,21 +313,3 @@ class Instructions:
                 'delta_id': app['delta_id'], 'accepted_revision': app['accepted_revision'],
                 'plan_revision': app['plan_revision'], 'plan_hash': canonical_hash(app['plan']), 'base': app['merge']['base'],
                 'published_at': change.get('timestamp')}
-
-    def apply(self, ctx, plan, uow):
-        # The engine prepares in a separate read transaction. Rebuild authority and
-        # evidence inside the committing transaction, including the duplicate path.
-        fresh = self.capture(ctx, plain(plan.arguments), None, uow)
-        if plan.expected_targets != fresh.expected_targets or len(plan.changes) != len(fresh.changes):
-            raise DomainError('stale_revision', 'Instruction reference or decision changed during preparation')
-        if plan.changes:
-            before, after = (plain(change.values) for change in (plan.changes[0], fresh.changes[0]))
-            if canonical_hash({**before, 'recorded_at': after['recorded_at']}) != canonical_hash(after):
-                raise DomainError('stale_revision', 'Instruction evidence changed during preparation')
-            row = apply_records(ctx, plan, uow)[0]
-        else:
-            row = uow.repository(DIRECTIVES).get(fresh.expected_targets[0].resource.resource_id)
-        result = {'directive_id': row['id'], 'created': bool(plan.changes)}
-        if plan.arguments.get('proposed_rule'):
-            result['signoff_id'] = self.review(self.caller(ctx, uow), row, plain(plan.arguments), uow)
-        return result

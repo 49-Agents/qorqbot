@@ -175,13 +175,13 @@ DEFINITIONS = {
 }
 
 
-def _ready(properties):
-    return {"properties": {"status": {"const": "ready"}, "revision": _COMMIT, **properties},
+def _ready(properties, optional=None):
+    return {"properties": {"status": {"const": "ready"}, "revision": _COMMIT, **properties, **(optional or {})},
             "required": ["status", "revision", *properties], "additionalProperties": False, "type": "object"}
 
 
-def _output(properties):
-    return {"$defs": DEFINITIONS, "oneOf": [_ready(properties), _ref("unavailable")]}
+def _output(properties, optional=None):
+    return {"$defs": DEFINITIONS, "oneOf": [_ready(properties, optional), _ref("unavailable")]}
 
 
 _HISTORY = {"type": "object", "properties": {"total": {"type": "integer", "minimum": 0}, "items": {"type": "array"},
@@ -199,7 +199,13 @@ HOME_OUTPUT = _output({"empty": {"type": "boolean"}, "totals": _TOTALS,
 PERSONAL_OUTPUT = _output({"ref": {"oneOf": [{"type": "null"}, _REF("node")]}, "summary": _STRING, "facts": _ATTRIBUTES,
                            "fields": {"type": "array", "items": _STRING}, "missing": {"type": "array", "items": _STRING}})
 FIND_OUTPUT = _output({"query": _STRING, "match": {"enum": ["all_words", "any_word", "browse"]}, "items": {"type": "array", "items": {
-    "oneOf": [_ref("node"), _ref("relationship"), _ref("note"), _ref("source")]}}, "page": _ref("page")})
+    "oneOf": [_ref("node"), _ref("relationship"), _ref("note"), _ref("source")]}}, "page": _ref("page")}, {
+    "near_spellings": object_schema({"note": _STRING, "words": {"type": "array", "minItems": 1, "items": object_schema({
+        "asked": _STRING, "written": _STRING, "in": {"type": "array", "minItems": 1, "items": object_schema({
+            "ref": {"type": "string", "pattern": "^(node|note|source):[a-z0-9]{5}$"}, "title": _STRING})}})}}),
+    "left_out": {"type": "array", "minItems": 1, "items": object_schema({
+        "why": {"enum": ["kind", "attributes"]}, "matches": {"type": "integer", "minimum": 1},
+        "with": object_schema({"kind": FIND_INPUT["kind"], "attributes": object_schema({})}, required=[])})}})
 EXPAND_OUTPUT = _output({"origin": _ref("node"), "depth": {"type": "integer", "minimum": 1, "maximum": 3},
                          "direction": {"enum": ["out", "in", "both"]}, "total": {"type": "integer", "minimum": 0},
                          "relationships": {"type": "array", "items": _ref("relationship")}, "page": _ref("page")})

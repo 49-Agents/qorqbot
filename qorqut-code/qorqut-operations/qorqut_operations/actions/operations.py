@@ -22,6 +22,7 @@ from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 import base64
 import json
+import re
 
 from qorqut_operations import local_time
 from qorqut_operations.actions import models
@@ -42,6 +43,7 @@ from qorqut_operations.discussion.events import emit_event
 from qorqut_operations.discussion.follows import ThreadItem, auto_follow, can_follow, follow_state, followers
 from qorqut_operations.discussion.threads import (BODY, RELAY, DiscussionReferences, attach_event, attribution, message_view, plan_comment,
                                                   read_messages)
+from qorqut_operations.near_spelling import HELP, PLACES, near_spellings, stands
 from qorqut_operations.storage.assembly import AssemblyError
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.tags.catalog import LABELS_SCHEMA, distinct_labels, item_labels, label_key
@@ -56,6 +58,8 @@ ACTION_ENTRIES = (
     *(CatalogEntry(name, True, "records") for name in ACTION_MUTATIONS),
     CatalogEntry(ACTION_FOLLOW, False, "records"),
 )
+# A search reads the newest actions first, this many, and the older ones too when it finds nothing there.
+SEARCH_WINDOW = 20_000
 ACTION_ID = IDENTITY
 PROJECT_IDS = {"type": "array", "items": UUID, "maxItems": 50, "uniqueItems": True}
 RECORD_DESCRIPTION = (
@@ -65,7 +69,7 @@ CORRECT_DESCRIPTION = (
 WITHDRAW_DESCRIPTION = (
     instruction_text('operations-withdraw-an-action-you-recorded-the-installation-owner'))
 LIST_DESCRIPTION = (instruction_text('operations-list-authorized-completed-actions-by-occurrence-newest-first') + models.SHARING +
-                    ' Query searches action text; target matches visible refs and related object values exactly. Pass search_cursor to search further back.')
+                    ' Query searches action text; target matches visible refs and related object values exactly. Pass search_cursor to search further back. ' + HELP)
 THREAD_DESCRIPTION = (
     instruction_text('operations-read-one-bounded-page-of-an-authorized-action') + models.SHARING)
 COMMENT_DESCRIPTION = (
@@ -377,89 +381,157 @@ class ActionOperations:
     ORDER_COLUMNS = ("COALESCE(a.occurred_date,'')", "CASE WHEN a.time_precision='day' THEN 0 ELSE 1 END",
                      "CASE WHEN a.time_precision='day' THEN '' ELSE COALESCE(a.occurred_at,'') END", "a.id")
 
-    def query_page(self, uow, scope, args, after, limit, search_after=None, search_binding=None):
-        """Authorized, filtered, cursor-positioned rows in SQL, fetching at most limit+1."""
-        clause, parameters = scope_clause(scope)
-        where = [clause]
+    @staticmethod
+    def filters(args):
+        """The filters of a list as ``(argument, sql, values)``."""
+        filters = []
         if args.get("project") is not None:
-            where.append("EXISTS (SELECT 1 FROM action_projects f WHERE f.action_id=a.id AND f.project_id=?)")
-            parameters.append(args["project"])
+            filters.append(("project", "EXISTS (SELECT 1 FROM action_projects f WHERE f.action_id=a.id AND f.project_id=?)", [args["project"]]))
         if args.get("since"):
-            where.append("COALESCE(a.occurred_date,'') >= ?")
-            parameters.append(args["since"])
+            filters.append(("since", "COALESCE(a.occurred_date,'') >= ?", [args["since"]]))
         if args.get("until"):
-            where.append("a.occurred_date IS NOT NULL AND a.occurred_date <= ?")
-            parameters.append(args["until"])
+            filters.append(("until", "(a.occurred_date IS NOT NULL AND a.occurred_date <= ?)", [args["until"]]))
         if args.get("categories"):
             named = [value for value in args["categories"] if value != "unclassified"]
             options = ([f"a.category IN ({','.join('?' for _ in named)})"] if named else []) + \
                       (["a.category IS NULL"] if "unclassified" in args["categories"] else [])
-            where.append("(" + " OR ".join(options) + ")")
-            parameters.extend(named)
+            filters.append(("categories", "(" + " OR ".join(options) + ")", named))
         if args.get("origins"):
-            where.append(f"a.origin IN ({','.join('?' for _ in args['origins'])})")
-            parameters.extend(args["origins"])
+            filters.append(("origins", f"a.origin IN ({','.join('?' for _ in args['origins'])})", [*args["origins"]]))
         if args.get("performer"):
-            where.append("COALESCE(a.performed_by, a.recorded_by) = ?")
-            parameters.append(args["performer"])
+            filters.append(("performer", "COALESCE(a.performed_by, a.recorded_by) = ?", [args["performer"]]))
         if not args.get("include_withdrawn"):
-            where.append("a.withdrawn=0")
+            filters.append(("include_withdrawn", "a.withdrawn=0", []))
         for label in distinct_labels(args.get("tags", ())):
-            where.append("EXISTS (SELECT 1 FROM item_tags i JOIN tags t ON t.id=i.tag_id WHERE i.project_id IS a.project_id "
-                         "AND i.item_type='action' AND i.item_id=a.id AND t.label_key=?)")
-            parameters.append(label_key(label))
+            filters.append(("tags", "EXISTS (SELECT 1 FROM item_tags i JOIN tags t ON t.id=i.tag_id WHERE i.project_id IS a.project_id "
+                            "AND i.item_type='action' AND i.item_id=a.id AND t.label_key=?)", [label_key(label)]))
+        return filters
+
+    @staticmethod
+    def matching(scope, args):
+        """The target and the query words of a search as SQL conditions and their values."""
+        where, parameters = [], []
+        if "target" in args:
+            # Evidence is searchable only where the same evidence is disclosed in the action view.
+            if scope["kind"] != "owner":
+                allowed = sorted(scope["projects"])
+                marks = ",".join("?" for _ in allowed) or "NULL"
+                evidence = f"a.project_id IN ({marks})"
+                parameters.extend(allowed)
+                if scope["global_storage"]:
+                    evidence += (" OR (a.project_id IS NULL AND NOT EXISTS (SELECT 1 FROM action_projects ep "
+                                 f"WHERE ep.action_id=a.id AND ep.project_id NOT IN ({marks})))")
+                    parameters.extend(allowed)
+                where.append(f"({evidence})")
+            where.append("(EXISTS (SELECT 1 FROM json_tree(a.refs_json) t WHERE t.type='text' AND t.value=?) "
+                         "OR EXISTS (SELECT 1 FROM json_tree(a.related_objects_json) t WHERE t.type='text' AND t.value=?))")
+            parameters.extend([args["target"]] * 2)
+        for word in args.get("query", "").split():
+            where.append("instr(qorqut_casefold(a.action_text), ?) > 0")
+            parameters.append(word.casefold())
+        return where, parameters
+
+    def query_page(self, uow, scope, args, after, limit, search_after=None, search_binding=None):
+        """Authorized, filtered, cursor-positioned rows in SQL, fetching at most limit+1."""
+        clause, parameters = scope_clause(scope)
+        filters = self.filters(args)
+        where = [clause, *(sql for _, sql, _ in filters)]
+        parameters = [*parameters, *(value for *_, values in filters for value in values)]
         columns = ", ".join(self.ORDER_COLUMNS)
-        searching = "query" in args or "target" in args
-        source = "action_logs"
-        search_capped, search_cursor = False, None
-        if searching:
+        sorts = ", ".join(f"{column} AS sort_{index}" for index, column in enumerate(self.ORDER_COLUMNS))
+        newest_first = f"ORDER BY {', '.join(column + ' DESC' for column in self.ORDER_COLUMNS)}"
+        search_capped, search_cursor, oldest = False, None, None
+        if "query" in args or "target" in args:
             if search_after is not None:
                 where.append(f"({columns}) < (?, ?, ?, ?)")
                 parameters.extend(search_after)
-            sorts = ", ".join(f"{column} AS sort_{index}" for index, column in enumerate(self.ORDER_COLUMNS))
-            window = (f"SELECT a.*, {sorts} FROM action_logs a WHERE {' AND '.join(where)} "
-                      f"ORDER BY {', '.join(column + ' DESC' for column in self.ORDER_COLUMNS)} LIMIT 2000")
-            boundary = uow.connection.execute(
-                f"SELECT count(*) OVER () AS n, sort_0, sort_1, sort_2, sort_3 FROM ({window}) "
-                "ORDER BY sort_0 ASC, sort_1 ASC, sort_2 ASC, sort_3 ASC LIMIT 1", parameters).fetchone()
-            search_capped = boundary is not None and boundary["n"] == 2000
-            if search_capped:
-                search_cursor = base64.urlsafe_b64encode(canonical_bytes(
-                    {"binding": search_binding, "after": [boundary[f"sort_{index}"] for index in range(4)]})).decode("ascii")
-            source = f"({window})"
-            where = ["1"]
-            if "target" in args:
-                # Evidence is searchable only where the same evidence is disclosed in the action view.
-                if scope["kind"] != "owner":
-                    allowed = sorted(scope["projects"])
-                    marks = ",".join("?" for _ in allowed) or "NULL"
-                    evidence = f"a.project_id IN ({marks})"
-                    parameters.extend(allowed)
-                    if scope["global_storage"]:
-                        evidence += (" OR (a.project_id IS NULL AND NOT EXISTS (SELECT 1 FROM action_projects ep "
-                                     f"WHERE ep.action_id=a.id AND ep.project_id NOT IN ({marks})))")
-                        parameters.extend(allowed)
-                    where.append(f"({evidence})")
-                where.append("(EXISTS (SELECT 1 FROM json_tree(a.refs_json) t WHERE t.type='text' AND t.value=?) "
-                             "OR EXISTS (SELECT 1 FROM json_tree(a.related_objects_json) t WHERE t.type='text' AND t.value=?))")
-                parameters.extend([args["target"]] * 2)
-            for word in args.get("query", "").split():
-                where.append("instr(lower(a.action_text), lower(?)) > 0")
-                parameters.append(word)
+            oldest = uow.connection.execute(f"SELECT {sorts} FROM action_logs a WHERE {' AND '.join(where)} {newest_first} "
+                                            "LIMIT 1 OFFSET ?", [*parameters, SEARCH_WINDOW - 1]).fetchone()
+            matching, values = self.matching(scope, args)
+            where += matching
+            parameters += values
         if after is not None:
             if len(after) != 4 or not all(isinstance(value, (str, int)) for value in after):
                 raise DomainError("validation_error", "Invalid or differently scoped list cursor")
             where.append(f"({columns}) < (?, ?, ?, ?)")
             parameters.extend(after)
-        sorts = ", ".join(f"{column} AS sort_{index}" for index, column in enumerate(self.ORDER_COLUMNS))
-        found = uow.connection.execute(
-            f"SELECT a.*, {sorts} FROM {source} a WHERE {' AND '.join(where)} "
-            f"ORDER BY {', '.join(column + ' DESC' for column in self.ORDER_COLUMNS)} LIMIT ?", [*parameters, limit + 1]).fetchall()
+
+        def read(*window):
+            return uow.connection.execute(f"SELECT a.*, {sorts} FROM action_logs a WHERE {' AND '.join([*where, *window])} "
+                                          f"{newest_first} LIMIT ?", [*parameters, *(oldest if window else ()), limit + 1]).fetchall()
+        found = read(f"({columns}) >= (?, ?, ?, ?)") if oldest else read()
+        if oldest and found:
+            search_capped = True
+            search_cursor = base64.urlsafe_b64encode(canonical_bytes({"binding": search_binding, "after": [*oldest]})).decode("ascii")
+        elif oldest:
+            found = read(f"({columns}) < (?, ?, ?, ?)")
         result = []
         for row in found:
             decoded = decode_row(row)
             result.append((decoded, [decoded.pop(f"sort_{index}") for index in range(len(self.ORDER_COLUMNS))]))
         return result, search_capped, search_cursor
+
+    def search_hints(self, uow, scope, args, selected):
+        """What keeps a search that found nothing, or found the asked word only inside other words, from reading as "there
+        is no such action".
+
+        ``near_spellings`` compares the texts of every project the reader may see, those of the asked project first; the
+        actions the other filters hide are compared only when those have nothing spelled alike. ``left_out`` counts the
+        matches the filters hide, with the arguments that list them all."""
+        asked_words = [word for word in re.findall(r"[^\W_]+", args.get("query", "")) if word.isalpha()]
+        words = [word for word in asked_words if not any(stands(word, row["action_text"]) for row in selected)]
+        if selected and not words:
+            return {}
+        filters, (matching, values) = self.filters(args), self.matching(scope, args)
+        clause, parameters = scope_clause(scope)
+        passes = "".join(f", ({sql}) AS passes_{index}" for index, (_, sql, _) in enumerate(filters))
+        rows = uow.connection.execute(
+            "SELECT a.id, a.action_text, COALESCE(a.occurred_date,'') AS day, COALESCE(a.category,'unclassified') AS category, "
+            f"a.origin, ({' AND '.join(['1', *matching])}) AS matches{passes} FROM action_logs a WHERE {clause} "
+            f"ORDER BY {', '.join(column + ' DESC' for column in self.ORDER_COLUMNS)}",
+            [*values, *(value for *_, given in filters for value in given), *parameters]).fetchall()
+        own, elsewhere, filtered, hidden, hiding = [], [], [], [], {}
+        for row in rows:
+            missed = dict.fromkeys(name for index, (name, *_) in enumerate(filters) if not row[f"passes_{index}"])
+            (own if not missed else elsewhere if list(missed) == ["project"] else filtered).append(row)
+            if missed and row["matches"]:
+                inside_words = not all(stands(word, row["action_text"]) for word in asked_words)
+                if not (selected and inside_words):
+                    hidden.append((inside_words, row))
+                    hiding.update(missed)
+        near = None
+        for compared in ([*own, *elsewhere], filtered):
+            near = near or words and near_spellings(" ".join(words), ((row["id"], row["action_text"]) for row in compared))
+            words = [word for word in words if not any(stands(word, row["action_text"]) for row in compared)]
+        hints = {}
+        if near:
+            places = self.places(uow, scope, [place for word in near["words"] for place in word["in"]])
+            hints["near_spellings"] = {**near, "words": [{**word, "in": [places[place] for place in word["in"]]} for word in near["words"]]}
+        if hidden:
+            found = {name: {row[column] for _, row in hidden} for name, column in
+                     (("since", "day"), ("until", "day"), ("categories", "category"), ("origins", "origin"))}
+            show = {"since": min(found["since"]), "until": max(found["until"]), "categories": sorted(found["categories"]),
+                    "origins": sorted(found["origins"]), "include_withdrawn": True}
+            if "" in found["since"]:
+                del show["since"], show["until"]  # An action without a known day is in no range.
+            first = [row["id"] for _, row in sorted(hidden, key=lambda entry: entry[0])[:PLACES]]
+            change, drop = {name: show[name] for name in hiding if name in show}, [name for name in hiding if name not in show]
+            hints["left_out"] = [{"why": "hidden by " + " and ".join(hiding), "matches": len(hidden),
+                                  **({"with": change} if change else {}), **({"without": drop} if drop else {}),
+                                  "in": [*self.places(uow, scope, first).values()]}]
+        return hints
+
+    def places(self, uow, scope, identities):
+        """Each named action with its text in one line and the projects of it this reader may see."""
+        marks = ",".join("?" for _ in identities)
+        shown = {}
+        for row in uow.connection.execute(f"SELECT action_id, project_id FROM action_projects WHERE action_id IN ({marks})", identities):
+            if scope["kind"] == "owner" or row["project_id"] in scope["projects"]:
+                shown.setdefault(row["action_id"], []).append(row["project_id"])
+        names = self.projects(uow, [project for projects in shown.values() for project in projects])
+        texts = dict(uow.connection.execute(f"SELECT id, action_text FROM action_logs WHERE id IN ({marks})", identities).fetchall())
+        return {identity: {"id": identity, "title": models.one_line(texts[identity]), "projects": [
+            {"id": project, "name": names[project]["name"]} for project in sorted(shown.get(identity, ()))]} for identity in identities}
 
     @staticmethod
     def principals(uow, identities):
@@ -570,7 +642,10 @@ class ActionOperations:
         names = self.projects(uow, [project for row_links in all_links.values() for project in row_links])
         return {"actions": [self.view(ctx, uow, row, scope, row_links=all_links[row["id"]], people=people, names=names)
                             for row in selected], "next_cursor": cursor,
-                **({"search_capped": search_capped, "search_cursor": search_cursor} if searching else {}), **self.time_view()}
+                **({"search_capped": search_capped, "search_cursor": search_cursor} if searching else {}),
+                # A later page does not ask whether something exists.
+                **(self.search_hints(uow, scope, args, selected)
+                   if searching and not {"cursor", "search_cursor"} & args.keys() else {}), **self.time_view()}
 
     def config_view(self, ctx, uow, scope):
         directory = self.projects(uow, [project for project in scope["projects"] if project in active_project_ids(uow.connection)])

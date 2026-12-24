@@ -613,7 +613,7 @@ function tDetail(t,{host=null,onClose=null,recordPanelOpen=false,embedded=false,
   const renderBody = () => {
   // The fields an active record type draws in the type editor are left out; any other value, an inactive type's included,
   // is listed here read-only by its field id.
-  const extra = taskFieldsLeftOver(t).map(([k, v]) => fld(k, esc(String(v)))).join("");
+  const extra = taskFieldsLeftOver(t).map(([k, v]) => fld(k, esc(String(v)) + taskContextLink(v))).join("");
   const stateChip = task => !taskShowsState(task) ? taskTypeIcon(task.task_type) + customerStateChip(task) : `<span class="task-state-chip"><span class="sdot ${esc(task.status)}" aria-hidden="true"></span>${esc(T_LABEL[task.status] || task.status)}</span>`;
   const relatedTask = task => `<button type="button" class="chip task-link-chip" data-open-task="${esc(task.id)}" title="${esc(task.title)}">${stateChip(task)} ${esc(tChipLabel(task.title))}</button>`;
   const children = (t.children || []).map(relatedTask).join(' ');
@@ -984,6 +984,10 @@ async function taskRecordTypesLoad() {
   } catch (_) { return false; }
 }
 const taskRecordType = task => task?.record_type ? taskRecordTypes.find(item => item.id === task.record_type && item.based_on === task.task_type) || null : null;
+// A record field whose value is exactly `node:<id>`, in any record type, names that Context object (the id form is
+// js/context-published.js's). Its link opens the object in the Context view.
+const taskContextRef = value => pubRefKind(value) === 'node';
+const taskContextLink = value => taskContextRef(value) ? `<a class="task-context-link" href="${esc(globalContextObjectRoute(value))}">Open in Context</a>` : '';
 // The type a Task is shown as: its active record type's label, else its base type's.
 const taskTypeLabel = task => taskRecordType(task)?.label || TASK_TYPE_LABELS[task?.task_type] || 'Task';
 // The Type select's options: the base types, then each active record type by label, as `<base>:<record type>`. With
@@ -1006,7 +1010,9 @@ function taskRecordFieldsHtml(task = {}) {
       return `<label class="ef-label">${esc(field.label)}<select class="ef-control" ${attrs}><option value=""></option>${[...own, ...choices].map(choice => `<option value="${esc(choice)}" ${choice === value ? 'selected' : ''}>${esc(choice)}</option>`).join('')}</select></label>`;
     }
     const input = field.type === 'int' ? 'number" step="1' : field.type === 'date' ? 'date' : 'text';
-    return `<label class="ef-label">${esc(field.label)}<input class="editable-field" type="${input}" ${attrs} autocomplete="off" value="${esc(value ?? '')}"></label>`;
+    const box = `<label class="ef-label">${esc(field.label)}<input class="editable-field" type="${input}" ${attrs} autocomplete="off" value="${esc(value ?? '')}"></label>`;
+    const link = taskContextLink(value);
+    return link ? `<div class="task-record-ref">${box}${link}</div>` : box;
   };
   return taskRecordTypes.map(item => `<fieldset class="task-record-fields global-task-wide" data-task-record="${esc(item.id)}" hidden><legend>${esc(item.label)} details</legend>${(item.fields || []).map(control).join('')}</fieldset>`).join('');
 }

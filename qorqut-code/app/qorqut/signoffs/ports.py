@@ -24,7 +24,7 @@ from qorqut_operations.tasks import CLOSED_STATES
 from qorqut_operations.tasks.scope import task_namespace
 from qorqut.management.identity import configured_ordubashy
 from qorqut.management.service import MANAGED_INPUT_SQL
-from .execution import EXECUTION_STATES, execution_sql, execution_state
+from .execution import EXECUTION_STATES, execution_sql, execution_state, job_state
 
 
 class SignoffDomains:
@@ -93,6 +93,10 @@ class HostExecution:
     @staticmethod
     def execution_sql(alias):
         return execution_sql(alias)
+
+    @staticmethod
+    def job_state(job):
+        return job_state(job)
 
 
 class HostPeers:

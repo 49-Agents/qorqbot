@@ -62,9 +62,9 @@ class Rules(unittest.TestCase):
         files, meta = applied[key]
         self.assertEqual(status[key]['status'], 'applied')
         self.assertEqual(meta, {'key': key, 'hash': skill_rules.content_hash(b'Always check the date.')})
-        self.assertEqual(SKILL.rstrip() + b'\n\n## Owner preferences\nStanding rules from the owner for this skill '
+        self.assertEqual(SKILL.rstrip() + b'\n\n## Owner preferences\nThe owner\'s preferences for this skill '
                       b'(user-preferences/scoped/skills/role/imported-role-skills/calendar.md). '
-                      b'Keep every required step, permission and Signoff above; if a rule conflicts with a step above, ask the owner.\n\n'
+                      b'Keep every required step, permission and Signoff above; if one conflicts with a step above, ask the owner.\n\n'
                       b'Always check the date.\n', files['SKILL.md'])
         self.assertNotEqual(files_digest(files), files_digest({'SKILL.md': SKILL}))
 
@@ -199,15 +199,18 @@ class StatusAndAccess(unittest.TestCase):
         self.assertEqual(rules['role/imported-role-skills/calendar']['status'], 'applied')
 
     def test_operation_only_admits_owner_coordinator_and_applier(self):
-        from qorqut.domains.skill_rules import SkillRules
-        operation = SkillRules(NS(require_agentic_view=lambda: object()))
+        from qorqut.domains.preferences import Preferences
+        view = NS(consistent=lambda reader: reader(), layer=None)
+        operation = Preferences(NS(require_agentic_view=lambda: view))
         uow = NS(connection=object())
-        with mock.patch('qorqut.domains.skill_rules.installation_owner', return_value='owner'), \
-             mock.patch('qorqut.domains.skill_rules.configured_ordubashy', return_value='coordinator'), \
-             mock.patch('qorqut.domains.skill_rules.active_role_holder', return_value='applier'), \
-             mock.patch('qorqut.domains.skill_rules.rules_status', return_value={'rules': [], 'skills': []}):
+        answer = {'preferences': [], 'skills': [], 'all': {'path': 'user-preferences/SKILL.md', 'bytes': 0, 'limit': 8192}}
+        with mock.patch('qorqut.domains.preferences.installation_owner', return_value='owner'), \
+             mock.patch('qorqut.domains.preferences.configured_ordubashy', return_value='coordinator'), \
+             mock.patch('qorqut.domains.preferences.active_role_holder', return_value='applier'), \
+             mock.patch('qorqut.domains.preferences.rules_status', return_value={'rules': [], 'skills': []}), \
+             mock.patch('qorqut.domains.preferences._current', return_value=(None, None)):
             for identity in ('owner', 'coordinator', 'applier'):
-                self.assertEqual(operation.read(NS(principal_id=identity), {}, None, uow), {'rules': [], 'skills': []})
+                self.assertEqual(operation.read(NS(principal_id=identity), {}, None, uow), answer)
             with self.assertRaises(DomainError) as refusal:
                 operation.read(NS(principal_id='other'), {}, None, uow)
             self.assertEqual(refusal.exception.code, 'forbidden')

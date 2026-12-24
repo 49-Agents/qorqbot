@@ -25,6 +25,7 @@ import json
 import re
 
 from qorqut.background.unconfirmed_send import unconfirmed_send_fields
+from qorqut.signoffs.recipients import mail_facts
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import TEXT, PlanBuilder, apply_records, prepare_job, schema
 from qorqut_operations.application.registry import CatalogEntry
@@ -308,8 +309,8 @@ class GmailOperations:
                 name, arguments, effect_kind="compound", supports_signoff=name in SENDING, scope_kinds={"global"},
                 resolve_namespace=lambda c, a: "global", global_capability=CAPABILITY, default_mode="signoff" if name in SENDING else "allow",
                 editable_fields=("subject", "body") if name in SENDING else (),
-                revise=self.revise if name in SENDING else None, description=text,
-                prepare=lambda ctx, args, options, uow, op=name: self.builder(op, ctx, args, options, uow).build(),
+                revise=self.revise if name in SENDING else None, sends=name in SENDING, description=text,
+                prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, options, uow),
                 apply=self.apply, validate_targets=self.validate_targets))
 
     # -- reads -----------------------------------------------------------------------------------------------------
@@ -468,6 +469,14 @@ class GmailOperations:
                                "The email engine receives one named, idempotent account action after current authorization is "
                                "rechecked; an uncertain outcome is recovered from its receipt, never by sending again.")
         return builder
+
+    def prepare(self, op, ctx, args, options, uow):
+        builder = self.builder(op, ctx, args, options, uow)
+        if canonical(op) in SENDING:
+            client = self.client()
+            for fact in mail_facts(client, args, self.account_view(client, args.get("account_id"), uow), readable):
+                builder.fact(*fact)
+        return builder.build()
 
     def validate_targets(self, ctx, plan, uow):
         self.access(ctx, uow)

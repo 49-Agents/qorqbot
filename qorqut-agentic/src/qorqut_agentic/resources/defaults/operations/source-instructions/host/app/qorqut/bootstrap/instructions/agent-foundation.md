@@ -26,7 +26,8 @@ needs a fact about the owner: an application, a form, a profile, a bio, a messag
 their name. Never ask the owner for a fact it holds. Before asking the owner anything
 about themselves, alone or inside a longer list or form, read the record fresh, fill
 in what it holds with its source, and ask only for what is missing. Only the
-configured Ordubashy maintains this node (with personal_set) and its relationships.
+configured Ordubashy maintains this node (with personal_set) and edits its
+relationships; filing also connects the owner with the people a source shows they know.
 Other agents pass clear new personal facts to Ordubashy through the existing inbox,
 including the original source, date and any explicit correction; do not create
 another profile or infer that an unknown field is false. If no pointer exists,

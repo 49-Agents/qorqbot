@@ -5,11 +5,13 @@ plugin part and ``code/``, set up by pairing. The owner links the phone from the
 (or Ordubashy starts it with ``extensions_setup``) and scans the code the card shows; ``setup.py`` holds that lifecycle.
 
 It gives Qorqbot its four tools (``whatsapp_read``, ``whatsapp_media``, which opens one received file, and the
-owner-approved ``whatsapp_send`` and ``whatsapp_send_file``), its install, its set-up handler, its receiver service, and the
-parts that keep sending private and approved: the policy rules, the Signoff visibility, the Signoff card. The factory and
+owner-approved ``whatsapp_send`` and ``whatsapp_send_file``), its install, its set-up handler, its receiver service, when a
+person's chat last had a message (``contacts.py``), and the parts that keep sending private and approved: the policy
+rules, the Signoff visibility, the Signoff card. The factory and
 ``install`` read no file, start nothing and contact nothing; the receiver runs only while WhatsApp is ready and in effect
 for an agent.
 """
+from functools import partial
 from pathlib import Path
 
 from qorqut.agentic.text import render
@@ -20,7 +22,7 @@ from qorqut_operations.application.plans import schema
 from qorqut_operations.background.programs import Program
 from qorqut_operations.contracts import DomainError, OperationResult, PolicyDecision
 
-from . import file_operations, media, media_send, privacy, setup
+from . import contacts, file_operations, media, media_send, privacy, setup
 from .file_operations import WhatsAppFileOperations
 from .operations import WhatsAppSendOperations, OPERATION, PROGRAM, READ
 from .program import WhatsAppSendProgram
@@ -125,6 +127,7 @@ class WhatsApp(Extension):
         register_program(runtime.programs, self.operations)
         self.files = WhatsAppFileOperations(self.operations).register(runtime.registry)
         self.media = media.WhatsAppMediaOperations(runtime).register(runtime.registry)
+        runtime.contact_times.provide(self.id, partial(contacts.read, self.operations))
         from .receiver import Receiver
         self.receiver = Receiver(runtime.paths)
         self.setup = setup.Setup(runtime.paths, self.receiver, setup.RuntimeHost(runtime))

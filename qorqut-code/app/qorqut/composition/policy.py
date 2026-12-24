@@ -83,16 +83,15 @@ WORKSPACE_OPERATIONS = frozenset({"workspace_types", "workspace_get", "workspace
 # person and changes a setting through the function behind the owner's own route, so that function's checks still apply.
 # extensions_list, extensions_setup and extensions_switch, the installed extensions: Ordubashy's, and the list also the
 # Learning Applier's; ``_ordubashy_reads`` refuses every other role and each handler proves the caller in person.
-DIRECTIVE_OPERATIONS = frozenset({"owner_directive_capture", "owner_directives_list", "instruction_progress_get"})
-CORE_DEFAULT_ALLOWED = DIRECTIVE_OPERATIONS | frozenset({"extensions_list", "extensions_setup", "extensions_switch", "environment_list", "operations_batch", "operations_describe", "agent_runtime_get",
+CORE_DEFAULT_ALLOWED = frozenset({"extensions_list", "extensions_setup", "extensions_switch", "environment_list", "operations_batch", "operations_describe", "agent_runtime_get",
                                   "agent_context_get",
                                   "agents_activity_list", "agent_work_update", "project_briefing", "files_link", "agentic_access",
                                   "records_health", "records_reconcile", "conversation_history_search",
                                   "conversation_history_get",
                                   "work_review_get", "timeline_get",
-                                  "settings_get", "settings_set", "documents_health", "skill_rules_list"})
+                                  "settings_get", "settings_set", "documents_health", "preferences_list"})
 # What the owner and the agents wrote to each other, across every chat and thread.
-ORDUBASHY_READS = DIRECTIVE_OPERATIONS | frozenset({"conversation_history_search", "conversation_history_get"})
+ORDUBASHY_READS = frozenset({"conversation_history_search", "conversation_history_get"})
 # Of those, what a worker may call for the owner's messages to itself.
 WORKER_OWN_READS = frozenset({"conversation_history_get"})
 # The owner's Settings page as tools, Ordubashy's alone in the same way: no other role sees or calls them.
@@ -111,16 +110,17 @@ EXPERIENCE_WORK = TRACE_READS | frozenset({"experience_run_finish", "experience_
 EXPERIENCE_READS = frozenset({"experience_run_get", "experience_run_request", "experience_clusters_list",
                               "experience_cluster_get", "agentic_delta_proposals_list", "agentic_delta_proposal_get"})
 EXPERIENCE_WORK = EXPERIENCE_WORK | frozenset({"flare_close"})
-EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get", "skill_rules_list"})
-# The Watcher, the read-only hourly agent (``qorqut.watcher``, docs/WATCHER.md §2): its own three operations and nobody
+EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get", "preferences_list"})
+# The Watcher, the read-only hourly agent (``qorqut.watcher``, docs/WATCHER.md §2): its own operations and nobody
 # else's, and the one read it must not have even though Ordubashy may, because it would put a question to the owner.
-WATCHER_WORK = frozenset({"watcher_run_get", "watcher_promises_list", "watcher_report_send"})
+WATCHER_WORK = frozenset({"watcher_run_get", "watcher_window_read", "watcher_promises_list", "watcher_stalled_list",
+                          "watcher_ask_check", "watcher_report_send"})
 WATCHER_OWNER_CONTACT = frozenset({"request_user_input"})
 # Reads the Watcher would get by Ordubashy's route while their handlers refuse it for its role whatever the arguments: it
 # does not see them, and its access stays as it is.
 WATCHER_HANDLER_REFUSED = frozenset({
     # The owner or the configured Ordubashy only.
-    "conversation_history_get", "conversation_history_search", "documents_health", "skill_rules_list", "records_health", "work_review_get",
+    "conversation_history_get", "conversation_history_search", "documents_health", "preferences_list", "records_health", "work_review_get",
     "project_record_get", "project_items_list", "project_items_candidates", "project_item_get",
     "tasks_move_targets", "tasks_move_to_project_preview", "tables_move_to_project_preview",
     "notes_move_to_project_preview", "owner_conversation_get", "tasks_records_list",
@@ -236,8 +236,11 @@ EXPERIENCE_FILING = frozenset({"experience_observation_file"})
 EXPERIENCE_RULE_CHECK = "experience_rule_check"
 # Ordubashy's asks to install, update or remove a downloaded extension (``qorqut.domains.extension_tools``).
 EXTENSION_DOWNLOADS = frozenset({"extensions_install", "extensions_remove"})
-# Operations the host itself stages as an agent's proposal: offered to no agent as a tool and refused over MCP.
-HOST_STAGED_OPERATIONS = frozenset({EXPERIENCE_RULE_CHECK, spend_approval.OPERATION})
+# ``preference_set`` under its old name: its descriptor stays for the Signoffs made with it and refuses every call.
+RETIRED_PREFERENCE_SET = "skill_rule_set"
+# Operations the host itself stages as an agent's proposal, and retired ones kept for their history: offered to no agent as a
+# tool and refused over MCP.
+HOST_STAGED_OPERATIONS = frozenset({EXPERIENCE_RULE_CHECK, spend_approval.OPERATION, RETIRED_PREFERENCE_SET})
 
 
 def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve):
@@ -412,8 +415,10 @@ def _fallback_defaults(name, defaults, overrides, registry, *, role_id, scope, r
 # override, the approval rules above (a Signoff stays a Signoff), a tool no agent can call (not exposed on MCP), and the
 # names below. The plugin grant, the global capability and each handler's own identity check still apply.
 ORDUBASHY_WITHHELD = frozenset({
-    # The Learning Applier's own pipeline: the coordinator reads learnings and proposes extraction, nothing more.
+    # The Learning Applier's own pipeline, and the learnings themselves: what the owner wants done from now on reaches the
+    # coordinator as preferences.
     "learnings_legacy_pending", "learnings_review_get", "learnings_review_list",
+    "learnings_extract", "learnings_get", "learnings_list",
     # The channel other agents use to reach the coordinator; it cannot write to itself.
     "management_message_send",
     # Orientation of the owner's own code sessions.
@@ -441,12 +446,12 @@ def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
     """The Watcher, the read-only hourly agent (docs/WATCHER.md §2): its whole rule set, decided before any role file or
     override is consulted.
 
-    For role ``watcher``: its three own operations are allowed; every operation whose catalog effect kind is not ``read`` is
+    For role ``watcher``: its own operations are allowed; every operation whose catalog effect kind is not ``read`` is
     refused; so is a plugin's tool (a contract extension's tool is refused by the engine's own not-in-effect gate) and a
     read whose handler refuses the Watcher (``WATCHER_HANDLER_REFUSED``); the Trace reads are allowed; and every other
     ``read`` with ``mcp`` exposure that Ordubashy is allowed is allowed by his own
     route (his role-keyed reads and his owner parity), minus what the owner withholds from him and minus the one read that
-    would put a question to the owner. Everything else is refused. Every other role is refused the Watcher's own three
+    would put a question to the owner. Everything else is refused. Every other role is refused the Watcher's own
     operations and left to the rest of the rules."""
     if name in WATCHER_WORK:
         return (PolicyDecision("allow", "watcher_work") if role_id == WATCHER_ROLE
@@ -538,21 +543,21 @@ def _expert_send(name, defaults, overrides, registry, *, role_id, scope, resolve
         return PolicyDecision('signoff' if role_id == ORDUBASHY_ROLE else 'deny', 'expert_message_owner_approval')
 
 
-def _skill_rule_set(name, defaults, overrides, registry, *, role_id, scope, resolve):
-    # A standing rule for a skill is the owner's decision: Ordubashy proposes it, nobody else, and no role file or override
-    # can take the Signoff away.
-    if name == 'skill_rule_set':
-        return PolicyDecision('signoff' if role_id == ORDUBASHY_ROLE else 'deny', 'skill_rule_owner_approval')
+def _preference_set(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    # A preference is the owner's decision: Ordubashy proposes it, nobody else, and no role file or override can take the
+    # Signoff away.
+    if name in ('preference_set', RETIRED_PREFERENCE_SET):
+        return PolicyDecision('signoff' if role_id == ORDUBASHY_ROLE else 'deny', 'preference_owner_approval')
 
 
 HOST_POLICY_RULES = PolicyRules(
     # The session restrictions precede approval so a session cannot raise an owner card.
     # The Watcher's rule set comes next, so for its role it decides before every role-keyed rule below (its point 5
     # reuses the coordinator's route, which those rules would otherwise refuse it).
-    # ``_skill_rule_set`` comes before ``_expert``, which would take a mode from an Expert class's map.
+    # ``_preference_set`` comes before ``_expert``, which would take a mode from an Expert class's map.
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
     # ``_worker_note_tools`` holds the owner's note-tool grant above every worker's own override.
-    before_override=(_sessions, spend_approval.policy_rule, _watcher, _skill_rule_set, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
+    before_override=(_sessions, spend_approval.policy_rule, _watcher, _preference_set, _expert, _expert_send, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
                      _experience, _workflow_runs, _schedules, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _worker_note_tools, _context_questions, _personal_record),
     after_override=(_standing_defaults,),

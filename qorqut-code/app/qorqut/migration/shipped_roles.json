@@ -227,6 +227,26 @@
       "sha256": "sha256:314f85bc4e7973eb6e3c801294c15b86764b6f405bf1dbae87d104176ef74482"
     },
     {
+      "id": "learning-applier",
+      "version": "1.45.0",
+      "sha256": "sha256:cda19800d127a0d163e2ae017d10d0b185f98450d5cb5a99b80b38085286add3"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.46.0",
+      "sha256": "sha256:a789a78aa48772850c4c703510c5413a86083827b2791e3a40d1f424c4803980"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.47.0",
+      "sha256": "sha256:8c0407180f0853d95534d81b74a6874c0795fc94ac03d4b97e91368a51c002f5"
+    },
+    {
+      "id": "learning-applier",
+      "version": "1.47.0",
+      "sha256": "sha256:fc0e0cb425ab4077ced6805d9d76f534e32dc1bb78143e94fc69e5c1d7fe068e"
+    },
+    {
       "id": "ordubashy",
       "version": "1.74.1",
       "sha256": "sha256:5d946f533f23ebcc334096b65461c18c7a6406eb09c69a281bf274fd2bd0021d"
@@ -632,6 +652,26 @@
       "sha256": "sha256:2507f09e8d3a0d7b94865fec6db6919549511639a03c0517caf2f3f6caa7e573"
     },
     {
+      "id": "ordubashy",
+      "version": "1.134.0",
+      "sha256": "sha256:c87b454fb23f774f7a8373ebfee1a67bdefb704fd06a8f5b6e735a62de29c4b0"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.135.0",
+      "sha256": "sha256:04aec3172e9f001dd7353e865bba4b8e60cc045a588dc6e3cff52e7c0aa54ef5"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.136.0",
+      "sha256": "sha256:00c39f52b57d7f8e435db4c0ce68813af4e6ff00b2e1da3f6a1c71d309a171c5"
+    },
+    {
+      "id": "ordubashy",
+      "version": "1.136.0",
+      "sha256": "sha256:d3854e2b1aadabaa59e594afdaea6852322cdfa1cff5e8e8a85752bf9acd3bec"
+    },
+    {
       "id": "session",
       "version": "1.0.0",
       "sha256": "sha256:1be6b0027a7172d9801d59e0687930449e692d21d5ea27869661b6c0a087861a"
@@ -662,6 +702,21 @@
       "sha256": "sha256:491789378b700c9e7329b09cd61788d0bd8acec6789645a5ee099a12256b5d75"
     },
     {
+      "id": "session",
+      "version": "1.0.4",
+      "sha256": "sha256:d3e6ea1f593bce67de5927136c38b331d756dbc6f08ccb63db869da6e6b8dff4"
+    },
+    {
+      "id": "session",
+      "version": "1.0.5",
+      "sha256": "sha256:3f523f7bfbb646f5ec89b21950a6513eec20b39e294420c85309dccb097e4408"
+    },
+    {
+      "id": "session",
+      "version": "1.0.6",
+      "sha256": "sha256:188fe49a7da01584936088efde399ceff9b5b9ac1802bd50ad66a6b4fb3462ef"
+    },
+    {
       "id": "watcher",
       "version": "1.0.0",
       "sha256": "sha256:9d873ff616e10ce3f5d42b63a687aba9e7210905f177b1d0b9d35380f8f1e5d0"
@@ -675,6 +730,11 @@
       "id": "watcher",
       "version": "1.0.1",
       "sha256": "sha256:774b2e2cc3c10b21e6ef7fcf1887e5debb15b34df265d4586393acbae635e6db"
+    },
+    {
+      "id": "watcher",
+      "version": "1.1.0",
+      "sha256": "sha256:de63fde4744c7a88c3b7c59cdd024f1bc7b141d42aad41e5c0ad04ea53ec937e"
     }
   ]
 }

@@ -232,7 +232,9 @@ workspace:
   switch or a status change without a restart. Qorqbot offers it to the roles the extension is on for.
 - The owner sees one button per list. Below it, the selected list's records are grouped by project; a Story is a parent
   row and the records whose `parent_id` is that Story are nested under it. A title opens the record in the pane. A
-  record whose `fields.file` is a path shows an "Open file" button that opens it in the file viewer.
+  row shows the record's field values by their labels. A record whose `fields.file` is a path shows an "Open file"
+  button that opens it in the file viewer, and a field that names a Context object shows "Open in Context"
+  ([section 9](#9-record-types)).
 - Above the lists is the same pending-Signoff queue as the Focus view, showing only the signoffs whose source is a
   record in one of this tab's lists.
 - No dashboard code of the extension is loaded for this tab: it is part of Qorqbot ([section 11](#11-what-qorqbot-provides-for-every-extension)).
@@ -393,6 +395,10 @@ adds no database table and no code.
 - A record of the new type is stored as its base type and behaves as its base type everywhere: in CRM tables, in Focus,
   in what counts as work.
 - The dashboard shows the label and draws the extra fields from this list. An extension writes no dashboard code for it.
+- A value that is exactly `node:<id>`, the ref `context_find` and `context_object` return, names that Context object. The
+  list row and the record's detail link to its Context address, whatever the record type or field. In Testing mode that
+  opens the object's page in the Learning Applier's pane; otherwise the Context graph in Ordubashy's pane, with the object
+  selected.
 - A type id is unique across all extensions, follows the rule for field ids, and is not the name of one of Qorqbot's
   own types.
 - A type exists while its extension is `ready` and on for at least one agent. Agents see in `tasks_config_get` the types
@@ -589,6 +595,38 @@ declaration, as described in [EXTENSIONS.md](EXTENSIONS.md). On top of that, eve
     `history()` is not taken from an extension: its own tables are recorded tables, which Qorqbot already keeps out of the
     history export (rule 11), so a classification of its own would name them a second time.
 
+**Contact times**
+
+18. An extension's code asks when there was last contact with an email address, a phone number or a WhatsApp chat through
+    `runtime.contact_times.latest(extension=..., addresses=..., since=...)` (`qorqut.extension_contacts`), from a tool's
+    `external` phase or its own background service, outside any database transaction. The caller must be a loaded
+    extension that is `ready`. It needs no `requires.extensions`: which channels are connected is up to the owner.
+    - It answers, for each address the caller gave, the newest contact at or after `since`, in either direction, with the
+      source that has it, and lists the sources that could not read in `unavailable` with a code. One source that fails
+      never fails the others.
+    - It never answers a text, a subject, a name, an id, a count or an address the caller did not give. Nothing about
+      people or addresses is logged.
+    - A source calls `runtime.contact_times.provide(<its extension id>, read)` in its `install` and is asked only while
+      its extension is `ready`. Qorqbot's own calendars are the source `calendar`: an event that has ended and was not
+      cancelled, has at most 20 attendees, and in which the owner took part (as its organizer or an attendee, without
+      declining) is contact, at its end, with its organizer and each attendee who did not decline.
+    - Addresses are made with `qorqut.extension_contacts.address(kind, value)`, of the kind `email`, `phone` or
+      `whatsapp`. A phone number needs its country code, written with `+`. A `whatsapp` value is a chat id:
+      `<digits>@lid` is a `whatsapp` address, `<digits>@s.whatsapp.net` is the `phone` address with those digits, and a
+      group is none.
+
+**Measured values**
+
+19. **The quiet field write.** A value an extension's own background service measures, such as a date, is stored on a
+    record of its own record type ([section 9](#9-record-types)) with
+    `runtime.record_fields.set(extension=, project_id=, task_id=, values=)`; `project_id` is None for Global. It opens its
+    own transaction and answers True when something changed; an equal value writes nothing. The value is checked and
+    written as by any Task write, but it is not work: no inbox event, no thread entry, no wake-up of anyone and no end of a
+    snooze. The extension is loaded and `ready`, the record is of a type it declares and each field is one that type
+    declares (otherwise `forbidden`; `not_found` when there is no such record). A value of the wrong type is refused, None
+    included, so a stored date cannot be cleared this way. What an agent or the owner should notice is a Task write, not
+    this.
+
 ## 11. What Qorqbot provides for every extension
 
 An extension author writes none of the following.
@@ -604,6 +642,7 @@ An extension author writes none of the following.
 | Private storage | One private folder per extension and helpers to read and write it |
 | Files for the owner | One save step (`runtime.extension_exports`) that puts an extension's file in the calling agent's folder under `exports/<id>/` and answers a file-viewer link. The owner previews and downloads it in the viewer |
 | Paid lookups | One door (`runtime.paid_lookups`) through which an extension's code buys an outside lookup through another extension, such as treg, without ever holding its key. Its `params` is the tool's inputs as an object or a list, and the answer names `upstream_failed` when the provider refused the request. The answer also names `refused` and, in `error`, the provider's own short word for a refusal. The provider applies its ceiling and records every call. Its `state` answers whether a lookup can be bought now, the remaining balance and the most one lookup may cost, and buys nothing |
+| Contact times | One door (`runtime.contact_times`) through which an extension's code asks when there was last contact with an address it already has, over the connected channels and Qorqbot's calendars. It answers who and when, nothing else ([section 10](#10-the-code-part), rule 18) |
 | The index of downloadable extensions | One file next to the app, written for each app release: for each extension its id, version, name, summary, app versions, platforms, set-up kind and required extensions, and for each bundle its platform, address, checksum and size |
 | Hooks and nudges | Reads every switched-on extension's `hooks.yaml` and delivers the texts at the five points |
 | Record types | Reads every installed extension's `records.yaml` |
@@ -899,6 +938,13 @@ The owner's word changes any of these.
 5. An instruction layer that recorded Fastmail as a selected extension keeps that selection. Its source is the `code/` folder of the
    folder in the host component of an export, as WhatsApp's is, and the separate component an older export carried is still read
    where a retained update names it. The package's three docs pages leave the layer's metadata copy at the first update.
+
+**Contact times (December 2026)**
+
+1. Any extension that is `ready` may ask the contact-times door about any address it gives. There is no per-agent switch,
+   approval or `requires` entry: it learns a time and the source's name, nothing else (section 10, rule 18).
+2. A calendar event is contact only when the owner took part, so a meeting in a calendar the owner can merely see is
+   not; neither is one with more than 20 attendees.
 
 **Not decided**
 

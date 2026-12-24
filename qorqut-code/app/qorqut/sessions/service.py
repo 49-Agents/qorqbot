@@ -10,9 +10,14 @@ Tools (all at Global):
 Which role may call which is the host's policy (``composition.policy._sessions``); each handler proves the identity again.
 
 The pass (``Sessions.step``, called from the Chat backend's loop, paced, never raising) is the one place that opens a
-conversation: it opens ``queued`` sessions up to the cap (so it is also the queue), watches the live ones (a turn that ended
-without a report gives a ``reply`` update; a host that is gone for two readings in a row gives ``crashed``, with no restart),
-ends a session whose ``done`` turn has finished, and deactivates the agent of an ended session once its transcript is captured.
+conversation: it opens ``queued`` sessions up to the cap (so it is also the queue), watches the live ones, ends a session whose
+``done`` turn has finished, and deactivates the agent of an ended session once its transcript is captured.
+
+Every turn the manager starts ends in one update: the session's own report, else ``reply`` (the turn's own closing text),
+``failed`` (its error), ``cannot_continue`` (its conversation takes no further message), ``cut`` (its process was stopped in the
+middle of its work: a release, a restart of the computer) or ``crashed`` (its process died). Nothing that was cut or crashed is
+started again. A session that asked is left as it is until its manager answers, unless a turn the program started fails.
+``turn_seen_at`` is the time until which everything is told. What a session is shown as: ``view.py``.
 
 Every update is recorded in ``session_updates`` and delivered to Ordubashy the way an agent's direct message is (an
 ``agent_messages`` row and its inbox event, ``inbox/messages.py``), so the full text reaches his conversation. ``sessions_wait``
@@ -23,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -38,9 +44,9 @@ from qorqut.agents.operations import published_role_pin
 from qorqut.experience.access import at_global
 from qorqut.management.identity import configured_ordubashy, installation_owner
 
-from qorqut.managed_runtime import session_models
+from qorqut.managed_runtime import account_errors, session_models
 
-from . import choice, folder, grants, store, types
+from . import choice, folder, grants, store, turns, types, view as shown
 from . import types as session_types
 from .schema import SESSIONS
 
@@ -59,6 +65,16 @@ CAPTURE_GRACE_SECONDS = 300.0   # an ended session's agent is deactivated after 
 SESSION_ROLE = 'session'
 PENDING = ''                    # the model of a scheduled session the pass has not settled yet
 CRASH_LINE = 'File a to-read Signoff for the owner saying that this session crashed and what you did about it.'
+NO_TEXT = 'The turn ended without a report and without a closing text.'
+FAILED = 'The turn failed and its work stopped there: {error}'
+CUT = ('This session was stopped in the middle of its work. Nothing goes on by itself. Check what it had already done or sent, '
+       'then tell it with sessions_send what is left.')
+TOO_LONG = 'This session cannot continue: its conversation is too long for its model. Start a new session for what is left.'
+PICTURE = ('This session cannot continue: its model refuses a picture in the conversation ({error}). Change its model with '
+           'sessions_model_set and send again, or start a new session for what is left.')
+REFUSED_PICTURE = re.compile(r'\b400\b.*(\bimage|\bpicture|\bvision\b|\bonly text\b)', re.I | re.S)
+SETTLE_SECONDS = 15.0           # how long the text of a turn may take to reach the captured conversation
+REPLACE_SECONDS = 30.0          # how long the replacement of a full conversation may take to begin
 BROWSER_NOTE = 'This session used the browser. Close every browser tab that is no longer needed.'
 MESSAGE_LIMIT = 8000
 REPORT_KINDS = ('done', 'question', 'blocked')
@@ -72,23 +88,32 @@ DESCRIPTIONS = {
     'sessions_start': (
         'Start a session: an on-demand agent for one piece of work. title, brief (what to do, what done looks like), type '
         '(sessions_types_list; default general), task_ids it works for, toolkits (plugin or extension ids; you can only give '
-        'what you hold yourself; fixed for the session), model (a name of the model list) or client (claude or codex), effort. '
+        'what you hold yourself and what allows sessions, else the start is refused; fixed for the session), model (a name of '
+        'the model list in sessions_types_list, which says what a model cannot do) or client (claude or codex), effort. '
         'Or a workflow (package-id/entry-id) with its arguments: the session is one run of it, its kickoff is the brief (a brief '
-        'you add is a note to it) and the workflow\'s package is added to its toolkits. The session starts right away and opens when there is room (at most %d at once, '
+        'you add is a note to it) and the workflow\'s package is added to its toolkits; missing_tools in the answer names tools '
+        'its text uses that the session was not given. The session starts right away and opens when there is room (at most %d at once, '
         'the rest wait). Its updates reach you as messages; sessions_wait waits for the next one.' % CAP),
     'sessions_wait': (
         'Wait up to `seconds` (at most %d, default %d) for the next update of your sessions (or of session_id), and mark it read. '
         'Returns {update} or {pending: [session states]} when nothing came.' % (WAIT_MAX, WAIT_DEFAULT)),
-    'sessions_send': 'Send a message to a session (it is steered if it is working, woken if it waits). An ended or crashed session is reopened.',
-    'sessions_model_set': ('Change the model and/or effort of a session. model is a name of the model list (same client as the session); '
-                           'a running session takes it at once, any other at its next start.'),
-    'sessions_stop': 'Stop a session: its conversation is closed and the session ends.',
-    'sessions_list': 'List sessions by state (active or all), task_id or title or brief query; task_id defaults state to all.',
-    'sessions_get': 'Read one session: its record, brief, folder and latest updates.',
+    'sessions_send': ('Send a message to a session (it is steered if it is working, woken if not). A cut, ended or crashed session goes on '
+                      'in the same conversation. One that cannot continue refuses it and says why.'),
+    'sessions_model_set': ('Change the model and/or effort of a session. model is a name of the model list in sessions_types_list '
+                           '(same client as the session). takes_effect in the answer says when: a running session goes on with a '
+                           'model of the same provider at once; for any other its process closes after the current turn and your '
+                           'next sessions_send continues the same conversation on the new model.'),
+    'sessions_stop': 'Stop a session: its conversation is closed and the session ends. One that has already ended just answers its state.',
+    'sessions_list': ('List sessions by state (active or all), task_id or title or brief query; task_id defaults state to all. Each shows '
+                      'its state now: queued, starting, running (also its background work), question, blocked, turn_ended (without a report), '
+                      'failed, cut (stopped in the middle of its work), cannot_continue, done, ended (stopped) or crashed; the reason; '
+                      'and last_activity_at.'),
+    'sessions_get': 'Read one session: its state now (as in sessions_list), record, brief, folder and latest updates.',
     'sessions_type_save': 'Save an agent type (id, title, description, instructions, toolkits, client, model, effort). The owner approves it in Signoff.',
-    'sessions_types_list': 'List the agent types a session can start from.',
+    'sessions_types_list': 'List the agent types a session can start from, and the models with what each cannot do.',
     'session_report': ('Report to your manager: kind done (the work is finished; text says what was done, output is optional), '
-                       'question (you need an answer to go on) or blocked (you cannot go on). Then end your turn.'),
+                       'question (you need an answer to go on) or blocked (you cannot go on). Then end your turn. done ends this '
+                       'session and its hold on its browser tabs: while a tab must stay open for a later step, report question.'),
 }
 
 
@@ -119,9 +144,13 @@ def run_kickoff(run: dict, add: str | None, brief: str) -> str:
     return f'<{TAG}>\n' + '\n'.join(lines) + f'\n</{TAG}>'
 
 
+def _moment(at: str) -> datetime:
+    return datetime.fromisoformat(at.replace('Z', '+00:00'))
+
+
 def _age(then: str | None, now: datetime) -> float:
     try:
-        return (now - datetime.fromisoformat(then.replace('Z', '+00:00'))).total_seconds()
+        return (now - _moment(then)).total_seconds()
     except (AttributeError, ValueError):
         return 1e9
 
@@ -310,15 +339,19 @@ class Sessions:
             title = task_row['title'] if hasattr(task_row, 'keys') else task_row[0]
             tasks.append(f'{task_id} · {title}' if title else task_id)
         requested = list(args.get('toolkits') if args.get('toolkits') is not None else kind.get('toolkits') or ())
-        required = None
+        required, workflow_text = None, ''
         if workflow:
             if workflow_selection is not False:
                 from qorqut.workflow_runs.engine import Engine, check_arguments
-                check_arguments(Engine(self.runtime).definition(workflow, workflow_selection), arguments)
+                engine = Engine(self.runtime)
+                check_arguments(engine.definition(workflow, workflow_selection), arguments)
+                workflow_text = engine.text(workflow, workflow_selection)
             required = workflow.split('/', 1)[0]
             if required not in requested:
                 requested.append(required)
         grant = grants.toolkits(self.runtime, connection, manager_id, requested)
+        # ``required`` may be a shared package, which every session sees.
+        refused = {item: 'you do not hold it' for item in grant.dropped if item != required}
         extensions = self.extension_registry()
         for extension in list(grant.extensions):
             try:
@@ -326,14 +359,18 @@ class Sessions:
                 if SESSION_ROLE not in allowed:
                     raise DomainError('forbidden', 'The extension does not allow sessions')
             except (DomainError, AttributeError):
-                grant.extensions.remove(extension)
-                grant.toolkits.remove(extension)
-                grant.dropped.append(extension)
+                refused[extension] = 'its extension does not allow sessions'
                 if extension == required:
                     raise DomainError('validation_error', f'The workflow\'s package {required} does not allow sessions (its '
                                                           'extension.yaml lists the roles that may use it); a session cannot run it') from None
-        if required in grant.dropped:
-            grant.dropped.remove(required)   # not a plugin or extension he holds: a shared package, which every session sees
+        if refused:
+            raise DomainError('validation_error', 'A session cannot be given ' + '; '.join(
+                f'{item} ({why})' for item, why in refused.items()) + '. Do that part yourself, or name toolkits without it')
+        given = {*grant.toolkits, *(extensions.on_for(identity, connection=connection, role=SESSION_ROLE) if extensions is not None else ())}
+        missing = []
+        for toolkit, names in grants.missing_tools(self.app.registry, extensions, workflow_text, given).items():
+            having = [item['id'] for item in types.listing(self.paths) if toolkit in (item.get('toolkits') or ())]
+            missing.append(f'{toolkit}: {", ".join(names)}' + (f' (type {", ".join(having)} has it)' if having else ''))
         name = f'session-{identity[:8]}'
         at = self.now()
         role = published_role_pin(connection, SESSION_ROLE)
@@ -371,22 +408,25 @@ class Sessions:
                    'result_json': None}
         effects = [f'Type {kind["id"]}; model {picked["name"]} on {picked["client"]}; folder operations/{row["folder"]}.',
                    'Toolkits granted: ' + (', '.join(grant.toolkits) or 'none')
-                   + ('; not granted (you do not hold them): ' + ', '.join(grant.dropped) if grant.dropped else '') + '.']
+                   + '.']
+        if missing:
+            effects.append('The workflow uses tools this session is not given: ' + '; '.join(missing) + '.')
         if workflow:
             effects.append(f'Workflow: {workflow}; inputs: ' + (json.dumps(arguments, sort_keys=True) if arguments else 'none') + '.')
         effects.append(('Note to the run: ' if workflow else 'Brief: ') + (text[:300] + ('…' if len(text) > 300 else '')))
         return {'principal': {'id': identity, 'kind': 'agent', 'display_name': args['title'][:60], 'active': True, 'created_at': at},
                 'profile': {'profile': profile, 'workspace': str(folder.real(self.paths, row)), 'created_at': at},
                 'record': {'row': row, 'brief': text, 'extensions': grant.extensions, 'model': picked['model'],
-                           'client': picked['client'], 'effort': effort, 'run': run},
-                'effects': effects, 'dropped': list(grant.dropped), 'toolkits': list(grant.toolkits), 'row': row,
+                           'client': picked['client'], 'effort': effort, 'run': run, 'missing_tools': missing},
+                'effects': effects, 'missing_tools': missing, 'toolkits': list(grant.toolkits), 'row': row,
                 'tasks': tasks, 'model': picked['name'], 'client': picked['client'], 'effort': effort, 'type': kind['id']}
 
     def start_apply(self, ctx, plan, uow):
         ctx = self.manager(ctx, uow)
         principal, profile, record = (plain(change.values) for change in plan.changes[:3])
         session = self.create(uow, principal, profile, record)
-        return {'session': session, **({'run_id': session['id']} if record.get('run') else {})}
+        return {'session': session, **({'run_id': session['id']} if record.get('run') else {}),
+                **({'missing_tools': record['missing_tools']} if record['missing_tools'] else {})}
 
     def create(self, uow, principal, profile, record) -> dict:
         """Write what ``compose`` made: the principal, the agent, the session row (``queued``), the run of a workflow, the
@@ -496,8 +536,6 @@ class Sessions:
                     raise DomainError('validation_error', 'The schedule of this session no longer exists')
                 composed = self.compose(uow.connection, row['manager_id'], found['action_ref_json'], row['id'],
                                         schedule_id=row['schedule_id'])
-                if composed['dropped']:
-                    raise DomainError('validation_error', 'Ordubashy no longer holds: ' + ', '.join(composed['dropped']))
         except DomainError as error:
             self.refuse_open(row, error.message)
             return False
@@ -541,8 +579,7 @@ class Sessions:
     # ----- views --------------------------------------------------------------------------------------------------------
 
     def view(self, row, connection, *, detail=False):
-        from .view import row_view
-        out = row_view(row, store.last_update(connection, row['id']))
+        out = shown.row_view(row, store.last_update(connection, row['id']), shown.look(self.runtime, row))
         out['folder'] = 'operations/' + row['folder']
         if detail:
             out['brief'] = folder.read_brief(self.paths, row)
@@ -569,7 +606,7 @@ class Sessions:
 
     def types_read(self, ctx, args, options, uow):
         self.manager(ctx, uow)
-        return {'types': types.listing(self.paths)}
+        return {'types': types.listing(self.paths), 'models': session_models.listing(self.paths)}
 
     # ----- types --------------------------------------------------------------------------------------------------------
 
@@ -674,18 +711,21 @@ class Sessions:
             if found is not None or self.monotonic() >= deadline:
                 break
             self.sleep(POLL_SECONDS)
-        self.keep(plan, found['id'] if found else None)
+        if found is not None:
+            self.keep(plan, found['id'])
+            return
+        with self.app.database.read() as uow:
+            rows = [row for row in store.listing(uow.connection, states=store.OPEN_STATES, manager_id=ctx2.principal_id)
+                    if args.get('session_id') in (None, row['id'])]
+            views = [shown.row_view(row, store.last_update(uow.connection, row['id']), shown.look(self.runtime, row)) for row in rows]
+        self.keep(plan, [{'session_id': view['id'], **{key: view[key] for key in ('title', 'state', 'last_activity_at')}} for view in views])
 
     def wait_apply(self, ctx, plan, uow):
         ctx = self.manager(ctx, uow)
-        args, found = plain(plan.arguments), self.take(plan)
-        if found is None:
-            rows = store.listing(uow.connection, states=store.OPEN_STATES, manager_id=ctx.principal_id)
-            if args.get('session_id'):
-                rows = [row for row in rows if row['id'] == args['session_id']]
-            return {'update': None, 'pending': [{'session_id': row['id'], 'title': row['title'], 'state': row['state']} for row in rows]}
-        update = uow.connection.execute('SELECT * FROM session_updates WHERE id=?', (found,)).fetchone()
-        update = dict(zip(update.keys(), tuple(update))) if update is not None else None
+        found = self.take(plan)
+        if not isinstance(found, str):
+            return {'update': None, 'pending': found or []}
+        update = store.update(uow.connection, found)
         if update is None:
             return {'update': None, 'pending': []}
         store.mark_read(uow.connection, update, self.now())
@@ -698,6 +738,11 @@ class Sessions:
         row = self.own(uow, ctx, args['session_id'])
         if row['state'] in ('queued', 'starting'):
             raise DomainError('invalid_transition', f'This session has not started yet ({row["state"]}); wait for its first update')
+        last = store.last_update(uow.connection, row['id'])
+        if store.cannot_continue(row, last):
+            raise DomainError('invalid_transition', last['text'])
+        if row['state'] in store.LIVE_STATES and row['end_reason'] == 'done':
+            raise DomainError('invalid_transition', 'This session reported done and is ending; send again in a few seconds to reopen it')
         if row['state'] in ('ended', 'crashed') and store.count_live(uow.connection) >= self.cap:
             raise DomainError('busy', f'%d sessions are working; stop one, then send again' % self.cap)
         builder = self.builder(ctx, 'sessions_send', args, 'Send a message to a session')
@@ -720,6 +765,7 @@ class Sessions:
         from qorqut.native_chat.contracts import InputRequest, STATE_SUBMITTED, STATE_WAITING, TYPE_DIRECT
         chat = self.runtime.native_chat
         chat.opener.turn_on(row['id'])
+        self.keep(plan, self.now())             # before the message: a turn it starts can fail at once
         result = chat.arbiter.submit(InputRequest(row['id'], TYPE_DIRECT, 'session-send:' + plan.payload_hash[:32],
                                                   self.wording(args['text']), wait=True, steer=True, principal_id=row['manager_id']))
         if getattr(result, 'state', None) not in (STATE_SUBMITTED, STATE_WAITING):
@@ -728,7 +774,7 @@ class Sessions:
     def send_apply(self, ctx, plan, uow):
         ctx = self.manager(ctx, uow)
         args = plain(plan.arguments)
-        reopen = self.take(plan) == 'reopen'
+        sent = self.take(plan)
         row = self.own(uow, ctx, args['session_id'])
         if row['state'] in ('ended', 'crashed'):
             if store.count_live(uow.connection) >= self.cap:
@@ -738,11 +784,11 @@ class Sessions:
                                    resume_text=self.wording(args['text'])):
                 raise DomainError('conflict', 'The session changed meanwhile; send again')
             return {'session_id': row['id'], 'state': 'queued', 'reopened': True}
-        if reopen and row['state'] in ('running', 'waiting') and row['end_reason'] != 'done':
+        if sent == 'reopen' and row['state'] in ('running', 'waiting') and row['end_reason'] != 'done':
             if store.change_if(uow.connection, row['id'], ('running', 'waiting'), state='queued', resume_text=self.wording(args['text'])):
                 self.paused.pop(row['id'], None)
                 return {'session_id': row['id'], 'state': 'queued', 'reopened': True}
-        if row['state'] == 'waiting' and store.change_if(uow.connection, row['id'], ('waiting',), state='running'):
+        if sent not in (None, 'reopen') and store.change_if(uow.connection, row['id'], ('waiting',), state='running', turn_seen_at=sent):
             return {'session_id': row['id'], 'state': 'running', 'reopened': False}
         return {'session_id': row['id'], 'state': row['state'], 'reopened': False}
 
@@ -751,50 +797,77 @@ class Sessions:
         row = self.own(uow, ctx, args['session_id'])
         if not args.get('model') and not args.get('effort'):
             raise DomainError('validation_error', 'Give a model, an effort, or both')
-        if row['state'] in ('ended', 'crashed'):
-            raise DomainError('invalid_transition', f'This session is already {row["state"]}; sessions_send reopens it first')
+        if row['state'] == 'starting' or row['model'] == PENDING:
+            raise DomainError('busy', 'This session is being opened; change its model once it runs', retryable=True)
         if args.get('model'):
-            choice.resolve(args['model'], row['client'], self.paths)      # unknown name, or another client, is a validation_error
+            self.check_model(uow.connection, row, *self.model_entries(row, args['model']))
         builder = self.builder(ctx, 'sessions_model_set', args, 'Change the model of a session')
-        self.marker(builder, uow, row['id'], 'Changes the model and/or effort; a running session takes it now.')
+        self.marker(builder, uow, row['id'], 'Changes the model and/or effort; the answer says when it takes effect.')
         return builder.build()
 
+    def model_entries(self, row, name):
+        """The model-list entries a session goes from (None when the list no longer has it) and to. An unknown name, or one of
+        another client, is a ``validation_error``."""
+        new = session_models.resolve(self.paths, name, row['client'])
+        try:
+            return session_models.entry_for_row(self.paths, row), new
+        except DomainError:
+            return None, new
+
+    @staticmethod
+    def check_model(connection, row, old, new) -> None:
+        """Refuse a model that could not go on with the conversation this session already has."""
+        if old is None or not row['started_at']:
+            return
+        if old.get('home') != new.get('home'):
+            raise DomainError('validation_error', f'{new["name"]} keeps its conversations in another folder and cannot continue this '
+                                                  'one; start a new session on it')
+        if new.get('pictures') is False and old.get('pictures') is not False:
+            from qorqut.native_chat import store as chat_store
+            captures = chat_store.agent_captures(connection, row['id'])
+            if captures and session_models.holds_pictures(captures[-1]['transcript_path']):
+                raise DomainError('validation_error', f'{new["name"]} takes no pictures and this conversation holds some, so it would '
+                                                      'refuse every message; start a new session on it')
+
     def model_external(self, ctx, plan):
-        """A running session takes the change through the host's own model command; the row is updated in apply either way."""
+        """What the running process does with the change; the row, which every later start follows, is written in apply."""
         args = plain(plan.arguments)
         with self.app.database.read() as uow:
             row = self.own(uow, self.manager(ctx, uow), args['session_id'])
-        applied = False
-        if row['state'] in ('running', 'waiting'):
-            try:
-                host = self.runtime.native_chat.opener.managed.handle(row['id'])
-                if host is not None:
-                    applied = session_models.apply_live(host.client, self.paths, args.get('model'), args.get('effort'))
-            except DomainError:
-                raise
-            except Exception:  # noqa: BLE001 - the stored value still applies at the next start
-                LOG.warning('session %s: live model change not confirmed', row['id'])
-        self.keep(plan, applied)
+        if row['state'] not in ('running', 'waiting'):
+            return
+        old, new = self.model_entries(row, args['model']) if args.get('model') else (None, None)
+        try:
+            host = self.runtime.native_chat.opener.managed.handle(row['id'])
+            if host is not None:
+                self.keep(plan, 'live' if session_models.change(host.client, old, new, args.get('effort')) else 'after_turn')
+        except Exception:  # noqa: BLE001 - whatever the host could not be asked, nothing was changed
+            LOG.warning('session %s: model change not taken', row['id'], exc_info=True)
+            raise DomainError('operation_unavailable', 'The running session could not be reached, so nothing was changed; try again',
+                              retryable=True) from None
 
     def model_apply(self, ctx, plan, uow):
         ctx = self.manager(ctx, uow)
-        args, applied = plain(plan.arguments), bool(self.take(plan))
+        args, taken = plain(plan.arguments), self.take(plan)
         row = self.own(uow, ctx, args['session_id'])
-        if row['state'] in ('ended', 'crashed'):
-            raise DomainError('invalid_transition', f'This session is already {row["state"]}')
+        if row['state'] == 'starting' and taken is None:
+            raise DomainError('busy', 'This session is being opened; change its model once it runs', retryable=True)
         changes = {}
         if args.get('model'):
             changes['model'] = choice.resolve(args['model'], row['client'], self.paths)['name']
         if args.get('effort'):
             changes['effort'] = args['effort']
         store.change(uow.connection, row['id'], **changes)
-        return {'session_id': row['id'], **changes, 'applied_live': applied}
+        when = {'live': 'Now: the running session confirmed it and goes on with it.',
+                'after_turn': 'After the current turn (at once if none runs): its process closes then, and your next sessions_send '
+                              'continues the same conversation with the change. Until then it works as before.',
+                }.get(taken, 'When the session starts.' if row['state'] == 'queued' else
+                             'Your next sessions_send opens the same conversation with it; no process runs now.')
+        return {'session_id': row['id'], **changes, 'applied_live': taken == 'live', 'takes_effect': when}
 
     def stop_prepare(self, ctx, args, options, uow):
         ctx = self.manager(ctx, uow)
         row = self.own(uow, ctx, args['session_id'])
-        if row['state'] in ('ended', 'crashed'):
-            raise DomainError('invalid_transition', f'This session is already {row["state"]}')
         builder = self.builder(ctx, 'sessions_stop', args, 'Stop a session')
         self.marker(builder, uow, row['id'], 'Closes its conversation and ends the session.')
         return builder.build()
@@ -810,10 +883,8 @@ class Sessions:
         ctx = self.manager(ctx, uow)
         args = plain(plan.arguments)
         row = self.own(uow, ctx, args['session_id'])
-        if row['state'] in ('ended', 'crashed'):
-            raise DomainError('invalid_transition', f'This session is already {row["state"]}')
         if not store.change_if(uow.connection, row['id'], store.OPEN_STATES, state='ended', ended_at=self.now(), end_reason='stopped'):
-            raise DomainError('invalid_transition', 'This session is already ended')
+            return {'session_id': row['id'], 'state': shown.state_of(row, None, None), 'already_ended': True}
         self.paused.pop(row['id'], None)
         self.abandon_run(uow.connection, row['id'], 'The session was stopped')
         return {'session_id': row['id'], 'state': 'ended'}
@@ -895,8 +966,8 @@ class Sessions:
 
     def boot(self, live, everything) -> None:
         """The first pass of this process. A host that is gone now went with the last process (a restart or a deploy closes them
-        all): that is no crash. A ``starting`` row is queued again, a ``running`` one waits for its manager's next message, and
-        nobody is told. The owner's links are made again where a restore left them out."""
+        all): that is no crash. A ``starting`` row is queued again; the others are settled by what their process left behind
+        (``host_gone``). The owner's links are made again where a restore left them out."""
         try:
             folder.ensure_links(self.paths, everything)
         except Exception:  # noqa: BLE001
@@ -907,9 +978,8 @@ class Sessions:
                     continue
                 if row['state'] == 'starting':
                     self.back_to_queue(row['id'], pause=0)
-                elif row['state'] == 'running' and row['end_reason'] != 'done':
-                    with self.app.database.transaction(operation='sessions.boot') as uow:
-                        store.change_if(uow.connection, row['id'], ('running',), state='waiting')
+                elif not shown.replacing(self.runtime, row['id']):
+                    self.host_gone(row)
             except Exception:  # noqa: BLE001 - the next pass looks at it again through ``watch``
                 LOG.exception('session %s: not recovered at start', row['id'])
         self.booted = True
@@ -963,14 +1033,13 @@ class Sessions:
                               **({'effort': row['effort']} if row['effort'] else {}))
             except Exception:  # noqa: BLE001
                 LOG.warning('session %s: launch options not written', session_id)
+            since = self.now()
             key = f'session-open:{session_id}:{row["started_at"]}' + (':' + hashlib.sha1(resume.encode()).hexdigest()[:8] if resume else '')
             self.runtime.native_chat.opener.open(profile, text, key, new_conversation=resume is None)
-            view = self.view_of(session_id)
             with self.app.database.transaction(operation='sessions.opened') as uow:
-                opened = store.change_if(uow.connection, session_id, ('starting',), state='running', resume_text=None,
-                                         turn_seen_at=(view or {}).get('turn_finished_at'))
+                opened = store.change_if(uow.connection, session_id, ('starting',), state='running', resume_text=None, turn_seen_at=since)
                 if not opened:      # stopped, ended or reported while it opened: that stays, the new host does not
-                    store.change_if(uow.connection, session_id, store.LIVE_STATES, resume_text=None)
+                    store.change_if(uow.connection, session_id, store.LIVE_STATES, resume_text=None, turn_seen_at=since)
                 self.run_started(uow.connection, row)
                 fresh = store.get(uow.connection, session_id)
             self.attempts.pop(session_id, None)
@@ -1033,6 +1102,9 @@ class Sessions:
         if row['state'] == 'starting':          # nothing is opening it: the process that began it is gone
             self.back_to_queue(row['id'], pause=0)
             return
+        if row['end_reason'] != 'done' and shown.replacing(self.runtime, row['id']):
+            self.absent.pop(row['id'], None)
+            return
         view = self.view_of(row['id'])
         if view is None:
             return
@@ -1052,46 +1124,96 @@ class Sessions:
                 # Only a host that ended abnormally while this service runs is a crash. Idle, requested and signal ends
                 # (a restart closes every host) never are.
                 self.crash(row['id'], 'its process ended while it was working')
-            elif row['state'] == 'running':
-                self.turn_ended(row, view.get('turn_finished_at') or self.now())
+            elif row['state'] == 'running' or count == 2:
+                self.host_gone(row)
             return
         self.absent.pop(row['id'], None)
         finished = view.get('turn_finished_at')
-        if view.get('phase') != 'idle' or not finished or finished == row['turn_seen_at']:
+        if view.get('phase') != 'idle' or not finished or finished <= (row['turn_seen_at'] or ''):
             return
         if row['end_reason'] == 'done':
             self.finish(row)
             return
-        self.turn_ended(row, finished)
+        self.turn_ended(row, finished, view.get('turn_error') if view.get('last_turn_status') == 'error' else None,
+                        view.get('turn_error_kind'), failed=view.get('last_turn_status') == 'error')
 
-    def turn_ended(self, row, finished) -> None:
-        """The turn ended. Reads first (the reply text may ask the host), then one short conditional write."""
+    def host_gone(self, row) -> None:
+        """Settle a session whose process was closed and is not opened again: its last turn ended by itself, or was cut. A
+        ``running`` one owes the end of the turn its manager started. A ``waiting`` one was cut only when the program had started
+        a turn, or its background work still ran, after the last end that was told; one that asked is left waiting."""
+        if row['end_reason'] == 'done':
+            return
+        began, turn = turns.left(self.paths, row['id'])
+        # The log dates an end some milliseconds after the time the host gave for it, which is what ``turn_seen_at`` holds.
+        if began is None and turn is not None and _age(row['turn_seen_at'], _moment(turn['ts'])) > 1:
+            self.turn_ended(row, turn['ts'], turn.get('error'), turn.get('error_kind'), failed=turn.get('status') == 'error')
+            return
+        if row['state'] == 'waiting':
+            if began is None or began < (row['turn_seen_at'] or ''):
+                return
+            with self.app.database.read() as uow:
+                last = store.last_update(uow.connection, row['id'])
+            if last is not None and last['kind'] in store.ASKED:
+                return
+        with self.app.database.transaction(operation='sessions.cut') as uow:
+            if store.change_if(uow.connection, row['id'], (row['state'],), same={key: row[key] for key in ('turn_seen_at', 'end_reason')},
+                               state='waiting', turn_seen_at=self.now()):
+                self.deliver(uow, row, store.CUT, CUT)
+
+    def turn_ended(self, row, finished, error, error_kind, *, failed) -> None:
+        """The turn ended by itself. Reads first (the reply text may ask the host), then one short conditional write."""
         with self.app.database.read() as uow:
             current = store.get(uow.connection, row['id'])
             last = store.last_update(uow.connection, row['id'])
         if current is None or current['state'] not in ('running', 'waiting') or current['end_reason'] == 'done':
             return
-        reported = last is not None and current['turn_seen_at'] is not None and last['created_at'] > current['turn_seen_at'] \
-            or last is not None and current['turn_seen_at'] is None and last['kind'] != 'reply'
-        reply = None if reported else self.last_reply(row['id'], current['manager_id'])
+        since, age = current['turn_seen_at'] or '', _age(finished, self.clock())
+        # ``waiting``: the turn reported, or the program started it. Only a turn its manager started leaves ``running``.
+        asked = current['state'] == 'waiting' and last is not None and last['kind'] in store.ASKED
+        kind = text = None
+        if failed and not (asked and last['created_at'] >= since):
+            full = error_kind == account_errors.CONTEXT_FULL
+            replaced = full and self.replaced_when_full(row['id'])
+            if replaced and age < REPLACE_SECONDS:
+                return                          # the program is about to go on in a fresh conversation
+            if full and not replaced:
+                kind, text = store.CANNOT_CONTINUE, TOO_LONG
+            elif REFUSED_PICTURE.search(error or ''):
+                kind, text = store.CANNOT_CONTINUE, PICTURE.format(error=error)
+            else:
+                kind, text = store.FAILED, FAILED.format(error=error or 'no reason was given')
+            if kind == store.CANNOT_CONTINUE and current['state'] == 'waiting' and store.cannot_continue(current, last):
+                kind = None                     # told already, and the program tried it once more by itself
+        elif not failed and not asked:
+            kind, text = 'reply', self.last_reply(row['id'], since)
+            if text is None and age < SETTLE_SECONDS:
+                return                          # its text may still be on the way: the next pass looks again
         with self.app.database.transaction(operation='sessions.turn_ended') as uow:
-            if not store.change_if(uow.connection, row['id'], ('running', 'waiting'), same={'turn_seen_at': current['turn_seen_at'], 'end_reason': current['end_reason']},
+            if not store.change_if(uow.connection, row['id'], (current['state'],), same={'turn_seen_at': current['turn_seen_at'], 'end_reason': current['end_reason']},
                                    turn_seen_at=finished, state='waiting'):
                 return                          # a report, a stop or another turn came first
-            if reply is not None:
-                self.deliver(uow, current, 'reply', reply)
+            if kind is not None:
+                self.deliver(uow, current, kind, text or NO_TEXT)
 
-    def last_reply(self, agent_id, manager_id) -> str:
+    def replaced_when_full(self, agent_id) -> bool:
+        """Whether a conversation of this session that is full is replaced by a fresh one (``native_chat/compaction.py``); not
+        when the fresh one was full at once too."""
+        compaction = getattr(self.runtime, 'compaction', None)
+        return compaction is not None and compaction.enabled and not compaction.blocked(agent_id)
+
+    def last_reply(self, agent_id, since) -> str | None:
+        """The last words the session wrote after ``since``, or None: older words belong to an earlier turn."""
         try:
             with self.app.database.read() as uow:
                 owner = installation_owner(uow)
             entries = self.runtime.native_chat.state(owner, agent_id, limit=10)['entries']
-            texts = [entry['text'] for entry in entries if entry.get('speaker') == 'agent' and entry.get('text')]
+            texts = [entry['text'] for entry in entries if entry.get('speaker') == 'agent' and entry.get('text')
+                     and (entry.get('timestamp') or '') > since]
             if texts:
                 return texts[-1][:MESSAGE_LIMIT]
         except Exception:  # noqa: BLE001 - the turn still gets its update
             LOG.warning('session %s: last reply not read', agent_id)
-        return 'The session finished its turn without a report. Its conversation holds what it said.'
+        return None
 
     def finish(self, row) -> None:
         self.close_host(row['id'])

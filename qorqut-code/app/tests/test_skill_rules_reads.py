@@ -143,7 +143,7 @@ class SiblingPaths(Fixture):
         self.rule(CALENDAR + '.md', b'')
         report = self.status()
         self.assertEqual([(row['key'], row['bytes'], row['status'], row['reason']) for row in report['rules']],
-                         [(CALENDAR, 0, 'invalid', 'Rule is empty')])
+                         [(CALENDAR, 0, 'invalid', 'Preferences are empty')])
         self.assertTrue({row['key']: row for row in report['skills']}[CALENDAR]['has_rule'])
         result, statuses = self.applied()
         self.assertEqual(result[CALENDAR], ({'SKILL.md': SKILL}, None))

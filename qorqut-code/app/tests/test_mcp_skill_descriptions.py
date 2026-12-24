@@ -18,7 +18,7 @@ class Registry:
 
     def get(self, name):
         if name not in self.descriptors:
-            self.descriptors[name] = SimpleNamespace(name=name, description=f"Description of {name}.",
+            self.descriptors[name] = SimpleNamespace(name=name, supports_signoff=False, description=f"Description of {name}.",
                 effect_kind="read", external_read=False, input_schema={"type": "object", "properties": {}},
                 transport_only=False, alias_bindings={})
         return self.descriptors[name]

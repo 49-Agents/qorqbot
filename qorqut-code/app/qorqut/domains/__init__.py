@@ -36,7 +36,7 @@ from .project_progress import ProjectProgress
 from .project_briefing import ProjectBriefing
 from .records_health import RecordsHealth
 from .documents_health import DocumentsHealth
-from .skill_rules import SkillRules
+from .preferences import Preferences
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE
 from qorqut.shared_context.service import INSTRUCT_ROLES
 
@@ -93,7 +93,7 @@ def register_project_domains(registry, application, paths, *, agent_resolver, qu
     ProjectBriefing(application, clock=clock).register(registry)
     records_health = RecordsHealth(clock=clock).register(registry)
     documents_health = DocumentsHealth(paths, clock=clock).register(registry)
-    SkillRules(agent_resolver, paths).register(registry)
+    Preferences(agent_resolver, paths).register(registry)
     tables.register(registry)
     context_sources = ContextSourceOperations(filing=documents.filing, clock=documents.clock, graph_edits=graph_edits,
                                               instruct_roles=INSTRUCT_ROLES).register(registry)

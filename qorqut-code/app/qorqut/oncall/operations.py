@@ -30,9 +30,8 @@ OWN_ROUTE_OPERATIONS = frozenset({
     "notes_create", "notes_update", "notes_delete", "learnings_edit", "learnings_keep_both", "learnings_review",
     "project_restore", "project_archived_list", "context_people_list", "learnings_intake_status",
     "learnings_legacy_pending", "learnings_review_get"})
-GLOBAL_OPERATIONS = (owner_routes.ROOT_OPERATION_ROUTES | owner_routes.INSTRUCTION_REVIEW_ROUTES
-                     | owner_routes.GLOBAL_MESSAGE_ROUTES | owner_routes.GLOBAL_TABLE_ROUTES | OWN_ROUTE_OPERATIONS
-                     | {OUTCOME})
+GLOBAL_OPERATIONS = (owner_routes.ROOT_OPERATION_ROUTES | owner_routes.GLOBAL_MESSAGE_ROUTES
+                     | owner_routes.GLOBAL_TABLE_ROUTES | OWN_ROUTE_OPERATIONS | {OUTCOME})
 # With a project named, a write runs only where the dashboard makes it: the Global writes that take a project, and these,
 # which its pages make for a project alone (person details, context reviews, saving a context document). The generic
 # project route runs far more, so a new operation is refused until someone adds it.

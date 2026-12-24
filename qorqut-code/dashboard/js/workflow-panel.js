@@ -25,7 +25,7 @@ function sessionDuration(startMs, now = Date.now()) {
   return rem ? `${hours} h ${rem} min` : `${hours} h`;
 }
 
-const LIVE_SESSION_STATES = new Set(['queued', 'starting', 'running', 'waiting']);
+const ENDED_SESSION_STATES = new Set(['ended', 'crashed']);
 
 // The session list replaces the focus projection in the existing composer strip.
 function chatSessionsPanelMount(composer, agentId, {agent, visible, onChange, workingTag, openSession}) {
@@ -96,7 +96,7 @@ function chatSessionsPanelMount(composer, agentId, {agent, visible, onChange, wo
   const paintSessions = items => {
     const scrollTop = expanded.scrollTop;
     const date = item => Date.parse(item.created_at) || 0;
-    const ordered = items.filter(item => LIVE_SESSION_STATES.has(item.state)).sort((a, b) => date(b) - date(a));
+    const ordered = items.filter(item => !ENDED_SESSION_STATES.has(item.state)).sort((a, b) => date(b) - date(a));
     if (!ordered.length) {
       sessions.textContent = 'No active sessions';
     } else {
@@ -120,7 +120,8 @@ function chatSessionsPanelMount(composer, agentId, {agent, visible, onChange, wo
           state.title = 'running';
           state.innerHTML = '<span class="mchat-dots" aria-hidden="true"><i></i><i></i><i></i></span>';
         } else {
-          state.textContent = item.state;
+          state.textContent = item.state.replaceAll('_', ' ');
+          if (item.reason) state.title = item.reason;
         }
         const startMs = sessionStartMs(item);
         const durationText = sessionDuration(startMs, now);

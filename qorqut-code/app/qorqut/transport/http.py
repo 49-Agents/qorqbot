@@ -110,8 +110,6 @@ ROOT_OPERATION_ROUTES = frozenset({
     "schedules_script_costs", "schedules_preview",
     # The installed extensions: the owner's list, and switching one on or off for an agent.
     "extensions_list", "extensions_switch"})
-# Private instruction review: the installation owner's alone.
-INSTRUCTION_REVIEW_ROUTES = frozenset({"owner_directive_capture", "owner_directives_list", "instruction_progress_get"})
 GLOBAL_MESSAGE_ROUTES = frozenset({"agents_message_send", "agents_messages_list", "agents_message_recipients"})
 
 
@@ -167,10 +165,6 @@ def root_scope(operation, args, options, *, located=False):
         if (operation == "jobs_get" and args.get("scope") != "global") or (
                 operation == "schedules_history" and args.get("runs") and args.get("scope", "global") != "global"):
             raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
-    elif operation in INSTRUCTION_REVIEW_ROUTES:
-        if options.project_id is not None or options.review_project_id is not None or args.get("scope", "global") != "global":
-            raise DomainError("forbidden", "Instruction review requires Global scope")
-        args["scope"] = "global"
     elif operation in GLOBAL_MESSAGE_ROUTES:
         if options.project_id is not None or args.get("scope", "global") != "global":
             raise DomainError("forbidden", "Global message endpoint cannot select a project")
@@ -1056,22 +1050,14 @@ class HTTPAPI:
                 root_scope(parts[2], args, options)
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
-            if request.method == "POST" and parts == ["root", "operations", "skill_rules_list"]:
-                context = self.require_installation_owner(request, actor, headers="Skill rules are for the owner's dashboard",
-                                                          others="Only the installation owner can list skill rules")
+            if request.method == "POST" and parts == ["root", "operations", "preferences_list"]:
+                context = self.require_installation_owner(request, actor, headers="Preferences are for the owner's dashboard",
+                                                          others="Only the installation owner can list preferences")
                 args, options = split_options(await read_json(request))
                 if options.project_id is not None or options.review_project_id is not None or args.get("scope", "global") != "global":
                     raise DomainError("forbidden", "This endpoint requires Global scope")
-                result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, "skill_rules_list", args, options))
+                result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, "preferences_list", args, options))
                 return response(result)
-            if (request.method == "POST" and len(parts) == 3 and parts[:2] == ["root", "operations"]
-                    and parts[2] in INSTRUCTION_REVIEW_ROUTES):
-                context = self.require_installation_owner(request, actor, headers="Private instruction review requires the dashboard",
-                                                          others="Only the installation owner can review these changes")
-                args, options = split_options(await read_json(request, limit=8192))
-                root_scope(parts[2], args, options)
-                result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
-                return response(result, statuses=self.statuses)
             if request.method == "POST" and (parts == ["root", "operations", "tasks_outcome_decide"] or
                     (len(parts) == 4 and parts[0] == "project" and parts[2:] == ["operations", "tasks_outcome_decide"])):
                 # This records a human's own verification/waiver/reopen decision, not an agent or integration's
@@ -1633,6 +1619,10 @@ class HTTPAPI:
             else:
                 call = partial(method, context, tail[1], decision=tail[2], **body)
             return response(await anyio.to_thread.run_sync(call))
+        if request.method == "POST" and len(tail) == 3 and tail[2] in {"send-now", "cancel-send"}:
+            checked_fields(await read_json(request), set(), set())
+            return response(await anyio.to_thread.run_sync(partial(self.runtime.signoffs.change_held, context, tail[1],
+                                                                   cancel=tail[2] == "cancel-send")))
         raise DomainError("not_found", "Signoff endpoint is not registered")
 
     async def integration_route(self, request, parts):

@@ -21,6 +21,7 @@ from qorqut import extension_connections, extension_contract as contract, extens
 from qorqut.agentic.installation import IDENTITY
 from qorqut.agents.resolver import contract_tools_in_effect
 from qorqut.bootstrap import whatsapp_carry_over
+from qorqut.extension_contacts import ContactTimes
 from qorqut.extension_setup import ExtensionSetups, GatedService
 from qorqut.extensions import NO_EXTENSIONS, SetupStart
 from qorqut_agentic import AgenticLayer
@@ -235,7 +236,7 @@ class WhatsAppCase(Case):
         self.found.sync(base.database, layer)
         self.programs = ProgramRegistry()
         runtime = NS(paths=NS(instance_root=self.instance), application=base.application, programs=self.programs,
-                     database=base.database, native_chat=None)
+                     database=base.database, native_chat=None, contact_times=ContactTimes(self.found))
         registry.install_code(runtime, self.found, base.application.registry)
         self.assertIn("whatsapp", self.found.code)
         self.host = Host(base.coordinator.principal_id)

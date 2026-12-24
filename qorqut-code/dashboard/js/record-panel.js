@@ -638,7 +638,7 @@ function recordTypeSection(ctx) {
     section.hidden = !relevant(task);
     if (section.hidden) { section.replaceChildren(); return; }
     const leftover = task.record_type ? taskFieldsLeftOver(task) : [];
-    const list = leftover.length ? `<dl class="record-type-leftover" aria-label="Other values">${leftover.map(([id, value]) => `<dt>${esc(id)}</dt><dd>${esc(String(value))}</dd>`).join('')}</dl>` : '';
+    const list = leftover.length ? `<dl class="record-type-leftover" aria-label="Other values">${leftover.map(([id, value]) => `<dt>${esc(id)}</dt><dd>${esc(String(value))}${taskContextLink(value)}</dd>`).join('')}</dl>` : '';
     if (!types().some(item => item.based_on === (task.task_type || 'task'))) {
       section.hidden = !list;
       section.innerHTML = list;

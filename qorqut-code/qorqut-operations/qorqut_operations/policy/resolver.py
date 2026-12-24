@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from qorqut_operations.project_lifecycle import active_project_ids, owner_may_act, owner_project_ids, require_active_project
 from qorqut_operations.contracts import DomainError, InvocationContext, PolicyDecision, Principal, freeze, plain
+from qorqut_operations.errors import NotInEffect
 from .rules import PolicyRules, resolve_operation_policy, validate_modes
 
 
@@ -76,7 +77,7 @@ class PolicyResolver:
         provider = self.worker_profiles
         profile = provider(principal_id, uow) if callable(provider) else provider.get(principal_id)
         if not isinstance(profile, WorkerProfile):
-            raise DomainError("policy_denied", "No registered worker policy grants this operation")
+            raise NotInEffect("policy_denied", "No registered worker policy grants this operation")
         validate_modes(profile.operations, self.registry)
         return profile
 
@@ -84,7 +85,8 @@ class PolicyResolver:
     def _principal(principal_id, uow):
         row = uow.repository("principals").get(principal_id)
         if row is None or not row["active"]:
-            raise DomainError("invalid_principal", "Principal is missing or inactive")
+            # A program's worker is switched off and on with its extension; an agent is deactivated for good.
+            raise (NotInEffect if row and row["kind"] == "system" else DomainError)("invalid_principal", "Principal is missing or inactive")
         return Principal(row["id"], row["kind"], row["display_name"])
 
     def refresh_context(self, context, uow):

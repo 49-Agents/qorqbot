@@ -3668,8 +3668,23 @@
     "$defs": {
       "WatcherItem": {
         "additionalProperties": false,
-        "description": "One report item: its kind, its text, and the evidence the owner can check.",
+        "description": "One report item: its kind, its text, and the evidence the owner can check.\n\nv2.6: ``record`` and ``check_receipt``. ``record`` is optional here, as every additive field is, but the\n``watcher_report_send`` tool itself requires it and checks it against the records.",
         "properties": {
+          "check_receipt": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "v2.6: what watcher_ask_check returned for the owner's or agent's message that record names.",
+            "title": "Check Receipt"
+          },
           "evidence": {
             "description": "The owner's exact words with time, or a record ID and title.",
             "maxLength": 600,
@@ -3685,6 +3700,21 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "v2.6: the ID of the record the item stands on; the tool requires it.",
+            "title": "Record"
           },
           "text": {
             "maxLength": 600,
@@ -3727,6 +3757,21 @@
         "minLength": 1,
         "title": "Summary",
         "type": "string"
+      },
+      "window_receipt": {
+        "anyOf": [
+          {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "v2.6: what the last page of watcher_window_read returned; the tool requires it.",
+        "title": "Window Receipt"
       }
     },
     "required": [

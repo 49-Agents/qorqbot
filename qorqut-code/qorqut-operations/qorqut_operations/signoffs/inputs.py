@@ -425,17 +425,24 @@ class InputRequests:
         if row['state'] != 'pending' or row['superseded_by_id']:
             raise DomainError('invalid_transition', 'Only pending signoffs can be updated')
 
-    def attention(self, identity, values, uow, *, actor_id=None, once=False):
-        """Store a Signoff's alert. ``once`` is a read-and-acknowledge request: it is delivered a single time when it
-        starts notifying, where an urgent or blocking one repeats."""
+    def attention(self, identity, values, uow, *, actor_id=None):
+        """Store a Signoff's alert. Switching its notification on, or making it urgent or blocking, is due at once; an urgent
+        or blocking one then repeats, any other is delivered that one time."""
         now = self.service.clock()
         # Editing an unchanged alert does not reset its reminder timer or owner snooze.
         old = uow.connection.execute('SELECT * FROM signoff_attention WHERE signoff_id=?', (identity,)).fetchone()
         if old and all(old[key] == (int(value) if isinstance(value, bool) else value) for key,value in values.items()):
             return False
-        immediate = values['notify'] and (once or values['urgent'] or values['blocking'])
-        was_immediate = old and old['notify'] and (once or old['urgent'] or old['blocking'])
-        next_at = old['next_notify_at'] if was_immediate and immediate else now if immediate else None
+        repeats = values['urgent'] or values['blocking']
+        repeated = old and (old['urgent'] or old['blocking'])
+        if not values['notify']:
+            next_at = None
+        elif not old or not old['notify'] or (repeats and not repeated):
+            next_at = now
+        elif repeated and not repeats and (old['next_notify_at'] or '') > now >= (old['snoozed_until'] or ''):
+            next_at = None    # already delivered: only the hourly reminder was still to come
+        else:
+            next_at = old['next_notify_at']
         uow.connection.execute('''INSERT INTO signoff_attention(signoff_id,notify,urgent,blocking,reason,deadline,next_notify_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(signoff_id) DO UPDATE SET notify=excluded.notify,
             urgent=excluded.urgent,blocking=excluded.blocking,reason=excluded.reason,deadline=excluded.deadline,
@@ -486,11 +493,12 @@ class InputRequests:
         elif change.action == 'input_cancel':
             row = self.service._update(row, {'state': 'cancelled'}, uow)
         if 'attention' in values:
-            changed = self.attention(identity, values['attention'], uow, actor_id=ctx.principal_id,
-                                     once=acknowledges(row['preview_json'].get('input')))
+            changed = self.attention(identity, values['attention'], uow, actor_id=ctx.principal_id)
             if existed and changed:
                 row = self.service._update(row, {}, uow)
         result = {'signoff': self.service._dto(row, uow, ctx=ctx)}
+        if 'attention' in values:
+            result['notification'] = self.service.notifications.announced(result['signoff'], uow)
         if tab:
             # The page as it is now, so the agent can check it is the one it told the owner about; the owner sees only its label.
             result['tab'] = tab

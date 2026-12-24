@@ -5,13 +5,14 @@ watch switched off, with ``QORQUT_WATCHER_AT`` (a five-field cron expression, or
 
 ``Runs.due`` (the host's inbox reconcile pass, inside its write unit) queues a run when a slot has passed. Nothing is
 queued while no active holder of the Watcher role exists. A run that is still waiting when the next slot comes takes the
-newer slot instead of a second run being queued behind it. Every run reads the 8 hours before its slot and nothing else:
-it does not depend on any earlier run.
+newer slot instead of a second run being queued behind it, and starts over with both its conversations. Every run reads the
+8 hours before its slot and nothing else: it does not depend on any earlier run.
 
 ``Runs.step`` (the native Chat backend's pass) hands the queue to its own fresh-conversation driver
 (``native_chat/fresh_runs.py``), which starts the waiting run when no Watcher run is running and the agent is not in the
-middle of a turn. Every run starts in a fresh conversation whose first message names the run. A run ends when the Watcher
-calls ``watcher_report_send``; one whose conversation ended without that is started once more in another fresh
+middle of a turn; it waits while the product the Watcher runs on is at its usage limit. Every run starts in a fresh
+conversation whose first message names the run. A run ends when the Watcher calls ``watcher_report_send``; one whose
+conversation ended without that, or stopped working (the driver's ``restarts_idle``), is started once more in another fresh
 conversation, then given up as ``abandoned``. The conversation of a finished (``done``) run is closed once the Watcher is
 idle in it, with nothing opened after it. The compaction controller leaves the Watcher alone: a running run whose
 conversation reaches the context limit is started again in a fresh one by the driver, within the same two conversations.
@@ -29,11 +30,13 @@ from qorqut_operations.background.schedule import RoutineError, parse_cron, prev
 from qorqut_operations.contracts import DomainError, new_id
 from qorqut_operations.records import public_ids
 
+from qorqut import account_state
 from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.experience.runs import zone_name as owner_zone
 from qorqut.intake_contracts import WatcherOpening
 from qorqut.management.identity import configured_ordubashy
+from qorqut.native_chat import store as chat_store
 from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, moment, stamp
 
 from .schema import ITEM_KINDS, RUNS
@@ -86,8 +89,14 @@ def kickoff(opening: WatcherOpening) -> str:
              'The opening below already holds this run, its window, the reads, the time now and Ordubashy.',
              'run_id is for logs only: the report takes none.',
              opening.model_dump_json(),
+             'Start with watcher_window_read with no cursor, and go on with each next_cursor until it returns window_receipt.',
              'Do the work in your brief over this window, then call watcher_report_send once, in this shape:',
-             '{"items": [{"kind": "...", "text": "...", "evidence": "..."}], "summary": "...", "idempotency_key": "..."}',
+             '{"items": [{"kind": "...", "text": "...", "evidence": "...", "record": "...", "check_receipt": "..."}], '
+             '"summary": "...", "window_receipt": "...", "idempotency_key": "..."}',
+             'record is the id the item stands on: for unrecorded_ask the owner\'s message or a row of '
+             'watcher_promises_list; for stalled_work a Task of watcher_stalled_list; for someone_waiting the agent\'s '
+             'message. An owner\'s message and an agent\'s message each need the check_receipt that watcher_ask_check '
+             'returned for it.',
              'Use a new idempotency_key for this report, never one from an earlier watch.',
              f'summary is always needed (1 to 4000 characters), also when items is []. items holds 0 to 12 entries; kind is '
              f'{", ".join(ITEM_KINDS)}; text and evidence are at most 600 characters each.']
@@ -195,7 +204,8 @@ class Runs:
             return []
         waiting = uow.connection.execute(f"SELECT id FROM {RUNS} WHERE state='queued' ORDER BY slot LIMIT 1").fetchone()
         if waiting:
-            runs.update(waiting['id'], {'slot': text, 'window_end': text, 'window_start': self.window_start(uow, text)})
+            runs.update(waiting['id'], {'slot': text, 'window_end': text, 'window_start': self.window_start(uow, text),
+                                        'attempts': 0, 'conversation_id': None})
             return [waiting['id']]
         identity = new_id()
         runs.insert({'id': identity, 'state': 'queued', 'slot': text, 'window_start': self.window_start(uow, text),
@@ -218,6 +228,7 @@ class WatcherSource(RunSource):
     operation = 'watcher.run'
     replaces_at_limit = True
     closes_finished = True
+    restarts_idle = True
 
     def __init__(self, runs: Runs):
         self.runs = runs
@@ -249,6 +260,17 @@ class WatcherSource(RunSource):
         if active_role_holder(conn, WATCHER_ROLE) != agent_id:
             return None
         return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='queued' ORDER BY slot, queued_at, id LIMIT 1").fetchone())
+
+    def may_start(self, conn, run, agent_id):
+        """A run waits while the product the Watcher runs on is at its usage limit: its turn would end at once."""
+        now = self.runs._clock()
+        limited = [name for name in account_state.PROVIDERS if account_state.limit(name, now)['reached']]
+        if not limited:
+            return True                     # the agent's client is not looked up for nothing: that can ask both CLIs
+        runtime = self.runs.runtime
+        profile = chat_store.active_profile(conn, agent_id, runtime.paths)
+        # The client the session opener would open it with (``ManagedRuntime.ensure_open``).
+        return profile is None or runtime.native_chat.opener.managed.client_for(profile) not in limited
 
     def mark_running(self, uow, run, agent_id, now):
         current = uow.repository(RUNS).get(run['id'])
@@ -282,7 +304,7 @@ class WatcherSource(RunSource):
         return kickoff(self.runs.opening(run))
 
     def key(self, run):
-        return f'watcher:{run["id"]}:{run["attempts"]}'
+        return f'watcher:{run["id"]}:{run["slot"]}:{run["attempts"]}'     # a newer slot counts its attempts from 0 again
 
     @staticmethod
     def _change(uow, run, values) -> bool:

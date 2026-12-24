@@ -96,7 +96,10 @@ async function cbrainDetail(store, id, signal) {
   return pending;
 }
 
-function contextBrainMount(host, {isCurrent = () => host.isConnected} = {}) {
+// ``ref`` is the record an address asks for (``node:<id>``): it is selected once the graph is drawn, and a graph that
+// does not hold it says so.
+function contextBrainMount(host, {isCurrent = () => host.isConnected, ref = ''} = {}) {
+  const wanted = ref.startsWith('node:') ? ref.slice('node:'.length) : '';
   const reads = new AbortController(), mountedAt = performance.now();
   const disposers = [];
   // Older saved prefs may also hold `mode` and `last`; only the keys below are read.
@@ -358,6 +361,7 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected} = {}) {
     if (selected && !data.nodes.some(node => node.id === selected)) selected = null;
     setHover(null);
     paintCard();
+    status.classList.remove('cbrain-note');
     status.hidden = data.nodes.length > 0; status.textContent = 'No records match these filters.';
     // A layout already settled this session is drawn as it was.
     if (!data.nodes.some(node => node.x === undefined)) {
@@ -401,6 +405,7 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected} = {}) {
     if (!node || !graph) return;
     if (id !== selected) { cardMore = false; openGroups = new Set(); }
     selected = id;
+    status.hidden = true;
     const reveal = !familyShown(node) || (prefs.unlinked && !linksOf(id).length);
     if (reveal) {
       prefs.hidden = prefs.hidden.filter(key => key !== node.family);
@@ -535,6 +540,9 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected} = {}) {
     root.dataset.reads = String(store.reads || 0);
     status.hidden = true;
     start();
+    if (!ref) return;
+    if (store.nodes.has(wanted)) select(wanted);
+    else { status.textContent = 'That record is not in the Context graph.'; status.classList.add('cbrain-note'); status.hidden = false; }
   };
   const refresh = () => {
     if (cbrainRefreshing) return cbrainRefreshing;
@@ -544,11 +552,13 @@ function contextBrainMount(host, {isCurrent = () => host.isConnected} = {}) {
       .finally(() => { cbrainRefreshing = null; });
     return cbrainRefreshing;
   };
-  if (cbrainCache) {
+  // A copy without the record asked for may be older than the record, so the graph is read again before saying so.
+  if (cbrainCache && (!wanted || cbrainCache.nodes.has(wanted))) {
     begin(cbrainCache);
     if (Date.now() - cbrainCache.at > CBRAIN_REFRESH_MS) refresh().catch(() => {});
   } else {
     (cbrainRefreshing || refresh())
+      .catch(error => { if (cbrainCache) return cbrainCache; throw error; })
       .then(loaded => {
         root.dataset.loadMs = String(Math.round(performance.now() - mountedAt));
         begin(loaded);

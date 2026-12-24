@@ -6,15 +6,12 @@ these rows; a scope relocation cannot orphan evidence. Legacy Tasks stay unchang
 from qorqut_operations.storage.specs import TableSpec
 
 # Shared by the prepared-write check and the SQLite backstop. A container may
-# reopen only while a named, authenticated reopen in its subtree is being applied.
-# Its own acceptance items are never rewritten to get past this guard.
+# reopen only once a named outcome in its subtree is open again: the outcome's own
+# trigger says who may do that and on what evidence.
 STALE_TASK_REOPEN = """WITH RECURSIVE descendants(id) AS (
     SELECT {task_id} UNION SELECT t.id FROM tasks t JOIN descendants d ON t.parent_id=d.id)
     SELECT count(*) FROM task_outcomes o JOIN descendants d ON o.task_id=d.id
-    LEFT JOIN task_outcome_evidence e ON e.id=o.evidence_id
-    HAVING count(*)>0 AND max(CASE WHEN o.state='open' AND e.label='owner_reopened'
-      AND e.outcome_id=o.id AND e.evidence_key=o.evidence_key AND e.outcome_revision=o.revision-1
-      THEN 1 ELSE 0 END)=0"""
+    HAVING count(*)>0 AND sum(o.state NOT IN ('satisfied','waived'))=0"""
 
 # Project archiving removes an entire subtree from active scope and its tasks
 # from boards. Check the complete current subtree, not a staged cascade list.
@@ -97,8 +94,9 @@ SCHEMA = (
     """CREATE TRIGGER task_outcomes_reopen BEFORE UPDATE OF state ON task_outcomes
     WHEN OLD.state IN ('satisfied','waived') AND NEW.state IS NOT OLD.state AND NOT EXISTS (
       SELECT 1 FROM task_outcome_evidence e WHERE e.id=NEW.evidence_id AND e.outcome_id=OLD.id
-        AND e.outcome_revision=OLD.revision AND e.evidence_key=OLD.evidence_key AND e.label='owner_reopened')
-    BEGIN SELECT RAISE(ABORT,'Settled outcomes require new authenticated owner direction to reopen'); END""",
+        AND e.outcome_revision=OLD.revision AND e.evidence_key=OLD.evidence_key AND (e.label='owner_reopened'
+          OR (e.label='unverified' AND EXISTS (SELECT 1 FROM task_outcome_evidence p WHERE p.id=OLD.evidence_id AND p.label='verified'))))
+    BEGIN SELECT RAISE(ABORT,'A settled outcome reopens on owner direction, or a verified one on the reason why it is wrong'); END""",
     f"""CREATE TRIGGER task_outcomes_archived_project_reopen BEFORE UPDATE OF state ON task_outcomes
     WHEN OLD.state IN ('satisfied','waived') AND NEW.state NOT IN ('satisfied','waived')
       AND EXISTS ({HIDDEN_OUTCOME_PROJECT.format(task_id='NEW.task_id')})
@@ -122,7 +120,7 @@ SCHEMA = (
     f"""CREATE TRIGGER tasks_settled_outcomes_reopen BEFORE UPDATE OF status ON tasks
     WHEN OLD.status IN ('done','cancelled') AND NEW.status NOT IN ('done','cancelled')
       AND EXISTS ({STALE_TASK_REOPEN.format(task_id='OLD.id')})
-    BEGIN SELECT RAISE(ABORT,'Reopen a named outcome with new owner direction, not a stale Task summary'); END""",
+    BEGIN SELECT RAISE(ABORT,'Reopen the named outcome, not only the status of its Task'); END""",
 )
 TABLES = {
     'task_outcomes': TableSpec(('id',)),

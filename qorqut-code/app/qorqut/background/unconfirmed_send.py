@@ -10,11 +10,12 @@ from __future__ import annotations
 from qorqut import retired_operations
 from qorqut.composition import public_ids
 from qorqut_operations.contracts import FieldChange, canonical_hash, plain
+from qorqut_operations.local_time import shown
 from qorqut_operations.storage.repositories import decode_row
 
 FIELD = "send_warning"
 # Error codes with which a send call itself says that nothing was sent. A later read-back lookup fails with the same codes,
-# so they prove a refusal only on a job's first attempt (see ``_refused``).
+# so they prove a refusal only on a job's first attempt (see ``sent_nothing``).
 REFUSALS = frozenset({
     "validation_error", "not_found", "forbidden", "operation_unavailable", "slack_reconnect_required", "slack_missing_scope",
     "fastmail_sender_identity_denied", "fastmail_account_mismatch", "google_sender_identity_denied", "google_account_mismatch",
@@ -41,8 +42,8 @@ def _content(job, account):
             "message": message}
 
 
-def _refused(job):
-    """Whether this job is proven to have sent nothing. Anything less certain is warned about."""
+def sent_nothing(job):
+    """Whether this job, which reached its send call, is proven to have sent nothing. Anything less certain is not confirmed."""
     error = job["error_json"] or {}
     if error.get("code") == "external_failed" or ((job["result_json"] or {}).get("external_receipt") or {}).get("state") == "failed":
         return True                      # the email engine's own receipt says the provider rejected it
@@ -65,7 +66,7 @@ def unconfirmed_send_fields(uow, program, job, *, account=lambda value: value):
         "SELECT * FROM jobs WHERE project_id IS NULL AND kind=? AND state<>'succeeded' "
         "AND json_extract(result_json,'$.dispatch_intent') IS NOT NULL ORDER BY created_at DESC, id DESC", (program,))
     for row in map(decode_row, rows.fetchall()):
-        if _refused(row) or canonical_hash(_content(row["arguments_json"], account)) != wanted:
+        if sent_nothing(row) or canonical_hash(_content(row["arguments_json"], account)) != wanted:
             continue
         signoff = uow.connection.execute("SELECT id FROM signoffs WHERE state='applied' "
                                          "AND json_extract(apply_result_json,'$.data.job_id')=?", (row["id"],)).fetchone()
@@ -74,7 +75,6 @@ def unconfirmed_send_fields(uow, program, job, *, account=lambda value: value):
         name = public_ids.names(uow, [("record", signoff["id"])]).get(signoff["id"], signoff["id"])
         state = ("not confirmed after checking" if row["state"] in ("failed", "cancelled")
                  else "not confirmed yet and still being checked")
-        approved = row["created_at"][:16].replace("T", " ")
         return (FieldChange(FIELD, None, f"An identical message may already have been sent: the result of Signoff {name}, "
-                            f"approved at {approved} UTC, was never confirmed, and when this was proposed it was {state}."),)
+                            f"approved at {shown(row['created_at'])}, was never confirmed, and when this was proposed it was {state}."),)
     return ()

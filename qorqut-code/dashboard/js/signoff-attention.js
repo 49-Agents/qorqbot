@@ -160,7 +160,7 @@ function sgAttentionPaint() {
       showMenu(pill, keyboard ? rect.left : event.clientX, keyboard ? rect.bottom : event.clientY);
     });
   }
-  const delivery = sgAttention.deliveries.find(d=>d.kind==='individual') || sgAttention.deliveries[0];
+  const delivery = sgAttention.deliveries.at(-1);   // the newest: an older one still open never hides it
   if (!delivery) { clearTimeout(host._timer); host.replaceChildren(); delete host.dataset.delivery; return; }
   // A card closes itself after the notes' 10 seconds and stays closed in this tab until a new delivery arrives;
   // the delivery itself stays open on the server.

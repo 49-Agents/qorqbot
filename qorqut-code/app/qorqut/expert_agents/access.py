@@ -32,9 +32,9 @@ GROUP_MODES = ("allow", "signoff")
 # The reads whose handlers answer only the configured Ordubashy in person: a session calls as the owner's principal, so these
 # would refuse on every call. They are left out of every catalog, and a class that adds one is told it does not have it.
 COORDINATOR_ONLY = frozenset({"journal_entries_list", "journal_entry_get", "request_user_input"})
-# Kept out of every expert session catalog because an expert calls as the owner: the rule inventory is reserved for the
-# owner, the coordinator and the Learning Applier, and a rule change for Ordubashy; never an expert session.
-SESSION_EXCLUDED = COORDINATOR_ONLY | frozenset({"skill_rules_list", "skill_rule_set"})
+# Kept out of every expert session catalog because an expert calls as the owner: the preferences are read by the owner, the
+# coordinator and the Learning Applier and changed by Ordubashy, never by an expert session.
+SESSION_EXCLUDED = COORDINATOR_ONLY | frozenset({"preferences_list", "preference_set"})
 # The published Context graph reads; everything else that is a read is operational.
 CONTEXT_OPERATIONS = frozenset({"personal_get", "relationships_list", "relationships_get", "relationship_roles_list"})
 CONTEXT_PREFIX = "context_"
@@ -125,13 +125,15 @@ def is_extension_tool(registry, extensions, name) -> bool:
 
 
 class GroupSkills(dict):
-    """The groups' skills by skill name, in ``rules`` the hash of the owner rule inserted into each that has one, and in
-    ``signal`` what this answer was read from, shaped as ``group_signal`` answers it."""
+    """The groups' skills by skill name, in ``rules`` the hash of the preferences inserted into each that has some, in
+    ``signal`` what this answer was read from, shaped as ``group_signal`` answers it, and in ``preferences`` the text of the
+    general preferences when ``service.build`` read them with it."""
 
     def __init__(self, skills=(), rules=(), signal=None):
         super().__init__(skills)
         self.rules = dict(rules)
         self.signal = signal
+        self.preferences = None
 
 
 def group_signal(class_def, application, resolver):

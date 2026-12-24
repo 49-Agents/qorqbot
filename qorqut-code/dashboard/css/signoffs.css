@@ -236,8 +236,8 @@
   .sg-content-row, .sg-change { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 
-/* Keep compact message cards focused on the recipient and proposed text. */
-.sg-inline .sg-row:not(.sg-open) .sg-message-rationale { display: none; }
+.sg-facts { font-size: 12px; }
+.sg-fact-time { color: var(--fg-3); }
 .sg-email .sg-text { max-height: none; overflow: visible; }
 
 /* The message itself is the edit target; retain its quiet left edge. */

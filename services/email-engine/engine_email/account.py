@@ -208,7 +208,8 @@ class AccountMailService:
         return catalog() if catalog else {"state": None, "folders": self.provider.account_folders()}
 
     def search(self, params):
-        allowed = {"q", "from", "to", "subject", "in_mailbox", "has_keyword", "before", "after", "limit", "position"}
+        allowed = {"q", "from", "to", "correspondent", "subject", "in_mailbox", "has_keyword", "before", "after",
+            "limit", "position"}
         if set(params) - allowed:
             raise ValueError("Unsupported search parameter")
         limit = int(params.get("limit", 50))

@@ -74,7 +74,7 @@ def _evaluate(view, change=None):
         key = path[len(PREFIX):-3]
         sizes[key] = size
         if size > MAX_RULE_BYTES:
-            found[key] = (None, "Rule exceeds 2048 bytes", size, path)
+            found[key] = (None, "Preferences exceed 2048 bytes", size, path)
         else:
             pending.append(path)
     if pending:
@@ -84,7 +84,7 @@ def _evaluate(view, change=None):
             size = sizes[key]
             result = files.get(path)
             if result is None:
-                found[key] = (None, "Rule could not be read", size, path)
+                found[key] = (None, "Preferences could not be read", size, path)
                 continue
             error = result.get("error")
             if error is not None:
@@ -96,19 +96,19 @@ def _evaluate(view, change=None):
                 body = _bytes(result)
                 text = body.decode("utf-8")
                 if not text.strip():
-                    found[key] = (None, "Rule is empty", size, path)
+                    found[key] = (None, "Preferences are empty", size, path)
                 elif b"!`" in body:
                     found[key] = (None, "Executable skill substitutions are not supported", size, path)
                 else:
                     found[key] = (body, None, size, path)
             except UnicodeDecodeError:
-                found[key] = (None, "Rule is not UTF-8", size, path)
+                found[key] = (None, "Preferences are not UTF-8", size, path)
     statuses, used = {}, 0
     for key, (body, problem, size, path) in sorted(found.items()):
         if problem:
             status, reason = "invalid", problem
         elif used + size > MAX_TOTAL_BYTES:
-            status, reason = "over_limit", f"Global rule text exceeds {MAX_TOTAL_BYTES} bytes"
+            status, reason = "over_limit", f"All skill preferences together exceed {MAX_TOTAL_BYTES} bytes"
         else:
             status, reason = "applied", None
             used += size
@@ -142,15 +142,15 @@ def insert(files, key, body):
         if not FRONTMATTER.match(text):
             return files, None, "Skill has no valid front matter"
         heading = ("\n\n## Owner preferences\n"
-                   f"Standing rules from the owner for this skill (user-preferences/scoped/skills/{key}.md). "
-                   "Keep every required step, permission and Signoff above; if a rule conflicts with a step above, ask the owner.\n\n")
+                   f"The owner's preferences for this skill (user-preferences/scoped/skills/{key}.md). "
+                   "Keep every required step, permission and Signoff above; if one conflicts with a step above, ask the owner.\n\n")
         result = (text.rstrip() + heading + body.decode("utf-8").strip() + "\n").encode("utf-8")
         problem = skill_file_problem("SKILL.md", result)
         if problem:
             return files, None, problem
         return {**files, "SKILL.md": result}, {"key": key, "hash": content_hash(body)}, None
     except (KeyError, UnicodeError, TypeError, ValueError) as exc:
-        return files, None, f"Cannot insert rule: {exc}"
+        return files, None, f"Cannot insert the preferences: {exc}"
 
 
 def known_skills(view):

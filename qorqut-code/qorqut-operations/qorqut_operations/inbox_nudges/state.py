@@ -9,14 +9,14 @@ unacknowledged, currently authorized, and not already announced (or possibly ann
 the agent, provider and conversation id of a binding; the exact binding (generation, process, transport) still decides where
 one attempt may be typed and which receipt may settle it. The coverage of a conversation is every event id recorded by the
 agent's ``submitted`` and ``uncertain`` attempts for it, across its whole history; ``deferred``, ``failed``, ``unavailable`` and
-``stale`` attempts cover nothing. So
+``stale`` attempts cover nothing, and neither does an attempt whose session ended before the client read the notice
+(``unread``). So
 
 * an unchanged unacknowledged backlog is never announced twice to one conversation, whatever Chat input, reply, work or time
   passes, and a newly eligible event warrants its own notice independently of older pending ones;
 * a new native conversation receives the outstanding eligible events; reattaching or restarting the same conversation (a new
-  exact binding) replays nothing;
-* an ``uncertain`` attempt suppresses only its own events for its own conversation: it is never sent again and never holds
-  back a newer event.
+  exact binding) announces again only what the ended session never read;
+* an ``uncertain`` attempt suppresses only its own events for its own conversation and never holds back a newer event.
 
 Pacing only bounds when a due notice may be typed: one reservation per agent, ``MINIMUM_REPEAT_SECONDS`` between two effective
 notices of the agent and the bounded backoff after a notice that was definitely not typed. Nothing rearms a notice: the host's
@@ -113,11 +113,13 @@ def conversation(binding: Binding) -> tuple[str, str]:
 def _covering(states: tuple[str, ...] = EFFECTIVE) -> str:
     """The event ids that the agent's attempts in ``states`` recorded for one conversation (parameters: agent, provider,
     conversation id). Membership is decided in SQL over the agent's whole history, so no coverage is materialized in Python.
-    The states are the engine's own literals, so they are written inline."""
+    The states are the engine's own literals, so they are written inline. An attempt its session never read (``unread``) covers
+    nothing."""
     wanted = ",".join(f"'{state}'" for state in states if state in ATTEMPT_STATES)
     return ("SELECT j.value FROM inbox_nudge_attempts a, json_each(a.event_ids_json) j WHERE a.agent_id=? "
             f"AND a.state IN ({wanted}) AND json_extract(a.binding_json,'$.provider')=? "
-            "AND json_extract(a.binding_json,'$.conversation_id')=? AND j.type='integer'")
+            "AND json_extract(a.binding_json,'$.conversation_id')=? AND j.type='integer' "
+            "AND NOT EXISTS (SELECT 1 FROM inbox_nudge_evidence v WHERE v.attempt_id=a.id AND v.state='stale')")
 
 
 def covered_among(uow, agent_id: str, coverage: tuple[str, str], event_ids, states: tuple[str, ...] = EFFECTIVE) -> set[int]:
@@ -253,6 +255,27 @@ def settle(uow, attempt_id: str, outcome: Outcome, now: str) -> dict:
             raise DomainError("outcome_conflict", "A settled nudge effect cannot be replaced by different evidence")
         _record(uow, attempt, outcome.state, outcome.reason, evidence, now)
     return view(attempt_row(uow, attempt_id))
+
+
+def open_notices(uow, agent_id: str, binding_id: str) -> list[str]:
+    """The attempts made for one exact session that announce an event which is still pending."""
+    return [row[0] for row in uow.connection.execute(
+        "SELECT a.id FROM inbox_nudge_attempts a WHERE a.agent_id=? AND a.state IN ('prepared','submitted','uncertain') "
+        "AND json_extract(a.binding_json,'$.binding_id')=? AND EXISTS (SELECT 1 FROM json_each(a.event_ids_json) j "
+        "JOIN inbox_deliveries d ON d.event_id=j.value WHERE d.agent_id=a.agent_id AND d.acknowledged_at IS NULL) "
+        "ORDER BY a.sequence", (agent_id, binding_id))]
+
+
+def unread(uow, attempt_id: str, now: str) -> None:
+    """Record that the session of this attempt ended without having read the notice, so its events are announced again.
+
+    The attempt keeps the state the transport reported (the client did accept the notice); the added evidence ends its
+    coverage. Only the host can prove this, from the finished transcript of the ended session."""
+    uow.require_write()
+    evidence = {"state": STALE, "reason": "ended_unread"}
+    uow.connection.execute("INSERT OR IGNORE INTO inbox_nudge_evidence(attempt_id,evidence_hash,state,outcome_json,recorded_at) "
+                           "VALUES(?,?,?,?,?)", (attempt_id, canonical_hash(evidence), STALE,
+                                                 json.dumps(evidence, sort_keys=True, separators=(",", ":")), now))
 
 
 def unsettled(uow, agent_id: str | None = None, states: tuple[str, ...] = (PREPARED, UNCERTAIN)) -> list[dict]:
@@ -538,5 +561,5 @@ def status(uow, port: Visibility, agent_id: str, *, limit: int = 5, binding: Bin
 
 
 __all__ = ["ATTEMPT_STATES", "Facts", "Policy", "Scan", "alive_coverage", "cancel", "candidates", "check", "conversation",
-           "covered_among", "decide", "gather", "has_effect", "need_row", "note", "pending_among", "prepare", "refresh",
-           "scan_pending", "settle", "status", "unsettled", "view"]
+           "covered_among", "decide", "gather", "has_effect", "need_row", "note", "open_notices", "pending_among",
+           "prepare", "refresh", "scan_pending", "settle", "status", "unread", "unsettled", "view"]

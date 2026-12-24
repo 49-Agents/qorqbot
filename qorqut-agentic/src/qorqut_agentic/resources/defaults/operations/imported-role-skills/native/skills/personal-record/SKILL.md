@@ -123,8 +123,7 @@ Asking the owner:
 
 Outside this tool:
 
-- The owner's relationships to other records are edited with `context_edit` and a
+- Filing connects the owner with the people a source shows they know. Only
+  Ordubashy edits the owner's relationships directly, with `context_edit` and a
   `qorqut-graph-edit-v1` plan. Read `operations_describe` for the schema.
-- Personal facts are Context data. Instructions for how agents should behave go
-  through the existing preferences workflow; saving a fact does not create a
-  standing instruction.
+- Personal facts are Context data. Relay the owner's words about how agents should behave to Ordubashy; Ordubashy proposes preferences with `preference_set` for the owner to approve on a Signoff. Saving a fact does not create a preference.

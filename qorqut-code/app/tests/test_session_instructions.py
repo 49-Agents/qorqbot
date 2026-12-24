@@ -30,7 +30,7 @@ class SessionPackageTest(unittest.TestCase):
         self.assertEqual(policy.get("browser_turn"), "allow")
         self.assertFalse(any(name.startswith(("signoffs_", "todo_", "reminders_", "schedules_message_", "attention_"))
                              or name == "tasks_complete" for name in policy))
-        self.assertEqual((session["id"], session["version"]), ("session", "1.0.3"))
+        self.assertEqual((session["id"], session["version"]), ("session", "1.0.6"))
         self.assertNotIn("reminders", {skill["id"] for skill in session["skills"]})
         for skill in session["skills"]:
             self.assertTrue((ROOT / skill["path"]).is_file(), skill["path"])
@@ -44,8 +44,9 @@ class SessionPackageTest(unittest.TestCase):
 
     def test_ordubashy_package_contains_the_management_skill(self):
         ordubashy = role("ordubashy")
-        self.assertEqual(ordubashy["version"], "1.133.0")
-        self.assertEqual(ordubashy["default_tool_policy"]["skill_rule_set"], "signoff")
+        self.assertEqual(ordubashy["version"], "1.136.0")
+        self.assertEqual(role("learning-applier")["version"], "1.47.0")
+        self.assertEqual(ordubashy["default_tool_policy"]["preference_set"], "signoff")
         self.assertIn("session-management", {skill["id"] for skill in ordubashy["skills"]})
         text = SKILL.read_text(encoding="utf-8")
         metadata = yaml.safe_load(text.split("---", 2)[1])
@@ -98,6 +99,11 @@ class SessionPackageTest(unittest.TestCase):
                             "sessions_send", "sessions_wait", "sessions_stop",
                             "When a session starts work on a Task, use the Task's `status_line` to say what work has started."):
             self.assertIn(instruction, core)
+
+    def test_the_core_working_rules_are_instructions_and_context_starts_with_the_identity(self):
+        from qorqut_agentic.behavior.composition import INSTRUCTION_SECTIONS, SECTION_ORDER
+        self.assertIn("Working Rules", INSTRUCTION_SECTIONS)
+        self.assertEqual([title for title in SECTION_ORDER if title not in INSTRUCTION_SECTIONS][0], "Identity And Assignment")
 
 
 if __name__ == "__main__":

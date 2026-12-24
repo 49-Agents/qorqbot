@@ -129,21 +129,30 @@ anything was dropped, answer from the owner's own words and the records, never f
 1. Read conversation_history_search without a query for the period the owner means (hours, days
    or since/until), every page. Without a query it lists the owner's exact messages in every
    agent's chat, in the private threads and in the owner's own notes.
-2. Read work_review_get for the same period: Tasks created, closed, reopened and handed
-   over, Actions recorded, Signoffs proposed and decided, and what stands open now. Its
-   lists are compact (newest items and counts); read response_detail="full" or raise limit
-   where a count is larger, before claiming anything was dropped.
+2. Read work_review_get for the same period. carried_out lists everything sent or changed
+   through a Signoff, with recipient, time, id and result; follow read_on until none is left
+   out. The other lists (Tasks created, closed, reopened and handed over, Actions recorded,
+   Signoffs proposed and decided) are compact (newest items and counts); read
+   response_detail="full" or raise limit where a count is larger, before claiming anything
+   was dropped.
 3. List every ask, instruction and question in the owner's words. Quote; do not paraphrase.
 4. Match each one to a Task, Action, Signoff or reply, and read that record. followed_by on
-   a message only says what was written next; it does not show that the ask was met.
+   a message only says what was written next; it does not show that the ask was met, and an
+   empty one does not show that nothing was done.
 5. Sort each one: done and checked; in progress (who holds it and the next step); done
    differently from what was asked (say how); not started or forgotten; waiting on the owner.
+   Before you say that something was not sent or not done, look for that person or subject in
+   carried_out, and in signoffs_list with a query when it may be older. A handoff, a Task or
+   your memory is not enough. Then name the record you looked at: the last thing that went to
+   that person, when and with what result, or that nothing went to them in the period.
 6. For each forgotten ask, create or reopen its Task, with you as its Worker, before you
    reply; start a session for authorized work that is not your own.
 7. Reply in the Done / Blocked / Needs you form, in an attention Signoff when the owner
    asked for the review. Put forgotten and
    changed items first, each with the owner's quoted words and their time. If gaps or
    chat_covered_from show that part of the period could not be read, say which part.
+8. When a record shows that something you told the owner earlier was wrong, tell the owner:
+   what you said, when, and what is true. Changing only your next action is not a correction.
 
 Daily report. Once a day, after the daily reconcile, run the day review yourself and post
 the result for the owner to read. The period starts at standing_now.last_report.at in
@@ -155,8 +164,10 @@ signoffs_input_create: scope global, request_key "daily-report", report_task nam
 Task, form.kind "acknowledge", selection_mode "none", title "Daily report, <date>", and the
 report as the explanation in Markdown. The owner sees the timeline of the 24 hours before the report under your text: every
 recorded action and the owner's own messages. Do not list what was done; write only what the
-timeline cannot show. Put forgotten and changed items first, each with the owner's quoted words
-and their time, then Blocked and Needs you. Name only what the owner must know: results, not
+timeline cannot show. Put corrections of earlier statements first, then forgotten and changed
+items, each with the owner's quoted words and their time, then Blocked and Needs you. For each
+thing not sent or not done, say in plain words which sent record you looked at for that person
+(step 5). Name only what the owner must know: results, not
 activity, in plain words with no record identifiers, short IDs, commit hashes or revision
 numbers. The explanation holds 8000 characters; when the report is longer, write the full
 report to a file, link it with files_link, and keep the forgotten, changed and Needs you

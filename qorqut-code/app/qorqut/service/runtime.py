@@ -97,6 +97,8 @@ class Runtime:
     extension_restarts: object = None  # restarts the sessions whose extensions in effect changed
     extension_setups: object = None  # runs the set-up of the installed extensions (``qorqut.extension_setup``)
     paid_lookups: object = None  # the door a contract extension's code buys paid outside lookups through
+    contact_times: object = None  # the door it asks through when there was last contact with an address
+    record_fields: object = None  # the door a contract extension's code sets measured values of its records through
     # By extension id, the ``GatedService`` of each service of a loaded contract extension, in place of its own.
     extension_gates: object = None
     agentic_inbox_bridge: object = None
@@ -872,6 +874,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # provider call in this unit); made before the reminder pass so one already due fires in the same pass.
         if runtime.calendar_alerts is not None:
             isolated(uow, "Calendar alerts", lambda: calendar_alerts(uow))
+        # A usage limit that was reached or is over: one reminder each to the owner.
+        isolated(uow, "Usage limit notices", lambda: usage_limits(uow))
         isolated(uow, "Reminder reconcile", lambda: runtime.reminders.reconcile(uow))
         isolated(uow, "Due extraction reconcile", lambda: reconcile_due(runtime, uow))
         isolated(uow, "Private Signoff delivery reconcile", lambda: private_signoff_deliveries(uow))
@@ -892,6 +896,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
 
     action_digests = paced(60.0, composed.action_digests.run)
     calendar_alerts = paced(20.0, lambda uow: runtime.calendar_alerts.apply(uow))
+    usage_limits = paced(5.0, lambda uow: runtime.native_chat.usage_limits.apply(uow))
     settle_proposals = paced(60.0, lambda uow: runtime.experience.settle(uow))
     retire_checks = once(lambda uow: runtime.experience.retire_checks(uow))
     runtime.inbox_nudges = NudgeBackend.build(runtime, inbox, reconcile=reconcile_inbox)
@@ -1038,6 +1043,14 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # The paid-lookup door exists before any code part is installed, so a provider's install can offer it.
         from qorqut.extension_lookups import PaidLookups
         runtime.paid_lookups = PaidLookups(extension_registry)
+        # The contact-times door likewise; Qorqbot's own calendars are one of its sources.
+        from functools import partial
+        from qorqut.calendar import contacts as calendar_contacts
+        from qorqut.extension_contacts import CALENDAR, ContactTimes
+        runtime.contact_times = ContactTimes(extension_registry).provide(
+            CALENDAR, partial(calendar_contacts.read, runtime.calendar))
+        from qorqut.extension_record_fields import RecordFields
+        runtime.record_fields = RecordFields(runtime)
         from qorqut.extension_registry import NEEDS_FAILED, NOT_LOADED, failed_dependents, install_code
         install_code(runtime, extension_registry, registry)
         # A tool that was renamed answers to its old name where an old name is stored (a Signoff plan, a queued job, a call

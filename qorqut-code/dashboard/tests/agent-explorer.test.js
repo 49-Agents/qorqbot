@@ -12,11 +12,10 @@ const available = !!chromium && fs.existsSync(executable);
 const root = path.join(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 
-test('the Explorer is Ordubashy’s tab, with or without Testing mode, and sits just before Files', () => {
+test('the Explorer is Ordubashy’s tab, and sits just before Files', () => {
   const context = vm.createContext({window: {}, T_VIEW_LABEL: {}, T_VIEW_ICON: {}, setInterval() {}});
   vm.runInContext(read('js/testing-mode.js'), context);
   vm.runInContext(read('js/agentpane.js'), context);
-  assert.ok(context.agentPaneViews('global', 'ordubashy').includes('explorer'));
   context.testingModeSetState(true);
   const views = context.agentPaneViews('global', 'ordubashy');
   assert.equal(views.indexOf('explorer'), views.indexOf('files') - 1);

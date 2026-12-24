@@ -41,12 +41,12 @@ PROJECTS_BODY = "- Alpha (id-1).\n- Beta (id-2). Subproject of Alpha."
 CONTEXT_HOME_BODY = "The owner's record summary."
 RESPONSE_STYLE_BODY = ("Leave out what the owner already knows. Ordubashy's full answer to the owner's question goes in an\n"
                        "attention Signoff; the chat line stays short.")
-USER_PREFERENCES_BODY = ("Use short lists.\n\n## House rules\nThese still belong to User Preferences.\n\n"
-                         "## And this one\nAnd so does this.")
+NESTED_BODY = ("The owner's record summary.\n\n## Part one\nThis still belongs to Context Home.\n\n"
+               "## And this one\nAnd so does this.")
 BUNDLE = "\n\n".join([
     "## Identity And Assignment\n[source=profile:agent; revision=1; hash=0000]\nYou are Ordubashy.",
     "## Response Style\n[source=core:response-style; revision=1; hash=0000]\n" + RESPONSE_STYLE_BODY,
-    "## User Preferences\n[source=user-preferences/preferences; revision=1; hash=0000]\n" + USER_PREFERENCES_BODY,
+    "## User Preferences\n[source=user-preferences/preferences; revision=1; hash=0000]\nUse short lists.",
     "## Role Brief\n[source=role:ordubashy@1.0.0; revision=1; hash=0000]\nThe coordinator's own brief.",
     "## Projects\n[source=projects:agent; revision=1; hash=0000]\n" + PROJECTS_BODY,
     "## Context Home\n[source=context:published; revision=1; hash=0000]\n" + CONTEXT_HOME_BODY,
@@ -117,7 +117,8 @@ class CoordinatorSections(unittest.TestCase):
         self.assertNotIn("The coordinator's own brief.", "\n".join(body for _, body in found))
 
     def test_nested_headings_stay_inside_the_section_that_holds_them(self):
-        self.assertEqual(dict(self.sections()[0])["User Preferences"], USER_PREFERENCES_BODY)
+        rendered = composed("Context Home", NESTED_BODY) + "\n\n" + composed("Work Orientation", "Queues.")
+        self.assertEqual(self.sections(rendered=rendered)[0], [("Context Home", NESTED_BODY)])
 
     def test_the_response_style_loses_the_sentence_about_ordubashys_own_chat_line(self):
         body = dict(self.sections()[0])["Response Style"]
@@ -166,7 +167,7 @@ class StartupText(unittest.TestCase):
         self.assertTrue(text.startswith(HEADER + "\n\n## Projects\n" + PROJECTS_BODY))
 
     def test_the_last_line_names_the_sections_that_could_not_be_produced(self):
-        text = self.text(copied=[("Projects", PROJECTS_BODY), ("User Preferences", "Use short lists.")],
+        text = self.text(copied=[("Projects", PROJECTS_BODY)],
                          live=[("Waiting on you", "One signoff waits.")])
         self.assertEqual(text.splitlines()[-1],
                          "Not available at open: Context Home, Response Style, Decisions that hold now. "
@@ -181,7 +182,7 @@ class StartupText(unittest.TestCase):
 
     def test_the_block_drops_whole_sections_from_its_end_until_it_fits(self):
         copied = [("Projects", "p" * 14500), ("Context Home", "c" * 14500), ("Response Style", "r" * 14500),
-                  ("User Preferences", "u" * 14500)]
+                  ("Other", "o" * 14500)]
         live = [("Waiting on you", "w" * 600), ("Decisions that hold now", "d" * 1400)]
         text = self.text(copied=copied, live=live)
         self.assertLessEqual(len(text), startup.MAX_CHARACTERS)

@@ -216,7 +216,7 @@ class WhatsAppFileOperations:
             exposure=frozenset({"mcp"}), resolve_namespace=lambda ctx, args: "global", global_capability="read_global_context",
             signoff_category="internal_change", description=DESCRIPTION, complete_references=complete_document_source,
             prepare=self.prepare, apply=self.apply, validate_targets=self.validate_targets, editable_fields=("caption",),
-            revise=self.revise))
+            revise=self.revise, sends=True))
         return self
 
     # -- preparation: copies and freezes the file, sends nothing ------------------------------------------------------
@@ -237,7 +237,8 @@ class WhatsAppFileOperations:
         if not chat["known"]:
             raise DomainError("not_found", CHAT_UNKNOWN)
         frozen = self._freeze(ctx, args, kind, expected, caption, uow)
-        return self._build(ctx, args, frozen, settings, chat["name"], uow)
+        return self._build(ctx, args, frozen, settings, chat["name"], uow,
+                           facts=self.operations.recipient_facts(args["chat_id"]))
 
     def _freeze(self, ctx, args, kind, expected_sha256, caption, uow):
         """Copy the authorized source once into the outbox under its digest and describe what was sealed."""
@@ -294,7 +295,7 @@ class WhatsAppFileOperations:
             raise _unavailable(NO_FILE)
         return self._build(ctx, args, frozen, self.operations.settings(), preview["chat_name"], uow)
 
-    def _build(self, ctx, args, frozen, settings, chat_name, uow):
+    def _build(self, ctx, args, frozen, settings, chat_name, uow, facts=()):
         builder = PlanBuilder(ctx, OPERATION, plain(args), TITLE, namespace="global", affected_scope={"kind": "global"})
         label = PreviewResource(PREVIEW_TYPE, "personal", "Personal WhatsApp")
         builder.resources.append(label)
@@ -312,6 +313,8 @@ class WhatsAppFileOperations:
             FieldChange("file_sha256", None, frozen["sha256"]),
             FieldChange("caption", None, frozen["caption"]),
             FieldChange("thumbnail", None, frozen["thumbnail"]))))
+        for fact in facts:
+            builder.fact(*fact)
         builder.effects.append(
             f"After approval, sends exactly this file (SHA-256 {frozen['sha256'][:12]}) to exactly this chat from the "
             "owner's personal WhatsApp. Delivery and reading are not confirmed.")

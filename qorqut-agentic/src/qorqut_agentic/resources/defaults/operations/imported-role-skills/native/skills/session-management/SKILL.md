@@ -99,16 +99,24 @@ later runs do not need a new card for each run.
 ## Follow and direct
 
 Use `sessions_list` to see sessions and their states, and `sessions_get` for a
-session's brief, record and last reply. Use `sessions_wait` for the next update;
+session's brief, record and last reply. The state is the one at that moment:
+`running` also covers its background work and turns it did not start for you;
+`question`, `blocked` and `done` are its own reports; `turn_ended` is a turn that
+ended without a report, so read what it said and decide. `failed`, `cut` (stopped
+in the middle of its work, for example by a restart) and `cannot_continue` give
+the `reason`. `last_activity_at` is the last sign of work. Use `sessions_wait`
+for the next update;
 you may name a `session_id` and wait up to 45 seconds. A `pending` result means
 no unread update arrived in that wait, not that the session is done. The update
 and its inbox event are two views of the same update; reading one settles the
 other.
 
 Use `sessions_send` to answer a question or give a session more direction. It
-can reopen an ended or crashed session in the same conversation. Use
-`sessions_stop` to end a session when it should stop; its folder and transcript
-stay. You may use `sessions_model_set` to change a running session's model or
+can reopen a cut, ended or crashed session in the same conversation. Nothing
+that was cut goes on by itself: check what the session had already done or sent,
+then tell it what is left. A session that cannot continue refuses the message
+and says what to do instead. Use `sessions_stop` to end a session when it should
+stop; its folder and transcript stay. You may use `sessions_model_set` to change a running session's model or
 effort. Check the current schema before a call.
 
 Use `sessions_types_list` to see saved types. `sessions_type_save` saves a setup

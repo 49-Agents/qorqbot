@@ -29,6 +29,7 @@ from qorqut_operations.contracts import (
     new_id,
     plain,
 )
+from qorqut_operations.local_time import shown as shown_time
 from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
@@ -293,9 +294,9 @@ def _when_in_words(when: dict) -> str:
     tz = when["timezone"]
     limit = f", up to {when['max_occurrences']} runs" if when.get("max_occurrences") else ""
     if kind == "once":
-        return f"once at {when['at']} ({tz})"
+        return f"once at {shown_time(when['at'])} ({tz})"
     if kind == "interval":
-        anchor = f", starting {when['at']}" if when.get("at") else ""
+        anchor = f", starting {shown_time(when['at'])}" if when.get("at") else ""
         return f"every {when['every']} {when['unit']} ({tz}{anchor}{limit})"
     return f"cron '{when['cron']}' ({tz}{limit})"
 
@@ -334,6 +335,8 @@ def _preview_effects(*, name: str, action: dict, composed: dict, description: st
         f"When: {_when_in_words(when)}; next in {owner_zone}: {slots_text}",
         "Each run starts a new session with no further approval; a run is skipped while the previous session of this schedule has not ended.",
     ]
+    if composed["missing_tools"]:
+        effects.append("The workflow uses tools its sessions are not given: " + "; ".join(composed["missing_tools"]))
     if before is not None:
         effects.append(f"Change: {_schedule_summary(before['name'], before['action_ref_json'], before['when_json'])} -> "
                        f"{_schedule_summary(name, action, when)}")
@@ -915,11 +918,7 @@ class ScheduleOperations:
         manager = self._manager(uow)
         selection = sessions.manager_selection(uow.connection, manager) if check_workflow else False
         # ``compose`` validates the profile's ``agent_id`` as a UUID when a resolver is present; this preview id is never saved.
-        composed = sessions.compose(uow.connection, manager, action, new_id(), workflow_selection=selection)
-        if composed["dropped"]:
-            raise DomainError("validation_error", "A schedule can only give toolkits you hold and whose extension takes sessions; "
-                                                  "not granted: " + ", ".join(composed["dropped"]))
-        return composed
+        return sessions.compose(uow.connection, manager, action, new_id(), workflow_selection=selection)
 
     def session_set_prepare(self, ctx, args, options, uow):
         ctx, _ = access.requester(self.app, ctx, uow)

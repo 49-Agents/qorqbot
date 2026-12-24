@@ -65,13 +65,48 @@ def edits_profile(snapshot, plan):
     return affected
 
 
-def validate_change(snapshot, kind, object_id, before, after, *, controlled_edit):
-    if not touches(snapshot.personal_context_node, kind, object_id, before, after):
+def _is_person(node):
+    return "person" in node["attributes"].get("basic_entity_type", [])
+
+
+def _with_a_person(owner, edge, nodes):
+    """Whether ``edge`` joins the owner and another person, in either direction. No edge is no objection, and an end
+    that is neither published nor staged yet is judged at publication."""
+    if edge is None:
+        return True
+    ends = [edge["from_id"], edge["to_id"]]
+    if owner not in ends:
+        return False
+    ends.remove(owner)
+    other = nodes.get(ends[0])
+    return ends[0] != owner and (other is None or _is_person(other))
+
+
+def validate_change(snapshot, kind, object_id, before, after, nodes, *, controlled_edit):
+    """Ordinary filing maintains the owner's relationships with people; the rest of their profile is Ordubashy's.
+
+    ``before`` is the published record, ``after`` the changed one, and ``nodes`` holds the nodes as they will be:
+    the staged ones over the published ones at draft time, the final draft at publication.
+    """
+    owner = snapshot.personal_context_node
+    if not touches(owner, kind, object_id, before, after):
+        # Changing what the other end is would move the relationship across the line without touching it.
+        if (not controlled_edit and kind == "node" and before and after and _is_person(before) != _is_person(after)
+                and any({edge["from_id"], edge["to_id"]} == {owner, object_id} for edge in snapshot.edges.values())):
+            raise ContextError("The owner is connected to this record, so only Ordubashy changes whether it is a "
+                               "person: keep that as it is and put the correction in the handoff note")
         return
     if kind == "node":
         if after is None:
             raise ContextError("The canonical personal context node cannot be removed")
-        if "person" not in after["attributes"].get("basic_entity_type", []):
+        if not _is_person(after):
             raise ContextError("The canonical personal context node must remain a person")
-    if not controlled_edit:
-        raise ContextError("Personal context is maintained by Ordubashy through context_edit")
+    if controlled_edit:
+        return
+    if kind == "node":
+        raise ContextError("Only Ordubashy changes the owner's own record, through context_edit: put what the source "
+                           "says about the owner in the handoff note")
+    if not (_with_a_person(owner, before, snapshot.nodes) and _with_a_person(owner, after, nodes)):
+        raise ContextError("Of the owner's relationships, filing changes only those with another person (a node whose "
+                           "basic_entity_type includes person), before and after the change: put any other one in the "
+                           "handoff note for Ordubashy")

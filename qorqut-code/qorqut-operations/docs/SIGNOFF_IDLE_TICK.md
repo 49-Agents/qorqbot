@@ -25,27 +25,29 @@ The preflight is conservative: a false positive only enters the authoritative pa
 not happen. It therefore consults only stored facts that the authoritative path also consults, and none of the filters that can only narrow
 it (visibility, management routing, an owner's scopes):
 
-* **Urgent or blocking alerts.** Any `signoff_attention` row with `notify=1` joined to a signoff that is `pending` and not
+* **Alerts.** Any `signoff_attention` row with `notify=1` joined to a signoff that is `pending` and not
   superseded, that is not snoozed (`snoozed_until` empty or not after now) and whose `next_notify_at` is set and not after now.
   Timestamps are compared with the module's own `instant()` parser, never as strings, with the same truthiness tests as the tick.
 * **The daily summary.** From 08:00 `America/New_York` (the Eastern clock, so the daylight-saving days keep their instants), any
   owner of the exact selection the tick uses (`ACTIVE_OWNERS_SQL`, shared by both) without a `signoff_notification_schedule`
-  row for today's Eastern date, or with an older one. This does not look for ordinary notifications: the tick also records the
+  row for today's Eastern date, or with an older one. This does not look for waiting cards: the tick also records the
   schedule entry when there are none, so an owner without today's entry is work.
 * **Anything unreadable.** A timestamp the parser rejects counts as possible work, so the authoritative path sees the same data.
 
-Ordinary (non-urgent) alerts cannot make a tick due by themselves; they are delivered by the summary, which the schedule test covers.
+An ordinary (non-urgent) alert is due once, when its notification is switched on or its snooze ends; delivering it clears
+`next_notify_at`. An urgent or blocking one is due again an hour after each delivery. The summary lists the ordinary cards that
+wait with their notification on, and every card that has waited longer than a day.
 
 ## Persistent false positives: a due alert that no owner can receive
 
 The preflight deliberately does not run visibility, management routing or the owners' scopes (above). A notify-enabled, pending,
-unsnoozed urgent or blocking Signoff whose `next_notify_at` is due therefore makes the preflight answer yes even when the
+unsnoozed Signoff whose `next_notify_at` is due therefore makes the preflight answer yes even when the
 authoritative tick later filters it out for every owner. An example is a management-routed question. The host's managed-input
 predicate (`qorqut.management.service.MANAGED_INPUT_SQL`: a pending `input_request` question with `management_allowed` response
 policy and a `management_routing` row that sends attention to management) is applied by the tick through
 `ports.management.managed_input_sql`, so no owner's tick sees it, and no owner can receive it while that routing stands.
 
-Only rows the tick actually delivers enter its `due` set, and only those get the hourly `next_notify_at` advance. A filtered-out
+Only rows the tick actually delivers get their `next_notify_at` advanced or cleared. A filtered-out
 row is never delivered and never advanced, so its `next_notify_at` stays in the past. Every later tick, about every 15 seconds,
 repeats the preflight, answers yes and enters the authoritative write transaction without delivering anything for that row. This
 continues until relevant state changes: the Signoff stops being pending or is superseded, its notification settings or snooze

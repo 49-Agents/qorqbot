@@ -1,7 +1,8 @@
 'use strict';
 // The record-list tab an installed extension declares (docs/EXTENSION-CONTRACT.md section 6): the dashboard's built-in
 // ``record_lists`` renderer draws the Focus row's launchers, the selected list's records by project (Stories as parent
-// rows, their children nested), the "Show closed" toggle and the "Open file" button of a record that names a file.
+// rows, their children nested), the "Show closed" toggle, the "Open file" button of a record that names a file and the
+// "Open in Context" button of a field that names a Context object.
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -9,6 +10,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const dashboard = path.join(__dirname, '..');
 const read = file => fs.readFileSync(path.join(dashboard, file), 'utf8');
+// The record type code of tasks.js, which cannot load whole outside the dashboard.
+const tasksSource = read('js/tasks.js');
+const typeSource = tasksSource.slice(tasksSource.indexOf('// Record types extensions add on top'),
+  tasksSource.indexOf("// A Customer's free-text state label."));
 
 const TYPE = {key: 'ext_content', display_name: 'Content', supported_roles: ['ordubashy'], renderer: 'record_lists',
   presentation_actions: [], lists: [
@@ -62,7 +67,7 @@ const record = (id, overrides = {}) => ({id, revision: 1, title: id, status: 'op
   record_type: 'content_piece', parent_id: null, fields: {}, ...overrides});
 
 function harness(response = {groups: []}) {
-  const calls = [], opened = [], files = [], queues = [], paints = [];
+  const calls = [], opened = [], files = [], queues = [], paints = [], routes = [];
   let answer = response;
   const context = vm.createContext({
     window: {}, console, Promise, Map, Set, JSON, Object, Array, Number, String, Boolean, RegExp, Error, Date,
@@ -83,10 +88,14 @@ function harness(response = {groups: []}) {
       return Promise.resolve(typeof answer === 'function' ? answer(url, args) : answer); },
     taskOpenReference: reference => { opened.push(reference); return Promise.resolve(true); },
     agentFilePreviewOpen: reference => { files.push(reference); return Promise.resolve(true); },
+    routeTo: hash => routes.push(hash),
     agpadActive: () => true,
   });
   vm.runInContext(read('js/agentpane.js'), context);
   vm.runInContext(read('js/record-panel.js'), context);
+  vm.runInContext(read('js/context-published.js'), context);
+  vm.runInContext(read('js/global-context-base.js'), context);
+  vm.runInContext(typeSource, context);
   // The Focus row's queue component; the tab mounts it with a filter, so the spy records what it was given.
   context.attentionQueue = {
     mountSignoffs: (host, name, opener, filter) => {
@@ -105,7 +114,7 @@ function harness(response = {groups: []}) {
   const pane = {agentId: 'a', view: TYPE.key, el: new Element('aside'), workspaceRole: 'ordubashy',
     workspaceScope: 'global', views: [TYPE.key], open: true, isCurrent: () => true};
   pane.el.body = new Element('div');
-  return {context, registered, labels, pane, calls, opened, files, queues, paints,
+  return {context, registered, labels, pane, calls, opened, files, queues, paints, routes,
     respond: next => { answer = next; },
     mount: () => registered[0].definition.mount(pane), tick: () => registered[0].definition.tick(pane),
     requests: () => calls.filter(item => item.url), shell: () => pane.el.body.children[0]};
@@ -234,6 +243,36 @@ test('a record whose file field is a non-empty string gets an Open file button t
   button.onclick({stopPropagation() {}});
   assert.deepEqual(plain(harnessed.files), [{href: '/projects/alpha/notes.md', title: 'notes.md'}]);
   assert.deepEqual(harnessed.opened, [], 'a file button does not open the record itself');
+});
+
+test('a field that names a Context object is a button to that object, not grey text', async () => {
+  const fields = {person: 'node:ab12c', last_contact: '2026-12-20', odd: 'see node:ab12c', edge: 'edge:ab12c', long: 'node:ab12c4'};
+  const harnessed = harness({groups: [{project_id: 'p1', name: 'Alpha', records: [
+    record('c1', {title: 'A connection', task_type: 'customer', record_type: 'connection', fields}),
+  ]}]});
+  harnessed.mount();
+  await flush();
+  const rows = () => harnessed.shell().querySelectorAll('.record-child-row');
+  // Only the exact reference is one; while the type is not known the ids stand in for the labels.
+  assert.equal(rows()[0].querySelector('.record-lists-fields').textContent,
+    'last_contact: 2026-12-20 · odd: see node:ab12c · edge: edge:ab12c · long: node:ab12c4');
+  assert.equal(rows()[0].querySelectorAll('.record-lists-context').length, 1);
+  const button = rows()[0].querySelector('.record-lists-context');
+  assert.equal(button.textContent, 'Open in Context');
+  let stopped = false;
+  button.onclick({stopPropagation() { stopped = true; }});
+  assert.ok(stopped);
+  assert.deepEqual(harnessed.routes, ['#/global/context/object/node%3Aab12c']);
+  assert.deepEqual(harnessed.opened, [], 'the button does not open the record itself');
+  // The record type arrives: the next paint of the unchanged list shows its own field labels.
+  harnessed.context.uiReads = {read: (key, loader) => loader()};
+  harnessed.context.workCall = async () => ({record_types: [{id: 'connection', based_on: 'customer', label: 'Connection',
+    fields: [{id: 'person', label: 'Person', type: 'string'}, {id: 'last_contact', label: 'Last contact', type: 'date'}]}]});
+  harnessed.mount();
+  await flush();
+  assert.equal(rows()[0].querySelector('.record-lists-fields').textContent,
+    'Last contact: 2026-12-20 · odd: see node:ab12c · edge: edge:ab12c · long: node:ab12c4');
+  assert.equal(rows()[0].querySelector('.record-lists-context').getAttribute('aria-label'), 'Open in Context: Person');
 });
 
 test('an empty list is one muted line', async () => {

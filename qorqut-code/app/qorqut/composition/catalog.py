@@ -146,6 +146,8 @@ BUILTIN_CATALOG = (
       ("calendar_event_create", "calendar_event_update", "calendar_event_delete", "calendar_event_respond")),
     CatalogEntry("calendar_event_invite", True, "compound", frozenset({"mcp"})),
     CatalogEntry("expert_message_send", True, "records", frozenset({"mcp"})),
+    CatalogEntry("preference_set", True, "records", frozenset({"mcp"})),
+    # Retired: preference_set under its old name, kept so Signoffs made with it stay readable.
     CatalogEntry("skill_rule_set", True, "records", frozenset({"mcp"})),
     *(CatalogEntry(name, True, "records", frozenset({"worker"})) for name in _WORKERS),
 )

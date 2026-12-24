@@ -64,8 +64,17 @@ class InboxResolveTests(unittest.TestCase):
                                {'idempotency_key': key or new_id()})
 
     def resolve(self, items=None, **args):
-        receipt = self.ok(self.call(items, **args))
+        """The receipt. With a refused item the answer is an error that names it, and ``why`` is its message."""
+        result = self.call(items, **args)
+        receipt = plain(result.data)
+        self.assertIsNotNone(receipt, result.error)
         FullReceipt.model_validate(receipt)
+        refused = [entry['clause'] for entry in receipt['missing'] + receipt['conflicts']]
+        self.assertEqual((result.status, (result.error or {}).get('code')),
+                         ('error', 'items_refused') if refused else ('ok', None), result.error)
+        self.why = (result.error or {}).get('message', '')
+        for clause in refused:
+            self.assertIn(clause + ' (', self.why)
         return receipt
 
     def work(self, kind='track', text='Get the screenshots', **extra):
@@ -156,6 +165,7 @@ class InboxResolveTests(unittest.TestCase):
         receipt = self.resolve(items, complete=True)
         self.assertEqual((receipt['event_state'], len(receipt['saved']), receipt['remaining']), ('partial', 9, ['c1']))
         self.assertEqual(receipt['missing'], [{'clause': 'c1', 'kind': 'track', 'fields': ['next_check_at']}])
+        self.assertIn('c1 (track): next_check_at must be a time still to come.', self.why)
         self.assertIsNone(self.delivery())
         again = {**self.work(text='Track 0'), 'clause': 'c1'}
         self.assertEqual(self.resolve([again])['event_state'], 'handled')
@@ -306,6 +316,22 @@ class InboxResolveTests(unittest.TestCase):
         receipt = self.resolve([{'kind': 'dependency', 'clause': 'c2', 'ref': {'type': 'signoff', 'id': other['id']}}], ctx=peer)
         self.assertEqual((receipt['event_state'], [saved['kind'] for saved in receipt['saved']]),
                          ('handled', ['answer', 'dependency']))
+
+    def test_a_refused_call_answers_the_same_again_and_keeps_what_it_saved(self):
+        self.intake()
+        items = [{'kind': 'information', 'text': 'A fact'},
+                 {'kind': 'result', 'text': 'Send the lease', 'evidence': {'kind': 'action', 'id': 'made-up'}}]
+        first, again = (self.call(items, key='same', complete=True) for _ in range(2))
+        self.assertEqual((first.status, first.data['event_state'], len(first.data['saved'])), ('error', 'partial', 1))
+        self.assertEqual((again.status, plain(again.error), plain(again.data)), ('error', plain(first.error), plain(first.data)))
+        self.assertEqual((len(self.state()['dispositions']), self.delivery()), (1, None))
+
+    def test_a_to_read_card_answers_and_is_kept_as_the_place_of_the_answer(self):
+        self.intake()
+        report = self.posted(self.worker, key='report')
+        receipt = self.resolve([{'kind': 'answer', 'text': 'Is it online', 'reply_id': report['id']}], complete=True)
+        self.assertEqual(receipt['event_state'], 'handled')
+        self.assertEqual(self.state()['dispositions'][0]['ref'], {'type': 'signoff', 'id': report['id']})
 
     def test_three_refusals_need_attention_until_a_valid_write(self):
         self.intake()

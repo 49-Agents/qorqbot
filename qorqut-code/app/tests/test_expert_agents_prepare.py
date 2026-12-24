@@ -13,7 +13,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from qorqut.bootstrap.owner_rules import preferences_hash
 from qorqut.expert_agents import prepare
+from qorqut.expert_agents.access import GroupSkills
 
 SESSION = "abc234"
 ENDPOINT = "http://127.0.0.1:1096"
@@ -36,9 +38,26 @@ class Prepared(unittest.TestCase):
         self.work = self.base / "operations/expert-agents/work/business-planner" / SESSION
         self.work.mkdir(parents=True, mode=0o700)
 
-    def prepare(self, class_object=None, *, credential="token-1", missing=(), startup=""):
+    def prepare(self, class_object=None, *, credential="token-1", missing=(), startup="", extension_skills=None):
         return prepare.prepare(self.work, class_object or class_def(), endpoint=ENDPOINT, session_id=SESSION,
-                               instance_root=self.base, credential=credential, missing=missing, startup=startup)
+                               instance_root=self.base, credential=credential, missing=missing, startup=startup,
+                               extension_skills=extension_skills)
+
+    def test_the_general_preferences_are_one_section_that_a_failed_read_keeps(self):
+        given = GroupSkills()
+        given.preferences = "Use short lists.\n"
+        self.prepare(startup="# Startup context\n\nEvidence.", extension_skills=given)
+        section = "\n# Preferences\n[source=user-preferences/preferences; hash=%s]\nUse short lists.\n" % (
+            preferences_hash(given.preferences))
+        first = (self.work / "AGENTS.md").read_text()
+        self.assertEqual(first.count("Use short lists."), 1)
+        self.assertLess(first.index(section), first.index("# Startup context"))
+        for unread in (prepare.UNREAD, GroupSkills()):    # the skills, or only the preferences, could not be read
+            self.prepare(extension_skills=unread)
+            self.assertIn(section, (self.work / "AGENTS.md").read_text())
+            self.assertEqual((self.work / prepare.PREFERENCES_FILE).read_text(), given.preferences)
+            snapshot = json.loads((self.work / prepare.RULES_SNAPSHOT).read_text())
+            self.assertEqual(snapshot["preferences"], preferences_hash(given.preferences))
 
     def test_every_client_file_is_written(self):
         written = self.prepare()
@@ -108,8 +127,8 @@ class Prepared(unittest.TestCase):
         self.assertIn("Your work folder is %s." % self.work, agents)
         self.assertNotIn("missing tools note", agents)
         self.assertNotIn("This class names tools", agents)
-        self.assertEqual(agents, "# Who you are\n\nYour work folder is %s.\n\n%s\n\n%s\n" %
-                         (self.work, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
+        self.assertEqual(agents, "# Who you are\n\nYour work folder is %s.\n\n%s\n\n%s\n\n%s\n" %
+                         (self.work, prepare.WORKING_RULES, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
         self.prepare(missing=("tools_later", "another_tool"))
         agents = (self.work / "AGENTS.md").read_text()
         self.assertNotIn("missing tools note", agents)
@@ -125,9 +144,9 @@ class Prepared(unittest.TestCase):
     def test_a_startup_context_follows_the_instructions_one_blank_line_below(self):
         self.prepare(startup="# Startup context (as of 2026-12-11T09:30:00Z)\n\n## Projects\nAlpha.")
         self.assertEqual((self.work / "AGENTS.md").read_text(),
-                         "# Who you are\n\nYour work folder is %s.\n\n%s\n\n%s\n\n"
+                         "# Who you are\n\nYour work folder is %s.\n\n%s\n\n%s\n\n%s\n\n"
                          "# Startup context (as of 2026-12-11T09:30:00Z)\n\n## Projects\nAlpha.\n" %
-                         (self.work, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
+                         (self.work, prepare.WORKING_RULES, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
 
     def test_a_dropped_placeholder_leaves_no_gap_and_other_braces_stay(self):
         text = ("# See\n\nA first paragraph.\n\n"
@@ -135,7 +154,7 @@ class Prepared(unittest.TestCase):
                 "# Work folder\n\nUse {work folder} and keep {some other brace} as it is.\n")
         filled = prepare.fill_instructions(text, "/w")
         self.assertEqual(filled, "# See\n\nA first paragraph.\n\n# Work folder\n\nUse /w and keep {some other brace} as it is.\n\n"
-                         + prepare.FILE_LINKS + "\n\n" + prepare.EXPERT_MESSAGING + "\n")
+                         + prepare.WORKING_RULES + "\n\n" + prepare.FILE_LINKS + "\n\n" + prepare.EXPERT_MESSAGING + "\n")
         self.assertNotIn("\n\n\n", filled)
 
     def test_a_changed_class_changes_the_instructions(self):
@@ -144,12 +163,13 @@ class Prepared(unittest.TestCase):
         self.prepare(class_def(instructions="A different class text for {work folder}.\n"))
         self.assertNotEqual(first, (self.work / "AGENTS.md").read_text())
         self.assertEqual((self.work / "AGENTS.md").read_text(),
-                         "A different class text for %s.\n\n%s\n\n%s\n" %
-                         (self.work, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
+                         "A different class text for %s.\n\n%s\n\n%s\n\n%s\n" %
+                         (self.work, prepare.WORKING_RULES, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING))
 
     def test_every_class_is_told_how_to_link_a_file_for_the_owner(self):
         self.assertIn("[short name](</absolute/path/to/the/file>)", prepare.FILE_LINKS)
-        self.assertEqual(prepare.fill_instructions("", "/w"), prepare.FILE_LINKS + "\n\n" + prepare.EXPERT_MESSAGING + "\n")
+        self.assertEqual(prepare.fill_instructions("", "/w"),
+                         "\n\n".join((prepare.WORKING_RULES, prepare.FILE_LINKS, prepare.EXPERT_MESSAGING)) + "\n")
 
     def test_every_class_is_told_when_it_may_message_ordubashy(self):
         for instructions in ("", "Legal instructions", "Design instructions"):

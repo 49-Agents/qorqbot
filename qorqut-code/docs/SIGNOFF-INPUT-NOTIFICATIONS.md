@@ -124,7 +124,10 @@ Active ecosystem Ordubashy may additionally reprioritize other agents' accessibl
 pending signoffs. This is attention-only authority; cancellation, answers,
 approvals and execution controls do not expand. Owner snoozes are preserved.
 The settings are `notify`, `urgent`, `blocking`, `reason`, and optional timezone-
-aware `deadline`. Urgent/blocking requires a reason. Deadline is explanatory
+aware `deadline`. Switching `notify` on sends one message within a minute; urgent and
+blocking ones repeat hourly. The result's `notification` says what is sent and when.
+A card that waits longer than a day is in the daily summary, also with `notify` off.
+Urgent/blocking requires a reason. Deadline is explanatory
 metadata; it does not silently escalate priority. Omitting attention on a
 repeat input creation preserves the existing settings.
 
@@ -205,8 +208,9 @@ as context, tasks, or Stories.
 Urgent OR blocking notified items deliver immediately and hourly until resolved.
 A pending blocking Signoff is framed in red in the dashboard: its chip in the
 Signoff queue and its row in every Signoffs list.
-There are no quiet hours. Ordinary notified items collect into one summary at
-08:00 `America/New_York` each day, including previously reported pending items.
+There are no quiet hours. Any other item is delivered once when its notification is
+switched on. One summary at 08:00 `America/New_York` each day lists the items that still
+wait: those with their notification on, and every one that has waited longer than a day.
 The zone handles daylight saving changes. Empty summaries are skipped. On restart,
 missed intervals coalesce into a current delivery rather than replaying a backlog.
 
@@ -214,7 +218,7 @@ The existing Signoff service worker checks notification scheduling every 15
 seconds, in short serialized database transactions. Assembly/imports do not start
 workers or create deliveries. Each delivery has a stable unique key. A new
 reminder replaces an older undismissed delivery for the same item/owner; a new
-summary replaces its previous summary. Delivery reads recheck ownership,
+summary replaces its previous summary and the older deliveries of the items it lists. Delivery reads recheck ownership,
 notification settings, pending status and snooze. Answered, cancelled, superseded,
 and inaccessible items disappear from pending deliveries without deleting history.
 
@@ -228,19 +232,18 @@ currently deliverable items. The same owner/scope checks apply to every read.
 that delivery, idempotently. `POST /api/me/attention/signoffs/<id>/snooze` takes an
 absolute timezone-aware `until` in the next 30 days. Retrying the same future
 value is safe. Snooze defers delivery, not resolution or red indicators. The UI
-provides a four-hour snooze shortcut; ordinary snoozes resume with a future daily
-summary. Normal hourly repetition is automatic and requires no snooze action.
+provides a four-hour snooze shortcut; an item is delivered again when its snooze
+ends. Normal hourly repetition is automatic and requires no snooze action.
 
 The dashboard polls attention every 15 seconds and on window focus. Bell toasts
 appear bottom-right across workspaces, never navigate automatically, and provide
 explicit navigation, dismiss and snooze controls. Ordinary summaries contain
-clickable project rows. One toast is displayed at a time, prioritizing urgent/
-blocking individual deliveries. Project badges and the pane's urgent section
+clickable project rows. One toast is displayed at a time, the newest delivery. Project badges and the pane's urgent section
 include pending urgent/blocking items even when snoozed or notification is off.
 The configured [Telegram bridge](TELEGRAM-OWNER-BRIDGE.md) can also deliver Signoff
 notifications, and only while Telegram is set up: its posts come from the bridge, which runs only while Telegram is ready and
-switched on for an agent, so an installation that has not set it up gets no post and no notice, exactly as one that never had
-Telegram. Owner reminders and agent response-inbox delivery are separate.
+switched on for an agent: a card for each item with its notification on, and one message for the daily summary. So an
+installation that has not set it up gets no post and no notice, exactly as one that never had Telegram. Owner reminders and agent response-inbox delivery are separate.
 
 ## Installation and verification
 
