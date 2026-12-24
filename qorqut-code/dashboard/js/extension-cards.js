@@ -1,7 +1,12 @@
 // The Connections card of an extension that follows the contract: drawn from its entry in /root/connectors (`kind`
 // `contract`, shaped by qorqut.extension_connections), with no copy written for it here. It shows the name, summary,
 // status with its note, the set-up step and an on/off switch per agent. Set-up kinds `none` and `key` are set up here;
-// `sign-in` and `pairing` show their status and say that the step is not available yet. Every action is one POST to
+// `sign-in` and `pairing` show their status and the first paragraph of their set-up guide (`setup.guide_intro`), or say that the
+// step is not available yet. A `pairing` extension whose manifest lists `setup.fields` takes them on the card first, in
+// the same form a key's values are typed in, and shows its code once they are saved. A `sign-in` extension that has no key form (its sign-in is made by Ordubashy, not here) offers
+// Disconnect when it is ready or needs attention and Cancel while it is being set up. A `key` extension whose manifest
+// has `setup.sign_in` offers two ways in: "Sign in" (the owner's browser goes to the service and comes back to the dashboard
+// with `?code=`, which the tab that started it hands over) and "Paste a key". Every action is one POST to
 // /root/connections/<id>, answered with the entry as it is then. A typed value is posted once and never shown again.
 // A downloadable extension also has the owner's own Install, Update and Remove from its `offers`; his click is the
 // approval. Remove opens the same two choices as the card for Ordubashy's ask. While its change waits for the restart
@@ -26,7 +31,9 @@ const extensionCards = (() => {
   const path = id => `/root/connections/${encodeURIComponent(id)}`;
   const request = {
     start: () => ({action: 'start'}), cancel: () => ({action: 'cancel'}), disconnect: () => ({action: 'disconnect'}),
+    refresh: () => ({action: 'refresh'}),
     accept: values => ({action: 'accept', values}),
+    signIn: () => ({action: 'sign_in'}), signInFinish: code => ({action: 'sign_in_finish', values: {code}}),
     switch: (agentId, on) => ({action: 'switch', agent_id: agentId, on}),
     install: version => ({action: 'install', version}), update: version => ({action: 'update', version}),
     remove: () => ({action: 'remove', delete_data: false}), 'remove-delete': () => ({action: 'remove', delete_data: true}),
@@ -44,17 +51,29 @@ const extensionCards = (() => {
       <button type="button" data-ext-action="remove-delete" data-cx-id="${esc(item.id)}">Remove and delete its data</button>
       <button type="button" class="quiet" data-ext-remove-cancel>Close</button></div></div>`;
   }
-  // The set-up step: 'key' opens the fields form, 'cancel' ends a set-up Ordubashy started, 'disconnect' forgets the key.
+  // The set-up step: 'sign-in' (with `setup.sign_in`) leaves for the service, 'key' opens the fields form, 'cancel' ends a
+  // set-up that was started, 'disconnect' forgets the key. A `sign-in` extension without a key form only ends what is there.
   function steps(item) {
+    if (kind(item) === 'pairing') return pairingSteps(item);
+    if (usable(item) && kind(item) === 'sign-in' && item.setup.sign_in !== true) {
+      if (['ready', 'needs_attention'].includes(item.status)) return [{kind: 'disconnect', label: 'Disconnect', quiet: true}];
+      return item.status === 'setting_up' ? [{kind: 'cancel', label: 'Cancel', quiet: true}] : [];
+    }
     if (!usable(item) || kind(item) !== 'key') return [];
     if (item.status === 'ready') return [{kind: 'disconnect', label: 'Disconnect', quiet: true}];
-    const open = {kind: 'key', label: item.status === 'needs_attention' ? 'Try again' : 'Set up'};
-    return item.status === 'setting_up' ? [open, {kind: 'cancel', label: 'Cancel', quiet: true}] : [open];
+    const open = item.setup.sign_in === true
+      ? [{kind: 'sign-in', label: 'Sign in'}, {kind: 'key', label: 'Paste a key', quiet: true}]
+      : [{kind: 'key', label: item.status === 'needs_attention' ? 'Try again' : 'Set up'}];
+    return item.status === 'setting_up' ? [...open, {kind: 'cancel', label: 'Cancel', quiet: true}] : open;
   }
-  // {text, tone}: the status note, or for sign-in and pairing the sentence that the step is not here yet.
+  // {text, tone}: the status note, or for sign-in and pairing the first paragraph of the set-up guide, or for sign-in the
+  // sentence that the step is not here yet. A pairing card never shows that sentence: with no note and no guide it shows nothing.
   function note(item) {
     if (item.note) return {text: item.note, tone: ['needs_attention', 'setting_up'].includes(item.status) ? 'warn' : 'info'};
-    if (usable(item) && ['sign-in', 'pairing'].includes(kind(item)) && item.status !== 'ready') return {text: NOT_YET, tone: 'info'};
+    if (usable(item) && ['sign-in', 'pairing'].includes(kind(item)) && item.status !== 'ready') {
+      if (item.setup.guide_intro) return {text: item.setup.guide_intro, tone: 'info'};
+      if (kind(item) === 'sign-in') return {text: NOT_YET, tone: 'info'};
+    }
     return null;
   }
   // One switch per agent the extension may be on for, none while set-up cannot work (they would do nothing). `waiting`
@@ -67,8 +86,12 @@ const extensionCards = (() => {
   // The note is text: escaped first, then a word in backticks is shown as inline code, as elsewhere in the dashboard.
   const noteHtml = (text, esc) => esc(text).replace(/`([^`]+)`/g, '<code>$1</code>');
 
+  // A pairing extension whose manifest lists `setup.fields` takes those values on the card before a code can be shown
+  // (Telegram's bot token): the same form and the same request as a key's, while the card is not set up.
+  const fieldsAtStart = item => Array.isArray(item.setup?.fields) && item.setup.fields.length > 0;
   function form(item, esc) {
-    if (kind(item) !== 'key' || !usable(item) || item.status === 'ready') return '';
+    const wanted = kind(item) === 'key' || (kind(item) === 'pairing' && item.status === 'not_set_up' && fieldsAtStart(item));
+    if (!wanted || !usable(item) || item.status === 'ready') return '';
     const fields = (item.setup.fields || []).map(field => `<label><span>${esc(field.label)}</span>
         <input type="${field.secret ? 'password' : 'text'}" name="${esc(field.id)}" autocomplete="off" spellcheck="false" required></label>`).join('');
     return `<form class="cx-key" data-ext-form="${esc(item.id)}" hidden>${fields}
@@ -82,13 +105,56 @@ const extensionCards = (() => {
         <input type="checkbox" data-ext-switch data-cx-id="${esc(item.id)}" data-agent-id="${esc(row.agentId)}"${row.on ? ' checked' : ''}>
         <span>${esc(row.name)}</span>${row.waiting ? '<span class="cx-ext-wait">On once it is ready</span>' : ''}</label>`).join('')}</div>`;
   }
+  // Pairing: the owner scans a code shown on the card. Qorqbot answers the code as a PNG (`GET /root/connections/<id>/image`,
+  // none when there is no code right now) and the card reads the status again with the action `refresh` while it is
+  // `setting_up`, so it turns `ready`, or back to `not_set_up` with its note, by itself.
+  const PAIRING_EVERY = 5000;
+  const WAITING_FOR_CODE = 'Waiting for the code…';
+  // Link a phone, Cancel while a code is shown, Try again after it failed, Disconnect once linked. A pairing extension
+  // that lists its values gives them first ("Set up" opens the same form a key uses); Link a phone still starts the
+  // pairing for one whose values were given another way.
+  function pairingSteps(item) {
+    if (!usable(item)) return [];
+    if (item.status === 'ready') return [{kind: 'disconnect', label: 'Disconnect', quiet: true}];
+    if (item.status === 'setting_up') return [{kind: 'cancel', label: 'Cancel', quiet: true}];
+    if (item.status === 'not_set_up') {
+      return fieldsAtStart(item)
+        ? [{kind: 'key', label: 'Set up'}, {kind: 'start', label: 'Link a phone', quiet: true}]
+        : [{kind: 'start', label: 'Link a phone'}];
+    }
+    return item.status === 'needs_attention' ? [{kind: 'start', label: 'Try again'}] : [];
+  }
+  // The word the card shows beside its status once the pairing is done; the status chip stays "Ready".
+  const linked = item => kind(item) === 'pairing' && item.status === 'ready' ? 'Linked' : null;
+  // Whether the card reads its code and status again now: a usable pairing card that is setting up.
+  const pairingPolls = item => usable(item) && kind(item) === 'pairing' && item.status === 'setting_up';
+  // The code while setting up (`image` is an object URL of the PNG, none while there is no code) or the word "Linked".
+  // A pairing that links instead of showing a code (Telegram does) has the address in `setup.link`, in the answer to
+  // `refresh` only: the owner opens it on the device that has the service and presses Start there. Only an http(s)
+  // address is ever put in the link, and the address itself is shown as its label, never as text.
+  const LINK_TITLE = 'Open in Telegram';
+  const LINK_SAID = 'Open this link on the device that has Telegram and press Start.';
+  const linkAddress = item => typeof item.setup?.link === 'string' && /^https?:\/\/[^/\s]/i.test(item.setup.link) ? item.setup.link : '';
+  function pairing(item, esc, image) {
+    if (kind(item) !== 'pairing') return '';
+    const word = linked(item);
+    if (word) return `<p class="cx-note" data-tone="info" data-ext-linked>${esc(word)}</p>`;
+    if (!pairingPolls(item)) return '';
+    const address = linkAddress(item);
+    const target = address ? `<p class="cx-note" data-tone="info" data-ext-pair-said>${esc(LINK_SAID)}</p>
+      <a class="cx-pair-link" data-ext-pair-link="${esc(item.id)}" href="${esc(address)}" target="_blank" rel="noopener noreferrer">${esc(LINK_TITLE)}</a>` : '';
+    const code = typeof image === 'string' && image.startsWith('blob:')
+      ? `<img class="cx-pair-code" data-ext-pair-image="${esc(item.id)}" src="${esc(image)}" alt="Code to scan with your phone" width="192" height="192">`
+      : address ? '' : `<p class="cx-note" data-tone="info" data-ext-pair-wait>${esc(WAITING_FOR_CODE)}</p>`;
+    return `<div class="cx-pair" data-ext-pair="${esc(item.id)}">${code}${target}</div>`;
+  }
   // The card; `rows` draws it as a Settings row, otherwise as a grid card. `esc` is the dashboard's escaping function.
-  function render(item, {rows = false, esc}) {
+  function render(item, {rows = false, esc, image = null}) {
     const shown = status(item), told = note(item);
     const buttons = [...steps(item), ...downloads(item)].map(step => `<button type="button" class="${step.quiet ? 'quiet' : ''}" data-ext-action="${esc(step.kind)}" data-cx-id="${esc(item.id)}"${step.version ? ` data-ext-version="${esc(step.version)}"` : ''}>${esc(step.label)}</button>`).join('');
     const title = `<h3>${esc(item.name)}</h3><span class="cx-status" data-tone="${shown.tone}">${esc(shown.label)}</span>`;
     const result = item.result ? `<p class="cx-note" data-tone="${item.failed ? 'warn' : 'info'}" data-ext-result>${noteHtml(item.result, esc)}</p>` : '';
-    const body = `${told ? `<p class="cx-note" data-tone="${told.tone}">${noteHtml(told.text, esc)}</p>` : ''}${result}${form(item, esc)}${removal(item, esc)}${agentRows(item, esc)}`;
+    const body = `${told ? `<p class="cx-note" data-tone="${told.tone}">${noteHtml(told.text, esc)}</p>` : ''}${result}${pairing(item, esc, image)}${form(item, esc)}${removal(item, esc)}${agentRows(item, esc)}`;
     const search = [item.name, item.summary, shown.label].join(' ').toLowerCase();
     if (rows) return `<div class="cx-row" data-cx-card="${esc(item.id)}" data-cx-contract data-tone="${shown.tone}" data-search="${esc(search)}">
       <span class="cx-icon">${icon}</span>
@@ -98,6 +164,44 @@ const extensionCards = (() => {
       <div class="cx-card-head"><span class="cx-icon">${icon}</span><div class="cx-card-title">${title}</div>${buttons}</div>
       <p class="cx-does">${esc(item.summary)}</p>${body}</article>`;
   }
-  return {STATUS, NOT_YET, REMOVE_AFTER, UNREACHED, status, steps, downloads, note, noteHtml, switches, path, request, render};
+  // Signing in. The server keeps the secret half of the sign-in and answers the address to open (`open_url`); this page keeps
+  // only the id of the extension, in this tab's session storage, so only the tab that started a sign-in finishes it.
+  const SIGN_IN = 'qorqut-sign-in';
+  const SIGN_IN_UNAVAILABLE = 'Signing in could not be started. Paste a key instead.';
+  const SIGN_IN_FAILED = 'Signing in did not finish. Try again.';
+  const flag = {
+    get: () => { try { return sessionStorage.getItem(SIGN_IN); } catch (_) { return null; } },
+    set: id => { try { id ? sessionStorage.setItem(SIGN_IN, id) : sessionStorage.removeItem(SIGN_IN); } catch (_) { /* Private mode. */ } },
+  };
+  let finished = null;
+  // Opens the service in this tab; it sends the browser back to this dashboard when the owner approves.
+  async function startSignIn(id) {
+    const answer = coreData(await post(path(id), request.signIn()));
+    const target = typeof answer?.open_url === 'string' ? answer.open_url : '';
+    if (!/^https?:\/\/[^/]/i.test(target)) throw new Error(SIGN_IN_UNAVAILABLE);
+    flag.set(id);
+    window.location.assign(target);
+  }
+  // On every load: back from the service the address carries `?code=`. The address is cleaned before anything is sent, then
+  // the code is handed over once. The result is kept for the Connections panel, which shows it on the card of the extension
+  // (`takeSignInResult`), and announced with the event `extension-sign-in-finished`.
+  async function finishSignInFromAddress() {
+    const id = flag.get();
+    if (!id) return null;
+    const address = new URL(window.location.href), code = address.searchParams.get('code');
+    if (!code) return null;
+    flag.set(null);
+    address.searchParams.delete('code'); address.searchParams.delete('state');
+    window.history.replaceState(window.history.state, '', address.pathname + address.search + address.hash);
+    try { finished = {id, entry: coreData(await post(path(id), request.signInFinish(code)))}; }
+    catch (failure) { finished = {id, failure: failure?.message || SIGN_IN_FAILED}; }
+    document.dispatchEvent(new CustomEvent('extension-sign-in-finished', {detail: finished}));
+    return finished;
+  }
+  // The result of the last sign-in that finished on this page, once; null when there is none.
+  function takeSignInResult() { const result = finished; finished = null; return result; }
+  return {STATUS, NOT_YET, REMOVE_AFTER, UNREACHED, PAIRING_EVERY, WAITING_FOR_CODE, status, steps, downloads, note, noteHtml,
+    switches, path, request, linked, pairingPolls, render, startSignIn, finishSignInFromAddress, takeSignInResult};
 })();
 if (typeof module !== 'undefined') module.exports = extensionCards;
+if (typeof window !== 'undefined' && typeof post === 'function') void extensionCards.finishSignInFromAddress();

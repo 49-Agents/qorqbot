@@ -40,6 +40,14 @@ CLAUDE, CODEX = "claude", "codex"
 # Claude Code's own memory (notes it keeps for itself under its configuration folder) is off in everything Qorqbot starts.
 CLAUDE_MEMORY_OFF = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 CLAUDE_MEMORY_SETTING = {"autoMemoryEnabled": False}
+# The connectors of the owner's Claude account (Gmail, Calendar and whatever else is connected on claude.ai) are off in
+# everything Qorqbot starts: an agent works through Qorqbot's own tools and extensions, and the account's connectors only
+# add their tool names to every agent's list. Checked in Claude Code 2.1.329 with ``claude mcp list``: with the variable,
+# and separately with the setting, no claude.ai connector is listed where nine lines were before. The variable is set on the
+# process Qorqbot starts; the setting in the prepared launch settings (``bootstrap/preparation.py``) says the same for a
+# client started from the agent's terminal. The owner's own Claude Code keeps its connectors.
+CLAUDE_CONNECTORS_OFF = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+CLAUDE_CONNECTORS_SETTING = {"disableClaudeAiConnectors": True}
 # Thinking summaries: the models Qorqbot runs return each thinking block empty unless the client asks the API for a summary. The
 # Trace reads the text from the session file, so a managed Claude Code session is started with ``--thinking-display summarized``.
 # It is an installation setting, on by default: ``QORQUT_SHOW_THINKING_SUMMARIES`` in the service's environment (``true`` or
@@ -68,6 +76,10 @@ def thinking_arguments(client, environ=None) -> list:
 
 # Codex's own memory (``memories_1.sqlite`` under its folder), the same way, as command-line configuration.
 CODEX_MEMORY_OFF = ("-c", "features.memories=false")
+# The apps (connectors) of the owner's ChatGPT account, the same way and for the same reason as Claude's account connectors
+# above. Checked in Codex 0.167.0 (``codex -c features.apps=false features list``): ``apps`` reads false where it is true
+# without the override.
+CODEX_APPS_OFF = ("-c", "features.apps=false")
 # Codex stops reading the instruction file (``AGENTS.md``) at 32 KiB by default and says nothing of the rest; Qorqbot writes that
 # file itself, so the whole of it is read. Checked in Codex 0.170.0 with ``codex debug prompt-input``: on the command line it
 # applies whether or not Codex trusts the agent's folder, and to agents prepared before this change. Every Codex session gets
@@ -113,7 +125,7 @@ TABLE = {
              # there, whatever the owner's own Claude settings say. It is set on the process Qorqbot starts and nowhere else,
              # so the owner's own Claude Code keeps its memory. ``autoMemoryEnabled`` in the prepared launch settings
              # (``bootstrap/preparation.py``) says the same for a client started from the agent's terminal.
-             "always": dict(CLAUDE_MEMORY_OFF)},
+             "always": {**CLAUDE_MEMORY_OFF, **CLAUDE_CONNECTORS_OFF}},
     # Codex: model and effort reach the driver as ``--model`` / ``--effort`` in the arguments (it reads and strips them); the permission mode comes from the
     # prepared ``.codex/config.toml`` (full access = ``bypass``), not from a Claude settings file. The host is ready only when the
     # driver announces the thread (``ready_seconds`` 0): ``session_started`` comes right after ``thread/start``.
@@ -121,7 +133,7 @@ TABLE = {
             "receipt": "codex", "settings": ".codex/config.toml", "ready_seconds": 0,
             # Checked in Codex 0.167.0 (``codex features list``): the override wins over ``memories = true`` in the
             # ``config.toml`` of the client's own folder. The feature is off unless a configuration turns it on.
-            "always_arguments": [*CODEX_MEMORY_OFF, *CODEX_WHOLE_INSTRUCTIONS],
+            "always_arguments": [*CODEX_MEMORY_OFF, *CODEX_APPS_OFF, *CODEX_WHOLE_INSTRUCTIONS],
             "compacted_here": True, "own_compaction_arguments": list(CODEX_OWN_COMPACTION),
             "effort_flags": {name: name for name in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")}},
 }

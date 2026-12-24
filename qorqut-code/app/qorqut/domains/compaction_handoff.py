@@ -95,15 +95,15 @@ FILE_DESCRIPTION = (
     "nothing on the Task: start its note with \"Unchanged\" and move on. It is refused, saying why, when a listed message has no entry, "
     "the coordinator's partly or remaining message names no Task, a Task is not found or not yours to write on, or a part "
     "names a closed or archived Task: fix that and file "
-    "again. A rule the owner stated on how agents work that should keep applying is not filed here: file it with "
-    "experience_observation_file before you file.")
+    "again. For each rule or preference the owner stated in this conversation that should keep applying and that you have not "
+    "raised a flare for, raise one with flare_raise before you file.")
 ASK = """Your context is nearly full. Stop the work you are doing now: do not start another step, message the owner or send \
 anything outside. This conversation will be closed and a fresh one opened for you with the same instructions, tools and \
 access. It gets your instructions, then the owner's messages in their exact words, then the handoff you file \
 now. Nothing else of this conversation reaches it.
 
 First, for each rule or preference the owner stated in this conversation that should keep applying and that you have not \
-filed yet, call experience_observation_file.
+raised a flare for, raise one with flare_raise.
 
 Then call compaction_handoff_file once, from memory, without looking anything up. It writes every note and next step you \
 give onto the Task you name, so name the Task that really holds the work{holds}. After it answers that the handoff is \
@@ -601,15 +601,16 @@ class CompactionHandoff:
 
     @staticmethod
     def rules(uow, agent_id):
-        """The owner's rules the agent filed itself for the Learning Applier's review (``experience_observation_file``, kind
-        ``owner_complaint``) that no approved delta proposal names yet and the owner has not rejected on its card: the newest
-        ``RULES_LIMIT``, oldest first, each cut to ``RULE_LENGTH`` characters."""
+        """The newest owner rules filed by the agent or linked to its flares, oldest first and cut to length."""
         rows = uow.connection.execute(
-            "SELECT o.text FROM experience_observations o WHERE o.created_by=? AND o.run_id IS NULL AND o.kind='owner_complaint' "
-            "AND o.owner_check IS NOT 'rejected' "
+            "SELECT o.text FROM experience_observations o WHERE ((o.created_by=? AND o.run_id IS NULL AND o.kind='owner_complaint' "
+            "AND o.owner_check IS NOT 'rejected') OR ((o.kind='owner_complaint' OR EXISTS "
+            "(SELECT 1 FROM experience_classes c WHERE c.id=o.class_id AND c.slug='owner_complaint')) AND EXISTS "
+            "(SELECT 1 FROM flare_observations fo JOIN flares f ON f.id=fo.flare_id "
+            "WHERE fo.observation_id=o.id AND f.agent_id=?))) "
             "AND NOT EXISTS (SELECT 1 FROM agentic_delta_proposal_links l JOIN agentic_delta_proposals p ON p.id=l.proposal_id "
             "WHERE p.state='approved' AND l.target_type='observation' AND l.target_id=o.id) "
-            "ORDER BY o.created_at DESC, o.id DESC LIMIT ?", (agent_id, RULES_LIMIT)).fetchall()
+            "ORDER BY o.created_at DESC, o.id DESC LIMIT ?", (agent_id, agent_id, RULES_LIMIT)).fetchall()
         texts = [" ".join(row["text"].split()) for row in reversed(rows)]
         return [text if len(text) <= RULE_LENGTH else text[:RULE_LENGTH - 1].rstrip() + "…" for text in texts]
 

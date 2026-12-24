@@ -311,8 +311,10 @@ class ReminderService:
             link = {**link, "label": card.get("label")} if card is not None else None
         result = record(row, names=self.names(uow, [row], memo["names"]), link=link, link_available=available)
         installation = uow.repository("installation").get("service")
+        # A transport counts only while its extension is ready, so an owner reminder of an extension that is not set
+        # up is marked exactly as one of an installation without it: pending and visible.
         if (installation and row["recipient_id"] == installation["owner_principal_id"]
-                and not any(extension.owner_notifications() is not None for extension in self.runtime.selection.extensions)):
+                and self.runtime.selection.owner_transport() is None):
             result["notification_delivery"] = {"state": "unavailable", "reason": "owner_transport_not_installed"}
         return result
 
@@ -748,6 +750,8 @@ class ReminderService:
         return published
 
     def record_receipt(self, uow, occurrence_id, receipt, stamp):
+        # The declared set, ready or not: a receipt a transport stored while it was ready stays accepted after it stops
+        # counting (an extension that is not set up gives no new receipt, but its old rows keep reading).
         if not isinstance(receipt, dict) or receipt.get("kind") not in {"inbox", *(extension.id for extension in self.runtime.selection.extensions if extension.owner_notifications() is not None)}:
             raise DomainError("invalid_receipt", "Reminder delivery returned an unrecognized receipt")
         uow.connection.execute("UPDATE reminder_occurrences SET receipt_json=?, published_at=?, retry_at=NULL WHERE id=? AND receipt_json IS NULL",

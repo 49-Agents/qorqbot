@@ -14,8 +14,8 @@ function overseerMount(p) {
   const discussion = page => `${pageNote(page)}${(page?.items || []).map(x => `<p><strong>${e(x.actor?.label || 'Unknown')}</strong> · ${e(x.kind)} · ${e(x.at)}\n${e(x.availability === 'available' ? x.text : 'Unavailable')}</p>`).join('')}`;
   const stopSignoff = () => { signoff?.dispose(); signoff = null; thread?.dispose?.(); thread = null; };
   // The two workflows first (delta proposals, the observations they come from, the runs), then the earlier review views.
-  const TABS = [['proposals', 'Delta proposals'], ['clusters', 'Observations'], ['runs', 'Runs'], ['batches', 'Review batches'], ['deltas', 'Deltas'], ['queue', 'Accepted queue'], ['applications', 'Application history']];
-  const openTab = tab => tab === 'proposals' ? proposals() : tab === 'clusters' ? clusters() : tab === 'runs' ? runs() : list(tab);
+  const TABS = [['proposals', 'Delta proposals'], ['clusters', 'Observations'], ['flares', 'Flares'], ['runs', 'Runs'], ['batches', 'Review batches'], ['deltas', 'Deltas'], ['queue', 'Accepted queue'], ['applications', 'Application history']];
+  const openTab = tab => tab === 'proposals' ? proposals() : tab === 'clusters' ? clusters() : tab === 'flares' ? flares() : tab === 'runs' ? runs() : list(tab);
   function shell(tab, title) {
     stopSignoff(); root.innerHTML = `<nav aria-label="Changes">${TABS.map(([id, label]) => `<button data-tab="${id}" aria-pressed="${tab === id}">${label}</button>`).join('')}</nav><div class="overseer-content"><h2>${e(title)}</h2><p>Loading…</p></div>`;
     root.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => openTab(b.dataset.tab));
@@ -209,7 +209,7 @@ function overseerMount(p) {
     selected = {kind: 'clusters', order};
     const args = cursor => ({order: order || 'count', ...(cursor ? {cursor} : {})});
     run('clusters', 'Observations', () => op('experience_clusters_list', args()), (box, first) => {
-      box.innerHTML = `<h2>Observations</h2><p class="overseer-notice">Problems the Learning Applier saw in its daily experience extraction, filed under the cluster that states the same problem. ${e(count(first.observations_total ?? 0, 'observation'))} in ${e(count(first.clusters_total ?? 0, 'cluster'))}.</p>`;
+      box.innerHTML = `<h2>Observations</h2><p class="overseer-notice">Problems the Learning Applier found, filed under the cluster that states the same problem. ${e(count(first.observations_total ?? 0, 'observation'))} in ${e(count(first.clusters_total ?? 0, 'cluster'))}.</p>`;
       choices(box, 'Order', [['count', 'Most filed first'], ['unaddressed', 'Most not addressed first'], ['recent', 'Latest first']], order || 'count', id => clusters(id));
       if (!first.clusters?.length) box.insertAdjacentHTML('beforeend', '<p>No observations have been filed yet.</p>');
       more(box, first, 'clusters', cursor => op('experience_clusters_list', args(cursor)), (area, c) => area.append(button(
@@ -225,13 +225,46 @@ function overseerMount(p) {
       more(box, first, 'observations', cursor => op('experience_cluster_get', {cluster_id: id, cursor}), (area, o) => area.insertAdjacentHTML('beforeend', observationHtml(o)));
     });
   }
+  function flares(filter = 'open') {
+    selected = {kind: 'flares', filter};
+    const args = cursor => ({state: filter, ...(cursor ? {cursor} : {})});
+    run('flares', 'Flares', () => op('flares_list', args()), (box, first) => {
+      box.innerHTML = `<h2>Flares</h2><p class="overseer-notice">Moments an agent marked as a problem with how agents work. The Learning Applier reviews each open flare in its daily run. ${e(count(first.open_total ?? 0, 'open flare'))}.</p>`;
+      choices(box, 'State', [['open', 'Open'], ['closed', 'Closed'], ['all', 'All']], filter, id => flares(id));
+      if (!first.flares?.length) box.insertAdjacentHTML('beforeend', `<p>${filter === 'open' ? 'No open flares.' : 'No flares yet.'}</p>`);
+      more(box, first, 'flares', cursor => op('flares_list', args(cursor)), (area, x) => {
+        const result = x.state === 'closed' ? (x.observations?.length ? ` · ${count(x.observations.length, 'observation')}` : x.note ? ` · ${x.note.split('\n')[0]}` : '') : '';
+        area.append(button(`${when(x.raised_at)} · ${x.agent?.name || x.agent?.id || ''} · ${x.state} · ${count((x.items || []).length, 'item')}${result}`, () => flare(x.id)));
+      });
+    });
+  }
+  function flare(id) {
+    selected = {kind: 'flare', id};
+    run('flares', 'Flare', () => op('flare_get', {flare_id: id}), (box, first) => {
+      box.innerHTML = `<h2>Flare</h2><p>${e(first.agent?.name || first.agent?.id)} · ${e(when(first.raised_at))} · ${e(first.state)}</p><h3>Tagged items</h3><div data-items></div>${first.state === 'closed' ? `<h3>Note</h3><p>${e(first.note || '')}</p><h3>Observations</h3>${(first.observations || []).map(id => `<p>${e(id)}</p>`).join('')}` : ''}<details><summary>What happened around it</summary><div data-trace></div></details><div data-pages></div>`;
+      const items = box.querySelector('[data-items]'), trace = box.querySelector('[data-trace]'), pages = box.querySelector('[data-pages]');
+      const append = data => {
+        for (const item of data.items || []) {
+          items.insertAdjacentHTML('beforeend', `<p>${e(item.kind)} · ${e(item.title || 'not found')} · ${e(item.id)}</p>`);
+          if (item.events?.length) trace.insertAdjacentHTML('beforeend', `<p>${e(item.kind)} · ${e(item.title || 'not found')} · ${e(item.id)}</p><pre>${e(item.events.join('\n'))}</pre>`);
+        }
+        if (data.before?.length) trace.insertAdjacentHTML('beforeend', `<pre>${e(data.before.join('\n'))}</pre>`);
+        pages.querySelector('[data-more]')?.remove();
+        if (data.next_cursor) {
+          const b = button('Load more', async () => { b.disabled = true; try { append(await op('flare_get', {flare_id: id, cursor: data.next_cursor})); } catch (err) { b.disabled = false; b.after(document.createTextNode(err.message)); } });
+          b.dataset.more = 'true'; pages.append(b);
+        }
+      };
+      append(first);
+    });
+  }
   function runs() {
     selected = {kind: 'runs'};
     run('runs', 'Runs', () => op('experience_run_get'), (box, data) => {
       const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'], RUN_STATES = {queued: 'waiting', running: 'running', done: 'finished', abandoned: 'given up'};
       // The two usual shapes of a schedule in words; any other expression is shown as written.
       const at = cron => { const m = /^(\d{1,2}) (\d{1,2}) \* \* (\*|[0-7])$/.exec(cron || ''); if (!m) return cron; const time = m[2].padStart(2, '0') + ':' + m[1].padStart(2, '0'); return m[3] === '*' ? `every day at ${time}` : `every ${DAYS[m[3] % 7]} at ${time}`; };
-      const line = r => `${e(r.workflow)} · ${e(RUN_STATES[r.state] || r.state)} · due ${e(when(r.scheduled_for))}${r.started_at ? ' · started ' + e(when(r.started_at)) : ''}${r.finished_at ? ' · ended ' + e(when(r.finished_at)) : ''}${r.result?.summary ? '\n' + e(r.result.summary) : ''}${r.result?.reason ? '\n' + e(r.result.reason) : ''}`;
+      const line = r => `${e(r.workflow)} · ${e(RUN_STATES[r.state] || r.state)} · due ${e(when(r.scheduled_for))}${r.started_at ? ' · started ' + e(when(r.started_at)) : ''}${r.finished_at ? ' · ended ' + e(when(r.finished_at)) : ''}${r.result?.summary ? '\n' + e(r.result.summary) : ''}${r.result?.reason ? '\n' + e(r.result.reason) : ''}${r.result?.skipped ? '\nskipped: ' + e(r.result.skipped) : ''}`;
       const schedule = Object.values(data.schedule || {}).map(x => `${e(x.workflow)} ${e(at(x.cron))}`).join(' · ') || 'Both workflows are switched off.';
       box.innerHTML = `<h2>Runs</h2><p class="overseer-notice">Schedule (${e(data.time_zone)}): ${schedule}\nEach run is a fresh conversation of the Learning Applier; one runs at a time.</p><nav aria-label="Run now"></nav><p role="status" data-note></p><h3>Running</h3><div data-running></div><h3>Waiting</h3><div data-waiting></div><h3>Finished</h3><div data-finished></div>`;
       const bar = box.querySelector('nav'), note = box.querySelector('[data-note]');

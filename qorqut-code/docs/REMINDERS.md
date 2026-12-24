@@ -3,8 +3,10 @@
 One transport-independent reminder service in the host (`app/qorqut/reminders/`) serves the installation owner, the
 configured Ordubashy and other registered agents. It replaces the Telegram-backed `owner_reminder` store. The service owns the
 schema, permissions, recurrence, snooze, dismissal and the bounded due pass; it never sends anything itself. Delivery is the
-separate `ReminderDelivery` adapter (`reminders/delivery.py`), which writes the existing agent inbox event or the owner's
-Telegram outbox row inside the same transaction.
+separate `ReminderDelivery` adapter (`reminders/delivery.py`), which writes the existing agent inbox event, or the outbox row
+of the owner's transport, inside the same transaction. The one owner transport is the built-in Telegram extension's, and it
+counts only while Telegram is ready: an owner reminder of an installation that has not set Telegram up stays pending and
+visible, exactly as on an installation that never had it (`owner_transport_not_installed`).
 
 ## Operations
 
@@ -86,8 +88,9 @@ the Task snoozes). Due delivery uses two indexed probes (`reminders_due`, `remin
 due boundaries, 5 publishes per recipient, 25 publishes and about 1.5 seconds. Each reminder and each publish runs in a
 savepoint, so one failing row is deferred (10 minutes for a due boundary, 30 seconds doubling to 15 minutes for delivery) and
 never aborts the others or the rest of the hook. Fair per-recipient batching keeps one unconfigured recipient from starving
-the rest. `delivery.publish(uow, payload)` returning `None` keeps the occurrence pending (for example owner Telegram is not
-configured); a receipt (`{kind:'inbox',event_id}` or `{kind:'telegram',outbox_id}`) is stored once and never replaced.
+the rest. `delivery.publish(uow, payload)` returning `None` keeps the occurrence pending (for example Telegram is not set
+up, so the owner has no transport); a receipt (`{kind:'inbox',event_id}` or `{kind:'telegram',outbox_id}`) is stored once and
+never replaced.
 
 Known limit: the Routines slot search walks minute by minute, so a very sparse calendar (for example a yearly date) costs up
 to a second or two of CPU under the writer when it is created, edited or fires. Results are memoized per minute.

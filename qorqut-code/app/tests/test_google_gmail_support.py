@@ -10,6 +10,13 @@ from types import SimpleNamespace
 import hashlib
 import json
 
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
+
 from qorqut_operations.application import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.background.authority import BackgroundAuthority

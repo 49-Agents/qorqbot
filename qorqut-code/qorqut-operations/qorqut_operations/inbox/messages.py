@@ -16,6 +16,8 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.application.plans import PlanBuilder, schema, timestamp
 from qorqut_operations.discussion.threads import RELAY, attribution, read_attribution, save_attribution
+from qorqut_operations.records.locate import named_record_scope
+from qorqut_operations.records.references import _bound
 
 UUID = {'type': 'string', 'format': 'uuid'}
 PAGE = {'after': {'type': 'integer', 'minimum': 0}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}}
@@ -58,7 +60,7 @@ class Messages:
             'scope': {'enum': ['project', 'global']}, 'to_agent_id': UUID, 'reply_to': UUID, 'summary': SUMMARY,
             'message': {'type': 'string', 'minLength': 1, 'maxLength': 16000}, 'relay': RELAY}, ('message',)),
             **common, description=instruction_text('messages-send-a-durable-internal-message-to-a-scoped'),
-            prepare=self.prepare, apply=self.apply))
+            locate_scope=self.locate_reply, prepare=self.prepare, apply=self.apply))
         self.app.registry.register(OperationDescriptor('agents_messages_list', schema({
             'scope': {'enum': ['project', 'global']}, 'thread_id': UUID, 'counterpart_id': UUID, **PAGE}),
             **common, effect_kind='read', description=instruction_text('messages-read-your-sent-and-received-message-history-in'), read=self.history))
@@ -73,6 +75,23 @@ class Messages:
 
     def visible(self, ctx, row):
         return ctx.principal_id in (row['current_sender_id'], row['current_recipient_id']) and self.scope_visible(ctx, row['project_id'])
+
+    def locate_reply(self, ctx, args, uow):
+        identity = args.get('reply_to')
+        if not identity:
+            return args, None
+        row = uow.connection.execute('SELECT * FROM agent_messages WHERE id=?', (identity,)).fetchone()
+        if row is None or not self.visible(ctx, row):
+            return args, None
+        project_id = row['project_id']
+        bound, only = _bound(self.app, ctx, uow)
+        if bound and project_id != only:
+            return args, None
+        project = uow.repository('projects').get(project_id) if project_id else None
+        if project_id and (project is None or project['archived_at'] is not None):
+            return args, None
+        return named_record_scope(ctx, args, project_id, 'Message', identity,
+                                  (project['name'] or project['slug']) if project else 'Global')
 
     @staticmethod
     def collapsed(row):

@@ -344,8 +344,8 @@ class SignoffScopeLookupTests(Harness):
             self.assertTrue(descriptor.description.endswith(LOCATED), name)
             self.assertIn('signoff_id', descriptor.input_schema['required'], name)
         self.assertIn('Pass signoff_id alone', LOCATED)
-        for name in ('signoffs_list', 'signoffs_input_create'):
-            self.assertIsNone(self.registry.get(name).locate_scope, name)
+        self.assertIsNone(self.registry.get('signoffs_list').locate_scope)
+        self.assertEqual(self.registry.get('signoffs_input_create').locate_scope, self.signoffs.inputs.locate_source)
 
     def test_the_hook_leaves_calls_it_does_not_decide_untouched(self):
         signoff = self.ask(self.alpha)

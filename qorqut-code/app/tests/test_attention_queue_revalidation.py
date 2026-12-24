@@ -13,7 +13,7 @@ from qorqut_operations.contracts import InvocationOptions, new_id, plain
 
 import qorqut.attention_queue as attention_queue
 from qorqut.attention_queue import queue
-from qorqut.extensions import Extension
+from qorqut.extensions import Extension, ExtensionSet
 from qorqut.reply_notifications import replies
 import qorqut.reply_notifications as reply_notifications
 
@@ -293,7 +293,7 @@ class RevalidationTests(unittest.TestCase):
     def test_a_hook_that_names_its_tables_is_followed_by_them_and_one_that_does_not_by_every_write(self):
         path = '/api/root/reply-notifications?communications_after=0'
         runtime = self.runtime
-        runtime.selection = SimpleNamespace(extensions=(Hooked({'maintenance_state'}),))
+        runtime.selection = ExtensionSet((Hooked({'maintenance_state'}),))
         attention_queue.watch(runtime.changes, runtime.selection)
         queue_tag, reply_tag = self.tags()
         self.write('jobs')
@@ -302,7 +302,9 @@ class RevalidationTests(unittest.TestCase):
         self.write('maintenance_state')
         queue_tag, _ = self.assert_fresh(queue_tag)
         reply_tag, _ = self.assert_fresh(reply_tag, path)
-        runtime.selection = SimpleNamespace(extensions=(Hooked({'maintenance_state'}), Hooked()))
+        second = Hooked()
+        second.id = 'hooked_two'          # a selection holds one extension per id
+        runtime.selection = ExtensionSet((Hooked({'maintenance_state'}), second))
         queue_tag, reply_tag = self.tags()
         self.write('jobs')
         queue_tag, _ = self.assert_fresh(queue_tag)

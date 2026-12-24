@@ -104,13 +104,13 @@ def schedules(environ=None) -> dict:
     return found
 
 
-def kickoff(run, zone=None) -> str:
+def kickoff(run, zone=None, open_flares=0) -> str:
     """The first message of a run's fresh conversation. It starts with a tag, so Chat never shows or indexes it as something
     the owner wrote."""
     zone = zone or zone_name()
     lines = [f'Scheduled workflow: {TITLES[run["kind"]]}.', f'Run: {run["id"]}']
     if run['kind'] == EXTRACTION:
-        lines.append(f'Period to read: {run["window_start"]} to {run["window_end"]} (UTC; the owner\'s time zone is {zone}).')
+        lines.append(f'Open flares to review: {open_flares}.')
     lines.append('This is a fresh conversation started for this run alone. Follow your instructions for this workflow from '
                  'its first step: call experience_run_get, then do the work, then call experience_run_finish. Nobody is '
                  'waiting for a reply in this chat.')
@@ -206,10 +206,12 @@ class Runs:
                 changed.append(waiting['id'])
                 continue
             identity = new_id()
-            runs.insert({'id': identity, 'kind': kind, 'state': 'queued', 'slot': text,
+            skipped = kind == EXTRACTION and not uow.connection.execute("SELECT 1 FROM flares WHERE state='open' LIMIT 1").fetchone()
+            runs.insert({'id': identity, 'kind': kind, 'state': 'done' if skipped else 'queued', 'slot': text,
                          'window_start': self.window_start(uow, kind, text), 'window_end': text, 'agent_id': None,
                          'conversation_id': None, 'attempts': 0, 'queued_at': stamp(now), 'started_at': None, 'seen_at': None,
-                         'finished_at': None, 'result_json': None})
+                         'finished_at': stamp(now) if skipped else None,
+                         'result_json': {'skipped': 'no open flares'} if skipped else None})
             changed.append(identity)
         return changed
 
@@ -276,7 +278,9 @@ class ExperienceSource(RunSource):
                                        'result_json': {'reason': reason, **({'code': code} if code else {})}})
 
     def kickoff(self, run):
-        return kickoff(run, self.runs.zone)
+        with self.runs.database.read() as uow:
+            count = uow.connection.execute("SELECT count(*) FROM flares WHERE state='open'").fetchone()[0]
+        return kickoff(run, self.runs.zone, count)
 
     def key(self, run):
         return f'experience:{run["id"]}:{run["attempts"]}'

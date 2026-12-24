@@ -7,6 +7,10 @@ No venv, configuration, HOME, build log or instance is copied from either input.
 With --bundled-tools (the output of macos_tools.py, built on the same Mac chip) the package is self-contained:
 it ships a ready-made Python environment in runtime/venv and git and the agents' browser tool in
 runtime/native, so nothing is installed or built on the user's Mac.
+
+With --builtin-bundles (a folder holding the release builder's builtin-bundles.json and the bundle files it names) the
+built-in extensions the listing places are taken from those bundles instead of from the source copy's folders. This needs
+the app on the import path, as the release tools do.
 """
 from __future__ import annotations
 
@@ -41,6 +45,8 @@ def sha(path):
 DEV = {'tests', 'test', '__tests__', '__pycache__', '.github', '.git', '.gitlab', '.pytest_cache'}
 TARGETS = {'ubuntu24-x86_64': ('Ubuntu 24.04 x86_64', None), 'macos14-arm64': ('macOS 14+ Apple silicon', 'macosx_14_0_arm64'),
            'macos14-x86_64': ('macOS 14+ Intel', 'macosx_14_0_x86_64')}
+# The platform word of the extension bundle format (``linux-x86_64``, ``mac-arm64``) for each target.
+BUNDLE_PLATFORMS = {'ubuntu24-x86_64': 'linux-x86_64', 'macos14-arm64': 'mac-arm64', 'macos14-x86_64': 'mac-x86_64'}
 # Parts of the shipped Python that Qorqbot never loads: its test suite, the Tk user interface, the IDLE editor,
 # C headers and the shared library (the python program has the interpreter linked in).
 PYTHON_UNUSED = ('include', 'share', 'lib/pkgconfig', 'lib/libpython3.12.dylib', 'lib/python3.12/test',
@@ -202,23 +208,26 @@ SIGNED_PROGRAM_CHECKS = (
       'import ctypes, _cffi_backend, cryptography.hazmat.bindings._rust, pydantic_core._pydantic_core, '
       'psutil._psutil_osx, rpds, websockets.speedups, yaml._yaml'), 'Python with its compiled libraries'),
 )
-# The WhatsApp helper is signed by its own build (extensions/whatsapp/tools/build.py) before it goes into its wheel, so
-# the wheel Apple's notary opens holds the signed program too. Run without arguments it prints its usage and exits 1.
-WHATSAPP_HELPER = 'venv/lib/python3.12/site-packages/qorqut_whatsapp/bin/whatsapp-personal'
+# The WhatsApp helper is signed by its own build (extensions/whatsapp/tools/build.py) before prepare-local.py puts it into the
+# WhatsApp extension folder of the source copy, so the source Apple's notary opens holds the signed program too. It is in
+# neither ``native`` nor ``venv``, so its own folder is checked beside them. Run without arguments it prints its usage and
+# exits 1.
+WHATSAPP_HELPER = 'src/qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/bin/whatsapp-personal'
 
 
 def sign_shipped_programs(runtime, identity):
     """Sign the Python, git and agent-browser files that no wheel brought, then prove the package is ready for Apple.
 
-    Compiled files of installed libraries were signed inside their wheels, so they are only checked here. Every
-    compiled file must read back as signed with the Developer ID certificate, a secure timestamp and (for a
-    program) the hardened runtime, and the signed programs must still start: a missing entitlement shows up
-    now, not on a user's Mac or after Apple's queue.
+    Compiled files of installed libraries were signed inside their wheels, and the WhatsApp helper by its own build, so
+    they are only checked here. Every compiled file must read back as signed with the Developer ID certificate, a secure
+    timestamp and (for a program) the hardened runtime, and the signed programs must still start: a missing entitlement
+    shows up now, not on a user's Mac or after Apple's queue.
     """
     native, venv = runtime / 'native', runtime / 'venv'
     signed = (payload_signing.sign_tree(native, identity)
               + payload_signing.sign_tree(venv, identity, skip=(payload_signing.INSTALLED_PACKAGES,)))
-    problems = payload_signing.check_tree(native) + payload_signing.check_tree(venv)
+    problems = (payload_signing.check_tree(native) + payload_signing.check_tree(venv)
+                + payload_signing.check_tree((runtime / WHATSAPP_HELPER).parent))
     if problems:
         raise ValueError('Signing check failed:\n' + '\n'.join(problems[:20]))
     for command, label in SIGNED_PROGRAM_CHECKS:
@@ -275,6 +284,45 @@ def strip_wheel(source, target, identity=None):
     return {'file': source.name, 'original_sha256': sha(source), 'runtime_sha256': sha(target), 'removed': removed}
 
 
+def place_builtin_bundles(runtime, folder, platform, version):
+    """Replace the source copy's folders of the built-in extensions that the bundle listing in ``folder`` places with the
+    bundles' files, then seal the copy's source manifest and its preparation receipt again for them.
+
+    ``runtime`` holds the copy (``src``) and its receipt. The listing and its bundles are checked by
+    ``builtin_bundles.place`` for ``platform`` and the app ``version``; any refusal stops the build. The manifest's content
+    digest changes only for the components that hold a placed folder; their commit and tree stay the export's. Returns the
+    placed extension ids.
+    """
+    import builtin_bundles
+    import runtime_source
+    snapshot = runtime_source.load_snapshot()
+    source, listing = runtime / 'src', folder / builtin_bundles.LISTING
+    ids = sorted({entry['id'] for entry in builtin_bundles._entries(listing)})
+    manifest_file = source / 'SOURCE-MANIFEST.json'
+    manifest = snapshot.validate_manifest(json.loads(manifest_file.read_text(), object_pairs_hook=snapshot.unique_object))
+    holders = set()
+    for ext_id in ids:
+        relative = 'qorqut-code/extensions/' + ext_id
+        owners = [c for c in manifest['components'] if relative == c['destination'] or relative.startswith(c['destination'] + '/')]
+        if not owners:
+            raise ValueError(f'{relative} is not covered by a component of SOURCE-MANIFEST.json')
+        holders.add(max(owners, key=lambda c: len(c['destination']))['name'])
+    extensions = source / 'qorqut-code/extensions'
+    for ext_id in ids:
+        remove(extensions / ext_id)
+    builtin_bundles.place(listing, extensions, platform=platform, app_version=version)
+    for component in manifest['components']:
+        if component['name'] in holders:
+            component['snapshot_sha256'] = snapshot.component_digest(source, component, manifest['components'])
+    manifest_file.write_bytes(snapshot.canonical(manifest) + b'\n')
+    sealed, digest = snapshot.validate_export(source)
+    receipt_file = runtime / 'PREPARATION-RECEIPT.json'
+    receipt = json.loads(receipt_file.read_text())
+    receipt.update(source_components=sealed['components'], source_manifest_sha256=digest)
+    receipt_file.write_text(json.dumps(receipt, indent=2) + '\n')
+    return ids
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepared', type=Path, required=True)
@@ -283,6 +331,8 @@ def main(argv=None):
     parser.add_argument('--version', required=True)
     parser.add_argument('--target', choices=tuple(TARGETS), default='ubuntu24-x86_64')
     parser.add_argument('--bundled-tools', type=Path, help='macos_tools.py output for this Mac chip; makes the package self-contained')
+    parser.add_argument('--builtin-bundles', type=Path, help="folder with the release builder's builtin-bundles.json and the bundle "
+                        'files it names; the built-in extensions it places come from them, not from the source copy')
     parser.add_argument('--sign-identity', help='Developer ID Application certificate (name or SHA-1) that signs every program and '
                         'library in the package, as Apple notarization requires; needs --bundled-tools')
     args = parser.parse_args(argv)
@@ -318,6 +368,8 @@ def main(argv=None):
     shutil.copytree(source, runtime / 'src', symlinks=True)
     shutil.copytree(prepared / 'wheels', runtime / 'wheels')
     shutil.copy2(prepared / 'PREPARATION-RECEIPT.json', runtime / 'PREPARATION-RECEIPT.json')
+    if args.builtin_bundles:
+        place_builtin_bundles(runtime, args.builtin_bundles.resolve(), BUNDLE_PLATFORMS[args.target], args.version)
     for row in receipt['wheels']:
         if sha(runtime / row['file']) != row['sha256']:
             raise ValueError('First-party wheel checksum mismatch: ' + row['file'])

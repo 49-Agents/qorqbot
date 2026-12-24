@@ -194,11 +194,118 @@ class ManifestTest(Case):
             self.manifest(lambda d: d["setup"].update(kind=kind))
             self.assertEqual(self.findings(), [])
 
-    def test_setup_fields_are_required_exactly_for_key(self):
+    def test_setup_fields_are_required_for_key_and_allowed_for_pairing(self):
         self.manifest(lambda d: d["setup"].update(kind="key"))
         self.assertFinding("`setup.fields` is required")
-        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[{"id": "a", "label": "A"}]))
-        self.assertFinding("`setup.fields` is allowed only")
+        for kind in ("none", "sign-in"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: d["setup"].update(kind=kind, fields=[{"id": "a", "label": "A"}]))
+                self.assertFinding("`setup.fields` is allowed only")
+
+    def test_setup_fields_with_pairing(self):
+        # A pairing extension may list the values it needs before a code can be shown (Telegram's bot token).
+        fields = [{"id": "bot_token", "label": "Bot token from @BotFather", "secret": True}]
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=fields))
+        self.assertEqual(self.findings(), [])
+        manifest = contract.load_manifest(self.folder)
+        self.assertEqual(manifest.setup_kind, "pairing")
+        self.assertEqual([(field.id, field.label, field.secret) for field in manifest.setup_fields],
+                         [("bot_token", "Bot token from @BotFather", True)])
+        # They are held to the same rules as a key's: a field needs an id and a label, and no id twice.
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[{"id": "a", "label": "A"}, {"label": "B"}]))
+        self.assertFinding("`setup.fields` entry 2 needs a non-empty `id`")
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]))
+        self.assertFinding("`setup.fields` repeats the id 'a'")
+        self.manifest(lambda d: d["setup"].update(kind="pairing", fields=[]))
+        self.assertFinding("`setup.fields` must be a non-empty list")
+
+    def test_sign_in_is_a_second_way_in_for_kind_key_only(self):
+        key = [{"id": "token", "label": "Token", "secret": True}]
+        # Without it nothing changes: the manifest reads as before and the flag is false.
+        self.manifest(lambda d: d["setup"].update(kind="key", fields=key))
+        self.assertEqual(self.findings(), [])
+        self.assertFalse(contract.load_manifest(self.folder).setup_sign_in)
+        for value in (True, False):
+            self.manifest(lambda d: d["setup"].update(kind="key", fields=key, sign_in=value))
+            self.assertEqual(self.findings(), [])
+            self.assertIs(contract.load_manifest(self.folder).setup_sign_in, value)
+        for kind in ("none", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: (d["setup"].pop("fields", None), d["setup"].update(kind=kind, sign_in=True)))
+                self.assertFinding("`setup.sign_in` is allowed only when the setup kind is key")
+        self.manifest(lambda d: d["setup"].update(kind="key", fields=key, sign_in="yes"))
+        self.assertFinding("`setup.sign_in` must be true or false")
+
+    def test_setup_tools_are_the_extensions_own_tools_and_optional(self):
+        # Without it the manifest reads as before: none.
+        self.assertEqual(contract.load_manifest(self.folder).setup_tools, ())
+        self.assertEqual(contract.load_manifest(EXAMPLE.parent / "keyed").setup_tools, ())
+        key = [{"id": "token", "label": "Token", "secret": True}]
+        for kind in ("key", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: (d["setup"].pop("fields", None), d["setup"].update(
+                    kind=kind, tools=["network_start", "network_setup"], **({"fields": key} if kind == "key" else {}))))
+                self.assertEqual(self.findings(), [])
+                self.assertEqual(contract.load_manifest(self.folder).setup_tools, ("network_start", "network_setup"))
+
+    def test_setup_tools_are_refused_when_they_cannot_be_the_extensions_own(self):
+        self.manifest(lambda d: d["setup"].update(kind="sign-in"))
+        refusals = {
+            "kind none": ("none", ["network_start"], "`setup.tools` is allowed only when the setup kind is key, sign-in or pairing."),
+            "empty": ("sign-in", [], "`setup.tools` must be a non-empty list of tool names."),
+            "not a list": ("sign-in", "network_start", "`setup.tools` must be a non-empty list of tool names."),
+            "not a name": ("sign-in", ["Network Start"], "`setup.tools` must be a non-empty list of tool names."),
+            "a number": ("sign-in", [5], "`setup.tools` must be a non-empty list of tool names."),
+            "twice": ("sign-in", ["network_start", "network_start"], "`setup.tools` names a tool twice."),
+            "another extension's": ("sign-in", ["other_start"], "`setup.tools` names 'other_start', which does not start with 'network_'."),
+            "a tool of Qorqbot": ("sign-in", ["settings_get"], "`setup.tools` names 'settings_get', which does not start with 'network_'."),
+            "the id alone": ("sign-in", ["network"], "`setup.tools` names 'network', which does not start with 'network_'."),
+        }
+        for name, (kind, tools, sentence) in refusals.items():
+            with self.subTest(name):
+                self.manifest(lambda d: d["setup"].update(kind=kind, tools=tools))
+                self.assertEqual(self.findings(), [sentence])
+                with self.assertRaises(contract.ContractError):
+                    contract.load_manifest(self.folder)
+
+    def test_runs_is_optional_and_an_extension_without_it_reads_as_before(self):
+        self.assertIsNone(contract.load_manifest(self.folder).runs)
+        self.assertIsNone(contract.load_manifest(EXAMPLE.parent / "keyed").runs)
+
+    def test_runs_always_goes_with_set_up_kind_none_and_lets_agents_allowed_be_empty(self):
+        self.manifest(lambda d: d.update(runs="always"))
+        self.assertEqual(self.findings(), [])
+        self.assertEqual(contract.load_manifest(self.folder).runs, "always")
+        for value in ([], ["ordubashy"]):
+            self.manifest(lambda d: d["agents"].update(allowed=value))
+            self.assertEqual(self.findings(), [])
+            self.assertEqual(contract.load_manifest(self.folder).agents_allowed, tuple(value))
+        # With no role allowed, nobody can be named as one it is on for once it is set up.
+        self.manifest(lambda d: d["agents"].update(allowed=[], on_after_setup=["ordubashy"]))
+        self.assertFinding("`agents.on_after_setup` names 'ordubashy'", "not in `agents.allowed`")
+
+    def test_runs_takes_only_always(self):
+        self.manifest(lambda d: d.update(runs="always"))
+        for value in ("never", "Always", "", True, 1, ["always"], None):
+            with self.subTest(value=value):
+                self.manifest(lambda d: d.update(runs=value))
+                self.assertEqual(self.findings(), ["`runs` must be 'always'."])
+                with self.assertRaises(contract.ContractError):
+                    contract.load_manifest(self.folder)
+
+    def test_runs_always_is_refused_with_every_set_up_kind_but_none(self):
+        key = [{"id": "token", "label": "Token", "secret": True}]
+        for kind in ("key", "sign-in", "pairing"):
+            with self.subTest(kind=kind):
+                self.manifest(lambda d: (d["setup"].pop("fields", None), d["setup"].update(
+                    kind=kind, **({"fields": key} if kind == "key" else {})), d.update(runs="always")))
+                self.assertEqual(self.findings(), ["`runs` is allowed only when the setup kind is none."])
+                with self.assertRaises(contract.ContractError):
+                    contract.load_manifest(self.folder)
+
+    def test_an_empty_agents_allowed_stays_refused_without_runs_always(self):
+        self.manifest(lambda d: d["agents"].update(allowed=[]))
+        self.assertFinding("`agents.allowed` must be a non-empty list of role names")
 
     def test_setup_fields_content(self):
         good = [{"id": "token", "label": "Token", "secret": True}, {"id": "site", "label": "Site"}]
@@ -1073,14 +1180,14 @@ class CommandLineTest(Case):
 
     def test_with_load_an_id_that_is_a_shipped_id_followed_by_more_is_refused(self):
         from test_extension_tables_runtime import rename
-        folder = rename(self.root / "variants", "telegram_bot", "telegram_bot_items")
+        folder = rename(self.root / "variants", "fastmail_bot", "fastmail_bot_items")
         spec = importlib.util.spec_from_file_location(
             "contract_test_names", REPOSITORY / "qorqut-code" / "tools" / "distribution" / "extension_names.py")
         names = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(names)
         with mock.patch.object(contract, "_names_tool", lambda: names):
             status, lines = self.run_main("--load", folder)
-        self.assertEqual((status, lines[0]), (1, "telegram_bot: The extension id telegram_bot is the id telegram "
+        self.assertEqual((status, lines[0]), (1, "fastmail_bot: The extension id fastmail_bot is the id fastmail "
                                                  "followed by _ and more."))
 
     def test_runs_as_a_module(self):

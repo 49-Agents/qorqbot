@@ -1,6 +1,13 @@
 """The Gmail tools' engine client: the account routes it calls, the one refusal while not connected, and fixed error text."""
 import unittest
 
+import sys
+from pathlib import Path as _Path
+
+# The Google extension is a built-in folder beside the host (qorqut-code/extensions/google, its code under code/); it is not
+# installed in the test environment.
+sys.path.insert(0, str(_Path(__file__).resolve().parents[2] / "extensions" / "google" / "code"))
+
 from qorqut_operations.contracts import DomainError
 
 from qorqut_google.gmail.client import ENGINE_ERRORS, NOT_CONNECTED, GmailClient, action_digest
@@ -45,7 +52,7 @@ class RouteTests(unittest.TestCase):
 
         with self.assertRaises(DomainError) as raised:
             gmail.attachment("a", "m")
-        self.assertEqual(raised.exception.code, "gmail_reconnect_required")
+        self.assertEqual(raised.exception.code, "google_reconnect_required")
         self.assertNotIn("abc", raised.exception.message)
 
     def test_an_attachment_answer_without_bytes_and_headers_is_refused(self):

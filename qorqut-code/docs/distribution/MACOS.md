@@ -52,10 +52,10 @@ its data; user-installed external programs remain installed.
 
 Google Calendar is bundled inactive. WhatsApp is built in with a helper for Apple
 silicon and stays dormant until the owner sets it up by asking Ordubashy or from
-Settings > Connections. Fastmail is a separate platform-neutral bundle; Telegram
-needs its Mac Pillow bundle.
-Use the matching source's connector setup guides and `extension-install` command.
-Users supply their accounts and provider setup.
+Settings > Connections. Fastmail is built in in the same way (it needs a Fastmail API token), and so is Telegram: Ordubashy
+makes the bot and the owner opens the pairing link on its card. No connector is a separate download, and the Mac archive's
+own Python environment carries the Pillow library that Telegram's sent photos are checked with. Use the matching source's
+setup guides. Users supply their accounts and provider setup.
 
 ## Qualification limits
 
@@ -100,8 +100,8 @@ What `--bundled-tools` adds to the archive:
   the pinned agent-browser package itself, checks its checksum and that the
   binary runs, and records its version in `runtime/DEPENDENCIES.json`.
 - `PAYLOAD.json` records one checksum for each of the two folders. `verify`
-  always checks `native`; it checks `venv` until first use, because optional
-  extensions are installed into it afterwards.
+  always checks `native`; it checks `venv` until first use, because a later
+  installation may add to it.
 
 Without `--bundled-tools` the Mac archive is the earlier kind, which uses the
 computer's own Python 3.12 and git, builds a virtual environment on

@@ -95,10 +95,14 @@ def history_for(database, paths, extensions=()):
 
 
 def bind(runtime):
-    # The store's recorded extension tables, and the record itself, are classified and not exported.
+    # The store's recorded extension tables, and the record itself, are classified and not exported; so is the frozen storage of
+    # a retired extension that the store carries.
+    from qorqut.composition import retired_storage
     from qorqut.composition.extension_tables import history
     runtime.history = history_for(runtime.database, runtime.paths,
-                                  (*runtime.selection.history(), *history(runtime.database.assembly)))
+                                  (*runtime.selection.history(),
+                                   *retired_storage.history(runtime.database.assembly, runtime.selection.ids),
+                                   *history(runtime.database.assembly)))
     runtime.history_observer = HistoryObserver(runtime.history.snapshot, interval=SNAPSHOT_SECONDS)
     runtime.changes.add_commit_listener(runtime.history_observer.notify_commit)
 

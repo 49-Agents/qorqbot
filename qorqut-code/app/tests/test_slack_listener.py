@@ -11,8 +11,8 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+# The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 
 from qorqut_slack import listener, store  # noqa: E402
 
@@ -122,7 +122,7 @@ class Dormant(unittest.TestCase):
 
     def test_refused_store_is_a_fixed_word_and_contacts_nobody(self):
         rig = Rig(self)
-        os.chmod(rig.root / "private" / "slack" / "connection.json", 0o644)
+        os.chmod(rig.root / "private" / "extensions" / "slack" / "connection.json", 0o644)
         rig.listener.start()
         self.assertFalse(rig.listener.running())
         self.assertEqual(rig.listener.state()["last_error"], "store_refused")
@@ -255,7 +255,7 @@ class Reconnecting(unittest.TestCase):
 
     def test_rate_limit_waits_at_least_retry_after(self):
         rig = Rig(self, max_sleeps=1)
-        rig.fail_open = DomainError("rate_limited", "slow down", retryable=True, details={"retry_after": 30})
+        rig.fail_open = DomainError("slack_rate_limited", "slow down", retryable=True, details={"retry_after": 30})
         rig.run()
         self.assertEqual(rig.sleeps, [30])
         self.assertEqual(rig.listener.state()["last_error"], "rate_limited")

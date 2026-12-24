@@ -6,7 +6,7 @@ project is found from the id: ``project_id`` is the Task's Project (null for a G
 may be stated.
 
 Global has no timeline (the owner's decision, 22 November 2026): what holds for all work is an instruction, which an agent
-files for the Learning Applier's review (``experience_observation_file``). A call that names Global (``global``, id ``global``) is still accepted by the
+marks for the Learning Applier's review by raising a flare (``flare_raise``). A call that names Global (``global``, id ``global``) is still accepted by the
 schemas so that it is answered with that advice (``NO_GLOBAL``) instead of a bare schema refusal; nothing is read or filed.
 Entries filed on Global before the decision stay in the store and are not read.
 
@@ -28,6 +28,7 @@ from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, ref, schema, timestamp
 from qorqut_operations.contracts import DomainError, FieldChange, PreviewResource, StructuredPreview, plain
 from qorqut_operations.records.references import Ref, References
+from qorqut_operations.signoffs.prefix import SIGNOFF_ID, complete_signoff_id
 from qorqut_operations.tasks.scope import task_namespace
 from qorqut_operations.timeline import filing, state as timeline_state
 from qorqut_operations.timeline.schema import ENTRIES, ITEM_TYPES, KINDS, QUESTIONS
@@ -44,11 +45,12 @@ GET_DESCRIPTION = (
     "pages every entry oldest first (limit, cursor), removed ones marked, with the owner's quoted words and their links, and the "
     "first page lists the questions already answered or dropped and the item's subtasks, approvals and reports as one-line links "
     "(approval and report titles are shown to the coordinator and the owner only). You may read a Task's timeline when you may "
-    "read the Task and a Project's when you take part in the Project. Changes nothing.")
+    "read the Task and a Project's when you take part in the Project. If two things on the same item, or on a Task and its "
+    "Project, contradict each other (decisions, facts, the Task's title or next step), follow the one filed or changed later; "
+    "every timeline entry shows its date. Changes nothing.")
 FILE_DESCRIPTION = (
     "Coordinator write. Changes the timeline of a Task or a Project, which every agent that opens the item is then told. "
-    "item names it as in timeline_get. Global has no timeline: a rule about how agents work is an instruction, filed with "
-    "experience_observation_file for the Learning Applier's review. changes is 1 to 10 of: {action: add, kind: goal|decision|fact|progress, text, refs?} "
+    "item names it as in timeline_get. Global has no timeline: raise a flare with flare_raise for a rule about how agents work. changes is 1 to 10 of: {action: add, kind: goal|decision|fact|progress, text, refs?} "
     "(text 1 to 400 characters, one or two sentences; a goal and a progress note replace the previous one, a decision and a fact "
     "hold until removed; an add that repeats what already stands is skipped and listed under filed.skipped); {action: remove, "
     "entry_id, reason?} (takes out an entry that no longer holds, and removing the current goal or progress note leaves none; read the ids with "
@@ -70,13 +72,13 @@ ANSWER_DESCRIPTION = (
     "nothing. If unclear, please ask the user.")
 # Global has no timeline. A call that names it is told where its content belongs, so the caller is not left to guess.
 NO_GLOBAL = ("Global has no timeline. Why should this hold at Global? A rule about how agents work is an instruction: "
-             "consider filing it with experience_observation_file, which puts it before the Learning Applier's review. What "
+             "consider raising a flare with flare_raise for the Learning Applier's review. What "
              "holds for one Project or Task is filed on that Project or Task.")
 NO_GLOBAL_READ = ("Global has no timeline. What holds for all work is in the standing instructions; read the timeline of a "
                   "Project or a Task.")
 NO_GLOBAL_ANSWER = ("This question was asked about no Task or Project, and Global has no timeline. Name the Task or Project "
-                    "the answer holds on with item. If the answer is a rule about how agents work, consider filing it "
-                    "with experience_observation_file; otherwise file nothing: the answered Signoff is the record.")
+                    "the answer holds on with item. If the answer is a rule about how agents work, consider raising a flare "
+                    "with flare_raise; otherwise file nothing: the answered Signoff is the record.")
 REVIEW_NOTICE = ("Submitted for the owner's review. It is filed by itself when the owner approves it; do not file it again. "
                  "timeline_get lists the filings still waiting.")
 
@@ -106,7 +108,7 @@ GET_SCHEMA = schema({**SCOPE, "item": ITEM, "history": {"type": "boolean"}, "lim
 FILE_SCHEMA = schema({"scope": {"const": "global"}, "item": ITEM,
                       "changes": {"type": "array", "minItems": 1, "maxItems": filing.MAX_CHANGES, "items": CHANGE},
                       "sources": SOURCES, "rationale": {"type": "string", "maxLength": 2000}}, ("item", "changes"))
-ANSWER_SCHEMA = schema({"scope": {"const": "global"}, "signoff_id": {"type": "string", "format": "uuid"},
+ANSWER_SCHEMA = schema({"scope": {"const": "global"}, "signoff_id": SIGNOFF_ID,
                        "kind": {"enum": ["decision", "fact"]}, "text": TEXT, "item": ITEM}, ("signoff_id", "kind", "text"))
 ANSWER_REF = "signoff:"
 LINKS_LIMIT = 50
@@ -136,7 +138,8 @@ class Timeline:
         self.runtime.registry.register(OperationDescriptor(
             "timeline_file_answer", ANSWER_SCHEMA, description=ANSWER_DESCRIPTION, effect_kind="records", prepare=self.prepare_answer,
             apply=self.apply_answer, scope_kinds=frozenset({"global"}), resolve_namespace=lambda ctx, args: "global",
-            supports_signoff=False, default_mode="allow", **common))
+            supports_signoff=False, default_mode="allow", **{**common, "complete_references": complete_signoff_id(
+                "timeline_file_answer", common["complete_references"], timeline_filer=self.filer)}))
         # A removal pins its entry, which has no revision: it is gone for a filing once another filing has removed it.
         self.app.register_target_resolver(ENTRIES, self.entry_snapshot)
         self.runtime.timeline = self

@@ -10,6 +10,7 @@ from qorqut_operations.records.references import Ref, References
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 from .lookup import LOCATED
+from .prefix import SIGNOFF_ID, complete_signoff_id
 from .ports import ABSENT
 
 TABLE = 'signoff_source_links'
@@ -70,14 +71,12 @@ class SignoffSources:
         # Both name one Signoff: its review scope is found from the id when the caller selects none.
         common = dict(supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
             global_capability='read_global_context', locate_scope=self.service.lookup,
-            # The source names its record by type and id; its project is found from the id (a reference thread is Global).
-            # This writes into the source only: the Signoff's own review scope is found by ``locate_scope``.
-            complete_references=References(Ref(('source',))),
             resolve_namespace=lambda c, a: 'global' if a.get('scope') == 'global' else 'project:' + (c.project_id or ''))
         fields = {'scope': {'enum': ['project', 'global']}, 'source': SOURCE,
-                  'signoff_id': {'type': 'string', 'format': 'uuid'}}
+                  'signoff_id': SIGNOFF_ID}
         return tuple(OperationDescriptor(name, schema({**fields, **extra}, ('source', 'signoff_id', *required)),
             **common, description=description + ' ' + LOCATED,
+            complete_references=complete_signoff_id(name, References(Ref(('source',)))),
             prepare=lambda c, a, o, u, n=name: self.prepare(n, c, a, u), apply=self.apply)
             for name, extra, required, description in (
                 ('signoffs_source_link', {}, (), 'Make an existing pending owner Signoff the explicit reason a task or record thread needs input. Authorizes both ends; never changes the proposal or task revision.'),

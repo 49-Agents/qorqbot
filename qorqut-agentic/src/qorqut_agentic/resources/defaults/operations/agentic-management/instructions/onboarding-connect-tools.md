@@ -53,17 +53,21 @@ Tell the owner plainly, once, and only for tools they asked about:
   Global Settings with `environment_set`.
 - **OpenRouter** (voice input) has its own step after this one. Do not offer it
   here.
-- **WhatsApp**: run `whatsapp_setup` with `start`, then ask the owner to scan
-  the code in Settings > Connections > WhatsApp with their phone. The code is
-  never shown in Chat. Sending always needs their approval in a Signoff.
+- **WhatsApp**: run `extensions_setup` with `start` for `whatsapp`, then ask
+  the owner to scan the code on the WhatsApp card (Settings, Connections) with
+  WhatsApp on their phone (Settings, Linked devices, Link a device). The code
+  is never shown in Chat, and you never ask for it. Sending always needs their
+  approval in a Signoff.
 - **Google** (Gmail, Google Calendar): run the Google set-up above. The owner
   approves it once on a card, and signs in to Google themselves in the live
   browser view; never ask for or type their Google password.
 - **Slack**: when the owner's chat tool is Slack, or they ask for Slack, read
   `agentic-management/set-up-slack` and follow it instead of a plain browser
-  sign-in. You do every step in the agent browser; the owner copies nothing.
-- **Telegram and Fastmail** are optional parts of the installation itself and
-  cannot be added from a conversation. Record the request as open.
+  sign-in. You do every step in the agent browser, then hand in the two tokens
+  (`app_token` and `user_token`) with `extensions_setup` `give`; the owner
+  copies nothing.
+- **Telegram**: Ordubashy sets it up with `telegram_setup`, and the owner
+  presses Start on the link the card shows.
 
 ## Completing
 

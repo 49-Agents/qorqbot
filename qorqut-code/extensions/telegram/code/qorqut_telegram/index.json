@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "entries": [
+    {
+      "id": "telegram-guidance",
+      "path": "qorqut_telegram/guidance.md",
+      "parameters": [],
+      "source_site": "qorqut_telegram/extension.py:guidance"
+    }
+  ]
+}

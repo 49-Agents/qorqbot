@@ -59,12 +59,15 @@ class DefaultsTest(unittest.TestCase):
         with self.db.read() as uow:
             return [dict(r) for r in uow.connection.execute("SELECT * FROM reminders ORDER BY recipient_id")]
 
-    def test_all_roles_and_runtimes_enroll_on_normal_pass_and_new_agents_follow(self):
+    def test_every_role_but_the_overseer_and_every_runtime_enroll_on_normal_pass_and_new_agents_follow(self):
         identities = [self.agent(role=role, runtime=runtime) for role, runtime in
-                      [("ordubashy", "codex"), ("global-worker", "claude-code"), ("learning-applier", "codex")]]
+                      [("ordubashy", "codex"), ("global-worker", "claude-code"), ("global-worker", "codex")]]
+        # The Overseer has no browser and no reminder tools, so it gets no cleanup reminder.
+        overseer = self.agent(role="learning-applier", runtime="claude-code")
         self.assertEqual(self.reminders(), [])  # construction/inspection is inert
         self.reconcile()
         self.assertEqual({r["recipient_id"] for r in self.reminders()}, set(identities))
+        self.assertNotIn(overseer, {r["recipient_id"] for r in self.reminders()})
         for row in self.reminders():
             self.assertEqual(row["state"], "scheduled")
             self.assertEqual(row["creator_id"], self.owner)

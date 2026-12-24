@@ -35,22 +35,39 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Protocol
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib
 import logging
 from pathlib import Path
 import re
 from types import MappingProxyType
 
-from qorqut_operations.contracts import DomainError
+from qorqut_operations.contracts import DomainError, PolicyDecision
 
 LOGGER = logging.getLogger(__name__)
+
+# What reaches other people in the owner's name (an email, a message, a calendar invitation) is proposed by the coordinator
+# alone: a worker sends him the request and he prepares the whole Signoff. The refusal says so.
+OWNER_SENDS_REFUSAL = ("Only Ordubashy proposes an email, a message or a calendar invitation to other people. Send him one "
+                       "message (agents_message_send) with the Task, who it goes to, what it answers and the text you "
+                       "suggest; he prepares the Signoff.")
+
+
+def owner_sends_decision(role_id):
+    """For the policy rule of a tool that sends in the owner's name: the refusal for every role but the coordinator, and
+    None for him, so that the tool's own rule goes on to decide. The text reaches the refused caller as the error message."""
+    if role_id != "ordubashy":
+        return PolicyDecision("deny", "owner_sends_ordubashy_only", {"refusal": OWNER_SENDS_REFUSAL})
 
 EXTENSION_ID = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 FACTORY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*):([A-Za-z_][A-Za-z0-9_]*)$")
 SOURCE_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 # The name of the arrival source the host's own email engine is; no extension's source may take it.
 BUILT_IN_MAIL_SOURCE = "mail_engine"
+# What one source of ``owner_input_sources()`` gives: the methods the host asks of it (receipts, evidence, wake
+# reconciliation).
+OWNER_INPUT_SOURCE_METHODS = ("association", "references", "authorize", "reconcile", "record", "evidence",
+                              "owner_predicate")
 ASSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
@@ -148,12 +165,13 @@ class CalendarProvider:
     as ``adapter(connection_id, config, transport=None)`` that is a context manager with the host's calendar provider
     methods (``qorqut.calendar.providers.Provider`` is its base). It grants nothing: access still requires the Global
     calendar capability and the host's calendar authority. ``sends_invitations`` says whether the provider itself tells
-    an event's guests about a new, changed or cancelled event."""
+    an event's guests about a new, changed or cancelled event: True when it does, False when it certainly tells nobody,
+    None when it cannot say. A provider that says nothing must never be reported as having sent nothing."""
 
     name: str
     adapter: Callable
     connections: Callable | None = None
-    sends_invitations: bool = False
+    sends_invitations: bool | None = None
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not SOURCE_KEY.fullmatch(self.name):
@@ -330,12 +348,15 @@ SETUP_STARTERS = frozenset({"owner", "ordubashy"})
 class SetupStatus:
     """What a set-up handler knows of its extension. ``not_installed`` and ``unsupported`` are the registry's, never a
     handler's. ``note`` is the owner's plain sentence and never holds a key, a code, a path or an image; ``image`` says a
-    pairing code image can be fetched now; ``open_url`` is where the owner's browser goes next for a sign-in."""
+    pairing code image can be fetched now; ``link`` is the address the owner opens on the device that has the outside
+    service (a pairing whose code is in the link), served to the owner's card and stored nowhere; ``open_url`` is where the
+    owner's browser goes next for a sign-in."""
 
     state: str
     note: str = ""
     image: bool = False
     open_url: str | None = None
+    link: str | None = None
 
     def __post_init__(self):
         if self.state not in SETUP_STATES:
@@ -344,6 +365,8 @@ class SetupStatus:
             raise _invalid("A set-up status note is text and its image flag is true or false")
         if self.open_url is not None and not isinstance(self.open_url, str):
             raise _invalid("A set-up status open_url is text")
+        if self.link is not None and (not isinstance(self.link, str) or not self.link):
+            raise _invalid("A set-up status link is text, or left out")
 
 
 @dataclass(frozen=True)
@@ -402,7 +425,9 @@ class Extension:
         return ()
 
     def history(self):
-        """``HistoryContribution`` values: the extension's exported tables and explicit exclusions (no secrets)."""
+        """``HistoryContribution`` values: the extension's exported tables and explicit exclusions (no secrets). Only
+        today's extensions declare it: a contract extension's own tables are recorded tables, which the store's record
+        classifies itself (``extension_registry.CONTRACT_PARTS`` does not take ``history``)."""
         return ()
 
     def package_validators(self):
@@ -529,6 +554,42 @@ class Extension:
         return WebContribution()
 
 
+class _Counting(Mapping):
+    """A name -> value map of what the selected extensions give, read through the selection at every use: an entry counts
+    only while the extension that gave it counts (``ExtensionSet.bind_readiness``). ``entries`` maps each name to
+    ``(extension id, value)``."""
+
+    def __init__(self, entries, ready):
+        self._entries, self._ready = dict(entries), ready
+
+    def _counted(self):
+        asked = {}
+        for name, (ext_id, value) in self._entries.items():
+            if ext_id not in asked:
+                asked[ext_id] = bool(self._ready(ext_id))
+            if asked[ext_id]:
+                yield name, value
+
+    def __getitem__(self, name):
+        entry = self._entries.get(name)
+        if entry is None or not self._ready(entry[0]):
+            raise KeyError(name)
+        return entry[1]
+
+    def __contains__(self, name):
+        entry = self._entries.get(name)
+        return entry is not None and bool(self._ready(entry[0]))
+
+    def __iter__(self):
+        return iter([name for name, _ in self._counted()])
+
+    def __len__(self):
+        return sum(1 for _ in self._counted())
+
+    def __repr__(self):
+        return f"{type(self).__name__}({dict(self._counted())!r})"
+
+
 @dataclass(frozen=True)
 class ExtensionSet:
     """The immutable selection: validated extensions in id order, and the lookups core consumes."""
@@ -560,7 +621,9 @@ class ExtensionSet:
                 raise _invalid("Global discovery requires the extension's own operation declarations")
             global_discovery.update(names)
         object.__setattr__(self, "global_discovery_operations", frozenset(global_discovery))
-        object.__setattr__(self, "sources", SourceHandlers(handler for extension in self.extensions
+        object.__setattr__(self, "_readiness", None)
+        object.__setattr__(self, "sources", SourceHandlers(self._counted_source(extension.id, handler)
+                                                          for extension in self.extensions
                                                           for handler in extension.sources()))
         validators, calendars, connections, statuses = {}, {}, {}, {}
         for extension in self.extensions:
@@ -571,11 +634,11 @@ class ExtensionSet:
             for provider in extension.calendar_providers():
                 if not isinstance(provider, CalendarProvider) or provider.name in calendars:
                     raise _invalid("Duplicate or invalid calendar provider")
-                calendars[provider.name] = provider
+                calendars[provider.name] = (extension.id, provider)
             for connection in extension.native_connections():
                 if not isinstance(connection, NativeConnection) or connection.name in connections:
                     raise _invalid("Duplicate or invalid native connection")
-                connections[connection.name] = connection
+                connections[connection.name] = (extension.id, connection)
             for code, status in dict(extension.error_statuses()).items():
                 if code in statuses or type(status) is not int or not 400 <= status <= 599:
                     raise _invalid(f"Duplicate or invalid error mapping: {code}")
@@ -594,12 +657,16 @@ class ExtensionSet:
                 arrival_sources.append(source)
         object.__setattr__(self, "mail_arrival_sources", tuple(arrival_sources))
         object.__setattr__(self, "package_validators", MappingProxyType(validators))
-        object.__setattr__(self, "calendar_providers", MappingProxyType({name: item.adapter for name, item in calendars.items()}))
-        object.__setattr__(self, "calendar_sends_invitations", MappingProxyType(
-            {name: item.sends_invitations for name, item in calendars.items()}))
-        object.__setattr__(self, "calendar_connections", MappingProxyType(
-            {name: item.connections for name, item in calendars.items() if item.connections is not None}))
-        object.__setattr__(self, "native_connections", MappingProxyType(connections))
+        # What a contract extension gives to calendars and native connections is read through the selection at each use,
+        # so it counts only while the extension is ready (``bind_readiness``).
+        object.__setattr__(self, "calendar_providers", _Counting(
+            {name: (owner, item.adapter) for name, (owner, item) in calendars.items()}, self.ready))
+        object.__setattr__(self, "calendar_sends_invitations", _Counting(
+            {name: (owner, item.sends_invitations) for name, (owner, item) in calendars.items()}, self.ready))
+        object.__setattr__(self, "calendar_connections", _Counting(
+            {name: (owner, item.connections) for name, (owner, item) in calendars.items()
+             if item.connections is not None}, self.ready))
+        object.__setattr__(self, "native_connections", _Counting(connections, self.ready))
         object.__setattr__(self, "error_statuses", MappingProxyType(statuses))
         object.__setattr__(self, "integration_adapter", adapters[0] if adapters else None)
         for hook in ("policy_rules", "private_signoffs", "signoff_outcomes", "operation_guidance", "owner_input_sources"):
@@ -611,8 +678,8 @@ class ExtensionSet:
                         raise _invalid(f"Duplicate or invalid {hook} key: {key}")
                     if hook != "owner_input_sources" and (key not in declared or not callable(value)):
                         raise _invalid(f"{hook} must name this extension's own operation: {key}")
-                    if hook == "owner_input_sources" and not all(callable(getattr(value, method, None)) for method in
-                        ("association", "references", "authorize", "reconcile", "record", "evidence", "owner_predicate")):
+                    if hook == "owner_input_sources" and not all(callable(getattr(value, method, None))
+                                                                for method in OWNER_INPUT_SOURCE_METHODS):
                         raise _invalid(f"Incomplete owner input source: {key}")
                     values[key] = value
             object.__setattr__(self, hook, MappingProxyType(values))
@@ -630,6 +697,40 @@ class ExtensionSet:
 
     def __bool__(self):
         return bool(self.extensions)
+
+    def bind_readiness(self, ready):
+        """Say which extensions count. ``ready(extension id)`` is asked at each use of what an extension gives only while it
+        is ready: its mail accounts, calendar providers and native connections, the new events of its inbox sources, its
+        owner reminder transport and its reply cards. Until this is called every extension counts."""
+        object.__setattr__(self, "_readiness", ready)
+
+    def ready(self, ext_id) -> bool:
+        """Whether the extension ``ext_id`` counts now (``bind_readiness``)."""
+        return self._readiness is None or bool(self._readiness(ext_id))
+
+    def owner_transport(self):
+        """``(extension, transport)`` of the one selected extension whose owner reminder transport counts now, or None.
+
+        A transport counts only while its extension is ready, asked at each use, so while Telegram is not set up a
+        reminder for the owner stays pending and visible exactly as it does on an installation that has no transport
+        at all. The declaration itself is asked of every extension each time, so a status change needs no rebuild."""
+        for extension in self.extensions:
+            transport = extension.owner_notifications()
+            if transport is not None and self.ready(extension.id):
+                return extension, transport
+        return None
+
+    def _counted_source(self, ext_id, handler):
+        """``handler`` with ``targets``, which makes new events, giving none while the extension does not count. The rest
+        of the handler (its rows, what shows a stored event, its pointer and reference) stays as it was declared, so an
+        event already stored stays visible. A handler with no ``targets``, or no handler at all, is returned as it is."""
+        if not isinstance(handler, SourceHandler) or handler.targets is None:
+            return handler
+        targets = handler.targets
+
+        def counted(*arguments, **options):
+            return targets(*arguments, **options) if self.ready(ext_id) else []
+        return replace(handler, targets=counted)
 
     @property
     def ids(self):
@@ -660,10 +761,13 @@ class ExtensionSet:
         return MappingProxyType({extension.id: extension for extension in self.extensions})
 
     def mail_accounts(self):
-        """The mail accounts every selected extension wants the built-in engine to hold right now (plain dicts). An
-        extension whose hook fails contributes nothing this time and is named in the log; it never stops the others."""
+        """The mail accounts every selected extension that counts wants the built-in engine to hold right now (plain
+        dicts; ``bind_readiness``: an extension that is not ready is not asked). An extension whose hook fails contributes
+        nothing this time and is named in the log; it never stops the others."""
         accounts = []
         for extension in self.extensions:
+            if not self.ready(extension.id):
+                continue
             try:
                 found = tuple(extension.mail_accounts())
             except Exception:  # noqa: BLE001 - one extension's account read must not keep the engine from the rest

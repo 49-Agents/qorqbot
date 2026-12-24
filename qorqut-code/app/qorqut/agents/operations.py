@@ -175,7 +175,12 @@ class AgentOperations:
         if ctx.principal_kind == "agent":
             require_worker_manager(ctx, uow, identity)
 
-    def register(self, registry, application=None):
+    def register(self, registry, application=None, *, extension_capabilities=()):
+        """Register the agent tools. ``extension_capabilities`` are the global capabilities that the loaded contract
+        extensions declare (``ExtensionSet.global_capabilities``): they join the registry's own, so the scope of
+        ``agents_create`` and ``agents_update`` offers them although the registry only takes them when each extension's
+        install has succeeded. The profile check at call time (``AgentProfile.from_dict``) reads the registry then, so a
+        capability of an extension whose install failed is still refused there."""
         if application:
             from .briefing import WorkBriefing
             self.resolver.work_briefing = WorkBriefing(application)
@@ -193,7 +198,8 @@ class AgentOperations:
                 global_capability="read_global_context",
                 resolve_namespace=self.roster_namespace if name == "agents_list" else None,
                 read=lambda ctx, args, options, uow, operation=name: self.read(operation, ctx, args, options, uow)))
-        editable = {**EDITABLE, "scope": scope_schema(GLOBAL_CAPABILITIES | frozenset(getattr(registry, "extension_global_capabilities", ())))}
+        editable = {**EDITABLE, "scope": scope_schema(GLOBAL_CAPABILITIES | frozenset(getattr(registry, "extension_global_capabilities", ()))
+                                                      | frozenset(extension_capabilities))}
         mutations = {
             "agents_create": ({**editable, "runtime": {"enum": ["claude-code", "codex"]}}, []),
             "agents_update": ({"agent_id": UUID_SCHEMA, "changes": {"type": "object", "additionalProperties": False, "properties": editable, "minProperties": 1}}, ["agent_id", "changes"]),

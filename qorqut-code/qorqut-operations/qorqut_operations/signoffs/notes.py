@@ -10,6 +10,7 @@ from qorqut_operations.tasks.history import HistoricalReferences
 from qorqut_operations.team_channel import reject_owner_team_write
 from qorqut_operations.discussion.threads import RELAY, attribution, read_attribution, save_attribution
 from .lookup import LOCATED
+from .prefix import SIGNOFF_ID, complete_signoff_id
 
 
 def eligible(uow, signoff_id):
@@ -43,17 +44,18 @@ class SignoffNotes:
 
     def descriptors(self):
         NOTE_REFS = note_refs_schema(self.service.ports.references.targets)
-        fields = {'scope': {'enum': ['project','global']}, 'signoff_id': {'type':'string','minLength':1,'maxLength':200}}
+        fields = {'scope': {'enum': ['project','global']}, 'signoff_id': SIGNOFF_ID}
         # Both name one Signoff: its review scope is found from the id when the caller selects none.
         common = dict(supports_signoff=False, scope_kinds=frozenset({'project','global'}),
             locate_scope=self.service.lookup, description=LOCATED,
             global_capability='read_global_context', resolve_namespace=lambda c,a:'global' if a.get('scope')=='global' else 'project:'+(c.project_id or ''))
         return (OperationDescriptor('signoffs_notes_list', schema({**fields,
             'before': {'type':'integer','minimum':1}, 'limit': {'type':'integer','minimum':1,'maximum':100}}, ('signoff_id',)),
-            **common, effect_kind='read', read=lambda c,a,o,u:self.read(c,a,u)),
+            **common, complete_references=complete_signoff_id('signoffs_notes_list'),
+            effect_kind='read', read=lambda c,a,o,u:self.read(c,a,u)),
             OperationDescriptor('signoffs_comment', schema({**fields,
             'text': {'type':'string','minLength':1,'maxLength':20000}, 'refs': NOTE_REFS, 'summary': SUMMARY, 'relay': RELAY}, ('signoff_id','text')),
-            **common, prepare=self.prepare, apply=self.apply))
+            **common, complete_references=complete_signoff_id('signoffs_comment'), prepare=self.prepare, apply=self.apply))
 
     def context(self, ctx, args, uow):
         if args.get('scope') == 'global':

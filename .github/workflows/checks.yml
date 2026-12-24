@@ -17,8 +17,6 @@ jobs:
       backend: ${{ steps.select.outputs.backend }}
       dashboard: ${{ steps.select.outputs.dashboard }}
       distribution: ${{ steps.select.outputs.distribution }}
-      connectors: ${{ steps.select.outputs.connectors }}
-      connector_selection: ${{ steps.select.outputs.connector_selection }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -242,8 +240,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.distribution == 'true'
     uses: ./.github/workflows/release-checks.yml
-    with:
-      connectors: ${{ needs.changes.outputs.connector_selection }}
 
   checks-passed:
     # The one check the branch rules require. A job that calls another workflow is

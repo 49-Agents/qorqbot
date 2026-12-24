@@ -167,11 +167,13 @@ class ReminderDelivery:
                 [(utc_now(), WITHDRAWN, recipient, event_id) for event_id in event_ids])
 
     def owner_receipt(self, uow, payload):
-        for extension in self.runtime.selection.extensions:
-            transport = extension.owner_notifications()
-            if transport is not None:
-                return transport.publish(uow, payload, self.service)
-        return None  # No selected transport: retain the due occurrence and retry after configuration.
+        """Hand the occurrence to the owner's transport while one counts now (``ExtensionSet.owner_transport``: the
+        transport of an extension that is not ready gives none, so the occurrence stays due on the reminder record)."""
+        chosen = self.runtime.selection.owner_transport()
+        if chosen is None:
+            # No selected transport that counts now: retain the due occurrence and retry after configuration.
+            return None
+        return chosen[1].publish(uow, payload, self.service)
 
 
 __all__ = ["EVENT_TYPE", "OUTBOX_SOURCE", "ReminderDelivery", "SOURCE_TYPE", "current_payload", "event_occurrence", "pointer",

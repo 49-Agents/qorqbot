@@ -361,6 +361,8 @@ LAUNCHER = """
 import json, os
 from pathlib import Path
 TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY, SLACK_FACTORY = "treg:create", "openrouter:create", "whatsapp:create", "google:create", "slack:create"
+TELEGRAM_FACTORY = "telegram:create"
+FASTMAIL_FACTORY = "fastmail:create"
 def read_json(path): return json.loads(Path(path).read_text())
 def save_json(path, value): Path(path).write_text(json.dumps(value))
 def installation_processes(root): return []
@@ -371,6 +373,8 @@ def stop_managed_hosts(root, env): pass
 def stop_agent_browsers(root): pass
 def verify(runtime): return read_json(Path(runtime) / "PAYLOAD.json")
 def prepare(root, env): pass
+def initialize_check(root, env): pass
+def migrate_instance(root, env): pass
 def initialize(root, env): pass
 """
 
@@ -381,6 +385,14 @@ class RestoreFailed(RuntimeError): pass
 def log(event, root):
     with open(os.environ['CARRY_LOG'], 'a') as stream:
         stream.write(event + ' ' + json.loads((root / 'runtime/PAYLOAD.json').read_text())['version'] + '\\n')
+def backup(root, env, record, save, progress):
+    if os.environ.get('CARRY_MODE') == 'refuse':
+        raise ValueError('The instructions need attention.')
+    progress('backup', 'running')
+    record['phase'] = 'backed-up'
+    record['carry'] = {'backup': '.update-staging/carry-backup', 'paths': []}
+    save(record)
+    progress('backup', 'done')
 def run(root, env, record, save, progress, instance_lock):
     mode = os.environ.get('CARRY_MODE', 'none')
     log('run', root)
@@ -490,13 +502,14 @@ class UpdaterTests(StoreCase):
             self.update(CHECK_BEFORE_RECORD="1")
         self.assertEqual(self.state(), ("restored-before-start", "old", "old launcher\n"))
 
-    def test_no_carry_skips_its_four_steps(self):
+    def test_no_carry_still_backs_up_and_skips_its_other_steps(self):
         self.core_store()
         updater = load_updater(self.root / "runtime/update.py")
         progress = updater.Progress()
         self.assertEqual(self.update(progress), 0)
         states = {row['id']: row['state'] for row in progress.value['steps']}
-        self.assertEqual([states[name] for name in ('backup', 'database', 'instructions', 'agents')], ['skipped'] * 4)
+        self.assertEqual([states[name] for name in ('backup', 'database', 'instructions', 'agents')],
+                         ['done', 'skipped', 'skipped', 'skipped'])
         self.assertTrue(self.passed())
 
     def test_new_store_target_is_carried_and_final_gate_runs(self):

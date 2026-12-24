@@ -125,6 +125,9 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     programs = ProgramRegistry()
     runtime = build_runtime(workspace, paths=paths, database=database, job_programs=programs, context=context,
                             extensions=extensions, make_tables=make_tables)
+    # The service's own origins, in the order it was given them (the dashboard's address is the first). A set-up that has
+    # no request of its own reads it here, for a link the owner opens in a browser (``Runtime.service_origins``).
+    runtime.service_origins = tuple(origins)
     if nightly_maintenance is _DEFAULT_MAINTENANCE:
         from qorqut.storage.versioning import NightlyMaintenance
         nightly_maintenance = NightlyMaintenance(runtime.database, runtime.paths, locks=runtime.locks,
@@ -159,9 +162,6 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     runtime.managed_launch = launch
     from qorqut.inbox.broadcasts import BroadcastDispatcher
     runtime.broadcast_dispatcher = BroadcastDispatcher(runtime, runtime.broadcasts, launch)
-    # The email engine child and the new-mail note writer: composed in every installation, started with the other services.
-    from qorqut.mail_engine import compose as compose_mail_engine
-    compose_mail_engine(runtime)
     if model_client_factory is None:
         service_provider = {key: os.environ[key] for key in ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "QORQUT_BACKGROUND_MODEL") if key in os.environ}
         model_client_factory = background_model_factory(local, service_provider)
@@ -223,6 +223,50 @@ def server_class():
     return Server
 
 
+# The extensions that came under the extension contract, in the order their carry-overs run: the module of the carry-over,
+# the old selection entries it replaces (its factory constants) and the old files that need it with no entry left, and the
+# line it names when it fails. Each carry-over is its own module under ``qorqut.bootstrap``.
+CONVERTED = (
+    ("treg", ("TREG_FACTORY",), ("config/treg-key",), "TREG_CARRY_FAILED"),
+    ("openrouter", ("OPENROUTER_FACTORY",), ("config/openrouter-key",), "OPENROUTER_CARRY_FAILED"),
+    ("slack", ("SLACK_FACTORY",), ("private/slack/connection.json",), "SLACK_CARRY_FAILED"),
+    ("whatsapp", ("WHATSAPP_FACTORY",), ("config/whatsapp-personal.json", "private/whatsapp-personal-send.key",
+                                         "private/whatsapp-setup.json", "private/whatsapp"), "WHATSAPP_CARRY_FAILED"),
+    # Telegram keeps nothing of its old set-up in the instance: its factory in the selection alone says an installation made
+    # before needs the carry-over (``qorqut.bootstrap.telegram_carry_over`` says which old configuration file it reads).
+    ("telegram", ("TELEGRAM_FACTORY",), (), "TELEGRAM_CARRY_FAILED"),
+    ("google", ("GOOGLE_FACTORY", "GOOGLE_CALENDAR_FACTORY"), (), "GOOGLE_CARRY_FAILED"),
+    # The email engine never had a selection entry: its private folder alone says an installation needs the carry-over.
+    ("mail", (), ("private/mail-engine",), "MAIL_CARRY_FAILED"),
+    ("fastmail", ("FASTMAIL_FACTORY",), (), "FASTMAIL_CARRY_FAILED"),
+)
+
+
+def carry_over_converted(paths, extensions_config):
+    """Runs the carry-over of every converted extension whose old entry or old file is still in the instance.
+
+    Only the instance's own selection file counts: a start with another selection file changes nothing. A carry-over
+    that fails unexpectedly prints its fixed line and the service starts all the same."""
+    selection_file = paths.instance_root / 'config/extensions.json'
+    if extensions_config is not None and extensions_config.resolve() != selection_file.resolve():
+        return
+    from importlib import import_module
+    from qorqut.installation import extensions_configuration
+    try:
+        entries = extensions_configuration(selection_file).get('extensions')
+    except DomainError:
+        entries = None
+    selected = {entry.get('factory') for entry in entries if isinstance(entry, dict)} if isinstance(entries, list) else set()
+    for name, factories, old_files, failed in CONVERTED:
+        module = import_module(f'qorqut.bootstrap.{name}_carry_over')
+        if (selected.intersection(getattr(module, factory) for factory in factories)
+                or any(os.path.lexists(paths.instance_root / old) for old in old_files)):
+            try:
+                module.carry_over(paths.instance_root)
+            except Exception:  # The service starts even if an unexpected carry-over error occurs.
+                print(getattr(module, failed), file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=instruction_text('main-shared-qorqut-dashboard-and-http-mcp-service'))
     parser.add_argument("--workspace", type=Path, default=None)
@@ -259,6 +303,9 @@ def main(argv=None):
         # An unfinished install of today's extensions stops the start before anything else is changed.
         from qorqut.bootstrap.extension_install import require_complete
         require_complete(paths)
+        # An installation made before an extension came under the extension contract is carried over before the selection is
+        # read: the contract folder is refused while its id is still selected, and its files must be where it reads them.
+        carry_over_converted(paths, args.extensions_config)
         # A pending extension change (install, update or removal) is applied here, before the selection is read.
         # Its tables are made then, which needs the selection; it is read once, by the first that asks.
         from qorqut.bootstrap.extension_change import apply_pending

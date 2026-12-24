@@ -100,12 +100,13 @@ The host composes the following retained capabilities. Each links to its contrac
   [agent browser backend](docs/AGENT-BROWSER-BACKEND.md), [command recovery](docs/BROWSER-COMMAND-RECOVERY.md),
   and [owner-directed code sessions](docs/OWNER-DIRECTED-CODE-SESSIONS.md).
 - **Everyday integrations.** [Email ownership](docs/EMAIL-OWNERSHIP.md) (the core has no mailbox model; Email Management
-  is guidance and the optional Fastmail provider is a separate package); [Calendar](docs/CALENDAR.md) (Google Calendar, plus
-  Fastmail CalDAV through the optional extension;
+  is guidance and Fastmail mail is a built-in extension under the built-in email engine); [Calendar](docs/CALENDAR.md) (Google Calendar, plus
+  Fastmail CalDAV through the built-in Fastmail extension;
   the owner's personal event labels are private dashboard notes that never change a provider event);
-  [Telegram](docs/TELEGRAM-OWNER-BRIDGE.md) (optional, disabled by default, three topics: Ordubashy, Signoffs and
-  urgent); and WhatsApp ([signoffs](docs/v1.2/WHATSAPP_SIGNOFFS.md), [personal tools](app/tools/whatsapp-personal/README.md)).
-- **Optional extensions.** Paper (email outreach), content creation and the Fastmail provider are installed independently of the core;
+  [Telegram](docs/TELEGRAM-OWNER-BRIDGE.md) (built in and dormant until it is set up: one private chat then carries
+  Ordubashy, Signoffs and urgent notices, and an older installation keeps its three topics); and WhatsApp
+  ([signoffs](docs/v1.2/WHATSAPP_SIGNOFFS.md), [personal tools](app/tools/whatsapp-personal/README.md)).
+- **Optional extensions.** Paper (email outreach) is installed independently of the core;
   see [Repository ownership](docs/REPOSITORIES.md).
 
 ## Packaging and checks (`app/`)

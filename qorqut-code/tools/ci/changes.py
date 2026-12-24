@@ -21,12 +21,13 @@ INSTALLATION = ("qorqut-code/app/qorqut/bootstrap/", "qorqut-code/app/qorqut/com
                 "qorqut-code/app/qorqut/source_snapshot.py", "qorqut-code/app/qorqut/extensions.py",
                 "qorqut-code/qorqut-operations/qorqut_operations/storage/",
                 "qorqut-code/qorqut-operations/qorqut_operations/contracts.py")
-CONNECTORS = ("extensions/", "services/", "qorqut-code/extensions/telegram/")
-# Extensions built into every download: the distribution check builds their wheels (the WhatsApp helper included;
-# the Google and Slack connections have none) or, for treg, carries its extension folder, each time.
+CONNECTORS = ("extensions/", "services/")
+# Extensions built into every download: the distribution check carries their extension folders, with the WhatsApp helper
+# built into its folder, each time.
 BUNDLED = ("qorqut-code/extensions/treg/", "qorqut-code/extensions/openrouter/",
            "qorqut-code/extensions/whatsapp/", "qorqut-code/extensions/google/",
-           "qorqut-code/extensions/slack/")
+           "qorqut-code/extensions/slack/", "qorqut-code/extensions/mail/", "qorqut-code/extensions/fastmail/",
+           "qorqut-code/extensions/telegram/")
 BACKEND = ("qorqut-code/app/", "qorqut-code/qorqut-operations/", "qorqut-code/qorqut-context/",
            "qorqut-agentic/", "dependencies/", "qorqut-code/tools/")
 # The system layer ships in the package and is imported by every first-party package: its tests and the packaging
@@ -80,19 +81,14 @@ def changed_paths(event, name, head):
 
 
 def connector_selection(paths, *, full=False):
+    """``"all"``/``"none"``: which optional extension bundles this change would qualify. Every extension the app ships is a
+    built-in folder now, so no change selects one; only a shared or unclassified build input asks for ``"all"``."""
     if full:
         return "all"
-    names = set()
     for path in paths:
-        if not select([path])["connectors"]:
-            continue
-        if path.startswith("qorqut-code/extensions/telegram/"):
-            names.add("telegram")
-        elif path.startswith(("extensions/qorqut-fastmail/", "services/email-engine/")):
-            names.add("fastmail")
-        else:
+        if select([path])["connectors"] and not path.startswith("services/email-engine/"):
             return "all"  # Shared contracts/dependencies/installers affect every connector.
-    return ",".join(sorted(names)) or "none"
+    return "none"
 
 
 def main():

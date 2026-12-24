@@ -238,7 +238,9 @@ clickable project rows. One toast is displayed at a time, prioritizing urgent/
 blocking individual deliveries. Project badges and the pane's urgent section
 include pending urgent/blocking items even when snoozed or notification is off.
 The configured [Telegram bridge](TELEGRAM-OWNER-BRIDGE.md) can also deliver Signoff
-notifications. Owner reminders and agent response-inbox delivery are separate.
+notifications, and only while Telegram is set up: its posts come from the bridge, which runs only while Telegram is ready and
+switched on for an agent, so an installation that has not set it up gets no post and no notice, exactly as one that never had
+Telegram. Owner reminders and agent response-inbox delivery are separate.
 
 ## Installation and verification
 

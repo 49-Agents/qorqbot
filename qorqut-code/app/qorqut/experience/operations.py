@@ -15,28 +15,14 @@ where the owner talks about it. Choosing sets the proposal ``approved`` or ``rej
 in words alone decides nothing: the proposal stays waiting, and ``agentic_delta_proposal_revise`` files a new request.
 Nothing here applies an approved proposal.
 
-Every agent adds to the same queue with ``experience_observation_file`` (the owner's decision, 23 November 2026): a rule
-or correction the owner gave on how work is done, a lesson from a mistake, a tool that failed or misled. It is filed at
-once as an observation of no run under the standing cluster ``AGENTS_CLUSTER``, and changes nothing by itself: the weekly
-review reads it like any other observation. The filing agent decides only that the point is about how agents work; where a
-change belongs is the Learning Applier's to work out.
-
-A rule the owner gave (kind ``owner_complaint``) also gets a card for the owner, in the same transaction: an operation
-Signoff of ``experience_rule_check`` (the owner's decision, 24 November 2026), titled "Approve proposed learning", whose one editable
-field is the rule as filed. It checks the agent's wording; it approves no change to an instruction. Approving applies the
-operation: the rule is marked approved by the owner, with the owner's text if the owner edited it. Rejecting deletes the
-rule (``rule_check_updated``, through the Signoff status observer); the owner's note reaches the filing agent as every
-decision on its own Signoff does. A rule a delta proposal already names is marked rejected instead of deleted. With no
-answer the rule stays in the queue, marked not checked. The operation is the host's own: no agent is offered it as a tool,
-and it is always held for the owner.
+Agents raise flares (``experience/flares.py``) to mark points for the Learning Applier.
+``experience_observation_file`` is retired.
 
 Every observation also says what kind of problem it is and where it can be seen. Its class (``class``, the slug of a row
 of ``experience_classes``) is required of the extraction, and a slug that is not a class is refused with the existing slugs listed. The
 Learning Applier adds a class with ``experience_class_add`` when none fits and reads the classes with their counts through
 ``experience_classes_list``. An extraction's observations name their class and their events (``events``, the ids of Trace
-events), both required. What an agent files itself names a class only if it wants to: without one the class is taken from
-``kind`` (the three kinds that have a class of the same name, ``KIND_CLASSES``) or left empty, so an agent that files as it
-always did is never refused. ``kind`` is unchanged: the class is an addition to it.
+events), both required.
 
 Every other write tool belongs to the active Learning Applier in person; the lists are also read by the owner and
 Ordubashy.
@@ -50,17 +36,16 @@ import re
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, ref, schema, timestamp, utc_clock
-from qorqut_operations.contracts import (DomainError, FieldChange, InvocationOptions, PreparedChange, PreviewResource,
-                                         StructuredPreview, new_id, plain)
+from qorqut_operations.contracts import (DomainError, InvocationOptions, new_id, plain)
 
 from qorqut.trace import instructions as trace_instructions
 
 from . import tools
-from .access import applier, filer, is_applier, reader
+from .access import applier, is_applier, reader
 from .runs import EXTRACTION, REVIEW, TITLES, Runs
-from .schema import (APPROVED, CHECK_APPROVED, CHECK_REJECTED, CLASSES, CLUSTERS, CORE, EXTENSION, KIND_CLASSES, LINKS,
-                     OBSERVATION_KINDS, OBSERVATIONS, PLUGIN, PROPOSALS, PROPOSAL_STATES, REJECTED, RUNS, SEED_CLASSES,
-                     TARGET_KINDS, UNCHECKED, WAITING)
+from .schema import (APPROVED, CLASSES, CLUSTERS, CORE, EXTENSION, LINKS,
+                     OBSERVATION_KINDS, OBSERVATIONS, PLUGIN, PROPOSALS, PROPOSAL_STATES, REJECTED, RUNS,
+                     TARGET_KINDS, WAITING)
 
 LOG = logging.getLogger(__name__)
 
@@ -73,22 +58,8 @@ INTERN = ('The clusterings were made of observations by an inexperienced intern.
 # problem, so a delta proposal links the observations in it and never the cluster (``check_links``).
 AGENTS_CLUSTER = 'filed-by-agents'
 AGENTS_CLUSTER_LABEL = 'Filed by agents'
-AGENTS_CLUSTER_DESCRIPTION = (
-    'What agents filed themselves with experience_observation_file: rules and corrections the owner gave on how work is done, '
-    'lessons from their own mistakes, tools that failed or misled them. Not sorted: each observation here stands on its own.')
-FILED_NOTE = ('Filed for the Learning Applier\'s review. It changes nothing by itself: the Learning Applier reads what was filed '
-              'at its weekly review and proposes changes to instructions, skills and tools, which the owner approves.')
-CHECK_NOTE = ('Filed for the Learning Applier\'s review, and the owner now has a card to check the rule\'s wording: do not ask the '
-              'owner about it in chat, and follow the rule from now on. If the owner edits the wording, the owner\'s text replaces '
-              'yours; if the owner rejects the rule, it is removed from the queue and the owner\'s note comes to you. Filing changes '
-              'no instruction by itself: the Learning Applier reads what was filed at its weekly review and proposes changes, which '
-              'the owner approves.')
-# The owner's check of a rule an agent filed from the owner's words: an operation Signoff the filing creates itself.
-OWNER_RULE = 'owner_complaint'
 RULE_CHECK = 'experience_rule_check'
-RULE_CHECK_TITLE = 'Approve proposed learning'
-RULE_RESOURCE = 'experience_rule'
-RULE_TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 2000, 'pattern': r'\S'}
+RETIRED_FILE = ('Retired: raise a flare with flare_raise instead. A flare needs no text; tag the Signoff or Task the owner reacted to in items.')
 EXPLANATION_LIMIT = 8000
 RECENT = timedelta(days=30)
 LAST_WEEK = timedelta(days=7)
@@ -104,13 +75,8 @@ EVENTS_TEXT = ('The Trace events that show it: their ids, as printed on the line
 CLASS_SLUG = {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': r'\S', 'description': (
     'The slug of the class that fits this observation, one of the existing classes. An unknown slug is refused, with the '
     'existing ones listed.')}
-CLASS_SLUG_OPTIONAL = {**CLASS_SLUG, 'description': (
-    'The slug of the class that fits this point, one of the existing classes. Optional: left out, it is taken from kind '
-    '(owner_complaint, agent_failure and tool_problem have a class of the same name; tool_pattern and other have none). '
-    'Given, it must exist: an unknown slug is refused, with the existing ones listed.')}
 EVENTS_REQUIRED = {'type': 'array', 'items': EVENT_ID, 'minItems': 1, 'maxItems': 200, 'uniqueItems': True,
                    'description': EVENTS_TEXT + ' At least one.'}
-EVENTS_OPTIONAL = {'type': 'array', 'items': EVENT_ID, 'maxItems': 200, 'uniqueItems': True, 'description': EVENTS_TEXT}
 NEW_CLASS = {'label': {'type': 'string', 'minLength': 3, 'maxLength': 200, 'pattern': r'\S'},
              'definition': {'type': 'string', 'minLength': 10, 'maxLength': 1000, 'pattern': r'\S'}}
 EVIDENCE = schema({'ref': {'type': 'string', 'minLength': 1, 'maxLength': 300},
@@ -143,7 +109,6 @@ TARGET_NAME = {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': r'
 CLASS_MEANING = ('A class says what kind of problem an observation is, for example an owner complaint, an agent failure or a tool '
                  'problem, so that the kinds can be counted and compared from week to week. It is not a cluster: a cluster '
                  'groups the observations of one same problem, a class groups the observations of one kind of problem.')
-SEEDED_SLUGS = ', '.join(slug for slug, _, _ in SEED_CLASSES)
 
 DESCRIPTIONS = {
     'experience_run_get': (
@@ -204,30 +169,8 @@ DESCRIPTIONS = {
         'what observations name in class. Add a class only when none of the existing ones fits: read experience_classes_list '
         'first. A label that exists already, or differs from an existing one only in capitals and spacing, or a label that gives '
         'an existing slug, is refused. Returns the new class.'),
-    'experience_observation_file': (
-        'Any agent. Files one point about how agents work for the Learning Applier\'s review, at once and with no Signoff: a '
-        'rule or correction the owner gave on how work is done ("never send emails without a Signoff"), a lesson from a '
-        'mistake of yours, or a tool that failed or misled you. You do not work out which instruction, skill or tool should '
-        'change: the Learning Applier reads what was filed at its weekly review and proposes the changes, which the owner '
-        'approves together. Filing changes nothing by itself. Not for work the owner wants done ("make a daily report every '
-        'day for the next year"): that is a Task and its timeline. Not for facts about people, companies or the world: those '
-        'are Context. text says in plain words what happened and what should hold from now on, with the owner\'s exact words '
-        'when the owner said it; name no file or instruction to edit. kind is owner_complaint (the owner said it: a rule, a '
-        'correction or a complaint), agent_failure (a lesson from a mistake, yours or another agent\'s), tool_problem (a tool '
-        'failed, misled or needed a workaround), tool_pattern (the same manual steps again and again) or other. subject is '
-        'who or what it is about: an agent\'s name, a tool, or "all agents". class is optional: the slug of the class that fits. ' + CLASS_MEANING
-        + ' Left out, the class is taken from kind (owner_complaint, agent_failure and tool_problem have a class of the same '
-        'name; tool_pattern and other have none), which is right for most points. Give one to say more: the classes at the start '
-        'are ' + SEEDED_SLUGS + '; the Learning Applier adds more, so a slug that does not exist is refused with the current ones '
-        'listed. You do not add classes. events is optional: the ids of the Trace events that show it, when you have them. '
-        'evidence is optional, up to twelve {ref, quote}: '
-        'where it was seen (ref: a Task id, a Signoff id or the link to a message) and the exact words. Each point is filed '
-        'once. A rule from the owner (owner_complaint) also puts a card before the owner to check its wording: do not ask the '
-        'owner about it in chat as well, and follow the rule from then on.'),
-    RULE_CHECK: (
-        'Not an agent tool. The owner\'s check of a rule an agent filed from the owner\'s words: created by '
-        'experience_observation_file itself and always held for the owner. Approving marks the rule approved by the owner, '
-        'with the owner\'s wording if the owner edited it; rejecting removes it from the queue.'),
+    'experience_observation_file': 'Retired. Raise a flare with flare_raise instead.',
+    RULE_CHECK: 'Retired. Historical owner rule checks remain readable.',
     'agentic_delta_proposal_submit': (
         'Learning Applier only, in a running review and application. File one agentic layer delta proposal: a solution '
         'proposal for the owner to approve or reject. title; problem (what goes wrong, from the observations); change (what to '
@@ -332,12 +275,11 @@ class Experience:
         write('experience_observations_submit',
               {'run_id': IDENTITY, 'observations': {'type': 'array', 'items': OBSERVATION, 'minItems': 1, 'maxItems': 50}},
               ('run_id', 'observations'), self.observations_prepare, self.observations_apply)
-        write('experience_observation_file',
-              {'kind': {'enum': list(OBSERVATION_KINDS)}, 'subject': OBSERVATION['properties']['subject'],
-               'text': OBSERVATION['properties']['text'], 'occurred_at': OBSERVATION['properties']['occurred_at'],
-               'evidence': {'type': 'array', 'items': EVIDENCE, 'maxItems': 12}, 'class': CLASS_SLUG_OPTIONAL,
-               'events': EVENTS_OPTIONAL},
-              ('kind', 'subject', 'text'), self.file_prepare, self.file_apply)
+        self.runtime.registry.register(OperationDescriptor(
+            'experience_observation_file', schema({**GLOBAL, **{key: {} for key in
+                ('kind', 'subject', 'text', 'class', 'events', 'evidence', 'occurred_at')}}),
+            description=DESCRIPTIONS['experience_observation_file'], effect_kind='records',
+            prepare=self.file_prepare, apply=apply_records, exposure=agent, **base))
         write('agentic_delta_proposal_submit',
               {'run_id': IDENTITY, 'title': TITLE, 'problem': PROBLEM, 'change': CHANGE, 'target_kind': TARGET_KIND,
                'target_name': TARGET_NAME, 'observation_ids': IDS, 'cluster_ids': IDS, 'replaces_id': IDENTITY},
@@ -347,17 +289,18 @@ class Experience:
                'target_name': TARGET_NAME, 'observation_ids': IDS, 'cluster_ids': IDS,
                'note': {'type': 'string', 'minLength': 1, 'maxLength': 1000}}, ('proposal_id',),
               self.revise_prepare, self.revise_apply)
-        # The owner's check of a rule: a held operation whose one editable field is the rule's text. It is offered to no
-        # agent (``composition.policy.HOST_STAGED_OPERATIONS``); only the filing stages it, in its own transaction.
+        # Preserve the descriptor for historical Signoff display, including its optional rejection note.
         self.runtime.registry.register(OperationDescriptor(
-            RULE_CHECK, schema({**GLOBAL, 'observation_id': IDENTITY, 'text': RULE_TEXT}, ('observation_id', 'text')),
+            RULE_CHECK, schema({**GLOBAL, 'observation_id': IDENTITY, 'text': {'type': 'string'}},
+                               ('observation_id', 'text')),
             description=DESCRIPTIONS[RULE_CHECK], effect_kind='records', supports_signoff=True, scope_kinds=frozenset({'global'}),
             global_capability='read_global_context', resolve_namespace=lambda ctx, args: 'global', exposure=agent,
-            prepare=self.check_prepare, apply=self.check_apply, validate_targets=self.check_targets,
-            editable_fields=('text',), revise=self.check_revise, rejection_note_optional=True))
+            prepare=self.file_prepare, apply=apply_records, rejection_note_optional=True))
         read('agentic_delta_proposals_list', {'state': {'enum': list(PROPOSAL_STATES)}, 'limit': LIMIT, 'cursor': CURSOR}, (),
              self.proposals_list, shared)
         read('agentic_delta_proposal_get', {'proposal_id': IDENTITY}, ('proposal_id',), self.proposal_get, shared)
+        from .flares import Flares
+        Flares(self).register()
         trace_instructions.register(self)       # instruction_at: the Trace's lookup of past instruction texts
         self.runtime.experience = self
         return self
@@ -689,168 +632,16 @@ class Experience:
         return found['id'] if found else None
 
     def file_prepare(self, ctx, args, options, uow):
-        ctx = filer(self.app, ctx, uow)
-        subject, text = ' '.join(args['subject'].split()), args['text'].strip()
-        # A class that is named must exist. Left out, it is the class of the kind's own name where there is one, else none.
-        if args.get('class') is None:
-            found = self.class_named(uow, KIND_CLASSES[args['kind']]) if args['kind'] in KIND_CLASSES else None
-        else:
-            found = self.class_named(uow, args['class'])
-            if found is None:
-                raise DomainError('validation_error', f'Nothing was filed. No class has the slug "{args["class"].strip()}". '
-                                                      + self.class_choices(uow, ctx))
-        if args.get('occurred_at'):
-            try:
-                datetime.fromisoformat(args['occurred_at'].replace('Z', '+00:00'))
-            except ValueError:
-                raise DomainError('validation_error', 'occurred_at is not an ISO-8601 date or time.') from None
-        same = uow.connection.execute(f'SELECT id FROM {OBSERVATIONS} WHERE created_by=? AND run_id IS NULL AND text=?',
-                                      (ctx.principal_id, text)).fetchone()
-        if same:
-            raise DomainError('validation_error',
-                              f'You filed this point already (observation {same["id"]}). Each point is filed once.')
-        builder = self.builder(ctx, 'experience_observation_file', args, 'File a point for the Learning Applier')
-        cluster = self.agents_cluster(uow)
-        if cluster is None:
-            cluster = AGENTS_CLUSTER
-            builder.record(CLUSTERS, cluster, None, {
-                'id': cluster, 'label': AGENTS_CLUSTER_LABEL, 'description': AGENTS_CLUSTER_DESCRIPTION, 'run_id': None,
-                'created_by': ctx.principal_id, 'created_at': builder.at}, label=AGENTS_CLUSTER_LABEL)
-        identity = new_id()
-        builder.record(OBSERVATIONS, identity, None, {
-            'id': identity, 'run_id': None, 'cluster_id': cluster, 'kind': args['kind'], 'subject': subject, 'text': text,
-            'evidence_json': args.get('evidence', []), 'occurred_at': args.get('occurred_at'),
-            'created_by': ctx.principal_id, 'created_at': builder.at, 'class_id': found['id'] if found else None,
-            'events_json': args.get('events', []),
-            'owner_check': UNCHECKED if args['kind'] == OWNER_RULE else None}, label=subject)
-        return builder.build()
+        raise DomainError('operation_unavailable', RETIRED_FILE)
 
-    def file_apply(self, ctx, plan, uow):
-        ctx = filer(self.app, ctx, uow)
-        rows = apply_records(ctx, plan, uow)
-        row = next(row for change, row in zip(plan.changes, rows) if change.resource.resource_type == OBSERVATIONS)
-        filed = {'id': row['id'], 'kind': row['kind'], 'class': self.class_slug(uow, row['class_id']), 'subject': row['subject'],
-                 'filed_at': row['created_at']}
-        if row['kind'] != OWNER_RULE:
-            return {'filed': filed, 'note': FILED_NOTE}
-        signoff = self.check_request(ctx, row, uow)
-        uow.repository(OBSERVATIONS).update(row['id'], {'check_signoff_id': signoff})
-        return {'filed': filed, 'owner_check': {'state': UNCHECKED, 'signoff_id': signoff}, 'note': CHECK_NOTE}
-
-    # ----- the owner's check of a rule ------------------------------------------------------------------------------------
-
-    def check_request(self, ctx, observation, uow):
-        """Stage the owner's card for a rule just filed, in the filing's transaction, as the filing agent's own proposal of
-        ``experience_rule_check`` with the engine's own authorization, policy binding and target checks. Returns the
-        Signoff's id. A delegated worker's binding is left out: the card's proposer is rebuilt without one at approval, as
-        every proposal's is, and the operation changes only the rule the agent itself just filed."""
-        ctx = replace(ctx, delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
-        descriptor = self.app.registry.get(RULE_CHECK)
-        arguments = self.app.registry.bind_arguments(RULE_CHECK, {
-            'scope': 'global', 'observation_id': observation['id'], 'text': observation['text']})
-        plan = descriptor.prepare(ctx, arguments, InvocationOptions(), uow)
-        decisions = self.app._decisions(ctx, descriptor, plan.expected_targets, plan.changes, uow, namespace=plan.target_namespace)
-        if not any(decision.mode == 'signoff' for decision in decisions.values()):
-            raise DomainError('operation_unavailable', 'The owner\'s check of a rule is not held for the owner by the current '
-                                                       'policy, so the rule was not filed')
-        plan = replace(plan, policy_binding=self.app._binding(ctx, decisions), review_project_id=None,
-                       review_scope=self.app._review_scope(ctx, plan), encoding_version=2, proposer_agent_id=ctx.agent_id,
-                       initiated_by_principal_id=ctx.initiated_by_principal_id)
-        self.app.check_targets(ctx, plan, uow)
-        descriptor.validate_targets(ctx, plan, uow)
-        return self.app.signoffs.stage(ctx, descriptor, plan, InvocationOptions(), uow).signoff['id']
-
-    @staticmethod
-    def checked_rule(uow, identity, principal_id):
-        """The rule a card checks: an owner rule this agent filed itself, still waiting for the owner's check."""
-        row = uow.repository(OBSERVATIONS).get(identity)
-        if row is None or row['run_id'] is not None or row['kind'] != OWNER_RULE or row['created_by'] != principal_id:
-            raise DomainError('not_found', 'No rule of yours filed for the owner\'s check has this id')
-        if row['owner_check'] != UNCHECKED:
-            raise DomainError('invalid_transition', f'The owner already checked this rule ({row["owner_check"]})')
-        return row
-
-    def check_prepare(self, ctx, args, options, uow):
-        ctx = filer(self.app, ctx, uow)
-        row = self.checked_rule(uow, args['observation_id'], ctx.principal_id)
-        if row['check_signoff_id'] is not None:
-            raise DomainError('invalid_transition', 'The owner was already asked to check this rule; filing it asks once')
-        return self.check_plan(ctx, row, args['text'].strip(), uow)
-
-    def check_revise(self, ctx, original, changes, uow):
-        """The owner's edit of the rule's text on a waiting card: the same check with the owner's wording."""
-        ctx = filer(self.app, ctx, uow)
-        text = changes['text'].strip() if isinstance(changes.get('text'), str) else ''
-        if not text or len(text) > 2000:
-            raise DomainError('validation_error', 'The rule is 1 to 2000 characters of text')
-        row = self.checked_rule(uow, plain(original.arguments)['observation_id'], ctx.principal_id)
-        return self.check_plan(ctx, row, text, uow)
-
-    def check_plan(self, ctx, row, text, uow):
-        name = uow.connection.execute('SELECT display_name FROM principals WHERE id=?', (row['created_by'],)).fetchone()
-        builder = PlanBuilder(ctx, RULE_CHECK, {'scope': 'global', 'observation_id': row['id'], 'text': text}, RULE_CHECK_TITLE,
-                              clock=self.clock, namespace='global', affected_scope={'kind': 'global'})
-        resource = builder.expect(ref(OBSERVATIONS, row['id'], None, tables=builder.tables), row)
-        builder.changes.append(PreparedChange('record', resource, 'update', {'text': text, 'owner_check': CHECK_APPROVED}))
-        # What the owner reads: the rule as filed (the one editable field), whom it applies to, and who filed it.
-        label = PreviewResource(RULE_RESOURCE, row['id'], 'Rule')
-        builder.resources.append(label)
-        builder.previews.append(StructuredPreview(label, (
-            FieldChange('text', None, text), FieldChange('applies_to', None, row['subject']),
-            FieldChange('filed_by', None, (name['display_name'] if name else None) or row['created_by']))))
-        builder.effects.append('After approval, the rule is marked approved by the owner in the Learning Applier\'s queue, with '
-                               'this wording. No instruction, skill or tool changes until the weekly review.')
-        return builder.build()
-
-    def check_targets(self, ctx, plan, uow):
-        """Approval rechecks that the rule is still there, still the proposer's, and still waiting for the check."""
-        args = plain(plan.arguments)
-        self.checked_rule(uow, args['observation_id'], plan.principal_id)
-        changes = [change for change in plan.changes if change.resource.resource_type == OBSERVATIONS]
-        if len(plan.changes) != 1 or len(changes) != 1 or plain(changes[0].values) != {'text': args['text'], 'owner_check': CHECK_APPROVED}:
-            raise DomainError('invalid_plan', 'Prepared rule check is invalid')
-
-    def check_apply(self, ctx, plan, uow):
-        self.check_targets(ctx, plan, uow)
-        args = plain(plan.arguments)
-        row = uow.repository(OBSERVATIONS).update(args['observation_id'], {
-            'text': args['text'], 'owner_check': CHECK_APPROVED, 'checked_at': timestamp(self.clock)})
-        return {'rule': {'id': row['id'], 'owner_check': row['owner_check'], 'text': row['text']}}
-
-    def rule_check_updated(self, before, after, uow):
-        """A card follows the owner: an edit's new card becomes the rule's card, and a rejection deletes the rule, or marks
-        it rejected where a delta proposal already names it. An approval is the operation's own apply."""
-        rows = uow.connection.execute(f'SELECT id, owner_check FROM {OBSERVATIONS} WHERE check_signoff_id=?', (after['id'],)).fetchall()
-        for row in rows:
-            if after.get('superseded_by_id') and not before.get('superseded_by_id'):
-                uow.repository(OBSERVATIONS).update(row['id'], {'check_signoff_id': after['superseded_by_id']})
-            elif after.get('state') == 'rejected' and row['owner_check'] == UNCHECKED:
-                self.reject_rule(uow, row['id'])
-
-    def reject_rule(self, uow, identity):
-        named = uow.connection.execute(f"SELECT 1 FROM {LINKS} WHERE target_type='observation' AND target_id=? LIMIT 1",
-                                       (identity,)).fetchone()
-        if named:
-            uow.repository(OBSERVATIONS).update(identity, {'owner_check': CHECK_REJECTED, 'checked_at': timestamp(self.clock)})
-        else:
-            uow.repository(OBSERVATIONS).delete(identity)
-
-    def settle_checks(self, uow):
-        """Follow every edit and rejection the Signoff observer missed. Returns the ids of the rules it rejected."""
-        for _ in range(20):                           # an edit's card may itself have been edited; each pass is one step
-            moved = uow.connection.execute(
-                f"SELECT o.id, s.superseded_by_id FROM {OBSERVATIONS} o JOIN signoffs s ON s.id=o.check_signoff_id "
-                f"WHERE o.owner_check='{UNCHECKED}' AND s.superseded_by_id IS NOT NULL AND s.operation_name=?",
-                (RULE_CHECK,)).fetchall()
-            if not moved:
-                break
-            for row in moved:
-                uow.repository(OBSERVATIONS).update(row['id'], {'check_signoff_id': row['superseded_by_id']})
+    def retire_checks(self, uow):
+        """Withdraw rule-check cards still awaiting the owner, without changing observations."""
         rows = uow.connection.execute(
-            f"SELECT o.id FROM {OBSERVATIONS} o JOIN signoffs s ON s.id=o.check_signoff_id "
-            f"WHERE o.owner_check='{UNCHECKED}' AND s.state='rejected' AND s.operation_name=?", (RULE_CHECK,)).fetchall()
+            "SELECT id, review_project_id FROM signoffs WHERE operation_name=? "
+            "AND state='pending' AND superseded_by_id IS NULL", (RULE_CHECK,)).fetchall()
         for row in rows:
-            self.reject_rule(uow, row['id'])
+            signoff = uow.repository('signoffs', project_id=row['review_project_id']).get(row['id'], required=True)
+            self.runtime.signoffs._update(signoff, {'state': 'cancelled'}, uow)
         return [row['id'] for row in rows]
 
     # ----- delta proposals ------------------------------------------------------------------------------------------------
@@ -1078,14 +869,7 @@ class Experience:
     def signoff_updated(self, before, after, uow):
         """Called inside the transaction of every Signoff status update (``SignoffDomains.observe``). A proposal follows the
         owner's choice on its approval request. It never raises: a decision the owner made is never refused because of this
-        record, and ``settle`` makes up for a miss. A rule's card is followed the same way (``rule_check_updated``, made up
-        for by ``settle_checks``)."""
-        if after.get('operation_name') == RULE_CHECK:
-            try:
-                self.rule_check_updated(before, after, uow)
-            except Exception:  # noqa: BLE001 - see above
-                LOG.warning('A rule did not follow the decision on its card %s', after.get('id'), exc_info=True)
-            return
+        record, and ``settle`` makes up for a miss."""
         if (after.get('category') != 'input_request' or after.get('state') != 'answered'
                 or not str(after.get('request_key') or '').startswith(REQUEST_PREFIX)):
             return

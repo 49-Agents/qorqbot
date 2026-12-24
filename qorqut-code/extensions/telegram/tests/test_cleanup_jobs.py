@@ -57,8 +57,9 @@ class Bridge:
         # The top of the jitter range, so every delay is exactly its ceiling.
         self.rng = NS(random=lambda: 1.0)
         self.api = NS(delete_message=Mock())
-        self.config = NS(destination=lambda chat_id, thread: CHAT if (chat_id, thread) == (CHAT.chat_id, CHAT.message_thread_id)
-                         else None)
+        # The saved row's own name is resolved with it: one private chat may carry all three names (the shared DM).
+        self.config = NS(destination=lambda chat_id, thread, name=None: CHAT if (chat_id, thread) == (
+            CHAT.chat_id, CHAT.message_thread_id) and name in (None, CHAT.name) else None)
         self.sent_hooks = {}
         self.writes = []
         self.wakes = 0
@@ -299,8 +300,8 @@ class OwnerResolvesTheSendTests(CleanupCase):
     def setUp(self):
         super().setUp()
         from qorqut_telegram.operations import TelegramOperations
-        runtime = NS(application=NS(current_context=lambda ctx, uow: ctx), extensions={"telegram": NS(bridge=self.bridge)})
-        self.operations = TelegramOperations(runtime)
+        runtime = NS(application=NS(current_context=lambda ctx, uow: ctx))
+        self.operations = TelegramOperations(runtime, self.bridge)
         self.operations.view = lambda uow, message, owner=False: message
         self.ctx = NS(principal_id=None)
 

@@ -2,7 +2,7 @@
 
 A release is built from exact committed source, projected to a runtime-only tree,
 and qualified as an immutable native archive. Source export, runtime filtering,
-native assembly, same-schema updates and optional extension installation are
+native assembly, same-schema updates and extension installation are
 implemented. A passing source or unit check is not proof that a particular
 archive works: the final archive must pass the acceptance gates below.
 
@@ -13,7 +13,7 @@ connector directories. Paper and content creation remain outside it. From a clea
 reviewed tooling checkout, export an exact 40-character commit:
 
 ```sh
-python3 qorqut-code/tools/export-unified.py --repository /absolute/publication-repo --commit COMMIT --with-fastmail --output /absolute/new-export
+python3 qorqut-code/tools/export-unified.py --repository /absolute/publication-repo --commit COMMIT --output /absolute/new-export
 ```
 
 This reads committed directory trees from that one repository; it needs no
@@ -41,7 +41,7 @@ download qualification, not to every code change.
    migration, recovery and notices, and excludes tests, development history,
    build/deployment tools and optional connector payloads. Google Calendar is
    bundled but inactive; WhatsApp is built in and dormant, its helper compiled into
-   its wheel; Fastmail and Telegram install separately.
+   its extension folder; Fastmail and Telegram are built in the same way.
 3. **Build:** `prepare-local.py` and `native_build.py` build
    the Ubuntu 24.04 x86-64 archive. Docker is a construction and acceptance tool,
    not a customer requirement. Python and Git are user-installed dependencies of
@@ -60,7 +60,7 @@ download qualification, not to every code change.
    the carry cases: update from the previous release with its records, an update killed
    during the carry (before and after saved data has changed) and then recovered, and a refused
    checksum; a release that advertises in-app update needs them.
-   Agent preparation, browser operation and optional connector installation need
+   Agent preparation, browser operation and any connector installation need
    their corresponding acceptance evidence too. Synthetic provider tests do not
    establish authenticated real-account connectivity.
 6. **Record:** exact source manifest, dependency inventories, archive checksum,
@@ -72,7 +72,7 @@ checks, runtime projection checks and disposable archive acceptance exist; the
 presence of these tools is not a claim that final release acceptance has passed.
 An earlier candidate's result does not qualify a later rebuild.
 
-## Updates and optional connectors
+## Updates and connectors
 
 The `qorqbot/` folder contains `runtime/` and `instance/operations/`. The updater
 requires a stopped installation and the expected archive SHA-256, retains instance
@@ -80,7 +80,7 @@ data and refuses incompatible schema changes. An interrupted update fences norma
 startup until explicit recovery. No automatic conversion of old deployments or
 rollback to an incompatible binary is promised.
 
-Optional connector bundles are built with `extension_bundle.py` and installed
+A connector bundle, if one is ever released again, is built with `extension_bundle.py` and installed
 through `qorqbot extension-install`. The installer verifies bundle resources and
 wheel ownership, performs the supported additive installation, and fences startup
 while an interrupted installation requires resume. Extension removal, arbitrary
@@ -94,7 +94,7 @@ the `extensions-index.json` that lists them. A wheel that none of those extensio
 pins is left out of every bundle. Nothing uploads those files or puts the index into
 an app release yet.
 
-Future changes must keep core-without-optional-extensions acceptance, runtime
+Future changes must keep the qualification of a default download, runtime
 content checks and relevant extension tests passing. Schema changes need an
 explicit migration and preservation/recovery tests before an update is supported.
 Current migration and preservation tests live in `app/tests`. Fresh-archive

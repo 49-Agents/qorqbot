@@ -11,8 +11,8 @@ owner's own dashboard actions never do). "Invites other people" means:
 Responding to an invitation (accept, decline or tentative) does not count, and neither does a change that only names the
 owner's own address.
 
-The rule is on PER PROVIDER. It is ON for Google (the ``google`` extension names its provider ``google``) and OFF for
-every other provider until the owner rules on them (he has not ruled on Fastmail).
+The rule is on for EVERY provider: any connection that names a provider holds its
+invitations, Google (provider ``google``) or not (Fastmail names ``fastmail``). No provider is exempt.
 
 Why this is one more tool and not a per-call Signoff on the four write tools: the operation engine decides Signoff per
 operation, never per call. ``qorqut_operations/policy/resolver.py``:178 resolves a decision from the context, the
@@ -28,8 +28,6 @@ what changes, and its application makes the same provider call with the frozen r
 INVITE = "calendar_event_invite"
 TOOLS = {"create": "calendar_event_create", "edit": "calendar_event_update", "cancel": "calendar_event_delete"}
 ACTIONS = tuple(TOOLS)
-# Every connection type whose invitations wait for the owner. Provider names, not extension ids.
-PROVIDERS = frozenset({"google"})
 # What the owner reads in the queue: no address, no event title, nothing private in the list.
 TITLES = {"create": "Invite people to a calendar event", "edit": "Change a calendar event with guests",
           "cancel": "Cancel a calendar event with guests"}
@@ -47,8 +45,8 @@ WORDS = {"title": "title", "start": "start", "end": "end", "timezone": "timezone
 
 
 def held(config):
-    """Whether this connection's provider holds its invitations for the owner's Signoff."""
-    return isinstance(config, dict) and config.get("provider") in PROVIDERS
+    """Whether this connection's invitations wait for the owner's Signoff: every configured connection does."""
+    return isinstance(config, dict) and bool(config.get("provider"))
 
 
 def addresses(config):
@@ -135,7 +133,7 @@ def mutation(action, arguments):
     """The provider operation this approved invitation makes and its own argument shape, as the adapter takes them."""
     if action == "create":
         return "calendar_event_create", {name: value for name, value in arguments.items()
-                                         if name not in ("connection_id", "action")}
+                                         if name not in ("connection_id", "action", "task")}
     common = {"calendar_id": arguments["calendar_id"], "event_id": arguments["event_id"],
               "revision": arguments["revision"]}
     if action == "edit":

@@ -9,6 +9,7 @@ from uuid import UUID
 from jsonschema import Draft202012Validator, FormatChecker
 
 from qorqut_operations.contracts import ArtifactRef, DomainError, freeze, plain
+from qorqut import retired_operations
 from qorqut.catalog.packages import ID, VERSION, validate_policy
 
 
@@ -78,6 +79,12 @@ class AgentProfile:
         profile, and an inactive profile is always a historical record: either may still hold a retired capability name,
         which authorizes nothing."""
         data = plain(value)
+        # A per-tool setting saved under a name a tool had before it was renamed is read under its present name; one for a tool
+        # that was removed with its extension is left out, so the next write of the profile does not hold it.
+        if isinstance(data, dict) and isinstance(data.get("tool_policy"), dict):
+            overrides = data["tool_policy"].get("overrides")
+            overrides = retired_operations.without_removed(retired_operations.translate_overrides(overrides, registry), registry)
+            data["tool_policy"] = {**data["tool_policy"], "overrides": overrides}
         historical = stored or (isinstance(data, dict) and data.get("status") == "inactive")
         capabilities = GLOBAL_CAPABILITIES | frozenset(getattr(registry, "extension_global_capabilities", ()))
         if historical:

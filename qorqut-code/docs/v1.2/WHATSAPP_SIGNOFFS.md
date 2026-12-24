@@ -14,10 +14,43 @@ operation, `whatsapp_send`, with exactly two arguments:
 | `chat_id` | The exact ID of a chat in the connector's chat list (`whatsapp_read`, action `chats`), which holds chats WhatsApp itself listed or that have a saved message. No names, new numbers, broadcasts or newsletters. |
 | `text` | Non-empty, at most 16,384 **UTF-8 bytes**, plain text. |
 
-There is no caller-supplied request ID, attachment, quote, edit, delete, retry or recipient list. The operation never sends:
-it prepares an ordinary `internal_change` Signoff (not a `platform_action`) for the installation owner and returns
+There is no caller-supplied request ID, quote, edit, delete, retry or recipient list. The operation never sends: it
+prepares an ordinary `internal_change` Signoff (not a `platform_action`) for the installation owner and returns
 `signoff_required`. The preparation reads the connector read-only (`/managed/account`, `/managed/chat`) to freeze the
 account identity and to show the chat's display name; it reserves nothing and sends nothing.
+
+### Sending a file
+
+`whatsapp_send_file` proposes one file, with an optional caption, to an existing `chat_id` from `whatsapp_read` (action
+`chats`):
+
+| Argument | Rule |
+| --- | --- |
+| `chat_id` | As above. |
+| `source` | A workspace file below `exports/` or `downloads/` of the agent's own workspace (`{"type": "workspace", "path": "exports/report.pdf"}`), or a registered document of a kind with a canonical reader (`{"type": "document", "document_id": "<uuid>"}`). Both are authorized by the core file module Telegram's file send uses. |
+| `expected_sha256` | The lowercase hexadecimal SHA-256 of the exact bytes to send. |
+| `send_as` | `image`, `video`, `audio`, `voice` or `document`. |
+| `caption` | Optional plain text, at most 1024 characters. An audio file or a voice note cannot carry one. |
+
+The limits are the owner's, and live in `qorqut_whatsapp/media_send.py` with the type rules: image 16 MiB, video 64 MiB,
+audio and voice 16 MiB, document 100 MiB. The connector's helper does not repeat them; it enforces only WhatsApp's own
+2 GiB ceiling. An image must open with Pillow as a JPEG, PNG or WebP file and keeps the type Pillow detects. A voice note
+must be an OGG file with the Opus codec and is sent as `audio/ogg; codecs=opus`; anything else is refused with "send it as
+audio instead".
+
+Preparation copies the source once into
+`<instance>/private/extensions/whatsapp/data/outbox/<sha256>` (mode 600 in a 700 folder), refuses it unless its SHA-256
+equals `expected_sha256` and it passes the kind's rules, and freezes the file's name, kind, MIME type, size and digest in
+the Signoff together with the chat, the caption and, for an image, a small `data:image/jpeg;base64` thumbnail (at most 320
+pixels on its long side, under 64 KB). Nothing is sent. Each new proposal also removes outbox files older than 14 days.
+
+An owner's revision may change the caption only; the file and the recipient stay frozen, and a missing snapshot refuses the
+revision. Approval queues one `whatsapp.send` job whose arguments hold the frozen file object (`sha256`, `name`, `kind`,
+`mime`, `size`) and the caption, and whose definition names `whatsapp_send_file`. Before handing anything to the connector
+the program opens the outbox copy and hashes it again; a file that is missing or changed fails the job with "file no longer
+available; propose again" and sends nothing. A job never deletes the sealed copy: one file may be proposed to more than one
+chat, and every proposal names the same copy. Each new proposal removes outbox copies older than 14 days, and dates a copy
+it seals again from that proposal.
 
 The owner's Signoff shows exactly: the chat ID, the display name, the text, and one plain statement that the text will be
 sent from the personal WhatsApp and that delivery and reading are not confirmed. The queue row the engine builds for the
@@ -70,6 +103,9 @@ Nothing else can send:
 
 ## Authority
 
+* **Policy for files:** `whatsapp_send_file` decides from its own profile override when there is one, so the owner may
+  deny the file tool alone; otherwise it follows `whatsapp_send`'s decision (its override, else its role default, else
+  deny). The result is still *Signoff* only for the Global Ordubashy, and linking the phone grants both tools at once.
 * **Policy** (`composition/policy.py`): `whatsapp_send` returns *Signoff* only for the `ordubashy` role in the Global scope and
   only when the agent holds a grant: an owner override of the profile's tool policy, or a role default, that is not `deny`.
   An `allow` override cannot remove the Signoff; a `deny` anywhere wins. The role's published defaults do not grant it, so the
@@ -104,6 +140,7 @@ make the approval and the single dispatch possible). They are kept out of everyt
 | Channel | Treatment |
 | --- | --- |
 | Titles, staging replies, errors, job summaries, logs | Generic fixed text (`Send personal WhatsApp message`); fixed error messages; the schema checks types only so validation errors cannot quote the message |
+| A proposed file | The frozen name, kind, MIME type, size, digest, caption and thumbnail live in the Signoff plan and the job arguments; the bytes wait in the component's private outbox under their digest, shared by every proposal of that file, and are removed only by the 14-day clean-up of a later proposal. A refusal never quotes the file name, the caption or the chat |
 | Telegram Signoff bridge | `whatsapp_send` approvals are skipped (the bridge would render the preview fields); the owner decides in the dashboard |
 | Operational Git export | `signoff_notes` of a `whatsapp_send` Signoff are excluded by a table selector; the exported `signoffs` columns are metadata only (no plan, preview, title or decision text) and `jobs` is private-excluded by the existing catalog |
 | Learning sources | `whatsapp_send` Signoff responses are not learning inputs |
@@ -185,4 +222,6 @@ run or settle these jobs. Sent messages cannot be recalled by rollback; the regi
   (`<`, `>`, `&`, U+2028/2029, control characters, newline). If the production Go toolchain ever changed that encoding the vector
   tests fail and, in production, receipts would not match and sends would fail closed as `external_result_invalid`.
 * The send is bounded by WhatsApp's own acknowledgement: `accepted` is not delivery or reading.
+* A file job needs no new worker and no new table: the same `whatsapp.send` program runs both shapes, and the outbox folder
+  is made privately on the first proposal.
 * No UI, native-client, live-account or Telegram behavior was exercised; there was no live WhatsApp use.

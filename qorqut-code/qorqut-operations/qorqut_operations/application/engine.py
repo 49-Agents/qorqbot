@@ -245,7 +245,10 @@ class Application:
         if not isinstance(decision, PolicyDecision):
             raise DomainError("invalid_policy", "Policy resolver returned an invalid decision")
         if decision.mode == "deny":
-            raise DomainError("policy_denied", "Operation is denied by the active policy")
+            # A rule may say what the caller should do instead (``binding["refusal"]``); it grants nothing.
+            refusal = decision.binding.get("refusal")
+            raise DomainError("policy_denied", refusal if isinstance(refusal, str) and refusal
+                              else "Operation is denied by the active policy")
         if decision.mode == "signoff" and not descriptor.supports_signoff:
             raise DomainError("invalid_policy", "Operation cannot stage its exact effects")
         return decision

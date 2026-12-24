@@ -88,7 +88,7 @@ class DelegatedWorkBoardTests(unittest.TestCase):
         self.now = '2026-11-18T12:00:00.000000Z'
         self.attention.clock = lambda: datetime.fromisoformat(self.now.replace('Z', '+00:00'))
         database = NS(read=lambda **_: nullcontext(self.uow), transaction=lambda **_: nullcontext(self.uow),
-                      write_if_needed=lambda body, **_: body(self.uow))
+                      write_if_needed=lambda body, **_: body(self.uow), observe=lambda *_, **__: nullcontext())
         self.runtime.database = database
         self.app.ensure_writes_open = lambda _: None
         catalog = Path(qorqut_agentic.__file__).parent / 'resources/defaults/operations/runtime-instructions'

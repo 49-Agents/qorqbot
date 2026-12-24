@@ -24,6 +24,22 @@ def load_tool():
     return module
 
 
+PROBE = """from qorqut.extensions import Extension
+from qorqut_operations.storage.assembly import StorageContribution
+
+
+class Probe(Extension):
+    id = "probe"
+
+    def storage(self):
+        return (StorageContribution("extension.probe", schema=("CREATE TABLE probe_events (id TEXT PRIMARY KEY)",)),)
+
+
+def create():
+    return Probe()
+"""
+
+
 def entry(ext_id):
     return {"id": ext_id, "version": "1.0.0", "name": ext_id, "summary": "A test extension.", "requires_qorqbot": ">=1.0.0",
             "platforms": ["linux"], "setup_kind": "none", "requires_extensions": [], "folder_sha256": "0" * 64,
@@ -34,6 +50,9 @@ def entry(ext_id):
 class ExtensionNamesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Another test file run earlier in the same process may have imported the package itself; what counts is that
+        # nothing here imports it.
+        cls.imported = {name for name in sys.modules if name.startswith("qorqut_fastmail")}
         cls.tool = load_tool()
         cls.core = cls.tool.core_names()
 
@@ -51,21 +70,37 @@ class ExtensionNamesTest(unittest.TestCase):
     def test_the_names_of_the_extensions_the_app_ships_are_names_an_id_is_checked_against(self):
         # The release tools' own lists: the optional connectors and the extensions the app's bundle carries.
         factories = self.tool.shipped_factories()
-        self.assertIn("qorqut_telegram.extension:create", factories)
+        self.assertIn("qorqut_fastmail.extension:create", factories)
         self.assertIn("qorqut_whatsapp.extension:create", factories)
         self.assertIn("qorqut_google.extension:create", factories)
         self.assertIn("qorqut_slack.extension:create", factories)
-        # Telegram's own tables are composed from this checkout's package, in a process of its own.
-        telegram = [name for name in self.core if name.startswith("telegram_")]
-        self.assertIn("telegram_events", telegram)
-        self.assertEqual(self.tool.taken_prefix("telegram", self.core), telegram[0])
-        self.assertTrue(self.tool.clashes([], ["telegram"], self.core)[0].startswith("Rule (b): the new extension id "
-                                                                                      "telegram cannot be used"))
-        self.assertEqual([name for name in sys.modules if name.startswith("qorqut_telegram")], [])
+        self.assertIn("qorqut_telegram.extension:create", factories)
+        # Telegram declares its nine tables through the contract (``tables()``), so ``telegram_events`` is one of its own names now.
+        self.assertNotIn("telegram_events", self.core)
+        self.assertFalse(any(name.startswith("fastmail_") for name in self.core))
+        self.assertEqual({name for name in sys.modules if name.startswith("qorqut_fastmail")} - self.imported, set())
+        # A shipped contract folder declares its tables through tables(), so it adds no core name: its id is what a new
+        # name and a new id are checked against.
+        self.assertEqual(set(self.tool.core_names(factories=())), set(self.core))
+        self.assertLess(set(self.tool.shipped_ids(())), set(self.tool.shipped_ids()))
+
+    def test_the_tables_of_a_shipped_package_are_composed_from_its_folder_in_a_process_of_its_own(self):
+        tool = load_tool()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        package = root / "probe" / "qorqut_probe"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        (package / "extension.py").write_text(PROBE)
+        tool.PACKAGE_ROOTS = (root,)
+        factories = ("qorqut_probe.extension:create",)
+        names = tool.core_names(factories=factories)
+        self.assertIn("probe_events", names)
+        self.assertEqual(tool.taken_prefix("probe", names), "probe_events")
+        self.assertTrue(tool.clashes([], ["probe"], names)[0].startswith("Rule (b): the new extension id probe cannot be used"))
+        self.assertEqual(tool.shipped_ids(factories), ("probe",))
+        self.assertEqual([name for name in sys.modules if name.startswith("qorqut_probe")], [])
         # With no shipped extension the core alone is composed.
-        core_only = self.tool.core_names(factories=())
-        self.assertFalse(any(name.startswith("telegram_") for name in core_only))
-        self.assertLess(set(core_only), set(self.core))
+        self.assertLess(set(tool.core_names(factories=())), set(names))
 
     def test_a_core_table_named_after_a_published_id_breaks_rule_a(self):
         table = StorageContribution("tablenote-test", schema=("CREATE TABLE tablenote_x (id TEXT PRIMARY KEY)",))
@@ -90,27 +125,34 @@ class ExtensionNamesTest(unittest.TestCase):
         self.assertEqual(self.tool.clashes(["ab", "abc"], names=self.core), [])
 
     def test_the_ids_of_the_extensions_the_app_ships_count_as_published_for_the_id_rule(self):
+        self.assertIn("fastmail", self.tool.shipped_ids())
         self.assertIn("telegram", self.tool.shipped_ids())
-        self.assertEqual(self.tool.clashes([], ["telegram_bot"], self.core),
-                         ["The id rule: the extension id telegram_bot is the id telegram followed by _ and more."])
-        self.assertEqual(self.tool.id_clashes(["telegram_bot"]), [("telegram", "telegram_bot")])
+        self.assertEqual(self.tool.clashes([], ["fastmail_bot"], self.core),
+                         ["The id rule: the extension id fastmail_bot is the id fastmail followed by _ and more."])
+        self.assertEqual(self.tool.id_clashes(["fastmail_bot"]), [("fastmail", "fastmail_bot")])
         self.assertEqual(self.tool.id_clashes(["google"]), [])
 
     def test_a_shipped_package_this_copy_does_not_hold_is_left_out_and_said(self):
-        # As in the release export, which leaves the optional Fastmail package out: neither a folder nor importable.
+        # As in a copy that leaves a shipped extension out: its package is neither a folder of the tree nor importable.
         tool, out = load_tool(), io.StringIO()
-        factories = ("qorqut_telegram.extension:create", "qorqut_not_in_this_copy.extension:create")
+        factories = ("qorqut_fastmail.extension:create", "qorqut_not_in_this_copy.extension:create")
         with contextlib.redirect_stderr(out):
-            self.assertEqual(tool.shipped_ids(factories), ("telegram",))
-            self.assertEqual(tool.shipped_ids(factories), ("telegram",))
+            self.assertEqual(tool.shipped_ids(factories), ("fastmail",))
+            self.assertEqual(tool.shipped_ids(factories), ("fastmail",))
         self.assertEqual(out.getvalue(), "The names and ids of the extensions in qorqut_not_in_this_copy were not "
                                          "checked: this copy of Qorqbot does not hold that package.\n")
         self.assertEqual(tool.core_names(factories=factories), self.tool.core_names(factories=factories[:1]))
 
     def test_a_shipped_package_that_is_importable_but_not_a_folder_of_this_tree_is_composed_from_where_it_is(self):
         tool, out = load_tool(), io.StringIO()
-        place = next(root / "qorqut-fastmail" for root in tool.PACKAGE_ROOTS if (root / "qorqut-fastmail").is_dir())
-        tool.PACKAGE_ROOTS = tuple(root for root in tool.PACKAGE_ROOTS if not (root / "qorqut-fastmail").is_dir())
+        place = next(root / "fastmail" / "code" for root in tool.PACKAGE_ROOTS if (root / "fastmail" / "code" / "qorqut_fastmail").is_dir())
+        # The tree without the Fastmail folder: every other folder of the package roots, linked into one root.
+        others = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for root in tool.PACKAGE_ROOTS:
+            for folder in sorted(root.iterdir()) if root.is_dir() else ():
+                if folder.name != "fastmail" and not (others / folder.name).exists():
+                    (others / folder.name).symlink_to(folder)
+        tool.PACKAGE_ROOTS = (others,)
         self.assertIsNone(tool._package_folder("qorqut_fastmail.extension:create"))
         # On the import path from a place that is no folder of the tree's package roots, as an installed wheel is: the
         # test does not lean on what the interpreter that runs it has installed.

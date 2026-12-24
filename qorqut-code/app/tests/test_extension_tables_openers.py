@@ -135,6 +135,7 @@ class ServiceOpenersTest(OpenerCase):
 
                 def build_runtime(workspace, *, paths, database, **kwargs):
                     handed["database"] = database
+                    handed["extension_code"] = kwargs.get("extension_code")
                     raise Stop
 
                 options = SimpleNamespace(extensions_config=None, workspace=self.workspace, command="plan")
@@ -147,6 +148,8 @@ class ServiceOpenersTest(OpenerCase):
                     with self.assertRaises(Stop):
                         package_adoption.run(options)
                 self.assertEqual(handed["database"].assembly.target, expected.target)
+                # A profile's setting for an extension's operation is checked when its pin moves, so the code is loaded.
+                self.assertIs(handed["extension_code"], True)
 
     def test_the_owner_preparation_opens_the_store_with_its_record(self):
         from qorqut.bootstrap import owner_prepare
@@ -312,6 +315,8 @@ DATABASES = {("composition/assembly.py", "open_database"): 1, ("composition/asse
              # Its assembly is ``readback(paths.database)``: composed from what the store records.
              ("bootstrap/agentic_migration.py", "apply_tables"): 1,
              ("bootstrap/extension_install.py", "install"): 2,
+             # Its assembly is ``readback(paths.database)``: composed from what the store records.
+             ("migration/telegram_tables.py", "apply"): 1,
              ("storage/recovery.py", "snapshot_database"): 1,
              # Already fails on every installation: it passes no assembly at all.
              ("storage/routine_cost_repair.py", "main"): 1}

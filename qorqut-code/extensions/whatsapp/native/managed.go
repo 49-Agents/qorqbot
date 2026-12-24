@@ -31,6 +31,8 @@ const (
 	managedSignPrefix = "qorqut-whatsapp-managed/v1"
 	managedTimeHeader = "X-Qorqut-Timestamp"
 	managedSigHeader  = "X-Qorqut-Signature"
+	// A file send uploads the whole file before the message goes out, so it gets a longer route timeout than text.
+	managedMediaTimeout = 240 * time.Second
 )
 
 // loadManagedSecret reads the operator-created secret: an absolute path to a real file owned by this user, mode 0600,
@@ -130,6 +132,19 @@ type managedSendInput struct {
 	AccountRef string `json:"account_ref"`
 }
 
+// managedSendMediaInput is one file send: everything a text send names, plus the kind, the staged file's hash and name,
+// its media type and an optional caption. The file itself never crosses the socket.
+type managedSendMediaInput struct {
+	RequestID  string `json:"request_id"`
+	AccountRef string `json:"account_ref"`
+	ChatID     string `json:"chat_id"`
+	Kind       string `json:"kind"`
+	FileSHA256 string `json:"file_sha256"`
+	Filename   string `json:"filename"`
+	Mime       string `json:"mime"`
+	Caption    string `json:"caption"`
+}
+
 type managedReceiptInput struct {
 	RequestID  string `json:"request_id"`
 	AccountRef string `json:"account_ref"`
@@ -175,21 +190,22 @@ func managedReceiptOf(rec sendRecord, ref string) managedReceipt {
 type managedSender struct {
 	secret []byte
 	writer *textSender
+	media  *mediaSender
 	now    func() time.Time
 	// settle reads the receipt of a send that just ran. It is the textSender's own lookup; a test replaces it to prove a
 	// failure here, after the message may have gone out, is never reported as a refusal.
 	settle func(ctx context.Context, requestID string) (sendRecord, bool, error)
 }
 
-func newManagedSender(secret []byte, writer *textSender) *managedSender {
-	return &managedSender{secret: secret, writer: writer, now: time.Now, settle: writer.lookup}
+func newManagedSender(secret []byte, writer *textSender, dataDir string) *managedSender {
+	return &managedSender{secret: secret, writer: writer, media: newMediaSender(writer, dataDir), now: time.Now, settle: writer.lookup}
 }
 
 func managedHandler(m *managedSender) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
-		routes := map[string]string{"/managed/account": http.MethodPost, "/managed/chat": http.MethodPost, "/managed/send": http.MethodPost, "/managed/receipt": http.MethodPost}
+		routes := map[string]string{"/managed/account": http.MethodPost, "/managed/chat": http.MethodPost, "/managed/send": http.MethodPost, "/managed/send-media": http.MethodPost, "/managed/receipt": http.MethodPost}
 		method, ok := routes[req.URL.Path]
 		if !ok || req.URL.RawQuery != "" {
 			refuse(w, http.StatusNotFound, "not found")
@@ -198,6 +214,11 @@ func managedHandler(m *managedSender) http.Handler {
 		if req.Method != method {
 			refuse(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
+		}
+		if req.URL.Path == "/managed/send-media" {
+			// The file route uploads and sends before it answers, which outlasts the server's ordinary write limit; its
+			// own timeout still bounds it.
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(managedMediaTimeout + 20*time.Second))
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, managedBodyMax))
 		if err != nil {
@@ -208,7 +229,11 @@ func managedHandler(m *managedSender) http.Handler {
 			refuse(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
-		ctx, cancel := context.WithTimeout(req.Context(), 25*time.Second)
+		timeout := 25 * time.Second
+		if req.URL.Path == "/managed/send-media" {
+			timeout = managedMediaTimeout
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), timeout)
 		defer cancel()
 		ref, err := m.writer.index.accountRef(ctx)
 		if err != nil {
@@ -282,29 +307,32 @@ func managedHandler(m *managedSender) http.Handler {
 			}
 			result, err := m.writer.send(ctx, input)
 			if err != nil {
-				// send returns only fixed errors, never upstream payloads or keys. Every error is returned before a
-				// request is reserved, so nothing was sent by this call.
-				var unavailable unavailableError
-				var conflict conflictError
-				switch {
-				case errors.As(err, &unavailable):
-					refuse(w, http.StatusServiceUnavailable, err.Error())
-				case errors.As(err, &conflict):
-					refuse(w, http.StatusConflict, err.Error())
-				default:
-					refuse(w, http.StatusBadRequest, err.Error())
-				}
+				refuseSend(w, err)
 				return
 			}
-			rec, found, err := m.settle(context.WithoutCancel(ctx), result.RequestID)
-			if err != nil || !found {
-				// send already ran: the message may have gone out. This is deliberately not a refusal (no "sent":false),
-				// so the host settles it by receipt-only lookup instead of treating it as proof that nothing was sent.
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]any{"error": "send receipt unavailable", "outcome": "unknown"})
+			m.answerSend(ctx, w, ref, result.RequestID)
+		case "/managed/send-media":
+			var in managedSendMediaInput
+			if !decodeStrict(body, &in) {
+				refuse(w, http.StatusBadRequest, "invalid request")
 				return
 			}
-			json.NewEncoder(w).Encode(map[string]any{"found": true, "receipt": managedReceiptOf(rec, ref)})
+			media := sendMediaInput{RequestID: in.RequestID, ChatID: in.ChatID, Kind: in.Kind, FileSHA256: in.FileSHA256,
+				Filename: in.Filename, Mime: in.Mime, Caption: in.Caption}
+			if err := media.validate(); err != nil {
+				refuse(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if in.AccountRef != ref {
+				refuse(w, http.StatusConflict, "account mismatch")
+				return
+			}
+			result, err := m.media.send(ctx, media)
+			if err != nil {
+				refuseSend(w, err)
+				return
+			}
+			m.answerSend(ctx, w, ref, result.RequestID)
 		}
 	})
 }
@@ -315,6 +343,33 @@ func managedHandler(m *managedSender) http.Handler {
 func refuse(w http.ResponseWriter, status int, message string) {
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]any{"error": message, "sent": false})
+}
+
+// refuseSend answers a send that failed before its request was reserved. Its errors are fixed text, never an upstream
+// payload or key, and the status tells a retryable refusal from a conflicting repeat.
+func refuseSend(w http.ResponseWriter, err error) {
+	var unavailable unavailableError
+	var conflict conflictError
+	switch {
+	case errors.As(err, &unavailable):
+		refuse(w, http.StatusServiceUnavailable, err.Error())
+	case errors.As(err, &conflict):
+		refuse(w, http.StatusConflict, err.Error())
+	default:
+		refuse(w, http.StatusBadRequest, err.Error())
+	}
+}
+
+// answerSend answers a send that already ran. A receipt that cannot be read is deliberately not a refusal (no
+// "sent":false), so the host settles it by receipt-only lookup instead of treating it as proof that nothing was sent.
+func (m *managedSender) answerSend(ctx context.Context, w http.ResponseWriter, ref, requestID string) {
+	rec, found, err := m.settle(context.WithoutCancel(ctx), requestID)
+	if err != nil || !found {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]any{"error": "send receipt unavailable", "outcome": "unknown"})
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"found": true, "receipt": managedReceiptOf(rec, ref)})
 }
 
 func decodeStrict(body []byte, target any) bool {

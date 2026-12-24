@@ -250,9 +250,9 @@ def _profile_grants(paths, *, immutable=False):
 
 
 # ``google_calendar`` is a provider-only extension id: it is recorded with the installation selection like any other, and it
-# adds no Agentic source, package or binding (``OPTIONAL`` has no entry for it). ``openrouter``, ``google`` and
-# ``slack`` are the same: operations only. ``treg`` is under the extension contract now and its plugin part is
-# copied by the extension registry, not here; its id stays readable so a binding made while it was still selected
+# adds no Agentic source, package or binding (``OPTIONAL`` has no entry for it). ``treg``, ``openrouter``, ``slack`` and
+# ``google`` are under the extension contract now and their plugin parts are
+# copied by the extension registry, not here; their ids stay readable so a binding made while they were still selected
 # can be upgraded.
 SELECTION_IDS = frozenset({"content", "paper", "fastmail", "telegram", "whatsapp", "google_calendar", "google", "treg", "openrouter", "slack", "email-management", "agent-terminal-control"})
 
@@ -295,6 +295,9 @@ def _missing_selected_components(export_root, selected):
     except (OSError, ValueError, KeyError, TypeError):
         return []
     present = {component.get("name") for component in manifest["components"]}
+    host = next((component for component in manifest["components"] if component.get("name") == "qorqut-code"), None)
+    if host is not None and (Path(export_root) / host["destination"] / "extensions" / "fastmail" / "code").is_dir():
+        required.discard("qorqut-fastmail")      # the host component carries Fastmail's contract folder
     return sorted(required - present)
 
 

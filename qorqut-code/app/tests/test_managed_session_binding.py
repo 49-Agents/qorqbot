@@ -7,7 +7,7 @@ filter that only passes on mocks proves nothing about the strictness it exists f
 """
 import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -64,6 +64,10 @@ class Database:
             self.connection.execute(statement)
         self.connection.execute("CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL, "
                                 "binding_json TEXT NOT NULL, generation INTEGER NOT NULL, desired_state TEXT NOT NULL DEFAULT 'running')")
+
+    def observe(self, operation, *_, **__):
+        """What ``storage.database.labelled`` names a unit's reads with; a stand-in records nothing."""
+        return nullcontext()
 
     @contextmanager
     def read(self):

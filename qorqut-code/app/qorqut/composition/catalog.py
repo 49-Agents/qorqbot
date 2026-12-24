@@ -4,6 +4,8 @@ Every operation name, alias, exposure, owner restriction and scope is the deploy
 engine ships no operation names. ``builtin_registry`` returns the one open ``OperationRegistry`` that trusted assembly
 then registers every domain, transport and program handler on; the assembly freezes it before it serves traffic."""
 
+from types import MappingProxyType
+
 from qorqut_context.integration.registration import CONTEXT_ENTRIES
 from qorqut_operations.actions import ACTION_ENTRIES
 from qorqut_operations.application.catalog import CatalogContribution
@@ -163,6 +165,19 @@ BUILTIN_CATALOG = (
 
 
 
+def add_extension_hooks(registry, *, capabilities=(), policy_rules=None, operation_guidance=None, global_discovery=()):
+    """Add what extensions give to the four lookups the registry's readers use: the extra global capabilities, the policy
+    rules and the operation guidance by operation, and the operations whose Global scope is judged on its own. What is
+    added joins what the registry already has; each lookup stays an immutable value, replaced by a new one. A registry
+    that has none yet starts from empty ones. Used for today's selection when the registry is built, and for each
+    contract extension once its install succeeded."""
+    registry.extension_global_capabilities = frozenset(getattr(registry, "extension_global_capabilities", ())) | frozenset(capabilities)
+    registry.extension_policy_rules = MappingProxyType({**getattr(registry, "extension_policy_rules", {}), **dict(policy_rules or {})})
+    registry.extension_operation_guidance = MappingProxyType(
+        {**getattr(registry, "extension_operation_guidance", {}), **dict(operation_guidance or {})})
+    registry.extension_global_discovery = frozenset(getattr(registry, "extension_global_discovery", ())) | frozenset(global_discovery)
+
+
 def builtin_registry(extensions=NO_EXTENSIONS) -> OperationRegistry:
     """The open registry: the host's and the engine's metadata plus that of the selected extensions. An extension's
     metadata may not replace a core entry, and its handlers are installed later by the extension itself."""
@@ -179,10 +194,8 @@ def builtin_registry(extensions=NO_EXTENSIONS) -> OperationRegistry:
     from qorqut.agents.models import GLOBAL_CAPABILITIES
     if extensions.global_capabilities & GLOBAL_CAPABILITIES:
         raise ValueError("An extension may not redeclare a core capability")
-    registry.extension_global_capabilities = extensions.global_capabilities
-    registry.extension_policy_rules = extensions.policy_rules
-    registry.extension_operation_guidance = extensions.operation_guidance
-    registry.extension_global_discovery = extensions.global_discovery_operations
+    add_extension_hooks(registry, capabilities=extensions.global_capabilities, policy_rules=extensions.policy_rules,
+                        operation_guidance=extensions.operation_guidance, global_discovery=extensions.global_discovery_operations)
     registry.register(descriptor())
     return registry
 

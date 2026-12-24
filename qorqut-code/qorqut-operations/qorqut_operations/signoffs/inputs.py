@@ -20,9 +20,11 @@ from qorqut_operations.application.plans import PlanBuilder, schema
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import DomainError, new_id, plain
 from qorqut_operations.conversations import SUMMARY
-from qorqut_operations.records.references import Ref, References
+from qorqut_operations.records.locate import ScopeReach, named_record_scope
+from qorqut_operations.records.references import Ref, References, _bound
 from qorqut_operations.storage.repositories import decode_row
 from .lookup import LOCATED
+from .prefix import SIGNOFF_ID, complete_signoff_id
 from .ports import ABSENT
 from .sources import SOURCE
 from .reports import REPORT_TASK
@@ -160,30 +162,82 @@ class InputRequests:
                 'form': FORM, 'attention': ATTENTION, 'report_task': REPORT_TASK,
                 **({'source': SOURCE} if self.service.ports.sources is not ABSENT else {})}, ('request_key', 'form'),
                 instruction_text('inputs-ask-the-owner-a-question-or-request-input')),
-            ('signoffs_attention_set', {'signoff_id': {"type": "string", "format": "uuid"}, 'attention': ATTENTION},
+            ('signoffs_attention_set', {'signoff_id': SIGNOFF_ID, 'attention': ATTENTION},
                 ('signoff_id', 'attention'), instruction_text('inputs-set-notification-urgency-blocking-for-your-pending-signoff')),
-            ('signoffs_input_cancel', {'signoff_id': {"type": "string", "format": "uuid"}}, ('signoff_id',),
+            ('signoffs_input_cancel', {'signoff_id': SIGNOFF_ID}, ('signoff_id',),
                 instruction_text('inputs-withdraw-your-pending-input-request-while-retaining-its'))):
             # An operation that names one Signoff finds its review scope from the id when the caller selects none.
             located = (dict(locate_scope=self.service.lookup, description=description + ' ' + LOCATED)
                        if 'signoff_id' in properties else dict(description=description))
+            if 'signoff_id' in properties:
+                located['complete_references'] = complete_signoff_id(name)
             # A source and a report's Task name their records by type and id; their projects are found from the ids.
             if name == 'signoffs_input_create':
                 located['complete_references'] = References(Ref(('source',)), Ref(('report_task',), kind='task'))
-            descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties}, required), **common, **located,
+                located['locate_scope'] = self.locate_source
+            scoped = common if name != 'signoffs_input_create' else {**common, 'resolve_namespace': self.create_namespace}
+            descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties}, required), **scoped, **located,
                 prepare=lambda c,a,o,u,n=name: self.prepare(n,c,a,o,u), apply=self.apply))
         # Delegated management answers need the management domain; without it the operation is not installed.
         if self.service.ports.management is ABSENT:
             return tuple(descriptors)
         descriptors.append(OperationDescriptor('signoffs_input_answer_delegated', schema({**SCOPE,
-            'signoff_id': {"type": "string", "format": "uuid"},
+            'signoff_id': SIGNOFF_ID,
             'proposal_revision': {"type": "integer", "minimum": 1}, 'payload_hash': {"type": "string", "minLength": 1},
             'expected_status_revision': {"type": "integer", "minimum": 1},
             'summary': SUMMARY, 'notes': {"type": "string", "maxLength": 8000}, 'selected_choices': {"type": "array", "items": {"type": "string"}, "uniqueItems": True}},
             ('signoff_id','proposal_revision','payload_hash','expected_status_revision')),
             **common, description=instruction_text('inputs-answer-an-eligible-management-routed-input-request-as'),
+            complete_references=complete_signoff_id('signoffs_input_answer_delegated'),
             prepare=self.prepare_delegated, apply=self.apply_delegated))
         return tuple(descriptors)
+
+    @staticmethod
+    def create_namespace(ctx, args):
+        if (args.get('scope') == 'global' or (ctx.project_id is None and 'source' not in args and 'report_task' not in args
+                                               and 'read_global_context' in ctx.global_capabilities)):
+            return 'global'
+        return 'project:' + (ctx.project_id or '')
+
+    def locate_source(self, ctx, args, uow):
+        source = args.get('source') or args.get('report_task')
+        if not source:
+            return args, None
+        kind = source.get('type') if 'source' in args else 'task'
+        identity = source.get('id')
+        table = {'task': 'tasks', 'table': 'data_tables', 'project': 'projects', 'reference': 'focus_cards'}.get(kind)
+        if not table or not isinstance(identity, str):
+            return args, None
+        row = uow.connection.execute(f'SELECT * FROM {table} WHERE id=?', (identity,)).fetchone()
+        if row is None:
+            return args, None
+        project_id = identity if kind == 'project' else None if kind == 'reference' else row['project_id']
+        bound, only = _bound(self.service.app, ctx, uow)
+        if bound and project_id != only:
+            return args, None
+        project = uow.repository('projects').get(project_id) if project_id else None
+        if project_id and (project_id not in ctx.allowed_project_ids or project is None or project['archived_at'] is not None):
+            return args, None
+        selected = replace(ctx, project_id=project_id, review_project_id=project_id)
+        try:
+            if kind == 'task':
+                self.service.reports.check(selected, {'id': identity, 'project_id': project_id}, uow)
+            else:
+                operation = {'table': 'tables_get', 'project': 'project_record_get', 'reference': 'focus_get'}[kind]
+                gate = None
+                if kind == 'table':
+                    from qorqut_operations.tables.operations import table_context
+                    gate = lambda c, u: table_context(c, {'scope': 'global'}, u)
+                if not ScopeReach(self.service.app, ctx, uow, operation, global_gate=gate).can_read(project_id):
+                    return args, None
+        except DomainError:
+            return args, None
+        project_name = (project['name'] or project['slug']) if project else 'Global'
+        noun = {'task': 'Task', 'table': 'Table', 'project': 'Project', 'reference': 'Reference'}[kind]
+        if source.get('project_id') != project_id:
+            where = f'project {project_id} ({project_name})' if project_id else 'Global'
+            raise DomainError('validation_error', f'{noun} {identity} is in {where}; select that project or none')
+        return named_record_scope(ctx, args, project_id, noun, identity, project_name)
 
     def prepare(self, name, ctx, args, options, uow):
         if args.get('scope') == 'global':

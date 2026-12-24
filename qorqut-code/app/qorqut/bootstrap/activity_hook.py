@@ -836,9 +836,9 @@ def skill_gate(hook, registration_path, *, now=None):
         return None
     registration, workspace, path = skill_gate_setup(hook, registration_path)
     policy = agentic_policy(registration_path)
-    # The same rule as the start file's "Skills to read first" section (bootstrap/preparation.py), except that the first-
-    # conversation skills always count as loaded for the configured Ordubashy: whether this start carried them is not
-    # known here, and a wrong refusal costs more than a missed one.
+    # Every installed skill that is not loaded in full counts. The first-conversation skills always count as loaded for
+    # the configured Ordubashy: whether this start carried them is not known here, and a wrong refusal costs more than a
+    # missed one.
     loaded = (*policy.ALWAYS_SKILLS, *policy.FIRST_CONVERSATION_SKILLS) if registration.get('operational_intake_enabled') is True else ()
     listed = policy.skill_gate_map(workspace, 'claude-code', loaded)
     checks = []

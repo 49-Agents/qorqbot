@@ -10,7 +10,7 @@ import threading
 import time
 from types import SimpleNamespace as NS
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from qorqut_operations.background import BackgroundAuthority, ProgramRegistry  # noqa: E402

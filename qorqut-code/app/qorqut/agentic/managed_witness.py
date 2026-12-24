@@ -26,8 +26,15 @@ def _location(source):
         if sid not in CONNECTORS:
             raise ValueError('Unknown installed source')
         return 'installed:' + sid, ''
+    if sid == 'fastmail' and Path(source.get('root') or '').parts[-3:] == ('extensions', 'fastmail', 'code'):
+        # Fastmail's package is in the ``code/`` folder of its contract folder in the host component; an update retained from
+        # an export made before kept it in a component of its own, which the standard locations below still name.
+        return 'qorqut-code', 'extensions/fastmail/code/'
     if sid in {'telegram', 'whatsapp'}:
-        return 'qorqut-code', 'extensions/' + sid + '/'
+        # A Telegram or WhatsApp source read after the folder became a contract folder was read from its ``code/`` folder;
+        # one retained from an export made before that was read from the folder itself. Its recorded root says which.
+        code = Path(source.get('root') or '').parts[-3:] == ('extensions', sid, 'code')
+        return 'qorqut-code', 'extensions/' + sid + ('/code/' if code else '/')
     if sid not in SOURCES:
         raise ValueError('Unexpected standard source')
     return SOURCES[sid], _ROLES if sid == 'roles' else ''

@@ -20,6 +20,14 @@ class UnsafePath(LayerError):
     """A path cannot be used for this operation without risking another file."""
 
 
+class UnexpectedFileType(UnsafePath):
+    """An anchored read found a symbolic link or a non-regular file."""
+
+    def __init__(self, mode: int):
+        super().__init__("Unexpected file type in an anchored read")
+        self.mode = mode
+
+
 class PathChanged(UnsafePath):
     """The path stopped being the object an operation created while the operation was securing it."""
 

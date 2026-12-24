@@ -132,6 +132,62 @@ class Base(unittest.TestCase):
         self.assertIn("platform_check", messages[0])
 
 
+class Moves(unittest.TestCase):
+    """A file git reports as renamed against the base keeps its place on the list: it is compared with its old entry."""
+
+    def test_a_moved_file_is_compared_with_its_old_entry_and_may_lower_its_numbers(self):
+        base = {"old/a.py": {"file_lock": 3, "local_socket": 1}}
+        self.assertEqual(system_calls.compare_base({"new/a.py": {"file_lock": 3, "local_socket": 1}}, base,
+                                                   {"new/a.py": "old/a.py"}), [])
+        self.assertEqual(system_calls.compare_base({"new/a.py": {"file_lock": 2}}, base, {"new/a.py": "old/a.py"}), [])
+
+    def test_a_move_that_raises_a_number_or_brings_a_new_kind_is_refused(self):
+        base = {"old/a.py": {"file_lock": 3}}
+        messages = system_calls.compare_base({"new/a.py": {"file_lock": 4}}, base, {"new/a.py": "old/a.py"})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("rises from 3 to 4", messages[0])
+        messages = system_calls.compare_base({"new/a.py": {"file_lock": 3, "platform_check": 1}}, base, {"new/a.py": "old/a.py"})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("platform_check", messages[0])
+
+    def test_a_move_from_a_file_that_was_not_on_the_list_is_still_an_addition(self):
+        messages = system_calls.compare_base({"new/a.py": {"file_lock": 1}}, {"other.py": {"file_lock": 1}},
+                                             {"new/a.py": "old/a.py"})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("may not add a file", messages[0])
+
+    def test_a_real_addition_is_refused_beside_a_move(self):
+        base = {"old/a.py": {"file_lock": 3}}
+        current = {"new/a.py": {"file_lock": 3}, "added.py": {"file_lock": 1}}
+        messages = system_calls.compare_base(current, base, {"new/a.py": "old/a.py"})
+        self.assertEqual(len(messages), 1)
+        self.assertIn("added.py: a change may not add a file", messages[0])
+
+    def test_git_reports_a_rename_with_edits_as_a_move_and_a_new_file_as_none(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def git(*arguments):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-C", str(root), *arguments],
+                               check=True, capture_output=True)
+            git("init", "-q")
+            (root / "old").mkdir()
+            (root / "old" / "a.py").write_text("".join(f"line {number}\n" for number in range(40)))
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            (root / "new").mkdir()
+            git("mv", "old/a.py", "new/a.py")
+            (root / "new" / "a.py").write_text("".join(f"line {number}\n" for number in range(36)) + "changed\n")
+            (root / "added.py").write_text("x = 1\n")
+            git("add", "-A")
+            self.assertEqual(system_calls.moves(root, "HEAD"), {"new/a.py": "old/a.py"})
+
+    def test_no_moves_when_git_cannot_say(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(system_calls.moves(Path(folder), "origin/dev"), {})
+
+
 class Command(unittest.TestCase):
     def run_check(self, root):
         output = io.StringIO()

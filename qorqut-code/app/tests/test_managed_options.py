@@ -255,7 +255,7 @@ class ClientTable(base.Fixture):
         self.assertEqual(clients.role_launch_choice("codex", "ordubashy", "gpt-x", None), ("gpt-x", None))
 
     def test_the_clients_own_compaction_is_switched_off_only_when_asked_and_only_where_there_is_a_switch(self):
-        memory_off = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
+        memory_off = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
         self.assertEqual(clients.launch_environment(clients.CLAUDE), memory_off)
         self.assertEqual(clients.launch_environment(clients.CLAUDE, own_compaction=True), {**memory_off, "DISABLE_AUTO_COMPACT": "1"})
         self.assertEqual(clients.launch_environment(clients.CODEX, own_compaction=True), {})
@@ -281,14 +281,16 @@ class ClientTable(base.Fixture):
         self.assertEqual(clients.launch_environment(clients.CLAUDE)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
         self.assertEqual(clients.launch_environment(clients.CODEX), {})
         clients.launch_environment(clients.CLAUDE)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "0"                # a copy each time
-        self.assertEqual(clients.TABLE[clients.CLAUDE]["always"], {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"})
+        self.assertEqual(clients.TABLE[clients.CLAUDE]["always"],
+                         {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"})
+        self.assertEqual(clients.CLAUDE_CONNECTORS_SETTING, {"disableClaudeAiConnectors": True})
         self.assertEqual(clients.CLAUDE_MEMORY_SETTING, {"autoMemoryEnabled": False})
 
     def test_codexs_own_memory_is_off_and_it_reads_the_whole_instruction_file_in_every_session_on_its_command_line(self):
-        self.assertEqual(clients.always_arguments(clients.CODEX), ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576"])
+        self.assertEqual(clients.always_arguments(clients.CODEX), ["-c", "features.memories=false", "-c", "features.apps=false", "-c", "project_doc_max_bytes=1048576"])
         self.assertEqual(clients.always_arguments(clients.CLAUDE), [])
         clients.always_arguments(clients.CODEX).append("x")                                                  # a copy each time
-        self.assertEqual(clients.TABLE[clients.CODEX]["always_arguments"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576"])
+        self.assertEqual(clients.TABLE[clients.CODEX]["always_arguments"], ["-c", "features.memories=false", "-c", "features.apps=false", "-c", "project_doc_max_bytes=1048576"])
 
     def test_claude_code_is_asked_for_thinking_summaries_unless_the_installation_says_no_and_codex_never(self):
         self.assertEqual(clients.thinking_arguments(clients.CLAUDE, {}), ["--thinking-display", "summarized"])
@@ -483,7 +485,7 @@ class ManagerLaunch(base.ManagerFixture):
                          ("codex", "qorqut.managed_runtime.codex_driver:CodexSession", "gpt-x", "high"))
         self.assertNotIn("send_role", spec)
         self.assertEqual(spec["permission_mode"], "deny")
-        self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576", "--model", "gpt-x", "--effort", "high", "--scoped-permissions"])
+        self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "features.apps=false", "-c", "project_doc_max_bytes=1048576", "--model", "gpt-x", "--effort", "high", "--scoped-permissions"])
         self.assertEqual(spec["ready_seconds"], 0)
         self.assertEqual(resume.call_args.args[-1], "codex")
 
@@ -496,7 +498,7 @@ class ManagerLaunch(base.ManagerFixture):
             with mock.patch.object(hosts.ManagedRuntime, "_resume_id", return_value=None):
                 self.manager.ensure_open(base.PROFILE, 30)
             spec = self.launcher.started[-1][1]
-            self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576", *window, "--model", "gpt-x", "--effort", "high",
+            self.assertEqual(spec["args"], ["-c", "features.memories=false", "-c", "features.apps=false", "-c", "project_doc_max_bytes=1048576", *window, "--model", "gpt-x", "--effort", "high",
                                             "--scoped-permissions"])
             self.assertNotIn("DISABLE_AUTO_COMPACT", spec["env"])
         self.assertEqual(asked, [AGENT] * 2)                 # asked once per start

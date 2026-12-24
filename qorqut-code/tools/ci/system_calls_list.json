@@ -1,9 +1,5 @@
 {
   "files": {
-    "extensions/qorqut-fastmail/qorqut_fastmail/config.py": {
-      "permission_bits": 1,
-      "safe_file_access": 1
-    },
     "qorqut-agentic/src/qorqut_agentic/behavior/instructions.py": {
       "safe_file_access": 1
     },
@@ -87,42 +83,39 @@
       "safe_file_access": 2,
       "system_module": 3
     },
-    "qorqut-code/extensions/telegram/qorqut_telegram/bridge.py": {
+    "qorqut-code/extensions/telegram/code/qorqut_telegram/bridge.py": {
       "file_lock": 2,
       "safe_file_access": 1,
       "system_module": 1
     },
-    "qorqut-code/extensions/telegram/qorqut_telegram/client.py": {
+    "qorqut-code/extensions/telegram/code/qorqut_telegram/client.py": {
       "local_socket": 1
     },
-    "qorqut-code/extensions/telegram/qorqut_telegram/gateway.py": {
+    "qorqut-code/extensions/telegram/code/qorqut_telegram/gateway.py": {
       "local_socket": 2,
       "owner_check": 1,
       "permission_bits": 4
     },
-    "qorqut-code/extensions/telegram/qorqut_telegram/media_payloads.py": {
+    "qorqut-code/extensions/telegram/code/qorqut_telegram/media_payloads.py": {
       "owner_check": 4,
       "permission_bits": 3,
       "safe_file_access": 17
     },
-    "qorqut-code/extensions/telegram/qorqut_telegram/media_sources.py": {
-      "safe_file_access": 8
-    },
-    "qorqut-code/extensions/whatsapp/qorqut_whatsapp/__main__.py": {
+    "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/__main__.py": {
       "safe_file_access": 1
     },
-    "qorqut-code/extensions/whatsapp/qorqut_whatsapp/binding.py": {
+    "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/binding.py": {
       "permission_bits": 1,
       "platform_check": 1
     },
-    "qorqut-code/extensions/whatsapp/qorqut_whatsapp/client.py": {
+    "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/client.py": {
       "local_socket": 1
     },
-    "qorqut-code/extensions/whatsapp/qorqut_whatsapp/receiver.py": {
+    "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/receiver.py": {
       "process_control": 1,
       "safe_file_access": 1
     },
-    "qorqut-code/extensions/whatsapp/qorqut_whatsapp/setup.py": {
+    "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/setup.py": {
       "process_control": 1
     },
     "qorqut-code/extensions/whatsapp/tools/build.py": {
@@ -141,10 +134,6 @@
     },
     "qorqut-code/tools/distribution/check_native.py": {
       "owner_check": 2
-    },
-    "qorqut-code/tools/distribution/check_optional_extensions.py": {
-      "owner_check": 2,
-      "permission_bits": 2
     },
     "qorqut-code/tools/distribution/check_posix.py": {
       "platform_check": 1

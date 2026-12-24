@@ -37,16 +37,25 @@ All routes below need the administration token as `Authorization: Bearer <token>
 | Route | Meaning |
 | --- | --- |
 | `GET /accounts` | `{"accounts": [{"account_id", "kind": "fastmail"\|"gmail", "address", "state": "ready"\|"reconnect_required"\|"unreachable"}]}`. The Fastmail account, when configured, is listed first as `fastmail`. |
-| `PUT /accounts/{account_id}` | Body `{"kind": "gmail", "address", "client_id", "client_secret", "refresh_token"}`; answers the public record. Idempotent: the same values change nothing, different values replace the account. Credentials are kept in memory only. `400 invalid_account` (never quotes the body), `409 account_id_reserved` (`fastmail` and the pinned Fastmail account id), `413`, `501 gmail_not_available` when the Gmail provider module is missing. A new account's starting position is taken at once so mail that arrives before the next pass is still noted. |
-| `DELETE /accounts/{account_id}` | `{"removed": true\|false}`; also forgets that account's arrival cursor. The Fastmail account cannot be removed (`409`). Arrival rows already recorded stay until the 14-day prune. |
-| `GET\|POST /accounts/{account_id}[/{path}]` | Exactly the `/fastmail/{path}` surface (metadata, folders, identities, messages, threads, attachments, `actions`), served by an account service bound to that account. `404 account_not_found` for an unknown id. The Fastmail account answers to `fastmail` and to its pinned JMAP account id. |
+| `PUT /accounts/{account_id}` | Body `{"kind": "gmail", "address", "client_id", "client_secret", "refresh_token"}` or `{"kind": "fastmail", "account_id", "api_token", "jmap_account_id"?}` (`account_id` must be the route's id; `api_token` is a Fastmail JMAP bearer token; `jmap_account_id` picks a JMAP account, default the login's primary mail account); answers the public record. Idempotent: the same values change nothing, different values replace the account. Credentials are kept in memory only. `400 invalid_account` (never quotes the body), `409 account_id_reserved` (`fastmail` and the pinned Fastmail account id), `413`, `501 gmail_not_available` when the Gmail provider module is missing. A new account's starting position is taken at once so mail that arrives before the next pass is still noted. |
+| `DELETE /accounts/{account_id}` | `{"removed": true\|false}`; also forgets that account's arrival cursor. The Fastmail account of the environment cannot be removed (`409`). Arrival rows already recorded stay until the 14-day prune. |
+| `GET\|POST /accounts/{account_id}[/{path}]` | Exactly the `/fastmail/{path}` surface (metadata, folders, identities, messages, threads, attachments, `actions`), served by an account service bound to that account. `404 account_not_found` for an unknown id. The Fastmail account of the environment answers to `fastmail` and to its pinned JMAP account id. |
 | `GET /arrivals?after=<seq>&limit=<1..200>` | `{"items": [{"seq", "account_id", "kind", "address", "message_id", "thread_id", "sender", "subject", "received_at"}], "latest"}`, oldest first; `latest` is the highest sequence number ever issued (0 if none) and never moves backwards. Defaults `after=0`, `limit=100`; anything else is `400 invalid_request`. |
 | `/fastmail`, `/fastmail/{path}` | Unchanged: the Fastmail account from the environment, or `409 fastmail_not_configured` when there is none. |
 
 **Account ids.** Qorqbot names a Gmail account `g` plus the first 16 hex characters of the SHA-256 of its lower-cased address. The
-engine takes the id as given (letters, digits, `_`, `-`, at most 255) and does not recompute it.
+engine takes the id as given (letters, digits, `_`, `-`, at most 255) and does not recompute it. A Fastmail account handed over
+with `PUT` is named by the id its caller gives it, and the engine speaks that id: `GET /accounts/{account_id}` names the account
+by it, an action must carry it as its `account_id`, and the JMAP account id stays inside the provider (an action that carries the
+JMAP id is refused with `409 account_identity_mismatch`). The Fastmail account of the environment keeps naming itself by its JMAP
+account id.
 
-**Receipts.** Every ledger row freezes the account id inside its action. A route serves, reconciles and replays only rows of its
+**Fastmail accounts.** Besides the one configured by `FASTMAIL_API_TOKEN` (`FASTMAIL_ACCOUNT_ID`), any number of Fastmail
+accounts can be handed over like Gmail accounts, each with its own token, held in memory only and never shown in a response, log
+line, error text or `repr`. Each is served under `/accounts/{account_id}/...` exactly like a Gmail account, and its new mail joins
+`GET /arrivals` with its `account_id` and its login address. The environment route stays as it was.
+
+**Receipts.** Every ledger row freezes the account id inside its action (the registry id of a handed-over account). A route serves, reconciles and replays only rows of its
 own account; for another account's request id it answers as if the row did not exist (`404 operation_not_found`) or, when posting,
 `409 account_request_conflict`. The legacy `/fastmail` route likewise cannot see a Gmail account's receipts; rows written before
 accounts carried an id are still served there.

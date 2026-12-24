@@ -71,7 +71,6 @@ def run(prepared, scratch):
     check(Path(sys.prefix).resolve() == prepared / "venv", "Use the prepared host interpreter")
     scratch.mkdir(parents=True, exist_ok=False)
     config = {"extensions": [
-        {"factory": "qorqut_content.extension:create", "config": {"schema_version": 1, "enabled": False}},
         {"factory": "qorqut_paper.extension:create", "config": {"command": str(scratch / "absent-paper-command"), "token_root": str(scratch / "paper-tokens")}},
         {"factory": "qorqut_fastmail.extension:create", "config": {"engine_url": "http://127.0.0.1:9", "admin_token_file": str(scratch / "absent-engine-token")}}]}
     selection_file = scratch / "extensions.json"

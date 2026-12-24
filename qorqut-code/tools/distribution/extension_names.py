@@ -85,7 +85,7 @@ def _package_folder(factory):
 
 def left_out_sentence(packages):
     """The line said when the packages of shipped extensions are neither folders of this tree nor importable: a copy
-    without them (the release export leaves the optional Fastmail package out) cannot put their names into a database
+    without them (an export that leaves a shipped extension out) cannot put their names into a database
     of an installation made from it, so they are left out of the names and ids, and this line says so."""
     return (f"The names and ids of the extensions in {', '.join(packages)} were not checked: this copy of Qorqbot "
             f"does not hold {'that package' if len(packages) == 1 else 'those packages'}.")

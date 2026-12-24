@@ -277,7 +277,8 @@ class RecordedTest(unittest.TestCase):
                 with mock.patch.object(extension_tables.sqlite3, "connect", traced):
                     self.assertEqual(recorded(self.path), ())
                 self.assertEqual(statements, ["PRAGMA query_only = ON",
-                                              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'extensiontables'"])
+                                              "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
+                                              "('extensiontables', 'content_session_invocations', 'telegram_state')"])
                 self.assertEqual(host_assembly(ChangeFeed(), extensions, tables=recorded(self.path)).target, today.target)
                 # The store itself is unchanged. Like ``open_existing``, which reads it the same way next, the read-only
                 # connection may leave SQLite's own -wal and -shm files of a WAL store, and no other file.

@@ -1,7 +1,7 @@
 """Service ``mail_engine``: the email engine as a child process of this installation.
 
 ``MailEngine.start()`` returns at once and a thread does the work: run ``python -m engine_email`` on a free loopback port
-with a fresh administration token, wait until ``/health/live`` answers, write ``<instance>/private/mail-engine/endpoint.json``
+with a fresh administration token, wait until ``/health/live`` answers, write ``<instance>/private/extensions/mail/endpoint.json``
 (0600, atomic), hand the engine every account the selected extensions list (``ExtensionSet.mail_accounts``) and then watch
 the child. A child that dies is started again after 1 s, then 2 s, 4 s ... up to 60 s between attempts (a child that ran for
 a minute resets that), and its accounts are handed over again, because the engine keeps credentials in memory only.

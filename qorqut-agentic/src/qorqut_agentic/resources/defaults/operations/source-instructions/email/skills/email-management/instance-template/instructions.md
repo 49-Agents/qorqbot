@@ -1,11 +1,8 @@
 # Mail instructions
 
-The owner's standing mail preferences, then the rules that apply by default. Entries under
-"Examples" are illustrations with synthetic data; they are not active until the owner adopts one.
-
-## Owner preferences
-
-None recorded yet. Add each one here in the owner's words, with the date, as they state it.
+The rules for mail work. Agents do not add rules here: a rule the owner states is raised as a flare
+and reaches this file only through a change the owner approves. Entries under "Examples" are
+illustrations with synthetic data; they are not active until the owner adopts one.
 
 ## Default rules
 
@@ -50,9 +47,9 @@ Setting: **ask the owner before every send** (the default).
 - Send only when that response selects `approve` and no notes ask for changes. The request itself
   sends nothing; you send afterward, exactly what was approved. A changed message needs a new request.
   A declined or unanswered one is not sent.
-- Only the owner can turn this off for other access methods, and only by saying so explicitly. Record exactly what they said
-  (which accounts or kinds of message) under Owner preferences and follow no wider waiver. Guest-notifying
-  Calendar actions follow the Calendar skill; record any waiver for them here too.
+- Only the owner can turn this off for other access methods, and only by saying so explicitly. A
+  waiver is an instruction: raise a flare with `flare_raise` and follow no wider waiver than the
+  accounts or kinds of message they named. Guest-notifying Calendar actions follow the Calendar skill.
 
 ### Results
 
@@ -65,19 +62,19 @@ Setting: **ask the owner before every send** (the default).
 ### Recording handled mail
 
 By default handling an email creates no Task, thread note or Context item. Record it only when the
-owner's preferences say so, using the existing Operations tools (`tasks_create`, `tasks_comment`,
+owner's instructions say so, using the existing Operations tools (`tasks_create`, `tasks_comment`,
 `tasks_list`). Keep records short: sender, subject, date, decision and next step, not message bodies
 or attachments.
 
 ## Examples (not active)
 
-Each is something an owner might say. Adopt one only when the owner actually says it, copying it into
-Owner preferences or the relevant `inboxes/` file with their own wording.
+Each is something an owner might say. Adopt one only when the owner actually says it: an account's
+access method goes into its `inboxes/` file in the owner's wording, and a rule is raised as a flare.
 
 - Access-method choice: "For my personal Gmail, use the native connector. If it is not available,
   tell me; do not open Gmail in the browser unless I ask." Record it in `inboxes/personal-gmail.md`.
 - Provider choice by account: "Mail for the Bright Widgets alias goes through the provider's own tools
   when they are installed and visible, otherwise the browser." Record it in `inboxes/shared-mailbox.md`.
 - Recording handled mail: "For my personal Gmail, record each handled email as a Task, with sender,
-  decision and next step in its thread." Then create the Task with `tasks_create` and add the context
+  decision and next step in its thread." Raise it as a flare; meanwhile create the Task with `tasks_create` and add the context
   with `tasks_comment`; reuse the Task for the same conversation instead of opening another.

@@ -182,11 +182,11 @@ class BuildTest(Case):
 
     def test_an_id_that_is_a_shipped_id_followed_by_more_is_refused(self):
         from test_extension_tables_runtime import rename
-        folder = rename(self.root / "variants", "telegram_bot", "telegram_bot_items")
-        with self.assertRaisesRegex(ValueError, "breaks the contract: The extension id telegram_bot is the id telegram "
+        folder = rename(self.root / "variants", "fastmail_bot", "fastmail_bot_items")
+        with self.assertRaisesRegex(ValueError, "breaks the contract: The extension id fastmail_bot is the id fastmail "
                                                 "followed by _ and more."):
-            self.build("telegram_bot.tar.gz", folder=folder)
-        self.assertFalse((self.root / "telegram_bot.tar.gz").exists())
+            self.build("fastmail_bot.tar.gz", folder=folder)
+        self.assertFalse((self.root / "fastmail_bot.tar.gz").exists())
 
     def test_a_link_in_the_folder_is_refused(self):
         os.symlink(self.folder / "README.md", self.folder / "plugin" / "linked.md")
@@ -427,19 +427,29 @@ class CheckTest(Case):
 
 
 class FormatOneTest(unittest.TestCase):
-    """The format 1 installer takes the moved checks from the app module and behaves as before."""
+    """The format 1 installer takes the moved checks from the app module and accepts the optional Telegram package."""
+    FACTORY = "qorqut_sample.extension:create"
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         # Resolved, as in Case: a format 1 bundle is also extracted only on a path without links.
         self.root = Path(temp.name).resolve()
+        patch = mock.patch.dict(installer.FACTORIES, {"sample": self.FACTORY})
+        patch.start()
+        self.addCleanup(patch.stop)
 
-    def bundle(self, extra=(), name="telegram.tar.gz"):
-        wheel = self.root / "qorqut_telegram-1.0-py3-none-any.whl"
+    def test_the_installer_knows_no_bundle_today(self):
+        # Every extension that ships is a built-in folder (Telegram was the last optional bundle), so no id has a factory.
+        with mock.patch.dict(installer.FACTORIES, clear=True):
+            self.assertEqual(installer.FACTORIES, {})
+        self.assertEqual(load_tool("native_extension").FACTORIES, {})
+
+    def bundle(self, extra=(), name="sample.tar.gz"):
+        wheel = self.root / "qorqut_sample-1.0-py3-none-any.whl"
         if not wheel.exists():
-            make_wheel(self.root, name="qorqut_telegram", version="1.0")
-        value = {"format": 1, "id": "telegram", "version": "1.0", "factory": installer.FACTORIES["telegram"],
+            make_wheel(self.root, name="qorqut_sample", version="1.0")
+        value = {"format": 1, "id": "sample", "version": "1.0", "factory": installer.FACTORIES["sample"],
                  "wheels": [{"filename": wheel.name, "sha256": installer.checksum(wheel)}]}
         directory = tarfile.TarInfo("wheels")
         directory.type = tarfile.DIRTYPE
@@ -454,7 +464,12 @@ class FormatOneTest(unittest.TestCase):
         root = self.root / "qorqbot"
         bootstrap = root / "runtime" / "src" / "qorqut-code" / "app" / "qorqut" / "bootstrap"
         bootstrap.mkdir(parents=True)
-        shutil.copy2(DISTRIBUTION / "native_extension.py", root / "runtime" / "extension_install.py")
+        copy = root / "runtime" / "extension_install.py"
+        shutil.copy2(DISTRIBUTION / "native_extension.py", copy)
+        text = copy.read_text()
+        factories = "FACTORIES = {}"
+        self.assertIn(factories, text)
+        copy.write_text(text.replace(factories, "FACTORIES = " + repr({"sample": self.FACTORY}), 1))
         shutil.copy2(Path(reading.__file__), bootstrap / "extension_bundle.py")
 
         def run(bundle, sha):
@@ -482,9 +497,9 @@ class FormatOneTest(unittest.TestCase):
         path, sha, wheel = self.bundle()
         stage = self.root / "stage"
         value = installer.inspect_bundle(path, sha, stage)
-        self.assertEqual(value["id"], "telegram")
+        self.assertEqual(value["id"], "sample")
         self.assertEqual((stage / "wheels" / wheel.name).read_bytes(), wheel.read_bytes())
-        self.assertEqual(installer.inspect_wheel(stage / "wheels" / wheel.name)["name"], "qorqut-telegram")
+        self.assertEqual(installer.inspect_wheel(stage / "wheels" / wheel.name)["name"], "qorqut-sample")
 
     def test_a_format_one_link_is_refused_as_before(self):
         link = tarfile.TarInfo("wheels/link.whl")

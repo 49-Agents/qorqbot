@@ -22,7 +22,7 @@ REPLACED, and nothing else:
 """
 import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import shutil
@@ -73,6 +73,10 @@ class Database:
                                 "binding_json TEXT NOT NULL, generation INTEGER NOT NULL, desired_state TEXT NOT NULL DEFAULT 'running')")
         # Read by the opener's offered check; no row means an ordinary agent, which is always offered.
         self.connection.execute("CREATE TABLE agent_profiles(agent_id TEXT PRIMARY KEY, profile_json TEXT NOT NULL)")
+
+    def observe(self, operation, *_, **__):
+        """What ``storage.database.labelled`` names a unit's reads with; a stand-in records nothing."""
+        return nullcontext()
 
     @contextmanager
     def read(self):

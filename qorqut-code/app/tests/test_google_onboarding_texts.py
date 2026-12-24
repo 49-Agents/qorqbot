@@ -33,7 +33,7 @@ class ConnectToolsTextTest(unittest.TestCase):
         self.assertIn("This website setup opens Shared Chrome from Claude Code or Codex", text)
         self.assertIn("your Browser view", text)
         self.assertIn("password or code", text)   # still the fallback, and only that
-        self.assertIn("`whatsapp_setup` with `start`", text)
+        self.assertIn("`extensions_setup` with `start` for `whatsapp`", text)   # was `whatsapp_setup`, which is gone
 
     def test_it_says_the_owner_signs_in_to_google_and_never_gives_a_password(self):
         text = flat(CONNECT_TOOLS)

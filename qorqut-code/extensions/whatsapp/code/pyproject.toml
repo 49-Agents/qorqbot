@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+# The wheel carries the compiled helper and is built by ``tools/build.py``, which stages this folder with the licence files
+# of the extension's folder beside this file. The host (import package ``qorqut``) supplies the extension API, the
+# private-file helpers and the Operations engine; the extension's code itself is loaded from the folder's ``code/``.
+[project]
+license = "Apache-2.0 AND GPL-3.0-only"
+license-files = ["LICENSE", "LICENSE-SCOPE.md", "LICENSES/GPL-3.0.txt", "SOURCE-AVAILABILITY.md"]
+name = "qorqut-whatsapp"
+version = "0.1.0"
+description = "Private WhatsApp reading and owner-approved sending for Qorqbot"
+requires-python = ">=3.12"
+dependencies = ["qorqut-core==1.3.0.dev0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["qorqut_whatsapp*"]
+
+[tool.setuptools.package-data]
+qorqut_whatsapp = ["index.json", "assets/*.js", "assets/*.css", "bin/whatsapp-personal", "build.json", "third_party/**/*"]

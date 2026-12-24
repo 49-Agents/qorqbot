@@ -120,8 +120,10 @@ def environment(root, home):
         if own:
             native_env[variable] = folder
     env['QORQUT_NATIVE_USER_ENV'] = json.dumps(native_env)
+    # ``QORQUT_TELEGRAM_CONFIG_FILE`` is kept: an older installation names its old Telegram configuration with
+    # it, and the carry-over that runs before the selection is read must find it (``migrate_telegram``).
     for key in ('PYTHONHOME', 'PYTHONPATH', 'VIRTUAL_ENV', 'QORQUT_INSTALLATION_CONFIG',
-                'QORQUT_APP_MANIFEST', 'QORQUT_TELEGRAM_CONFIG_FILE', 'QORQUT_DASH_TOKEN',
+                'QORQUT_APP_MANIFEST', 'QORQUT_DASH_TOKEN',
                 'QORQUT_MCP_URL', 'BAZARLYK_MCP_URL', 'QORQUT_TERMINAL_WORKSPACE', 'PIP_TARGET',
                 'PIP_PREFIX', 'PIP_ROOT', 'PIP_USER', 'PYTHONUSERBASE',
                 'QORQUT_NATIVE_ROOT', 'QORQBOT_IN_APP_UPDATE'):
@@ -783,34 +785,60 @@ def prepare(root, env):
     save_json(marker, {'format': 1, 'root': str(root)})
 
 
+def initialize_check(root, env):
+    """Check the receipt of an existing instance without changing it."""
+    instance = root / 'instance'
+    receipt = root / INITIALIZATION_RECEIPT
+    if not receipt.exists():
+        raise RuntimeError('The instance has no successful initialization receipt')
+    record = read_json(receipt)
+    if record.get('state') != 'initialized' or record.get('instance_root') != str(instance):
+        raise RuntimeError('The existing instance is incomplete or belongs to a different folder')
+    return record
+
+
+def migrate_instance(root, env):
+    """Bring an existing instance's Context repository and the settings of the extensions under the contract forward.
+
+    This writes instance data. An installation made before treg, OpenRouter, Slack, WhatsApp, Telegram, Google, the email
+    engine or Fastmail came under the extension contract is carried over here, before anything starts and before an update's
+    final check reads the extension selection. An update calls it only after the instance has been saved."""
+    record = initialize_check(root, env)
+    ensure_context_repository(root, env, record)
+    migrate_treg(root, env)
+    migrate_openrouter(root, env)
+    migrate_slack(root, env)
+    migrate_whatsapp(root, env)
+    migrate_telegram(root, env)
+    migrate_google(root, env)
+    migrate_mail(root, env)
+    migrate_fastmail(root, env)
+    return record
+
+
 def initialize(root, env):
     runtime, instance = root / 'runtime', root / 'instance'
     receipt = root / INITIALIZATION_RECEIPT
     if receipt.exists():
-        record = read_json(receipt)
-        if record.get('state') != 'initialized' or record.get('instance_root') != str(instance):
-            raise RuntimeError('The existing instance is incomplete or belongs to a different folder')
-        ensure_context_repository(root, env, record)
-        # An installation made before treg came under the extension contract is carried over before anything starts, and
-        # before an update's admission check reads the extension selection (an update runs this ``initialize`` too).
-        migrate_treg(root, env)
+        record = initialize_check(root, env)
+        migrate_instance(root, env)
         return record
     if instance.exists() and any(instance.iterdir()):
         raise RuntimeError('The instance folder is not empty and has no successful initialization receipt; nothing was replaced')
-    selection = []
-    if shipped_whatsapp(runtime):
-        # A new installation selects the bundled WhatsApp connector from the start, so its guidance is imported with
-        # everything else (``select_whatsapp`` adopts it for an installation initialized without it).
-        initial = root / '.run/initial-extensions.json'
-        save_json(initial, {'extensions': [{'factory': WHATSAPP_FACTORY, 'config': {}}]})
-        selection = ['--extensions-config', initial]
     run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.initialize',
-         '--prepared-root', runtime, '--instance-root', instance, *selection], env=env, cwd=root, log=setup_log(root))
+         '--prepared-root', runtime, '--instance-root', instance], env=env, cwd=root, log=setup_log(root))
     keep_setup_log(root)
     (instance / 'config/operational-timezone').write_text(env['QORQUT_TIMEZONE'] + '\n')
     # A new installation keeps Claude Code and Codex in folders of its own from its first start (``client_homes``).
     (root / OWN_CLIENT_HOMES).write_text('1\n')
     migrate_treg(root, env)
+    migrate_openrouter(root, env)
+    migrate_slack(root, env)
+    migrate_whatsapp(root, env)
+    migrate_telegram(root, env)
+    migrate_google(root, env)
+    migrate_mail(root, env)
+    migrate_fastmail(root, env)
     return read_json(receipt)
 
 
@@ -830,38 +858,36 @@ def ensure_context_repository(root, env, record):
 # selects treg any more: the built-in folder is found at start. ``migrate_treg`` has the installation's own Python move
 # the old key and ceiling into treg's private folder once and remove the old entry and file
 # (``qorqut.bootstrap.treg_carry_over``). The update step accepts the old factory for the same reason: an installation
-# that has it must update, not be refused.
+# that has it must update, not be refused. OpenRouter, Slack, WhatsApp, Google, Telegram and Fastmail are the same
+# (``migrate_openrouter``, ``migrate_slack``, ``migrate_whatsapp``, ``migrate_google``, ``migrate_telegram`` and
+# ``migrate_fastmail``, below).
 TREG_FACTORY = 'qorqut_treg.extension:create'
 OPENROUTER_FACTORY = 'qorqut_openrouter.extension:create'
 WHATSAPP_FACTORY = 'qorqut_whatsapp.extension:create'
+TELEGRAM_FACTORY = 'qorqut_telegram.extension:create'
 GOOGLE_FACTORY = 'qorqut_google.extension:create'
 SLACK_FACTORY = 'qorqut_slack.extension:create'
-# Retired: Google Calendar is part of the ``google`` extension. ``select_google`` rewrites a selection that still names it.
+FASTMAIL_FACTORY = 'qorqut_fastmail.extension:create'
+# Retired: Google Calendar is part of the ``google`` extension. Neither entry is selected any more (Google is a built-in extension
+# folder under the contract); ``migrate_google`` carries an installation made before over: its old entries leave the selection.
 GOOGLE_CALENDAR_FACTORY = 'qorqut_google_calendar.extension:create'
 # The extensions this app's own bundle carries, which an update keeps and the release's name rules check against.
-BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, GOOGLE_FACTORY, SLACK_FACTORY})
+BUNDLED_FACTORIES = frozenset({TREG_FACTORY, OPENROUTER_FACTORY, WHATSAPP_FACTORY, TELEGRAM_FACTORY, GOOGLE_FACTORY,
+                               SLACK_FACTORY, FASTMAIL_FACTORY})
 
 
-def select_bundled(root, name, factory):
-    """Select an extension that ships in the runtime, once, when the runtime carries its wheel. An entry the owner already
-    has for it, with its own configuration, is left alone."""
-    receipt = root / 'runtime/PREPARATION-RECEIPT.json'
-    if not receipt.exists() or not (read_json(receipt).get('selection') or {}).get(name):
-        return False
-    config = root / 'instance/config/extensions.json'
-    selected = read_json(config)
-    if any(item.get('factory') == factory for item in selected['extensions']):
-        return False
-    selected['extensions'].append({'factory': factory, 'config': {}})
-    save_json(config, selected)
+def _run_carry_over(root, instance, env, module, failure):
+    """Run one required carry-over; True means it was attempted, not that it succeeded."""
+    try:
+        finished = subprocess.run(
+            [root / 'runtime/venv/bin/python', '-I', '-B', '-m', module, '--instance-root', instance],
+            env=env, cwd=root)
+    except OSError:
+        print(failure, file=sys.stderr)
+        return True
+    if finished.returncode != 0:
+        print(failure, file=sys.stderr)
     return True
-
-
-def select_openrouter(root):
-    """The OpenRouter extension ships in the runtime and belongs to every installation, new or updated. Selecting it adds
-    the OpenRouter card and the Chat microphone only; it contacts nothing and stays idle until the owner connects their own
-    OpenRouter account in the dashboard."""
-    return select_bundled(root, 'openrouter', OPENROUTER_FACTORY)
 
 
 # -- carrying over an installation made before treg came under the extension contract ---------------------------------
@@ -893,93 +919,267 @@ def migrate_treg(root, env):
     old = [item for item in entries if isinstance(item, dict) and item.get('factory') == TREG_FACTORY]
     if not old and not os.path.lexists(instance / 'config/treg-key'):
         return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.treg_carry_over', TREG_CARRY_FAILED)
+
+
+# -- carrying over an installation made before OpenRouter came under the extension contract ---------------------------
+# OpenRouter is a built-in extension folder now, so nothing selects it any more. An installation made before that names its
+# factory in config/extensions.json, keeps its key in config/openrouter-key and perhaps its own voice model and provider in
+# the entry's config; ``migrate_openrouter`` has the installation's own Python move them into OpenRouter's private folder
+# once and remove the old entry and file (``qorqut.bootstrap.openrouter_carry_over``). The update step accepts the old
+# factory for the same reason: an installation that has it must update, not be refused.
+OPENROUTER_CARRY_FAILED = ("OpenRouter's old settings could not be fully carried over; what was left in place is tried "
+                           "again at the next start.")
+
+
+def migrate_openrouter(root, env):
+    """Have an installation made before OpenRouter came under the extension contract carried over to it; True when there
+    was something to carry.
+
+    The same cheap part as ``migrate_treg``: a selection that names no old OpenRouter entry and a missing
+    ``config/openrouter-key`` start nothing. Otherwise the installation's own Python runs
+    ``qorqut.bootstrap.openrouter_carry_over``, which does the work and says so in one fixed line when something could not
+    be carried. Nothing here raises: a selection that cannot be read, a program that cannot be started and a non-zero exit
+    each print that line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
     try:
-        finished = subprocess.run(
-            [root / 'runtime/venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.treg_carry_over',
-             '--instance-root', instance], env=env, cwd=root)
-    except OSError:
-        print(TREG_CARRY_FAILED, file=sys.stderr)
-        return True
-    if finished.returncode != 0:
-        print(TREG_CARRY_FAILED, file=sys.stderr)
-    return True
-
-
-def select_slack(root):
-    """The Slack connector ships in the runtime and belongs to every installation, new or updated, once. It has no helper
-    program and no guidance package of its own, so selecting it needs nothing else. It stays dormant: nothing contacts Slack
-    or starts a listener until the owner asks Ordubashy to connect Slack."""
-    return select_bundled(root, 'slack', SLACK_FACTORY)
-
-
-def select_google(root):
-    """The Google connection ships in the runtime and belongs to every installation, new or updated, once. It has no helper
-    program and no guidance package of its own, so selecting it needs nothing else. It stays dormant: nothing contacts Google
-    and nothing is saved until the owner asks Ordubashy to connect Google. An entry for the retired Google Calendar
-    extension is replaced in place by this one, so a selection never names both."""
-    receipt = root / 'runtime/PREPARATION-RECEIPT.json'
-    if not receipt.exists() or not (read_json(receipt).get('selection') or {}).get('google'):
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(OPENROUTER_CARRY_FAILED, file=sys.stderr)
         return False
-    config = root / 'instance/config/extensions.json'
-    selected = read_json(config)
-    entries, seen = [], False
-    for item in selected['extensions']:
-        if item.get('factory') in (GOOGLE_CALENDAR_FACTORY, GOOGLE_FACTORY):
-            if not seen:
-                entries.append({'factory': GOOGLE_FACTORY, 'config': {}})
-                seen = True
-            continue
-        entries.append(item)
-    if not seen:
-        entries.append({'factory': GOOGLE_FACTORY, 'config': {}})
-    if entries == selected['extensions']:
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == OPENROUTER_FACTORY]
+    if not old and not os.path.lexists(instance / 'config/openrouter-key'):
         return False
-    selected['extensions'] = entries
-    save_json(config, selected)
-    return True
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.openrouter_carry_over', OPENROUTER_CARRY_FAILED)
 
 
-def shipped_whatsapp(runtime):
-    """The receipt row of the WhatsApp wheel this runtime carries, or None: a runtime with no helper for its platform has
-    none, and its installations start without WhatsApp."""
-    receipt = runtime / 'PREPARATION-RECEIPT.json'
-    if not receipt.exists():
-        return None
-    data = read_json(receipt)
-    if not (data.get('selection') or {}).get('whatsapp'):
-        return None
-    return next((row for row in data.get('wheels') or () if row.get('name') == 'qorqut-whatsapp'), None)
+# -- carrying over an installation made before Slack came under the extension contract --------------------------------
+# Slack is a built-in extension folder now, so nothing selects it any more. An installation made before that names its
+# factory in config/extensions.json and keeps its connection record, with both tokens, in private/slack/connection.json;
+# ``migrate_slack`` has the installation's own Python split the record into Slack's private folder once and remove the old
+# entry and record (``qorqut.bootstrap.slack_carry_over``). The update step accepts the old factory for the same reason: an
+# installation that has it must update, not be refused.
+SLACK_CARRY_FAILED = ("Slack's old connection could not be fully carried over; what was left in place is tried again at "
+                      "the next start.")
 
 
-def select_whatsapp(root, env):
-    """The WhatsApp connector ships in the runtime and belongs to every installation, new or updated, once. It stays
-    dormant: nothing starts its helper or contacts WhatsApp until the owner asks Ordubashy to set it up.
+def migrate_slack(root, env):
+    """Have an installation made before Slack came under the extension contract carried over to it; True when there was
+    something to carry.
 
-    A new installation selected it when it was initialized. One initialized without it has no WhatsApp guidance in its
-    instructions, so selecting the factory alone would stop it from starting: the offline extension installer adopts
-    the guidance, then selects it, as an optional connector bundle would. An existing entry is left alone. A refusal
-    changes nothing and Qorqbot starts without WhatsApp; an interrupted adoption is resumed at the next start."""
-    runtime, config = root / 'runtime', root / 'instance/config'
-    row = shipped_whatsapp(runtime)
-    if row is None or any(item.get('factory') == WHATSAPP_FACTORY for item in read_json(config / 'extensions.json')['extensions']):
+    The same cheap part as ``migrate_treg``: a selection that names no old Slack entry and a missing
+    ``private/slack/connection.json`` start nothing. Otherwise the installation's own Python runs
+    ``qorqut.bootstrap.slack_carry_over``, which does the work and says so in one fixed line when something could not be
+    carried. Nothing here raises: a selection that cannot be read, a program that cannot be started and a non-zero exit each
+    print that line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(SLACK_CARRY_FAILED, file=sys.stderr)
         return False
-    journal = config / 'extension-install.json'
-    state = read_json(journal) if journal.exists() else {'phase': 'complete'}
-    if state.get('phase') != 'complete' and ((state.get('request') or {}).get('entry') or {}).get('factory') != WHATSAPP_FACTORY:
-        return False  # another connector's installation is unfinished; the service start reports it
-    command = [runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut.bootstrap.extension_install', '--prepared-root', runtime,
-               '--instance-root', root / 'instance', '--factory', WHATSAPP_FACTORY, '--bundle-sha256', row['sha256']]
-    if state.get('phase') != 'complete':
-        command.append('--resume')
-    print('Adding WhatsApp to this installation…', flush=True)
-    done = subprocess.run(list(map(str, command)), env=env, cwd=root, capture_output=True, text=True)
-    if done.returncode == 0:
-        return True
-    reason = (done.stderr or done.stdout).strip().splitlines()[-1:] or ['no details']
-    if journal.exists() and read_json(journal).get('phase') != 'complete':
-        raise RuntimeError('Adding WhatsApp was interrupted; start Qorqbot again to finish it. ' + reason[0])
-    print('WhatsApp was not added to this installation; Qorqbot starts without it. ' + reason[0], flush=True)
-    return False
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == SLACK_FACTORY]
+    if not old and not os.path.lexists(instance / 'private/slack/connection.json'):
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.slack_carry_over', SLACK_CARRY_FAILED)
+
+
+# -- carrying over an installation made before WhatsApp came under the extension contract ----------------------------
+# WhatsApp is a built-in extension folder now, so nothing selects it any more and no wheel carries its helper: the helper
+# program sits in the folder's own package. An installation made before that names its factory in config/extensions.json
+# and keeps its files in the old places (config/whatsapp-personal.json, private/whatsapp-personal-send.key,
+# private/whatsapp-setup.json and the folder private/whatsapp); ``migrate_whatsapp`` has the installation's own Python carry
+# them over (``qorqut.bootstrap.whatsapp_carry_over``). The update step accepts the old factory for the same reason: an
+# installation that has it must update, not be refused.
+WHATSAPP_CARRY_FAILED = ("WhatsApp's old files could not be fully carried over; what was left in place is tried again at "
+                         "the next start.")
+WHATSAPP_OLD_FILES = ('config/whatsapp-personal.json', 'private/whatsapp-personal-send.key', 'private/whatsapp-setup.json',
+                      'private/whatsapp')
+
+
+def migrate_whatsapp(root, env):
+    """Have an installation made before WhatsApp came under the extension contract carried over to it; True when there was
+    something to carry.
+
+    The same cheap part as ``migrate_treg``: a selection that names no old WhatsApp entry and none of the old files start
+    nothing. Otherwise the installation's own Python runs ``qorqut.bootstrap.whatsapp_carry_over``, which does the work and
+    says so in one fixed line when something could not be carried. Nothing here raises: a selection that cannot be read, a
+    program that cannot be started and a non-zero exit each print that line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(WHATSAPP_CARRY_FAILED, file=sys.stderr)
+        return False
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == WHATSAPP_FACTORY]
+    if not old and not any(os.path.lexists(instance / name) for name in WHATSAPP_OLD_FILES):
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.whatsapp_carry_over', WHATSAPP_CARRY_FAILED)
+
+
+# -- carrying over an installation made before Telegram came under the extension contract -------------------------------
+# Telegram is a built-in extension folder now, so nothing selects it any more. An installation made before that names its
+# factory in config/extensions.json and keeps its set-up in config/telegram.json (older ones, in the file
+# QORQUT_TELEGRAM_CONFIG_FILE names); ``migrate_telegram`` has the installation's own Python copy that file and the token
+# it names into Telegram's private folder and remove the old entry (``qorqut.bootstrap.telegram_carry_over``). The environment variable
+# reaches the service and this step as it is, and becomes inert once the files are carried. The update step accepts the old
+# factory for the same reason: an installation that has it must update, not be refused.
+TELEGRAM_CARRY_FAILED = ("Telegram's old set-up could not be fully carried over; what was left in place is tried again at "
+                         "the next start.")
+TELEGRAM_CONFIG_ENV = 'QORQUT_TELEGRAM_CONFIG_FILE'
+
+
+def migrate_telegram(root, env):
+    """Have an installation made before Telegram came under the extension contract carried over to it; True when there was
+    something to carry.
+
+    The same cheap part as ``migrate_treg``: a selection that names no old Telegram entry starts nothing, whatever the
+    environment names. Otherwise the installation's own Python runs ``qorqut.bootstrap.telegram_carry_over``, which reads the
+    old configuration (config/telegram.json, else the one the environment names), carries it and says so in one fixed line when something could not be carried.
+    Nothing here raises: a selection that cannot be read, a program that cannot be started and a non-zero exit each print that
+    line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(TELEGRAM_CARRY_FAILED, file=sys.stderr)
+        return False
+    old = [item for item in entries if isinstance(item, dict) and item.get('factory') == TELEGRAM_FACTORY]
+    if not old:
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.telegram_carry_over', TELEGRAM_CARRY_FAILED)
+
+
+# -- carrying over an installation made before Google came under the extension contract -----------------------------------
+# Google is a built-in extension folder now, so nothing selects it any more. An installation made before that names the Google
+# connection (or the retired Google Calendar extension) in config/extensions.json; ``migrate_google`` has the installation's own
+# Python take those entries out and leave the two small markers an older installation needs
+# (``qorqut.bootstrap.google_carry_over``). The update step accepts the old factory for the same reason: an installation that has
+# it must update, not be refused.
+GOOGLE_CARRY_FAILED = ("Google's old settings could not be fully carried over; what was left in place is tried again at the "
+                       "next start.")
+
+
+def migrate_google(root, env):
+    """Have an installation made before Google came under the extension contract carried over to it; True when there was
+    something to carry.
+
+    The same cheap part as ``migrate_treg``: a selection that names neither old entry starts nothing. Otherwise the
+    installation's own Python runs ``qorqut.bootstrap.google_carry_over``, which does the work and says so in one fixed line when
+    something could not be carried. Nothing here raises: a selection that cannot be read, a program that cannot be started and a
+    non-zero exit each print that line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(GOOGLE_CARRY_FAILED, file=sys.stderr)
+        return False
+    if not any(isinstance(item, dict) and item.get('factory') in (GOOGLE_FACTORY, GOOGLE_CALENDAR_FACTORY) for item in entries):
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.google_carry_over', GOOGLE_CARRY_FAILED)
+
+
+# -- carrying over an installation made before the email engine came under the extension contract -----------------------------
+# The email engine is the built-in extension ``mail`` now. It never had a selection entry, so the only sign of an installation
+# made before is the engine's old private folder, ``private/mail-engine/``; ``migrate_mail`` has the installation's own Python
+# move it into the extension's private folder (``qorqut.bootstrap.mail_carry_over``), while no engine runs.
+MAIL_CARRY_FAILED = ("The email engine's old files could not be fully carried over; what was left in place is tried again at "
+                     "the next start.")
+MAIL_OLD_FOLDER = 'private/mail-engine'
+
+
+def migrate_mail(root, env):
+    """Have an installation made before the email engine came under the extension contract carried over to it; True when there
+    was something to carry.
+
+    The same cheap part as ``migrate_treg``: an installation without the engine's old folder starts nothing. Otherwise the
+    installation's own Python runs ``qorqut.bootstrap.mail_carry_over``, which does the work and says so in one fixed line when
+    something could not be carried. Nothing here raises: a program that cannot be started and a non-zero exit each print that line
+    and the start goes on."""
+    instance = root / 'instance'
+    if not os.path.lexists(instance / MAIL_OLD_FOLDER):
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.mail_carry_over', MAIL_CARRY_FAILED)
+
+
+# -- carrying over an installation made before Fastmail came under the extension contract ---------------------------------
+# Fastmail is a built-in extension folder now, so nothing selects it any more and no wheel carries it. An installation made
+# before that names its factory in config/extensions.json with the address and token file of an email engine run on its own;
+# ``migrate_fastmail`` has the installation's own Python take that entry out and leave the one small marker an older
+# installation needs (``qorqut.bootstrap.fastmail_carry_over``). Nothing secret moves: Fastmail starts not set up, and
+# Ordubashy asks the owner for an API token. The update step accepts the old factory for the same reason: an installation that
+# has it must update, not be refused.
+FASTMAIL_CARRY_FAILED = ("Fastmail's old settings could not be fully carried over; what was left in place is tried again at "
+                         "the next start.")
+
+
+def migrate_fastmail(root, env):
+    """Have an installation made before Fastmail came under the extension contract carried over to it; True when there was
+    something to carry.
+
+    The same cheap part as ``migrate_treg``: a selection that names no old Fastmail entry starts nothing. Otherwise the
+    installation's own Python runs ``qorqut.bootstrap.fastmail_carry_over``, which does the work and says so in one fixed line
+    when something could not be carried. Nothing here raises: a selection that cannot be read, a program that cannot be started
+    and a non-zero exit each print that line and the start goes on."""
+    instance = root / 'instance'
+    config = instance / 'config/extensions.json'
+    try:
+        if not config.is_file():
+            return False
+        selected = read_json(config)
+        entries = selected.get('extensions') if isinstance(selected, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError('the selection is not readable')
+    except (OSError, ValueError):
+        print(FASTMAIL_CARRY_FAILED, file=sys.stderr)
+        return False
+    if not any(isinstance(item, dict) and item.get('factory') == FASTMAIL_FACTORY for item in entries):
+        return False
+    return _run_carry_over(root, instance, env, 'qorqut.bootstrap.fastmail_carry_over', FASTMAIL_CARRY_FAILED)
+
+
+# The Google extension's own code is a folder of the runtime's source, not a wheel: ``calendar-connect`` runs its helper from there.
+CALENDAR_CONNECT_CODE = 'runtime/src/qorqut-code/extensions/google/code'
+CALENDAR_CONNECT_RUNNER = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                           "runpy.run_module('qorqut_google.calendar_connect', run_name='__main__')")
+
+
+def calendar_connect_command(root, remaining):
+    """The command of ``./qorqbot calendar-connect``: the installation's own Python, isolated, runs the helper from the Google
+    folder's code (there is no Google wheel to import it from), with the installation's calendar file and folder, so that the
+    connection it saves also makes Google ready for Calendar alone."""
+    return [root / 'runtime/venv/bin/python', '-I', '-B', '-c', CALENDAR_CONNECT_RUNNER, str(root / CALENDAR_CONNECT_CODE),
+            *remaining, '--config', root / 'instance/config/calendar.json', '--instance-root', root / 'instance']
 
 
 def identity(pid):
@@ -1200,10 +1400,6 @@ def main(argv=None):
             print('Setting up Qorqbot for the first time. This takes about half a minute.', flush=True)
         prepare(root, env)
         record = initialize(root, env)
-        select_openrouter(root)
-        select_whatsapp(root, env)
-        select_google(root)
-        select_slack(root)
         # First launch installs the agents' browser tool; later launches find it in place.
         try:
             _, browser_problem = ensure_agent_browser(root)
@@ -1213,14 +1409,7 @@ def main(argv=None):
             print(browser_problem, flush=True)
         if args.command == 'calendar-connect':
             env = environment(root, root / 'instance/home')
-            run([runtime / 'venv/bin/python', '-I', '-B', '-m', 'qorqut_google.calendar_connect',
-                 *remaining, '--config', root / 'instance/config/calendar.json'], env=env, cwd=root)
-            config = root / 'instance/config/extensions.json'
-            selected = read_json(config)
-            factory = GOOGLE_FACTORY
-            if not any(item.get('factory') == factory for item in selected['extensions']):
-                selected['extensions'].append({'factory': factory, 'config': {}})
-                save_json(config, selected)
+            run(calendar_connect_command(root, remaining), env=env, cwd=root)
             print('Google Calendar is connected. Start Qorqbot normally.')
             return 0
         if args.command == 'setup':

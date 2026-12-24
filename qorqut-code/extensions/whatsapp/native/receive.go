@@ -36,6 +36,8 @@ type receiver struct {
 	stopped        bool
 	index          *index
 	client         *whatsmeow.Client
+	media          mediaDownloader // opens a stored media file on request; nil where nothing can be opened
+	mediaMu        sync.Mutex      // one file is opened at a time: a whole file is held in memory
 	writer         *textSender
 	managedSend    bool // the separate managed send socket is on; this read side still never sends
 	errors         atomic.Int64
@@ -52,7 +54,9 @@ func (r *receiver) stop() {
 }
 
 // Omit ephemeral/view-once content, including nested messages and media flags.
-// Do not keep the raw protobuf: it contains media keys and possibly quoted text.
+// Do not keep the raw protobuf: it contains quoted text and other fields nothing here uses. Only an ordinary media
+// message keeps its media key and download details, in the private media table (see media.go); they are never returned
+// to a reader or logged.
 func privateContent(m protoreflect.Message, depth int) bool {
 	if !m.IsValid() {
 		return false
@@ -139,16 +143,28 @@ func extract(evt *events.Message, source string, omitChat bool) (message, bool) 
 		m.Kind = "text"
 		m.Text = e.Message.GetExtendedTextMessage().GetText()
 	case e.Message.ImageMessage != nil:
+		image := e.Message.GetImageMessage()
 		m.Kind = "image"
-		m.Text = e.Message.GetImageMessage().GetCaption()
+		m.Text = image.GetCaption()
+		m.media = newMediaDetails(m.Kind, image, image.GetMimetype(), image.GetFileLength(), "", false, 0)
 	case e.Message.VideoMessage != nil:
+		video := e.Message.GetVideoMessage()
 		m.Kind = "video"
-		m.Text = e.Message.GetVideoMessage().GetCaption()
+		m.Text = video.GetCaption()
+		m.media = newMediaDetails(m.Kind, video, video.GetMimetype(), video.GetFileLength(), "", false, video.GetSeconds())
 	case e.Message.DocumentMessage != nil:
+		document := e.Message.GetDocumentMessage()
 		m.Kind = "document"
-		m.Text = e.Message.GetDocumentMessage().GetCaption()
+		m.Text = document.GetCaption()
+		name := document.GetFileName()
+		if name == "" {
+			name = document.GetTitle()
+		}
+		m.media = newMediaDetails(m.Kind, document, document.GetMimetype(), document.GetFileLength(), name, false, 0)
 	case e.Message.AudioMessage != nil:
+		audio := e.Message.GetAudioMessage()
 		m.Kind = "audio"
+		m.media = newMediaDetails(m.Kind, audio, audio.GetMimetype(), audio.GetFileLength(), "", audio.GetPTT(), audio.GetSeconds())
 	case e.Message.StickerMessage != nil:
 		m.Kind = "sticker"
 	case e.Message.ReactionMessage != nil:

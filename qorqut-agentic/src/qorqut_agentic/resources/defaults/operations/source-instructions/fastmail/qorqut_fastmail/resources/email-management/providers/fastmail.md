@@ -19,6 +19,10 @@ suits which Project is the owner's recorded guidance in `inboxes/`: use it, and 
 association. No Project, folder or company implies a sender. Every `fastmail_*` call names the
 account (`account_id`, as reported by `fastmail_capabilities_get`).
 
+Login and verification follow browser-control's website sign-in: Ordubashy signs in and asks the
+owner for a password or code it does not have; other agents ask Ordubashy. Consent is the owner's.
+Never record a password or code.
+
 ## Reading and organizing
 
 - Reads: `fastmail_capabilities_get`, `fastmail_identities_list`, `fastmail_folders_list`,
@@ -70,9 +74,10 @@ an entire email chain into a note or invent a link from an internet Message-ID.
 ## Delivery and receipts
 
 - The Signoff shows the send's progress: queued, sending, reconciling, submitted, failed or
-  unconfirmed. Submitted means Fastmail accepted the message: tell the owner it was sent, with no
-  delivery caveat. Fastmail gives no recipient-delivery signal, so never mention one. Flag only a
-  send that is failed, unconfirmed or still reconciling.
+  unconfirmed. Submitted means Fastmail accepted the message for sending: tell the owner it was sent.
+  It does not show that the recipient received it, so never say it was delivered or received. If the
+  receipt's submission carries a deliveryStatus, report exactly what it says for each recipient. Flag
+  only a send that is failed, unconfirmed or still reconciling.
 - Read the outcome on the Signoff, or with `fastmail_receipt_get` and the request id (the queued job
   id). It returns the engine's receipt, if any, and the job's own state, attempts and `error_code`;
   `not_found` means neither exists yet.
@@ -80,36 +85,8 @@ an entire email chain into a note or invent a link from an internet Message-ID.
   dispatches the action again. A `prepared` or `uncertain` receipt keeps the job pending, and the
   receipt is read again every 15 seconds. After eight attempts the job ends as `external_unconfirmed`: it is
   never guessed as sent or failed. Inspect the receipt and the Sent folder, and tell the owner what
-  you observed. `provider_unavailable` with "nothing was sent" means the engine was not configured
+  you observed. `provider_unavailable` with "nothing was sent" means Fastmail was not connected
   before anything was dispatched.
 - After a timeout or unclear result, look up the receipt or Sent copy. Never resend with a new
   request, and never call the message sent until you see the receipt or Sent copy. A legacy send job without exact
   owner approval must not be retried as a new send; review its receipt first.
-
-## Setting up an address or alias (only when the owner asks)
-
-1. Agree the address first. Propose `<name>@<domain>` and wait for the owner's answer, unless they
-   already named it.
-2. **Domain and DNS.** Add or reuse the domain in the existing account. Read the exact records
-   Fastmail currently requires for it, taking full values from its copy control. Add them at the
-   domain's DNS provider if the owner has given you access to it, or give the owner the exact records
-   to add; no particular DNS provider or helper is assumed. Keep unrelated records, avoid a duplicate
-   SPF record and keep any deliberate DMARC policy. Note when verification succeeds; if it is
-   pending, recheck on a later turn rather than waiting in the browser.
-3. **Alias and identity.** Create or reuse the alias and its sender identity in the existing account;
-   check existing aliases and identities first. A separate provider login or user seat is a different
-   request: do not look into seats for an alias request, and a limit on users is no evidence that an
-   alias cannot be added.
-4. **Folder and routing (optional).** Only if the owner wants the address's mail kept apart, create a
-   folder and set the alias's incoming rule and the identity's sent-mail folder. A new alias does not
-   copy an older alias's folders, so set and verify both.
-5. **Overrides.** Inspect automatic BCC and Reply-To on the alias and identity. The native tools
-   refuse to send as an identity that has either.
-6. **Verify.** With the owner's approval, send one test message to a recipient they name and confirm
-   it arrived and sits in Sent. Creating an alias is not evidence of delivery.
-7. Record the address and what it is for in `inboxes/`, with a Project association only if the owner
-   gave one.
-
-Login and verification follow browser-control's website sign-in: Ordubashy signs in and asks the
-owner for a password or code it does not have; other agents ask Ordubashy. Consent is the owner's.
-Never record a password or code.

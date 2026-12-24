@@ -19,10 +19,11 @@ from qorqut_system import private_files
 
 import windows_access
 
-# Today's extensions are bundled source beside the host; they are not installed in the test environment.
+# Today's extensions are bundled source beside the host; they are not installed in the test environment. WhatsApp's package
+# is in the code folder of its contract folder.
 EXTENSIONS = Path(__file__).resolve().parents[2] / "extensions"
-for name in ("whatsapp", "openrouter"):
-    sys.path.insert(0, str(EXTENSIONS / name))
+for path in (EXTENSIONS / "whatsapp" / "code", EXTENSIONS / "openrouter"):
+    sys.path.insert(0, str(path))
 
 TOKEN = "canary-token-5b1e0d"
 FIELDS = (SetupField("token", "Token", True), SetupField("account", "Account"))
@@ -42,6 +43,15 @@ class SetupTypesTest(unittest.TestCase):
                 SetupStatus(state)
         with self.assertRaises(DomainError):
             SetupStatus("ready", image="yes")
+        # A pairing's address is text on the status, and only for the kind that shows one: it is not stored.
+        self.assertEqual(SetupStatus("setting_up", link="https://t.me/a_bot?start=code").link,
+                         "https://t.me/a_bot?start=code")
+        self.assertIsNone(SetupStatus("setting_up").link)
+        self.assertIsNone(SetupStatus("ready").link)
+        with self.assertRaises(DomainError):
+            SetupStatus("setting_up", link=5)
+        with self.assertRaises(DomainError):
+            SetupStatus("setting_up", link="")
 
     def test_start(self):
         self.assertEqual(SetupStart("owner", return_url="https://host/?connection=keyed").by, "owner")
@@ -54,9 +64,8 @@ class SetupTypesTest(unittest.TestCase):
         self.assertIsNone(Extension().setup_handler())
 
     def test_todays_extensions_have_no_handler(self):
-        from qorqut_openrouter.extension import create as openrouter
         from qorqut_whatsapp.extension import create as whatsapp
-        for factory in (whatsapp, openrouter):
+        for factory in (whatsapp,):
             extension = factory()
             self.assertIsNone(extension.setup_handler(), extension.id)
         self.assertIsNone(whatsapp().setup)       # WhatsApp's own attribute keeps its name and meaning

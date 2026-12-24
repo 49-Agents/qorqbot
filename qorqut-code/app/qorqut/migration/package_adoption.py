@@ -154,8 +154,10 @@ def run(options):
     database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
     runtime = None
     try:
+        # The extensions' code is loaded as the service loads it: a profile may hold a setting for an operation that a
+        # contract extension provides (Ordubashy's ``whatsapp_send``), and moving its pin checks every setting it holds.
         runtime = build_runtime(options.workspace, paths=paths, database=database, extensions=selection,
-                                extension_code=False)
+                                extension_code=True)
         with runtime.owned_preparation():
             with database.read() as uow:
                 owner = uow.connection.execute("SELECT owner_principal_id FROM installation WHERE id='service'").fetchone()[0]

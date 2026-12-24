@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime, timezone
 from email.headerregistry import Address
 from pathlib import Path
@@ -377,6 +377,16 @@ class HistoryEvent(BaseModel):
     event_id: str = Field(pattern=r"^[A-Za-z0-9_.:/-]{1,200}$")
     kind: str = Field(pattern=r"^[a-z][a-z0-9_.-]{0,79}$")
     content: dict
+
+
+@dataclass(frozen=True)
+class FastmailAccountSettings:
+    """What the provider of one registered Fastmail account reads: its JMAP bearer token, the JMAP account to use (empty: the
+    login's primary mail account) and the request timeout. The engine's own ``Settings`` is not involved. The token is held
+    in memory only and never shows in ``repr``."""
+    api_token: str = dataclass_field(repr=False)
+    account_id: str = ""
+    timeout: int = 30
 
 
 @dataclass(frozen=True)

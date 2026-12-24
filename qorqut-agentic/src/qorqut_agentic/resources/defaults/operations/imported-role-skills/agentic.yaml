@@ -32,12 +32,8 @@ entries:
   path: native/skills/project-tables/SKILL.md
 - id: asset-cf11f76cb7384beadca4
   kind: skill
-  description: Use the owner's native Qorqut Calendar - list calendars, read, create,
-    change or delete events, respond to invitations - and send a Google change that
-    notifies guests through calendar_event_invite, which waits for the owner's Signoff.
-  when_to_use: Use the owner's native Qorqut Calendar - list calendars, read, create,
-    change or delete events, respond to invitations - and send a Google change that
-    notifies guests through calendar_event_invite, which waits for the owner's Signoff.
+  description: Keep the owner's calendar right with the native Qorqut Calendar tools - every commitment on it once, at the right time and zone, with how to join - and send any change that invites or notifies other people, on every calendar connection, through calendar_event_invite, which waits for the owner's Signoff.
+  when_to_use: Keep the owner's calendar right with the native Qorqut Calendar tools - every commitment on it once, at the right time and zone, with how to join - and send any change that invites or notifies other people, on every calendar connection, through calendar_event_invite, which waits for the owner's Signoff.
   path: native/skills/calendar/SKILL.md
 - id: asset-da350cf43d15c553a310
   kind: skill
@@ -77,12 +73,6 @@ entries:
     a worker go to the permanent team; native Codex subagents require an explicit
     owner request for that runtime.
   path: native/skills/operations-delegation/SKILL.md
-- id: asset-dc836f9e4e79b90ca724
-  kind: skill
-  description: Use the agent's configured browser through browser_turn, including
-    Shared Chrome.
-  when_to_use: When the owner asks for browser work or the assignment needs it.
-  path: native/skills/ordubashy-browser-control/SKILL.md
 - id: asset-e7fd82311103ade31a44
   kind: skill
   description: Ask the owner a question or request a missing decision, access, or

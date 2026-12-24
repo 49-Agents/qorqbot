@@ -205,6 +205,12 @@ class LauncherTests(RootCase):
 CARRY = '''
 import os
 class RestoreFailed(RuntimeError): pass
+def backup(root, env, record, save, progress):
+    progress('backup', 'running')
+    record['phase'] = 'backed-up'
+    record['carry'] = {'backup': '.update-staging/carry-backup', 'paths': []}
+    save(record)
+    progress('backup', 'done')
 def run(root, env, record, save, progress, instance_lock):
     if os.environ.get('TEST_CARRY_INTERRUPT'):
         progress('backup', 'running')
@@ -232,8 +238,10 @@ class FakeLauncher:
     TREG_FACTORY = 'treg:create'
     OPENROUTER_FACTORY = 'openrouter:create'
     WHATSAPP_FACTORY = 'whatsapp:create'
+    TELEGRAM_FACTORY = 'telegram:create'
     GOOGLE_FACTORY = 'google:create'
     SLACK_FACTORY = 'slack:create'
+    FASTMAIL_FACTORY = 'fastmail:create'
     read_json = staticmethod(native_launch.read_json)
     save_json = staticmethod(native_launch.save_json)
     identity = staticmethod(lambda pid: IDENTITY)
@@ -308,13 +316,13 @@ class RequestModeTests(RootCase):
         self.assertIsNotNone(progress['finished_at'])
         self.assertEqual([(step['id'], step['state']) for step in progress['steps']], [
             ('stop', 'done'), ('unpack', 'done'), ('check', 'done'), ('switch', 'done'), ('setup', 'done'),
-            ('backup', 'skipped'), ('database', 'skipped'), ('instructions', 'skipped'), ('agents', 'skipped'),
+            ('backup', 'done'), ('database', 'skipped'), ('instructions', 'skipped'), ('agents', 'skipped'),
             ('verify', 'done'), ('start', 'done')])
         command = str(self.root / 'qorqbot')
         self.assertEqual(self.exec_calls, [(command, [command, 'start', '--port', str(self.port), '--no-open'])])
         self.assertFalse((self.run / 'app.json').exists())
         self.assertFalse((self.run / 'update-request.json').exists())
-        self.assertEqual(len(self.run_calls), 2)
+        self.assertEqual(len(self.run_calls), 3)
 
     def test_refusal_reports_old_version_and_starts_it(self):
         self.request['sha256'] = '0' * 64
@@ -358,9 +366,10 @@ class RequestModeTests(RootCase):
         self.assertEqual([states[name] for name in ('database', 'instructions', 'agents', 'verify')], ['pending'] * 4)
 
     def test_failure_with_no_step_marked_or_running_marks_the_first_pending_step(self):
-        states = self.refused('unmarked')
-        self.assertEqual([name for name, state in states.items() if state == 'failed'], ['backup'])
-        self.assertEqual([states[name] for name in ('database', 'instructions', 'agents', 'verify')], ['pending'] * 4)
+        states = self.refused('unmarked')       # the backup is done before the carry starts, so the database comes next
+        self.assertEqual([name for name, state in states.items() if state == 'failed'], ['database'])
+        self.assertEqual(states['backup'], 'done')
+        self.assertEqual([states[name] for name in ('instructions', 'agents', 'verify')], ['pending'] * 3)
 
     def test_failure_while_a_step_is_running_marks_that_step(self):
         states = self.refused('running')

@@ -253,38 +253,6 @@ def installed_skills(workspace, runtime):
     return found
 
 
-def skills_in_files(files, runtime="claude-code"):
-    """``[(name, front matter)]`` for every skill whose SKILL.md is among ``files`` (workspace-relative path to bytes, as a
-    preparation holds them before it writes them), by name; the same shape ``installed_skills`` gives for the folders of a
-    workspace. An unreadable SKILL.md is kept with an empty front matter."""
-    root = SKILL_ROOTS[runtime] + "/"
-    found = []
-    for path in sorted(files):
-        name, _, rest = path[len(root):].partition("/") if path.startswith(root) else ("", "", "")
-        if not name or rest != "SKILL.md":
-            continue
-        try:
-            front = skill_front_matter(bytes(files[path]).decode("utf-8")[:20000])
-        except UnicodeError:
-            front = {}
-        found.append((name, front))
-    return found
-
-
-def added_skills(workspace, listed=(), runtimes=("claude-code", "codex")):
-    """``[(name, front matter)]`` for the skill folders already in the workspace that Qorqbot does not manage, each once: a
-    folder of either client's skill directory (the first client named wins) whose SKILL.md reads and has a front matter, and
-    whose name is not one of Qorqbot's own (``qorqut-…``) and not already in ``listed``."""
-    seen = set(listed)
-    found = []
-    for runtime in runtimes:
-        for name, front in installed_skills(workspace, runtime):
-            if front and name not in seen and not name.startswith("qorqut-"):
-                seen.add(name)
-                found.append((name, front))
-    return found
-
-
 def unloaded_skills(skills, loaded=()):
     """The ``skills`` the "Skills to read first" section lists: all but those loaded in full."""
     return [(name, front) for name, front in skills if name not in set(loaded)]

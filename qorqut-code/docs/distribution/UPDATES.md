@@ -12,6 +12,16 @@ managed agent instructions and agent roles and settings. Your own instruction ed
 was changed both by you and by the release, Qorqbot stops the update and names the file. See
 [Update details](UPDATE-CARRY.md) for the full list and the checks.
 
+An installation made before treg, OpenRouter, Slack, WhatsApp or Google became built-in extension folders is carried
+over by the update itself once your data has been saved, and otherwise at its first start. An installation that still
+selects the earlier treg has its key and ceiling moved into treg's private folder, and the old entry and key file are removed.
+An installation that still selects the earlier OpenRouter is carried over the same way: its key and its model and
+provider move into OpenRouter's private folder, are read back, and only then do the old entry and key file go. An
+installation that still selects the earlier Slack is carried over the same way: its connection record is split into
+Slack's private folder (the two keys in the set-up file, the rest beside it), read back, and only then do the old entry
+and record go. An installation made before WhatsApp became an extension folder is carried over in the same way. An
+older entry for the Google connection or for the retired Google Calendar extension is taken out of the selection.
+
 The update cannot proceed when the package is for another platform, a separately selected extension is unsupported,
 an agent is still running in a terminal, or another Qorqbot process remains open. It also stops if the data cannot be
 opened by the new version, a needed private folder is missing, an instruction change conflicts, a check fails, or

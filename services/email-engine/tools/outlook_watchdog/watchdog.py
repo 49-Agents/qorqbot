@@ -14,8 +14,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import socket
 import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+import uuid
 
 ENGINE = 'bazarlyk-email-engine.service'
 BROWSER = 'qorqut-outlook-browser.service'
@@ -211,35 +214,67 @@ def publish_health(state, account_ref, path=HEALTH):
                 'notification': state.get('notification_status', 'none')}, path, mode=0o644)
 
 
-def notify_owner(event, path=NOTIFY_CONFIG, *, action='notify'):
-    """Use the existing local urgent-notification gateway, with stable dedupe keys."""
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # An alert goes to the configured service and nowhere else.
+
+
+def load_service(path):
+    """The service origin and Ordubashy's agent id from the watchdog's private config file."""
     config = json.loads(path.read_text())
-    secret_path = Path(config['secret_file'])
-    if secret_path.stat().st_mode & 0o077:
-        raise ValueError('notification_secret_permissions')
-    secret = secret_path.read_text().strip()
-    if not secret or len(secret) > 512:
-        raise ValueError('notification_secret_invalid')
-    request = json.dumps({'version': 1, 'action': action, 'secret': secret, **event}).encode() + b'\n'
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(5)
-        connection.connect(config['socket_path'])
-        connection.sendall(request)
-        response = b''
-        while b'\n' not in response and len(response) <= 65536:
-            part = connection.recv(4096)
-            if not part:
-                break
-            response += part
-    if len(response) > 65536:
+    origin, agent = config['qorqbot_url'], config['ordubashy_agent_id']
+    if type(origin) is not str or type(agent) is not str:
+        raise ValueError('notification_config_invalid')
+    origin = origin.rstrip('/')
+    parsed = urlsplit(origin)
+    if (parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.path or parsed.query
+            or parsed.fragment or parsed.username is not None or parsed.password is not None):
+        raise ValueError('notification_config_invalid')
+    parsed.port  # A malformed port raises ValueError here.
+    return origin, str(uuid.UUID(agent))
+
+
+def call_service(origin, operation, arguments):
+    """Run one root operation of the local Qorqbot service as its owner and return the data of its ok reply.
+
+    The service identifies a local caller as the installation owner when the request carries one of its
+    configured origins as Host and Origin, so no key is sent or stored."""
+    request = urllib.request.Request(origin + '/api/root/operations/' + operation, data=json.dumps(arguments).encode(),
+                                     headers={'Content-Type': 'application/json', 'Origin': origin}, method='POST')
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
+    try:
+        with opener.open(request, timeout=5) as result:
+            body = result.read(65537)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise ValueError('notification_rejected') from None
+    if len(body) > 65536:
         raise ValueError('notification_rejected')
-    reply = json.loads(response.split(b'\n', 1)[0])
-    # A new producer has no incident yet; not_found still proves authenticated
-    # access to its status endpoint, without creating a synthetic owner alert.
-    if action == 'status' and reply.get('error', {}).get('code') == 'not_found':
-        return
-    if reply.get('ok') is not True:
+    reply = json.loads(body)
+    if not isinstance(reply, dict) or reply.get('status') != 'ok':
         raise ValueError('notification_rejected')
+    return reply.get('data')
+
+
+def notify_owner(event, path=NOTIFY_CONFIG):
+    """Send one incident event to the configured Ordubashy as a message through the local Qorqbot service.
+
+    The idempotency key names the incident change, so a retry after a lost answer is never delivered twice."""
+    origin, agent = load_service(path)
+    message = '\n\n'.join((event['title'], event['text'], event['reason'],
+                           'Alert %s (%s).' % (event['event_key'], event['state'])))
+    call_service(origin, 'agents_message_send', {
+        'to_agent_id': agent, 'message': message,
+        'idempotency_key': 'outlook-watchdog:%s:%s' % (event['event_key'], event['alert_id'])})
+
+
+def check_notifications(path=NOTIFY_CONFIG):
+    """Prove the message path without sending anything: the service answers and lists the configured agent."""
+    origin, agent = load_service(path)
+    data = call_service(origin, 'agents_message_recipients', {})
+    items = data.get('items') if isinstance(data, dict) else None
+    if not isinstance(items, list) or not any(isinstance(item, dict) and item.get('agent_id') == agent for item in items):
+        raise ValueError('notification_recipient_missing')
 
 
 def report_attention(state, send=notify_owner, save=lambda state: None):
@@ -250,23 +285,26 @@ def report_attention(state, send=notify_owner, save=lambda state: None):
                                             'configuration_error', 'cooldown'} else None)
     if target is None or (target == previous and pending is None):
         return state
-    event = {'event_key': 'outlook-browser-health', 'state': target,
+    if pending != target or not state.get('alert_id'):
+        state['alert_id'] = uuid.uuid4().hex  # One id per change of state; a retry keeps it.
+    event = {'event_key': 'outlook-browser-health', 'state': target, 'alert_id': state['alert_id'],
              'title': 'Outlook sender unavailable' if target == 'firing' else 'Outlook sender recovered',
              'text': ('Outlook is not responding or requires attention. Approved emails may remain queued. '
                       'Inspect the Outlook desktop and watchdog health.' if target == 'firing' else
                       'The Outlook mailbox responds again. Check send receipts for delivery progress.'),
              'reason': 'Email sending depends on this mailbox; queued does not mean sent.'}
-    # Persist intent before the gateway call: a lost acknowledgement must not
+    # Persist intent before the service call: a lost answer must not
     # leave an alert firing forever after the browser has already recovered.
     state['alert_pending'] = target
     save(state)
     try:
         send(event)
     except Exception:
-        state['notification_status'] = 'failed'  # Retry next tick, with the same gateway dedupe key.
+        state['notification_status'] = 'failed'  # Retry next tick, with the same idempotency key.
     else:
         state.update(alert_state=target, notification_status='queued')
         state.pop('alert_pending', None)
+        state.pop('alert_id', None)
     return state
 
 
@@ -274,12 +312,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check-only', action='store_true', help='probe only; never restart or save state')
     parser.add_argument('--check-notifications', action='store_true',
-                        help='read gateway event status; never send, restart or save state')
+                        help='ask the service for its recipients; never send, restart or save state')
     args = parser.parse_args()
     previous, config = {}, None
     try:
         if args.check_notifications:
-            notify_owner({'event_key': 'outlook-browser-health'}, action='status')
+            check_notifications(NOTIFY_CONFIG)
             print(json.dumps({'notification_gateway': 'reachable'}))
             return
         config = runtime()

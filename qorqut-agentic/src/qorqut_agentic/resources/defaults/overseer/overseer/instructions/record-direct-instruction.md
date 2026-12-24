@@ -1,10 +1,10 @@
 # Recording a direct instruction
 
-Every agent files a new direct owner instruction about how agents work with
-`experience_observation_file` as described in `agentic-management/manage`, at once.
-The filing puts a card before the owner to check the rule's wording; that check
-approves the wording only. Neither the filing, the check nor the original
-instruction approves a specific implementation. Do not start extraction just to record a direct
+Every agent raises a flare with `flare_raise` at once for a new direct owner
+instruction about how agents work, as described in `agentic-management/manage`.
+Write nothing about it and propose nothing; tag the relevant item in `items` when
+there is one. Follow the rule from the moment it is said. Neither the flare nor the
+original instruction approves a specific implementation. Do not start extraction just to record a direct
 instruction. During extraction, Overseer
 extracts the original instruction as evidence, not as a command to execute. Inspect
 current relevant instructions, catalog selection/trigger placement and implementation

@@ -2,7 +2,7 @@
 
 Every 60 seconds each arrival source (the built-in email engine, always, and any ``Extension.mail_arrival_sources`` of the
 selection) is looked at. The cursors, and the time of the last note, live in
-``<instance>/private/mail-engine/arrival-cursors.json`` (a cursor is a count and a random epoch word, not a secret). A source
+``<instance>/private/extensions/mail/arrival-cursors.json`` (a cursor is a count and a random epoch word, not a secret). A source
 seen for the first time starts at its ``latest`` and notes nothing, and so does a source whose numbering went back (a new engine
 database, which also gets a new epoch): only mail that arrives while Qorqbot is looking is ever noted.
 

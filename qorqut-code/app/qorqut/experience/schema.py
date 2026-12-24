@@ -37,10 +37,13 @@ OBSERVATIONS = 'experience_observations'
 PROPOSALS = 'agentic_delta_proposals'
 LINKS = 'agentic_delta_proposal_links'
 CLASSES = 'experience_classes'
-TABLES = (RUNS, CLUSTERS, CLASSES, OBSERVATIONS, PROPOSALS, LINKS)
+FLARES = 'flares'
+FLARE_ITEMS = 'flare_items'
+FLARE_OBSERVATIONS = 'flare_observations'
+TABLES = (RUNS, CLUSTERS, CLASSES, OBSERVATIONS, PROPOSALS, LINKS, FLARES, FLARE_ITEMS, FLARE_OBSERVATIONS)
 INDEXES = ('experience_runs_state', 'experience_clusters_label', 'experience_classes_label', 'experience_observations_cluster',
            'experience_observations_run', 'experience_observations_class', 'agentic_delta_proposals_state',
-           'agentic_delta_proposals_signoff', 'agentic_delta_proposal_links_target')
+           'agentic_delta_proposals_signoff', 'agentic_delta_proposal_links_target', 'flares_state_raised')
 
 RUN_KINDS = ('extraction', 'review')
 RUN_STATES = ('queued', 'running', 'done', 'abandoned')
@@ -107,7 +110,19 @@ SEED_ROWS = tuple(
 # The statements the ``observation_classes`` step adds or, for the observations table, changes: ``strip`` there takes them out.
 CLASSES_STATEMENTS = (CLASSES_TABLE, CLASSES_LABEL_INDEX, OBSERVATIONS_CLASS_INDEX, *SEED_ROWS)
 
+FLARE_STATEMENTS = (
+    """CREATE TABLE flares (
+ id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, conversation_id TEXT, raised_at TEXT NOT NULL,
+ state TEXT NOT NULL CHECK (state IN ('open','closed')), closed_at TEXT, closed_by TEXT, run_id TEXT, note TEXT)""",
+    'CREATE INDEX flares_state_raised ON flares(state, raised_at)',
+    """CREATE TABLE flare_items (flare_id TEXT NOT NULL REFERENCES flares(id), kind TEXT NOT NULL, item_id TEXT NOT NULL,
+ PRIMARY KEY (flare_id, kind, item_id))""",
+    """CREATE TABLE flare_observations (flare_id TEXT NOT NULL REFERENCES flares(id), observation_id TEXT NOT NULL,
+ PRIMARY KEY (flare_id, observation_id))""",
+)
+
 SCHEMA = (
+    *FLARE_STATEMENTS,
     '''CREATE TABLE experience_runs (
  id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 100),
  kind TEXT NOT NULL CHECK(kind IN ('extraction','review')),
@@ -192,4 +207,6 @@ def storage_contribution() -> StorageContribution:
     return StorageContribution(OWNER, {
         RUNS: plain, CLUSTERS: plain, CLASSES: TableSpec(('id',), mutable=False, revision_column=None), OBSERVATIONS: plain,
         PROPOSALS: plain,
-        LINKS: TableSpec(('proposal_id', 'target_type', 'target_id'), mutable=True, revision_column=None)}, schema=SCHEMA)
+        LINKS: TableSpec(('proposal_id', 'target_type', 'target_id'), mutable=True, revision_column=None),
+        FLARES: plain, FLARE_ITEMS: TableSpec(('flare_id', 'kind', 'item_id'), mutable=True, revision_column=None),
+        FLARE_OBSERVATIONS: TableSpec(('flare_id', 'observation_id'), mutable=True, revision_column=None)}, schema=SCHEMA)

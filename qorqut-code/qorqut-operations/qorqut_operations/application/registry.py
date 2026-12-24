@@ -11,6 +11,7 @@ import threading
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema.exceptions import best_match
 
 from qorqut_operations.contracts import DomainError, OPERATION_NAME, canonical_bytes, freeze, plain
 
@@ -234,12 +235,25 @@ class OperationDescriptor:
         if errors:
             fields = {}
             for error in errors:
+                while error.context:
+                    nested = best_match([error])
+                    if nested is error:
+                        # best_match leaves equal-ranked alternatives at the enclosing oneOf/anyOf.
+                        depth = max(len(item.absolute_path) for item in error.context)
+                        nested = best_match(item for item in error.context if len(item.absolute_path) == depth)
+                    error = nested
                 path = '.'.join(str(x) for x in error.absolute_path) or '$'
-                fields.setdefault(path, []).append(error.message)
+                message = error.message
+                if isinstance(error.instance, (dict, list)):
+                    message = message.replace(repr(error.instance), 'an object' if isinstance(error.instance, dict) else 'an array')
+                elif isinstance(error.instance, str) and len(repr(error.instance)) > 200:
+                    message = message.replace(repr(error.instance), 'the value')
+                fields.setdefault(path, []).append(message[:297] + '...' if len(message) > 300 else message)
             # Required/extra-field errors share the same object path. A dict
             # comprehension silently kept only the final missing field.
+            fields = {path: '; '.join(messages) for path, messages in fields.items()}
             raise DomainError("validation_error", "Operation arguments are invalid", field_errors={
-                path: '; '.join(messages) for path, messages in fields.items()})
+                path: message[:297] + '...' if len(message) > 300 else message for path, message in fields.items()})
         return arguments
 
     def validate_output(self, result):
@@ -299,6 +313,19 @@ class OperationRegistry:
         self._entries[descriptor.name] = descriptor.metadata
         self._descriptors[descriptor.name] = descriptor
         self._aliases.update({alias: descriptor.name for alias in descriptor.aliases})
+
+    def add_retired_name(self, old: str, canonical: str) -> None:
+        """Make ``old``, the name an installed operation had before it was renamed, resolve to that operation.
+
+        Only ``known``, ``canonical_name``, ``get`` and what they serve see it: a stored plan, a queued job or a call that
+        still names the old operation runs the installed one. It is declared by no descriptor, so it is never an alias a
+        caller is offered, and it can take the place of no name the registry already has."""
+        self._require_open()
+        if canonical not in self._descriptors:
+            raise ValueError(f"Operation is not installed: {canonical}")
+        if not OPERATION_NAME.fullmatch(old) or old in self._entries or old in self._aliases:
+            raise ValueError(f"Invalid or duplicate retired operation name: {old}")
+        self._aliases[old] = canonical
 
     def canonical_name(self, name: str) -> str:
         canonical = self._aliases.get(name, name)

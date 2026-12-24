@@ -27,16 +27,17 @@ class ChangeSelection(unittest.TestCase):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
 
     def test_bundled_extensions_run_the_backend_and_build_the_installer(self):
-        for path in ("qorqut-code/extensions/google/qorqut_google/calendar.py",
+        for path in ("qorqut-code/extensions/google/code/qorqut_google/calendar.py",
                      "qorqut-code/extensions/treg/code/qorqut_treg/operations.py",
-                     "qorqut-code/extensions/openrouter/qorqut_openrouter/extension.py",
-                     "qorqut-code/extensions/google/qorqut_google/extension.py",
-                     "qorqut-code/extensions/slack/qorqut_slack/extension.py"):
+                     "qorqut-code/extensions/openrouter/code/qorqut_openrouter/extension.py",
+                     "qorqut-code/extensions/google/code/qorqut_google/extension.py",
+                     "qorqut-code/extensions/slack/code/qorqut_slack/extension.py",
+                     "qorqut-code/extensions/fastmail/code/qorqut_fastmail/extension.py"):
             with self.subTest(path=path):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
 
     def test_built_in_google_changes_qualify_the_download_not_optional_bundles(self):
-        path = "qorqut-code/extensions/google/qorqut_google/extension.py"
+        path = "qorqut-code/extensions/google/code/qorqut_google/extension.py"
         self.assertEqual(self.enabled(path), {"backend", "distribution"})
         self.assertEqual(changes.connector_selection([path]), "none")
 
@@ -59,16 +60,25 @@ class ChangeSelection(unittest.TestCase):
                 self.assertTrue({"backend", "distribution", "connectors"} <= self.enabled(path))
 
     def test_built_in_whatsapp_changes_qualify_the_download_not_optional_bundles(self):
-        for path in ("qorqut-code/extensions/whatsapp/native/main.go", "qorqut-code/extensions/whatsapp/qorqut_whatsapp/extension.py",
+        for path in ("qorqut-code/extensions/whatsapp/native/main.go", "qorqut-code/extensions/whatsapp/extension.yaml",
+                     "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/extension.py",
+                     "qorqut-code/extensions/whatsapp/plugin/skills/whatsapp/SKILL.md",
                      "qorqut-code/extensions/whatsapp/tools/build.py"):
             with self.subTest(path=path):
                 self.assertEqual(self.enabled(path), {"backend", "distribution"})
                 self.assertEqual(changes.connector_selection([path]), "none")
 
     def test_built_in_slack_changes_qualify_the_download_not_optional_bundles(self):
-        path = "qorqut-code/extensions/slack/qorqut_slack/extension.py"
+        path = "qorqut-code/extensions/slack/code/qorqut_slack/extension.py"
         self.assertEqual(self.enabled(path), {"backend", "distribution"})
         self.assertEqual(changes.connector_selection([path]), "none")
+
+    def test_built_in_fastmail_changes_qualify_the_download_not_optional_bundles(self):
+        for path in ("qorqut-code/extensions/fastmail/code/qorqut_fastmail/extension.py", "qorqut-code/extensions/fastmail/extension.yaml",
+                     "qorqut-code/extensions/fastmail/plugin/skills/fastmail/SKILL.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.enabled(path), {"backend", "distribution"})
+                self.assertEqual(changes.connector_selection([path]), "none")
 
     def test_unknown_paths_and_ci_changes_fail_closed(self):
         for path in ("new-build-input", ".github/workflows/checks.yml"):
@@ -76,13 +86,23 @@ class ChangeSelection(unittest.TestCase):
         self.assertTrue(all(changes.select([], full=True).values()))
 
     def test_connector_changes_do_not_rebuild_unrelated_go_helper(self):
-        self.assertEqual(changes.connector_selection(["qorqut-code/extensions/telegram/pyproject.toml"]), "telegram")
-        self.assertEqual(changes.connector_selection(["extensions/qorqut-fastmail/provider.py"]), "fastmail")
+        self.assertEqual(changes.connector_selection(["services/email-engine/engine_email/http.py"]), "none")
         self.assertEqual(changes.connector_selection(["qorqut-code/dashboard/app.css"]), "none")
         self.assertEqual(changes.connector_selection(["qorqut-code/app/qorqut/extensions.py"]), "all")
         self.assertEqual(changes.connector_selection([], full=True), "all")
-        self.assertEqual(changes.connector_selection(["qorqut-code/extensions/telegram/provider.py",
-            "qorqut-code/extensions/whatsapp/native/main.go"]), "telegram")
+        self.assertEqual(changes.connector_selection(["services/email-engine/engine_email/http.py",
+            "qorqut-code/extensions/whatsapp/native/main.go"]), "none")
+        # The folder that held the optional package is gone: a path under it is an unclassified build input again.
+        self.assertEqual(changes.connector_selection(["extensions/qorqut-fastmail/provider.py"]), "all")
+
+    def test_built_in_telegram_changes_qualify_the_download_not_optional_bundles(self):
+        for path in ("qorqut-code/extensions/telegram/extension.yaml",
+                     "qorqut-code/extensions/telegram/code/qorqut_telegram/extension.py",
+                     "qorqut-code/extensions/telegram/code/qorqut_telegram/tables.py",
+                     "qorqut-code/extensions/telegram/plugin/instructions/setup.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.enabled(path), {"backend", "distribution"})
+                self.assertEqual(changes.connector_selection([path]), "none")
 
     def test_moves_keep_both_path_owners(self):
         with tempfile.TemporaryDirectory() as folder:

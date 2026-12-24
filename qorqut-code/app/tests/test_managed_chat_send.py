@@ -65,6 +65,10 @@ class Database:
         self.connection.execute("CREATE TABLE native_session_owners(agent_id TEXT PRIMARY KEY, consumer_id TEXT NOT NULL, "
                                 "binding_json TEXT NOT NULL, generation INTEGER NOT NULL, desired_state TEXT NOT NULL DEFAULT 'running')")
 
+    def observe(self, operation, *_, **__):
+        """What ``storage.database.labelled`` names a unit's reads with; a stand-in records nothing."""
+        return nullcontext()
+
     @contextmanager
     def read(self):
         yield SimpleNamespace(connection=self.connection)

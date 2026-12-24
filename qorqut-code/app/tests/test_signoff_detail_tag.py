@@ -5,7 +5,9 @@ a table that is not declared), the Signoff kinds that move, the id and the scope
 carries the browser's live tab, which no table holds: it is never tagged."""
 from copy import deepcopy
 from dataclasses import replace
+from pathlib import Path
 import sqlite3
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -148,6 +150,11 @@ class DetailTablesTests(Subjects):
         self.assertEqual(seen - attention_queue.DETAIL_TABLES, {'idempotency_receipts'})
 
     def test_the_gmail_outcome_reads_only_the_tables_the_google_extension_declares(self):
+        # The extension's package is imported from its own code folder, as CI's environment does not install it.
+        code = str(Path(__file__).resolve().parents[2] / 'extensions' / 'google' / 'code')
+        if code not in sys.path:
+            sys.path.insert(0, code)
+            self.addCleanup(sys.path.remove, code)
         from qorqut.signoffs.ports import HostExecution
         from qorqut_google.extension import Google
         from qorqut_google.gmail.operations import PROGRAM, SENDING

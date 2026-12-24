@@ -5,37 +5,30 @@ proposes changes to the agentic layer. It does this in two scheduled workflows. 
 `qorqut-code/app/qorqut/experience/`; the agent's instructions are the role brief and the skills
 `experience-extraction` and `delta-proposals`.
 
-## Experience extraction (daily, 03:00)
+## Flare review (daily, 03:00)
 
-The agent reads the Trace of every agent over the run's period and files observations. The Trace (`docs/TRACE.md`) is the one
-ordered record of what every agent saw and did; it is not the Task or Project Timeline. The period is the run's `period` from
-`experience_run_get`.
+The Learning Applier reviews the open flares and files observations. The Trace (`docs/TRACE.md`) is the ordered record
+of what agents saw and did; it is not the Task or Project Timeline. Each flare marks a moment an agent saw a problem,
+without saying what happened. The Learning Applier works that out from the tagged items and Trace around the flare.
 
-In every agent's trace it looks for four things:
+The run starts with `experience_run_get`; observations already filed by an earlier conversation of the same run are not
+filed again. The agent reads every page of `experience_classes_list`, `experience_clusters_list` and `flares_list` with
+state `open`. For each flare, `flare_get` gives the tagged items and their events, and the raising agent's events before
+the flare. It reads every page and uses `trace_read`, `trace_open`, `trace_search` and `instruction_at` to go further when
+needed. It works out what the owner was unhappy about or what went wrong, the actions leading there, the instructions in
+force and whether it happened before. Around each flare it looks for four things:
 
 - the owner's complaints and corrections, agent failures, and tools that fail or mislead;
 - inconsistent recording: the same kind of information written in different places or ways across clients and projects;
 - instructions not followed: `instruction_at` shows what the agent had at the time;
 - wasted effort.
 
-| Tool | What it returns |
-| --- | --- |
-| `trace_overview` | Events per agent, hour and kind, failed tool calls per tool and error code, restarts, the busiest hours. Read first. |
-| `trace_read` | One page of the period in time order. The owner's and the agents' messages in full, everything else as a line with an event id; `expand` names the kinds whose bodies are included. Paged with `next_cursor`. |
-| `trace_open` | One event with its whole body, paged when large. |
-| `trace_search` | Events that match a text, newest first, with an excerpt and the event id. |
-| `instruction_at` | The instruction pieces in force for an agent at a time, each with its version, or one file's text as it was then. |
-| `experience_tool_problems` | Optional. The tool calls that failed in every agent's conversations, grouped by what the error says, with counts and examples, and the same call repeated back to back. |
-| `experience_tool_patterns` | Optional. Sequences of tool calls that repeat, by tool name and by the shape of the call. |
-
-The habit is overview first, then read, then expand or open only what matters.
-
-`experience_observations_submit` files observations: problems, one per occurrence. An observation never says what to change.
-Each one carries one class (`experience_classes_list` lists them; the Learning Applier adds one with `experience_class_add` when
-none fits), the ids of the Trace events that show it, and a cluster, an existing one or a new one named by the agent. A
-cluster's rank is the number of observations in it (`experience_clusters_list`).
-
-`experience_run_finish` takes the run id and a summary. There is nothing to read to the end first.
+`experience_tool_problems` and `experience_tool_patterns` remain optional. `experience_observations_submit` files
+observations as before: problems, one per occurrence, never changes. Each carries a class, the Trace event ids that show it,
+and an existing or new cluster. The agent closes each flare with `flare_close` and its observation ids; several flares
+about one occurrence link to the same observations. A flare that shows no problem about how agents work closes with a
+short note and no observations. Flares raised during the run wait for the next run. `experience_run_finish` takes the run
+id and a summary of flares closed, observations filed, and flares left open and why.
 
 ### Observation classes
 
@@ -54,41 +47,37 @@ and by the upgrade step `observation_classes`):
 
 The Learning Applier adds a class with `experience_class_add(label, definition)` when none fits (a duplicate slug, or a label
 that differs only in case and spacing, is refused) and lists them with counts for all time, 7 and 30 days with
-`experience_classes_list`. `experience_observations_submit` requires `class` and at least one event id. An agent's filing with
-`experience_observation_file` may leave `class` out: it is then taken from the observation's `kind` (`owner_complaint`,
-`agent_failure` and `tool_problem` have a class of the same name; `tool_pattern` and `other` have none); a class that is given
-must exist. Observations filed before classes existed got the class of their kind where it maps one to one; the rest have none.
+`experience_classes_list`. `experience_observations_submit` requires `class` and at least one event id. Observations filed
+before classes existed got the class of their kind where it maps one to one; the rest have none.
 
 `experience_conversations`, the report of the owner's conversations that this workflow used before the Trace, and
 `experience_message_get`, which opened one entry of it, are retired: their names stay declared in `composition/catalog.py` so
 that a role or saved permission map that still names them is valid, and nothing handles them. `trace_open` opens an event whole.
 
-## What agents file themselves
+## Flares
 
-Any agent adds to the same queue with `experience_observation_file`: a rule or correction the owner gave on how work is
-done, a lesson from a mistake of its own, a tool that failed or misled it. The agent says what happened and what should
-hold from now on, and does not work out which instruction, skill or tool should change: that is the review's work. The
-point is filed at once, outside any run, and changes nothing by itself.
+Any agent raises a flare at once when the owner is unhappy, corrects an agent or asks for a change in how agents work,
+or when a tool fails or misleads or something else is off. A flare marks the moment for the Learning Applier; it carries
+no text, diagnosis or proposal. The agent tags the Signoff, Task or other item the owner reacted to or the problem is
+about when there is one, and follows a rule the owner gave from the moment it is said. Work the owner wants done belongs
+on a Task; facts about people and companies belong in Context.
 
-A rule the owner gave (kind `owner_complaint`) also gets a card for the owner, created in the same transaction: an
-operation Signoff of `experience_rule_check` titled "Approve proposed learning". It shows a notice line (which agent filed it, that
-it is already in the queue, that no instruction changes until the weekly review), the rule as filed as its one editable
-field, and whom it applies to, with the email Signoff's footer (note, Reject, Approve). It checks the agent's wording
-only. Approving marks the rule `approved` (`owner_check`), with the owner's text if the owner edited it. Rejecting, with
-or without a note, deletes the rule, and the note goes to the filing agent like every decision on its own Signoff; a rule
-a delta proposal already names is marked `rejected` instead. With no answer it stays `unchecked`. Every other kind gets
-no card. The filing result tells the agent the owner was asked, so the agent does not ask again in chat. The operation
-is the host's own: it is always held for the owner, offered to no agent and refused over agent MCP, and only the filing
-stages it. A rejection or an edit the Signoff observer missed is followed by `settle_checks` on the inbox reconcile pass.
+| Operation | Arguments and result |
+| --- | --- |
+| `flare_raise` | Any agent. Optional `items`: 0 to 10 `{kind, id}` entries. Kinds are `signoff`, `task`, `project`, `action`, `table`, `reminder`, `broadcast`, `document`. An unknown id is dropped and named; malformed `items`, an unknown kind or a blank id is refused. Returns `{"flare": FLARE, "dropped": [{"kind", "id", "reason"}], "note": "Flare raised. Nothing else to do: carry on with your work."}`. |
+| `flares_list` | Learning Applier, Ordubashy and owner. Optional `state` (`open` default, `closed`, `all`), `agent` (name or id), `cursor`, `limit` (default 50, max 200). Open flares are oldest first; others newest first. Returns `{"flares": [FLARE...], "open_total": n, "next_cursor": c|null}`. |
+| `flare_get` | Learning Applier, Ordubashy and owner. Takes `flare_id`, optional `cursor`. The first page returns FLARE, `items` with `kind`, `id`, `title`, `state`, `found` and `events`, `window_start`, the first part of `before` and `next_cursor`. Item events are summary lines, oldest first, capped at the newest 50 per item and 12,000 characters together; oldest lines are dropped first, and `events_truncated: true` marks a cut. Use `trace_open` for bodies. `before` holds the raising agent's events from `window_start` through two minutes after raising; `window_start` is the earlier of one hour before the flare and the earliest item event, at most seven days before it. A cursor page carries only `id`, `before` and `next_cursor`. A message longer than a page is cut as in `trace_read`, with its `trace_open` notice. Every page stays under 30,000 characters. |
+| `flare_close` | Learning Applier only. Takes `flare_id`, `observations` (0 to 50 ids) and `note` (text); at least one observation or a nonblank note is required. Refuses a closed flare or an unknown observation id. Records who closed it, when, the running extraction run if any, and the note; links the observations. Returns FLARE. |
 
-What agents file is kept under one standing cluster, "Filed by agents" (`AGENTS_CLUSTER`), which the first filing makes.
-It is unsorted and states no one problem, so a delta proposal links the observations in it and is refused when it names
-the cluster. Each observation shows who filed it (`filed_by`); one an agent filed itself has no `run_id`. The same agent
-files the same text once.
+FLARE is `{"id", "agent": {"id", "name"}, "conversation_id", "raised_at", "state", "items": [{"kind", "id", "title"}],
+"closed_at", "closed_by", "note", "observations": [ids]}`. A missing item's title is null.
 
-This is the third of the three places an agent records what lasts. Work (what the owner wants done or decided for one
-Task or Project) is the Task and its timeline, and Context is a fact about a person, a company or the world; the
-coordinator files both directly, with no Signoff from the owner. Only a point about how agents work comes here.
+`experience_observation_file` is retired and every call is refused with: "Retired: raise a flare with flare_raise instead.
+A flare needs no text; tag the Signoff or Task the owner reacted to in items." The "Approve proposed learning" card is
+gone; the `retire_checks` runtime pass cancels open cards on the inbox reconcile pass, where `settle_checks` used to run.
+Historical rows and rendering stay. The "Filed by agents"
+cluster holds older filings and gets nothing new. The handoff carries the owner's rules from older observations filed by the
+agent and from observations linked to its flares after the daily review, until an approved proposal names them.
 
 ## Review and application (weekly, Sunday 06:00)
 
@@ -137,12 +126,13 @@ Nothing is applied on approval.
 A run is a row of `experience_runs`. `Runs.due` (inbox reconcile pass) queues a run when a scheduled time has passed;
 `Runs.step` (native Chat backend pass) starts the oldest waiting run once no run is running and the agent is idle.
 
+- At the daily extraction time, if no flares are open, the slot is recorded as a finished, skipped run and no conversation starts.
+  A queued extraction still takes a newer slot while it waits.
 - Every run starts in a fresh conversation: the agent's idle conversation is closed and a new one opened whose first
   message names the run.
 - One run at a time. A run that comes due while another is running waits until that one is finished.
 - A run ends when the agent calls `experience_run_finish`. A run whose conversation ended without it is started once
-  more, then given up as `abandoned`. The next extraction reads from the end of the last finished one, at most seven
-  days back.
+  more, then given up as `abandoned`. Open flares remain for the next review.
 - The first run of a kind is queued only at its scheduled time. Later, a time missed while the service was down is
   caught up.
 
@@ -169,18 +159,19 @@ then what the system says), and UTC when none does. The Runs tab shows the zone 
 
 ## Who can call what
 
-The host policy (`composition/policy.py`, `_experience`) gives `experience_observation_file` to every agent, always holds
-`experience_rule_check` for the owner, and gives the tools of
-a run to the Learning Applier alone, and the reads (`experience_run_get`, `experience_run_request`,
-`experience_clusters_list`, `experience_cluster_get`, `agentic_delta_proposals_list`, `agentic_delta_proposal_get`) to the
-Learning Applier and Ordubashy. The owner reads the
-same through the dashboard: the Overseer's Changes view has Delta proposals, Observations and Runs. A proposal's page
-shows its approval request and its thread in place, so the owner decides and talks there.
+The host policy (`composition/policy.py`, `_experience`) gives `flare_raise` to every agent. `flares_list` and
+`flare_get` are available to the Learning Applier and Ordubashy, and the owner through the dashboard; `flare_close` is
+for the Learning Applier alone. The other run tools are for the Learning Applier, and reads (`experience_run_get`,
+`experience_run_request`, `experience_clusters_list`, `experience_cluster_get`, `agentic_delta_proposals_list`,
+`agentic_delta_proposal_get`) are for the Learning Applier and Ordubashy. The Overseer's Changes view has Flares, Delta
+proposals, Observations and Runs. A proposal's page shows its approval request and thread in place.
 
 ## Tables
 
 `experience_runs`, `experience_clusters`, `experience_observations`, `agentic_delta_proposals`,
-`agentic_delta_proposal_links` (`experience/schema.py`; added to an existing store by `migration/experience.py`). The owner's
+`agentic_delta_proposal_links` (`experience/schema.py`; added to an existing store by `migration/experience.py`).
+`flares` records the agent, conversation, time, state, closure, run and note; `flare_items` holds tagged item kinds and ids;
+`flare_observations` links flares to observations. The `flares` upgrade step adds these tables. The owner's
 check of a rule (`owner_check`, `check_signoff_id`, `checked_at` on `experience_observations`) is added to an existing
 store by the `rule_checks` step of the ordered upgrade (`migration/upgrade.py`, `migration/rule_checks.py`). The target of
 a delta proposal (`target_kind`, `target_name` on `agentic_delta_proposals`) is added by the `delta_proposal_targets` step

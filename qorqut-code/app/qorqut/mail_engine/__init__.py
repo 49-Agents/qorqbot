@@ -4,17 +4,7 @@
 the mail accounts of the selected extensions; ``client.Engine`` is how the rest of Qorqbot talks to it; ``arrivals.Arrivals``
 (service ``mail_arrivals``) turns the engine's new-mail records into one inbox event for the configured Ordubashy.
 
-Nothing is imported here: ``compose`` builds both services for a runtime and is the only entry the service assembly uses.
+Both services belong to the built-in extension ``mail`` (``qorqut-code/extensions/mail``), which declares them and so has them
+start with the service and stop with it. Nothing is imported here: this package is the host code that extension wraps, and the
+Google extension imports its client.
 """
-
-from __future__ import annotations
-
-
-def compose(runtime):
-    """Attach the two services to ``runtime`` (``runtime.mail_engine``, ``runtime.mail_arrivals``). Neither starts here."""
-    from .arrivals import Arrivals
-    from .client import Engine
-    from .supervisor import MailEngine
-    runtime.mail_engine = MailEngine(runtime.paths, runtime.selection)
-    runtime.mail_arrivals = Arrivals(runtime, engine=Engine(runtime.paths))
-    return runtime

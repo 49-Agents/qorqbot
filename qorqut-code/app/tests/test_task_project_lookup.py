@@ -406,7 +406,7 @@ class TaskProjectLookupTests(Harness):
         located = {descriptor.name for descriptor in self.registry.installed() if descriptor.locate_scope is not None}
         named = {descriptor.name for descriptor in self.registry.installed()
                  if 'task_id' in descriptor.input_schema.get('properties', {})}
-        self.assertEqual(located, named)
+        self.assertEqual(located, named | {'tasks_create'})
         self.assertEqual(named, {'tasks_get', 'tasks_thread_get', 'tasks_notes_list', 'tasks_associated_records',
                                  'tasks_update', 'tasks_assign', 'tasks_comment', 'tasks_complete', 'tasks_delegate',
                                  'tasks_follow'})

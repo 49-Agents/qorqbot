@@ -430,11 +430,12 @@ class PolicyTests(ExperienceCase):
         # ``experience_conversations`` and ``experience_message_get`` are retired: their names stay declared, nothing handles them.
         retired = {'experience_conversations', 'experience_message_get'}
         registered = {entry.name for entry in self.runtime.registry.entries()
-                      if entry.name.startswith(('experience_', 'agentic_delta_proposal', 'instruction_at'))
+                      if (entry.name.startswith(('experience_', 'agentic_delta_proposal', 'instruction_at'))
+                          or entry.name in {'flare_raise', 'flare_close', 'flare_get', 'flares_list'})
                       and entry.name not in retired}
         # The four trace_* read tools are in the same set; ``test_trace_tools`` registers and checks them.
         trace_tools = TRACE_READS - {'instruction_at'}
-        self.assertEqual(registered, (EXPERIENCE_WORK - trace_tools) | EXPERIENCE_READS | EXPERIENCE_FILING | {EXPERIENCE_RULE_CHECK})
+        self.assertEqual(registered, (EXPERIENCE_WORK - trace_tools) | EXPERIENCE_READS | EXPERIENCE_FILING | {EXPERIENCE_RULE_CHECK, 'flare_raise'})
         for name in EXPERIENCE_WORK - trace_tools:
             self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'global-worker', None)],
                              ['allow', 'deny', 'deny', 'deny'], name)
@@ -448,296 +449,78 @@ class PolicyTests(ExperienceCase):
         self.assertEqual(self.decision('experience_run_finish', 'learning-applier', defaults={'experience_run_finish': 'deny'}), 'deny')
 
 
-class FilingTests(ExperienceCase):
-    def point(self, text='The owner said: never send an email without a Signoff.', **more):
-        return {'scope': 'global', 'kind': 'owner_complaint', 'subject': 'all agents', 'text': text, **more}
+class RetiredFilingTests(ExperienceCase):
+    def test_retirement_runs_on_the_first_reconcile_pass_only(self):
+        from qorqut.service.runtime import once
+        calls = []
+        retire = once(lambda uow: calls.append(uow))
+        retire('first pass')
+        retire('second pass')
+        self.assertEqual(calls, ['first pass'])
 
-    def stored(self, **where):
-        with self.runtime.database.read() as uow:
-            rows = uow.connection.execute('SELECT * FROM experience_observations').fetchall()
-        return [row for row in rows if all(row[key] == value for key, value in where.items())]
-
-    def count(self, table):
-        with self.runtime.database.read() as uow:
-            return uow.connection.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
-
-    def clusters(self):
-        with self.runtime.database.read() as uow:
-            return [dict(row) for row in uow.connection.execute('SELECT * FROM experience_clusters').fetchall()]
-
-    def test_a_worker_the_coordinator_and_the_learning_applier_each_file_a_point_at_once(self):
-        from qorqut.experience.operations import AGENTS_CLUSTER, FILED_NOTE
-        for ctx, text, extra in ((self.runtime.worker, '  Rule number one.  ', {}), (self.runtime.coordinator, 'Rule number two.', {}),
-                                 (self.applier, 'Rule number three.', {'evidence': [{'ref': 'chat:abc123', 'quote': 'never'}]})):
-            data = self.ok('experience_observation_file', self.point(text, kind='agent_failure', subject='  all   agents ', **extra), ctx=ctx)
-            row = self.stored(created_by=ctx.principal_id)[0]
-            self.assertEqual(data, {'filed': {'id': row['id'], 'kind': 'agent_failure', 'class': 'agent_failure',
-                                              'subject': 'all agents', 'filed_at': row['created_at']}, 'note': FILED_NOTE})
-            self.assertEqual((row['class_id'], row['events_json']), ('agent_failure', '[]'))
-            self.assertEqual((row['run_id'], row['cluster_id'], row['kind'], row['subject'], row['text'], json.loads(row['evidence_json'])),
-                             (None, AGENTS_CLUSTER, 'agent_failure', 'all agents', text.strip(), extra.get('evidence', [])))
-            self.assertEqual((row['owner_check'], row['check_signoff_id']), (None, None))
-
-    def test_the_first_filing_creates_the_standing_cluster_and_a_later_one_by_another_agent_reuses_it(self):
-        from qorqut.experience.operations import (AGENTS_CLUSTER, AGENTS_CLUSTER_DESCRIPTION, AGENTS_CLUSTER_LABEL)
-        self.assertEqual(self.clusters(), [])
-        self.ok('experience_observation_file', self.point('First point filed.'), ctx=self.runtime.worker)
-        (cluster,) = self.clusters()
-        self.assertEqual((cluster['id'], cluster['label'], cluster['description'], cluster['run_id']),
-                         (AGENTS_CLUSTER, AGENTS_CLUSTER_LABEL, AGENTS_CLUSTER_DESCRIPTION, None))
-        self.ok('experience_observation_file', self.point('Second point filed.'), ctx=self.runtime.coordinator)
-        self.assertEqual(([item['id'] for item in self.clusters()], len(self.stored(cluster_id=AGENTS_CLUSTER))), ([AGENTS_CLUSTER], 2))
-
-    def test_a_cluster_with_the_same_label_in_another_letter_case_is_used_instead_of_a_second_one(self):
-        extraction = self.start('extraction')
-        made = self.file(extraction, self.observation(new_cluster={'label': 'filed by agents'}))['new_clusters'][0]['id']
-        self.ok('experience_observation_file', self.point(), ctx=self.runtime.worker)
-        self.assertEqual([item['id'] for item in self.clusters()], [made])
-        self.assertEqual([row['run_id'] for row in self.stored(cluster_id=made, created_by=self.runtime.worker.principal_id)], [None])
-
-    def test_the_same_agent_filing_the_same_text_twice_is_refused_but_another_agent_may_file_it(self):
-        self.ok('experience_observation_file', self.point(), ctx=self.runtime.worker)
-        self.refused('experience_observation_file', self.point(' ' + self.point()['text'] + ' '), ctx=self.runtime.worker,
-                     says='filed this point already')
-        self.ok('experience_observation_file', self.point(), ctx=self.runtime.coordinator)
-        self.assertEqual(len(self.stored()), 2)
-
-    def test_the_owner_does_not_file_a_point(self):
-        from qorqut.experience.access import filer
-        result = self.call('experience_observation_file', self.point(), ctx=self.runtime.owner)
-        self.assertEqual((result.status, result.error['code']), ('error', 'forbidden'), result.error)
-        self.assertEqual(self.stored(), [])
-        with self.runtime.database.read() as uow, self.assertRaises(DomainError) as raised:
-            filer(self.runtime.application, self.runtime.owner, uow)
-        self.assertEqual(raised.exception.code, 'forbidden')
-
-    def test_an_occurred_at_that_is_not_an_iso_date_is_refused_and_a_valid_one_is_stored(self):
-        self.refused('experience_observation_file', self.point(occurred_at='last Tuesday'), ctx=self.runtime.worker, says='ISO-8601')
-        self.assertEqual(self.stored(), [])
-        self.ok('experience_observation_file', self.point(occurred_at='2026-11-20T10:00:00Z'), ctx=self.runtime.worker)
-        self.assertEqual([row['occurred_at'] for row in self.stored()], ['2026-11-20T10:00:00Z'])
-
-    def test_filing_anything_but_an_owner_rule_creates_no_signoff_and_needs_no_run(self):
-        before = self.count('signoffs')
-        for kind in ('agent_failure', 'tool_problem', 'tool_pattern', 'other'):
-            self.ok('experience_observation_file', self.point(f'A point of kind {kind}.', kind=kind), ctx=self.runtime.worker)
-        self.assertEqual((self.count('signoffs'), self.count('experience_runs')), (before, 0))
-
-    def test_the_standing_cluster_shows_who_filed_each_observation_and_the_run_of_those_filed_in_one(self):
-        from qorqut.experience.operations import AGENTS_CLUSTER
-        self.ok('experience_observation_file', self.point(), ctx=self.runtime.worker)
-        shown = self.ok('experience_cluster_get', {'cluster_id': AGENTS_CLUSTER}, ctx=self.runtime.coordinator)['observations']
-        with self.runtime.database.read() as uow:
-            name = uow.connection.execute('SELECT display_name FROM principals WHERE id=?', (self.worker,)).fetchone()[0]
-        self.assertEqual([(item['filed_by'], item['run_id']) for item in shown], [(name, None)])
-        extraction = self.start('extraction')
-        filed = self.file(extraction, self.observation(new_cluster={'label': 'A problem'}))['observations'][0]['cluster']['id']
-        item = self.ok('experience_cluster_get', {'cluster_id': filed}, ctx=self.runtime.coordinator)['observations'][0]
-        self.assertEqual((item['filed_by'], item['run_id']), ('Overseer', extraction))
-
-    def test_a_delta_proposal_names_filed_observations_but_never_the_standing_cluster(self):
-        from qorqut.experience.operations import AGENTS_CLUSTER
-        extraction = self.start('extraction')
-        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.'})
-        observation = self.ok('experience_observation_file', self.point(), ctx=self.runtime.worker)['filed']['id']
-        self.now += timedelta(hours=3)
-        review = self.start('review')
-        base = {'run_id': review, 'title': 'Ask for a Signoff before sending mail', 'change': 'In the mail skill, require a Signoff first.',
-                'problem': 'Agents sent mail the owner had not approved.', 'target_kind': 'core'}
-        self.refused('agentic_delta_proposal_submit', {**base, 'cluster_ids': [AGENTS_CLUSTER]}, says='not the cluster')
-        before = self.ok('experience_clusters_list')['clusters'][0]['unaddressed']
-        self.ok('agentic_delta_proposal_submit', {**base, 'observation_ids': [observation]})
-        self.assertEqual(self.ok('experience_clusters_list')['clusters'][0]['unaddressed'], before - 1)
-
-    def test_every_role_may_file_unless_a_deny_says_otherwise_and_the_other_write_tools_stay_denied(self):
+    def test_every_agent_gets_the_exact_retirement_message_and_no_rows_are_created(self):
         from qorqut.composition.policy import resolve_operation_policy
-
-        def mode(name, role, **settings):
-            return resolve_operation_policy(name, settings.get('defaults', {}), settings.get('overrides', {}), self.runtime.registry,
-                                            role_id=role, scope='global').mode
-        for role in ('global-worker', 'ordubashy', 'learning-applier'):
-            self.assertEqual(mode('experience_observation_file', role), 'allow', role)
-            self.assertEqual(mode('experience_observation_file', role, overrides={'experience_observation_file': 'deny'}), 'deny', role)
-        self.assertEqual(mode('experience_observations_submit', 'global-worker'), 'deny')
-
-
-
-class RuleCheckTests(ExperienceCase):
-    """The owner's check of a rule an agent filed from the owner's words: the card, and what each answer does."""
-
-    RULE = 'Never send an email without a Signoff.'
-
-    def file_rule(self, text=RULE, ctx=None, **more):
-        args = {'kind': 'owner_complaint', 'subject': 'all agents', 'text': text, **more}
-        return self.ok('experience_observation_file', args, ctx=ctx or self.runtime.worker)
-
-    def rule(self, identity):
+        from qorqut.experience.operations import RETIRED_FILE
+        for role in ('global-worker', 'ordubashy', 'learning-applier', None):
+            self.assertEqual(resolve_operation_policy('experience_observation_file', {}, {}, self.runtime.registry,
+                                                      role_id=role, scope='global').mode, 'allow')
+        for ctx in (self.runtime.worker, self.runtime.coordinator, self.applier):
+            for args in ({}, {'kind': 'owner_complaint', 'subject': 'all agents', 'text': 'A rule from the owner.'},
+                         {'kind': 'invalid', 'events': ['invalid']}):
+                result = self.call('experience_observation_file', args, ctx=ctx)
+                self.assertEqual((result.status, result.error['code'], result.error['message']),
+                                 ('error', 'operation_unavailable', RETIRED_FILE))
         with self.runtime.database.read() as uow:
-            row = uow.connection.execute('SELECT * FROM experience_observations WHERE id=?', (identity,)).fetchone()
-        return dict(row) if row else None
+            for table in ('experience_observations', 'experience_clusters', 'signoffs'):
+                self.assertEqual(uow.connection.execute(f'SELECT count(*) FROM {table}').fetchone()[0], 0)
 
-    def decide(self, signoff_id, decision, feedback=None):
-        signoff = self.signoff(signoff_id)
-        result = self.runtime.signoffs.review(
-            self.runtime.owner, signoff_id, decision=decision, proposal_revision=signoff['proposal_revision'],
-            payload_hash=signoff['payload_hash'], expected_status_revision=signoff['status_revision'], idempotency_key=new_id(),
-            feedback=feedback)
-        self.assertEqual(result.status, 'accepted' if decision == 'approve' else 'ok', result.error and plain(result.error))
-        return result
-
-    def edit(self, signoff_id, text):
-        signoff = self.signoff(signoff_id)
-        result = self.runtime.signoffs.amend(
-            self.runtime.owner, signoff_id, changes={'text': text}, proposal_revision=signoff['proposal_revision'],
-            payload_hash=signoff['payload_hash'], expected_status_revision=signoff['status_revision'], idempotency_key=new_id())
-        self.assertEqual(result.status, 'ok', result.error and plain(result.error))
-        return plain(result.data)['signoff']['id']
-
-    def test_an_owner_rule_gets_one_card_in_the_same_filing_and_the_agent_is_told(self):
-        from qorqut.experience.operations import CHECK_NOTE
-        data = self.file_rule()
-        row = self.rule(data['filed']['id'])
-        self.assertEqual(data['owner_check'], {'state': 'unchecked', 'signoff_id': row['check_signoff_id']})
-        self.assertEqual(data['note'], CHECK_NOTE)
-        self.assertIn('do not ask the owner about it in chat', CHECK_NOTE)
-        self.assertEqual((row['owner_check'], row['checked_at']), ('unchecked', None))
-        signoff = self.signoff(row['check_signoff_id'])
-        self.assertEqual((signoff['operation_name'], signoff['state'], signoff['category'], signoff['proposer_agent_id']),
-                         ('experience_rule_check', 'pending', 'internal_change', self.worker))
-        self.assertEqual(signoff['preview']['title'], 'Approve proposed learning')
-        (preview,) = signoff['preview']['changes']
-        self.assertEqual(preview['resource'], {'resource_type': 'experience_rule', 'resource_id': row['id'], 'label': 'Rule'})
-        with self.runtime.database.read() as uow:
-            name = uow.connection.execute('SELECT display_name FROM principals WHERE id=?', (self.worker,)).fetchone()[0]
-        self.assertEqual({field['path']: field['after'] for field in preview['fields']},
-                         {'text': self.RULE, 'applies_to': 'all agents', 'filed_by': name})
-        # A rejection needs no note on this card.
-        self.assertFalse(signoff['rejection_requires_message'])
-        self.assertIn('No instruction, skill or tool changes until the weekly review', ' '.join(signoff['preview']['effects']))
-        self.assertEqual(signoff['editable_fields'], ['text'])
-
-    def test_approving_marks_the_rule_and_changes_nothing_else(self):
-        filed = self.file_rule()['filed']['id']
-        card = self.rule(filed)['check_signoff_id']
-        self.decide(card, 'approve')
-        self.runtime.signoffs.run_pending()
-        row = self.rule(filed)
-        self.assertEqual((row['owner_check'], row['text']), ('approved', self.RULE))
-        self.assertIsNotNone(row['checked_at'])
-        self.assertEqual(self.signoff(card)['state'], 'applied')
-        shown = self.ok('experience_cluster_get', {'cluster_id': row['cluster_id']}, ctx=self.runtime.coordinator)['observations'][0]
-        self.assertEqual((shown['owner_check'], shown['text'], shown['check_signoff_id']), ('approved', self.RULE, card))
-
-    def test_an_edited_rule_replaces_the_agents_wording_on_approval(self):
-        filed = self.file_rule()['filed']['id']
-        first = self.rule(filed)['check_signoff_id']
-        self.assertEqual(self.runtime.signoffs.amend(
-            self.runtime.owner, first, changes={'text': '   '}, **{key: self.signoff(first)[key] for key in (
-                'proposal_revision', 'payload_hash')}, expected_status_revision=self.signoff(first)['status_revision'],
-            idempotency_key=new_id()).error['code'], 'validation_error')
-        second = self.edit(first, '  Never send any email or message without a Signoff.  ')
-        self.assertNotEqual(second, first)
-        with self.runtime.database.read() as uow:
-            notes = [row[0] for row in uow.connection.execute('SELECT body FROM signoff_notes WHERE signoff_id=?', (second,))]
-        self.assertEqual(notes, ['Edited the proposed message. Approval is still required.'])   # the message edit's note
-        self.assertEqual((self.signoff(first)['state'], self.rule(filed)['check_signoff_id']), ('conflicted', second))
-        self.assertEqual(self.rule(filed)['text'], self.RULE)        # nothing changes before the approval
-        self.decide(second, 'approve')
-        self.runtime.signoffs.run_pending()
-        row = self.rule(filed)
-        self.assertEqual((row['owner_check'], row['text']), ('approved', 'Never send any email or message without a Signoff.'))
-
-    def test_rejecting_removes_the_rule_and_the_note_is_the_filing_agents_to_read(self):
-        filed = self.file_rule()['filed']['id']
-        card = self.rule(filed)['check_signoff_id']
-        self.decide(card, 'reject', feedback='That is not what I said.')
-        self.assertIsNone(self.rule(filed))
-        signoff = self.signoff(card, ctx=self.runtime.worker)
-        self.assertEqual((signoff['state'], signoff['proposer_agent_id']), ('rejected', self.worker))
-        self.assertIn('That is not what I said.', json.dumps(signoff))
-        # Without a note the rule is removed the same way.
-        other = self.file_rule('Always reply in English.')['filed']['id']
-        self.decide(self.rule(other)['check_signoff_id'], 'reject')
-        self.assertIsNone(self.rule(other))
-
-    def test_rejecting_a_rule_a_delta_proposal_already_names_marks_it_instead(self):
-        extraction = self.start('extraction')
-        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.'})
-        filed = self.file_rule()['filed']['id']
-        self.now += timedelta(hours=3)
-        review = self.start('review')
-        self.ok('agentic_delta_proposal_submit', {'run_id': review, 'title': 'Ask for a Signoff before sending mail',
-                                                  'change': 'In the mail skill, require a Signoff first.',
-                                                  'problem': 'Agents sent mail the owner had not approved.', 'target_kind': 'core',
-                                                  'observation_ids': [filed]})
-        self.decide(self.rule(filed)['check_signoff_id'], 'reject')
-        row = self.rule(filed)
-        self.assertEqual((row['owner_check'], row['text']), ('rejected', self.RULE))
-        self.assertIsNotNone(row['checked_at'])
-
-    def test_with_no_answer_the_rule_stays_in_the_queue_unchecked(self):
-        from qorqut.experience.operations import AGENTS_CLUSTER
-        filed = self.file_rule()['filed']['id']
-        self.runtime.signoffs.run_pending()
-        self.assertEqual(self.rule(filed)['owner_check'], 'unchecked')
-        shown = self.ok('experience_cluster_get', {'cluster_id': AGENTS_CLUSTER}, ctx=self.runtime.coordinator)['observations']
-        self.assertEqual([(item['id'], item['owner_check']) for item in shown], [(filed, 'unchecked')])
-
-    def test_a_repeat_filing_is_still_refused_and_asks_no_second_card(self):
-        self.file_rule()
-        before = self.count_signoffs()
-        self.refused('experience_observation_file', {'kind': 'owner_complaint', 'subject': 'all agents', 'text': self.RULE},
-                     ctx=self.runtime.worker, says='filed this point already')
-        self.assertEqual(self.count_signoffs(), before)
-
-    def count_signoffs(self):
-        with self.runtime.database.read() as uow:
-            return uow.connection.execute("SELECT count(*) FROM signoffs WHERE operation_name='experience_rule_check'").fetchone()[0]
-
-    def test_no_agent_calls_the_check_itself(self):
-        filed = self.file_rule()['filed']['id']
-        before = self.count_signoffs()
-        self.refused('experience_rule_check', {'observation_id': filed, 'text': 'My own better wording.'}, ctx=self.runtime.worker,
-                     code='invalid_transition', says='already asked')
-        self.refused('experience_rule_check', {'observation_id': filed, 'text': 'My own better wording.'},
-                     ctx=self.runtime.coordinator, code='not_found')
-        self.assertEqual(self.count_signoffs(), before)
+    def test_rule_check_remains_hidden_and_cannot_be_staged(self):
+        from qorqut.composition.policy import resolve_operation_policy
         from qorqut.transport.mcp import RegisteredAgentCaller
         self.assertFalse(RegisteredAgentCaller.exposes(self.runtime.registry.get('experience_rule_check')))
         self.assertTrue(RegisteredAgentCaller.exposes(self.runtime.registry.get('experience_observation_file')))
-        from qorqut.agents.resolver import effective_tool_policy
-        profile = NS(data={'tool_policy': {'overrides': {}}, 'plugins': [], 'role': {'id': 'global-worker'}}, revision=1,
-                     scope=NS(global_capabilities={'read_global_context'}))
-        offered = {tool['canonical_operation'] for tool in effective_tool_policy(profile, NS(manifest={'default_tool_policy': {}}, ref='role'),
-                                                                   self.runtime.registry)}
-        self.assertIn('experience_observation_file', offered)
-        self.assertNotIn('experience_rule_check', offered)
-
-    def test_a_policy_that_does_not_hold_the_check_files_nothing(self):
-        self.held = set()
-        self.refused('experience_observation_file', {'kind': 'owner_complaint', 'subject': 'all agents', 'text': self.RULE},
-                     ctx=self.runtime.worker, code='operation_unavailable', says='not filed')
-        with self.runtime.database.read() as uow:
-            self.assertEqual(uow.connection.execute('SELECT count(*) FROM experience_observations').fetchone()[0], 0)
-
-    def test_the_host_policy_always_holds_the_check_and_offers_it_to_no_agent(self):
-        from qorqut.composition.policy import resolve_operation_policy
         for role in ('global-worker', 'ordubashy', 'learning-applier', None):
-            for overrides in ({}, {'experience_rule_check': 'allow'}, {'experience_rule_check': 'deny'}):
-                self.assertEqual(resolve_operation_policy('experience_rule_check', overrides, overrides, self.runtime.registry,
-                                                          role_id=role, scope='global').mode, 'signoff', (role, overrides))
+            self.assertEqual(resolve_operation_policy('experience_rule_check', {}, {}, self.runtime.registry,
+                                                      role_id=role, scope='global').mode, 'signoff')
+        self.refused('experience_rule_check', {'observation_id': 'old', 'text': 'A rule'}, ctx=self.runtime.worker,
+                     code='operation_unavailable', says='Retired:')
 
-    def test_an_edit_and_a_rejection_the_observer_missed_are_settled_later(self):
-        filed = self.file_rule()['filed']['id']
-        first = self.rule(filed)['check_signoff_id']
-        with patch.object(self.experience, 'rule_check_updated', lambda *a: None):
-            card = self.edit(first, 'A rule in the owner\'s own words.')
-            self.assertEqual(self.rule(filed)['check_signoff_id'], first)
-            self.decide(card, 'reject')
-        self.assertIsNotNone(self.rule(filed))
+    def test_retire_pass_withdraws_pending_cards_and_preserves_history_and_observations(self):
         with self.runtime.database.transaction() as uow:
-            self.assertEqual(self.experience.settle_checks(uow), [filed])
-        self.assertIsNone(self.rule(filed))
+            uow.repository('experience_clusters').insert({
+                'id': 'old-cluster', 'label': 'Filed by agents', 'description': '',
+                'created_by': self.worker, 'created_at': '2026-11-01T00:00:00Z'})
+            uow.repository('experience_observations').insert({
+                'id': 'old-rule', 'cluster_id': 'old-cluster', 'kind': 'owner_complaint', 'subject': 'all agents',
+                'text': 'A rule from the owner.', 'created_by': self.worker, 'created_at': '2026-11-01T00:00:00Z',
+                'owner_check': 'unchecked', 'check_signoff_id': 'pending'})
+            for identity, state, operation in (('pending', 'pending', 'experience_rule_check'),
+                                                ('applied', 'applied', 'experience_rule_check'),
+                                                ('rejected', 'rejected', 'experience_rule_check'),
+                                                ('other', 'pending', 'another_operation')):
+                uow.repository('signoffs', project_id=None).insert({
+                    'id': identity, 'review_scope_kind': 'global', 'proposer_principal_id': self.worker,
+                    'operation_name': operation, 'operation_version': 1, 'proposal_revision': 1,
+                    'payload_hash': identity, 'change_set': b'{}', 'preview_json': {'title': 'Approve proposed learning'},
+                    'expected_targets_json': [], 'policy_binding_json': {'operations': {'rule': {'binding': {
+                        'global_capability': 'read_global_context'}}}}, 'affected_scope_json': {'kind': 'global'},
+                    'state': state, 'updated_sequence': uow.next_sequence('signoffs'),
+                    'created_at': '2026-11-01T00:00:00Z', 'updated_at': '2026-11-01T00:00:00Z'})
+        before = {identity: self.signoff(identity) for identity in ('pending', 'applied', 'rejected', 'other')}
+        with self.runtime.database.read() as uow:
+            observation = dict(uow.connection.execute("SELECT * FROM experience_observations WHERE id='old-rule'").fetchone())
+        with self.runtime.database.transaction() as uow:
+            self.assertEqual(self.experience.retire_checks(uow), ['pending'])
+        after = {identity: self.signoff(identity) for identity in before}
+        self.assertEqual(after['pending']['state'], 'cancelled')
+        self.assertEqual(after['pending']['status_revision'], before['pending']['status_revision'] + 1)
+        self.assertGreater(after['pending']['updated_sequence'], before['pending']['updated_sequence'])
+        for identity in ('applied', 'rejected', 'other'):
+            self.assertEqual(after[identity], before[identity])
+        with self.runtime.database.transaction() as uow:
+            self.assertEqual(self.experience.retire_checks(uow), [])
+            self.assertEqual(dict(uow.connection.execute("SELECT * FROM experience_observations WHERE id='old-rule'").fetchone()), observation)
+        self.assertEqual(self.signoff('pending'), after['pending'])
 
 
 if __name__ == '__main__':

@@ -33,6 +33,10 @@ class Database:
             CREATE TABLE inbox_deliveries (agent_id TEXT, event_id INTEGER, required INTEGER);
         ''')
 
+    def observe(self, operation, *_, **__):
+        """What ``storage.database.labelled`` names a unit's reads with; a stand-in records nothing."""
+        return nullcontext()
+
     @contextmanager
     def transaction(self, **_):
         with self.connection:

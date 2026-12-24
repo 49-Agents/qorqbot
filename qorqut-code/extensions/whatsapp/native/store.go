@@ -26,6 +26,9 @@ type message struct {
 	Edited     bool   `json:"edited"`
 	Source     string `json:"source"`
 	version    int64
+	// media holds what is needed to open the file of an image, audio, video or document message. It is never
+	// serialized: no read action returns it.
+	media *mediaDetails
 }
 
 type index struct{ db *sql.DB }
@@ -54,6 +57,12 @@ CREATE INDEX IF NOT EXISTS messages_time ON messages(sent_at DESC,chat_id DESC,i
 CREATE TABLE IF NOT EXISTS changes (
  cursor INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
  recorded_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS media (
+ chat_id TEXT NOT NULL, message_id TEXT NOT NULL, kind TEXT NOT NULL, mime_type TEXT NOT NULL,
+ file_length INTEGER NOT NULL, file_name TEXT NOT NULL, voice INTEGER NOT NULL, seconds INTEGER NOT NULL,
+ media_type TEXT NOT NULL, direct_path TEXT NOT NULL, media_key BLOB NOT NULL,
+ file_enc_sha256 BLOB NOT NULL, file_sha256 BLOB NOT NULL,
+ PRIMARY KEY(chat_id,message_id));
 CREATE TABLE IF NOT EXISTS send_requests (
  request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, chat_id TEXT NOT NULL,
  message_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, sender TEXT NOT NULL,
@@ -156,6 +165,9 @@ func (s *index) put(ctx context.Context, m message) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err = putMedia(ctx, tx, m); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

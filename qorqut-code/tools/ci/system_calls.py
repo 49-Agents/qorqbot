@@ -12,7 +12,8 @@ The rules:
 2. For a file on the list, the numbers in the list equal the numbers found. A listed file cannot gain a call, and
    when calls leave a file the list is lowered in the same change.
 3. Compared with the list on the base branch, a change may only lower numbers and remove files. It may not add a
-   file or raise a number.
+   file or raise a number. A file that git reports as renamed against the base is a move, not an addition: its entry is
+   compared with the entry of the file it came from, so a move may keep or lower its numbers and nothing else.
 
 The check is a text search. It can be passed by writing a call in an unusual way, and it can be tripped by a comment
 that holds a pattern. It keeps honest work honest; review still reads the code. Tests are not read: the test files
@@ -197,18 +198,41 @@ def compare(listed, records, scanned):
     return messages
 
 
-def compare_base(listed, base):
-    """Rule 3: compared with the base branch, a change may only lower numbers and remove files."""
-    messages = []
+def compare_base(listed, base, moves=None):
+    """Rule 3: compared with the base branch, a change may only lower numbers and remove files. ``moves`` maps a file to
+    the file it was renamed from (``moves``): a moved file is compared with the entry it came from."""
+    messages, moves = [], moves or {}
     for relative in sorted(listed):
-        if relative not in base:
+        before = relative if relative in base else moves.get(relative)
+        if before not in base:
             messages.append(f"{relative}: a change may not add a file to the list. A missing operation is added to the layer instead.")
             continue
         for kind, number in sorted(listed[relative].items()):
-            if number > base[relative].get(kind, 0):
-                messages.append(f"{relative}: the number of {kind} matches rises from {base[relative].get(kind, 0)} to {number}. "
+            if number > base[before].get(kind, 0):
+                messages.append(f"{relative}: the number of {kind} matches rises from {base[before].get(kind, 0)} to {number}. "
                                 "A change may only lower it.")
     return messages
+
+
+def moves(root, ref):
+    """{new path: old path} of the files git reports as renamed between ``ref`` and the tree, or nothing when git cannot say."""
+    try:
+        result = subprocess.run(["git", "-C", str(root), "diff", "--find-renames", "--name-status", "-z", ref],
+                                capture_output=True, text=True)
+    except OSError:
+        return {}
+    if result.returncode != 0:
+        return {}
+    names, found, at = result.stdout.split("\0"), {}, 0
+    while at < len(names):
+        status = names[at]
+        if status[:1] in ("R", "C") and at + 2 < len(names):
+            if status[:1] == "R":
+                found[names[at + 2]] = names[at + 1]
+            at += 3
+        else:
+            at += 2 if status else 1
+    return found
 
 
 def found_line(relative, detail):
@@ -268,7 +292,7 @@ def main(argv=None):
             if base is None:
                 print(f"The base branch {args.base_ref} has no list yet; the base comparison starts with this change.")
             else:
-                messages.extend(compare_base(listed, base))
+                messages.extend(compare_base(listed, base, moves(root, args.base_ref)))
     except CheckError as error:
         print("system_calls: " + str(error), file=sys.stderr)
         return 2

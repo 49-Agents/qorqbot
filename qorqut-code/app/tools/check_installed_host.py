@@ -8,10 +8,11 @@ checker verifies, and never installs, repairs or modifies anything in the export
 environments (every interpreter runs ``-I -B``), and contacts no service or provider:
 
 * the manifest components equal the receipt's ``source_components`` and own each wheel's source directory, commit and tree;
-* the receipt carries the wheels and environments of the extensions it selected (``content``, ``paper``, ``fastmail``,
-  ``google``, ``openrouter``) and none of an extension it did not: a standard preparation has the host environment
-  only (with the email engine every installation carries), with no Fastmail package or Google package. treg is one
-  built-in extension folder now, so a preparation carries it in its ``src`` copy and no wheel;
+* the receipt carries the wheels and environments of the extensions it selected (``paper``, and ``fastmail``, ``openrouter``,
+  ``slack`` and ``google`` for a receipt made before they became folders) and none of an extension it did not: a standard
+  preparation has the host environment only (with the email engine every installation carries), with no Fastmail package.
+  treg, OpenRouter, Slack, WhatsApp, Google and Fastmail are built-in extension folders now, so a preparation carries them in its
+  ``src`` copy and no wheel;
 * every receipt wheel exists under ``wheels/`` with the recorded SHA-256, name and version;
 * in each environment the receipt lists (its owned ``bin/python``), every first-party distribution is one of the receipt's
   wheels, was installed from that exact local wheel file (a missing wheel, another file, a VCS/directory/URL origin or an
@@ -45,9 +46,11 @@ exec(compile(Path(_spec.origin).read_bytes(), _spec.origin, "exec"), _snapshot._
 PROBE = Path(__file__).with_name("installed_host_probe.py")
 HEX40 = re.compile(r"[0-9a-f]{40}")
 # The wheels every preparation builds, and the ones added by each selected extension (prepare-local.py's receipt keys).
+# ``fastmail``, ``openrouter``, ``slack`` and ``google`` stay here for receipts made before they became built-in extension folders: a
+# preparation now builds no such wheel and records no such key, and an older receipt that has them is still read.
 BASE_WHEELS = ("qorqut-agentic", "qorqut-operations", "qorqut-context", "qorqut-system", "document-history", "email-engine",
                "host")
-SELECTED_WHEELS = {"paper": ("paper-service", "qorqut-paper"), "content": ("content-library", "qorqut-content"),
+SELECTED_WHEELS = {"paper": ("paper-service", "qorqut-paper"),
                    "fastmail": ("qorqut-fastmail",), "google": ("qorqut-google",),
                    "openrouter": ("qorqut-openrouter",), "slack": ("qorqut-slack",)}
 BASE_ENVIRONMENTS = ("venv",)

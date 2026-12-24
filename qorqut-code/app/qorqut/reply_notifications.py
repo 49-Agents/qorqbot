@@ -177,8 +177,11 @@ def _items(runtime, ctx, uow):
                       'agent_name': data.get('display_name') or data.get('name') or reply['agent_name'] or 'Agent',
                       'text': reply['preview'][:180], 'created_at': reply['completed_at'], 'unread': True,
                       'sequence': reply['completion_sequence']})
-    # An extension's cards come from its own tables in this unit, so the database version covers them too.
+    # An extension's cards come from its own tables in this unit, so the database version covers them too. Its cards
+    # count only while it is ready, asked at each use, so an extension that is not set up gives none.
     for extension in runtime.selection.extensions:
+        if not runtime.selection.ready(extension.id):
+            continue
         items.extend(extension.reply_notifications(uow))
     return items
 

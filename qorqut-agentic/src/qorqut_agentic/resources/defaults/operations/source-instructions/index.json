@@ -286,19 +286,27 @@
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/optional/roles/BRIEF-SECTION.md"
+      "path": "qorqut_telegram/guidance.md"
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/optional/roles/CONNECTOR.md"
+      "path": "qorqut_telegram/optional/roles/BRIEF-SECTION.md",
+      "retired": true
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/optional/roles/skills/telegram-owner-communication/SKILL.md"
+      "path": "qorqut_telegram/optional/roles/CONNECTOR.md",
+      "retired": true
     },
     {
       "source": "telegram",
-      "path": "qorqut_telegram/resources/telegram-replies.md"
+      "path": "qorqut_telegram/optional/roles/skills/telegram-owner-communication/SKILL.md",
+      "retired": true
+    },
+    {
+      "source": "telegram",
+      "path": "qorqut_telegram/resources/telegram-replies.md",
+      "retired": true
     },
     {
       "source": "whatsapp",

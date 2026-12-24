@@ -9,8 +9,8 @@ import unittest
 
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+# The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from qorqut_slack import notes, store  # noqa: E402
@@ -168,7 +168,7 @@ class NoteTest(Base):
         self.connect(self.runtime.worker.principal_id)           # bound to an agent that is not an Ordubashy
         self.assertIsNone(self.notes.message(event()))
         self.connect(self.agent)
-        os.chmod(store.directory(self.runtime.paths.instance_root) / store.FILE, 0o644)
+        os.chmod(store.folder(self.runtime.paths.instance_root).path / store.CONNECTION_FILE, 0o644)
         self.assertIsNone(self.notes.message(event()))
         store.delete(self.runtime.paths.instance_root)
         self.assertIsNone(self.notes.message(event()))

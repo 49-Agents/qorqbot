@@ -1,7 +1,9 @@
-// Voice input for the Chat composer and the Focus notes, and the owner's sign-in with OpenRouter that turns it on.
-// `voiceInputModel` is pure (unit tested with `node --test dashboard/tests/*.test.js`). `openrouterConnect` starts the
-// sign-in and finishes it when OpenRouter sends the browser back. `voiceInput.attach` adds the microphone button to one
-// composer; the recording goes to the OpenRouter extension's own route and its text is inserted where the cursor is.
+// Voice input for the Chat composer and the Focus notes. OpenRouter is a contract extension: its card in Settings,
+// Connections (js/extension-cards.js) signs the owner in or takes a pasted key, and this file only reads whether the
+// extension is ready, from the same list (`GET /root/connectors`).
+// `voiceInputModel` is pure (unit tested with `node --test dashboard/tests/*.test.js`). `voiceInput.attach` adds the
+// microphone button to one composer; the recording goes to the OpenRouter extension's own route and its text is inserted
+// where the cursor is.
 // The hotkey is Ctrl+Shift+Space: it starts and stops a recording in the composer being typed in, or the one on screen.
 // While recording, a small waveform (a loudness history read from the same microphone stream) and the elapsed time sit
 // between the text field and the buttons; they go when the recording stops, and the microphone button shows a spinner
@@ -61,54 +63,27 @@ const voiceInputModel = (() => {
     const kept = (history || []).slice(-(size - 1));
     return [...Array(Math.max(0, size - 1 - kept.length)).fill(0), ...kept, value].slice(-size);
   }
+  // OpenRouter's state in the Connections list: the contract entry's own status (`ready`, `not_set_up`, `setting_up`,
+  // `needs_attention`), or 'not_installed' when the list has no such entry.
+  const statusOf = connectors => (Array.isArray(connectors) ? connectors : []).find(entry => entry?.id === 'openrouter')?.status || 'not_installed';
+  // The microphone is offered whenever the extension is part of this Qorqbot; recording needs it ready.
+  const showsMicrophone = status => !!status && status !== 'not_installed';
+  const canRecord = status => status === 'ready';
   return {RECORDINGS, MAX_SECONDS, BITS_PER_SECOND, WAVE_BARS, WAVE_TICK_MS, BAR_MIN, BAR_MAX, isHotkey, hotkeyLabel, mediaType,
-    pickRecording, insert, microphoneProblem, level, barHeight, elapsedLabel, pushLevel};
+    pickRecording, insert, microphoneProblem, level, barHeight, elapsedLabel, pushLevel, statusOf, showsMicrophone, canRecord};
 })();
 if (typeof module !== 'undefined') module.exports = voiceInputModel;
-
-// The owner's sign-in with OpenRouter. The service keeps the secret half of the sign-in; this page only opens the address
-// it returns and hands back the one-time code OpenRouter adds to the dashboard's address.
-const openrouterConnect = (() => {
-  const PENDING = 'openrouter-connect';
-  const route = '/root/extensions/openrouter/connect';
-  const remember = value => { try { value ? sessionStorage.setItem(PENDING, '1') : sessionStorage.removeItem(PENDING); } catch (_) { /* Private mode. */ } };
-  const pending = () => { try { return sessionStorage.getItem(PENDING) === '1'; } catch (_) { return false; } };
-  // Opens OpenRouter in this tab; it sends the browser back here when the owner approves.
-  async function start() {
-    const data = coreData(await post(route, {action: 'start'}));
-    remember(true);
-    window.location.assign(data.url);
-  }
-  // On the way back from OpenRouter the address carries `?code=`. Only the tab that started a sign-in finishes one.
-  async function finishFromAddress() {
-    const address = new URL(window.location.href), code = address.searchParams.get('code');
-    if (!code || !pending()) return false;
-    remember(false);
-    address.searchParams.delete('code'); address.searchParams.delete('state');
-    window.history.replaceState(window.history.state, '', address.pathname + address.search + address.hash);
-    try {
-      await post(route, {action: 'finish', code});
-      voiceInput.refresh();
-      toast('OpenRouter is connected. Voice input is on.');
-      return true;
-    } catch (failure) {
-      toast(failure.message || 'OpenRouter could not be connected. Try again in Settings, Connections.');
-      return false;
-    }
-  }
-  return {start, finishFromAddress};
-})();
 
 const voiceInput = (() => {
   const SPINNER = '<svg class="gchat-mic-spinner" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg>';
   const ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>';
   const controllers = new Set();
   let status = null, reading = null;
-  // Whether the OpenRouter extension is part of this Qorqbot and connected: 'connected', 'not_set_up' or 'not_installed'.
+  // Whether the OpenRouter extension is part of this Qorqbot and ready: 'ready', another status of its card (`not_set_up`,
+  // `setting_up`, `needs_attention`) or 'not_installed'.
   function readStatus() {
     reading ||= api('/root/connectors').then(result => {
-      const item = (coreData(result).connectors || []).find(entry => entry.id === 'openrouter');
-      status = item ? item.status : 'not_installed';
+      status = voiceInputModel.statusOf(coreData(result).connectors);
     }).catch(() => { status = status || 'not_installed'; }).finally(() => { reading = null; controllers.forEach(c => c.paint()); });
     return reading;
   }
@@ -139,7 +114,7 @@ const voiceInput = (() => {
       : locked && state === 'idle' && lockedWhy ? `Voice input is off. ${lockedWhy}` : `Voice input (${voiceInputModel.hotkeyLabel(navigator.platform)})`;
     function paint() {
       if (disposed) return;
-      button.hidden = !status || status === 'not_installed';
+      button.hidden = !voiceInputModel.showsMicrophone(status);
       if (button.dataset.state !== state) button.innerHTML = state === 'working' ? SPINNER : ICON;
       button.dataset.state = state;
       button.disabled = state === 'working' || (state === 'idle' && (locked || input.disabled));
@@ -218,9 +193,9 @@ const voiceInput = (() => {
     }
     async function start() {
       if (state !== 'idle' || locked || input.disabled) return;
-      if (status !== 'connected') await refresh();
+      if (!voiceInputModel.canRecord(status)) await refresh();
       if (disposed) return;
-      if (status !== 'connected') { say('Voice input needs OpenRouter. Connect it in Settings, Connections.'); return; }
+      if (!voiceInputModel.canRecord(status)) { say('Voice input needs OpenRouter. Connect it in Settings, Connections.'); return; }
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
         say(window.isSecureContext ? 'This browser cannot record audio.' : 'Voice input needs this page opened on this computer or over https.');
         return;
@@ -302,10 +277,11 @@ const voiceInput = (() => {
       if (!controller.busy && document.activeElement !== controller.input && !controller.input.disabled) controller.input.focus();
       controller.toggle();
     }, true);
-    // Connecting or removing OpenRouter in Settings changes whether the button is shown.
+    // Connecting or removing OpenRouter in Settings changes whether the button is shown, and so does a sign-in that finishes
+    // on the way back to this page (js/extension-cards.js announces it).
     document.addEventListener('connectors-painted', () => { void refresh(); });
+    document.addEventListener('extension-sign-in-finished', () => { void refresh(); });
   }
   return {attach, refresh};
 })();
 
-if (typeof window !== 'undefined' && typeof post === 'function') void openrouterConnect.finishFromAddress();

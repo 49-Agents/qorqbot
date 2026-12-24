@@ -26,7 +26,7 @@ async function fixture(run) {
       window.heard = new Promise(resolve => { release = resolve; });
       window.finishTranscription = () => release({text: 'tomorrow'});
       window.failTranscription = () => release({status: 'error', error: {code: 'operation_unavailable', message: 'Your OpenRouter balance is too low for voice input. Add credits at openrouter.ai.'}, httpStatus: 503});
-      window.api = async url => url === '/root/connectors' ? {connectors: [{id: 'openrouter', status: 'connected'}]}
+      window.api = async url => url === '/root/connectors' ? {connectors: [{id: 'openrouter', kind: 'contract', status: 'ready'}]}
         : url.includes('transcribe') ? window.heard : structuredClone(saved);
       window.post = async (url, data) => { saved = {...saved, revision: saved.revision + 1, blocks: structuredClone(data.blocks)}; return structuredClone(saved); };
       delete window.AudioContext; delete window.webkitAudioContext;

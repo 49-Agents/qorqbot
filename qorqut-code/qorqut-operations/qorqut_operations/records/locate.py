@@ -32,6 +32,20 @@ from qorqut_operations.contracts import DomainError
 LOCATED = instruction_text('operations-pass-a-record-id-alone-its-project-is-found')
 
 
+def named_record_scope(ctx, arguments, project_id, noun, identity, project_name):
+    """Route a new record to a readable named record's scope, or explain a conflicting project selection."""
+    if ctx.project_id is not None and ctx.project_id != project_id:
+        where = f"project {project_id} ({project_name})" if project_id else "Global"
+        raise DomainError("validation_error", f"{noun} {identity} is in {where}; select that project or none")
+    updated = dict(arguments)
+    if project_id is None:
+        updated["scope"] = "global"
+    elif updated.get("scope") == "global":
+        updated.pop("scope")
+    namespace = ("project:" + project_id if project_id else "global") if ctx.project_id is None else None
+    return updated, namespace
+
+
 class ScopeReach:
     """The scopes one caller may enter (its allowed, active projects) and, per scope, whether it may use ``read_operation``."""
 

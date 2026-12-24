@@ -4,9 +4,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+import logging
 import threading
 
-from qorqut import spend_approval
+from qorqut import retired_operations, spend_approval
 from qorqut.agents.operations import AgentOperations
 from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.catalog.operations import CatalogOperations
@@ -39,6 +40,20 @@ from qorqut_operations.storage.executor import PreparedFileExecutor
 from qorqut_operations.storage.files import FileApplier
 
 
+def once(call):
+    """Run a reconcile duty once after it completes."""
+    done = False
+
+    def run(uow):
+        nonlocal done
+        if not done:
+            result = call(uow)
+            done = True
+            return result
+        return None
+    return run
+
+
 # The writer classes the host's recovery barrier must account for beyond the engine's own (background, Signoffs and
 # browser): each has a real controller, or a zero-writer inventory verified against the composition,
 # or the barrier refuses. ``context`` and ``history`` are required
@@ -46,7 +61,7 @@ from qorqut_operations.storage.files import FileApplier
 # further named writers (``Runtime.extension_writers``) and required while the extension is selected; an absent
 # extension adds no required writer.
 RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "terminal_control", "broadcast_dispatcher", "changes",
-                    "context", "history", "mail_arrivals")
+                    "context", "history")
 RECOVERY_REQUIRED = RECOVERY_WRITERS
 # How often the backend pass looks for workers whose sessions cannot take input.
 UNREACHABLE_PASS_SECONDS = 60.0
@@ -96,10 +111,6 @@ class Runtime:
     activity: object = None
     broadcasts: object = None
     broadcast_dispatcher: object = None
-    # The built-in email engine (a child process) and the writer of its new-mail notes; attached by service composition
-    # (``qorqut.mail_engine.compose``), absent from a narrow test composition.
-    mail_engine: object = None
-    mail_arrivals: object = None
     terminal_control: object = None
     managed_launch: object = None  # Prepares and launches managed sessions; installed once by service composition.
     terminals: object = None  # The assembled TerminalService (every entry point refuses in managed mode); installed once likewise.
@@ -126,6 +137,9 @@ class Runtime:
     history: object = None
     history_observer: object = None
     paths: InstancePaths | None = None  # the explicit component locations this runtime was assembled from
+    # The service's configured origins, in the order it was given them (``--origin`` and ``QORQUT_SERVICE_ORIGINS``); the
+    # dashboard's own address is the first. Empty when the service was assembled without any, as in a test composition.
+    service_origins: tuple = ()
     running: set = field(default_factory=set, repr=False)  # services a completed start left running
     ownership: object = None  # the instance's one exclusive lifetime owner (service.ownership); taken by start()
     lifetime_state: object = field(default=None, repr=False)  # cached: ownership, incomplete services and phase
@@ -288,6 +302,16 @@ class Runtime:
                 # an install that finds a kept private folder does. Only the private folder is read; no service is asked.
                 if self.extension_setups is not None:
                     self.extension_setups.kept_new()
+                    # The agents that held ``manage_gmail`` before Google came under the contract are switched on for it, and
+                    # those that held ``manage_fastmail`` before Fastmail did are switched on for Fastmail.
+                    for module, failed in (("google_carry_over", "google_switches_failed"),
+                                           ("fastmail_carry_over", "fastmail_switches_failed")):
+                        try:
+                            from importlib import import_module
+                            import_module(f"qorqut.bootstrap.{module}").apply_switches(
+                                self.paths.instance_root, self.database, self.extension_registry)
+                        except Exception:  # noqa: BLE001 - the marker stays and the next start tries again
+                            logging.getLogger(__name__).warning(failed)
                 # The worker of the extension change program, then the result of a change applied at this start to the
                 # one who asked.
                 with self.database.transaction() as uow:
@@ -329,12 +353,6 @@ class Runtime:
                  timeout=35, required=True, running=thread_running("thread")),
             step("broadcast_dispatcher", self.broadcast_dispatcher, lambda x: x.start(), stop_with_timeout,
                  "no broadcast dispatcher", running=thread_running("thread")),
-            # The email engine child and the note writer that reads its arrivals. Both start without waiting for anything: the
-            # supervisor's thread starts the child, the writer's thread asks the engine a minute later.
-            step("mail_engine", self.mail_engine, lambda x: x.start(), stop_with_timeout, "the mail engine is not composed",
-                 timeout=15, running=lambda x: x.running()),
-            step("mail_arrivals", self.mail_arrivals, lambda x: x.start(), stop_with_timeout, "the mail arrivals writer is not composed",
-                 running=lambda x: x.running()),
             # Retain the old ordering boundaries for installed extensions. These
             # absent steps neither install nor start a sandbox or preview host.
             step("sandbox", None, absent="project sandbox is not installed"),
@@ -358,7 +376,7 @@ class Runtime:
                  recovery="caller", running=lambda x: bool(x.running)))
         # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
         stop_order = ("recovery_admin", "maintenance_capture", "context", "history", "inbox_nudges",
-                      "native_chat", "terminal_control", "broadcast_dispatcher", "mail_arrivals", "mail_engine", "activity", "changes",
+                      "native_chat", "terminal_control", "broadcast_dispatcher", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
         # recovery writer: it drains and resumes through the same stop adapter and start the lifetime uses.
@@ -470,23 +488,29 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
         shipped=lambda: extension_registry.contract.skill_names_of(load_sources(workspace, paths=paths)))
     configured = selection
     # The code part of each fine folder joins the selection; only its factory and its catalog run here. With no such
-    # folder the selection and the import path are as they were. A command that needs no extension code (``seed_instance``,
-    # the package adoption) passes ``extension_code=False`` and loads none.
+    # folder the selection and the import path are as they were. A command that needs no extension code (``seed_instance``)
+    # passes ``extension_code=False`` and loads none.
     loaded = {}
     from qorqut.composition.extension_tables import recorded
     if make_tables and database is not None:
         raise DomainError("invalid_configuration", "Tables are made only before the store is opened here")
     if extension_code:
         found, selection, loaded = extension_registry.load_code(found, selection, recorded=recorded(paths.database))
+    tables_refused = set()
     if make_tables:
         from qorqut.bootstrap.extension_tables import make
         for ext_id, finding in make(paths, selection, loaded).items():
             found, selection, loaded = extension_registry.unload(found, selection, loaded, ext_id, finding)
+            tables_refused.add(ext_id)
     elif any(item.tables is not None for item in loaded.values()):
         # Without the step, tables that are not in the store cannot be opened; those extensions sit this run out.
         for ext_id in [ext_id for ext_id, item in loaded.items() if item.tables is not None]:
             found, selection, loaded = extension_registry.unload(
                 found, selection, loaded, ext_id, extension_registry.TABLES_AT_NEXT_START)
+            tables_refused.add(ext_id)
+    for ext_id, provider in extension_registry.failed_dependents(found, tables_refused).items():
+        found, selection, loaded = extension_registry.unload(
+            found, selection, loaded, ext_id, extension_registry.NEEDS_FAILED.format(provider))
     from qorqut.agentic.installation import open_installation
     agentic_layer, agentic_view = open_installation(paths, configured.ids)
     if database is None:
@@ -501,6 +525,10 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
     offered = extension_index.offered(extension_index.app_index(paths), found, app_version=version, platform=platform)
     installed = extension_registry.ExtensionRegistry(found, changes=require_change_feed(database.assembly.change_publisher),
                                                      code=loaded, offered=offered)
+    if selection:
+        # The mail accounts, calendar providers and native connections of a contract extension, and the new events of its
+        # inbox sources, count only while it is ready, asked at each use; today's extensions always count.
+        selection.bind_readiness(installed.contributes)
     return compose_runtime(workspace, paths=paths, database=database, selection=selection, agentic_layer=agentic_layer,
                            agentic_view=agentic_view, registry=builtin_registry(configured), worker_profiles=worker_profiles,
                            job_consequence_verifier=job_consequence_verifier,
@@ -563,7 +591,11 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # The Signoff service names itself the Application's stager and binds to it once. Its ports resolve the retained
     # management and Focus domains at call time; they are bound as soon as those exist (below).
     signoff_domains = SignoffDomains()
-    signoffs = SignoffService(database, signoff_ports(signoff_domains, private_signoffs=selection.private_signoffs, outcomes=selection.signoff_outcomes), locks=locks, file_applier=file_applier)
+    # A Signoff stored under the name a tool had before it was renamed keeps the narrowing and the outcome of its tool.
+    signoffs = SignoffService(database, signoff_ports(signoff_domains,
+                                                      private_signoffs=retired_operations.with_retired_names(selection.private_signoffs),
+                                                      outcomes=retired_operations.with_retired_names(selection.signoff_outcomes)),
+                              locks=locks, file_applier=file_applier)
     application = Application(database, registry, policy=policy, signoffs=signoffs,
                               context_resolver=policy.refresh_context, writer_admission=recovery_admission,
                               delegation=HostDelegationProvider(), review_exceptions=HOST_REVIEW_EXCEPTIONS,
@@ -575,7 +607,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # registered once here, before any extension is installed, so a paid tool may name it from its first call.
     spend_approval.register(application.registry)
     agents = AgentOperations(resolver)
-    agents.register(registry, application)
+    agents.register(registry, application, extension_capabilities=selection.global_capabilities)
     from qorqut.agents.operational_delegation import OperationalDelegation, OperationalDelegationOperations
     delegation = OperationalDelegation()
     application.operational_delegation = delegation
@@ -595,10 +627,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         domains.tasks.record_types = HostRecordTypes(extension_registry)
 
     from qorqut.inbox.service import InboxService
-    # The new-mail notes come from the host's own email engine, so their source is the host's, joined to the selection's.
-    from qorqut.mail_engine.arrivals import source_handler as mail_arrivals_handler
-    inbox = InboxService(application, domains, resolver=resolver,
-                         sources=selection.sources.joined(mail_arrivals_handler())).register()
+    # The new-mail notes come from the email engine, the built-in extension ``mail``, whose inbox source is in the selection's.
+    inbox = InboxService(application, domains, resolver=resolver, sources=selection.sources).register()
     delegation_operations.inbox = inbox
     from qorqut.management import ManagementService
     management = ManagementService(application, inbox=inbox).register()
@@ -690,20 +720,20 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         isolated(uow, "Due extraction reconcile", lambda: reconcile_due(runtime, uow))
         isolated(uow, "Unreachable worker reconcile", lambda: unreachable_workers(uow))
         # The Learning Applier's scheduled workflows: queue a run whose time has come, and let a delta proposal follow an
-        # approval the Signoff observer missed (and a rule its card's edit or rejection). Starting a run is the native Chat backend's pass (``experience/runs.py``).
+        # approval the Signoff observer missed. Starting a run is the native Chat backend's pass (``experience/runs.py``).
         isolated(uow, "Experience runs due", lambda: runtime.experience.runs.due(uow))
         # Workflow runs: queue the run a schedule makes due and give a waiting run in an agent's current conversation to its
         # agent. Database work only; the engine calls are the backend pass's (``workflow_runs/runs.py``).
         isolated(uow, "Workflow runs due", lambda: runtime.workflow_runs.due(uow))
         isolated(uow, "Delta proposal decisions", lambda: settle_proposals(uow))
-        isolated(uow, "Rule check decisions", lambda: settle_checks(uow))
+        isolated(uow, "Retire rule check cards", lambda: retire_checks(uow))
         # The daily Action digest: once a local day is over (00:15 in the installation's time zone), its recorded Actions
         # become one Context input that the Context queue files with one model run; a missed day is caught up here.
         isolated(uow, "Context action digest", lambda: action_digests(uow))
 
     action_digests = paced(60.0, composed.action_digests.run)
     settle_proposals = paced(60.0, lambda uow: runtime.experience.settle(uow))
-    settle_checks = paced(60.0, lambda uow: runtime.experience.settle_checks(uow))
+    retire_checks = once(lambda uow: runtime.experience.retire_checks(uow))
     runtime.inbox_nudges = NudgeBackend.build(runtime, inbox, reconcile=reconcile_inbox)
     from qorqut.agentic.inbox import attach_agentic_inbox
     attach_agentic_inbox(runtime, agentic_layer, inbox)
@@ -840,8 +870,11 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # The paid-lookup door exists before any code part is installed, so a provider's install can offer it.
         from qorqut.extension_lookups import PaidLookups
         runtime.paid_lookups = PaidLookups(extension_registry)
-        from qorqut.extension_registry import NOT_LOADED, install_code
+        from qorqut.extension_registry import NEEDS_FAILED, NOT_LOADED, failed_dependents, install_code
         install_code(runtime, extension_registry, registry)
+        # A tool that was renamed answers to its old name where an old name is stored (a Signoff plan, a queued job, a call
+        # from a session that still lists it). Only a tool that is installed is given one, and none is ever listed.
+        retired_operations.apply_to(registry)
         # Set-ups run through one place, for the owner's card and Ordubashy's tool alike. A loaded contract extension's
         # services are gated by its status and the agents it is in effect for; nothing of it starts before that.
         from qorqut.extension_setup import ExtensionSetups, GatedService
@@ -851,6 +884,15 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # run); otherwise the extension needs attention and Qorqbot starts without it.
         from qorqut.extensions import ServiceDeclaration
         runtime.extension_gates = dict.fromkeys(contract, ())
+
+        def refuse_service(ext_id, finding):
+            extension_registry.refuse_code(ext_id, finding)
+            runtime.extension_gates[ext_id] = ()
+            for dependent, provider in failed_dependents(extension_registry.found, {ext_id}).items():
+                if dependent not in extension_registry._unloaded:
+                    extension_registry.refuse_code(dependent, NEEDS_FAILED.format(provider))
+                    runtime.extension_gates[dependent] = ()
+
         state = runtime.lifetime_state      # the check builds the lifetime early; its shared state is made at start
         arranged = False
         if extension_registry.code:         # with no code part loaded the lifetime is not built here at all
@@ -860,12 +902,14 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
             except Exception:  # noqa: BLE001 - today's extensions fail the start as they always did
                 pass
         for ext_id, item in list(extension_registry.code.items()):
+            if ext_id not in extension_registry.code:
+                continue
             try:
                 declared = tuple(item.extension.services())
                 if not all(isinstance(declaration, ServiceDeclaration) for declaration in declared):
                     raise TypeError("not a service declaration")
             except Exception as fault:  # noqa: BLE001 - only the kind of fault is said
-                extension_registry.refuse_code(ext_id, NOT_LOADED.format(type(fault).__name__))
+                refuse_service(ext_id, NOT_LOADED.format(type(fault).__name__))
                 continue
             if arranged and declared:
                 runtime.extension_gates[ext_id] = tuple(_Declared(declaration) for declaration in declared)
@@ -873,7 +917,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                     runtime.lifetime()
                 except Exception:  # noqa: BLE001 - a name or an anchor that does not fit
                     runtime.extension_gates[ext_id] = ()
-                    extension_registry.refuse_code(ext_id, SERVICES_DO_NOT_FIT)
+                    refuse_service(ext_id, SERVICES_DO_NOT_FIT)
                     continue
             runtime.extension_gates[ext_id] = tuple(
                 GatedService(ext_id, declaration, extension_registry, changes=changes) for declaration in declared)

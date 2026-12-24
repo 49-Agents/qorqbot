@@ -1,0 +1,20 @@
+contract: 1
+id: openrouter
+name: OpenRouter
+summary: Speak your Chat messages instead of typing them. Your own OpenRouter account turns each recording into text, so you sign in with OpenRouter or paste a key, and OpenRouter charges your account directly.
+version: 0.1.0
+delivery: built-in
+platforms: [linux, mac, windows]
+requires:
+  qorqbot: ">=1.7.0"
+code:
+  factory: qorqut_openrouter.extension:create
+setup:
+  kind: key
+  fields:
+    - {id: key, label: OpenRouter key, secret: true}
+  sign_in: true
+  guide: instructions/setup.md
+agents:
+  allowed: [ordubashy]
+  on_after_setup: [ordubashy]

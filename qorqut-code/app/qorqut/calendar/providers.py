@@ -68,6 +68,13 @@ class Provider:
     def __exit__(self, *args):
         self.client.close()
 
+    def guest_changes(self, calendar_id):
+        """None when this connection itself invites the guests of ``calendar_id``; otherwise the refusal text.
+
+        A calendar another provider syncs here cannot be told about its guests from this connection: that provider sends
+        the invitations, invisibly to us, so the change belongs to the connection that owns the calendar."""
+        return None
+
     def request(self, method, url, *, allowed=(), **kwargs):
         try:
             response = self.client.request(method, url, **kwargs)

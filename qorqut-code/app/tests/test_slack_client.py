@@ -9,8 +9,8 @@ import httpx
 
 from qorqut_operations.contracts import DomainError
 
-# The extension is bundled source beside the host (qorqut-code/extensions/slack); it is not installed in the test environment.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack"))
+# The extension is bundled source beside the host (qorqut-code/extensions/slack/code); it is not installed in the test environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 
 from qorqut_slack import client, manifest  # noqa: E402
 
@@ -195,15 +195,15 @@ class Errors(unittest.TestCase):
 
     def test_http_429_is_retryable_with_retry_after(self):
         error = self.failure(reply({"ok": False, "error": "ratelimited"}, 429, {"Retry-After": "12"}))
-        self.assertEqual((error.code, error.retryable, dict(error.details)), ("rate_limited", True, {"retry_after": 12}))
+        self.assertEqual((error.code, error.retryable, dict(error.details)), ("slack_rate_limited", True, {"retry_after": 12}))
 
     def test_ratelimited_word_on_200(self):
         error = self.failure(reply({"ok": False, "error": "ratelimited"}, 200, {"Retry-After": "3"}))
-        self.assertEqual((error.code, error.retryable, dict(error.details)), ("rate_limited", True, {"retry_after": 3}))
+        self.assertEqual((error.code, error.retryable, dict(error.details)), ("slack_rate_limited", True, {"retry_after": 3}))
 
     def test_rate_limit_without_a_usable_header_still_gives_seconds(self):
         error = self.failure(reply({}, 429, {"Retry-After": "soon"}))
-        self.assertEqual(error.code, "rate_limited")
+        self.assertEqual(error.code, "slack_rate_limited")
         self.assertGreaterEqual(error.details["retry_after"], 1)
 
     def test_not_found_words(self):

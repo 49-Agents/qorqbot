@@ -9,6 +9,7 @@ from qorqut_operations.contracts import DomainError, plain
 from qorqut_operations.conversations import SUMMARY
 from qorqut_operations.storage.repositories import decode_row
 from .lookup import LOCATED
+from .prefix import SIGNOFF_ID, complete_signoff_id
 
 
 class Rejection:
@@ -18,7 +19,7 @@ class Rejection:
     def descriptors(self):
         return (OperationDescriptor('signoffs_reject', schema({
             'scope': {'enum': ['project', 'global']},
-            'signoff_id': {'type': 'string', 'format': 'uuid'},
+            'signoff_id': SIGNOFF_ID,
             'proposal_revision': {'type': 'integer', 'minimum': 1},
             'payload_hash': {'type': 'string', 'minLength': 1, 'maxLength': 200},
             'expected_status_revision': {'type': 'integer', 'minimum': 1},
@@ -28,7 +29,8 @@ class Rejection:
             global_capability='read_global_context',
             resolve_namespace=lambda c,a: 'global' if a.get('scope') == 'global' else 'project:' + (c.project_id or ''),
             description=instruction_text('rejection-ordubashy-only-reject-a-pending-action-signoff-with') + ' ' + LOCATED,
-            locate_scope=self.service.lookup, prepare=self.prepare, apply=self.apply),)
+            locate_scope=self.service.lookup, complete_references=complete_signoff_id('signoffs_reject'),
+            prepare=self.prepare, apply=self.apply),)
 
     def context(self, ctx, args, uow):
         if args.get('scope') == 'global':

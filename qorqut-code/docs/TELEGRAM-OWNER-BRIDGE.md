@@ -3,79 +3,117 @@
 One service-owned bridge connects the owner's private Telegram conversations to Qorqut. Agents use native tools, other local
 programs use a restricted socket, and the owner's replies and reactions reach the existing canonical records. This guide is the operating reference.
 
-The bridge is **inert by default**. Source availability, migrations 106 and 107, and role source changes do not enable it.
-Enabling needs a private configuration file, an explicit release, and an owner-approved acceptance test (see
-[Activation checklist](#activation-checklist)).
+Telegram is a built-in extension under the [extension contract](EXTENSION-CONTRACT.md): its folder ships in every download
+and nothing selects it. It is **inert until it is set up**: while it is not ready no token is read, no thread starts and
+nothing is requested. Setting it up is a pairing, on its own card in Settings > Connections (see [Setting it up](#setting-it-up)).
+
+## Setting it up
+
+1. The owner asks Ordubashy. He makes a bot for them with @BotFather in Telegram: one name and one username. He hands the
+   bot's token in with his own `telegram_setup` tool, or the owner pastes it into the card's `Bot token from @BotFather`
+   field. The token is held in memory, checked with `getMe` (its numeric prefix is the bot's id, it must be a bot, and it
+   must have a username) and written to `bot.token`. It is never echoed, logged, returned or put into a note.
+2. The card shows the link `https://t.me/<bot>?start=<code>`: one random code, good for fifteen minutes, and the card
+   reads the status again every five seconds while the pairing is open.
+3. The owner opens the link on the device that has Telegram and presses Start. The set-up's own long poll sees
+   `/start <code>` in a private chat from that person and writes the private configuration: the owner's user id, that chat
+   under all three names, the bot, the installation, the owner principal, the dashboard origin and the activation time. The
+   status turns `ready` and the card says Linked.
+4. Ordubashy's tool answers with that state and the link while the pairing is open, so he can pass the link to the owner;
+   the link reaches nothing else. `status` asks where the set-up stands and `cancel` stops a pairing that has not finished.
+5. A code that runs out takes the status back to not set up, with the sentence that says so; the token stays, and starting
+   again pairs the same bot. A configuration that cannot be read puts the set-up status at needing attention with a plain
+   sentence and repairs nothing; `start` moves the unusable file into `damaged-<time>/` of the private folder first, so the
+   card goes back to not set up.
+6. **Disconnect**, on the card once it is linked, stops the bridge and the pairing and moves `config.json` and `bot.token`
+   into `disconnected-<time>/` of the private folder. Nothing is deleted, and a later set-up starts from nothing.
+
+Telegram is on for Ordubashy from the start (`agents.on_after_setup`); the bridge itself runs only while Telegram is ready
+and in effect for an agent.
 
 ## Layout and routes
 
-The intended layout is **one private forum supergroup with three topics**, containing only the owner and the bot. Topics share
-the group's membership; they are not independently private rooms. The three destinations are fixed. A destination is the exact
-pair `(chat_id, message_thread_id)` plus its logical name (and, for Ordubashy, its agent binding): everything the bridge
-saves, sends, edits, deletes or routes names that pair, never the chat alone. **General (topic 1) is outside every bridge
-route**: anything said there is ignored and keeps no text. Hide it during setup if that helps.
+A new installation gets **one private chat**: Ordubashy's own chat with the bot. It carries all three names — Ordubashy,
+Signoffs and urgent notices — and there is no group and no topic. One chat is enough because a Signoff post is matched by
+the message id the bridge recorded, so a reaction or a reply on it still decides or comments. Nothing is sent to anyone
+else.
 
-The earlier layout of separate chats still loads (a binding with no `message_thread_id` is a whole-chat destination, exactly
-as before), and so does a mixture of unrelated chats and topics as long as no chat is used both ways. Converting is an
-operator edit of the private file (see [Forum topics](#forum-topics)).
+The two earlier layouts still load: **one private forum supergroup with three topics**, and **three separate chats**. Topics
+share the group's membership; they are not independently private rooms. A destination is the exact pair
+`(chat_id, message_thread_id)` plus its logical name (and, for Ordubashy, its agent binding): everything the bridge saves,
+sends, edits, deletes or routes names that pair, never the chat alone. **General (topic 1) is outside every bridge route**:
+anything said there is ignored and keeps no text. Hide it during a forum set-up if that helps.
+
+A mixture of unrelated chats and topics loads too, as long as no chat is used both ways. Converting between the layouts is
+an operator edit of the private file (see [Forum topics](#forum-topics)).
 
 **Ordubashy is the only agent with a Telegram channel**; workers never have one. A configuration that names any other
 agent chat is refused, and an owner message in a topic with no bridge route is ignored with no text kept and no other agent
 receiving it.
 
-| Topic | Direction | What travels |
+| Destination | Direction | What travels |
 | --- | --- | --- |
 | Ordubashy | two-way | Owner text to the Global Ordubashy agent; its `telegram_send` replies, updates and blocking requests |
 | Signoffs | two-way | One actionable post per pending Signoff; 👍/👎 reactions and replies; separate non-actionable status notices |
 | Urgent Notifications | out | Actionable events from trusted programs (`telegram_notify`, gateway) |
 
-Notices and queued-input feedback stay in the topic they belong to. The bridge runs one long-poller (`getUpdates`, `message` and `message_reaction` only) and one control thread. It never
-installs or removes a webhook, never creates chats, and never ends an agent session. In managed mode, an owner message to an agent whose session is asleep opens it through the shared input path; in Terminals mode an agent that is not running in its terminal receives nothing until it is started.
+Notices and queued-input feedback stay in the chat they belong to. The bridge runs one long-poller (`getUpdates`, `message`
+and `message_reaction` only) and one control thread. It never installs or removes a webhook, never creates chats, and never
+ends an agent session. In managed mode, an owner message to an agent whose session is asleep opens it through the shared
+input path; in Terminals mode an agent that is not running in its terminal receives nothing until it is started.
 
-## Private configuration
+## The private folder
 
-`QORQUT_TELEGRAM_CONFIG_FILE` names a private JSON file (mode 0600, in a 0700 directory, not a symlink). The bot token lives
-in a separate 0600 file named by `bot_token_file`. Neither file is ever returned by an operation, status, or log. Print the
-redacted schema with:
+Everything private is in the installation's folder `private/extensions/telegram/`: `config.json` (the binding) and
+`bot.token` (0700 folder, 0600 files, never a symlink), written by the set-up and read back by it. Neither file is ever
+returned by an operation, a status or a log. The bridge's own working files stay where an installation always had them,
+`<instance>/extensions/telegram/`: the secret spool, the outbound media and the poller lock.
+
+Print the redacted shape of `config.json` with:
 
     python -m qorqut_telegram example
+
+A candidate file, and the token it names, can be checked without starting anything:
+
+    python -m qorqut_telegram validate --config /path/to/config.json
 
 | Field | Meaning |
 | --- | --- |
 | `version` | Always `1` |
-| `enabled` | `false` by default. `true` starts the poller and workers |
-| `bot_token_file` | Absolute path of the token file |
+| `enabled` | `true` once the pairing is done; `false` starts no bridge |
+| `bot_token_file` | Absolute path of the token file, `bot.token` beside it |
 | `owner_telegram_user_id` | Exact integer user ID of the only accepted owner |
 | `expected_bot_id` | Exact integer bot ID; `getMe` must match |
 | `expected_installation_id` | Canonical lowercase UUID of this installation. Required when `enabled` is true; never detected |
 | `expected_owner_principal_id` | Canonical lowercase UUID of the Qorqut installation owner (a human principal). Required when `enabled` is true; never detected |
 | `dashboard_origin` | Origin used for dashboard links in posts |
-| `chats` | Keys `ordubashy`, `signoffs`, `urgent` (exactly these; any other key is refused), each `{chat_id, type}` (`private`, `group`, `supergroup`, or `channel` for `urgent` only). `ordubashy` also carries the Global Ordubashy agent's `agent_id`; no other chat may. In the forum layout every binding is `{chat_id, type: "supergroup", message_thread_id}` with the one group's ID and its own topic ID |
+| `chats` | Keys `ordubashy`, `signoffs`, `urgent` (exactly these; any other key is refused), each `{chat_id, type}` (`private`, `group`, `supergroup`, or `channel` for `urgent` only). `ordubashy` also carries the Global Ordubashy agent's `agent_id`; no other chat may. A new installation writes the owner's own private chat for all three; a forum layout writes `{chat_id, type: "supergroup", message_thread_id}` with the one group's ID and its own topic ID; an older one its three separate chats |
 | `chats.*.message_thread_id` | Optional, for a forum topic only: the exact integer topic ID (greater than 1; General's ID, 1, is refused) and only with `type: "supergroup"`. A boolean, string, zero, negative, 1 or an explicit `null` is rejected. Absent means a whole-chat destination |
 | `activation_at` | RFC 3339 instant with a UTC offset. Earlier messages, reactions, and notifications are ignored |
-| `program_gateway` | Optional `{enabled, socket_path, producers[{producer_id, secret_sha256, peer_uid?, enabled?}]}`; a producer with `"enabled": false` is refused at the socket and its queued sends are cancelled |
+| `program_gateway` | Optional `{enabled, socket_path, producers[{producer_id, secret_sha256, peer_uid?, enabled?}]}`; a producer with `"enabled": false` is refused at the socket and its queued sends are cancelled. A new installation writes it off with no socket and no producer |
 
 Validation rejects duplicate keys, non-integer IDs, duplicate chats, duplicate `(chat_id, message_thread_id)` pairs or agent
-bindings, a whole-chat binding that shares its chat with any other binding, a topic on anything but a supergroup, and secret
-files that are group or world readable. At enabled startup the bridge verifies `getMe`, each **distinct** chat's type and
-privacy (no public username), the owner's membership, and the bot's administrator rights (post messages in a channel, delete
-messages in a group). A group that carries topics is verified once for all of them, and must also report `is_forum: true`.
-It also checks the registered installation owner and that the bound agent is an active Global agent holding the exact
-Ordubashy role. A changed owner, bot, agent or topic binding fails closed and never retargets queued
-work. Each receipt stores the configuration generation and its exact destination.
-
-    python -m qorqut_telegram validate --config /path/to/config.json
+bindings, a whole-chat binding that shares its chat with any other binding (except the owner's own private chat carrying all
+three names), a topic on anything but a supergroup, and secret files that are group or world readable. At enabled startup
+the bridge verifies `getMe`, each **distinct** chat's type and privacy (no public username), the owner's membership, and the
+bot's administrator rights (post messages in a channel, delete messages in a group). A group that carries topics is
+verified once for all of them, and must also report `is_forum: true`. It also checks the registered installation owner and
+that the bound agent is an active Global agent holding the exact Ordubashy role. A changed owner, bot, agent or topic
+binding fails closed and never retargets queued work. Each receipt stores the configuration generation and its exact
+destination.
 
 `validate` reads the token file only to check its shape and never echoes it. No command writes the live configuration.
 
 ### Forum topics
 
-**Setup (by hand, outside the bridge).** Create one private supergroup with only the owner and the bot, enable topics, create
-the three topics, make the bot an administrator with the right to delete messages, and capture the group's ID and each topic's
-numeric ID in the private file. Runtime needs no right to manage topics. Bot administrator status also delivers ordinary
-owner messages and `message_reaction` updates without any change to the bot's privacy mode. The bridge creates, renames,
-closes and deletes no topics (there is no tool for it, and `deleteForumTopic` is never used), and renaming a topic in Telegram
-changes nothing: the numeric ID is the binding.
+**Setup (by hand, outside the bridge).** This is the older layout, and it is still supported; a new
+installation needs none of it, because its pairing writes the owner's one private chat. Create one private supergroup with
+only the owner and the bot, enable topics, create the three topics, make the bot an administrator with the right to delete
+messages, and write the group's ID and each topic's numeric ID into the private file in place of the owner's chat (an
+operator edit, with the service stopped). Runtime needs no right to manage topics. Bot administrator status also delivers
+ordinary owner messages and `message_reaction` updates without any change to the bot's privacy mode. The bridge creates,
+renames, closes and deletes no topics (there is no tool for it, and `deleteForumTopic` is never used), and renaming a topic
+in Telegram changes nothing: the numeric ID is the binding.
 
 **What startup can and cannot prove.** The Bot API has no `getForumTopic` or topic listing, so startup **cannot prove that an
 individual topic ID exists**, is open, or is the topic you meant; it proves the group is a private forum with the right
@@ -117,7 +155,7 @@ configuration with no topics, so upgrading the code alone resets no generation. 
 - a cleanup for a message at a destination that is no longer configured **is not deleted** (nothing is sent to the old
   destination or to the new one). It is a failed cleanup (`unknown_chat`) whose `cleanup_failures` entry carries the saved
   logical chat, its saved `message_thread_id`, `still_configured: false` and a link to the original message;
-- old messages keep their own destination. Nothing is backfilled, copied or moved to a topic: the six old chats remain as
+- old messages keep their own destination. Nothing is backfilled, copied or moved to a topic: the old chats remain as
   historical conversations and their history is not imported.
 
 An owner repin with every topic unchanged behaves as described in the next section.
@@ -149,8 +187,9 @@ authoritative identifiers without touching the token: the owner principal is `da
 dashboard origin (`data.is_installation_owner` is `true` for the installation owner), and the installation ID is the
 `installation_id` of the `installation` record, which the operator can read on the dashboard host with a read-only
 `sqlite3 -readonly <state database> "SELECT installation_id, owner_principal_id FROM installation"`. Neither is a credential.
-Then edit `expected_owner_principal_id` (and `owner_telegram_user_id`, chats or agents if they also changed) in the private
-file. Once the file validates against the authoritative owner the bridge starts a **new generation**:
+Then edit `expected_owner_principal_id` (and `owner_telegram_user_id`, chats or agents if they also changed) in
+`private/extensions/telegram/config.json`. Once the file validates against the authoritative owner the bridge starts a
+**new generation**:
 
 - its **binding-effective time** is the next whole UTC second after the reconfiguration. A Telegram update whose `sent_at` is
   earlier can never gain the new generation's authority, even when it is fetched only afterwards (Telegram dates have second
@@ -196,7 +235,7 @@ file-path, or parse-mode arguments.
 - The owner sees a blocking request as the agent's text followed by `Why it is needed`, `Expires` and one line saying how to
   answer (reply to the message; for `secret`, that Telegram chats are not end-to-end encrypted; for `screen_action`, do it
   on screen and reply "done"). The request with those lines must fit one message.
-- `telegram_history` returns at most the last ten messages of the caller's own topic since activation, filtered to that
+- `telegram_history` returns at most the last ten messages of the caller's own destination since activation, filtered to that
   destination's exact binding (chat name, provider chat, topic and the caller's own agent identity). A message an earlier
   binding of the same logical chat recorded for another agent or at another topic, and a message saved before topics existed,
   stays in the record but is never shown to this one.
@@ -219,8 +258,8 @@ an edit that a newer update of its event already replaced is closed instead of s
 
 Trusted registered workers and the owner may call `telegram_notify` (see below). Only the exact configured Ordubashy
 agent may use the conversation tools; every other agent is refused ("no Telegram chat"), and delegated identities never
-borrow its chat.
-An explicit deny override or a revoked grant is rechecked before every send.
+borrow its chat. `telegram_setup` is the configured Ordubashy's own too, in every status, so that he can set Telegram up
+(see [Setting it up](#setting-it-up)). An explicit deny override or a revoked grant is rechecked before every send.
 
 Offline equivalents:
 
@@ -250,19 +289,25 @@ retryable `busy` backpressure instead of a silent drop. Never use it to duplicat
 The bridge's own Telegram outage is not an urgent event. It is visible in `telegram_status` (`state`, `health`, `outage`,
 `last_error`, backlog counts) and in the service log, so a failed channel never notifies itself through that channel.
 
-### Producer enrollment
+### The local program gateway
+
+The gateway is unchanged and it is **off on a new installation**: the pairing writes `program_gateway` with `enabled: false`,
+no socket path and no producer. It is kept for an installation that had it, which is why such a one still has a socket at
+`~/.local/state/qorqut/telegram/notify.sock`: the carry-over keeps that path byte for byte so the programs outside Qorqbot
+keep posting to it (see [Moving an older installation](#moving-an-older-installation)). It serves only while Telegram is
+ready and switched on for an agent, like the rest of the bridge.
 
 A local program calls a Unix-domain socket owned by the service (0600 in a 0700 directory, newline-delimited JSON, at most
 64 KiB). Requests are authenticated by Linux peer UID (optional `peer_uid`) plus a per-producer secret; the secret maps to
 the stable producer ID, and callers cannot choose a producer or target.
 
-    python -m qorqut_telegram enroll --producer-id backup-monitor --secret-file /home/USER/.config/qorqut/telegram/backup-monitor.secret
+    python -m qorqut_telegram enroll --producer-id backup-monitor --secret-file ~/.config/qorqut/telegram/backup-monitor.secret
 
 `enroll` writes a new random secret to its own 0600 file, never overwriting one, and prints the object to add to
 `program_gateway.producers` (it holds only the SHA-256). Then send events without putting the secret in argv:
 
-    python -m qorqut_telegram notify --socket /home/USER/.local/state/qorqut/telegram/gateway/notify.sock \
-        --secret-file /home/USER/.config/qorqut/telegram/backup-monitor.secret --payload-file - <<'JSON'
+    python -m qorqut_telegram notify --socket /path/to/notify.sock \
+        --secret-file ~/.config/qorqut/telegram/backup-monitor.secret --payload-file - <<'JSON'
     {"event_key": "backup-failed", "title": "Nightly backup failed", "reason": "No restorable copy since Monday",
      "text": "The 03:00 backup exited non-zero. Run the recovery guide."}
     JSON
@@ -304,27 +349,30 @@ media are not downloaded, and the owner gets one reply asking for text or the da
 
 ### Sensitive input
 
-A pending `input_mode=secret` request marks every owner text in that topic as sensitive until its first response, expiry,
-or cancellation (one outstanding secret request per topic; another topic's text is never sensitive because of it, and a reply
-from another topic to a secret prompt is refused unread). Whether a text is sensitive is judged by when the owner *sent* it
-(its Telegram date) against the request's lifetime, which keeps its closing time, never by when the bridge read it. A text
-sent while a secret request was open, or in reply to a secret prompt at any time, stays sensitive forever, however late polling
-is and whatever later happens to the request; if its delivery window has passed its body is discarded and only a refusal is
-recorded. The first text that can still be delivered answers the request, and that holds inside one fetched batch too: a later
-text of the same batch is ordinary, while one sent in the same second stays inside, as after a commit. A Telegram date has
-only second precision, so the request's start is compared as the second it falls in: a text dated in the second the request
-was queued is treated as sensitive even if it was sent a moment before it (classification only; delivery still needs a pending,
-unexpired request, and owner and binding checks are unchanged). Updates that are not routed (not the owner, not an agent topic or Signoffs, General or an unbound or malformed topic, before
-activation or before the current binding took effect, unsupported) are stored without their text. A request whose prompt could not be sent (it failed or was
-cancelled before reaching Telegram) is cancelled, so it stops governing the chat and its key can be asked again. Secret bodies live only in short-lived 0600 spool files under the
-state directory (`.../qorqut/telegram/spool`, outside the database, history, backups, and exports), with a TTL of at most
-10 minutes. They are deleted after confirmed submission or expiry, and a crash never resurrects an expired one. Expiry and orphan
-cleanup are local: a sweep runs before any Telegram verification at startup and then about every minute for as long as the
-process lives, whether or not Telegram is reachable or the integration is disabled or in a binding mismatch. A process that
-started disabled or with an unreadable configuration runs no control loop, so a small watch thread keeps sweeping for as long as
-a still-valid file exists and then ends; an installation without one has no such thread. A still-valid
-file that a queued input or an unrouted stored update owns is kept until it is routed. The canonical redacted inbox text says
-the value is queued, not that it was delivered. Everything else stores a redaction marker. The known request and reply posts are deleted after submission or expiry, within the API's limits.
+A pending `input_mode=secret` request marks every owner text in that destination as sensitive until its first response,
+expiry, or cancellation (one outstanding secret request per destination; another chat's or topic's text is never sensitive
+because of it, and a reply from another destination to a secret prompt is refused unread). Whether a text is sensitive is
+judged by when the owner *sent* it (its Telegram date) against the request's lifetime, which keeps its closing time, never by
+when the bridge read it. A text sent while a secret request was open, or in reply to a secret prompt at any time, stays
+sensitive forever, however late polling is and whatever later happens to the request; if its delivery window has passed its
+body is discarded and only a refusal is recorded. The first text that can still be delivered answers the request, and that
+holds inside one fetched batch too: a later text of the same batch is ordinary, while one sent in the same second stays
+inside, as after a commit. A Telegram date has only second precision, so the request's start is compared as the second it
+falls in: a text dated in the second the request was queued is treated as sensitive even if it was sent a moment before it
+(classification only; delivery still needs a pending, unexpired request, and owner and binding checks are unchanged).
+Updates that are not routed (not the owner, not an agent destination or Signoffs, General or an unbound or malformed topic,
+before activation or before the current binding took effect, unsupported) are stored without their text. A request whose
+prompt could not be sent (it failed or was cancelled before reaching Telegram) is cancelled, so it stops governing the chat
+and its key can be asked again. Secret bodies live only in short-lived 0600 spool files under the bridge's state folder
+(`<instance>/extensions/telegram/spool`, outside the database, history, backups, and exports), with a TTL of at most 10
+minutes. They are deleted after confirmed submission or expiry, and a crash never resurrects an expired one. Expiry and
+orphan cleanup are local: a sweep runs before any Telegram verification at startup and then about every minute for as long
+as the process lives, whether or not Telegram is reachable or the integration is disabled or in a binding mismatch. A
+process that started disabled or with an unreadable configuration runs no control loop, so a small watch thread keeps
+sweeping for as long as a still-valid file exists and then ends; an installation without one has no such thread. A
+still-valid file that a queued input or an unrouted stored update owns is kept until it is routed. The canonical redacted
+inbox text says the value is queued, not that it was delivered. Everything else stores a redaction marker. The known request
+and reply posts are deleted after submission or expiry, within the API's limits.
 
 Exact limits: this is limited retention, not secure erasure. Bot chats are not end-to-end encrypted. A code submitted
 directly to a model client can remain in that client's transcript, which this bridge does not erase or change. Ordinary
@@ -342,7 +390,9 @@ Signoffs view of the owning workspace and is worded that way ("Open the Signoffs
 
 The bridge notices Signoff changes by **polling**: each control cycle (about a second when idle) it compares the committed
 Signoff change sequence and the notification and attention markers, and a 15-minute reconciliation repairs anything missed. It
-does not hook into Signoff transactions, so a change appears in Telegram on the next cycle rather than instantly.
+does not hook into Signoff transactions, so a change appears in Telegram on the next cycle rather than instantly. The bridge
+runs only while Telegram is ready, so an installation that is not set up gets no Signoff post and no notice, exactly as one
+that never had Telegram.
 
 - 👍 approves and 👎 rejects a prepared action (👎 carries the factual note "Owner reacted 👎 in Telegram"). For an input request
   they map only for an optional-notes binary form whose two choice IDs are exactly `yes`/`no`; otherwise the bot explains
@@ -353,8 +403,8 @@ does not hook into Signoff transactions, so a change appears in Telegram on the 
 - A reply is always a canonical comment (or a `respond` only when free text alone satisfies the input form, which means the
   form requires no choice), then a durable handoff to the proposer through the existing inbox event and the guarded input
   path. A reply to a question that requires a choice is saved as a comment and leaves it open. Both thumbs (or an extra
-  reaction) get one explanation. A reply must be inside the Signoffs topic and to a post in it; a reply pointing at another
-  topic's message is refused unread and cannot decide or reach any agent. A reply to a post that is no longer current is saved as a comment and says so, with the link
+  reaction) get one explanation. A reply must be inside the Signoffs destination and to a post in it; a reply pointing at another
+  chat's or topic's message is refused unread and cannot decide or reach any agent. A reply to a post that is no longer current is saved as a comment and says so, with the link
   that opens the Signoffs view. An inactive proposer gets an explicit notice, never a silent reassignment to Ordubashy.
 - The direct input of a reply is queued exactly like an ordinary owner message and **never expires**: an agent that is
   offline receives it, once, whenever its session is next available, however long that is. It becomes `failed` only on an
@@ -408,18 +458,19 @@ number is shown only where it resolves a receipt); an unavailable target is name
   and Signoff posts reconcile from canonical state. An unchanged restart keeps the generation and effective time.
 - **Writer quiescence.** The bridge is included in maintenance and recovery quiescence and stops within a bounded time (35 s).
 
-State (poll lock, spool, gateway socket) lives under `QORQUT_TELEGRAM_STATE_DIR`, else
-`$XDG_STATE_HOME/qorqut/telegram` (default `~/.local/state/qorqut/telegram`).
+State (the poll lock, the spool and the outbound media) lives in the installation's own folder
+`<instance>/extensions/telegram/`; the gateway's socket keeps the path its configuration names, which for an installation
+that had the gateway is the one it always used.
 
 ## Credential rotation
 
-1. Create the new token in BotFather and write it to a new 0600 file. Do not paste it into a command line.
-2. Run `python -m qorqut_telegram validate --config <candidate config with the new bot_token_file>`.
-3. Set `enabled` to `false` in the live file and restart the service, so the poller stops and releases its lock. A
-   changed `expected_bot_id` needs the same treatment and fails closed for queued work, so drain or cancel first.
-4. Switch `bot_token_file` (and, only if the bot changed, `expected_bot_id`), set `enabled` back to `true`, and restart. The
-   cursor and receipts are retained.
-5. Revoke the old token. To rotate a producer secret, `enroll` a new file, replace its `secret_sha256`, and remove the old
+1. Create the new token in @BotFather and write it to a private file. Do not paste it into a command line.
+2. With the service stopped, write it to `bot.token` in the private folder (0600) and, only if the bot itself changed,
+   `expected_bot_id` in `config.json`. Running `python -m qorqut_telegram validate --config
+   <instance>/private/extensions/telegram/config.json` first checks the file and the token, and writes nothing.
+3. Start again. A changed `expected_bot_id` fails closed for queued work, so drain or cancel it first; the cursor and
+   receipts are retained.
+4. Revoke the old token. To rotate a producer secret, `enroll` a new file, replace its `secret_sha256`, and remove the old
    file.
 
 ## Retention and deletion limits
@@ -431,39 +482,67 @@ State (poll lock, spool, gateway socket) lives under `QORQUT_TELEGRAM_STATE_DIR`
 - Conversation history, receipts, and cleanup records stay in the authoritative database with the rest of the operational
   records. Secret bodies never do.
 
-## Deployment, migration, and rollback
+## Moving an older installation
 
-Migration 106 adds eight tables (`telegram_state`, `telegram_updates`, `telegram_messages`, `telegram_outbox`,
-`telegram_signoff_posts`, `telegram_owner_inputs`, `telegram_cleanup_jobs`, `telegram_events`) and no behavior change while
-`enabled` is false. `telegram_state` holds the installation and owner pins, the generation, its effective time, the
-activation cutoff and the poll cursor; each owner input freezes its owner, generation, binding and target fingerprints.
+An installation made before Telegram came under the contract names the old factory, `qorqut_telegram.extension:create`, in
+`config/extensions.json`, and keeps its set-up in a private configuration file outside the extension's folder. Nothing
+selects Telegram any more: its folder is found at every start.
 
-Migration 107 is additive and leaves migration 106 byte for byte as it was. It adds a nullable `message_thread_id` to
-`telegram_messages` and `telegram_outbox` (an integer greater than 1, immutable once saved, like the chat it belongs to) and an
-index on each destination. Every existing row stays null, meaning a whole-chat destination: nothing is backfilled to a topic, so
-a legacy message or receipt keeps the destination it really had, and provider IDs, the cursor, the generation and the
-stored history are not touched. Provider `(chat_id, message_id)` uniqueness stays group-wide. A database at 106 upgrades with
-the release; a configuration that names no topics keeps its binding fingerprint, so the upgrade alone is not a rebind.
-Deployment order is core (migrations and release) first, then the role source, then configuration.
+**The carry-over, at the start.** The packaged launcher and the service's own start run
+`python -m qorqut.bootstrap.telegram_carry_over` while that old selection entry is still there. It reads the configuration
+file the old extension read: the one `--config` names, else `config/telegram.json` (the only file the last versions of the old
+factory read, whatever the environment named), else the one `QORQUT_TELEGRAM_CONFIG_FILE` names. It guesses no other copy:
+other copies may exist and differ, and are never read. It copies that file into `private/extensions/telegram/config.json`
+with only its `bot_token_file` rewritten, and copies the token file it names into `bot.token` with the same bytes, both as
+private files, read back afterwards. It then checks that the new binding fingerprint equals the old one: the same bot,
+installation, owners, chats and agents. The old selection entry leaves the selection last, and only it; every other
+entry stays. Nothing else is touched: the old token file, the old configuration copies and the environment line stay where
+they are and become inert, and the gateway's `socket_path` is kept byte for byte, so a program outside Qorqbot keeps posting
+to the same socket.
 
-Rollback is to set `enabled: false` (or unset `QORQUT_TELEGRAM_CONFIG_FILE`) and restart. This preserves the poll cursor,
-receipts, and history. There is no automatic database restore and no destructive down-migration. If
-the bridge is re-enabled later, it resumes from the saved cursor; `activation_at` does not move, so old messages are still
-not replayed.
+The bridge's state folder (`<instance>/extensions/telegram/`) is not moved. While the old poller still holds its lock
+nothing is written at all and the next start tries again, and a configuration already in the private folder wins and is left
+alone. In every other case the old entry is taken out, also when no old configuration is named or it cannot be read or saved,
+because the service cannot start while it is there: a fixed line says that nothing was carried, the old files stay as they
+are, and Telegram can be set up again as new once its tables are converted (below). The carry-over prints only fixed lines and always exits 0. The first start after it reads the carried
+files, so the extension is ready with nothing re-entered.
 
-## Activation checklist
+**The tables, offline.** A store made while Telegram was a host extension keeps the nine `telegram_` tables in the form they
+last shipped: with foreign keys to `principals` and `signoffs`, and a trigger that counts a JSON envelope with `json_each`.
+The contract refuses both (rule 11), so the extension declares them again without either (`qorqut_telegram.tables`), and
+an old store moves over once, **with the service stopped** and a private backup taken first:
 
-For a **future, separately approved** release only. None of these steps is performed by the source change.
+    python -m qorqut.migration.telegram_tables inspect --instance-root INSTANCE
+    python -m qorqut.migration.telegram_tables apply --instance-root INSTANCE
 
-1. Release core through the release worker (migrations 106 and 107), following the common release lifecycle.
-2. Publish, adopt, and prepare the updated Ordubashy role (it selects the `telegram-owner-communication` skill). This is
-   explicit and separate.
-3. Create the private forum group and its three topics by hand (see [Forum topics](#forum-topics)), then write the private
-   configuration and token files with the group and topic IDs and the two pins (`expected_installation_id`,
-   `expected_owner_principal_id`, discovered as described above), then run `validate`.
-4. Set `enabled: true` with the intended `activation_at`, and restart under the approved release.
-5. Confirm `telegram_status` shows `running` and no unavailable targets.
-6. With the owner, run an end-to-end acceptance test. That covers one agent conversation both ways in Ordubashy's topic,
-   one Signoff post with a reaction and with a reply, and one urgent event and its recovery,
-   each confirmed to appear in its own topic (startup cannot prove a topic ID exists). Check that a reaction, and a reply
-   across topics, decide nothing. Do not run real decisions without the owner.
+A downloaded Qorqbot also needs `--component app=<its app folder>` in both commands, because Telegram's code is found beside
+that folder. Telegram cannot be set up on such a store before this is done, also when it was only selected and never set up.
+
+`inspect` is read-only. It says whether the store is the predecessor of this adoption, already the target, or neither (and
+what differs), and prints the row count of each of the nine tables. `apply` needs exclusive ownership of the instance,
+rechecks the exact predecessor and keeps a verified private copy of the store beside it in `<instance>/extension-backups/`
+as its way back. Then, in one transaction, it rebuilds the nine tables in the new shape and copies every row with its
+rowid: the row count and a digest of every row (all columns, in rowid order) must be exactly what they were, and
+`PRAGMA foreign_key_check` must find nothing. Any failure rolls back every statement and leaves the store as it was; a store
+already at the target is a validated no-op and makes no copy. There is no backward transform: the copy is the way back. A
+fresh installation needs none of this, because it gets the nine tables at its first start, dormant.
+
+Order: carry-over, then the tables' `inspect` and `apply`, then the start.
+
+**Rollback.** A `config.json` with `enabled: false` starts no bridge and keeps the cursor, receipts and history; set back to
+`true`, the bridge resumes from the saved cursor and `activation_at` does not move, so no old message is replayed. The
+private files a Disconnect or a damaged set-up puts aside are never deleted: they stay in their `disconnected-<time>/` or
+`damaged-<time>/` folder, and a later set-up starts from nothing. Restoring an older store is the backup copy and nothing
+else: there is no automatic restore and no destructive down-migration.
+
+## Checking it works
+
+1. The carry-over printed nothing, and `config/extensions.json` no longer names the old factory.
+2. `inspect` found the predecessor, and `apply` reported the same row counts and digests and no foreign-key problem.
+3. The start shows Telegram linked and `telegram_status` `running` with no unavailable targets, and nothing was re-entered.
+4. With the owner, run an end-to-end check. That covers one agent conversation both ways in Ordubashy's chat, one Signoff
+   post with a reaction and with a reply, and one urgent event and its recovery. An installation with a forum group checks
+   each in its own topic (startup cannot prove a topic ID exists) and that a reaction, and a reply across topics, decide
+   nothing. Do not run real decisions without the owner.
+5. A new installation needs only the pairing: the token, the link and Start (see [Setting it up](#setting-it-up)), and the
+   card says Linked afterwards.

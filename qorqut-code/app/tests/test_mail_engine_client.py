@@ -15,6 +15,7 @@ from qorqut.mail_engine.client import ENDPOINT_FILE, Engine, account_id_for, eng
 TOKEN = "t" * 40
 SECRET = "SECRET-CLIENT-SECRET-VALUE"
 REFRESH = "SECRET-REFRESH-KEY-VALUE"
+FASTMAIL_TOKEN = "SECRET-FASTMAIL-API-TOKEN-VALUE"
 ADDRESS = "me@example.com"
 
 
@@ -236,6 +237,40 @@ class Calls(EngineCase):
         self.refused(lambda: self.engine.put_account({**base, "kind": "fastmail"}), "validation_error")
         self.refused(lambda: self.engine.put_account("not a dict"), "validation_error")
         self.assertEqual(self.seen, [])
+
+    def test_put_account_sends_a_fastmail_record_to_the_given_id(self):
+        self.answer = lambda request: httpx.Response(200, json={"account_id": "fm-1", "kind": "fastmail", "state": "ready"})
+        result = self.engine.put_account({"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN,
+                                          "address": ADDRESS, "client_secret": SECRET, "ignored": 1})
+        [request] = self.seen
+        self.assertEqual((request.method, request.url.path), ("PUT", "/accounts/fm-1"))
+        self.assertEqual(json.loads(request.content), {"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN})
+        self.assertEqual(result["kind"], "fastmail")
+
+    def test_a_fastmail_record_may_name_the_jmap_account(self):
+        self.engine.put_account({"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN, "jmap_account_id": "u123"})
+        self.assertEqual(json.loads(self.seen[0].content),
+                         {"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN, "jmap_account_id": "u123"})
+        self.engine.put_account({"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN, "jmap_account_id": None})
+        self.assertNotIn("jmap_account_id", json.loads(self.seen[1].content))
+
+    def test_a_fastmail_record_needs_its_own_id_and_token_and_never_gets_an_id_from_an_address(self):
+        base = {"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN}
+        for name in ("account_id", "api_token"):
+            record = {key: value for key, value in base.items() if key != name}
+            error = self.refused(lambda: self.engine.put_account({**record, "address": ADDRESS}), "validation_error")
+            self.assertNotIn(FASTMAIL_TOKEN, error.message + repr(error.__dict__))
+        for bad in ({"api_token": "  "}, {"api_token": 7}, {"account_id": "a/b"}, {"account_id": "x" * 65},
+                    {"account_id": ""}, {"account_id": 5}, {"jmap_account_id": 5}, {"jmap_account_id": ""}):
+            error = self.refused(lambda: self.engine.put_account({**base, **bad}), "validation_error")
+            self.assertNotIn(FASTMAIL_TOKEN, error.message + repr(error.__dict__))
+        self.assertEqual(self.seen, [])
+
+    def test_a_fastmail_token_is_never_in_an_error_the_engine_made(self):
+        self.answer = lambda request: httpx.Response(400, json={"error": "invalid_account", "echo": json.loads(request.content)})
+        error = self.refused(lambda: self.engine.put_account(
+            {"kind": "fastmail", "account_id": "fm-1", "api_token": FASTMAIL_TOKEN}), "invalid_account")
+        self.assertNotIn(FASTMAIL_TOKEN, repr(error.__dict__) + error.message)
 
     def test_a_credential_is_never_in_an_error_the_engine_made(self):
         self.answer = lambda request: httpx.Response(400, json={"error": "invalid_request", "echo": json.loads(request.content)})

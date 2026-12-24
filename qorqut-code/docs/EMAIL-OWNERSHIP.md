@@ -21,21 +21,20 @@ the retired per-Project mailbox model (still readable in Git history).
   cannot execute, retry or cancel.
 - **Calendar keeps its API.** The `calendar_*` operations, the native screen, the permissions and validation, the provider-neutral
   `save_connection` and the common provider helpers remain in core; no provider adapter does. The host asks a `CalendarProvider`
-  registered by an extension for each connection type (`google` from the `qorqut-google` package, whose own-client OAuth
-  helper is `python -m qorqut_google.calendar_connect`; `fastmail` from `qorqut-fastmail`), and reports `provider_unavailable`
-  for one when its extension is not selected.
+  registered by an extension for each connection type (`google` from the built-in Google extension, whose own-client OAuth
+  helper is `./qorqbot calendar-connect`; `fastmail` from the built-in Fastmail extension), and reports `provider_unavailable`
+  for one when its extension is not selected, or, for a built-in extension under the contract, not ready.
 
 ## Where mail went
 
-The optional `qorqut-fastmail` package (`qorqut_fastmail.extension:create`, selected through the existing
-`qorqut.extensions` mechanism) provides the `fastmail_*` account operations, the Fastmail CalDAV adapter and a narrow route
-client for Paper. Its contract is in that repository's `docs/OPERATIONS.md`; configuration is `engine_url`, `admin_token_file`
-and an optional `account_id`, with no project mailbox, folder or alias ownership. The separate email engine's account API
-(`services/email-engine`) is what it talks to. Every installation carries the engine itself and the service runs it as a child
-process (`mail_engine`, see [Installation](INSTALLATION.md)); the Fastmail package is separate: a standard source export,
-preparation and installed-host check do not need it, and `prepare-local.py --with-fastmail` adds it (the bridge to the host
-environment and a separate environment for the engine it is configured to use). Paper loads without
-the provider and keeps its sender routes only through the provider's explicit interface (see `qorqut-paper/README.md`).
+The built-in Fastmail extension (`qorqut-code/extensions/fastmail`, `qorqut_fastmail.extension:create`, found at start under the
+extension contract) provides the `fastmail_*` account operations and the Fastmail CalDAV adapter. Its contract is in that folder's
+`docs/OPERATIONS.md`; it takes no configuration: the owner's Fastmail API token is set up by Ordubashy, with no project mailbox,
+folder or alias ownership. It hands the account to the built-in email engine (`services/email-engine`), which every installation
+carries and the service runs as a child process (`mail_engine`, see [Installation](INSTALLATION.md)), and its tools talk to the
+engine's `/accounts/<id>` routes. A standard source export, preparation and installed-host check carry it as a folder of the source
+copy, with no wheel and no separate engine environment. Paper loads without it; Paper's sender-route interface needed an engine
+of its own with integration clients, which the built-in engine does not have, and is not part of the extension.
 
 ## Retired from core
 
@@ -73,7 +72,7 @@ document kind with the context/email versioning exclusion.
 Existing mail data is not lost, and nothing here migrates it:
 
 - The retained `email_*` records are owned by the optional package as an offline archive schema, with a read-only export
-  (`python -m qorqut_fastmail.export`, see `qorqut-fastmail/docs/LEGACY-MAIL.md`). It runs on a copy, never a live database.
+  (`python -m qorqut_fastmail.export`, see `qorqut-code/extensions/fastmail/docs/LEGACY-MAIL.md`). It runs on a copy, never a live database.
 - The core opens only a store whose recorded target identity and schema inventory equal its own composition and converts
   nothing, so it refuses a pre-v1.3.2 database. Quiesce and drain the instance, export the mail records from a checkpointed
   copy, and convert the remaining data into a store of the new target as a separate, deliberate step. Queued or approved legacy

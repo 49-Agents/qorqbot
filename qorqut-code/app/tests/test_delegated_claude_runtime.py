@@ -98,6 +98,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(claude["HOME"], os.environ.get("HOME", str(Path.home())))
         self.assertNotIn("CODEX_HOME", claude)
         self.assertEqual(claude["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+        self.assertEqual(claude["ENABLE_CLAUDEAI_MCP_SERVERS"], "false")
         codex = DelegatedRuntime({}, str(uuid.uuid4()), alive=lambda: True, runtime="codex", client=object(),
                                  executable="/bin/true").environment("/tmp/worker")
         self.assertEqual(codex["HOME"], "/tmp/worker")

@@ -18,6 +18,11 @@ Two choices that wait for the owner each live in one function here:
 
 Each transaction first runs its statements in a transaction that is rolled back, so statements that do not fit the rows
 already in the store cost no copy.
+
+An extension whose tables the store still carries as frozen storage - its marker table is there and the store's record has no
+row for it - is not made anew here: those tables were made under an older selection and must be adopted into the record by
+the extension's own offline command first (``qorqut.migration.telegram_tables`` for Telegram). It is refused with that
+sentence, and Qorqbot starts without it, as it does for any extension whose tables could not be made.
 """
 from __future__ import annotations
 
@@ -36,6 +41,11 @@ from qorqut_system import private_files
 LOGGER = logging.getLogger(__name__)
 BACKUPS = "extension-backups"
 AT_START = "tables"
+# What a start says about tables the store carries as frozen storage that no record names yet.
+ADOPT = ("Its tables are kept as the frozen storage of an older selection and are not in the store's record yet; stop "
+         "Qorqbot and run {command} inspect, then {command} apply.")
+ADOPT_WITHOUT_COMMAND = ("Its tables are kept as the frozen storage of an older selection and are not in the store's "
+                         "record yet; its offline adoption command must put them there first.")
 
 
 def due(loaded) -> dict:
@@ -89,12 +99,29 @@ def make_one(paths, selection, ext_id, row, *, attempt=AT_START, copy=None, owne
     return report
 
 
+def _adoption(ext_id) -> str:
+    """The sentence for an extension whose tables the store carries as frozen storage, with its offline adoption command."""
+    from qorqut.composition import retired_storage
+    LOGGER.warning("extension_tables_not_adopted extension=%s", ext_id)
+    command = retired_storage.adoption(ext_id)
+    return ADOPT.format(command=command) if command else ADOPT_WITHOUT_COMMAND
+
+
 def make(paths, selection, loaded) -> dict:
     """Make the tables of every due extension (``due``), one transaction each, the attempt's copy made once. Answers
-    ``{id: note}`` for each one whose tables could not be made; the caller refuses those. With nothing due nothing is
-    read, locked or written."""
+    ``{id: note}`` for each one whose tables could not be made; the caller refuses those. A due extension whose tables the
+    store still carries as frozen storage (``extension_tables.unadopted``) is answered with its adoption sentence and
+    nothing is made for it. With nothing due nothing is read, locked or written."""
+    wanted = due(loaded)
     refused, copy = {}, copy_for(paths, AT_START)
-    for ext_id, row in due(loaded).items():
+    unadopted = set()
+    if wanted:
+        from qorqut.composition.extension_tables import unadopted as frozen_ids
+        unadopted = set(frozen_ids(paths.database))
+    for ext_id, row in wanted.items():
+        if ext_id in unadopted:
+            refused[ext_id] = _adoption(ext_id)
+            continue
         try:
             make_one(paths, selection, ext_id, row, copy=copy)
         except (DomainError, OSError) as exc:

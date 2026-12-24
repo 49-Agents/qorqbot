@@ -187,6 +187,16 @@
       "line": 24
     },
     {
+      "id": "file-operations-propose-sending-one-file-from-the-owners",
+      "source": "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/file_operations.py",
+      "line": 49
+    },
+    {
+      "id": "file-operations-what-the-file-is-which-fixes-its-limit",
+      "source": "qorqut-code/extensions/whatsapp/code/qorqut_whatsapp/file_operations.py",
+      "line": 65
+    },
+    {
       "id": "operations-preview-cross-day-unresolved-replacements-or-automatically-reject",
       "source": "qorqut-code/app/qorqut/domains/learnings/operations.py",
       "line": 20
@@ -728,117 +738,117 @@
     },
     {
       "id": "media-operations-document-keeps-any-file-up-to-50",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 60
     },
     {
       "id": "media-operations-reply-answers-the-owner-update-reports-progress",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 62
     },
     {
       "id": "media-operations-optional-plain-text-caption-at-most-1024",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 64
     },
     {
       "id": "media-operations-optional-local-message-id-from-telegram-history",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 33
     },
     {
       "id": "media-operations-send-one-file-or-photo-to-the",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_operations.py",
       "line": 68
     },
     {
       "id": "media-sources-exactly-one-file-source-a-workspace-file",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_sources.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_sources.py",
       "line": 65
     },
     {
       "id": "media-sources-the-lowercase-hexadecimal-sha-256-of-the",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/media_sources.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/media_sources.py",
       "line": 75
     },
     {
       "id": "notify-stable-identifier-of-the-condition-the-same-key",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 23
     },
     {
       "id": "notify-what-happened-the-impact-and-the-action-needed",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 26
     },
     {
       "id": "notify-why-the-owner-must-know-now",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 27
     },
     {
       "id": "notify-optional-credential-free-http-s-link",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/notify.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/notify.py",
       "line": 28
     },
     {
       "id": "operations-plain-text-at-most-4000-characters-no-formatting",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 31
     },
     {
       "id": "media-operations-optional-local-message-id-from-telegram-history",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 33
     },
     {
       "id": "operations-send-a-plain-text-message-to-the-owner",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 40
     },
     {
       "id": "operations-reply-to-this-message-with-your-answer",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 49
     },
     {
       "id": "operations-reply-to-this-message-with-the-requested-code",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 50
     },
     {
       "id": "operations-do-the-action-on-the-screen-then-reply",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 52
     },
     {
       "id": "operations-read-the-last-messages-default-and-maximum-10",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 83
     },
     {
       "id": "operations-read-delivery-receipts-one-message-by-its-local",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 90
     },
     {
       "id": "operations-post-or-update-one-actionable-notification-in-urgent",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 97
     },
     {
       "id": "operations-owner-status-of-the-telegram-bridge-health-cursor",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 101
     },
     {
       "id": "operations-the-receipt-revision-you-inspected",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 106
     },
     {
       "id": "operations-resolve-one-uncertain-telegram-send-or-edit-named",
-      "source": "qorqut-code/extensions/telegram/qorqut_telegram/operations.py",
+      "source": "qorqut-code/extensions/telegram/code/qorqut_telegram/operations.py",
       "line": 108
     },
     {
@@ -855,6 +865,16 @@
       "id": "operations-the-exact-message-at-most-16384-utf-8",
       "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/operations.py",
       "line": 37
+    },
+    {
+      "id": "media-open-one-whatsapp-image-voice-note-audio-file",
+      "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/media.py",
+      "line": 41
+    },
+    {
+      "id": "media-the-id-of-the-message-to-open-from",
+      "source": "qorqut-code/extensions/whatsapp/qorqut_whatsapp/media.py",
+      "line": 44
     },
     {
       "id": "models-optional-typed-evidence-of-the-result-url-commit",

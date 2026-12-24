@@ -4,8 +4,9 @@
 Writes into ``--output``, a folder that must not exist yet, and nowhere else:
 
 ```
-<id>-<version>-<platform>.tar.gz   one format 2 bundle per downloadable extension and platform
-extensions-index.json              the index of them, as ``extension_index.py`` writes it
+<id>-<version>-<platform>.tar.gz   one format 2 bundle per extension and platform
+extensions-index.json              the index of downloadables, as ``extension_index.py`` writes it
+builtin-bundles.json               the built-in bundles, when any were given
 ```
 
 ``--wheels`` names a folder holding the dependency wheels of those extensions:
@@ -98,49 +99,69 @@ def _belongs(inspection, pins):
     return pins.get(inspection['name']) == inspection['version']
 
 
-def _summary(value, names, app_version, base_url, index):
-    """The summary of what was written: the index's extensions and bundles, in the index's order."""
+def _summary(value, names, app_version, base_url, index, builtin):
+    """The summary of what was written, with extensions and built-ins in id order."""
     extensions = []
     for entry in value['extensions']:
         bundles = [{'platform': bundle['platform'], 'file': names[(entry['id'], bundle['platform'])],
                     'sha256': bundle['sha256'], 'size': bundle['size']} for bundle in entry['bundles']]
         extensions.append({'id': entry['id'], 'version': entry['version'], 'bundles': bundles})
-    return {'index': str(index), 'app_version': app_version, 'base_url': base_url, 'extensions': extensions}
+    grouped = {}
+    for item in builtin:
+        extension = grouped.setdefault(item['id'], {'id': item['id'], 'version': item['version'], 'bundles': []})
+        extension['bundles'].append({key: item[key] for key in ('platform', 'file', 'sha256', 'size')})
+    return {'index': str(index), 'app_version': app_version, 'base_url': base_url,
+            'extensions': extensions, 'builtin': list(grouped.values())}
 
 
 def _release(folders, wheels, app_version, base_url, output):
     """The files of the release in the new folder ``output``; the summary of them. Called by ``build_release``."""
+    from qorqut.bootstrap import extension_bundle as reading
+    from qorqut.extension_contract import load_manifest
     from qorqut.extension_index import INDEX_FILE
 
     folders = [Path(folder) for folder in folders]
     everywhere, platforms = _wheels(wheels) if wheels is not None else ({}, {})
     # Before any bundle is built, the folders alone are refused as the index builder refuses them.
     downloadable = _indexer().downloadable_folders(folders)
-    names, bundles = {}, []
-    for extension_id in sorted(downloadable):
-        folder, manifest, _ = downloadable[extension_id]
+    all_folders = {ext_id: (folder, manifest) for ext_id, (folder, manifest, _) in downloadable.items()}
+    for folder in folders:
+        manifest = load_manifest(folder)
+        if manifest.delivery == 'built-in':
+            if manifest.id in all_folders:
+                raise ValueError(f'Two folders have the id {manifest.id}.')
+            all_folders[manifest.id] = (folder, manifest)
+    names, bundles, builtin = {}, [], []
+    for extension_id in sorted(all_folders):
+        folder, manifest = all_folders[extension_id]
         # A constraints file is read only when there are wheels to give, as the builder reads it only when it gets some.
         pins = _pins(folder) if everywhere or platforms else {}
         common = [path for path in everywhere if _belongs(everywhere[path], pins)]
         held = {platform: [path for path in paths if _belongs(paths[path], pins)]
                 for platform, paths in platforms.items()}
-        for platform in sorted(held):
-            if not held[platform]:
-                continue
+        selected = [(platform, [*common, *held[platform]]) for platform in sorted(held) if held[platform]]
+        if not selected:
+            selected = [('any', common)]
+        for platform, wheel_files in selected:
             target = output / f'{manifest.id}-{manifest.version}-{platform}.tar.gz'
-            _builder().build_folder(folder, platform, target, [*common, *held[platform]])
-            bundles.append(target)
+            _builder().build_folder(folder, platform, target, wheel_files)
+            if manifest.delivery == 'downloadable':
+                bundles.append(target)
+            else:
+                builtin.append({'id': manifest.id, 'version': manifest.version, 'platform': platform,
+                                'file': target.name, 'sha256': reading.checksum(target), 'size': target.stat().st_size,
+                                'requires': {'qorqbot': manifest.requires_qorqbot,
+                                             'extensions': list(manifest.requires_extensions)}})
             names[(manifest.id, platform)] = target.name
-        if not any(held.values()):
-            target = output / f'{manifest.id}-{manifest.version}-any.tar.gz'
-            _builder().build_folder(folder, 'any', target, common)
-            bundles.append(target)
-            names[(manifest.id, 'any')] = target.name
     value = _indexer().build_index(folders, bundles, app_version, base_url)
     index = output / INDEX_FILE
     with index.open('x') as stream:
         stream.write(json.dumps(value, indent=2, sort_keys=True) + '\n')
-    return _summary(value, names, app_version, base_url, index)
+    if builtin:
+        with (output / 'builtin-bundles.json').open('x') as stream:
+            stream.write(json.dumps({'format': 1, 'app_version': app_version, 'bundles': builtin},
+                                    indent=2, sort_keys=True) + '\n')
+    return _summary(value, names, app_version, base_url, index, builtin)
 
 
 def build_release(folders, wheels, app_version, base_url, output):

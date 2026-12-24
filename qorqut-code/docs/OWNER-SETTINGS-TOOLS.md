@@ -27,7 +27,7 @@ identity, so the same checks and refusals apply:
 
 | Setting | Owner route it mirrors |
 | --- | --- |
-| `extension_key` | `/root/extensions/<id>/key` (OpenRouter) |
+| `extension_key` | The key form of the extension's card on `/root/connections/<id>` (OpenRouter) |
 | `agent_options` | `/root/agents/<id>/chat/options` |
 | `agent_client` | `/root/agent-clients` |
 | `agent_run_mode` | `/root/agents/runtime` |
@@ -51,9 +51,10 @@ Environment variables keep their own tools (`environment_list`, `environment_get
 ## Keys
 
 A key never travels through these tools. `extension_key` names the Global Settings (Environment) variable that holds the
-key, and the service reads it there and hands it to the extension's own `change_key`, which checks it with the provider before
-saving. Arguments, plans, receipts and results hold the variable's name only. A key the owner gives Ordubashy is saved with
-`environment_set` first.
+key, and the service reads it there and hands it to the extension's key set-up (the same one the extension's card uses),
+which checks it with the provider before saving; a key the provider refuses leaves a ready extension as it was. Only an
+extension under the extension contract whose set-up is one secret key (OpenRouter) takes a key this way. Arguments, plans,
+receipts and results hold the variable's name only. A key the owner gives Ordubashy is saved with `environment_set` first.
 
 ## Theme, text size and alerts
 

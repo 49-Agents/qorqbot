@@ -173,6 +173,7 @@ class PolicyResolver:
             "profile_revision": basis.revision, "role": plain(basis.role),
             **descriptor.global_capability_evidence(context.global_capabilities),
             "plugin_requirement": descriptor.plugin_requirement,
+            **({"refusal": decision.binding["refusal"]} if decision.mode == "deny" and "refusal" in decision.binding else {}),
         })
 
     def resolve(self, context, descriptor, targets, uow):

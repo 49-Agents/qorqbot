@@ -9,10 +9,11 @@ import unittest
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
 from qorqut.calendar import invite
-from qorqut.calendar.operations import CAPABILITY, CalendarOperations
+from qorqut.calendar.operations import (CANCELLATION, CAPABILITY, DELIVERY_FAILED, DELIVERY_PENDING, UNCONFIRMED,
+                                        CalendarOperations)
 from qorqut.extensions import CalendarProvider, Extension, ExtensionSet
 
-from private_thread_runtime import build_runtime
+from private_thread_runtime import build_runtime, report_task
 from test_calendar_invite import Policy
 
 OWNER = "owner@example.com"
@@ -24,6 +25,9 @@ NOTE = ("This calendar connection only saves guests on the event. It sent them n
 CONNECTIONS = {
     "sending": {"provider": "google", "email": OWNER, "identities": [ALIAS]},
     "saving": {"provider": "other", "username": OWNER, "identities": [ALIAS]},
+    "unsure": {"provider": "unsure", "username": OWNER, "identities": [ALIAS]},
+    "silent": {"provider": "silent", "username": OWNER, "identities": [ALIAS]},
+    "reporting": {"provider": "reporting", "username": OWNER, "identities": [ALIAS]},
 }
 
 
@@ -33,6 +37,7 @@ class InvitationResultsTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.runtime = runtime = build_runtime(Path(directory.name))
         self.addCleanup(runtime.database.close)
+        report_task(runtime)
         runtime.registry = runtime.application.registry
         self.events, self.calls = {}, []
         events, calls = self.events, self.calls
@@ -85,8 +90,9 @@ class InvitationResultsTests(unittest.TestCase):
         self.coordinator = replace(runtime.coordinator, global_capabilities=frozenset(granted))
         runtime.application.policy = Policy(self.coordinator)
         self.calendar = CalendarOperations(runtime, config=CONNECTIONS,
-                                           providers={"google": Fake, "other": Fake}).register()
-        self.calendar.sends_invitations = {"google": True, "other": False}
+                                           providers={"google": Fake, "other": Fake, "unsure": Fake,
+                                                      "silent": Fake, "reporting": Fake}).register()
+        self.calendar.sends_invitations = {"google": True, "other": False, "unsure": None}
 
     def event(self, event_id="event-1", attendees=(OWNER, GUEST)):
         self.events[event_id] = {"event_id": event_id, "revision": "2", "title": "Meeting",
@@ -95,7 +101,7 @@ class InvitationResultsTests(unittest.TestCase):
 
     def create(self, connection, attendees):
         return {"connection_id": connection, "calendar_id": "primary", "title": "Meeting",
-                "start": START, "end": END, "attendees": list(attendees)}
+                "start": START, "end": END, "attendees": list(attendees), "task": "report-work"}
 
     def target(self, connection):
         return {"connection_id": connection, "calendar_id": "primary", "event_id": "event-1", "revision": "2"}
@@ -133,6 +139,49 @@ class InvitationResultsTests(unittest.TestCase):
         sent = self.call("calendar_event_delete", self.target("sending"))
         self.assertEqual(sent["invitations"], {"sent": True})
 
+    def test_a_provider_that_cannot_say_reports_not_confirmed(self):
+        created = self.call("calendar_event_create", self.create("unsure", (OWNER, GUEST)))
+        self.assertEqual(created["invitations"], {"sent": None, "note": UNCONFIRMED})
+        self.event()
+        updated = self.call("calendar_event_update", {**self.target("unsure"), "changes": {"title": "Changed"}})
+        self.assertEqual(updated["invitations"], {"sent": None, "note": UNCONFIRMED})
+        deleted = self.call("calendar_event_delete", self.target("unsure"))
+        self.assertEqual(deleted["invitations"], {"sent": None, "note": CANCELLATION})
+
+    def test_a_provider_that_cannot_say_says_nothing_about_the_owner_alone(self):
+        for addresses in ((OWNER,), (OWNER.upper(), ALIAS.upper()), ()):
+            with self.subTest(attendees=addresses):
+                result = self.call("calendar_event_create", self.create("unsure", addresses))
+                self.assertNotIn("invitations", result)
+        self.event(attendees=(OWNER,))
+        unchanged = self.call("calendar_event_update", {**self.target("unsure"), "changes": {"title": "Changed"}})
+        self.assertNotIn("invitations", unchanged)
+
+    def test_a_provider_absent_from_the_flag_map_is_not_confirmed(self):
+        created = self.call("calendar_event_create", self.create("silent", (OWNER, GUEST)))
+        self.assertEqual(created["invitations"], {"sent": None, "note": UNCONFIRMED})
+        self.event()
+        deleted = self.call("calendar_event_delete", self.target("silent"))
+        self.assertEqual(deleted["invitations"], {"sent": None, "note": CANCELLATION})
+
+    def test_a_provider_that_reports_each_delivery_is_believed(self):
+        self.event(attendees=(OWNER, GUEST))
+        guest = self.events["event-1"]["attendees"][1]
+        guest["delivery"] = "sent"
+        sent = self.call("calendar_event_update", {**self.target("reporting"), "changes": {"title": "Changed"}})
+        self.assertEqual(sent["invitations"], {"sent": True})
+        guest["delivery"] = "failed"
+        failed = self.call("calendar_event_update", {**self.target("reporting"), "changes": {"title": "Changed"}})
+        self.assertEqual(failed["invitations"], {"sent": False, "guests": {GUEST: "failed"}, "note": DELIVERY_FAILED})
+        guest["delivery"] = "pending"
+        pending = self.call("calendar_event_update", {**self.target("reporting"), "changes": {"title": "Changed"}})
+        self.assertEqual(pending["invitations"], {"sent": None, "guests": {GUEST: "pending"}, "note": DELIVERY_PENDING})
+
+    def test_a_delete_a_provider_cannot_report_says_so(self):
+        self.event()
+        deleted = self.call("calendar_event_delete", self.target("reporting"))
+        self.assertEqual(deleted["invitations"], {"sent": None, "note": CANCELLATION})
+
     def test_approved_invite_reports_the_result(self):
         arguments = {**self.create("sending", (OWNER, GUEST)), "action": "create"}
         result = self.runtime.application.invoke(self.coordinator, invite.INVITE, arguments,
@@ -165,18 +214,41 @@ class InvitationResultsTests(unittest.TestCase):
 
             def calendar_providers(inner):
                 return (CalendarProvider("google", self.fake, sends_invitations=True),
-                        CalendarProvider("other", self.fake, sends_invitations=False))
+                        CalendarProvider("other", self.fake, sends_invitations=False),
+                        CalendarProvider("unsure", self.fake))
 
         selection = ExtensionSet((Holder(),))
-        self.assertEqual(dict(selection.calendar_sends_invitations), {"google": True, "other": False})
-        self.assertFalse(CalendarProvider("default", self.fake).sends_invitations)
+        self.assertEqual(dict(selection.calendar_sends_invitations), {"google": True, "other": False, "unsure": None})
+        self.assertIsNone(CalendarProvider("default", self.fake).sends_invitations)
 
-    def test_write_descriptions_name_the_result_field(self):
+    def test_write_descriptions_say_which_changes_are_held(self):
         descriptions = {name: self.runtime.registry.get(name).description for name in
-                        ("calendar_event_create", "calendar_event_update", "calendar_event_delete")}
-        self.assertIn("Whether guests are told depends on the calendar connection: the result's invitations field says if this connection sent them.", descriptions["calendar_event_create"])
-        self.assertIn("Guests hear of the change only when the result's invitations field says this connection sent it.", descriptions["calendar_event_update"])
-        self.assertIn("Guests hear of the cancellation only when the result's invitations field says this connection sent it.", descriptions["calendar_event_delete"])
+                        ("calendar_event_create", "calendar_event_update", "calendar_event_delete", invite.INVITE)}
+        self.assertEqual(
+            descriptions["calendar_event_create"],
+            "Create an event immediately. The required task is the Task id for this event: reading the event later "
+            "shows its Task, so the Task's decisions and facts are at hand. Supports recurrence, popup reminders, and "
+            "Google Meet on Google events. An event with guests other than the owner is held for the owner: call "
+            "calendar_event_invite.")
+        self.assertEqual(
+            descriptions["calendar_event_update"],
+            "Edit supplied fields immediately; other fields are preserved. Optional task replaces the linked Task; a "
+            "task-only update reads the event but does not change it at the provider. Use a master ID to edit the whole "
+            "series. A change to an event that has guests other than the owner is held for the owner: call "
+            "calendar_event_invite.")
+        self.assertEqual(
+            descriptions["calendar_event_delete"],
+            "Delete an event immediately. A master ID deletes the series. Deleting an event that has guests other than "
+            "the owner is held for the owner: call calendar_event_invite.")
+        self.assertEqual(
+            descriptions[invite.INVITE],
+            "Create, change or cancel an event that invites other people, on any calendar connection. The owner "
+            "approves the exact event, time and people first; nothing is sent to anyone before that. After approval "
+            "the result's invitations field says whether the guests were told: sent true means the provider sent it; "
+            "sent null means it is not confirmed (read its note). A change that invites nobody else belongs to the "
+            "direct calendar tools. On create, task is the required Task id: reading the event later shows its Task, so "
+            "the Task's decisions and facts are at hand. On edit, optional task replaces the linked Task alongside event "
+            "changes.")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ import traceback
 from qorqut.agentic.upgrade import apply_upgrade, prepare_upgrade, public_plan
 from qorqut.bootstrap import native_update_check
 from qorqut.bootstrap.initialize import InitializationError, load_prepared
+from qorqut.bootstrap.legacy_selection import effective_entries
 from qorqut.extensions import installed_selection
 from qorqut.installation import extensions_configuration
 from qorqut.instance_paths import InstancePaths
@@ -33,7 +34,34 @@ BACKUP_PATHS = (
     'operations/.runtime/agentic-verified',
     'config',
     'operations/.runtime/artifacts',
+    'private/extensions/treg',
+    'private/extensions/mail',
+    'operations/context-graph',
+    'operations/.runtime/context',
+    # The other places that the carry-overs of the extensions (the launcher's ``migrate_instance``) move files from and to.
+    # Their old places in ``config`` are saved above.
+    'private/mail-engine',
+    'private/slack',
+    'private/whatsapp',
+    'private/whatsapp-personal-send.key',
+    'private/whatsapp-setup.json',
+    'private/extensions/openrouter',
+    'private/extensions/slack',
+    'private/extensions/telegram',
+    'private/extensions/google',
+    'private/extensions/fastmail',
+    'private/extensions/whatsapp/binding.json',
+    'private/extensions/whatsapp/send.key',
+    'private/extensions/whatsapp/linking.json',
 )
+WHATSAPP_OLD_DATA, WHATSAPP_DATA = 'private/whatsapp', 'private/extensions/whatsapp/data'
+
+
+def backup_paths(instance):
+    """What the updater saves before anything is moved or changed. WhatsApp's data folder can be large and an update only
+    touches it while the old folder is still there to move, so it is saved only then."""
+    moves = os.path.lexists(Path(instance) / WHATSAPP_OLD_DATA)
+    return [*BACKUP_PATHS, *([WHATSAPP_DATA] if moves else [])]
 
 
 class Refused(Exception):
@@ -54,7 +82,8 @@ def _version(prepared):
 
 def _selection(paths):
     try:
-        return installed_selection(extensions_configuration(paths.instance_root / 'config/extensions.json'))
+        configuration = extensions_configuration(paths.instance_root / 'config/extensions.json')
+        return installed_selection({**configuration, 'extensions': effective_entries(configuration.get('extensions'))})
     except (DomainError, OSError, ValueError, TypeError, KeyError) as exc:
         raise Refused('store_refused', 'The existing database could not be opened.') from exc
 
@@ -162,15 +191,15 @@ def plan(prepared, instance):
     if wal.exists() and wal.stat().st_size:
         return {'needed': True, 'version': version, 'database': {'store': database['store'],
                 'pending': database['pending']}, 'instructions': {'changes': None, 'commit_first': [],
-                'scan_first': False, 'checkpoint_state': True}, 'backup': list(BACKUP_PATHS)}
+                'scan_first': False, 'checkpoint_state': True}, 'backup': backup_paths(instance)}
     instruction_plan, instructions = _instructions(paths, prepared / 'src')
     changes = instruction_plan.get('changes') or []
     admitted = native_update_check.admissible(instruction_plan) and (
         not changes or all(native_update_check.provenance_only(change, paths.agentic_root) for change in changes))
     if not database['pending'] and database['digest'] == database['target_digest'] and admitted:
-        return {'needed': False}
+        return {'needed': False, 'backup': backup_paths(instance)}
     return {'needed': True, 'version': version, 'database': {'store': database['store'], 'pending': database['pending']},
-            'instructions': instructions, 'backup': list(BACKUP_PATHS)}
+            'instructions': instructions, 'backup': backup_paths(instance)}
 
 
 def _step(name):
@@ -212,7 +241,10 @@ def _adopt(paths, workspace, selection, owner):
     runtime = None
     closed = False
     try:
-        runtime = build_runtime(workspace, paths=paths, database=database, extensions=selection, extension_code=False)
+        # The extensions' code is loaded as the service loads it: moving an agent's role checks every setting its profile
+        # holds, and a setting for an operation a contract extension provides (Ordubashy's ``whatsapp_send``) is unknown
+        # without the code, so the step would refuse a profile the service accepts.
+        runtime = build_runtime(workspace, paths=paths, database=database, extensions=selection, extension_code=True)
         runtime.ownership = owner
         with runtime.owned_preparation():
             try:
