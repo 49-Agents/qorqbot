@@ -11,11 +11,13 @@ from unittest.mock import patch
 
 from qorqut_operations.contracts import InvocationOptions, new_id, plain
 
+import qorqut.attention_queue as attention_queue
 from qorqut.attention_queue import queue
+from qorqut.extensions import Extension
 from qorqut.reply_notifications import replies
 import qorqut.reply_notifications as reply_notifications
 
-from private_thread_runtime import build_runtime, create, invoke, reply, report_task
+from private_thread_runtime import build_runtime, create, fill_row, invoke, reply, report_task
 
 try:
     from starlette.applications import Starlette
@@ -41,6 +43,17 @@ def thread(runtime, source_type, source_id, project_id=None, text='Ordubashy ans
             'refs_json) VALUES(?,?,?,?,?,?,?)', (new_id(), conversation, runtime.coordinator.principal_id, 'coordinator', text,
             STAMP, '[]'))
     return conversation
+
+
+class Hooked(Extension):
+    """An extension with a reply hook that lists nothing and, if given, the tables it says the hook reads."""
+    id = 'hooked'
+
+    def __init__(self, tables=None):
+        self.reply_notification_tables = tables
+
+    def reply_notifications(self, uow):
+        return ()
 
 
 def project(runtime, slug, archived=False):
@@ -138,6 +151,7 @@ class RevalidationTests(unittest.TestCase):
         self.runtime = runtime = build_runtime(Path(directory.name))
         self.addCleanup(runtime.database.close)
         runtime.changes = runtime.database.assembly.change_publisher
+        attention_queue.watch(runtime.changes, runtime.selection)       # what the service does at start
         runtime.require_authority = lambda: None
         self.signoff = create(runtime)
         reply(runtime, self.signoff)
@@ -236,6 +250,65 @@ class RevalidationTests(unittest.TestCase):
                 write()
                 tag, _ = self.assert_fresh(tag)
                 self.assert_unchanged(tag)
+
+    def write(self, table):
+        """One committed write to ``table``, by the real write unit."""
+        runtime = self.runtime
+        with runtime.database.transaction() as uow:
+            if table == 'agent_profiles':
+                uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.icon','star') WHERE agent_id=?",
+                                       (runtime.coordinator.principal_id,))
+            else:
+                fill_row(uow.connection, table)
+
+    def tags(self):
+        return self.first()[0], self.first('/api/root/reply-notifications?communications_after=0')[0]
+
+    def test_a_write_to_any_table_a_build_reads_answers_fresh_and_to_any_other_does_not(self):
+        path = '/api/root/reply-notifications?communications_after=0'
+        queue_tables = attention_queue.TABLES | reply_notifications.ITEM_TABLES
+        reply_tables = reply_notifications.ITEM_TABLES | reply_notifications.COMMUNICATION_TABLES
+        for table in sorted(queue_tables | reply_tables):
+            with self.subTest(table=table):
+                queue_tag, reply_tag = self.tags()
+                self.write(table)
+                if table in queue_tables:
+                    queue_tag, _ = self.assert_fresh(queue_tag)
+                if table in reply_tables:
+                    reply_tag, _ = self.assert_fresh(reply_tag, path)
+                self.assert_unchanged(queue_tag)
+                self.assert_unchanged(reply_tag, path)
+
+    def test_a_write_to_a_table_neither_build_reads_leaves_both_tags_alone(self):
+        path = '/api/root/reply-notifications?communications_after=0'
+        queue_tag, reply_tag = self.tags()
+        builds = self.builds
+        for table in ('inbox_events', 'jobs', 'idempotency_receipts'):
+            with self.subTest(table=table):
+                self.write(table)
+                self.assert_unchanged(queue_tag)
+                self.assert_unchanged(reply_tag, path)
+        self.assertEqual(self.builds, builds)
+
+    def test_a_hook_that_names_its_tables_is_followed_by_them_and_one_that_does_not_by_every_write(self):
+        path = '/api/root/reply-notifications?communications_after=0'
+        runtime = self.runtime
+        runtime.selection = SimpleNamespace(extensions=(Hooked({'maintenance_state'}),))
+        attention_queue.watch(runtime.changes, runtime.selection)
+        queue_tag, reply_tag = self.tags()
+        self.write('jobs')
+        self.assert_unchanged(queue_tag)
+        self.assert_unchanged(reply_tag, path)
+        self.write('maintenance_state')
+        queue_tag, _ = self.assert_fresh(queue_tag)
+        reply_tag, _ = self.assert_fresh(reply_tag, path)
+        runtime.selection = SimpleNamespace(extensions=(Hooked({'maintenance_state'}), Hooked()))
+        queue_tag, reply_tag = self.tags()
+        self.write('jobs')
+        queue_tag, _ = self.assert_fresh(queue_tag)
+        reply_tag, _ = self.assert_fresh(reply_tag, path)
+        self.assert_unchanged(queue_tag)
+        self.assert_unchanged(reply_tag, path)
 
     def test_viewing_and_discarding_answer_fresh(self):
         tag, data = self.first()

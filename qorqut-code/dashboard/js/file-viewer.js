@@ -181,10 +181,12 @@ function csvNode(payload) {
 }
 
 function frameNode(payload) {
-  // No allow-scripts, allow-same-origin, allow-forms or allow-top-navigation: the page is inert, and the
-  // content security policy in the prefix blocks script, network, forms and base.
+  // The page runs as a real page from the server's own page route, inside a sandbox with scripts, forms, popups and dialogs but
+  // no allow-same-origin and no top navigation: it has a unique origin and cannot reach this app, its session or its API.
+  // A page the server cannot offer (no page URL) falls back to the inert copy: no scripts or network, local images embedded.
+  const page = state.meta && state.meta.urls && state.meta.urls.page;
+  if (page) return h("iframe", { class: "fv-frame", title: "HTML page", src: page, sandbox: "allow-scripts allow-forms allow-popups allow-modals", referrerpolicy: "no-referrer" });
   const frame = h("iframe", { class: "fv-frame", title: "HTML preview (scripts and network disabled)", sandbox: "", referrerpolicy: "no-referrer" });
-  // Source, copy and download keep payload.text; the frame shows the copy with its local images embedded.
   frame.setAttribute("srcdoc", payload.frame_prefix + (payload.rendered ?? payload.text));
   return frame;
 }
@@ -267,7 +269,7 @@ function renderTools() {
       tools.push(segment("Table", state.mode === "rendered", () => setMode("rendered")), segment("Source", state.mode === "source", () => setMode("source")));
     } else if (payload.kind === "html") {
       tools.push(segment("Preview", state.mode === "rendered", () => setMode("rendered")), segment("Source", state.mode === "source", () => setMode("source")));
-      if (state.mode === "rendered" && /<script\b/i.test(payload.text)) {
+      if (state.mode === "rendered" && !state.meta?.urls?.page && /<script\b/i.test(payload.text)) {
         tools.push(h("span", {class: "fv-muted"}, "Static preview. Download and open the HTML file to use its JavaScript features."));
       }
     }

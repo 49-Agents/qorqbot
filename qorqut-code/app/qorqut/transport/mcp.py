@@ -26,6 +26,7 @@ from qorqut_operations.application.batches import NAME as BATCH_NAME
 from qorqut.agents.diagnostics import DIAGNOSTIC_OPERATIONS
 from qorqut.browser.operations import AGENT_BROWSER_MANAGE, BROWSER_OPERATION, WEBSITE_SIGN_IN
 from qorqut.errors import domain_error_from_agentic
+from qorqut_agentic.behavior.instructions import skill_gate_covers
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from .results import failure
 from . import batches, mcp_presentation, mcp_reads
@@ -338,13 +339,33 @@ class RegisteredAgentCaller:
                 from qorqut.agents.operational_delegation import WORKER_OPERATIONS
                 allowed = set(assignment["allowed_operations_json"]) | set(WORKER_OPERATIONS)
         try:
-            rows = self.runtime.resolver.resolve_agent_config(actor.principal, include_preparation=False).data["tools"]
+            config = self.runtime.resolver.resolve_agent_config(actor.principal, include_preparation=False).data
+            rows = config["tools"]
             visible = [row for row in rows if allowed is None or row["canonical_operation"] in allowed]
             if allowed is not None and BROWSER_OPERATION in allowed and not any(
                     row["canonical_operation"] == BROWSER_OPERATION for row in visible):
                 descriptor = self.runtime.registry.get(BROWSER_OPERATION)
                 visible.append({"canonical_operation": BROWSER_OPERATION, "exposed_aliases": [],
                                 "available": True, "description": descriptor.description})
+            skills = config.get("skills", ())
+            if skills:
+                from qorqut_agentic.behavior.instructions import (ALWAYS_SKILLS, FIRST_CONVERSATION_SKILLS,
+                                                                  skill_gate_tools)
+                from qorqut.native_chat.selection import selected
+                with self.runtime.database.read() as uow:
+                    session = selected(uow.connection, actor.principal.id)
+                    session_runtime = session.runtime if session else None
+                    loaded = ()
+                    if session_runtime != "codex" and config.get("role", {}).get("id") == "ordubashy":
+                        from qorqut.management.identity import configured_ordubashy
+                        if configured_ordubashy(uow) == config.get("agent_id"):
+                            loaded = (*ALWAYS_SKILLS, *FIRST_CONVERSATION_SKILLS)
+                if session_runtime != "codex":
+                    covered = tuple((pattern, skill["name"]) for skill in skills
+                                    if skill["name"] not in loaded
+                                    for pattern in skill_gate_tools(skill.get("read_for")))
+                    if covered:
+                        visible = [{**row, "skill_gate": covered} for row in visible]
             return visible
         except DomainError:
             if allowed is not None:
@@ -521,18 +542,26 @@ class MCPTransport:
                     continue
                 descriptor = registry.get(row["canonical_operation"])
                 for name in (row["canonical_operation"], *row["exposed_aliases"]):
+                    covering = sorted({skill for pattern, skill in row.get("skill_gate", ())
+                                       if skill_gate_covers(pattern, name)})
+                    skill = covering[0] if covering else None
+                    key = (name, skill)
                     with self._discovery_lock:
-                        definition = (self._discovery_definitions.get(name)
+                        definition = (self._discovery_definitions.get(key)
                             if frozen and current_generation() else None)
                     if definition is None:
+                        description = instructions.description((descriptor.description or name.replace("_", " "))
+                            + mcp_presentation.description(descriptor.name))
+                        if skill:
+                            description = (f"Read the {skill} skill first in this conversation; "
+                                           f"the call is refused until you do. " + description)
                         definition = types.Tool(name=name,
-                            description=instructions.description((descriptor.description or name.replace("_", " "))
-                                + mcp_presentation.description(descriptor.name)),
+                            description=description,
                             inputSchema=instructions.metadata(tool_schema(registry, name)),
                             annotations=tool_annotations(descriptor))
                         with self._discovery_lock:
                             if frozen and current_generation():
-                                definition = self._discovery_definitions.setdefault(name, definition)
+                                definition = self._discovery_definitions.setdefault(key, definition)
                     tools.append(definition.model_copy(deep=True))
             return tools
 

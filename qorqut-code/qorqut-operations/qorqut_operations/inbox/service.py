@@ -29,6 +29,7 @@ from .events import acknowledgement_note, row_for, source_summary
 
 # The thread entries a Task event carries on the pending page: how many, and how much of each.
 ENTRY_LIMIT, ENTRY_TEXT = 5, 600
+SIGNOFF_ENTRY_LIMIT = 12
 
 # Tasks, Actions and Tables are followed through the discussion's follow state (a personal, sticky preference), not
 # through a subscription row; every other source keeps its subscription.
@@ -241,6 +242,10 @@ class InboxService:
                 if self.event_visible(ctx, row, uow):
                     item = self.event_item(ctx, row, uow)
                     entries = self.task_entries(row, uow)
+                    if row['source_type'] == 'signoffs':
+                        entries, entries_more = self.signoff_entries(ctx, row, uow)
+                        if entries_more:
+                            item['entries_more'] = entries_more
                     if entries:
                         item['entries'] = entries
                     found.append(item)
@@ -270,6 +275,22 @@ class InboxService:
             found.append(entry)
         return found
 
+    def signoff_entries(self, ctx, row, uow):
+        found, total = [], 0
+        for note in uow.connection.execute(
+                "SELECT n.body,n.created_by,COUNT(*) OVER () AS total FROM json_each(?,'$.note_ids') ids "
+                "JOIN signoff_notes n ON n.id=ids.value "
+                "WHERE n.signoff_id=? AND n.created_by<>? ORDER BY CAST(ids.key AS INTEGER) LIMIT ?",
+                (row['visibility_json'], row['source_id'], ctx.principal_id, SIGNOFF_ENTRY_LIMIT)):
+            total = note['total']
+            entry = {'kind': 'note', 'text': note['body'][:ENTRY_TEXT]}
+            if len(note['body']) > ENTRY_TEXT:
+                entry['truncated'] = True
+            author = uow.repository('principals').get(note['created_by'])
+            entry['by'] = author['display_name'] if author else 'Unknown'
+            found.append(entry)
+        return found, total - len(found)
+
     def event_item(self, ctx, row, uow):
         """Return the same bounded, currently authorized view used by inbox_list."""
         item = {k: row[k] for k in row.keys() if k != 'visibility_json'}
@@ -282,7 +303,7 @@ class InboxService:
             if message is not None:
                 item['message'] = self.messages.view(message, uow, ctx.principal_id)
         if json.loads(row['visibility_json'] or '{}').get('response_note_id'):
-            # Only the fact: the text is read from the Signoff by an authorized read.
+            # The flag says that clearing this event needs the comment's reference, which an authorized Signoff read gives.
             item['has_owner_note'] = True
         self.host.decorate_before_extensions(ctx, row, item, uow)
         handler = self.sources.get(row['source_type'])
@@ -336,6 +357,7 @@ class InboxService:
 
     def validate_mutation(self, operation, ctx, args, uow):
         ctx = self.subject(ctx, args, uow)
+        events, unavailable = [], []
         if operation == 'inbox_subscribe':
             # `owner_conversations` is not in the TARGET enum above, so a private
             # conversation is refused by argument validation before this runs.
@@ -344,17 +366,25 @@ class InboxService:
             if not self.visible(ctx, args['source_type'], args['source_id'], ctx.project_id, uow):
                 raise DomainError('not_found', 'Subscription target is unavailable')
         elif operation == 'inbox_acknowledge':
-            events = []
             for identity in args['event_ids']:
                 row = uow.connection.execute('SELECT e.*,d.acknowledged_at AS delivery_acknowledged_at FROM inbox_events e '
                     'JOIN inbox_deliveries d ON d.event_id=e.id WHERE d.agent_id=? AND e.id=?', (ctx.principal_id, identity)).fetchone()
                 if not row or not self.event_visible(ctx, row, uow):
-                    raise DomainError('not_found', 'Inbox item is unavailable')
-                if self.host.active_event_claim(ctx.principal_id, identity, uow):
+                    unavailable.append(identity)
+                    continue
+                events.append(row)
+            if not events:
+                raise DomainError('not_found', 'Inbox item is unavailable')
+            for row in events:
+                if self.host.active_event_claim(ctx.principal_id, row['id'], uow):
                     raise DomainError('event_owned_by_assignment',
                         'A live delegated assignment owns this event; the parent cannot acknowledge it')
-                events.append(row)
-            self.require_owner_notes(events, args.get('note_refs', []), uow)
+            refs = args.get('note_refs', [])
+            for ref in refs:
+                if ref['event_id'] not in args['event_ids']:
+                    raise DomainError('validation_error', f"note_refs names event {ref['event_id']}, which is not in event_ids")
+            available = {row['id'] for row in events}
+            self.require_owner_notes(events, [ref for ref in refs if ref['event_id'] in available], uow)
         elif operation == 'inbox_unsubscribe':
             if ('subscription_id' in args) == ('source_type' in args) or ('source_type' in args) != ('source_id' in args):
                 raise DomainError('validation_error', 'Name a subscription_id, or a Task, Action or Table source_type with its source_id')
@@ -365,7 +395,7 @@ class InboxService:
                 row = uow.connection.execute('SELECT agent_id FROM inbox_subscriptions WHERE id=?', (args['subscription_id'],)).fetchone()
                 if row and row['agent_id'] != ctx.principal_id:
                     raise DomainError('not_found', 'Subscription is unavailable')
-        return ctx
+        return ctx, events, unavailable
 
     def expected_note(self, row, uow):
         """The owner note an acknowledgement event requires its consumer to have read: ``(None, False)`` when it needs none,
@@ -424,11 +454,12 @@ class InboxService:
 
     def apply(self, ctx, plan, uow):
         args = plain(plan.arguments)
-        ctx = self.validate_mutation(plan.operation_name, ctx, args, uow)
+        ctx, events, unavailable = self.validate_mutation(plan.operation_name, ctx, args, uow)
         if plan.operation_name == 'inbox_acknowledge':
+            acknowledged = [row['id'] for row in events]
             uow.connection.executemany('UPDATE inbox_deliveries SET acknowledged_at=?,outcome=? WHERE agent_id=? AND event_id=? AND acknowledged_at IS NULL',
-                [(timestamp(self.clock), args.get('outcome', ''), ctx.principal_id, identity) for identity in args['event_ids']])
-            return {'acknowledged': args['event_ids']}
+                [(timestamp(self.clock), args.get('outcome', ''), ctx.principal_id, identity) for identity in acknowledged])
+            return {'acknowledged': acknowledged, **({'unavailable': unavailable} if unavailable else {})}
         if plan.operation_name == 'inbox_unsubscribe':
             if 'source_type' in args:
                 return self.unfollow(ctx, args, uow)

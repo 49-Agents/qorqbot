@@ -481,7 +481,10 @@ class NativeChat:
         archive = self.indexer.archive(profile)
         try:
             receipt = archive.load_receipt(capture["receipt_id"])
-            window = self.reader.window(archive, receipt, capture["provider"], capture["conversation_id"], before=before, limit=limit)
+            state = json.loads(capture["index_state_json"])
+            window = self.reader.window(archive, receipt, capture["provider"], capture["conversation_id"], before=before, limit=limit,
+                                        indexed_offset=capture["indexed_offset"], hidden_from=state.get("hidden_from"),
+                                        hidden_until=state.get("hidden_until"))
         except (CaptureError, ValueError) as error:
             info["error"] = getattr(error, "code", "archive_unavailable")
             return [], None, info, 0

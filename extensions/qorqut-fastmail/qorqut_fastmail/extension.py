@@ -62,7 +62,7 @@ class Fastmail(Extension):
         return (CatalogContribution(ID, entries=operations.catalog_entries()),)
 
     def calendar_providers(self):
-        return (CalendarProvider("fastmail", FastmailCalendar),)
+        return (CalendarProvider("fastmail", FastmailCalendar, sends_invitations=False),)
 
     def mail_arrival_sources(self):
         """New inbox mail of the engine this extension is configured for, for the host's new-mail note."""

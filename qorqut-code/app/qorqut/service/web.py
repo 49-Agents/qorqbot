@@ -96,8 +96,8 @@ class ServiceBoundary:
 
     # The standalone owner viewers the Viewbox shows in a same-origin frame. Owner APIs, downloads and every other path
     # stay unframeable, and there is no prefix rule for either viewer.
-    # The PDF route is framed by the dashboard's own pages so the browser's PDF viewer can show a file in place.
-    SAME_ORIGIN_FRAMED = frozenset({FILE_VIEWER_PATH, "/tables/view", "/api/root/files/pdf"})
+    # The PDF and page routes are framed by the dashboard's own pages so a file shows in place.
+    SAME_ORIGIN_FRAMED = frozenset({FILE_VIEWER_PATH, "/tables/view", "/api/root/files/pdf", "/api/root/files/page"})
 
     def framed(self, path):
         """The allowed frame origin of a path an extension declared framable, else None."""
@@ -292,6 +292,14 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     async def app_css(request):
         return FileResponse(dashboard_root / "app.css", media_type="text/css", headers={"Cache-Control": "no-cache"})
 
+    async def service_worker(request):
+        # The dashboard's own service worker. no-cache so the browser revalidates it and a replaced worker is found.
+        # A missing file is a plain 404: a first registration then fails instead of installing anything.
+        worker = dashboard_root / "sw.js"
+        if not worker.is_file():
+            return failure(DomainError("not_found", "The dashboard service worker is not installed"))
+        return FileResponse(worker, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
     async def file_viewer_page(request):
         # The static shell only: the page reads files through the owner-only /api/root/files routes. Its script is
         # the dashboard's own file, and its policy is inherited by the sandboxed HTML preview frame.
@@ -330,7 +338,8 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
             "/api/agent/delegation/browser"]
         routes = [Route(path, agent_request, methods=["POST"]) for path in agent_paths]
     else:
-        routes = [Route("/", index), Route("/tables/view", tables_view), Route("/app.css", app_css), Route(FILE_VIEWER_PATH, file_viewer_page),
+        routes = [Route("/", index), Route("/tables/view", tables_view), Route("/app.css", app_css),
+            Route("/sw.js", service_worker), Route(FILE_VIEWER_PATH, file_viewer_page),
             Route("/health/live", liveness), Route("/health/ready", readiness),
             Route("/api/{path:path}", api_request, methods=["GET", "POST", "DELETE"]),
             Mount("/icons/task-types", StaticFiles(directory=dashboard_root / "icons" / "task-types", check_dir=False)),

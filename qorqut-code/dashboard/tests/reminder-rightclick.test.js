@@ -12,32 +12,38 @@ test('right-click surfaces coalesce an occurrence and retain uncertain request f
     setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId},clearTimeout:id=>timers.delete(id),requestAnimationFrame(){},$ :()=>box,agentGlyph:()=>''};
   class Node {constructor(){this.listeners={};this.children=[];this.style={setProperty(){}};this.classList={add(){},remove(){}};this.isConnected=true;} addEventListener(n,f){this.listeners[n]=f} setAttribute(){} appendChild(n){n.parent=this;this.children.push(n)} remove(){this.parent.children=this.parent.children.filter(x=>x!==this)} }
   const box=new Node();vm.createContext(Object.assign(context,{tabHiddenFor:()=>false,onTabBack(){}}));vm.runInContext(source('reminders.js')+'\nthis.dismissDue=remindersDismissDue;this.attempts=remAttempts;this.submit=remSubmitAttempt;',context);
-  context.remindersOpenDetail=()=>{opened++};context.remindersOwnerDue=async()=>[reminder];
+  context.remindersOpenDetail=()=>{opened++};context.remindersOwnerDue=async()=>[reminder,{...reminder,reminder_id:'r2',occurrence_id:'two-b',text:'Other'}];
+  // The bell chip opens the reminders list on the Focus board; its rows take the right-click.
+  let listBox=null;context.window.focusExpansion={open:async spec=>{const b={listeners:{},addEventListener(n,f){this.listeners[n]=f},innerHTML:'',contains:()=>false,querySelectorAll:()=>[]};
+    const session={isCurrent:()=>true,setTitle(){},onDispose(){},close:async()=>true};spec.mount(b,session);listBox=b;return session;}};
   const host={isConnected:true,innerHTML:'',addEventListener(n,f){listeners[n]=f},removeEventListener(n){delete listeners[n]},contains:()=>true};
   vm.runInContext(source('attention-queue.js')+'\nthis.queue=attentionQueue;',context);const dispose=context.queue.mountSignoffs(host);await tick();
   const src=source('core.js');vm.runInContext(src.slice(src.indexOf('const NOTE_MAX'),src.indexOf('// ---------------------------------------------------------------- byte formatting'))+'\nthis.notify=notify;',context);
-  context.notify({text:'ordinary'});assert.equal(box.children[0].listeners.contextmenu,undefined);
-  context.notify({text:'Due',reminder:true,onClick:()=>opened++,onDismiss:()=>context.dismissDue(reminder)});
-  const toast=box.children[1], chip={dataset:{reminderKey:'r'},closest(s){return s==='[data-reminder-key]' || s==='[data-reminder-key],[data-signoff-key]'?this:null}};
-  const event={target:chip,currentTarget:host,preventDefault(){this.prevented=true}};
-  listeners.contextmenu(event);toast.listeners.contextmenu({preventDefault(){}});listeners.contextmenu(event);await tick();
+  context.notify({text:'ordinary'});context.notify({text:'Due',reminder:true,onClick:()=>opened++,onDismiss:()=>context.dismissDue(reminder)});assert.equal(box.children.length,0,'only update cards are shown');
+  const chip={dataset:{reminderGroup:'reminders'},closest(s){return s.includes('[data-reminder-group]')?this:null}};
+  assert.match(host.innerHTML,/data-reminder-group="reminders"[^>]*aria-label="Reminders · 2/);assert.match(host.innerHTML,/<span class="focus-group-count">2<\/span>/);assert.doesNotMatch(host.innerHTML,/data-reminder-key/);
+  listeners.click({target:chip,currentTarget:host});await tick();assert.ok(listBox,'the bell chip opens the reminders list');assert.match(listBox.innerHTML,/data-queue-id="r"[^>]*aria-label="Reminder: Repeat/);
+  const row={dataset:{queueId:'r'},closest:s=>s==='[data-queue-id]'?row:null};
+  const event={target:row,currentTarget:listBox,preventDefault(){this.prevented=true}};
+  listBox.listeners.contextmenu(event);listBox.listeners.contextmenu(event);await tick();
   assert.equal(event.prevented,true);assert.equal(writes.length,1);assert.equal(writes[0].url,'/project/acme/operations/reminders_dismiss');assert.deepEqual(writes[0].args,{reminder_id:'r',revision:7,occurrence_id:'one',idempotency_key:'key-1'});
-  rejectWrite(new Error('lost response'));await tick();assert.equal(context.attempts.size,1);assert.equal(box.children.includes(toast),true);
+  rejectWrite(new Error('lost response'));await tick();assert.equal(context.attempts.size,1);
   await assert.rejects(context.dismissDue(reminder),/unconfirmed/);assert.equal(writes.length,1);
   const retry=context.submit([...context.attempts.values()][0]);await tick();assert.deepEqual(writes[1],writes[0]);resolveWrite({reminder:{...reminder,state:'scheduled',occurrence_id:null}});await retry;
   const next=context.dismissDue({...reminder,revision:8,occurrence_id:'two'});await tick();assert.equal(writes[2].args.occurrence_id,'two');assert.notEqual(writes[2].args.idempotency_key,'key-1');resolveWrite({reminder:{...reminder,state:'scheduled',occurrence_id:null}});await next;
-  listeners.click({target:chip,currentTarget:host});assert.equal(opened,1);assert.equal(writes.length,3);
+  listBox.listeners.click({target:row});assert.equal(opened,1);assert.equal(writes.length,3);
   const ordinary={closest:()=>null};const unrelated={target:ordinary,currentTarget:host,preventDefault(){throw Error('unrelated menu intercepted')}};listeners.contextmenu(unrelated);
   dispose();assert.equal(listeners.contextmenu,undefined);
 });
 
-test('left-click opens reminder and unrelated reply has no context handler',async()=>{
+test('only an update note is shown, and left-click on it runs its handler',async()=>{
   class Node {constructor(){this.listeners={};this.style={setProperty(){}};this.classList={add(){},remove(){}};} addEventListener(n,f){this.listeners[n]=f} setAttribute(){} }
   const box={children:[],appendChild(n){this.children.push(n)}},calls=[];
   const ctx={document:{createElement:()=>new Node()},$:()=>box,esc:String,agentGlyph:()=>'',requestAnimationFrame(){},setTimeout:()=>0,clearTimeout(){},Date,Promise};
   vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));const s=source('core.js');vm.runInContext(s.slice(s.indexOf('const NOTE_MAX'),s.indexOf('// ---------------------------------------------------------------- byte formatting'))+'\nthis.notify=notify;',ctx);
   ctx.notify({text:'due',reminder:true,onClick:()=>calls.push('open'),onDismiss:()=>calls.push('write')});ctx.notify({text:'reply',replyAgentId:'a',onClick:()=>calls.push('reply')});
-  assert.equal(box.children[1].listeners.contextmenu,undefined);box.children[0].listeners.click();await tick();assert.deepEqual(calls,['open']);
+  assert.equal(box.children.length,0,'reminder and reply notes are dropped: only update cards are shown');
+  ctx.notify({update:true,text:'New version',onClick:()=>calls.push('open')});assert.equal(box.children[0].listeners.contextmenu,undefined);box.children[0].listeners.click();await tick();assert.deepEqual(calls,['open']);
 });
 
 test('incomplete, inaccessible and wrong-owner reminders cannot be dismissed',async()=>{
@@ -55,7 +61,7 @@ test('every note has a close button that only closes it, and notes last 10 secon
   const box={children:[],appendChild(n){this.children.push(n)}},calls=[],timers=[];
   const ctx={document:{createElement:()=>new Node()},$:()=>box,esc:String,agentGlyph:()=>'',requestAnimationFrame(){},setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length},clearTimeout(){},Date,Promise};
   vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));const s=source('core.js');vm.runInContext(s.slice(s.indexOf('const NOTE_MAX'),s.indexOf('// ---------------------------------------------------------------- byte formatting'))+'\nthis.notify=notify;',ctx);
-  ctx.notify({text:'reply',replyAgentId:'a',onClick:()=>calls.push('open')});ctx.notify({text:'plain'});
+  ctx.notify({update:true,text:'update',onClick:()=>calls.push('open')});ctx.notify({update:true,text:'plain'});
   for(const el of box.children){assert.match(el.innerHTML,/class="toast-x" aria-label="Close notification"/);assert.match(el.className,/has-x/);}
   assert.equal(timers[0].ms,10000-260);
   let stopped=false;const x={closest:sel=>sel==='.toast-x'?x:null};
@@ -70,7 +76,7 @@ test('a note with actions shows them on their own line, stays until handled and 
   const ctx={document:{createElement:()=>new Node()},$:()=>box,esc:String,agentGlyph:()=>'',requestAnimationFrame(){},setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length},clearTimeout(){},Date,Promise};
   vm.createContext(Object.assign(ctx,{tabHiddenFor:()=>false,onTabBack(){}}));const s=source('core.js');vm.runInContext(s.slice(s.indexOf('const NOTE_MAX'),s.indexOf('// ---------------------------------------------------------------- byte formatting'))+'\nthis.notify=notify;',ctx);
   let fail=true;
-  ctx.notify({text:'Text Fares.',sub:'Reminder · due now',reminder:true,onClick:()=>calls.push('open'),actions:[
+  ctx.notify({update:true,text:'Text Fares.',sub:'Reminder · due now',onClick:()=>calls.push('open'),actions:[
     {label:'In 1 hour',run:()=>calls.push('hour')},{label:'Tomorrow',run:()=>calls.push('tomorrow')},{label:'Done',run:async()=>{if(fail)throw new Error('Could not dismiss');calls.push('done');}}]});
   const el=box.children[0];
   assert.match(el.className,/has-actions/);
@@ -79,11 +85,11 @@ test('a note with actions shows them on their own line, stays until handled and 
   assert.equal(timers.length,0);
   const button=index=>({dataset:{noteAction:String(index)}}),click=index=>{const b=button(index);let stopped=false;el.listeners.click({target:{closest:sel=>sel==='[data-note-action]'?b:null},stopPropagation(){stopped=true}});return stopped;};
   assert.equal(click(0),true);await tick();assert.deepEqual(calls,['hour']);
-  // A failed action keeps its note and shows the error as a toast.
-  ctx.notify({text:'Second',reminder:true,onClick:()=>calls.push('open2'),actions:[{label:'Done',run:async()=>{throw new Error('Could not dismiss');}}]});
+  // A failed action keeps its note; the error is not shown as a second pop-up.
+  ctx.notify({update:true,text:'Second',onClick:()=>calls.push('open2'),actions:[{label:'Done',run:async()=>{throw new Error('Could not dismiss');}}]});
   const second=box.children.at(-1),before=box.children.length;
   second.listeners.click({target:{closest:sel=>sel==='[data-note-action]'?{dataset:{noteAction:'0'}}:null},stopPropagation(){}});await tick();await tick();
-  assert.equal(box.children.length,before+1);assert.match(box.children.at(-1).innerHTML,/Could not dismiss/);assert.deepEqual(calls,['hour']);
+  assert.equal(box.children.length,before);assert.deepEqual(calls,['hour']);
   // Clicking the card itself still opens the detail.
   second.listeners.click({target:{closest:()=>null}});await tick();assert.deepEqual(calls,['hour','open2']);
 });

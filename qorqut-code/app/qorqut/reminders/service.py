@@ -366,6 +366,26 @@ class ReminderService:
                                   lambda row: self.reachable(access, row, uow, memo["recipients"]))
         return {"reminders": [self.view(ctx, row, uow, memo) for row in items], "next_cursor": cursor}
 
+    def due_for_queue(self, ctx, uow):
+        """The caller's due reminders, in every scope, as the owner's attention queue lists them: the same caller and permission
+        checks, the same due selection and the same order and paging as ``list`` with the states ``["due"]`` and all scopes, but
+        only ``reminder_id``, ``occurrence_id``, ``revision``, ``text`` and ``updated_at`` of each. The item a reminder links to,
+        the names and the notification state of a full view are not resolved: the queue shows none of them."""
+        access = self.caller(ctx, uow)
+        ctx = access.ctx
+        scope = self.namespace(ctx) + "/" + ctx.principal_id
+        recipients = self.memo()["recipients"]
+        args, found = {"states": ["due"], "all_scopes": True, "limit": MAX_PAGE}, []
+        while True:
+            binding, after = page_position(args, scope, LIST)
+            items, cursor = self.scan(uow, "state IN (?) AND recipient_id=?", ["due", ctx.principal_id], DUE_SORT, False, binding, after,
+                                      MAX_PAGE, lambda row: self.reachable(access, row, uow, recipients))
+            found.extend({"reminder_id": row["id"], "occurrence_id": row["current_occurrence_id"], "revision": row["revision"],
+                          "text": row["text"], "updated_at": row["updated_at"]} for row in items)
+            if cursor is None:
+                return found
+            args = {**args, "cursor": cursor}
+
     def scan(self, uow, where, values, key, descending, binding, after, want, accept):
         """A bounded keyset page over ``reminders``: at most SCAN_LIMIT rows are examined, whatever the visibility filter drops."""
         if after is not None and (len(after) != 2 or any(not isinstance(item, str) for item in after)):

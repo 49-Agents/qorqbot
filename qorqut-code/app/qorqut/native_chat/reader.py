@@ -14,7 +14,7 @@ import threading
 from qorqut.native_archive import CaptureError, MAX_READ_BYTES
 
 from .contracts import STATE_SUBMITTED, STATE_SUBMITTING, STATE_UNCERTAIN
-from .projection import Entry, Lineage, Projector, SPEAKER_AGENT, SPEAKER_NOTICE, unwrap_marker
+from .projection import Entry, Lineage, Projector, ProjectorState, SPEAKER_AGENT, SPEAKER_NOTICE, unwrap_marker
 from .references import unavailable
 
 FIRST_WINDOW = 1 << 20
@@ -48,31 +48,34 @@ class ConversationReader:
         self._guard = threading.Lock()
 
     def window(self, archive, receipt, provider: str, conversation_id: str, *, before: int | None = None,
-               limit: int = 50) -> Window:
+               limit: int = 50, indexed_offset: int | None = None, hidden_from: int | None = None,
+               hidden_until: int | None = None) -> Window:
         if (provider, conversation_id) != (receipt.provider, receipt.conversation_id):
             raise CaptureError("receipt_mismatch", "The receipt names another provider or conversation")
         limit = max(1, min(int(limit), PAGE_LIMIT))
         end = receipt.record_boundary if before is None else min(before, receipt.record_boundary)
         key = (receipt.agent_id, receipt.archive_id, receipt.receipt_id, receipt.record_sha256, provider, conversation_id,
-               end, limit)
+               end, limit, indexed_offset, hidden_from, hidden_until)
         with self._guard:
             cached = self._cache.get(key)
             if cached is not None:
                 self._cache.move_to_end(key)
                 return cached
-        found = self._read(archive, receipt, provider, conversation_id, end, limit)
+        found = self._read(archive, receipt, provider, conversation_id, end, limit, indexed_offset, hidden_from, hidden_until)
         with self._guard:
             self._cache[key] = found
             while len(self._cache) > self._size:
                 self._cache.popitem(last=False)
         return found
 
-    def _read(self, archive, receipt, provider, conversation_id, end, limit) -> Window:
+    def _read(self, archive, receipt, provider, conversation_id, end, limit, indexed_offset, hidden_from, hidden_until) -> Window:
         size, begin, entries = FIRST_WINDOW, 0, []
         while True:
             start = max(0, end - size)
             begin = 0 if start == 0 else self._align(archive, receipt, start, end)
-            entries = [] if begin is None else self._project(archive, receipt, provider, conversation_id, begin, end)
+            entries = [] if begin is None else self._project(archive, receipt, provider, conversation_id, begin, end,
+                                                              indexed_offset=indexed_offset, hidden_from=hidden_from,
+                                                              hidden_until=hidden_until)
             if start == 0 or len(entries) >= limit or size >= MAX_WINDOW:
                 break
             size *= 4
@@ -101,19 +104,38 @@ class ConversationReader:
         return None
 
     @staticmethod
-    def _project(archive, receipt, provider, conversation_id, begin, end, *, bounded: bool = False) -> list[Entry]:
+    def _project(archive, receipt, provider, conversation_id, begin, end, *, bounded: bool = False,
+                 indexed_offset: int | None = None, hidden_from: int | None = None,
+                 hidden_until: int | None = None) -> list[Entry]:
         """The entries of the records in ``[begin, end)``. ``bounded`` reads those bytes only: the reader of one indexed
         message names its end, so the archive does not read and parse the megabyte that follows it."""
-        projector = Projector(provider, conversation_id)
+        projector = Projector(provider, conversation_id, hide_handoff=False)
         # The lineage's identity was verified when the archive bound it; a window may begin mid-conversation.
         projector.bound = True
+        state = ProjectorState(bound=True, handoff_seen=hidden_from is not None,
+                               handoff_hidden=hidden_from is not None and hidden_until is None)
+        tail = Projector(provider, conversation_id, state)
+        tail.bound = True
+        if indexed_offset is not None and begin > indexed_offset and begin - indexed_offset <= MAX_WINDOW:
+            with archive.iter_records(receipt, offset=indexed_offset, end=begin) as records:
+                for record in records:
+                    if record.kind == "partial" or record.end > begin:
+                        break
+                    tail.feed(record)
         entries = []
         with (archive.iter_records(receipt, offset=begin, end=end) if bounded
               else archive.iter_records(receipt, offset=begin)) as records:
             for record in records:
                 if record.kind == "partial" or record.end > end:
                     break
-                entries.extend(projector.feed(record).entries)
+                if indexed_offset is not None and record.offset >= indexed_offset:
+                    entries.extend(tail.feed(record).entries)
+                else:
+                    for entry in projector.feed(record).entries:
+                        hidden = (hidden_from is not None and hidden_from < entry.offset
+                                  and (hidden_until is None or entry.offset < hidden_until))
+                        if not (hidden and entry.speaker == SPEAKER_AGENT and entry.references is None):
+                            entries.append(entry)
         return entries
 
 

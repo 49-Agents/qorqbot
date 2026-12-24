@@ -82,8 +82,8 @@ on every send: reuse it only to retry the identical send.
   their reply is not proof.
 
 The result is the local `message_id` and its delivery state. `queued` at return
-is normal; the bridge sends shortly after. A file send returns the same receipt with its
-attachment metadata (`telegram_send_file`, below).
+is normal; the bridge sends shortly after. Do not mention the delivery state to the owner unless a send failed, was cancelled or is uncertain.
+A file send returns the same receipt with its attachment metadata (`telegram_send_file`, below).
 
 ## Delivery states
 
@@ -181,9 +181,8 @@ placeholders you replace; the digest is 64 hex characters):
    the original receipt. Any change of source, digest, mode, purpose, caption or reply target
    is a new intent and needs a fresh key (the same key with different arguments is a conflict).
 5. The result gives the local `message_id` and the delivery state, with the attachment
-   metadata (filename, mode, size and sha256). `queued` means accepted for sending, not
-   sent: tell the owner it is queued, never that it was delivered. When confirmation matters,
-   read `telegram_delivery_get` once later instead of polling; history and receipts name the
+   metadata (filename, mode, size and sha256). `queued` at return is normal: say nothing to the owner about it. Never say a file or message was delivered unless `telegram_delivery_get` says `sent`.
+   When confirmation matters, read `telegram_delivery_get` once later instead of polling; history and receipts name the
    file by its filename and never expose its bytes or where the application keeps them.
 6. At queueing the application seals a private copy of the validated bytes, so later edits,
    removal or replacement of the original file do not change what is delivered. A corrected

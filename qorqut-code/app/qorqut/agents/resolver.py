@@ -782,6 +782,7 @@ class AgentConfigResolver:
                     if skill["name"] in bodies:
                         raise DomainError("invalid_agentic_skill", "Multiple managed skills have the same native name")
                     metadata.append({**skill, "description": frontmatter["description"],
+                        "read_for": frontmatter.get("read_for"),
                         "materialization_hash": files_digest(content),
                         "owner": {"kind": package.kind, "id": package.id}, "version": package.version,
                         "digest": package.digest, "generated_path": ".claude/skills/" + skill["name"] + "/SKILL.md",
@@ -819,6 +820,7 @@ class AgentConfigResolver:
             for name, frontmatter, entry, content in skills:
                 names.add(name)
                 found.append(({"id": entry["entry_id"], "name": name, "description": frontmatter["description"],
+                               "read_for": frontmatter.get("read_for"),
                                "materialization_hash": files_digest(content), "owner": {"kind": "extension", "id": ext_id},
                                "version": version, "digest": revision,
                                "generated_path": ".claude/skills/" + name + "/SKILL.md",

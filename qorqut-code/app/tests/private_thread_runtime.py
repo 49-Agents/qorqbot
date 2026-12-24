@@ -3,6 +3,7 @@
 ``build_runtime`` gives the owner, the coordinator and a worker; ``create`` opens a private thread on a question Signoff with
 the owner's first message, ``reply`` answers in it as the coordinator.
 """
+import itertools
 from types import SimpleNamespace
 
 from qorqut_operations.application import Application, OperationDescriptor
@@ -105,3 +106,70 @@ def source(signoff):
 
 def reply(runtime, signoff, text='Reply'):
     return invoke(runtime, 'owner_conversation_send', {'source': source(signoff), 'text': text}, ctx=runtime.coordinator)
+
+
+_FILLED = itertools.count(1_000_000)
+
+
+def fill_row(connection, table, values=None, _children=()):
+    """Insert one row of made-up values into ``table`` for a test that only needs the table written.
+
+    A required reference gets an existing row of the table it names, which is made first (the same way) when there is none;
+    a required reference to the table itself names the row itself. ``values`` sets columns by name instead. CHECK constraints are
+    off for the statement and are turned on again, so the values only have to have the right type. Only for a unit of work that
+    is going to commit."""
+    info = connection.execute(f'PRAGMA table_info("{table}")').fetchall()
+    keys = [column for column in info if column['pk']]
+    references = {row['from']: (row['table'], row['to']) for row in connection.execute(f'PRAGMA foreign_key_list("{table}")')}
+    names, made = [], []
+    own = {}
+    for column in info:
+        name, kind, required = column['name'], column['type'].upper(), column['notnull']
+        if values and name in values:
+            names.append(name)
+            made.append(values[name])
+            continue
+        if column['pk'] and len(keys) == 1 and kind == 'INTEGER':
+            continue                                    # the row id makes itself
+        if name in references:
+            parent, target = references[name]
+            if parent == table:
+                if required:
+                    names.append(name)
+                    made.append(own)                    # filled in below, with the row's own key
+                continue
+            key = f'"{target or "id"}"'
+            # A reference that is also the row's own key names a parent no other row names yet.
+            unused = f' WHERE {key} NOT IN (SELECT "{name}" FROM "{table}")' if column['pk'] and len(keys) == 1 else ''
+            found = connection.execute(f'SELECT {key} FROM "{parent}"{unused} LIMIT 1').fetchone()
+            if found is None and required and parent not in _children:
+                fill_row(connection, parent, None, (*_children, table))
+                found = connection.execute(f'SELECT {key} FROM "{parent}"{unused} ORDER BY rowid DESC LIMIT 1').fetchone()
+            if found is not None:
+                names.append(name)
+                made.append(found[0])
+            continue
+        if column['dflt_value'] is not None and not column['pk']:
+            continue
+        if not required and not column['pk']:
+            continue
+        if name.endswith('_json'):
+            value = '{}'
+        elif name == 'change_set':
+            value = b'x'
+        elif kind.startswith('INT'):
+            value = next(_FILLED)
+        elif kind in ('TEXT', ''):
+            value = new_id()
+        else:
+            value = b'x'
+        names.append(name)
+        made.append(value)
+    own_key = made[names.index(keys[0]['name'])] if keys and keys[0]['name'] in names else None
+    made = [own_key if value is own else value for value in made]
+    connection.execute('PRAGMA ignore_check_constraints = ON')
+    try:
+        connection.execute(f'INSERT INTO "{table}"({",".join(chr(34) + name + chr(34) for name in names)}) '
+                           f'VALUES({",".join("?" * len(made))})', made)
+    finally:
+        connection.execute('PRAGMA ignore_check_constraints = OFF')

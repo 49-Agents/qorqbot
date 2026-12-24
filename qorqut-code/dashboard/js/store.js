@@ -57,6 +57,9 @@ function storeNotify(kind, scope) {
   storeBump(kind, scope);
   for (const sub of storeSubs) if (storeMatches(sub, kind, scope)) storeFire(sub);
 }
+// A page's own successful write announces itself the same way the server's change event will, so both land in one debounced run
+// of each subscriber instead of every view reading again by itself.
+function storeLocalChange(kind, scope) { storeNotify(kind, scope); }
 function storeInvalidateAll() {
   for (const sub of storeSubs) { for (const kind of sub.kinds) storeBump(kind, sub.scope); storeFire(sub); }
 }

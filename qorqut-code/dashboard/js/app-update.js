@@ -185,7 +185,7 @@ const appUpdate = (() => {
       if (first?.supported && first.last) {
         const text = first.last.ok ? `Qorqbot was updated to ${first.last.version}.`
           : `The update to ${first.last.version} was not installed. ${first.last.message || ''}`.trim();
-        notify({text, sub: 'Update', actions: [{label: 'OK', run: () => sharedController().run('dismiss')}]});
+        notify({update: true, text, sub: 'Update', actions: [{label: 'OK', run: () => sharedController().run('dismiss')}]});
       }
       return first;
     })();

@@ -314,7 +314,7 @@ test('the strip host and a fallback host share one read, paint the same chips an
   const dispose=context.queue.mountSignoffs(strip);
   const disposeFallback=context.queue.mountSignoffs(fallback);
   await new Promise(resolve=>setImmediate(resolve));
-  for(const host of [strip,fallback]){assert.match(host.innerHTML,/data-reminder-key="r"/);assert.match(host.innerHTML,/data-signoff-key="s"/);assert.equal(host.hidden,false);}
+  for(const host of [strip,fallback]){assert.match(host.innerHTML,/data-reminder-group="reminders"/);assert.match(host.innerHTML,/focus-group-count">1</);assert.match(host.innerHTML,/data-signoff-key="s"/);assert.equal(host.hidden,false);}
   assert.equal(reads,1);
   // An old server answer that still lists side chats or pins draws nothing for them.
   rows={items:[],side_chats:[{id:'chat',title:'Chat',preview:'Hello',unread:true}]};await context.queue.refresh();

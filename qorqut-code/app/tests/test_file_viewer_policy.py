@@ -2,7 +2,7 @@
 
 import unittest
 
-from qorqut.service.web import FILE_VIEWER_POLICY
+from qorqut.service.web import FILE_VIEWER_POLICY, ServiceBoundary
 
 
 class FileViewerPolicyTest(unittest.TestCase):
@@ -18,6 +18,12 @@ class FileViewerPolicyTest(unittest.TestCase):
         self.assertEqual(policy["script-src"], "'self'")
         self.assertEqual(policy["base-uri"], "'none'")
         self.assertEqual(policy["form-action"], "'none'")
+
+    def test_only_the_pdf_and_page_routes_may_be_framed_by_this_origin(self):
+        framed = ServiceBoundary.SAME_ORIGIN_FRAMED
+        self.assertIn("/api/root/files/page", framed)
+        self.assertNotIn("/api/root/files/download", framed)
+        self.assertNotIn("/api/root/files/content", framed)
 
 
 if __name__ == "__main__":

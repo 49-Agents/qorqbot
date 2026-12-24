@@ -87,6 +87,9 @@ class Google(Extension):
     def private_signoffs(self):
         return dict(self._gmail_hook("private_signoffs", {}))
 
+    # The Gmail send-status callback reads the jobs a held mail started and nothing else.
+    signoff_outcome_tables = frozenset({"jobs"})
+
     def signoff_outcomes(self):
         return dict(self._gmail_hook("signoff_outcomes", {}))
 
@@ -97,7 +100,7 @@ class Google(Extension):
         return dict(self._gmail_hook("error_statuses", {}))
 
     def calendar_providers(self):
-        return (CalendarProvider("google", self.calendar, connections=self.calendar.connections),)
+        return (CalendarProvider("google", self.calendar, connections=self.calendar.connections, sends_invitations=True),)
 
     def mail_accounts(self):
         """The Gmail account for the built-in engine, asked after every engine start; ``()`` while not connected."""

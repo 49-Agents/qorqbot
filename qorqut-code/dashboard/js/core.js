@@ -257,6 +257,7 @@ const api = async (p, opt = {}) => {
   }
   return body;
 };
+// Whatever `options` holds goes to fetch as it is (a decision asks for keepalive, so closing the tab right after a click still delivers it).
 const post = (p, body, options = {}) => api(p, {...options, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 // ---- failure wording: what happened and what to do next, in the owner's language
 const FAILURE_RESTART = "If it keeps happening, restart Qorqbot.";
@@ -348,14 +349,16 @@ const evUrl = p => "/api" + p;
 // wait in FIFO order. Each note expires after NOTE_MS, including its exit animation; hover, focus and
 // reply updates never extend that deadline. Its close button, or a click on the card, dismisses it early. A backlog longer than
 // NOTE_QUEUE_MAX folds its tail into one "N more" note so a burst never floods the corner.
-// `notify({text, sub?, color?, icon?, reminder?, actions?, onClick?, onDismiss?})`; `toast(text)` is the short form.
+// `notify({text, update: true, sub?, icon?, actions?})` shows an update card; any note without `update: true` is dropped. `toast(text)` is the short form and is therefore silent.
 // `actions` is a list of `{label, run}` shown as a Signoff action row under the text (the last one primary); a note with
 // actions stays until it is handled or closed. A `run` that rejects keeps the note and shows its error.
 const NOTE_MAX = 3, NOTE_MS = 10000, NOTE_EXIT_MS = 260, NOTE_QUEUE_MAX = 6;
 const _notes = { queue: [], live: 0, replies: new Map() };
 function notify(n) {
   if (typeof n === "string") n = { text: n };
-  if (!n || !n.text) return;
+  // The one notification card is the update card: only a note marked `update: true` is shown. Every other note
+  // (replies, reminders, calendar, errors, "decided elsewhere") is dropped here, so no caller needs its own pop-up style.
+  if (!n || !n.text || n.update !== true) return;
   // A reply card is keyed by agent: a newer reply updates the pending or visible card instead of stacking.
   if (n.replyAgentId) {
     const shown = _notes.replies.get(n.replyAgentId);

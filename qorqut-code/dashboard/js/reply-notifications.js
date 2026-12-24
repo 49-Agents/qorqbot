@@ -102,5 +102,7 @@ const replyNotifications=(()=>{
     return run();
   }
   onTabBack(()=>void refresh(),{focus:false});
+  // The server says when a reply source changed (the change kind `attention`); the poll above goes on at its own pace.
+  if(typeof onChange==='function')onChange(['attention'],null,()=>void refresh());
   return {start:poll,refresh,unread,unreadAgent,unreadChat,paint:paintDots,open};
 })();

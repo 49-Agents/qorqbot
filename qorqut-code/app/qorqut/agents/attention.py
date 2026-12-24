@@ -4,7 +4,7 @@ A board is not a second record of who does what. The Task says that: its recorde
 each recorded worker that keeps a board, for as long as the Task is open and not archived, and it is written by
 ``follow_task`` in the same transaction as the Task write that changed the workers or the state. Adding a Task to a
 board records the board's agent as a worker of the Task; removing it takes the agent off the Task. Focus is a pointer
-to one of the board's Tasks, and focusing on an open Task marks it working.
+to one of the board's Tasks, and focusing on an open, waiting or blocked Task marks it working.
 """
 
 
@@ -148,8 +148,8 @@ class Attention:
                 'owner_requested': {'type': 'boolean'}, 'rationale': {'type': 'string', 'maxLength': 4000}}, ('membership_id', 'expected_membership_revision')),
             # Focus is a pointer to the Task; what is being done is the Task's own next_step. ``intent`` is still accepted.
             'attention_focus_set': ({'focus': REF, 'task': TASK, 'intent': {'type': 'string', 'maxLength': 1000},
-                'expected_revision': REV}, ('focus', 'task', 'expected_revision')),
-            'attention_focus_clear': ({'expected_revision': REV}, ('expected_revision',)),
+                'expected_revision': REV}, ('focus', 'task')),
+            'attention_focus_clear': ({'expected_revision': REV}, ()),
             'attention_workflow_update': ({'run_id': ID, 'expected_revision': REV,
                 'state': {'enum': ['blocked', 'ready', 'detached']}, 'blocker_key': ID,
                 'reason': {'type': 'string', 'maxLength': 2000}, 'resume_context': {'type': 'string', 'maxLength': 4000},
@@ -160,8 +160,13 @@ class Attention:
                       'attention_focus_set': (Ref(('focus',)), Ref(('task',), kind='task')),
                       'attention_workflow_update': (Ref(('related_refs', '*')),)}
         kinds = {**KINDS, 'signoff': reference_kind(self.app.signoffs)}
+        descriptions = {
+            'attention_focus_set': 'Point your todo_focus at the Task you are working on: pass the same Task reference as focus and task. An open, waiting or blocked Task is marked working in the same write; a Task that needs input cannot take a focus until its request is answered. expected_revision is optional: when given, the call is refused only if your own todo_focus changed since that revision.',
+            'attention_focus_clear': 'Clear your todo_focus. expected_revision is optional: when given, the call is refused only if your own todo_focus changed since that revision.',
+        }
         for name, (fields, required) in ops.items():
             self.app.registry.register(OperationDescriptor(name, schema({**shared, **fields}, required), **common,
+                description=descriptions.get(name, ''),
                 complete_references=References(*references[name], kinds=kinds) if name in references else None,
                 prepare=lambda c,a,o,u,op=name:self.prepare(op,c,a,u), apply=self.apply))
         # Same records and policy checks under the current product vocabulary.
@@ -239,7 +244,7 @@ class Attention:
         data = dict(row) if row else {'agent_id': agent_id, 'revision': 0, 'focus_json': None, 'work_task_json': None,
             'intent': '', 'focus_generation': 0, 'focus_started_at': None, 'last_agent_activity_at': None,
             'last_owner_message_at': None, 'board_mode': 'empty', 'board_due_at': None, 'focus_due_at': None,
-            'reminder_sequence': 0, 'updated_at': None}
+            'reminder_sequence': 0, 'updated_at': None, 'focus_revision': 0, 'board_reminded_key': None}
         for key in ('focus_json', 'work_task_json'):
             if isinstance(data[key], str): data[key] = json.loads(data[key])
         return data
@@ -337,9 +342,9 @@ class Attention:
         return descriptor.apply(selected, plan, uow)['task']
 
     def start_work(self, ctx, uow, ref):
-        """Focusing on an open Task is starting it, so the Task says working in the same write."""
+        """Focusing on an open, waiting or blocked Task marks it working in the same write."""
         task = self.task(ctx, ref, uow, lifecycle_only=True)
-        if task['status'] == 'open':
+        if task['status'] in ('open', 'waiting', 'blocked'):
             self.write_task(ctx, uow, ref, task['revision'], {'status': 'working'})
 
     def release(self, uow, rows, actor_id, rationale):
@@ -435,14 +440,14 @@ class Attention:
         if changed or state['intent'] != intent:
             self.ensure(uow,agent)
             if changed: self.cancel_reminders(uow,agent,now)
-            uow.connection.execute('UPDATE agent_attention SET focus_json=?,work_task_json=?,intent=?,focus_generation=focus_generation+?,focus_started_at=?,focus_due_at=?,board_due_at=NULL,updated_at=?,revision=revision+1 WHERE agent_id=?',
-                (json.dumps(args['focus']),json.dumps(args['task']),intent,int(changed),now if changed else state['focus_started_at'],None if changed else state['focus_due_at'],now,agent))
+            uow.connection.execute('UPDATE agent_attention SET focus_json=?,work_task_json=?,intent=?,focus_generation=focus_generation+?,focus_started_at=?,focus_due_at=?,board_due_at=NULL,updated_at=?,focus_revision=CASE WHEN ? THEN revision+1 ELSE focus_revision END,revision=revision+1 WHERE agent_id=?',
+                (json.dumps(args['focus']),json.dumps(args['task']),intent,int(changed),now if changed else state['focus_started_at'],None if changed else state['focus_due_at'],now,int(changed),agent))
 
     def clear_focus(self, uow, agent_id, reason):
         state = self.state(uow, agent_id)
         if not state['focus_json']: return
         now = timestamp(self.clock)
-        uow.connection.execute("UPDATE agent_attention SET focus_json=NULL,work_task_json=NULL,intent='',focus_generation=focus_generation+1,focus_started_at=NULL,focus_due_at=NULL,board_due_at=NULL,board_mode='empty',updated_at=?,revision=revision+1 WHERE agent_id=?", (now, agent_id))
+        uow.connection.execute("UPDATE agent_attention SET focus_json=NULL,work_task_json=NULL,intent='',focus_generation=focus_generation+1,focus_started_at=NULL,focus_due_at=NULL,board_due_at=NULL,board_mode='empty',updated_at=?,focus_revision=revision+1,revision=revision+1 WHERE agent_id=?", (now, agent_id))
         self.cancel_reminders(uow, agent_id, now, focus_only=True)
 
     def cancel_reminders(self, uow, agent, now, *, focus_only=False):
@@ -474,16 +479,16 @@ class Attention:
             return {**ref, 'label': row['workflow_name']}
         return self.runtime.focus.resolve(ctx, ref, uow)
 
-    def board_mode(self, uow, agent_id):
+    def counted_tasks(self, uow, agent_id):
         # Timer checks run inside write transactions. Do not hydrate task threads,
         # relationships and worker projections just to inspect lifecycle state.
         from qorqut_operations.tasks.scope import task_context
         try: ctx = self.app.policy.context_for(agent_id, project_id=None, review_project_id=None, uow=uow)
-        except DomainError: return 'empty'
+        except DomainError: return []
         scopes = {}
-        tasks = []
+        tasks, references = [], []
         coordinator = configured_ordubashy(uow)
-        for row in uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=?', (agent_id,)):
+        for row in uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=? ORDER BY created_at,id', (agent_id,)):
             project_id = row['task_project_id']
             try:
                 if project_id not in scopes:
@@ -501,16 +506,38 @@ class Attention:
                 if (task and not task.get('archived') and task.get('created_at') == row['task_created_at']
                         and acts_on(task, agent_id, coordinator)):
                     tasks.append(task)
+                    references.append({'type': 'task', 'id': row['task_id'], 'project_id': project_id})
             except DomainError as error:
                 if error.code not in UNREADABLE: raise
         projected = self.app.signoffs.sources.project_tasks(ctx, tasks, uow)
-        if any(task['status'] in ('open', 'working') for task in projected):
-            return 'normal'
-        # A parked Task snoozed to a later time was deferred on purpose and its snooze ending reaches the agent through
-        # the inbox, so it asks for no reassessment until then. A board holding only such Tasks is quiet.
         now = timestamp(self.clock)
-        return 'reassess' if any(task['status'] in ('blocked', 'waiting', 'needs_input')
-                                 and not (task.get('snoozed_until') or '') > now for task in projected) else 'empty'
+        parked = [(ref, task) for ref, task in zip(references, projected)
+                  if task['status'] in ('waiting', 'blocked') and not (task.get('snoozed_until') or '') > now
+                  and not (task.get('due') or '') > now[:10]]
+        parked_keys = {(ref['project_id'], ref['id']) for ref, _ in parked}
+        blocked = set()
+        if parked:
+            wanted = json.dumps([{'id': ref['id'], 'project_id': ref['project_id']} for ref, _ in parked])
+            blocked = {(row[0], row[1]) for row in uow.connection.execute(
+                "SELECT DISTINCT r.project_id,r.from_id FROM relationships r JOIN tasks b "
+                "ON b.project_id IS r.project_id AND b.id=r.to_id JOIN json_each(?) p "
+                "ON json_extract(p.value,'$.id')=r.from_id AND json_extract(p.value,'$.project_id') IS r.project_id "
+                "WHERE r.from_type='task' AND r.to_type='task' AND r.role='blocked_by' "
+                "AND b.archived=0 AND b.status NOT IN ('done','cancelled')", (wanted,))}
+        parked_keys -= blocked
+        counted = []
+        for ref, task in zip(references, projected):
+            if task['status'] in ('open', 'working') and not (task.get('snoozed_until') or '') > now:
+                counted.append({'ref': ref, 'task': task, 'mode': 'normal'})
+            elif (ref['project_id'], ref['id']) in parked_keys:
+                counted.append({'ref': ref, 'task': task, 'mode': 'reassess'})
+        return counted
+
+    def board_mode(self, uow, agent_id):
+        counted = self.counted_tasks(uow, agent_id)
+        if any(item['mode'] == 'normal' for item in counted):
+            return 'normal'
+        return 'reassess' if counted else 'empty'
 
     def reminder_eligible(self, uow, agent_id, *, consumer_id, binding_generation, focus_generation, kind):
         """Recheck current identity, binding and source authority before delivery."""
@@ -797,8 +824,13 @@ class Attention:
             self.alias_authorize(ctx, op, uow)
             op = op.replace('todo_', 'attention_', 1)
         state = self.state(uow, agent)
-        if 'expected_revision' in args and args['expected_revision'] != state['revision']:
-            raise DomainError('revision_conflict', 'Todo changed; reread it', current_revision=state['revision'])
+        if 'expected_revision' in args:
+            if op in ('attention_focus_set', 'attention_focus_clear'):
+                if args['expected_revision'] < state['focus_revision']:
+                    raise DomainError('revision_conflict', 'Your todo_focus changed since you last read your Todo; reread it',
+                                      current_revision=state['revision'])
+            elif args['expected_revision'] != state['revision']:
+                raise DomainError('revision_conflict', 'Todo changed; reread it', current_revision=state['revision'])
         if op in ('attention_focus_set', 'attention_workflow_update') and not (
                 ctx.principal_kind == 'agent' and ctx.principal_id == agent):
             # A manager reads and curates membership; the native focus stays the board agent's own declaration. A manager
@@ -815,12 +847,14 @@ class Attention:
                     raise DomainError('validation_error', 'A worker sets its todo_focus on its exact Todo Task; use the same Task reference for focus and task')
                 membership = self.task_membership(uow, agent, args['task'])
                 if not membership or membership['task_created_at'] != task['created_at']: raise DomainError('not_found', 'Work item is not on Todo')
-                # Focus says the agent is working on the Task, so a paused Task cannot take a plain Task focus; writing
-                # it as paused clears one (``release_focus``). A workflow focus keeps its own pause and detach rules.
-                if args['focus']['type'] == 'task' and task.get('status') in PAUSED:
-                    label = {'waiting': 'waiting', 'blocked': 'blocked', 'needs_input': 'needs input'}[task['status']]
-                    raise DomainError('validation_error', f'This Task is {label}. If you are resuming it, set its status '
-                                      'to working first, then set your todo_focus on it.')
+                if args['focus']['type'] == 'task' and task.get('status') == 'needs_input':
+                    requests = task['input_requests']
+                    first = requests[0]
+                    waiting = 'a request you cannot read' if first.get('unavailable') else f'"{first["title"]}"'
+                    if len(requests) > 1:
+                        waiting += f' and {len(requests) - 1} more'
+                    raise DomainError('validation_error', f"This Task needs input: it waits for the owner's answer on {waiting}. "
+                                      'It can be worked on again when that is answered.')
                 if not isinstance(args.get('intent', ''), str) or len(args.get('intent', '')) > 1000: raise DomainError('validation_error', 'Intent must contain at most 1000 characters')
                 self.resolve(self.board_context(ctx, agent, uow), agent, args['focus'], uow)
                 if args['focus']['type'] == 'workflow':

@@ -800,7 +800,7 @@ class TaskOperations:
         for kind, identity in sorted(wanted - old):
             create_edge(builder, source, {"type": kind, "id": identity}, role)
 
-    def apply(self, ctx, plan, uow):
+    def apply(self, ctx, plan, uow, *, announce=True):
         ctx = task_context(ctx, plan.arguments, uow)
         messages = [change for change in plan.changes if change.resource.resource_type == "thread_messages"]
         if messages:
@@ -818,7 +818,7 @@ class TaskOperations:
                    and change.resource.resource_id != identity}
         apply_records(ctx, plan, uow)
         after = events.state(uow, ctx.project_id, identity)
-        event_id = self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages])
+        event_id = self.announce(ctx, uow, plan, before, after, [plain(change.values) for change in messages], emit=announce)
         for child_id, earlier in carried.items():
             later = events.state(uow, ctx.project_id, child_id)
             events.record_change(uow, ctx.project_id, earlier, later, ctx.principal_id)
@@ -834,7 +834,7 @@ class TaskOperations:
                 result["handoff"].update(state="queued", inbox_event_id=event_id)
         return result
 
-    def announce(self, ctx, uow, plan, before, after, comments):
+    def announce(self, ctx, uow, plan, before, after, comments, *, emit=True):
         """Follows, the thread's system entry and the one event of an operation, derived from the committed difference."""
         item = ThreadItem(ctx.project_id, "task", after["row"]["id"])
         row = after["row"]
@@ -855,7 +855,7 @@ class TaskOperations:
             written = ([entry] if entry else []) + written
         kinds = events.event_kinds(before, after, commented=bool(comments))
         event_id = None
-        if kinds:
+        if kinds and emit:
             targets = events.assignment_targets(uow, before, after)
             if plan.operation_name == "tasks_delegate":
                 # A revised hand-off to the same worker is still required inbox work.

@@ -43,6 +43,9 @@ class Telegram(Extension):
     def owner_notifications(self):
         return self.notifications
 
+    # The reply hook reads its messages and, to know which agents are current globals, their profiles and principals.
+    reply_notification_tables = frozenset({'telegram_messages', 'agent_profiles', 'principals'})
+
     def reply_notifications(self, uow):
         from .reply_notifications import replies
         return replies(uow)

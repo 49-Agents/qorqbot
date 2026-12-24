@@ -30,6 +30,12 @@ No model writes a summary of the conversation.
 gets less: 70% of that window, or 45,000 tokens before its end, whichever
 comes first.
 
+An earlier wrap-up notice goes out 50,000 tokens before that limit, provided
+that point is at least half the limit. With no reported window, or a window of
+1,000,000, the notice is at 250,000 tokens; with a 200,000-token window it is
+at 90,000. A 100,000-token window gets no earlier notice. The agent is asked to
+finish an almost-ready owner answer and avoid starting long work.
+
 The context size comes from the client. The Claude driver reads the `usage` of
 every model request of the session itself (not of a subagent) and reports it in
 a `usage` event each time it has moved by 10,000 tokens, and again when a turn
@@ -49,6 +55,10 @@ no flow are looked at once every 5 seconds (`CHECK_SECONDS`): the state folders
 list the running sessions, and each one is asked for its state. A session that is
 not running is never read, started or woken.
 
+Before the handoff limit, the wrap-up notice is sent once per conversation. It
+creates no flow or `compactions` row. A refused send is retried, and its fixed
+message id lets the host discard a repeat after a service restart.
+
 1. **Ask.** `CompactionHandoff.ask` creates the row and fixes the list of owner
    messages the handoff answers for. The request goes to the host as a plain
    message, also while a turn is running; the agent then gets it when its
@@ -56,9 +66,9 @@ not running is never read, started or woken.
 2. **File.** The agent files any rule the owner stated on how agents work
    (`experience_observation_file`), then calls `compaction_handoff_file` once, from
    memory. The call is refused as a whole, with every reason, if a listed
-   message has no status, or Ordubashy's open one names no Task. Another agent's
-   open message may name none, and a Task the agent may not write on is a reason
-   in that list, not a bare denial.
+   message has no status, or Ordubashy's `partly` or `remaining` message names no
+   Task. Another agent may name none for those statuses, and a Task the agent may
+   not write on is a reason in that list, not a bare denial.
 3. **Stop.** After the filing the controller waits for the turn to end. A turn
    that goes on for two minutes is interrupted.
 4. **Replace.** `SessionOpener.replace` closes the host and starts a fresh
@@ -82,9 +92,11 @@ its own. If that turn also ends without one, or nothing is filed within 15
 minutes, the conversation is replaced anyway. The opening then says no handoff
 was filed and gives every message without a status.
 
-The request and the opening both start with a tag (`<qorqut-handoff-request>`,
-`<qorqut-handoff>`), so Chat does not show them as the owner's words and the
-owner-turn index never holds them.
+The notice, request and opening start with tags (`<qorqut-handoff-notice>`,
+`<qorqut-handoff-request>`, `<qorqut-handoff>`), so Chat does not show them as
+the owner's words and the owner-turn index never holds them. Assistant text
+after the request is hidden until the next visible owner message, and produces
+no reply completion or unread notification. Tool calls are projected as usual.
 
 If the service restarts, the session closes or the owner ends it, the flow in
 memory is dropped. It continues from its row when the same conversation runs
@@ -97,10 +109,16 @@ again. A request is never sent to another conversation.
 takes:
 
 - `messages`: one entry per listed message with `status` (`done`, `partly`,
-  `remaining`), a `note`, and for an open one the `task_id` that holds it and an
-  optional `next_step`. Ordubashy must name the Task. Any other agent leaves
-  `task_id` out when no Task holds the work; the opening then shows the status
-  and note without a Task to read.
+  `remaining` or `on_tasks`) and a `note` on what was done so far. Use `on_tasks`
+  once every part still open is held by an open Task: give `parts` (one to eight
+  entries, each with `task_id`, `part` saying what it holds, and optional
+  `next_step`) instead of `task_id` and `next_step` on the message. Each Task
+  must be open, unarchived and writable by the filer. Use `partly` or `remaining`
+  for a message the agent must come back to itself: a part with no Task yet, or
+  an answer still owed to the owner. For those statuses, give the `task_id` that
+  holds the work and an optional `next_step`. Ordubashy must name the Task. Any
+  other agent leaves `task_id` out when no Task holds the work; the opening then
+  shows the status and note without a Task to read.
 - `tasks`: notes for Tasks that no owner message is tied to.
 - `stopped`: the step in progress, the last action and its result, the next
   action, and what is being waited on.
@@ -108,9 +126,17 @@ takes:
   leave it out, and the opening then has no section for it.
 - `not_recorded`: anything that sits on no record.
 
-Filing is what records it. Each note is written onto the Task it names as a
-comment, and a next step is set there, through the Task engine's own
-operations. The owner's words are never copied into a Task note. An agent whose
+Filing is what records it. Changed notes are written onto the Task as a comment,
+and a next step is set there, through the Task engine's own operations. An
+entry unchanged since the last opened handoff writes nothing on its Task, while
+remaining in the filing and the opening. Entries may repeat the same note and
+next step with whitespace differences, or start their note with `Unchanged` and
+leave the next step absent or equal; an owner's message must also keep its
+status for the latter form. A part of an `on_tasks` entry always writes. Where
+every entry for a Task is unchanged, the result says nothing was written. The
+stopped and also-open notes still write.
+Handoff notes keep the thread entry and Task change, but create no inbox events.
+The owner's words are never copied into a Task note. An agent whose
 role may not write on Tasks (the Learning Applier) can name none: its filing
 says what matters in the notes.
 
@@ -118,7 +144,8 @@ Both tools are for an agent in person, and each agent reads and files only its
 own handoff. A delegated identity and the owner are refused.
 
 A message that is `partly` or `remaining` is listed again in the next handoff
-until one marks it `done`.
+until one marks it `done` or `on_tasks`. An `on_tasks` message is shown once
+more in the opening, with each part and its Task, and is not listed after that.
 
 ## The log
 
@@ -140,7 +167,8 @@ Chat is open, what was on screen stays where it is and the fresh conversation
 follows below it. When Chat is opened on a fresh conversation that is still
 shorter than a page, the newest page of the one before is brought in at once.
 "Load older messages" (scrolling up) goes on into earlier pages and earlier
-conversations. The request and the opening stay hidden.
+conversations. The notice, request, opening and the assistant's handoff turn
+stay hidden.
 
 The fresh conversation is selected a moment before its row records the link
 (`opened`), so Chat keeps the conversation on screen above a fresh one that
@@ -213,6 +241,8 @@ outside the repository.
 - Only the Claude driver reports the context size while a run goes on.
 - With `only`, nothing compacts the conversation if this flow keeps failing: it
   grows towards the model's own limit until a replacement succeeds.
+- While the indexer catches up on a backlog larger than the reader's window cap,
+  assistant text after a request in the unscanned gap can appear until indexing reaches it.
 - A fresh conversation that came up and bound but did not take the opening (the
   host failed between the two) runs without the handoff. Its row stays
   unopened, the Task notes are already written, and the next handoff lists the

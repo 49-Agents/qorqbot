@@ -5,11 +5,73 @@ import json
 import threading
 
 from qorqut_operations.contracts import DomainError
+from qorqut.extensions import Extension
 from qorqut.management.identity import installation_owner, private_participants
 from qorqut.native_chat import store as native_store
 
 
 COMMUNICATION_PAGE = 200
+
+# Every table the reply items read (``_items``), declared so a tag can follow these tables alone. Who the owner is and what the
+# context may reach (``installation``, ``principals``, ``agent_profiles``, ``projects``), the conversations, their messages and
+# the owner's read boundary, the completed replies and their read boundary, and each source a conversation hangs on, whose
+# presence and visibility decide whether a thread is listed: Tasks (and where one moved), Tables, Signoffs and Focus cards. A
+# test runs the build under SQLite's authorizer and fails when it reads a table that is not named here.
+ITEM_TABLES = frozenset({
+    'installation', 'principals', 'agent_profiles', 'projects',
+    'owner_conversations', 'owner_conversation_messages', 'owner_conversation_reads',
+    'native_replies', 'native_reads',
+    'tasks', 'task_moves', 'data_tables', 'signoffs', 'focus_cards',
+})
+# What ``_communications`` adds for the reply-notifications route (the attention queue does not read it).
+COMMUNICATION_TABLES = frozenset({'agent_messages', 'principals', 'agent_profiles'})
+
+
+# The tables whose writes are the owner's replies and unread markers (conversation messages and the owner's read boundary, finished
+# replies and their read boundary, agent messages): a commit touching one raises the change kind ``attention``, so the
+# dashboard reads the reply notifications again at once instead of at its next poll. Tables an extension's hook reads for its own
+# messages are added at start (``qorqut.attention_queue.watch``).
+ATTENTION_TABLES = frozenset({
+    'owner_conversation_messages', 'owner_conversation_reads', 'native_replies', 'native_reads', 'agent_messages',
+})
+
+
+def _hook_tables(extensions):
+    """The tables the reply hooks of these extensions read; None when one of them has a hook and does not say which."""
+    found = set()
+    for extension in extensions:
+        if type(extension).reply_notifications is Extension.reply_notifications:
+            continue
+        declared = getattr(extension, 'reply_notification_tables', None)
+        if declared is None:
+            return None
+        found.update(declared)
+    return frozenset(found)
+
+
+def hook_tables(runtime):
+    """The tables the selected extensions' reply hooks read, or None when a hook does not declare them."""
+    return _hook_tables(runtime.selection.extensions)
+
+
+def source_version(changes, tables):
+    """What versions a read of ``tables``: their write versions, or every write while a reply hook has not declared its tables.
+    Read it before the read it versions."""
+    if tables is None:
+        return list(changes.database_version())
+    return list(changes.tables_version(tables))
+
+
+def items_version(runtime, changes):
+    """The version of the reply items build (``_items``), which the attention queue and the reply route share."""
+    hooks = hook_tables(runtime)
+    return source_version(changes, None if hooks is None else ITEM_TABLES | hooks)
+
+
+def replies_version(runtime, changes):
+    """The version of everything the reply-notifications route answers with."""
+    hooks = hook_tables(runtime)
+    return source_version(changes, None if hooks is None else ITEM_TABLES | COMMUNICATION_TABLES | hooks)
 
 
 def _communications(uow, after):
@@ -35,7 +97,7 @@ def _communications(uow, after):
 
 # The last reply items built for each caller context, shared by the attention queue and the reply-notifications route, which
 # the dashboard polls separately: the second poll after an unchanged database reuses the first one's build. An entry is kept
-# only under the change feed's database version read before its build (``ChangeFeed.database_version``), so any later write
+# only under the version of the tables it reads (``items_version``), read before its build, so any later write to one of them
 # makes it unusable; every read still opens its own unit and passes the owner check.
 _SHARED_LOCK = threading.Lock()
 _SHARED = {}
@@ -121,14 +183,18 @@ def _items(runtime, ctx, uow):
     return items
 
 
-def replies(runtime, ctx, include_communications=False, communications_after=None):
+def replies(runtime, ctx, include_communications=False, communications_after=None, *, owner=None):
+    """The owner's reply notifications. ``owner`` is the installation owner the request already resolved; when it is not given,
+    it is looked up in this read."""
     if communications_after is not None and (isinstance(communications_after, bool) or not isinstance(communications_after, int) or communications_after < 0):
         raise DomainError('validation_error', 'communications_after must be a non-negative integer')
     changes = getattr(runtime, 'changes', None)
     # Read before the unit opens, so a write committed during the build leaves the shared entry behind, never ahead.
-    version = changes.database_version() if changes is not None else None
+    version = items_version(runtime, changes) if changes is not None else None
+    if owner is not None and (ctx.principal_kind != 'human' or ctx.principal_id != owner):
+        raise DomainError('forbidden', 'Reply notifications are owner-only')
     with runtime.database.read() as uow:
-        if ctx.principal_kind != 'human' or ctx.principal_id != installation_owner(uow):
+        if owner is None and (ctx.principal_kind != 'human' or ctx.principal_id != installation_owner(uow)):
             raise DomainError('forbidden', 'Reply notifications are owner-only')
         items = _shared(changes, ctx, version)
         if items is None:

@@ -13,8 +13,9 @@ filed), ``project_hierarchy`` (subprojects), ``context_step_aside`` (a blocked C
 ``action_digest`` (the daily Action digest's backlog and cursor), ``installed_extensions`` (the status of each installed
 extension and the agents it is switched on for), ``extension_deliveries`` (the record of extension texts delivered to
 agents), ``delta_proposal_targets`` (where a delta proposal's change lands: core, a plugin or an extension),
-``observation_classes`` (the class of an observation and the Trace events that show it) and ``workflow_runs`` (the
-runs of saved workflows by agents, and the schedules that make them).
+``observation_classes`` (the class of an observation and the Trace events that show it), ``workflow_runs`` (the
+runs of saved workflows by agents, and the schedules that make them) and ``attention_state`` (the focus revision
+and the last reminded board key).
 
 Run ``python -m qorqut.migration.upgrade COMMAND --instance-root ROOT`` with the
 target component selection and optional --extensions-config.
@@ -54,9 +55,8 @@ from qorqut_operations.storage.sqlfunctions import install_sql_functions
 from qorqut.composition.assembly import HostComposition, host_contributions
 from qorqut.composition.extension_tables import recorded
 from qorqut.extensions import NO_EXTENSIONS
-from qorqut.migration import (action_digest, context_step_aside, delta_proposal_targets, extension_deliveries,
-                              installed_extensions, observation_classes, project_hierarchy, rule_checks,
-                              workflow_runs)
+from qorqut.migration import (action_digest, attention_state, context_step_aside, delta_proposal_targets, extension_deliveries,
+                              installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -65,7 +65,7 @@ from qorqut.service.ownership import InstanceOwnership
 # strip(contribution), forward(connection, objects), backward(connection) and held_rows(connection). One that changes
 # the definition of an existing object also names it in CHANGED.
 TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions, extension_deliveries,
-              delta_proposal_targets, observation_classes, workflow_runs)
+              delta_proposal_targets, observation_classes, workflow_runs, attention_state)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 

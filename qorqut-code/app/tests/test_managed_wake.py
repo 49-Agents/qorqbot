@@ -128,6 +128,14 @@ class OpenerUnitTests(WakeCase):
         self.assertNotIn("role", WAKE_TEXT.lower())
         self.assertEqual(len(self.managed.first), 1)
 
+    def test_attention_wake_explains_the_todo_reminder(self):
+        self.owner_row()
+        self.managed.on_open, self.managed.on_first = None, self.bring_up
+        self.opener.wake(self.profile(), "attention", wait=True)
+        self.assertEqual([text for _, text, _ in self.managed.first], [
+            '<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. '
+            'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'])
+
     def test_a_wake_of_an_open_agent_opens_nothing(self):
         self.open()
         self.assertEqual(self.opener.wake(self.profile(), "inbox", wait=True), "live")

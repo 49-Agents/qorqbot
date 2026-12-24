@@ -525,6 +525,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     core_validators = {"agent-terminal-control": validate_terminal_package, "email-management": validate_email_guidance_package}
     require_additive_registrations(database.assembly, selection, core_validators)
     changes = require_change_feed(database.assembly.change_publisher)
+    from qorqut import attention_queue
+    attention_queue.watch(changes, selection)       # before any request: the owner's attention tags follow these tables
     locks = lock_paths(paths)
     catalog = Catalog(database, paths.runtime, registry)
     resolver = AgentConfigResolver(database, paths, registry, catalog=catalog, native_connections=selection.native_connections,
@@ -708,7 +710,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     inbox.delivery = lambda agent_id: delivery_view(runtime.inbox_nudges, agent_id)
     from qorqut.calendar.operations import CalendarOperations
     runtime.calendar = CalendarOperations(
-        runtime, providers=selection.calendar_providers, connections=selection.calendar_connections).register()
+        runtime, providers=selection.calendar_providers, connections=selection.calendar_connections,
+        sends_invitations=selection.calendar_sends_invitations).register()
 
     from .local import LocalFiles
     from qorqut.inbox.focus import FocusService

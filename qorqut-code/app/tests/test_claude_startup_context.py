@@ -209,12 +209,12 @@ class StartHookTests(unittest.TestCase):
         self.assertEqual(submit(opening.replace("only now", "earlier"))["decision"], "block")
         backend.post.assert_not_called()
         self.assertNotIn("decision", submit("The incumbent can still resume.", closed))
-        with mock.patch("qorqut.bootstrap.claude_session.prepare_with_retry",
-                        side_effect=DomainError("bootstrap_pending", "Preparation pending")):
-            self.assertEqual(submit(opening)["decision"], "block")
         self.assertFalse(compaction_opening.staged(self.root, "one-handoff").get("received"))
         self.assertEqual(submit("An early owner message.")["decision"], "block")
-        admitted = submit(opening)
+        # A refresh that is only pending does not hold the exact opening back: the instructions are in the start file.
+        with mock.patch("qorqut.bootstrap.claude_session.prepare_with_retry",
+                        side_effect=DomainError("bootstrap_pending", "Preparation pending")):
+            admitted = submit(opening)
         self.assertNotIn("decision", admitted)
         actual = admitted.get("hookSpecificOutput", {}).get("additionalContext", "")
         for role_text in ('<skill name="role"', "invoke the `role` skill", "role skill in"):
@@ -258,6 +258,31 @@ class StartHookTests(unittest.TestCase):
         self.assertEqual(json.loads(result.getvalue())["decision"], "block")
         self.assertIn("internal_error", diagnostics.getvalue())
         self.assertFalse(compaction_opening.staged(self.root, "handoff").get("received"))
+
+    def test_a_pending_refresh_still_admits_the_exact_opening_once(self):
+        successor = "00000000-0000-4000-8000-000000000003"
+        opening = "<qorqut-handoff>Resume the open work.</qorqut-handoff>"
+        compaction_opening.stage(self.root, "handoff", "previous", opening)
+        backend = SimpleNamespace(post=lambda *_args: self.response)
+
+        def submit(text):
+            result = io.StringIO()
+            with (mock.patch("qorqut.bootstrap.claude_session.snapshot_transcript"),
+                  mock.patch("qorqut.bootstrap.claude_session.prepare_with_retry",
+                             side_effect=DomainError("bootstrap_pending", "Preparation pending"))):
+                run({"hook_event_name": "UserPromptSubmit", "session_id": successor, "prompt": text},
+                    self.registration_path, runtime="claude-code", client_factory=lambda _: backend,
+                    stream=result, diagnostics=io.StringIO())
+            return json.loads(result.getvalue())
+
+        self.assertEqual(submit("Another prompt first.")["decision"], "block")
+        self.assertFalse(compaction_opening.staged(self.root, "handoff").get("received"))
+        admitted = submit(opening)
+        self.assertNotIn("decision", admitted)
+        self.assertIn("bootstrap_pending", admitted["hookSpecificOutput"]["additionalContext"])
+        marker = compaction_opening.staged(self.root, "handoff")
+        self.assertEqual((marker["received"], marker.get("published")), (successor, True))
+        self.assertIsNone(compaction_opening.pending(self.root, successor, "An ordinary follow-up."))
 
     def test_unconfirmed_output_does_not_release_other_prompts(self):
         class BrokenOutput(io.StringIO):

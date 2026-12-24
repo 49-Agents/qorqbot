@@ -46,6 +46,8 @@ LOG = logging.getLogger(__name__)
 # Starts with an opening tag, so Chat shows it as an internal notice and not as something the owner said.
 WAKE_TEXT = ('<qorqut-wake>\nQorqut started this session because input is waiting for you. It is delivered next; '
              'handle it when it arrives. This notice needs no reply.\n</qorqut-wake>')
+ATTENTION_WAKE_TEXT = ('<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. '
+                       'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>')
 # The first message of an agent that Ordubashy starts or restarts: nothing is waiting for it, so the notice says what to do.
 START_TEXT = f"<qorqut-wake>\n{clients.TAKE_UP_WORK}\n</qorqut-wake>"
 OFF_STATES = frozenset({"stopped"})
@@ -315,7 +317,8 @@ class SessionOpener:
                 return "live"
             with self._guard:
                 episode = self._episodes.setdefault(agent_id, uuid.uuid4().hex)
-            self._bound(profile, START_TEXT if source == "ordubashy" else WAKE_TEXT, f"wake:{episode}", False, deadline, total)
+            text = START_TEXT if source == "ordubashy" else ATTENTION_WAKE_TEXT if source == "attention" else WAKE_TEXT
+            self._bound(profile, text, f"wake:{episode}", False, deadline, total)
         except DomainError as error:
             self._failed(agent_id, error)
             raise self._failure(error) from None

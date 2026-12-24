@@ -50,6 +50,11 @@ const attentionQueue = {signoffViewed: s => viewedSignoffs.push(s.id), refreshSi
   signoffIcon: s => `<span class="attention-signoff" data-kind="${s.input?.kind || s.operation_name}"><svg viewBox="0 0 24 24"></svg></span>`};
 </script>
 <script src="../../js/relative-time.js"></script>
+<script>
+// core.js's shared session read and failure helper, which the Signoff views use; here the fixture's own `api` answers /session.
+let sessionRequest=null;const loadSession=()=>state.session?Promise.resolve(state.session):(sessionRequest||=api('/session').then(body=>state.session=coreData(body)).catch(()=>null).finally(()=>{sessionRequest=null;}));
+const failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script>
 <script src="../../js/signoffs.js"></script>
 <script src="../../../../extensions/qorqut-fastmail/qorqut_fastmail/assets/fastmail.js"></script>
 <script>

@@ -399,20 +399,21 @@ class HTTPAPI:
             if parts == ["root", "attention-queue"] and request.method in {"GET", "POST"}:
                 if request.headers.get("authorization") is not None:
                     raise DomainError("forbidden", "Attention queue is for the owner's dashboard")
-                from qorqut.attention_queue import preferences_state, queue
+                from qorqut.attention_queue import preferences_state, queue, queue_version
                 context, _ = self.context(actor)
                 body = await read_json(request, limit=131072) if request.method == "POST" else None
                 async def produce():
-                    data = await anyio.to_thread.run_sync(partial(queue, self.runtime, context, body))
+                    data = await anyio.to_thread.run_sync(partial(queue, self.runtime, context, body, owner=actor.principal.id))
                     return response(OperationResult.ok(data, request_id=request_id))
                 if request.method == "POST":
                     result = await produce()
                 else:
-                    # The queue reads tables no kind versions, the owner's viewed and discarded files, and today's date
-                    # (the discard retention window); due reminders are stored state that the reminder pass writes. Each is
-                    # in the tag, read before the build, so a 304 never answers for a queue that may have changed.
+                    # The queue reads tables no kind versions (their own write versions are in the tag: ``queue_version``), the
+                    # owner's viewed and discarded files, and today's date (the discard retention window); due reminders are
+                    # stored state that the reminder pass writes. Each is in the tag, read before the build, so a 304 never
+                    # answers for a queue that may have changed.
                     changes = getattr(self.runtime, "changes", None)
-                    extra = None if changes is None else {"database": list(changes.database_version()),
+                    extra = None if changes is None else {"sources": queue_version(self.runtime, changes),
                         "owner": context.principal_id, "today": date.today().isoformat(),
                         "preferences": await anyio.to_thread.run_sync(
                             partial(preferences_state, self.runtime.paths.runtime, context.principal_id))}
@@ -422,7 +423,7 @@ class HTTPAPI:
             if parts == ["root", "reply-notifications"] and request.method == "GET":
                 if request.headers.get("authorization") is not None:
                     raise DomainError("forbidden", "Reply notifications are for the owner's dashboard")
-                from qorqut.reply_notifications import replies
+                from qorqut.reply_notifications import replies, replies_version
                 context, _ = self.context(actor)
                 after = request.query_params.get("communications_after")
                 if after is not None:
@@ -430,11 +431,12 @@ class HTTPAPI:
                         raise DomainError("validation_error", "communications_after must be a non-negative integer")
                     after = int(after)
                 async def produce():
-                    data = await anyio.to_thread.run_sync(partial(replies, self.runtime, context, True, after))
+                    data = await anyio.to_thread.run_sync(partial(replies, self.runtime, context, True, after, owner=actor.principal.id))
                     return response(OperationResult.ok(data, request_id=request_id))
-                # Every source, the agent message cursor included, is a table in this database; the cursor is in the query.
+                # Every source, the agent message cursor included, is a table in this database, versioned table by table
+                # (``replies_version``); the cursor is in the query.
                 changes = getattr(self.runtime, "changes", None)
-                extra = None if changes is None else {"database": list(changes.database_version()), "owner": context.principal_id}
+                extra = None if changes is None else {"sources": replies_version(self.runtime, changes), "owner": context.principal_id}
                 result = await revalidated_async(request, changes, (), None, produce, extra)
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
@@ -1057,7 +1059,7 @@ class HTTPAPI:
         """
         if request.headers.get("authorization") is not None:
             raise DomainError("forbidden", "The file viewer is for the owner's dashboard and takes no bearer credential")
-        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf", "video"}:
+        if request.method != "GET" or len(tail) != 1 or tail[0] not in {"directory", "metadata", "content", "download", "history", "image", "pdf", "video", "page"}:
             raise DomainError("not_found", "File endpoint is not registered")
         from qorqut.file_viewer import service as file_service
         from qorqut.file_viewer.paths import reject_bad_escapes
@@ -1083,7 +1085,7 @@ class HTTPAPI:
             return getattr(viewer, action)(viewer.selector(items))
 
         data = await anyio.to_thread.run_sync(read)
-        if action not in {"download", "image", "pdf", "video"}:
+        if action not in {"download", "image", "pdf", "video", "page"}:
             result = response(OperationResult.ok(data, request_id=request.scope["qorqut.request_id"]))
             result.headers["Cache-Control"] = "private, no-store"
             return result
@@ -1113,6 +1115,12 @@ class HTTPAPI:
             media_type = name  # Validated raster MIME from the already opened descriptor.
             headers["Content-Disposition"] = "inline"
             headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        elif action == "page":
+            # An HTML file run as a page inside the viewer's frame: scripts, forms, popups and the network work, but the sandbox
+            # gives it a unique origin, so it cannot read the dashboard, its session or the owner API.
+            media_type = "text/html; charset=utf-8"
+            headers["Content-Disposition"] = "inline"
+            headers["Content-Security-Policy"] = "sandbox allow-scripts allow-forms allow-popups allow-modals"
         elif action == "pdf":
             # Shown by the browser's own PDF viewer, which a sandboxed document cannot host; the policy still allows
             # nothing else to load from it.
@@ -1330,6 +1338,15 @@ class HTTPAPI:
         return Response(data, media_type="application/octet-stream", headers={"Cache-Control": "no-store",
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe="")})
 
+    def shows_live_tab(self, context, signoff_id):
+        """Whether the Signoff's detail holds the browser's live tab, which no tag can vouch for; also true for an id this caller
+        cannot read, so that the ordinary read answers it (and refuses it) with no tag, as it always did."""
+        try:
+            with self.runtime.database.read() as uow:
+                return self.runtime.signoffs.notifications.shows_live_tab(context, signoff_id, uow)
+        except DomainError:
+            return True
+
     async def signoff_route(self, request, context, tail):
         if request.method == "GET":
             if len(tail) == 1:
@@ -1363,7 +1380,16 @@ class HTTPAPI:
                     if not re.fullmatch(r'[1-9][0-9]{0,17}', raw):
                         raise DomainError('validation_error', 'draft_history_before must be a positive integer')
                     arguments['draft_history_before'] = int(raw)
-                return response(await anyio.to_thread.run_sync(lambda: self.runtime.signoffs.get(context, tail[1], **arguments)))
+                async def produce():
+                    return response(await anyio.to_thread.run_sync(lambda: self.runtime.signoffs.get(context, tail[1], **arguments)))
+                changes = getattr(self.runtime, "changes", None)
+                if changes is None or await anyio.to_thread.run_sync(partial(self.shows_live_tab, context, tail[1])):
+                    return await produce()
+                # Tagged by the Signoff kinds that move and by the tables the detail reads, which are in the tag's extra: the
+                # versions are read before the build, so a 304 never answers for a Signoff that may have changed.
+                from qorqut.attention_queue import detail_version
+                return await revalidated_async(request, changes, {"signoffs", "tasks", "agents"}, context.project_id, produce,
+                                               {"sources": detail_version(self.runtime, changes), "owner": context.principal_id})
         if request.method == "POST" and len(tail) == 3 and tail[2] == "draft":
             body = await read_json(request, limit=256 * 1024)
             required = {"values", "proposal_revision", "payload_hash", "expected_status_revision", "idempotency_key"}

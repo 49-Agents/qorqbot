@@ -25,7 +25,7 @@ provider, except that one. This skill grants no tool.
   result before another attempt.
 - Reminders belong on the event. Invent no scheduling hours, buffers or conflict rules.
 - A private change (no guests, nobody notified) may run when the owner asks for it.
-- The provider delivers invitations, updates and RSVPs. Do not send a second invitation by email;
+- Whether guests are told depends on the calendar connection. When the result's invitations.sent is true, the provider delivered the invitation or update: do not send a second one by email. When it is false, the guest is only on the event: propose a message or email to them. RSVPs are sent by the provider;
   which sender or inbox email uses is Email Management's concern.
 
 ## Changes that notify other people

@@ -50,6 +50,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import compaction_opening
 from qorqut.composition.compactions import TABLE
 from qorqut.composition.locations import agent_workspace_of
+from qorqut.domains.compaction_handoff import WRAP
 from qorqut.managed_runtime import clients as table
 
 from . import store
@@ -62,6 +63,7 @@ ENVIRONMENT = "QORQUT_OWN_COMPACTION"
 LIMIT_TOKENS = 300_000
 FULL_PERCENT = 70
 LEFT_TOKENS = 45_000
+WRAP_AHEAD_TOKENS = 50_000
 REASON = "context"
 CHECK_SECONDS = 5.0            # how often the host is read while nothing is going on
 MAX_ASKS = 2                   # the request, and once more in a turn of its own when the first turn ended without a filing
@@ -72,6 +74,7 @@ OPENING_RECEIPT_SECONDS = 75.0
 OPEN_TRIES = 3
 RETRY_SECONDS = 30.0
 REQUEST_TAG, OPENING_TAG = "qorqut-handoff-request", "qorqut-handoff"
+NOTICE_TAG = "qorqut-handoff-notice"
 AGAIN = ("Your turn ended and no handoff was filed. File it now with compaction_handoff_file, before anything else: this "
          "conversation is closed after this turn whether or not it is filed.\n\n")
 TAIL_EVENTS, TAIL_RESULT, TAIL_CALL, TAIL_CAP, TAIL_BYTES = 12, 1_000, 300, 8_000, 1 << 20
@@ -103,6 +106,13 @@ def limit(window=None) -> int:
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         return LIMIT_TOKENS
     return max(1, min(LIMIT_TOKENS, window * FULL_PERCENT // 100, window - LEFT_TOKENS))
+
+
+def wrap_limit(window=None) -> int | None:
+    """The earlier notice is 50,000 tokens before the limit, unless that is less than half the limit."""
+    maximum = limit(window)
+    earlier = maximum - WRAP_AHEAD_TOKENS
+    return None if earlier * 2 < maximum else earlier
 
 
 def wrapped(tag: str, text: str) -> str:
@@ -291,6 +301,7 @@ class CompactionController:
         self._spawn = spawn or self._thread
         self._flows: dict[str, dict] = {}
         self._compacted: dict[str, tuple] = {}     # agent -> (conversation, count) of the client's own compactions reported
+        self._noticed: dict[str, str] = {}          # agent -> conversation given the earlier notice
         self._checked = float("-inf")
 
     # ----- what it works with -----------------------------------------------------------------------------------------
@@ -462,11 +473,27 @@ class CompactionController:
             return
         usage = status.get("usage") if isinstance(status.get("usage"), dict) else {}
         tokens = usage.get("tokens")
-        if not isinstance(tokens, int) or tokens < limit(usage.get("window")):
+        if not isinstance(tokens, int):
             return
-        flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": limit(usage.get("window"))}
+        maximum, earlier = limit(usage.get("window")), wrap_limit(usage.get("window"))
+        if tokens < maximum:
+            if earlier is not None and tokens >= earlier and self._noticed.get(agent_id) != flow["session"]:
+                self._notice(agent_id, flow["session"], host)
+            return
+        flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": maximum}
         self._flows[agent_id] = flow
         self._send(flow, host)
+
+    def _notice(self, agent_id, session, host) -> None:
+        """Send the earlier notice once to this conversation, retrying a send the host did not accept."""
+        identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f"qorqut-compaction-wrap:{session}"))
+        try:
+            reply = host.client.send(wrapped(NOTICE_TAG, WRAP), identity, True)
+        except Exception:  # noqa: BLE001 - unanswered: the same id is sent again
+            LOG.debug("The wrap-up notice did not reach the session of %s", agent_id, exc_info=True)
+            return
+        if isinstance(reply, dict) and reply.get("status") == "ok":
+            self._noticed[agent_id] = session
 
     def _client_compacted(self, agent_id, status) -> None:
         """One warning line each time the host says the client compacted this conversation by itself (``client_compacted`` in

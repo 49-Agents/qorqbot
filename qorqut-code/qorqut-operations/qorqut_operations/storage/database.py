@@ -121,6 +121,20 @@ class RequestTiming:
                 self.db_read_seconds += held
 
 
+# The write units of a process tell the change feed which of its watched tables a commit changed (see ``Database._unit``).
+# Each connection keeps a TEMP table of table names and, for every watched table that exists, three TEMP triggers (insert,
+# update, delete) that add the table's name to it. TEMP objects belong to the connection and never touch the database file;
+# the table is part of the unit's transaction, so a rolled back unit leaves nothing in it.
+WATCH_RECORD = "qorqut_touched"
+WATCH_TRIGGER_PREFIX = "qorqut_watch_"
+WATCH_OPERATIONS = ("INSERT", "UPDATE", "DELETE")
+
+
+class _Connection(sqlite3.Connection):
+    """A pooled connection that remembers what watch triggers it was last given (see ``Database._watch``)."""
+    watched = None   # (the change feed's watched names, the file's schema version) the triggers were made for
+
+
 class WriterQueue:
     """First come, first served admission to SQLite's one writer, for the write units of this process.
 
@@ -429,7 +443,8 @@ class Database:
         self._writers = WriterQueue()
 
     def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False)
+        connection = sqlite3.connect(self.path, timeout=self.busy_timeout, isolation_level=None, check_same_thread=False,
+                                     factory=_Connection)
         connection.row_factory = sqlite3.Row
         install_sql_functions(connection)
         connection.execute("PRAGMA foreign_keys = ON")
@@ -624,6 +639,56 @@ class Database:
             connection.close()
         return self
 
+    def _watch(self, connection):
+        """Give this connection the watch triggers of the change feed's watched tables, before a write unit opens.
+
+        Returns None when nothing is watched, True when the connection is set up, and False when it could not be (the unit
+        then reports every watched table as changed, which is never too little). The triggers are made again when the
+        watched set changed or the file's schema version moved since the connection last made them: a table created later
+        (an extension's) gets them, and one dropped and created again (a migration) lost its own with the old table.
+        This is outside the unit's transaction on purpose: DDL inside it would be undone by a rollback while the
+        connection believed the triggers were there. Read units never come here, and could not (``query_only``)."""
+        names = getattr(self.assembly.change_publisher, "watched_tables", None)
+        names = names() if names is not None else None
+        if not names:
+            return None
+        try:
+            version = connection.execute("PRAGMA main.schema_version").fetchone()[0]
+            state = connection.watched
+            if state is not None and state[0] is names and state[1] == version:
+                return True
+            connection.execute(f"CREATE TEMP TABLE IF NOT EXISTS {WATCH_RECORD}(name TEXT PRIMARY KEY) WITHOUT ROWID")
+            present = {row[0] for row in connection.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+            wanted = {f"{WATCH_TRIGGER_PREFIX}{name}_{operation.lower()}": (name, operation)
+                      for name in names if name in present for operation in WATCH_OPERATIONS}
+            found = {row[0] for row in connection.execute(
+                "SELECT name FROM temp.sqlite_master WHERE type='trigger' AND name LIKE ?", (WATCH_TRIGGER_PREFIX + "%",))}
+            for trigger in found - wanted.keys():
+                connection.execute(f'DROP TRIGGER temp."{trigger}"')
+            for trigger, (name, operation) in wanted.items():
+                if trigger not in found:
+                    connection.execute(f'CREATE TEMP TRIGGER "{trigger}" AFTER {operation} ON main."{name}" '
+                                       f"BEGIN INSERT OR IGNORE INTO {WATCH_RECORD} VALUES('{name}'); END")
+            connection.watched = (names, version)
+            return True
+        except sqlite3.Error:
+            LOGGER.exception("watch_triggers_failed")
+            connection.watched = None
+            return False
+
+    def _touched(self, connection, watch):
+        """The watched tables this write unit changed, read and cleared just before its commit."""
+        if watch is False:
+            return tuple(self.assembly.change_publisher.watched_tables())
+        try:
+            names = tuple(row[0] for row in connection.execute(f"SELECT name FROM {WATCH_RECORD}"))
+            if names:
+                connection.execute(f"DELETE FROM {WATCH_RECORD}")
+            return names
+        except sqlite3.Error:
+            LOGGER.exception("watch_record_failed")
+            return tuple(self.assembly.change_publisher.watched_tables())
+
     @contextmanager
     def _unit(self, *, writable, project_id=UNSET, operation=None, attempt=None):
         """One unit of work. ``attempt`` (see ``write_if_needed``) makes a write unit optimistic: it opens without
@@ -658,6 +723,7 @@ class Database:
             # this the other way; a fresh connection defaults to OFF, but that
             # must not be relied on now that connections outlive one unit.
             connection.execute("PRAGMA query_only = OFF" if writable else "PRAGMA query_only = ON")
+            watch = self._watch(connection) if writable else None
             if remaining is None:
                 connection.execute("BEGIN IMMEDIATE" if writable and not optimistic else "BEGIN")
             else:
@@ -679,7 +745,7 @@ class Database:
             handle = _OptimisticConnection(connection, attempt) if optimistic else connection
             uow = UnitOfWork(self, handle, writable=writable, project_id=project_id)
             yield uow
-            publisher, captured = self.assembly.change_publisher, None
+            publisher, captured, touched = self.assembly.change_publisher, None, ()
             if writable:
                 # Same-transaction half: the publisher's capture, then each contributed finalizer in registration
                 # order. A failure here propagates and rolls the whole unit back.
@@ -690,6 +756,9 @@ class Database:
             if optimistic and attempt.refused:
                 # Something in the body swallowed the refusal and carried on. Nothing of this attempt is kept.
                 raise _WriterRequired()
+            if watch is not None and connection.total_changes != changes_before:
+                # After the finalizers, which may write watched tables too; a unit that changed no row fired no trigger.
+                touched = self._touched(connection, watch)
             connection.commit()
             if writable and publisher is not None:
                 # Post-commit half: the unit is durable, so a notification failure can neither undo nor fail it.
@@ -697,7 +766,8 @@ class Database:
                 try:
                     publisher.publish_commit(captured=captured, operation=operation or name,
                         project_id=None if project_id is UNSET else project_id,
-                        wrote=connection.total_changes != changes_before)
+                        wrote=connection.total_changes != changes_before,
+                        **({"touched_tables": touched} if touched else {}))
                 except Exception:
                     LOGGER.exception("change_publish_failed operation=%s", operation or name)
         except sqlite3.Error as exc:

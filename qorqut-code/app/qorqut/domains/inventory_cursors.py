@@ -66,7 +66,7 @@ class InventoryCursors:
                     "Inventory continuation expired or is unavailable; restart with inventory=true and no inventory_after")
             (saved_binding, positions), _, _ = entry
             if saved_binding != binding:
-                raise DomainError("validation_error", "Inventory cursor does not match this agent, scope, or page size")
+                raise DomainError("validation_error", "Inventory cursor does not match this agent or scope")
             # Keep handles replayable for their fixed lifetime; access does not extend expiry.
             self._entries.move_to_end(token)
             return deepcopy(positions)

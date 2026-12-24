@@ -3,8 +3,8 @@ conversation starts with.
 
 A conversation that nears its limit is closed and a fresh one opened. The fresh one gets the agent's instructions as
 always, and nothing of the old conversation is summarised for it. The agent files a handoff first
-(``compaction_handoff_file``): for every message the owner sent it, a status (done, partly, remaining), a short note, the
-Task that holds the work and that Task's next step; for any other Task it worked on, a note and next step; a fixed form
+(``compaction_handoff_file``): for every message the owner sent it, a status (done, partly, remaining, on_tasks), a short
+note, the Task or Tasks that hold the work and their next steps; for any other Task it worked on, a note and next step; a fixed form
 on where it stopped; and a paragraph on its workers. Filing writes the records: each note and next step goes onto the
 Task named, through the Task service's own write and in the same transaction. What the next conversation is pointed at
 is therefore a record that was written, never one typed from memory. Every agent files its own; the coordinator also
@@ -13,7 +13,7 @@ gives the paragraph on its workers, which any other agent may leave out.
 ``opening`` is what the fresh conversation starts with after its instructions: the owner's messages in their exact
 words, each with the filed status and the Task to read; where the agent stopped; the other Tasks it wrote on; its
 workers (the coordinator's); and the rules the owner stated that the agent filed for the Learning Applier's review. A
-message is listed again in every handoff until one marks it done.
+message left partly or remaining is listed again until one marks it done or on_tasks.
 
 One row of ``compactions`` per compaction is the log. The row waiting to be opened is the one a filing fills, so filing
 again before the fresh conversation starts replaces the earlier filing. Each agent reads and files its own row, in person.
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta
+import re
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, ref, schema, timestamp, utc_clock
@@ -33,7 +34,7 @@ from qorqut.composition.compactions import TABLE
 from qorqut.management.identity import configured_ordubashy
 
 NAME = "compaction_handoff_file"
-STATUSES = ("done", "partly", "remaining")
+STATUSES = ("done", "partly", "remaining", "on_tasks")
 OPEN = ("partly", "remaining")
 STOPPED = (("doing", "Step in progress"), ("last_action", "Last action and its result"), ("next_action", "Next action"),
            ("waiting_on", "Waiting on"))
@@ -53,7 +54,9 @@ GET_SCHEMA = schema({"scope": {"const": "global"}})
 FILE_SCHEMA = schema({
     "scope": {"const": "global"},
     "messages": {"type": "array", "maxItems": 4 * MAX_MESSAGES, "items": schema(
-        {"id": HANDLE, "status": {"enum": list(STATUSES)}, "note": NOTE, "task_id": TASK, "next_step": STEP},
+        {"id": HANDLE, "status": {"enum": list(STATUSES)}, "note": NOTE, "task_id": TASK, "next_step": STEP,
+         "parts": {"type": "array", "maxItems": 8, "items": schema(
+             {"task_id": TASK, "part": LINE, "next_step": STEP}, ("task_id", "part"))}},
         ("id", "status", "note"))},
     "tasks": {"type": "array", "maxItems": 20, "items": schema({"task_id": TASK, "note": NOTE, "next_step": STEP},
                                                                ("task_id", "note"))},
@@ -67,16 +70,20 @@ FILE_SCHEMA = schema({
 
 GET_DESCRIPTION = (
     "The form of your next handoff: the owner's messages it must give a status, oldest first, each with its "
-    "id (m1, m2, ...), time, where it was written, the start of its text and, where your last handoff left it open or gave it "
-    "no status, what that handoff said. Changes nothing.")
+    "id (m1, m2, ...), time, where it was written, the start of its text and, where your last handoff left it partly or "
+    "remaining or gave it no status, what that handoff said. Messages marked done or on_tasks are not listed again. Changes nothing.")
 FILE_DESCRIPTION = (
     "File your handoff when you are asked to because your conversation is nearly full: the conversation is "
     "then closed and a fresh one opened for you from what you file. Write from memory, without looking anything up. "
-    "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status (done, partly or "
-    "remaining), note (one or two lines on what was done and what remains, written afresh for a message that was already "
-    "open), task_id (the Task that holds the work; needed unless done, from the coordinator, who creates the Task first if none holds it; any other agent "
-    "leaves it out when no Task holds the work) and "
-    "next_step (what happens next on that Task and who does it). tasks: every other Task you worked on whose record does "
+    "messages: one entry for every listed owner message (compaction_handoff_get lists them): id, status (done, partly, "
+    "remaining or on_tasks), note (one or two lines on what was done so far, written afresh for a message that was already "
+    "open). For on_tasks, every part still open is held by an open Task: give parts (one to eight, each with task_id, part "
+    "saying what it holds, and optional next_step) instead of task_id and next_step on the message. The message is not listed "
+    "again, so use on_tasks as soon as each open part has its Task. Use partly or remaining for a message you must come back "
+    "to itself: a part with no Task yet, or an answer you still owe the owner. For the other statuses, task_id names the "
+    "Task that holds the work; it is needed for partly or remaining from the coordinator, who creates the Task first if "
+    "none holds it, and optional for done. Any other agent leaves it out when no Task holds the work. Optional next_step "
+    "says what happens next on that Task and who does it. tasks: every other Task you worked on whose record does "
     "not yet show what you found, decided, promised or assigned: task_id, note, next_step. stopped: where you stopped, one "
     "line each: task_id (the Task you were on; leave out if none), doing (the step in progress), last_action (the last call, "
     "its target and its result, with the error text if it failed), next_action (the one next call or step with its exact "
@@ -84,8 +91,10 @@ FILE_DESCRIPTION = (
     "task_id, pending). workers: one paragraph on which worker holds which Task from you, the state of each and what you "
     "wait for from each (required of the coordinator, optional for any other agent). not_recorded: only what no record can "
     "hold. Filing writes each note onto its Task and sets its next step, so the next conversation is pointed at records "
-    "that exist; do not write those notes yourself as well. It is refused, saying why, when a listed message has no entry, "
-    "the coordinator's open message names no Task or a Task is not found or not yours to write on: fix that and file "
+    "that exist; do not write those notes yourself as well. An entry whose Task has not changed since your last handoff writes "
+    "nothing on the Task: start its note with \"Unchanged\" and move on. It is refused, saying why, when a listed message has no entry, "
+    "the coordinator's partly or remaining message names no Task, a Task is not found or not yours to write on, or a part "
+    "names a closed or archived Task: fix that and file "
     "again. A rule the owner stated on how agents work that should keep applying is not filed here: file it with "
     "experience_observation_file before you file.")
 ASK = """Your context is nearly full. Stop the work you are doing now: do not start another step, message the owner or send \
@@ -98,10 +107,15 @@ filed yet, call experience_observation_file.
 
 Then call compaction_handoff_file once, from memory, without looking anything up. It writes every note and next step you \
 give onto the Task you name, so name the Task that really holds the work{holds}. After it answers that the handoff is \
-filed, stop.
+filed, stop without writing anything more: what you write in this turn is not shown to the owner.
 
 The owner's messages to give a status:
 {messages}"""
+WRAP = """Your conversation is getting full. Qorqut will soon ask you for a handoff and continue your work in a fresh conversation. Until then:
+- If the owner is waiting for an answer from you and it takes only a few more calls, finish it and answer now.
+- Start no new long piece of work. As you go, put what you found and decided on the Task that holds it.
+- Do not tell the owner about this notice or about the coming handoff.
+This notice needs no reply."""
 HOLDS_COORDINATOR = ", and create one first where an open message has none"
 HOLDS_AGENT = "; an open message that no Task holds is filed without one"
 OPENING = ("This conversation continues your work. Your previous conversation was closed because its context was nearly full, "
@@ -230,6 +244,19 @@ class CompactionHandoff:
                 if entry["status"] in OPEN and not entry.get("task_id") and coordinator:
                     problems.append(f"{entry['id']} is {entry['status']} and names no Task: give task_id, and create the Task "
                                     "first if none holds this work.")
+                if entry["status"] == "on_tasks":
+                    if not entry.get("parts"):
+                        problems.append(f"{entry['id']} is on_tasks and names no parts: give parts with an open Task for each part.")
+                    if "task_id" in entry or "next_step" in entry:
+                        problems.append(f"{entry['id']} is on_tasks: give parts instead of task_id and next_step.")
+                    seen = set()
+                    for part in entry.get("parts", ()):
+                        identity = part["task_id"].strip()
+                        if identity in seen:
+                            problems.append(f"{entry['id']} names Task {part['task_id'].strip()} twice.")
+                        seen.add(identity)
+                elif "parts" in entry:
+                    problems.append(f"{entry['id']} is {entry['status']} but gives parts: use parts only for on_tasks.")
         answered = [message for message in listed if message["handle"] in given]
         # A handoff that was asked for answers its whole fixed list. One filed unasked answers up to the newest message it
         # gives a status; anything the owner wrote after that reaches the next conversation as a new message.
@@ -241,15 +268,52 @@ class CompactionHandoff:
 
         builder = PlanBuilder(ctx, NAME, args, "File the compaction handoff", clock=self.clock, namespace="global",
                               affected_scope={"kind": "global"})
-        writes = self.writes(args, [(message, given[message["handle"]]) for message in answered])
+        answered = [(message, given[message["handle"]]) for message in answered]
+        part_handles = {}
+        for message, entry in answered:
+            if entry["status"] == "on_tasks":
+                for part in entry.get("parts", ()):
+                    part_handles.setdefault(part["task_id"].strip(), set()).add(entry["id"])
+        writes = self.writes(args, answered)
+        _, before = self.rows(uow, ctx.principal_id)
+
+        def failed(key, error):
+            handles = part_handles.get(key, ())
+            if not handles:
+                problems.append(f"Task {key}: {error.message}")
+                return
+            for handle in sorted(handles):
+                if error.details and error.details.get("closed_on_tasks"):
+                    problems.append(f"{handle} is on_tasks but {error.message}")
+                else:
+                    problems.append(f"{handle}: Task {key}: {error.message}")
         tasks = {}
         for key, write in writes.items():
+            handles = part_handles.get(key, ())
             try:
-                tasks[key] = self.compose(ctx, builder, key, write, options, uow, guard=not coordinator)
+                check = PlanBuilder(ctx, NAME, args, "File the compaction handoff", clock=self.clock, namespace="global",
+                                    affected_scope={"kind": "global"})
+                tasks[key] = self.compose(ctx, check, key, write, options, uow, guard=not coordinator or bool(handles),
+                                          require_open=bool(handles))
+                self.app.current_decisions(ctx, check.build(), uow)
             except DomainError as error:
                 if error.code not in {"not_found", "validation_error", "record_moved", "forbidden"}:
                     raise
-                problems.append(f"Task {key}: {error.message}")
+                failed(key, error)
+        if not problems:
+            actual = self.writes(args, answered, before=(before["filing_json"] or {}) if before else {}, resolved=tasks)
+            for key, write in actual.items():
+                if not write["notes"]:
+                    continue
+                handles = part_handles.get(key, ())
+                try:
+                    self.compose(ctx, builder, key, write, options, uow, guard=not coordinator or bool(handles),
+                                 require_open=bool(handles))
+                    self.app.current_decisions(ctx, builder.build(), uow)
+                except DomainError as error:
+                    if error.code not in {"not_found", "validation_error", "record_moved", "forbidden", "policy_denied"}:
+                        raise
+                    failed(key, error)
         if problems:
             raise DomainError("validation_error", "The handoff was not filed. " + " ".join(problems), details={"problems": problems})
 
@@ -260,7 +324,11 @@ class CompactionHandoff:
         filing = {
             "messages": [{"handle": message["handle"], "message_id": message["id"], "at": message["at"],
                           "status": entry["status"], "note": entry["note"], "task": task(entry.get("task_id")),
-                          "next_step": entry.get("next_step", "")} for message, entry in ((m, given[m["handle"]]) for m in answered)],
+                          "next_step": entry.get("next_step", ""),
+                          **({"parts": [{"task": task(part["task_id"]), "part": part["part"],
+                                         "next_step": part.get("next_step", "")} for part in entry["parts"]]}
+                             if entry["status"] == "on_tasks" else {})}
+                         for message, entry in answered],
             "tasks": [{"task": task(item["task_id"]), "note": item["note"], "next_step": item.get("next_step", "")}
                       for item in args.get("tasks", ())],
             "stopped": {"task": task(stopped.get("task_id")), **{key: stopped[key] for key, _ in STOPPED},
@@ -283,23 +351,44 @@ class CompactionHandoff:
         return builder.build()
 
     @staticmethod
-    def writes(args, answered):
+    def writes(args, answered, *, before=None, resolved=None):
         """What the filing puts on each Task it names: ``{task id: {notes, next_step}}`` in the order first named. A Task
         named more than once gets one note; the last next step given for it stands."""
         found = {}
 
-        def add(task_id, note, step=""):
+        def add(task_id, note, step="", unchanged=False):
             slot = found.setdefault(task_id.strip(), {"notes": [], "next_step": ""})
-            slot["notes"].append(note)
-            slot["next_step"] = step or slot["next_step"]
+            if not unchanged:
+                slot["notes"].append(note)
+                slot["next_step"] = step or slot["next_step"]
+
+        def same(entry, previous, *, message=False):
+            def clean(value):
+                return " ".join((value or "").split())
+            identity = resolved[entry["task_id"].strip()]["id"]
+            if (previous.get("task") or {}).get("id") != identity:
+                return False
+            note, step = clean(entry["note"]), clean(entry.get("next_step"))
+            old_note, old_step = clean(previous.get("note")), clean(previous.get("next_step"))
+            equal = note == old_note and step == old_step
+            unchanged = (not step or step == old_step) and re.match(r"unchanged\b", entry["note"].lstrip(), re.I)
+            return bool(equal or (unchanged and (not message or entry["status"] == previous.get("status"))))
 
         for message, entry in answered:
             if entry.get("task_id"):
                 # The owner's words stay where they were written: a Task note is read by the Task's workers.
+                previous = [item for item in (before or {}).get("messages", ()) if item.get("message_id") == message["id"]]
                 add(entry["task_id"], f"Handoff: the owner's message of {when(message['at'])} is {entry['status']}. {entry['note']}",
-                    entry.get("next_step", ""))
+                    entry.get("next_step", ""), unchanged=before is not None and any(same(entry, item, message=True) for item in previous))
+            if entry["status"] == "on_tasks":
+                for part in entry.get("parts", ()):
+                    add(part["task_id"], f"Handoff: this Task holds a part of the owner's message of {when(message['at'])} "
+                        f"({message['id']}): {part['part']}. {entry['note']}",
+                        part.get("next_step", ""))
         for item in args.get("tasks", ()):
-            add(item["task_id"], "Handoff: " + item["note"], item.get("next_step", ""))
+            previous = (before or {}).get("tasks", ())
+            add(item["task_id"], "Handoff: " + item["note"], item.get("next_step", ""),
+                unchanged=before is not None and any(same(item, old) for old in previous))
         stopped = args["stopped"]
         if stopped.get("task_id"):
             add(stopped["task_id"], "Handoff: the conversation stopped here. " + " ".join(
@@ -308,7 +397,7 @@ class CompactionHandoff:
             add(item["task_id"], "Handoff: started and not finished: " + item["pending"])
         return found
 
-    def compose(self, ctx, builder, task_id, write, options, uow, *, guard=False):
+    def compose(self, ctx, builder, task_id, write, options, uow, *, guard=False, require_open=False):
         """Prepare one Task's note and next step with the Task service's own validation and adopt its effects into the
         filing's plan. The Task is found by its id in whatever scope it is. A closed Task gets the note only. With ``guard``,
         a write the caller's policy denies is a reason the filing is refused for, not a bare denial of the whole call."""
@@ -319,6 +408,9 @@ class CompactionHandoff:
         project = None if namespace == "global" else namespace.removeprefix("project:")
         identity, scope = located["task_id"], ({} if project else {"scope": "global"})
         row = uow.repository("tasks", project_id=project).get(identity, required=True)
+        if require_open and (row["status"] in CLOSED_STATES or row["archived"]):
+            raise DomainError("validation_error", f"Task {task_id} is closed: mark the message done if nothing of it is open, "
+                              "or name the open Task that holds the rest.", details={"closed_on_tasks": True})
         note = "\n".join(write["notes"])
         if write["next_step"] and row["status"] not in CLOSED_STATES:
             operation, arguments = "tasks_update", {"task_id": identity, "changes": {"next_step": write["next_step"]}, "note": note, **scope}
@@ -359,11 +451,12 @@ class CompactionHandoff:
             if change.resource.resource_type == TABLE:
                 own.append(change)
             elif change.action == "policy_effect" and change.operation_name in {"tasks_update", "tasks_comment"}:
-                # One Task's effects, applied by the Task service: its write, follows, thread entry and event.
+                # One Task's effects, applied by the Task service: its write, follows and thread entry.
                 project, identity = change.resource.project_id, change.resource.resource_id
                 arguments = {"task_id": identity, **({} if project else {"scope": "global"})}
                 tasks.apply(ctx.select_project(project) if project else replace(ctx, project_id=None),
-                            replace(plan, operation_name=change.operation_name, arguments=arguments, changes=tuple(group)), uow)
+                            replace(plan, operation_name=change.operation_name, arguments=arguments, changes=tuple(group)), uow,
+                            announce=False)
                 written.append({"task_id": identity, "set": "note and next step" if change.operation_name == "tasks_update" else "note"})
                 group = []
             else:
@@ -372,7 +465,14 @@ class CompactionHandoff:
             raise DomainError("invalid_plan", "The handoff plan does not match its Task writes")
         apply_records(ctx, replace(plan, changes=tuple(own)), uow)
         filing = plain(own[0].values)["filing_json"]
-        return {"filed": True, "compaction_id": own[0].resource.resource_id, "messages": len(filing["messages"]), "tasks": written,
+        by_id = {item["task_id"]: item for item in written}
+        all_tasks = [task for entry in filing["messages"]
+                     for task in (entry.get("task"), *(part.get("task") for part in entry.get("parts", ())))]
+        all_tasks += [item["task"] for item in filing["tasks"]]
+        all_tasks += [filing["stopped"].get("task")] + [item["task"] for item in filing["stopped"]["also_open"]]
+        named = dict.fromkeys(task["id"] for task in all_tasks if task)
+        results = [by_id.get(identity, {"task_id": identity, "set": "nothing: unchanged since your last handoff"}) for identity in named]
+        return {"filed": True, "compaction_id": own[0].resource.resource_id, "messages": len(filing["messages"]), "tasks": results,
                 "next": "The handoff is filed. Stop here: this conversation will be closed and a fresh one opened from it."}
 
     # ----- the host's side: asking for a handoff and opening the next conversation -----------------------------------
@@ -486,7 +586,12 @@ class CompactionHandoff:
         elif cap and len(text) > MESSAGE_CAP:
             text = text[:MESSAGE_CAP] + f" …[cut: read all of it with owner_input_get {message['id']}]"
         lines = [f"[{when(message['at'])}, {where(message)}] {text}"]
-        if entry:
+        if entry and entry["status"] == "on_tasks":
+            lines.append(f"    ON TASKS: {entry['note']}")
+            for part in entry.get("parts", ()):
+                lines.append(f"      - {part['part']} Read: Task {named(part['task'])}."
+                             + (f" Next step: {part['next_step']}" if part["next_step"] else ""))
+        elif entry:
             lines.append(f"    {entry['status'].upper()}: {entry['note']}"
                          + (f" Read: Task {named(entry['task'])}." if entry["task"] else "")
                          + (f" Next step: {entry['next_step']}" if entry["next_step"] else ""))

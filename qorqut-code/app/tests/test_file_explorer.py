@@ -229,14 +229,14 @@ class ProjectBadgesTests(unittest.TestCase):
         with patch.object(FileViewer, 'managed_for_path', return_value=None):
             return self.viewer.metadata(self.viewer.selector([('path', path)]))
 
-    def pdf_route(self, path):
+    def pdf_route(self, path, action='pdf'):
         api = HTTPAPI.__new__(HTTPAPI)
         api.runtime = self.runtime
         api.context = lambda *_:(self.context, None)
         query = ('path=' + path).encode()
-        request = Request({'type':'http', 'method':'GET', 'path':'/api/root/files/pdf',
+        request = Request({'type':'http', 'method':'GET', 'path':'/api/root/files/' + action,
             'query_string':query, 'headers':[], 'qorqut.request_id':'example'})
-        return asyncio.run(api.files_route(request, None, ['pdf']))
+        return asyncio.run(api.files_route(request, None, [action]))
 
     def test_a_pdf_is_recognized_by_its_header_and_served_inline_for_the_browser_viewer(self):
         data = b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n'
@@ -252,6 +252,31 @@ class ProjectBadgesTests(unittest.TestCase):
         async def body():
             return b''.join([chunk async for chunk in response.body_iterator])
         self.assertEqual(asyncio.run(body()), data)
+
+    def test_an_html_file_is_served_as_a_sandboxed_page_with_its_local_images_embedded(self):
+        png = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001')
+        (self.root / 'projects/example/notes/pic.png').write_bytes(png)
+        (self.root / 'projects/example/notes/page.html').write_bytes(b'<h1>Hi</h1><script>document.title="x"</script><img src="pic.png">')
+        meta = self.metadata('projects/example/notes/page.html')
+        self.assertTrue(meta['urls']['page'].startswith('/api/root/files/page?'))
+        response = self.pdf_route('projects/example/notes/page.html', 'page')
+        self.assertEqual(response.media_type, 'text/html; charset=utf-8')
+        self.assertEqual(response.headers['content-disposition'], 'inline')
+        # Scripts run, but in a unique origin: no allow-same-origin, no top navigation.
+        self.assertEqual(response.headers['content-security-policy'], 'sandbox allow-scripts allow-forms allow-popups allow-modals')
+        self.assertEqual(response.headers['cache-control'], 'private, no-store')
+        async def body():
+            return b''.join([chunk async for chunk in response.body_iterator]) if hasattr(response, 'body_iterator') else response.body
+        page = asyncio.run(body()).decode()
+        self.assertIn('<script>document.title="x"</script>', page)
+        self.assertIn('src="data:image/png;base64,', page)
+        self.assertEqual(response.headers['content-length'], str(len(page.encode())))
+
+    def test_the_page_route_refuses_a_file_that_is_not_html(self):
+        (self.root / 'projects/example/notes/notes.txt').write_bytes(b'<script>alert(1)</script>')
+        with self.assertRaises(DomainError) as raised:
+            self.pdf_route('projects/example/notes/notes.txt', 'page')
+        self.assertEqual(raised.exception.code, 'validation_error')
 
     def test_the_pdf_route_refuses_a_file_that_only_has_a_pdf_name(self):
         (self.root / 'projects/example/notes/fake.pdf').write_bytes(b'<html><script>alert(1)</script></html>')

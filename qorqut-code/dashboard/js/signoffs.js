@@ -195,9 +195,68 @@ function sgValue(v) {
   const entries = Object.entries(v).filter(([k]) => !SG_INTERNAL_KEY.test(k));
   return entries.length ? `<dl class="sg-val-obj">${entries.map(([k, x]) => `<dt>${esc(sgLabel(k))}</dt><dd>${SG_HIDDEN_KEY.test(k) ? '<span class="sg-none">Value hidden</span>' : sgValue(x)}</dd>`).join('')}</dl>` : '<span class="sg-none">None</span>';
 }
+// A connector call held for approval ("An agent wants to use Google Calendar (create event)...") arrives as labeled lines. Shown as a card:
+// a calendar event reads like an event, any other call as a label and value grid. Every submitted field stays on screen.
+function sgConnectorCard(explanation) {
+  const match = /^An agent wants to use (.+?) \((.+?)\)\. Nothing happens unless you approve\. Exactly what it will submit:\n\n([\s\S]*)$/.exec(typeof explanation === 'string' ? explanation : '');
+  if (!match) return null;
+  const [, service, action, body] = match, fields = [];
+  for (const line of body.split('\n')) {
+    if (line.startsWith('    ') && fields.length) { fields[fields.length - 1][1] += '\n' + line.slice(4); continue; }
+    const at = line.indexOf(': ');
+    if (at < 1) return null;
+    fields.push([line.slice(0, at), line.slice(at + 2)]);
+  }
+  if (!fields.length) return null;
+  const note = `<p class="sg-gate-note">An agent wants to use ${esc(service)} (${esc(action)}). Nothing happens unless you approve.</p>`;
+  const json = text => { try { return JSON.parse(text); } catch { return undefined; } };
+  const rows = list => `<dl class="sg-gate-rows">${list.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${value}</dd>`).join('')}</dl>`;
+  const text = value => esc(value).replace(/\n/g, '<br>');
+  if (service === 'Google Calendar' && /^(create|update) event$/.test(action)) {
+    const get = new Map(fields.map(([k, v]) => [k.toLowerCase(), v])), used = new Set();
+    const take = key => { used.add(key); return get.get(key); };
+    const clock = value => {
+      const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(value || '');
+      return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5])) : null;
+    };
+    const day = date => date.toLocaleDateString('en-US', {weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'});
+    const hour = date => date.toLocaleTimeString('en-US', {hour: 'numeric', minute: '2-digit', timeZone: 'UTC'});
+    const startText = take('starttime'), endText = take('endtime'), zone = take('timezone');
+    const start = clock(startText), end = clock(endText);
+    let when = '';
+    if (start) {
+      const sameDay = end && day(end) === day(start);
+      when = `<strong>${esc(day(start))}</strong> · ${esc(hour(start))}${end ? ` – ${sameDay ? '' : esc(day(end)) + ' · '}${esc(hour(end))}` : ''}`;
+    } else if (startText || endText) when = esc([startText, endText].filter(Boolean).join(' → '));
+    const title = take('summary'), people = take('attendees'), about = take('description');
+    const list = json(people || '');
+    const guests = Array.isArray(list) && list.every(x => x && typeof x.email === 'string')
+      ? list.map(x => `<span class="sg-cal-guest">${esc(x.email)}</span>`).join('') : (people ? `<span class="sg-cal-guest">${esc(people)}</span>` : '');
+    const meta = [];
+    const calendar = take('calendarid'); if (calendar) meta.push(['Calendar', esc(calendar)]);
+    const meet = take('addgooglemeeturl'); if (meet) meta.push(['Google Meet', meet === 'true' ? 'A Meet link is added' : esc(meet)]);
+    const reminders = take('overridereminders');
+    if (reminders) {
+      const parsed = json(reminders);
+      meta.push(['Reminder', Array.isArray(parsed) && parsed.every(x => x && typeof x.minutes === 'number')
+        ? parsed.map(x => `${esc(String(x.method || 'popup').replace(/^./, c => c.toUpperCase()))}, ${x.minutes} min before`).join('<br>') : esc(reminders)]);
+    }
+    const notify = take('notificationlevel'); if (notify) meta.push(['Notify guests', esc(notify === 'ALL' ? 'Everyone' : notify.toLowerCase())]);
+    for (const [key, value] of fields) if (!used.has(key.toLowerCase())) meta.push([key, text(value)]);
+    return `<div class="sg-gate">${note}<div class="sg-cal">
+      <div class="sg-cal-title">${title ? esc(title) : '<span class="sg-none">No title</span>'}</div>
+      ${when ? `<div class="sg-cal-when">${when}${zone ? ` <span class="sg-cal-zone">${esc(zone)}</span>` : ''}</div>` : (zone ? `<div class="sg-cal-when"><span class="sg-cal-zone">${esc(zone)}</span></div>` : '')}
+      ${guests ? `<div class="sg-cal-guests">${guests}</div>` : ''}
+      ${about ? `<div class="sg-cal-about">${text(about)}</div>` : ''}
+      ${meta.length ? rows(meta) : ''}</div></div>`;
+  }
+  return `<div class="sg-gate">${note}${rows(fields.map(([k, v]) => [k, text(v)]))}</div>`;
+}
 // Overseer binds its exact saved delta/plan into the explanation. Present that
 // frozen material without rewriting the Signoff or fetching a newer revision.
 function sgInputExplanation(explanation) {
+  const gate = sgConnectorCard(explanation);
+  if (gate) return gate;
   const fallback = () => `<div class="sg-rationale">${sgRichText(explanation)}</div>`;
   const marker = '\n\nBound material:\n';
   if (typeof explanation !== 'string' || !explanation.includes(marker)) return fallback();
@@ -330,6 +389,32 @@ function registerSignoffRenderer(operation, renderer) {
 }
 window.registerSignoffRenderer = registerSignoffRenderer;
 window.signoffMessageRenderer = operation => SG_MESSAGE_RENDERERS.get(operation);
+// Short recipient text for a list of addresses: the first one (its name when "Name <addr>"), then " +N" for the others.
+function sgAddressRecipient(list) {
+  const items = (Array.isArray(list) ? list : [list]).filter(sgNonblank).map(a => a.trim());
+  if (!items.length) return '';
+  const m = /^"?([^<>"]*?)"?\s*<[^<>]*>$/.exec(items[0]);
+  return ((m && m[1].trim()) || items[0].replace(/^<|>$/g, '').trim()) + (items.length > 1 ? ` +${items.length - 1}` : '');
+}
+// Who a Signoff read with its preview is addressed to, as short plain text; '' when unknown. Never throws.
+function sgSignoffRecipient(s) {
+  try {
+    const preview = s && s.preview, renderer = SG_MESSAGE_RENDERERS.get(s && s.operation_name);
+    if (renderer && typeof renderer.recipient === 'function') return String(renderer.recipient(preview) || '').trim();
+    for (const change of preview && Array.isArray(preview.changes) ? preview.changes : []) {
+      if (!change || change.kind !== 'structured' || !/_account$/.test(change.resource && change.resource.resource_type || '') || !Array.isArray(change.fields)) continue;
+      const to = change.fields.find(f => f && f.path === 'to');
+      const text = to && sgAddressRecipient(to.after);
+      if (text) return text;
+    }
+    for (const effect of preview && Array.isArray(preview.effects) ? preview.effects : []) {
+      const line = typeof effect === 'string' ? effect : effect && effect.description;
+      if (typeof line === 'string' && line.startsWith('To: ') && line.slice(4).trim()) return line.slice(4).trim();
+    }
+  } catch (_) { /* odd shapes mean unknown */ }
+  return '';
+}
+window.sgSignoffRecipient = sgSignoffRecipient;
 const sgIsEmail = s => SG_MESSAGE_RENDERERS.get(s.operation_name)?.email === true
   || /^(account_email_|email_)(send|reply|forward)$/.test(s.operation_name || '');
 function sgEmailTextHtml(subject, body) {
@@ -423,8 +508,44 @@ function sgProposal(s, effects) {
 const sgViews = new Set();
 const SG_DENIED_CODES = ['forbidden', 'not_found', 'policy_denied', 'invalid_principal'];
 const SG_STATE_LABELS = { pending: "Pending", approved: "Approved, applying", applied: "Applied", rejected: "Rejected", conflicted: "Conflicted", failed: "Failed", answered: "Answered", cancelled: "Withdrawn" };
-const sgShared = { drafts: new Map(), choices: new Map(), questionDrafts: new Map(), busy: new Map(), receipts: new Map(), refreshed: new Set(), executions: new Map() };
+// `notSaved`: decisions that left at once and were then refused, by Signoff id. `reviewKept`: the text typed into a draft review whose
+// decision left at once, so a refusal gives it back when the card is opened again.
+const sgShared = { drafts: new Map(), choices: new Map(), questionDrafts: new Map(), busy: new Map(), receipts: new Map(), refreshed: new Set(), executions: new Map(),
+  notSaved: new Map(), reviewKept: new Map() };
+// What a refused decision is called in the note that says it was not saved.
+function sgDecisionNoun(action, s) { return action === 'approve' ? 'Approval' : action === 'reject' ? 'Rejection' : sgIsAcknowledge(s) ? 'Acknowledgement' : 'Answer'; }
+// The browser finishes a keepalive request after the page is gone, up to 64 KB of them at a time; a decision body under this size asks for it.
+const SG_KEEPALIVE_MAX = 60000;
+const sgKeepalive = body => new TextEncoder().encode(JSON.stringify(body)).length < SG_KEEPALIVE_MAX;
 let sgQuestionViewSequence = 0;
+// The detail Signoff as `sgReadSignoff` returned it, by id: filled by every successful detail read and by reading ahead, so a Signoff the
+// owner is about to open paints from it at once. A copy is only used for a row of the same revision and is always checked again in the
+// background, so a change event does not empty the cache. An entry goes when its Signoff is decided, when a list read no longer lists it
+// as pending (sgPruneDetails), when a row of another revision meets it, and at sign-out.
+const sgDetails = new Map();
+const sgClone = value => typeof structuredClone === 'function' ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+window.sgPruneDetails = pendingIds => { const keep = new Set(pendingIds); for (const id of [...sgDetails.keys()]) if (!keep.has(id)) sgDetails.delete(id); };
+// Reads Signoffs ahead into the cache without drawing anything, one request at a time. It only reads: nothing here marks a Signoff viewed.
+const sgPrefetchQueue = [];
+let sgPrefetchBusy = false;
+async function sgPrefetchNext() {
+  if (sgPrefetchBusy) return;
+  sgPrefetchBusy = true;
+  try {
+    while (sgPrefetchQueue.length) {
+      const job = sgPrefetchQueue.shift();
+      if (sgDetails.has(job.id)) continue;
+      const base = job.slug && job.slug !== 'scope:global' ? `/project/${encodeURIComponent(job.slug)}/signoffs` : '/root/signoffs';
+      try { await sgReadSignoff(base, job.id, () => false); } catch (_) { /* Opening it reads it again and shows the failure then. */ }
+    }
+  } finally { sgPrefetchBusy = false; }
+}
+window.sgPrefetch = (slug, id, projectId = null) => {
+  if (!id || sgDetails.has(id) || sgPrefetchQueue.some(job => job.id === id)) return;
+  sgPrefetchQueue.push({slug, id, projectId});
+  void sgPrefetchNext();
+};
+window.sgForget = () => { sgDetails.clear(); sgPrefetchQueue.length = 0; };
 // One Signoff by id, following the owner's edits of a message to its current revision while `follow` allows.
 async function sgReadSignoff(base, id, follow = () => true) {
   if(typeof extensionsLoad === "function")await extensionsLoad();
@@ -440,6 +561,7 @@ async function sgReadSignoff(base, id, follow = () => true) {
     if(next.preview?.owner_edit?.previous_id!==s.id)break;
     seen.add(next.id);s=next;
   }
+  sgDetails.set(s.id, sgClone(s));
   return s;
 }
 function sgCreateView(options) {
@@ -449,7 +571,7 @@ function sgCreateView(options) {
     items: new Map(), order: [], selected: null, selections: new Map(),
     verified: new Map(), detailErrors: new Map(), detailRequest: 0, detailLoading: null,
     counts: null, nextCursor: null, loading: false, loaded: false,
-    listRequest: 0, error: null, ...sgShared,
+    listRequest: 0, error: null, changed: new Set(), provisional: new Set(), ...sgShared,
   };
   const active = options.active;
   const workspace = options.workspace || (() => state.project);
@@ -715,6 +837,15 @@ function sgCreateView(options) {
     } finally { edit.saving = false; if (current(c)) render(); }
   }
   const readReference = (slug, id) => sgReadSignoff(path(slug), id, s => !options.expectedBinding && !messageEdits.has(s.id));
+  // The owner's session comes from the page-wide read (core.js loadSession): one read for every view, not one per card.
+  async function readSession() {
+    if (sg.session) return;
+    const session = await loadSession();
+    if (!session) throw failureError('network_unavailable');
+    sg.session = session;
+  }
+  // An auth refusal: this view forgets its session and the page reads it again.
+  function sessionLost() { sg.session = null; void loadSession(true); }
   function paintMessageEditor(detail,s) {
     const edit=messageEdits.get(s.id), enabled=canEditMessage(s);
     if(!edit && !enabled)return;
@@ -810,6 +941,7 @@ function sgCreateView(options) {
   }
   function merge(item) {
     if (!item || !item.id || !labels[item.state]) return false;
+    if (item.state !== 'pending') sg.notSaved.delete(item.id);
     const old = sg.items.get(item.id);
     if (old && old.status_revision > item.status_revision) return false;
     if (old && old.payload_hash && binding(old) !== binding(item) && !options.expectedBinding) {
@@ -870,6 +1002,44 @@ function sgCreateView(options) {
     if (typeof rtRefresh === "function" && tView === "routines") rtRefresh();
     if (typeof refreshSideSoon === "function") refreshSideSoon();
   }
+  // A decision leaves at once (its chip or row goes before the server answers) in the Focus cards the top row opens and in the full
+  // Signoffs list. Every other view, and a browser action whose live tab is shown in the card, waits for the server as before.
+  const instantView = () => typeof options.onResolved === 'function' || options.waitingOnly === true;
+  const liveBrowserMounted = s => {
+    if (!sgIsBrowserAction(s)) return false;
+    const row = sg.mount && [...sg.mount.querySelectorAll('.sg-row')].find(node => node.dataset.id === s.id), host = row?.querySelector('.sg-browser-tab');
+    return !!(host?._sgCard || host?._sgFull);
+  };
+  // The decision carries on from module-level state (`sg.busy`, `sg.receipts`): `resolvedNotified` stops the answer from resolving it twice.
+  function leaveAtOnce(receipt, s) {
+    receipt.instant = true; receipt.resolvedNotified = true; receipt.noun = sgDecisionNoun(receipt.action, s);
+    receipt.keepalive = sgKeepalive(receipt.body);
+    sg.notSaved.delete(s.id); sg.changed.delete(s.id); sgDetails.delete(s.id);
+    const edit = receipt.body.draft_values && reviewEdits.get(s.id);
+    if (edit) { edit.instant = true; sg.reviewKept.set(s.id, {values: {...edit.values}, revision: edit.revision}); }
+  }
+  const leaving = s => sg.busy.get(busyKey(sg.slug, s))?.instant === true;
+  // A decision that left at once and was then refused: the chip or row comes back marked, with a note that says why. The answers and
+  // drafts the owner typed are still in the shared maps; opening the Signoff shows the card's own error box and Retry.
+  function decisionRefused(receipt, error, form = false) {
+    sg.busy.delete(receipt.key);
+    const edit = reviewEdits.get(receipt.id);
+    if (edit) edit.instant = false;
+    sg.notSaved.set(receipt.id, {error, form});
+    if (typeof attentionQueue !== 'undefined') attentionQueue.signoffNotSaved?.(receipt.id);
+    const text = `${receipt.noun} not saved. ${error.message}`, id = receipt.id;
+    const openAgain = () => (typeof attentionQueue !== 'undefined' && attentionQueue.openSignoff?.(id))
+      || (options.waitingOnly ? view.open(id) : window.sgAttentionNavigate?.(receipt.slug === 'scope:global' ? null : receipt.slug, id));
+    if (typeof notify === 'function') notify({text, actions: [{label: 'Open', run: openAgain}]}); else toast(text);
+    sgViews.forEach(peer => peer.render());
+  }
+  // A Signoff opened again after its decision was refused: the error box with Retry, and the text typed into a draft review.
+  function seedRefused(s) {
+    if (s.state !== 'pending') { sg.notSaved.delete(s.id); sg.reviewKept.delete(s.id); return; }
+    const kept = sg.reviewKept.get(s.id), failed = sg.notSaved.get(s.id);
+    if (kept && !reviewEdits.has(s.id)) reviewEdits.set(s.id, {values: {...kept.values}, revision: kept.revision, saving: false, receipt: null, error: ''});
+    if (failed && !failed.form) { sg.detailErrors.set(s.id, failed.error); sg.verified.delete(s.id); }
+  }
   // A rejection that needs a message: inline cards reveal and focus the existing feedback field, other views toast as before.
   function messageRequired() {
     if (!options.inline) { toast('Add a message before rejecting. Use the decision message field.'); return; }
@@ -892,7 +1062,7 @@ function sgCreateView(options) {
     const canReview = expected(s) && verified && completePreview(s) && owner() && !sg.error && !error && !s.superseded_by_id;
     if (verified && !messageEdits.has(s.id) && !reviewEdits.has(s.id)) options.onSelectedItem?.(s);
     if (!detail.querySelector(".sg-preview")) {
-      detail.innerHTML = `<div class="sg-detail-body"><div class="sg-detailnotice"></div><div class="sg-attention-meta"></div><div class="sg-email-context"></div><div class="sg-preview"></div><div class="sg-attachments" hidden></div><div class="sg-choices"></div><div class="sg-savedresponse"></div><div class="sg-work" aria-label="Related work"></div></div><div class="sg-detail-footer"><div class="sg-feedbackwrap"></div><div class="sg-actionarea"></div></div>`;
+      detail.innerHTML = `<div class="sg-detail-body"><div class="sg-detailnotice"></div><div class="sg-attention-meta"></div><div class="sg-changed-host"></div><div class="sg-email-context"></div><div class="sg-preview"></div><div class="sg-attachments" hidden></div><div class="sg-choices"></div><div class="sg-savedresponse"></div><div class="sg-work" aria-label="Related work"></div></div><div class="sg-detail-footer"><div class="sg-feedbackwrap"></div><div class="sg-actionarea"></div></div>`;
       if (!options.global && !options.inline) workRelatedChips(detail.querySelector('.sg-work'),sg.slug,'signoffs',s.id);
     }
     // A question once tied to an email conversation keeps a historical note; the conversation itself is never fetched.
@@ -909,6 +1079,13 @@ function sgCreateView(options) {
       attention.deadline ? `Deadline: ${relativeDueTime(attention.deadline)}` : '',
       attention.snoozed_until && Date.parse(attention.snoozed_until) > Date.now() ? `Returns ${relativeDueTime(attention.snoozed_until)}` : ''].filter(Boolean).join(' · ');
     html(detail.querySelector('.sg-attention-meta'), attentionText ? `<p class="sg-notice">${esc(attentionText)}</p>` : '');
+    // A card shown from the chip's row while its detail is read: the header and the reason, and decision buttons that do nothing yet.
+    if (sg.provisional.has(s.id) && !verified) {
+      html(detail.querySelector(".sg-preview"), "");
+      html(detail.querySelector(".sg-actionarea"), s.state === "pending" && !s.input
+        ? `<div class="sg-actions"><button type="button" class="sg-approve sg-primary-action" data-sg="approve" disabled>${SVG_CHECK}Approve</button><button type="button" class="sg-reject" data-sg="reject" disabled>${SVG_X}Reject</button></div>` : "");
+      return;
+    }
     if(!messageEdits.has(s.id) || !detail.querySelector(".sg-message-editor"))html(detail.querySelector(".sg-preview"), sgEmailOutcomeHtml(s) + previewHtml(s));
     const reportTimeline = detail.querySelector('[data-report-timeline]');
     if (reportTimeline && !reportTimeline.dataset.mounted) void ownerTimelineReportMount(reportTimeline);
@@ -994,7 +1171,9 @@ function sgCreateView(options) {
       if (execution.result?.url && /^https?:\/\//.test(execution.result.url)) controls += `<p><a href="${esc(execution.result.url)}" target="_blank" rel="noopener">View result</a></p>`;
       if (pending) controls += `<p class="sg-notice">${pending.unknown ? "Response lost. Check the saved execution request." : "Saving execution request…"}</p>${pending.unknown ? '<button type="button" class="sg-command" data-sg="check-execution">Check execution</button>' : ""}`;
     }
-    html(detail.querySelector(".sg-actionarea"), messageEdits.has(s.id) ? messageEditControls(s) : reviewEdits.has(s.id) ? reviewEditControls(s, canReview, busy) : controls);
+    const changedNote = sg.changed.has(s.id) && s.state === 'pending' ? '<p class="sg-notice sg-changed" role="status">This Signoff changed while you were reading it.</p>' : '';
+    html(detail.querySelector('.sg-changed-host'), changedNote);
+    html(detail.querySelector(".sg-actionarea"), (messageEdits.has(s.id) ? messageEditControls(s) : reviewEdits.has(s.id) ? reviewEditControls(s, canReview, busy) : controls));
   }
   function render() {
     if (!active() || !sg.mount || !sg.mount.isConnected) return;
@@ -1014,8 +1193,9 @@ function sgCreateView(options) {
     const urgentLocal = s => s.state === 'pending' && (s.attention?.urgent || s.attention?.blocking);
     // Something to read is not a decision: it has its own group, and stays there while selected after it is acknowledged.
     const toRead = s => sgIsAcknowledge(s) && (s.state === 'pending' || (!options.execution && s.id === sg.selected && s.state === 'answered'));
-    const groups = { urgent: sg.order.map(id=>sg.items.get(id)).filter(s=>s && urgentLocal(s)), waiting: sg.order.map(id => sg.items.get(id)).filter(s => s && !urgentLocal(s) && !sgIsAcknowledge(s) && (s.state === "pending" || messageEdits.has(s.id) || retainedEmail(s))),
-      toread: sg.order.map(id => sg.items.get(id)).filter(s => s && !urgentLocal(s) && toRead(s)) };
+    // A decision that left at once takes its row with it, before the server answers.
+    const groups = { urgent: sg.order.map(id=>sg.items.get(id)).filter(s=>s && !leaving(s) && urgentLocal(s)), waiting: sg.order.map(id => sg.items.get(id)).filter(s => s && !leaving(s) && !urgentLocal(s) && !sgIsAcknowledge(s) && (s.state === "pending" || messageEdits.has(s.id) || retainedEmail(s))),
+      toread: sg.order.map(id => sg.items.get(id)).filter(s => s && !leaving(s) && !urgentLocal(s) && toRead(s)) };
     if (options.execution) groups.execution = sg.order.map(id => sg.items.get(id)).filter(s => s && s.state !== "pending" && !messageEdits.has(s.id));
     for (const name of Object.keys(groups)) {
       const container = sg.mount.querySelector(`.sg-${name}`);
@@ -1035,7 +1215,7 @@ function sgCreateView(options) {
         // Work is waiting on a blocking Signoff: its row carries a red frame wherever the list is shown.
         row.classList.toggle('sg-row-blocking', s.state === 'pending' && !!s.attention?.blocking);
         row.querySelector(".sg-rowtitle").textContent = s.title || s.preview && s.preview.title || s.operation_name;
-        html(row.querySelector(".sg-state"), `<span class="sg-state-tags">${sgAttentionTags(s) || (s.state === "pending" ? "" : esc(sgItemStatus(s, labels)))}</span><time datetime="${esc(s.created_at)}" title="${esc(stamp(s.created_at))}">${esc(age(s.created_at))}</time>`);
+        html(row.querySelector(".sg-state"), `<span class="sg-state-tags">${sgAttentionTags(s) || (s.state === "pending" ? "" : esc(sgItemStatus(s, labels)))}</span>${s.state === "pending" && sg.notSaved.has(s.id) ? '<span class="sg-not-saved">Not saved</span>' : ""}<time datetime="${esc(s.created_at)}" title="${esc(stamp(s.created_at))}">${esc(age(s.created_at))}</time>`);
         if (options.inline) html(row.querySelector(".sg-state"), `<span class="sg-state-tags">${esc(sgItemStatus(s, labels))}</span>`);
         const proposer = s.proposer_display_name || "Unknown proposer";
         const initiator = s.initiated_by_principal_id ? ` / initiated by ${s.initiated_by_display_name || "Unknown initiator"}` : "";
@@ -1103,7 +1283,7 @@ function sgCreateView(options) {
     } catch (error) {
       if (current(c) && request === sg.detailRequest && sg.selected === id) {
         sg.detailErrors.set(id, error); sg.verified.delete(id);
-        if (isAuth(error)) sg.session = null;
+        if (isAuth(error)) sessionLost();
         dropDenied(error);
       }
     } finally {
@@ -1115,6 +1295,66 @@ function sgCreateView(options) {
         }
       }
     }
+  }
+  // The cached copy of the Signoff a single-item view is about to open, when it is of the revision the chip's row has (a row without a
+  // revision never uses the cache).
+  function cachedFor(target) {
+    const cached = target.statusRevision != null ? sgDetails.get(target.id) : null;
+    if (cached && cached.status_revision !== target.statusRevision) sgDetails.delete(target.id);
+    return cached && cached.status_revision === target.statusRevision ? sgClone(cached) : null;
+  }
+  // Until the detail arrives the card shows what the chip's row already says (title, who asked, when, why it needs the owner), with its
+  // decision buttons off: nothing can be decided from a row.
+  function showProvisional(row, target) {
+    sg.projectId = target.projectId;
+    sg.items.clear(); sg.order = []; sg.verified.clear(); sg.provisional.clear();
+    if (!merge({...row})) return;
+    sg.selected = row.id; sg.provisional.add(row.id); sg.detailLoading = row.id;
+    render();
+  }
+  // The one Signoff of a single-item view, as read (or as copied from the cache): shown as the verified detail.
+  function showItem(item, target, c) {
+    if (!item || item.review_project_id !== target.projectId || (!options.inline && options.category != null && item.category !== options.category)) throw new Error("The proposal did not match this workspace.");
+    sg.projectId = target.projectId;
+    sg.items.clear(); sg.order = []; sg.verified.clear(); sg.provisional.clear(); sg.detailLoading = null;
+    merge(item); sg.selected = item.id; sg.verified.set(item.id, item.status_revision); seedRefused(item);
+    const receipt = sg.busy.get(busyKey(c.slug, item));
+    if (receipt && item.state !== 'pending') finishReceipt(receipt, item);
+    sg.nextCursor = null; sg.error = null; sg.loaded = true;
+    appliedRefresh(item, c.slug);
+  }
+  // The open Signoff, read again behind a card painted from the cache (or after a change event): the plain read asks the server whether
+  // anything changed, and a different revision is merged in with the owner's drafts and answers kept.
+  async function recheck(c, id) {
+    try {
+      const fresh = coreData(await api(path(c.slug, id))).signoff;
+      if (!fresh || fresh.id !== id) return;
+      sgDetails.set(id, sgClone(fresh));
+      if (!current(c) || sg.selected !== id) return;
+      followChange(fresh);
+    } catch (_) { /* The card shown stays; a decision on it is still checked by the server. */ }
+  }
+  // A newer revision of the open Signoff: merged in, with a note above the decision buttons while it is still pending; a Signoff that is no
+  // longer pending (decided elsewhere, withdrawn, superseded) shows its new state and the queue moves on as it does after a decision.
+  function followChange(fresh) {
+    const old = sg.items.get(fresh.id);
+    if (!old || sg.provisional.has(fresh.id) || (fresh.status_revision === old.status_revision && fresh.proposal_revision === old.proposal_revision)) return;
+    if (!merge(fresh)) return;
+    sg.verified.set(fresh.id, fresh.status_revision); sg.detailErrors.delete(fresh.id);
+    if (fresh.state === 'pending' && !fresh.superseded_by_id) sg.changed.add(fresh.id);
+    else if (!sg.busy.has(busyKey(sg.slug, fresh))) options.onResolved?.(fresh);
+    render();
+  }
+  // A single-item view listens for changes only while its card is open: a `signoffs` change in its scope reads its Signoff again (the
+  // store joins bursts of events into one run). Closing the card, or moving to another view, stops it.
+  let stopFollowing = null;
+  function followOpen() {
+    stopFollowing?.(); stopFollowing = null;
+    if (!options.item || !sg.mount || typeof onChange !== 'function') return;
+    stopFollowing = onChange(['signoffs'], options.item().projectId ?? null, () => {
+      const id = sg.selected;
+      if (id && active() && sg.mount) void recheck(capture(), id);
+    });
   }
   async function refresh(more = false) {
     if (!active() || !sg.slug || sg.loading) return;
@@ -1133,27 +1373,30 @@ function sgCreateView(options) {
     if (cursor) query.set("cursor", cursor);
     sg.loading = true; render();
     try {
+      if (options.item) {
+        const target = options.item();
+        if (target.row?.id === target.id && !cachedFor(target)) showProvisional(target.row, target);
+      }
       if(typeof extensionsLoad === "function")await extensionsLoad();
       if (options.item) {
         const target = options.item();
-        const responses = await Promise.all([readReference(c.slug, target.id), sg.session ? Promise.resolve(null) : api("/session")]);
+        // A copy read ahead (or read before) of this very revision paints at once; the server is asked again in the background.
+        const cached = cachedFor(target);
+        if (cached) {
+          await readSession();
+          if (!current(c) || request !== sg.listRequest) return;
+          showItem(cached, target, c);
+          void recheck(c, target.id);
+          return;
+        }
+        const [item] = await Promise.all([readReference(c.slug, target.id), readSession()]);
         if (!current(c) || request !== sg.listRequest) return;
-        if (responses[1]) state.session = sg.session = coreData(responses[1]);
-        const item = responses[0];
-        if (!item || item.review_project_id !== target.projectId || (!options.inline && options.category != null && item.category !== options.category)) throw new Error("The proposal did not match this workspace.");
-        sg.projectId = target.projectId;
-        sg.items.clear(); sg.order = []; sg.verified.clear();
-        merge(item); sg.selected = item.id; sg.verified.set(item.id, item.status_revision);
-        const receipt = sg.busy.get(busyKey(c.slug, item));
-        if (receipt && item.state !== 'pending') finishReceipt(receipt, item);
-        sg.nextCursor = null; sg.error = null; sg.loaded = true;
-        appliedRefresh(item, c.slug);
+        showItem(item, target, c);
         return;
       }
-      const responses = await Promise.all([api(path(c.slug) + "?" + query), sg.session ? Promise.resolve(null) : api("/session")]);
+      const [listed] = await Promise.all([api(path(c.slug) + "?" + query), readSession()]);
       if (!current(c) || request !== sg.listRequest) return;
-      if (responses[1]) state.session = sg.session = coreData(responses[1]);
-      const data = coreData(responses[0]);
+      const data = coreData(listed);
       if (!Array.isArray(data.items) || (!options.global && (!data.review_project_id || sg.projectId && data.review_project_id !== sg.projectId))) throw new Error("The signoff list did not match this workspace.");
       sg.projectId = data.review_project_id;
       // Every non-"more" page is the full current pending set, not an
@@ -1182,7 +1425,8 @@ function sgCreateView(options) {
       if (sg.selected) await loadDetail(sg.selected, true);
     } catch (error) {
       if (current(c) && request === sg.listRequest) {
-        sg.error = error; if (isAuth(error)) sg.session = null;
+        sg.error = error; if (isAuth(error)) sessionLost();
+        if (sg.provisional.size) { sg.items.clear(); sg.order = []; sg.selected = null; sg.provisional.clear(); sg.detailLoading = null; }
         if (options.item) dropDenied(error);
       }
     } finally {
@@ -1224,7 +1468,8 @@ function sgCreateView(options) {
       }
     }
     sg.receipts.set(receipt.key, s);
-    sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
+    // Every other view of this Signoff takes the returned decision; the lists are read once, by the change the decision announces.
+    sgViews.forEach(peer => { if (peer !== view) peer.adopt?.(s); });
     // The decision note lands in the shared signoff thread; refresh the owner conversation view of it.
     if(receipt.action!=='respond' && receipt.body.feedback) {
       const source=conversationSource(receipt.id, receipt.projectId);
@@ -1232,9 +1477,9 @@ function sgCreateView(options) {
         if(host.dataset.conversation===conversationKey(source))host._conversation?.refresh();
     }
     saveDraft(receipt.draftKey, "");
-    reviewEdits.delete(receipt.id);
+    reviewEdits.delete(receipt.id); sg.reviewKept.delete(receipt.id); sg.notSaved.delete(receipt.id); sg.changed.delete(receipt.id); sgDetails.delete(receipt.id);
     sg.choices.delete(receipt.draftKey);
-    if (window.sgAttentionRefresh) sgAttentionRefresh();
+    if (typeof attentionQueue !== 'undefined') attentionQueue.signoffDecided?.(receipt.id);
     if (s.state !== 'pending' && !receipt.resolvedNotified) {
       receipt.resolvedNotified = true;
       // Run after the receipt has cleared the native pending-write and draft guards.
@@ -1258,42 +1503,51 @@ function sgCreateView(options) {
         await submit(receipt, false);
       }
     } catch (error) {
-      if (workspace() === receipt.slug && sg.selected === receipt.id) sg.detailErrors.set(receipt.id, error);
+      if (receipt.instant) decisionRefused(receipt, error);
+      else if (workspace() === receipt.slug && sg.selected === receipt.id) sg.detailErrors.set(receipt.id, error);
     } finally { receipt.checking = false; render(); }
   }
   async function submit(receipt, autoReconcile = true) {
     try {
-      const data = coreData(await post(path(receipt.slug, receipt.id) + "/" + receipt.action, receipt.body));
+      const data = coreData(await post(path(receipt.slug, receipt.id) + "/" + receipt.action, receipt.body, receipt.keepalive ? {keepalive: true} : {}));
       const s = data.signoff;
       if (!s || s.id !== receipt.id || binding(s) !== receipt.binding || s.review_project_id !== receipt.projectId) throw new Error("The decision response could not be verified.");
       finishReceipt(receipt, s);
       if (workspace() === receipt.slug && sg.slug === receipt.slug) {
         merge(s); sg.verified.set(s.id, s.status_revision); sg.detailErrors.delete(s.id); appliedRefresh(s, receipt.slug);
       }
+      storeLocalChange('signoffs', s.review_project_id ?? null);
     } catch (error) {
       const s = error.details && error.details.signoff;
       if (s && s.id === receipt.id && (!options.expectedBinding || binding(s) === receipt.binding) && s.state !== "pending") {
         finishReceipt(receipt, s);
-        if (workspace() === receipt.slug && sg.slug === receipt.slug) {
+        if (receipt.instant) {
+          // Already gone from the screen: it stays resolved, and the note says it was someone else's decision.
+          if (workspace() === receipt.slug && sg.slug === receipt.slug) { merge(s); sg.verified.set(s.id, s.status_revision); sg.detailErrors.delete(s.id); }
+          if (typeof notify === 'function') notify({text: 'Already decided elsewhere.'}); else toast('Already decided elsewhere.');
+        } else if (workspace() === receipt.slug && sg.slug === receipt.slug) {
           merge(s); sg.verified.delete(s.id); sg.detailErrors.set(s.id, error);
           if (active() && sg.selected === s.id) loadDetail(s.id, true);
         }
-      } else if (error.code && error.code !== "invalid_response") {
+      } else if (error.code && error.code !== "invalid_response" && !(receipt.instant && ['busy', 'network_unavailable'].includes(error.code))) {
         sg.busy.delete(receipt.key);
         if (receipt.body.answers && error.code === 'validation_error' && sg.questionDrafts.has(receipt.draftKey)) {
           const draft = sg.questionDrafts.get(receipt.draftKey);
           draft.errors = error.details?.field_errors || {_form:error.message};
           if (workspace() === receipt.slug && sg.slug === receipt.slug) sg.detailErrors.delete(receipt.id);
+          if (receipt.instant) decisionRefused(receipt, error, true);
           return;
         }
         if (workspace() === receipt.slug && sg.slug === receipt.slug) {
           sg.detailErrors.set(receipt.id, error); sg.verified.delete(receipt.id);
-          if (isAuth(error)) sg.session = null;
+          if (isAuth(error)) sessionLost();
           if (options.expectedBinding && !isAuth(error)) void loadDetail(receipt.id, true);
         }
+        if (receipt.instant) decisionRefused(receipt, error);
       } else {
         receipt.unknown = true;
         if (autoReconcile) await reconcile(receipt);
+        else if (receipt.instant) decisionRefused(receipt, error);
       }
     } finally { if (receipt.body.answers) sgViews.forEach(peer => peer.render()); else render(); }
   }
@@ -1318,11 +1572,13 @@ function sgCreateView(options) {
       const receipt = { key, slug: c.slug, projectId: detail.review_project_id || null, id, binding: binding(detail),
         draftKey: draftKey(detail), action, body: { proposal_revision: detail.proposal_revision, payload_hash: detail.payload_hash,
           expected_status_revision: detail.status_revision, idempotency_key: newRequestId(), feedback: null }, unknown: false };
+      if (instantView()) leaveAtOnce(receipt, detail);
       sg.busy.set(key, receipt); render();
-      await submit(receipt);
+      if (receipt.instant) { void submit(receipt); options.onResolved?.(detail); }
+      else await submit(receipt);
     } catch (error) {
       sg.busy.delete(key);
-      if (current(c)) { sg.detailErrors.set(id, error); if (isAuth(error)) sg.session = null; toast(error.message || "Could not save the decision."); }
+      if (current(c)) { sg.detailErrors.set(id, error); if (isAuth(error)) sessionLost(); toast(error.message || "Could not save the decision."); }
     } finally { render(); }
   }
   function decide(action, answer) {
@@ -1372,9 +1628,13 @@ function sgCreateView(options) {
       }
     }
     const receipt = { key, slug: sg.slug, projectId: s.review_project_id || null, id: s.id, binding: binding(s), draftKey: sgIsQuestionnaire(s) ? questionKey(s) : draftKey(s), action, body, unknown: false };
+    const atOnce = instantView() && !liveBrowserMounted(s);
+    if (atOnce) leaveAtOnce(receipt, s);
     ownedWrites.add(key); sg.busy.set(key, receipt);
 
-    sgViews.forEach(peer => peer.render()); submit(receipt);
+    sgViews.forEach(peer => peer.render()); void submit(receipt);
+    // The write is on its way; the chip or row goes now, and the queue opens the next Signoff.
+    if (atOnce) options.onResolved?.(s);
   }
   // The second approve button: the owner's edit first, then the approval of the edited proposal. Once the edit is saved
   // the card is the edited proposal, so an approval that then fails leaves it waiting for a decision, never half done.
@@ -1412,7 +1672,6 @@ function sgCreateView(options) {
     sgViews.forEach(peer => peer.render());
     await submit(receipt);
     sgViews.forEach(peer => { if (peer !== view) peer.refresh(); });
-    if (typeof attentionQueue !== "undefined") void attentionQueue.refreshSignoffs();
   }
   async function executionCommand(action) {
     const s = sg.items.get(sg.selected);
@@ -1456,6 +1715,7 @@ function sgCreateView(options) {
     sg.generation++; sg.loading = false; sg.detailLoading = null;
     sg.mount = active() ? body : null;
     if (!sg.mount) return;
+    followOpen();
     if (options.item) {
       sg.items.clear(); sg.order = []; sg.selected = null; sg.verified.clear();
       sg.detailErrors.clear(); sg.error = null; sg.loaded = false;
@@ -1592,13 +1852,15 @@ function sgCreateView(options) {
     open(id) { sg.reveal=id; sg.selected=id; sg.selections.set(workspace(),id); if (active()) { refresh(); loadDetail(id,true); } },
     projectChanged,
     render,
-    hasUnsaved: () => messageEdits.size > 0 || reviewEdits.size > 0,
+    // A decision that left at once is no unsaved edit and no write the card must wait for: its receipt carries on without the card.
+    hasUnsaved: () => messageEdits.size > 0 || [...reviewEdits.values()].some(edit => !edit.instant),
     hasPendingWrite: () => {
+      const held = key => { const receipt = sg.busy.get(key); return !!receipt && !receipt.instant; };
       if ([...messageEdits.values()].some(edit => edit.saving || edit.receipt)) return true;
       if ([...reviewEdits.values()].some(edit => edit.saving || edit.receipt)) return true;
-      if ([...ownedWrites].some(key => sg.busy.has(key) || sg.executions.has(key))) return true;
+      if ([...ownedWrites].some(key => held(key) || sg.executions.has(key))) return true;
       const ids = [...new Set([...(sg.selected ? [sg.selected] : []), ...(options.item?.()?.id ? [options.item().id] : [])])];
-      return ids.some(id => (sg.items.has(id) && sg.busy.has(busyKey(sg.slug, sg.items.get(id)))) ||
+      return ids.some(id => (sg.items.has(id) && held(busyKey(sg.slug, sg.items.get(id)))) ||
         sg.executions.has(`${sg.slug}:${id}:execution`));
     },
     async save() {
@@ -1615,13 +1877,19 @@ function sgCreateView(options) {
     },
     paint() { if (sg.slug !== workspace()) projectChanged(); else mount(); },
     refresh: () => refresh(),
+    // A decision made in another view of the same Signoff: this view's copy takes the returned Signoff instead of reading again.
+    adopt(s) {
+      if (!sg.items.has(s.id)) return;
+      if (merge(s)) { sg.verified.set(s.id, s.status_revision); sg.detailErrors.delete(s.id); }
+      render();
+    },
     syncDraft(key, value) {
       const selected = sg.items.get(sg.selected);
       const row = sg.mount && [...sg.mount.querySelectorAll(".sg-row")].find(row => row.dataset.id === sg.selected);
       const textarea = row && row.querySelector(".sg-feedbackwrap .sg-feedback");
       if (selected && draftKey(selected) === key && textarea && textarea.value !== value) { textarea.value = value; if (selected.input && (options.inline || sgIsDraftReview(selected) || sgIsAsk(selected) || sgIsBrowserAction(selected))) fitFeedback(textarea); }
     },
-    suspend() { readObserver?.disconnect();readTarget=null;readVisible=false;sg.generation++; sg.mount = null; sg.loading = false; sg.detailLoading = null; },
+    suspend() { stopFollowing?.();stopFollowing=null;readObserver?.disconnect();readTarget=null;readVisible=false;sg.generation++; sg.mount = null; sg.loading = false; sg.detailLoading = null; },
     dispose() { this.suspend();window.removeEventListener('focus',markSelectedRead);document.removeEventListener('visibilitychange',markSelectedRead);window.removeEventListener('resize',resizeMessages); widthObserver?.disconnect(); document.fonts?.removeEventListener?.('loadingdone', refitAll); sgViews.delete(view); document.removeEventListener('click', outsideClick); },
     livePaint(slug, live) {
       if (slug !== workspace() || slug !== sg.slug || active() || !live || !Number.isInteger(live.signoffs_pending)) return;
@@ -1715,9 +1983,11 @@ function sgChatMount(ref, host, options = {}) {
     if (!active()) return;
     const mine = ++request;
     try {
-      const [s, session] = await Promise.all([sgReadSignoff(base, ref.id), sessionRead || owner() ? null : api('/session')]);
+      const needSession = !(sessionRead || owner());
+      const [s, session] = await Promise.all([sgReadSignoff(base, ref.id), needSession ? loadSession() : null]);
       if (disposed || mine !== request) return;
-      if (session) { state.session = coreData(session); sessionRead = true; }
+      if (needSession && !session) throw failureError('network_unavailable');
+      if (session) sessionRead = true;
       if (!s || s.review_project_id !== (ref.project_id || null)) throw new Error('The proposal did not match this workspace.');
       signoff = s; error = null;
     } catch (e) {
@@ -1743,6 +2013,7 @@ function sgChatMount(ref, host, options = {}) {
   const ageTimer = setInterval(() => { if (!disposed && host.isConnected && !document.hidden && signoff) tick(); }, 30000);
   const view = {
     render: paint, refresh, paint,
+    adopt(s) { if (disposed || s.id !== ref.id || (s.review_project_id ?? null) !== (ref.project_id || null)) return; signoff = s; error = null; paint(); },
     hasUnsaved: () => false, hasPendingWrite: () => false,
     syncDraft() {}, livePaint() {},
     dispose() { disposed = true; observer?.disconnect(); clearInterval(ageTimer); sgViews.delete(view); },

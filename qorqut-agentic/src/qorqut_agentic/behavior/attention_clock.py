@@ -27,11 +27,9 @@ Timing rules:
 
 - Unfocused ``normal``: entry and mode switches arm ``max(now + 3m, last_owner + 15m)``. Genuine agent
   activity in the same mode extends to ``max(D, activity + 3m)``; an owner message extends to
-  ``max(D, message + 15m)``. A delivered board reminder rearms from the delivery time (3m) subject to
-  the owner buffer.
+  ``max(D, message + 15m)``. A delivered board reminder does not rearm the clock.
 - Unfocused ``reassess``: entry and mode switches arm ``max(now + 30m, last_owner + 15m)``; activity does
-  not move it, an owner message still extends it to ``max(D, message + 15m)``, and a delivery rearms 30
-  minutes later subject to the same buffer. ``empty`` arms nothing, so Done/Cancelled work cannot keep a
+  not move it, and an owner message still extends it to ``max(D, message + 15m)``. ``empty`` arms nothing, so Done/Cancelled work cannot keep a
   reminder running.
 - Focused: a new generation arms ``focus_started_at + 5m`` and each delivered focus reminder rearms
   ``delivery + 5m``. Activity and owner messages never postpone the hook; chat becomes eligible at
@@ -42,11 +40,10 @@ Timing rules:
   marker survives an unfocused gap so the same unresolved episode is never nudged twice; clearing the
   episode while Focused, or replacing it with a new start, resets it.
 
-- Back-off (``backoff`` given, for every board): a reminder that finds nothing new is not repeated at the
-  working pace. The first reminder after a change comes at the ordinary interval. A delivered focus or board
+- Back-off (``backoff`` given, for every board): a focus reminder that finds nothing new is not repeated at the
+  working pace. The first reminder after a change comes at the ordinary interval. A delivered focus
   reminder then rearms 30 minutes later, and 240 minutes later when the previous reminder was itself delivered
-  at least 25 minutes before with no change since. A board whose ordinary interval is already 30 minutes
-  (``reassess``) has no separate 30-minute step: its delivered reminder rearms 240 minutes later at once. A
+  at least 25 minutes before with no change since. A
   change after the last delivery (``changed_at``: an owner message, a new focus, an inbox event addressed to
   the agent that someone else caused, or the agent's own work beyond the short reply to a reminder) brings the
   next reminder forward to the ordinary interval after that change. The owner-message buffer still applies.
@@ -204,7 +201,9 @@ def advance(state, *, now, mode, focused, focus_generation, focus_started_at=Non
             focus_due = min(focus_due, fresh + FOCUS_INTERVAL)
         # The board clock is paused while focused; returning Unfocused rebuilds it from the current moment.
     elif mode != 'empty':
-        if (previous['board_mode'] != mode or previous['board_due_at'] is None
+        if delivered in BOARD_KINDS:
+            board_due = None
+        elif (previous['board_mode'] != mode or previous['board_due_at'] is None
                 or event == 'focus_changed'):
             board_due = _arm(mode, current, owner_at)
         else:
@@ -213,13 +212,7 @@ def advance(state, *, now, mode, focused, focus_generation, focus_started_at=Non
                 board_due = max(board_due, moment + BOARD_INTERVAL['normal'])
             if message:
                 board_due = max(board_due, moment + OWNER_MESSAGE_BUFFER)
-            if delivered in BOARD_KINDS:
-                board_due = _arm(mode, moment, owner_at)
-                if rearm is not None:
-                    # An ordinary interval as long as the first step is that step already, so the long one follows.
-                    step = BACKOFF_INTERVALS[1] if settled or BOARD_INTERVAL[mode] >= BACKOFF_INTERVALS[0] else rearm
-                    board_due = max(board_due, moment + step)
-            elif fresh is not None:
+            if fresh is not None:
                 board_due = min(board_due, _arm(mode, fresh, owner_at))
 
     if focused and episode is not None:

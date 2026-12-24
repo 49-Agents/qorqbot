@@ -448,3 +448,7 @@ details[open] summary { color: var(--fg); }
 .identity-avatar:hover .qorqbot-eye,.qorqbot-agent:hover .qorqbot-eye{animation:qorqbot-agent-blink .65s ease-in-out}
 @keyframes qorqbot-agent-blink{0%,35%,65%,100%{transform:scaleY(1)}50%{transform:scaleY(.08)}}
 @media(prefers-reduced-motion:reduce){.qorqbot-agent .qorqbot-eye{animation:none!important}}
+
+/* The corner shows one kind of notification card: the update card (js/core.js notify, only notes with `update: true`).
+   The setup notices and the Signoff notice host stay hidden. */
+.setup-notices, #sg-toast-host { display: none !important; }

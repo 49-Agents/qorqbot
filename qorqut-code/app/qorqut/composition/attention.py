@@ -2,6 +2,9 @@
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
+ATTENTION_COLUMNS = ('focus_revision INTEGER NOT NULL DEFAULT 0', 'board_reminded_key TEXT')
+ATTENTION_TAIL = ',\n        ' + ',\n        '.join(ATTENTION_COLUMNS)
+
 TABLE_SPECS = {
     'agent_attention': TableSpec(('agent_id',)),
     'attention_memberships': TableSpec(('id',)),
@@ -20,7 +23,7 @@ SCHEMA = (
         focus_started_at TEXT, last_agent_activity_at TEXT, last_owner_message_at TEXT,
         board_mode TEXT NOT NULL DEFAULT 'empty' CHECK(board_mode IN ('empty','normal','reassess')),
         board_due_at TEXT, focus_due_at TEXT, reminder_sequence INTEGER NOT NULL DEFAULT 0 CHECK(reminder_sequence >= 0),
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL""" + ATTENTION_TAIL + """
     )""",
     """CREATE TABLE attention_memberships (
         id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agent_profiles(agent_id),

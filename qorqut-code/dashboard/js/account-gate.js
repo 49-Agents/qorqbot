@@ -61,7 +61,7 @@ const accountGate = (() => {
     if (!notice || dismissed === notice.version || shownUpdate === notice.version) return;
     shownUpdate = notice.version;
     const later = () => { try { sessionStorage.setItem(UPDATE_DISMISSED, notice.version); } catch (_) { /* Still closes for this page. */ } };
-    notify({text: notice.text, sub: 'New version', icon: UPDATE_ICON, actions: [
+    notify({update: true, text: notice.text, sub: 'New version', icon: UPDATE_ICON, actions: [
       {label: 'Later', run: later},
       {label: notice.action, run: async () => {
         later();

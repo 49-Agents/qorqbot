@@ -68,7 +68,7 @@ SCHEMAS = {
 
 
 class CalendarOperations:
-    def __init__(self, runtime, *, config=None, transport=None, providers=None, connections=None):
+    def __init__(self, runtime, *, config=None, transport=None, providers=None, connections=None, sends_invitations=None):
         """``providers`` maps a connection ``provider`` name to its adapter class: the selected extensions' calendar
         providers (``google``, ``fastmail``). A name no selected extension supplies is ``provider_unavailable``.
         ``connections`` maps a provider name to a function returning the connections that extension holds itself (the
@@ -76,6 +76,7 @@ class CalendarOperations:
         self.runtime, self.config_override, self.transport = runtime, config, transport
         self.providers = dict(providers or {})
         self.connections = dict(connections or {})
+        self.sends_invitations = dict(sends_invitations or {})
         self.outcomes = {}
         self.lock = threading.Lock()
 
@@ -113,9 +114,9 @@ class CalendarOperations:
             READS[0]: "List connected calendars and organizer addresses. Credentials are never returned.",
             READS[1]: "Read current events in a date range from one calendar, including recurring occurrences and invitation response status.",
             READS[2]: "Read one current event, including its revision. Use a series_id to read a recurring master before editing the series.",
-            WRITES[0]: "Create an event immediately. Attendees receive invitations. Supports recurrence, popup reminders, and Google Meet on Google events. A Google event with guests is held for the owner: call calendar_event_invite.",
-            WRITES[1]: "Edit supplied fields immediately; other fields are preserved. Attendees receive provider updates. Use a master ID to edit the whole series. A Google event with guests is held for the owner: call calendar_event_invite.",
-            WRITES[2]: "Delete an event immediately. Providers notify guests when cancelling an organized meeting. A master ID deletes the series. A Google event with guests is held for the owner: call calendar_event_invite.",
+            WRITES[0]: "Create an event immediately. Whether guests are told depends on the calendar connection: the result's invitations field says if this connection sent them. Supports recurrence, popup reminders, and Google Meet on Google events. A Google event with guests is held for the owner: call calendar_event_invite.",
+            WRITES[1]: "Edit supplied fields immediately; other fields are preserved. Guests hear of the change only when the result's invitations field says this connection sent it. Use a master ID to edit the whole series. A Google event with guests is held for the owner: call calendar_event_invite.",
+            WRITES[2]: "Delete an event immediately. Guests hear of the cancellation only when the result's invitations field says this connection sent it. A master ID deletes the series. A Google event with guests is held for the owner: call calendar_event_invite.",
             WRITES[3]: "Accept, decline or tentatively respond to an invitation as a configured attendee; the provider sends the RSVP.",
         }
         for name in (*READS, *WRITES):
@@ -236,12 +237,28 @@ class CalendarOperations:
 
     def external(self, ctx, plan):
         with self.lock, self.provider(plan.arguments["connection_id"]) as provider:
-            self.outcomes[plan.payload_hash] = provider.mutate(plan.operation_name,
+            result = provider.mutate(plan.operation_name,
                 {**plain(plan.arguments), "request_key": plan.preview["resources"][0]["resource_id"]})
+            self.outcomes[plan.payload_hash] = self.invitation_result(plan.operation_name, plan.arguments, result)
 
     def apply(self, ctx, plan, uow):
         self.access(ctx, uow)
         return self.outcomes.pop(plan.payload_hash)
+
+    def invitation_result(self, operation, args, result):
+        """Add the provider's invitation behavior to a calendar change result when it applies."""
+        if operation not in DELIVERS:
+            return result
+        config = self.config()[args["connection_id"]]
+        attendees = invite.people(result.get("event", {}).get("attendees"))
+        if operation != "calendar_event_delete" and not invite.others(attendees, invite.addresses(config)):
+            return result
+        sent = self.sends_invitations.get(config.get("provider"), False)
+        invitations = {"sent": sent}
+        if not sent:
+            invitations["note"] = ("This calendar connection only saves guests on the event. It sent them nothing: "
+                                   "give them the details yourself, with the owner's approval.")
+        return {**result, "invitations": invitations}
 
     # -- the invite Signoff (owner ruling 7) ------------------------------------------------------------------------
     def held_change(self, ctx, operation, args):
@@ -311,4 +328,5 @@ class CalendarOperations:
                    if resource["resource_type"] == "calendar_request")
         operation, mutation = invite.mutation(args["action"], args)
         with self.lock, self.provider(args["connection_id"]) as provider:
-            return provider.mutate(operation, {**mutation, "request_key": key})
+            result = provider.mutate(operation, {**mutation, "request_key": key})
+            return self.invitation_result(operation, args, result)

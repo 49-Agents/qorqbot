@@ -191,12 +191,14 @@ def plan_comment(ctx, uow, builder, item: ThreadItem, *, note, summary, refs, re
     owner's latest message is for the owner, and any other is a working note."""
     summary = normalize_summary(summary)
     refs = list(refs or ())
+    if relay and not note:
+        note = relay['report_text'] if relay['kind'] == 'agent_report' else relay['statement_text']
+        if len(note) > 2000:
+            raise DomainError("validation_error", "A relayed statement longer than 2000 characters needs a note that says what it means here")
     if summary and not note:
         raise DomainError("validation_error", "A summary requires its full note")
     if refs and not note:
         raise DomainError("validation_error", "Note references require a note")
-    if relay and not note:
-        raise DomainError("validation_error", "A relayed statement requires its note")
     if not note:
         return None
     if not note.strip():

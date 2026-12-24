@@ -124,7 +124,10 @@
 .ntline { position: relative; min-height: calc(14.5px * 1.75); }
 .ntline.nttask { padding-left: calc(1.5rem + 1.5rem + 10px); text-indent: -1.5rem; }
 .ntline.bold { font-weight: 600; }
-.ntline.done { text-decoration: line-through; color: color-mix(in srgb, var(--fg) 55%, transparent); }
+/* A done task: crossed out, dimmed (the strike line takes the same colour) and 20% smaller. It keeps the row's
+   line height, so the row does not move and its status ball stays level with the text. */
+.ntline.done { text-decoration: line-through; color: color-mix(in srgb, var(--fg) 35%, transparent);
+  font-size: 80%; line-height: calc(14.5px * 1.75); }
 
 
 
@@ -194,6 +197,7 @@
 /* page text: 16px with roomy lines, scoped to the Journal so Focus notes keep their own size */
 .tbody.nt .ntdoc { font-size:16px; line-height:1.7; }
 .tbody.nt .ntline { min-height:calc(16px * 1.7); }
+.tbody.nt .ntline.done { line-height:calc(16px * 1.7); }
 .tbody.nt .ntballwrap { top:calc(16px * 1.7 / 2); }
 :is(.agent-pane-embedded, .agent-journal-host) .nt .ntedhead { gap:8px; align-items:center; }
 :is(.agent-pane-embedded, .agent-journal-host) .nt .nttitlein { flex:1 1 0; min-width:0; font-size:20px; line-height:1.3; padding:1.5px; }

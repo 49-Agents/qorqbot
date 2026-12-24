@@ -26,7 +26,8 @@ core role instructions require following the cursor with:
 
 Use `agent_context_get` for that request. Without a cursor, `inventory=true`
 refreshes from the beginning. Tool reads default to 25 records per category;
-`inventory_limit` accepts 1–50. Cursors bind the target agent and selected scope
+`inventory_limit` accepts 1–50. The page size may change between pages: a continuation handle binds the agent and the scope, not the page size.
+Cursors bind the target agent and selected scope
 directory; changed access invalidates the cursor or reports unavailable queues.
 An unavailable queue is not an empty queue. Pagination reads live state, not a
 frozen snapshot; refresh after concurrent work changes when reconciling an action.

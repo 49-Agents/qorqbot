@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from qorqut_operations.contracts import DomainError, canonical_hash, new_id
 from qorqut_operations.storage.repositories import decode_row
-from .inputs import ACKNOWLEDGE_SQL, acknowledges
+from .inputs import ACKNOWLEDGE_SQL, acknowledges, browser_action
 from .ports import ABSENT
 
 EASTERN = ZoneInfo('America/New_York')
@@ -58,6 +58,36 @@ class SignoffNotifications:
                 row.update(project_slug=project['slug'], project_name=project['name'])
                 rows.append(row)
         return context, projects, rows
+
+    def shows_live_tab(self, context, signoff_id, uow):
+        """Whether the detail read of this Signoff shows the browser's open tab: a request to act in a browser tab that is still
+        waiting, with a browser port to ask. That tab is the browser's own and changes with no write to the store, so such a
+        detail is never vouched for by a tag. One small read, under the same context and visibility as the detail's own; it
+        raises what that read raises for an id the caller cannot see."""
+        service = self.service
+        row = service._row(service._context(context, uow), signoff_id, uow)
+        return (service.ports.tabs is not ABSENT and browser_action((row['preview_json'] or {}).get('input'))
+                and row['state'] == 'pending' and not row['superseded_by_id'])
+
+    def queue_rows(self, context, uow):
+        """The pending Signoffs of the owner's attention queue, as plain dicts of only what the queue lists.
+
+        The rows are the ones ``_rows`` selects, by the same scopes, the same visibility and, when the host has a management
+        port, the same exclusion of questions held for management, in the same order. A row is not built beyond that: listing
+        it reads no notes, attention flags, report Tasks, jobs or names. ``input_kind`` is None for a request with no input."""
+        context, projects = self._scopes(context, uow)
+        rows = []
+        for project in projects:
+            scoped = replace(context, project_id=project['id'], review_project_id=project['id'])
+            clause, params = self.service._visibility(scoped, uow)
+            if self.service.ports.management is not ABSENT:
+                clause += ' AND NOT ('+self.service.ports.management.managed_input_sql+')'
+            found = uow.connection.execute(f'''SELECT s.id,s.proposal_revision,s.payload_hash,s.category,s.review_project_id,s.created_at,
+                json_extract(s.preview_json,'$.title') AS title,json_extract(s.preview_json,'$.input.kind') AS input_kind
+                FROM signoffs s WHERE {clause} AND s.review_project_id IS ?
+                AND s.state='pending' AND s.superseded_by_id IS NULL ORDER BY s.created_at,s.id''', [*params, project['id']])
+            rows.extend({**dict(row), 'project_slug': project['slug']} for row in found)
+        return rows
 
     def overview(self, context, *, all_items=False):
         with self.database.read() as uow:
