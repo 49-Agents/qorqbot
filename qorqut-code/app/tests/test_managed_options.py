@@ -237,9 +237,10 @@ class ClientTable(base.Fixture):
 
     def test_claude_code_starts_each_role_on_its_owner_chosen_model_and_effort(self):
         self.assertEqual(clients.CLAUDE_ROLE_DEFAULTS, {"ordubashy": ("opus", "medium"), "learning-applier": ("fable", "medium"),
-                                                        "global-worker": ("sonnet", "high")})
+                                                        "global-worker": ("sonnet", "high"), "watcher": ("haiku", "medium")})
         for role, expected in (("ordubashy", ("opus", "medium")), ("learning-applier", ("fable", "medium")),
-                               ("global-worker", ("sonnet", "high")), ("dev", (None, None)), (None, (None, None))):
+                               ("global-worker", ("sonnet", "high")), ("watcher", ("haiku", "medium")),
+                               ("dev", (None, None)), (None, (None, None))):
             with self.subTest(role=role):
                 self.assertEqual(clients.role_defaults("claude", role), expected)
                 self.assertEqual(clients.role_defaults("codex", role), (None, None), "Codex's own role defaults are not this table")

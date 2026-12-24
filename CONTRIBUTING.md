@@ -7,8 +7,10 @@ code, examples and screenshots. Use synthetic examples.
 
 Current backend and dashboard tests are in this repository. Ordinary PR checks
 run application tests; installer and connector qualification runs for relevant
-changes or an explicit download release. See [CI and release preparation](qorqut-code/docs/CI-AND-RELEASES.md)
-for selection rules, local commands and retained evidence.
+changes or an explicit download release. Run tests locally with the
+[test runner](qorqut-code/README.md#running-tests); see
+[CI and release preparation](qorqut-code/docs/CI-AND-RELEASES.md)
+for selection rules and retained evidence.
 
 ## Branches
 

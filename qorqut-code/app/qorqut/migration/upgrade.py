@@ -16,8 +16,8 @@ agents), ``delta_proposal_targets`` (where a delta proposal's change lands: core
 ``observation_classes`` (the class of an observation and the Trace events that show it), ``workflow_runs`` (the
 runs of saved workflows by agents, and the schedules that make them), ``attention_state`` (the focus revision
 and the last reminded board key), ``flares`` (the flare queue and its item and observation links),
-``calendar_event_tasks`` (the host-only links from calendar events to their Tasks) and ``public_ids`` (the six-character
-public name of each record, kept for good).
+``calendar_event_tasks`` (the host-only links from calendar events to their Tasks), ``public_ids`` (the six-character
+public name of each record, kept for good) and ``watcher_runs`` (the Watcher's hourly runs and the items of their reports).
 
 Run ``python -m qorqut.migration.upgrade COMMAND --instance-root ROOT`` with the
 target component selection and optional --extensions-config.
@@ -59,7 +59,7 @@ from qorqut.composition.extension_tables import recorded
 from qorqut.extensions import NO_EXTENSIONS
 from qorqut.migration import (action_digest, attention_state, context_step_aside, delta_proposal_targets, extension_deliveries,
                               installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs, flares, calendar_event_tasks,
-                              public_ids)
+                              public_ids, watcher_runs)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
@@ -68,7 +68,8 @@ from qorqut.service.ownership import InstanceOwnership
 # strip(contribution), forward(connection, objects), backward(connection) and held_rows(connection). One that changes
 # the definition of an existing object also names it in CHANGED.
 TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions, extension_deliveries,
-              delta_proposal_targets, observation_classes, workflow_runs, attention_state, flares, calendar_event_tasks, public_ids)
+              delta_proposal_targets, observation_classes, workflow_runs, attention_state, flares, calendar_event_tasks, public_ids,
+              watcher_runs)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 

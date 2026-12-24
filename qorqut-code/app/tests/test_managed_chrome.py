@@ -19,7 +19,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut import native_paths
 from qorqut.browser import managed_chrome as mc
 from qorqut_system import private_files, processes
-from tests.test_browser_shared_profile import SharedProfileTest
+from test_browser_shared_profile import SharedProfileTest
 
 TOP = "chrome-linux64"
 REAL_GOOGLE_CHROME_LOOKUP = native_paths.installed_google_chrome      # before any test replaces it
@@ -976,7 +976,7 @@ class NewAndExistingBrowsersTest(SharedProfileTest):
 
     def test_the_setup_loop_sets_the_browser_up_by_itself_once_google_chrome_is_installed(self):
         from qorqut.browser import setup
-        from tests.test_browser_shared_profile import RUNTIME_DIR
+        from test_browser_shared_profile import RUNTIME_DIR
         runtime = SimpleNamespace(browser_manager=self.manager, paths=self.paths,
                                   browser_access=SimpleNamespace(runtime_directory=lambda: RUNTIME_DIR))
         backoff, now = {}, [0.0]

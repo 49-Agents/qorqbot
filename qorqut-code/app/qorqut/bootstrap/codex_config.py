@@ -15,6 +15,7 @@ from qorqut_agentic.behavior.instructions import BOOTSTRAP_BUDGET
 ROLE_MODEL_DEFAULTS = {
     "ordubashy": (LUNA_MODEL, "high"),
     "learning-applier": ("gpt-6-astra", "low"),
+    "watcher": (LUNA_MODEL, "medium"),
 }
 
 

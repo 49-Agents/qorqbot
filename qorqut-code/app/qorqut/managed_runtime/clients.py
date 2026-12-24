@@ -34,7 +34,7 @@ from pathlib import Path
 import tomllib
 
 from qorqut_operations.contracts import DomainError
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE
 
 CLAUDE, CODEX = "claude", "codex"
 # Claude Code's own memory (notes it keeps for itself under its configuration folder) is off in everything Qorqbot starts.
@@ -107,6 +107,7 @@ CLAUDE_ROLE_DEFAULTS = {
     ORDUBASHY_ROLE: ("opus", "medium"),
     LEARNING_APPLIER_ROLE: ("fable", "medium"),
     GLOBAL_WORKER_ROLE: ("sonnet", "high"),
+    WATCHER_ROLE: ("haiku", "medium"),
 }
 # What an agent is sent when it is started and nothing else is waiting for it (Ordubashy's start or restart of an agent, the
 # Start action of a terminal). Every such place sends this line and no other.

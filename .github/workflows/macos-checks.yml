@@ -163,7 +163,7 @@ jobs:
           status=0
           "$test_python" -I -B -m unittest discover -s qorqut-system/tests >"$MAC_EVIDENCE/suite/system-tests.log" 2>&1 || status=1
           tail -n 30 "$MAC_EVIDENCE/suite/system-tests.log"
-          "$test_python" -I -B -m unittest discover -s qorqut-code/app/tests >"$MAC_EVIDENCE/suite/app-tests.log" 2>&1 || status=1
+          "$test_python" qorqut-code/tools/run_tests.py --suite app --jobs 4 --installed --python "$test_python" >"$MAC_EVIDENCE/suite/app-tests.log" 2>&1 || status=1
           tail -n 80 "$MAC_EVIDENCE/suite/app-tests.log"
           "$test_python" -I -B -m unittest discover -s qorqut-code/tools/distribution/tests >"$MAC_EVIDENCE/suite/distribution-tests.log" 2>&1 || status=1
           tail -n 30 "$MAC_EVIDENCE/suite/distribution-tests.log"

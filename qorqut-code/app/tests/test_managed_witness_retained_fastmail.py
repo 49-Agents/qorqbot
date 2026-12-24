@@ -12,7 +12,6 @@ The old layout is written here as that export carried it, into a copy of this ch
 Run from the repository root with the source directories on PYTHONPATH:
     python -m unittest discover -s qorqut-code/app/tests -p test_managed_witness_retained_fastmail.py
 """
-import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -31,7 +30,6 @@ from qorqut.instance_paths import InstancePaths
 from qorqut_operations.contracts import DomainError
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-EXPORTER = REPOSITORY / "qorqut-code" / "tools" / "export-unified.py"
 FOLDER = Path("qorqut-code") / "extensions" / "fastmail"
 OLD = Path("extensions") / "qorqut-fastmail"
 INDEX = "qorqut_fastmail/resources/index.json"
@@ -81,12 +79,10 @@ class Retained(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         # Resolved: a link in the path is refused by the export check.
         cls.root = Path(folder.name).resolve()
-        spec = importlib.util.spec_from_file_location("retained_fastmail_exporter", EXPORTER)
-        exporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(exporter)
         commit = subprocess.run(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"],
                                 check=True, capture_output=True, text=True).stdout.strip()
-        exporter.export(REPOSITORY, commit, cls.root / "export")
+        from instance_template import export_copy
+        export_copy(REPOSITORY, commit, cls.root / "export")
         cls.index = (cls.root / "export" / FOLDER / "code" / INDEX).read_text()
 
     def export(self, name, *, old=False):
@@ -176,13 +172,11 @@ class UpgradePlan(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.root = Path(folder.name).resolve()
-        spec = importlib.util.spec_from_file_location("retained_fastmail_exporter", EXPORTER)
-        exporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(exporter)
         commit = subprocess.run(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"],
                                 check=True, capture_output=True, text=True).stdout.strip()
         cls.new = cls.root / "export"
-        exporter.export(REPOSITORY, commit, cls.new)
+        from instance_template import export_copy
+        export_copy(REPOSITORY, commit, cls.new)
         cls.old = cls.root / "old"
         shutil.copytree(cls.new, cls.old)
         make_old(cls.old, (cls.new / FOLDER / "code" / INDEX).read_text())

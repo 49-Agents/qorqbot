@@ -467,6 +467,13 @@
       "when_to_use": "bootstrap/initialize.py"
     },
     {
+      "id": "initial-watcher-assignment",
+      "kind": "instruction",
+      "path": "messages/initial-watcher-assignment.md",
+      "description": "initial watcher assignment",
+      "when_to_use": "bootstrap/initialize.py"
+    },
+    {
       "id": "learning-applier-assignment",
       "kind": "instruction",
       "path": "messages/learning-applier-assignment.md",

@@ -1,6 +1,7 @@
 """Telegram is a built-in contract extension now: its old selection entry is carried over, its old storage is kept frozen
 for stores that still hold it, and its tool names stay current."""
 
+import importlib.util
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -40,7 +41,11 @@ class TelegramRetentionTest(unittest.TestCase):
 
     def test_telegram_is_built_in_and_no_longer_an_optional_bundle(self):
         from qorqut.agentic.text import INDEX_PATHS
-        import native_extension
+        # Loaded by its location, as test_extension_bundle.py does: the distribution tool is not on the app's path.
+        path = Path(__file__).resolve().parents[2] / "tools" / "distribution" / "native_extension.py"
+        spec = importlib.util.spec_from_file_location("tool_native_extension", path)
+        native_extension = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native_extension)
 
         self.assertEqual(INDEX_PATHS["telegram"], "qorqut_telegram/index.json")
         self.assertNotIn("telegram", native_extension.FACTORIES)

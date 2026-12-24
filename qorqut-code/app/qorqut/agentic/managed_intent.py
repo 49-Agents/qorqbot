@@ -49,6 +49,12 @@ def _retained_plan(plan):
     return {k: deepcopy(v) for k, v in plan.items() if k not in ('_prepared', 'grants')}
 
 
+def _retired_of(plan):
+    """The retired ids a plan records, so a re-derivation prepares the same smaller selection."""
+    metadata = plan.get('extension_retire')
+    return None if metadata is None else metadata['removed']
+
+
 def _witness_size(witnesses):
     """Count retained metadata and decoded inputs for both source representations."""
     size = 0
@@ -97,13 +103,15 @@ def capture(paths, plan, *, attribution):
             raw = read_binding_bytes(paths)
             if digest(raw) != wanted['binding']['record_sha256']:
                 raise ValueError('Prior binding changed')
-            prepared = prepare_installation(wanted['export']['root'], wanted['selected_extensions'])
-            current = managed_plan._prepare_locked(paths, record, digest(raw), prepared, wanted['acknowledge_grants'])
+            prepared = prepare_installation(wanted['export']['root'], wanted['selected_extensions'], _historical=True)
+            current = managed_plan._prepare_locked(paths, record, digest(raw), prepared, wanted['acknowledge_grants'],
+                                                    _retired_of(wanted))
             if _retained_plan(current) != wanted:
                 raise ValueError('Managed plan changed since preparation')
             if wanted['no_change']:
-                fresh = prepare_installation(wanted['export']['root'], wanted['selected_extensions'])
-                final = managed_plan._prepare_locked(paths, record, digest(raw), fresh, wanted['acknowledge_grants'])
+                fresh = prepare_installation(wanted['export']['root'], wanted['selected_extensions'], _historical=True)
+                final = managed_plan._prepare_locked(paths, record, digest(raw), fresh, wanted['acknowledge_grants'],
+                                                     _retired_of(wanted))
                 if _retained_plan(final) != wanted or read_binding_bytes(paths) != raw:
                     raise ValueError('Managed inputs changed during no-op capture')
                 return None
@@ -142,8 +150,9 @@ def capture(paths, plan, *, attribution):
             if len(canonical(intent)) + 1 > MAX_INTENT_BYTES:
                 raise ValueError('Managed intent exceeds encoded size bound')
             _validate(paths, intent, raw, record)
-            fresh = prepare_installation(wanted['export']['root'], wanted['selected_extensions'])
-            final = managed_plan._prepare_locked(paths, record, digest(raw), fresh, wanted['acknowledge_grants'])
+            fresh = prepare_installation(wanted['export']['root'], wanted['selected_extensions'], _historical=True)
+            final = managed_plan._prepare_locked(paths, record, digest(raw), fresh, wanted['acknowledge_grants'],
+                                                 _retired_of(wanted))
             managed_witness.recheck(wanted['export']['root'], json.loads(manifest_raw, object_pairs_hook=_unique), witnesses)
             if _retained_plan(final) != wanted or read_binding_bytes(paths) != raw:
                 raise ValueError('Managed inputs changed during capture')
@@ -158,7 +167,8 @@ def _validate(paths, intent, prior_raw, prior):
             or intent['phase'] != 'prepared' or intent['receipt_sha256'] != digest({k: v for k, v in intent.items() if k != 'receipt_sha256'})):
         raise ValueError('Invalid managed intent envelope')
     plan = intent['plan']
-    if not isinstance(plan, dict) or set(plan) not in (_PLAN_KEYS, _PLAN_KEYS | {"extension_install"}):
+    if not isinstance(plan, dict) or set(plan) not in (_PLAN_KEYS, _PLAN_KEYS | {"extension_install"},
+                                                      _PLAN_KEYS | {"extension_retire"}):
         raise ValueError('Invalid retained plan')
     managed_plan.validate_plan(paths, plan)
     export = plan['export']
@@ -182,11 +192,18 @@ def _validate(paths, intent, prior_raw, prior):
         raise ValueError('Managed intent identity mismatch')
     before, after = prior['selected_extensions'], plan['selected_extensions']
     if before == after:
-        if 'extension_install' in plan:
-            raise ValueError('Unchanged selection cannot claim an extension install')
-    elif (not set(before) < set(after) or plan.get('extension_install') !=
-            {'before': before, 'added': sorted(set(after) - set(before))}):
-        raise ValueError('Managed extension install is not an exact additive selection')
+        if 'extension_install' in plan or 'extension_retire' in plan:
+            raise ValueError('Unchanged selection cannot claim an extension change')
+    elif set(before) < set(after):
+        if 'extension_retire' in plan or plan.get('extension_install') != \
+                {'before': before, 'added': sorted(set(after) - set(before))}:
+            raise ValueError('Managed extension install is not an exact additive selection')
+    elif set(after) < set(before):
+        if 'extension_install' in plan or plan.get('extension_retire') != \
+                {'before': before, 'removed': sorted(set(before) - set(after))}:
+            raise ValueError('Managed extension retirement is not an exact removal')
+    else:
+        raise ValueError('Managed extension selection is neither an exact install nor an exact retirement')
     manifest_raw = _decode(intent['export_manifest'])
     if digest(manifest_raw) != plan['export']['source_manifest_sha256']:
         raise ValueError('Retained export manifest mismatch')

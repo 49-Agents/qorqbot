@@ -182,5 +182,9 @@ Tests (macOS):
 
 ```sh
 (cd tools/distribution/macos_app/electron && npm ci && npm test)   # install/start/stop engine
-python3.12 -m unittest discover -s tools/distribution/macos_app/tests   # builder, full DMG build
+python3.12 -X pycache_prefix=~/.cache/qorqut-tests/pycache -m unittest discover -s tools/distribution/macos_app/tests   # builder, full DMG build
 ```
+
+The `macos_app` tests are not one of the runner's suites, so the command stays a raw
+unittest invocation; the compile-cache prefix is the shared one described in
+[Running tests](../../README.md#running-tests).

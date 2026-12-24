@@ -8,7 +8,10 @@ every problem is reported as an :class:`Issue`.
 
 from __future__ import annotations
 
+import os
 import posixpath
+import threading
+from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Protocol
@@ -28,7 +31,7 @@ from .schemas import (
     validate_instance,
 )
 from .steps import TOOL, ancestors, step_issues, workflow_ref_uses
-from .util import is_id, load_yaml, sha256_hex, split_frontmatter
+from .util import is_id, load_cache_enabled, load_yaml, sha256_hex, split_frontmatter
 
 PACKAGES_DIR = "packages"
 MANIFEST_NAME = "agentic.yaml"
@@ -299,7 +302,75 @@ def _package_of(rel: str) -> str | None:
     return parts[1] if len(parts) >= 3 and parts[0] in AREAS else None
 
 
+# Parsed catalogues of exact authored-tree content, most recently used first. The key is every file's
+# path, sha256 and size plus the special entries and the legacy flag — never a modification time
+# alone — so a hit is the parse of exactly the bytes the caller's own source just hashed, whatever
+# tree they came from. The cache holds the parsed packages, entries, issues and revision detached
+# from any source: a hit revives them as an independent deep copy with the caller's source
+# attached, and a miss stores a copy of what it parsed, so no caller can mutate what another one
+# reads. Only the parse is skipped; every load still builds its own source (with its own verified
+# reads) and observes the current tree. ``QORQUT_DISABLE_LOAD_CACHE=1`` turns it off.
+CATALOG_CACHE_LIMIT = 8
+_CATALOGS: OrderedDict[tuple, tuple[dict, dict, list, str]] = OrderedDict()
+_CATALOGS_LOCK = threading.Lock()
+_CATALOGS_PID = os.getpid()
+
+
+def _reset_catalogs_after_fork() -> None:
+    # A fork may inherit the lock held by a thread that no longer exists. Replace it before
+    # acquiring it, as well as discarding the parses (see ``catalog_api.CatalogReader``).
+    global _CATALOGS_LOCK, _CATALOGS, _CATALOGS_PID
+    if _CATALOGS_PID != os.getpid():
+        _CATALOGS_LOCK = threading.Lock()
+        _CATALOGS = OrderedDict()
+        _CATALOGS_PID = os.getpid()
+
+
+def _content_key(source: Source) -> tuple:
+    """Everything a parse consumes: each file's digest and size, the special entries, the legacy flag."""
+    return (frozenset(source.files.items()), frozenset(source.special.items()),
+            bool(getattr(source, "legacy_nonempty", False)))
+
+
+def _revive(cached: tuple[dict, dict, list, str], source: Source) -> Catalog:
+    """A fresh, independent catalogue for ``source`` from a cached parse of the same content."""
+    packages, entries, issues, revision = deepcopy(cached)
+    revived = Catalog(source)
+    revived.packages, revived.entries, revived.issues, revived.revision = packages, entries, issues, revision
+    return revived
+
+
 def load_catalog(source: Source) -> Catalog:
+    """Build an immutable view of ``source``'s content, parsing each distinct content once per process.
+
+    Two sources whose files, special entries and legacy flag are byte-identical (by sha256, never
+    by timestamp) parse identically, so the parsed result is memoized per process and a repeat
+    load gets its own deep copy with its own source attached. A tree that changed reads as a new
+    key and parses again. ``QORQUT_DISABLE_LOAD_CACHE=1`` parses every load.
+    """
+    key = _content_key(source) if load_cache_enabled() else None
+    if key is not None:
+        _reset_catalogs_after_fork()
+        with _CATALOGS_LOCK:
+            cached = _CATALOGS.get(key)
+            if cached is not None:
+                _CATALOGS.move_to_end(key)
+        if cached is not None:
+            return _revive(cached, source)
+    catalog = _parse_catalog(source)
+    if key is not None:
+        remembered = (deepcopy(catalog.packages), deepcopy(catalog.entries),
+                      deepcopy(catalog.issues), catalog.revision)
+        _reset_catalogs_after_fork()
+        with _CATALOGS_LOCK:
+            _CATALOGS[key] = remembered
+            _CATALOGS.move_to_end(key)
+            while len(_CATALOGS) > CATALOG_CACHE_LIMIT:
+                _CATALOGS.popitem(last=False)
+    return catalog
+
+
+def _parse_catalog(source: Source) -> Catalog:
     catalog = Catalog(source)
     issues = catalog.issues
     if getattr(source, "legacy_nonempty", False):

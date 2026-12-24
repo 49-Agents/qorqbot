@@ -624,6 +624,15 @@
       "previous_source": "qorqut-code/app/qorqut/bootstrap/initialize.py:60"
     },
     {
+      "id": "initial-watcher-assignment",
+      "path": "messages/initial-watcher-assignment.md",
+      "parameters": [],
+      "status": "conditional",
+      "trigger": "bootstrap/initialize.py",
+      "audience": "registered agent",
+      "previous_source": "new: watcher role (docs/WATCHER.md)"
+    },
+    {
       "id": "learning-applier-assignment",
       "path": "messages/learning-applier-assignment.md",
       "parameters": [],

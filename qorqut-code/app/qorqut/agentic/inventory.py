@@ -14,7 +14,11 @@ from .support import ImportFailure, Source, absolute, decoded, digest, encoded, 
 
 
 SOURCE_IDS = {"host", "roles", "email", "content", "content-library", "paper", "fastmail", "telegram", "whatsapp"}
-ROLE_IDS = ("ordubashy", "global-worker", "learning-applier")
+ROLE_IDS = ("ordubashy", "global-worker", "learning-applier", "watcher")
+# Roles added after bindings were already witnessed. A source that does not ship one (the bytes an older retained update
+# witnessed) imports without it, so re-deriving that update's inventory gives the inventory it recorded. A binding built
+# now must still bind them: installation.REQUIRED_ROLES refuses a new import or managed-update target without them.
+LATER_ROLE_IDS = frozenset({"watcher"})
 CONTENT_SKILLS = ("content-creation", "content-foundations", "content-gallery",
                   "content-demand-thinking", "pull-framework", "pull-framework-content")
 HOST_PYTHON = ("agents/role_workflow.py", "agents/cleanup_workflow.py", "agents/context.py", "agents/engineering.py", "inbox/defaults.py", "bootstrap/email_guidance.py")
@@ -647,6 +651,8 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
         skill_packages = {"operations": inv.package("imported-role-skills", source.owner, True),
                           "overseer": inv.package("overseer-role-skills", source.owner, True)}
         for role in ROLE_IDS:
+            if role in LATER_ROLE_IDS and not inv.exists(source, f"roles/imported-roles/native/roles/{role}/role.yaml"):
+                continue
             def import_role(role_id):
                 path = f"roles/imported-roles/native/roles/{role_id}/role.yaml"
                 manifest = read_yaml(inv.read(source, path))
@@ -752,6 +758,9 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
         for asset in inv.assets:
             if asset["package_id"] == package["id"] and "/instance-template/" in asset["destination"]:
                 asset.update(template=True, enabled=False)
+    # Retired-only data: the content composition below (and the paper arm of the shared loop further down) must stay so a
+    # retained update that witnessed those sources re-composes its inventory. Never remove it while any binding or
+    # retained intent records the id; only selecting it anew is refused (``installation.RETIRED``).
     if "content" in inv.sources:
         source = inv.sources["content"]
         package = inv.package("imported-content", source.owner, source.enabled)
@@ -776,6 +785,8 @@ def _compose_inventory(inv, selected, custom_sources, email_guidance_root):
     if "content" in selected and "content" not in inv.sources:
         inv.diagnostics.append(dict(code="missing_source", message="Selected content source was not supplied",
                                     source_id="content", path=None, severity="error"))
+    # Retired-only data for paper (its record still names the source): this arm composes its inventory so retained
+    # updates and the recorded binding re-verify. Never remove it while any binding records the id.
     for source_id in ("paper", "fastmail"):
         if source_id not in inv.sources:
             if source_id in selected:
@@ -870,6 +881,7 @@ def inventory_sources(source_roots, selected_extensions, custom_sources=(), *, e
     if set(installed_sources) - (CONNECTORS & selected) or set(installed_sources) - source_roots.keys():
         raise ImportFailure("invalid_selection", "Installed instruction sources must be explicitly selected connectors")
     installed = {key: installed_source(key) for key in installed_sources}
+    # content and paper are retired-only data kept readable: recorded bindings and retained updates still name them.
     if selected - {"content", "paper", "fastmail", "telegram", "whatsapp", "email-management", "agent-terminal-control"}:
         raise ImportFailure("invalid_selection", "Unknown selected extension", ids=sorted(selected))
     export_components, manifest_digest = {}, None

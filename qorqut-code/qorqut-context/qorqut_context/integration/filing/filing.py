@@ -11,9 +11,11 @@ Documents (``context_upload`` rows: raw uploads, note and journal snapshots, acc
 * ``title``, ``document_kind`` (the registered kind), ``source`` (the stated source: ``upload``, ``notes``,
   ``global-journal``, ``accepted-learning``), ``date`` (the document's stated date), ``format`` (``notes-v1`` /
   ``learning-v1``), ``uploaded_by`` (the principal that created the document);
-* ``origin`` and ``occurred_on`` for a call or meeting, and ``participants``: the normalized list of ``{name, person_id?}``
-  (blank names refused, names stripped, a Person's registered name resolved under the caller's source-read authority at
-  admission and frozen);
+* ``origin`` (the material origin the document store classifies, such as ``upload``) and ``tags``, sent only as
+  ``["transcript"]`` when the upload is a verbatim call or meeting transcript (any other tag is never sent, so tagging a
+  document later cannot change its source);
+* ``occurred_on`` and ``participants`` only as stored on uploads made before the transcript tag replaced call and meeting
+  uploads, copied unchanged so those sources keep their digest; no upload writes them any more;
 * the note/journal/learning attribution and reference fields: ``source_snapshot_hash``, ``learning_tag``, ``journal_source_id``,
   ``journal_source_kind``, ``journal_source_project_id``, ``journal_source_hash``, ``journal_source_date``,
   ``journal_uploader_id`` and ``references`` (the document's ``source_refs``).
@@ -54,11 +56,14 @@ RECEIPT_OPERATION = "context_filing_receipt"
 # Stored document metadata key -> envelope metadata key (a straight copy; absent or null values are not sent).
 DOCUMENT_FIELDS = {
     "title": "title", "source": "source", "date": "date", "format": "format", "by": "uploaded_by", "origin": "origin",
-    "occurred_on": "occurred_on", "source_snapshot_hash": "source_snapshot_hash", "learning_tag": "learning_tag",
+    "source_snapshot_hash": "source_snapshot_hash", "learning_tag": "learning_tag",
     "journal_source_id": "journal_source_id", "journal_source_kind": "journal_source_kind",
     "journal_source_project_id": "journal_source_project_id", "journal_source_hash": "journal_source_hash",
     "journal_source_date": "journal_source_date", "journal_uploader_id": "journal_uploader_id"}
-DOCUMENT_METADATA = ("document_kind", "participants", "references", *DOCUMENT_FIELDS.values())
+# Stored on call and meeting uploads made before the transcript tag; copied as stored so those sources keep their digest.
+LEGACY_FIELDS = ("occurred_on", "participants")
+TRANSCRIPT_TAG = "transcript"
+DOCUMENT_METADATA = ("document_kind", "tags", "references", *LEGACY_FIELDS, *DOCUMENT_FIELDS.values())
 INSTRUCTION_METADATA = ("title", "document_kind", "source", "instructed_by", "scope", "rationale", "people")
 # Document bookkeeping that never reaches the envelope; listed for the record and checked by tests.
 EXCLUDED_BOOKKEEPING = ("status", "error", "attempts", "last_attempt", "processed", "filed_by", "result", "context_base",
@@ -82,14 +87,17 @@ class FilingPorts:
             raise ValueError("The Context source limit is a positive number of bytes")
 
 
-def document_metadata(kind: str, metadata: dict, source_refs, participants) -> dict:
+def document_metadata(kind: str, metadata: dict, source_refs) -> dict:
     """The allowlisted metadata of one document source. A pure function of the document's stored facts."""
     result = {"document_kind": kind}
     for stored, name in DOCUMENT_FIELDS.items():
         if metadata.get(stored) is not None:
             result[name] = metadata[stored]
-    if participants is not None:
-        result["participants"] = participants
+    for name in LEGACY_FIELDS:
+        if metadata.get(name) is not None:
+            result[name] = metadata[name]
+    if TRANSCRIPT_TAG in (metadata.get("tags") or ()):
+        result["tags"] = [TRANSCRIPT_TAG]
     if source_refs:
         result["references"] = plain(source_refs)
     return result
@@ -115,28 +123,8 @@ class ContextFiling:
 
     # -- frozen sources --------------------------------------------------------------------------------------------------
 
-    def participants(self, uow, metadata: dict, project_id, ctx=None):
-        """The normalized participants. With ``ctx`` (admission) a Person is read under that caller's source-read authority
-        and its registered name is frozen; without it (recomputing the current digest) the same name is read without
-        disclosing anything, so the digest never depends on who asks."""
-        if "participants" not in metadata:
-            return None
-        normalized = []
-        for item in metadata["participants"] or []:
-            name, identity = str(item.get("name") or "").strip(), item.get("person_id")
-            if identity:
-                person = (self.store.get(ctx, identity, uow, kinds={"context_person"}) if ctx is not None
-                          else uow.repository("documents", project_id=project_id).get(identity))
-                if person is not None:
-                    name = str(person["metadata_json"].get("name") or name).strip()
-            if not name:
-                raise DomainError("validation_error", "Participant name cannot be blank")
-            normalized.append({"name": name, **({"person_id": identity} if identity else {})})
-        return normalized
-
     def document_source(self, uow, *, kind, body, metadata, source_refs, project_id, ctx=None) -> str:
-        return envelope.source_document(body, document_metadata(kind, metadata, source_refs,
-                                                                self.participants(uow, metadata, project_id, ctx)))
+        return envelope.source_document(body, document_metadata(kind, metadata, source_refs))
 
     def current_digest(self, uow, row) -> str:
         """The digest of the document as it is now, from its stored body and allowlisted metadata (no status or receipt)."""

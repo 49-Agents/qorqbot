@@ -13,7 +13,6 @@ Run from the repository root with the source directories on PYTHONPATH:
 """
 import base64
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -27,7 +26,6 @@ from qorqut.agentic import managed_witness, upgrade
 from qorqut.agentic.installation import _active_inventory, connector_root, prepare_installation
 
 REPOSITORY = Path(__file__).resolve().parents[3]
-EXPORTER = REPOSITORY / "qorqut-code" / "tools" / "export-unified.py"
 SKILLS = ("content-creation", "content-foundations", "content-gallery", "content-demand-thinking", "pull-framework",
           "pull-framework-content")
 TELEGRAM_EXTENSION = '''"""A connector whose guidance text is supplied by the instruction library."""
@@ -105,12 +103,10 @@ class Retained(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         # Resolved: a link in the path is refused by the export check.
         cls.root = Path(folder.name).resolve()
-        spec = importlib.util.spec_from_file_location("retained_connectors_exporter", EXPORTER)
-        exporter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(exporter)
         commit = subprocess.run(["git", "-C", str(REPOSITORY), "rev-parse", "HEAD"],
                                 check=True, capture_output=True, text=True).stdout.strip()
-        exporter.export(REPOSITORY, commit, cls.root / "export")
+        from instance_template import export_copy
+        export_copy(REPOSITORY, commit, cls.root / "export")
 
     def export(self, name, *, telegram=None, content=False):
         """A copy of the export with the sources an older build carried: a Telegram folder in the host component, and
@@ -135,8 +131,12 @@ class Retained(unittest.TestCase):
         return export
 
     def retain(self, export, selected):
-        """What a managed update retains for this selection, then the check every start makes over it."""
-        prepared = prepare_installation(str(export), selected)
+        """What a managed update retains for this selection, then the check every start makes over it.
+
+        The selection is the one a recorded binding holds, including an id the code table retires now: that is what a
+        retained witness may name, so this fixture composes it through the historical path.
+        """
+        prepared = prepare_installation(str(export), selected, _historical=True)
         manifest_raw = (export / "SOURCE-MANIFEST.json").read_bytes()
         seeds = {"management_seed": prepared["seed"], "overseer_seed": prepared["overseer_seed"]}
         witnesses = managed_witness.capture(str(export), json.loads(manifest_raw), prepared["inventory"], seeds)

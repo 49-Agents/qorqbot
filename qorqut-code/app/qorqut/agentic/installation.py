@@ -27,9 +27,14 @@ from .view import HostAgenticView
 
 RECORD = "agentic-layer.json"
 MAX_RECORD = 96 * 1024 * 1024
+# The content, content-library and paper entries are retired-only data: recorded bindings still name those sources, and
+# retained updates re-compose their inventory through this table. Never remove them while any binding records the id
+# (see RETIRED below).
 SOURCES = {"host": "qorqut-code", "roles": "qorqut-agentic", "email": "email-management",
            "content": "qorqut-content", "content-library": "content-library", "paper": "qorqut-paper", "fastmail": "qorqut-fastmail"}
 CORE = {"email-management", "agent-terminal-control"}
+# The content and paper entries are retired-only data kept so a recorded binding that named them still re-verifies. Never
+# remove them while any binding records the id; only selecting them anew is refused (see RETIRED).
 OPTIONAL = {
     "telegram": {"sources": {"telegram"}, "packages": {"imported-telegram"}, "bindings": {("extension", "telegram")}},
     "whatsapp": {"sources": {"whatsapp"}, "packages": {"imported-whatsapp"}, "bindings": {("extension", "whatsapp")}},
@@ -38,6 +43,10 @@ OPTIONAL = {
     "paper": {"sources": {"paper"}, "packages": {"imported-paper-metadata"}, "bindings": {("extension", "paper")}},
     "fastmail": {"sources": {"fastmail"}, "packages": {"imported-fastmail-metadata"}, "bindings": {("extension", "fastmail")}},
 }
+# Instruction selections retired through a managed update (``retire_extensions``). A retired id stays readable in every
+# table above and in ``SELECTION_IDS`` so recorded bindings and retained updates still re-verify; a fresh installation, an
+# extension install and an explicit update request can never select it again.
+RETIRED = frozenset({"content", "paper"})
 IDENTITY = {"name": "Qorqut", "email": "qorqut@localhost"}
 
 
@@ -101,8 +110,16 @@ def connector_root(component, connector):
     return folder / "code" if connector in {"telegram", "whatsapp", "fastmail"} and (folder / "code").is_dir() else folder
 
 
-def prepare_installation(export_root, selected_extensions):
-    """Read-only preflight from the verified core export and selected connector wheels."""
+def prepare_installation(export_root, selected_extensions, *, _historical=False):
+    """Read-only preflight from the verified core export and selected connector wheels.
+
+    ``_historical`` accepts a selection a recorded binding already named (an old-format offline upgrade preserves it);
+    a new installation, an extension install and an explicit request never select a retired extension.
+    """
+    selected = sorted(set(selected_extensions))
+    retired = sorted(set(selected) & RETIRED)
+    if retired and not _historical:
+        raise _failure("Retired extension selection cannot be newly selected: " + ", ".join(retired))
     try:
         manifest, manifest_digest = validate_export(export_root)
         components = {c["name"]: c for c in manifest["components"]}
@@ -110,7 +127,6 @@ def prepare_installation(export_root, selected_extensions):
             raise _failure("Missing qorqut-agentic source component")
         roots = {key: str(Path(export_root) / components[name]["destination"] / ("src/qorqut_agentic/resources/defaults" if key == "roles" else ""))
                  for key, name in SOURCES.items() if name in components}
-        selected = sorted(set(selected_extensions))
         installed = []
         for connector in ("telegram", "whatsapp", "fastmail"):
             if connector in selected:
@@ -125,7 +141,7 @@ def prepare_installation(export_root, selected_extensions):
             raise _failure("Incomplete agentic source inventory: " + json.dumps(inventory["diagnostics"]))
         # Validate the host-owned record contract before any target write.
         HostAgenticView(None, inventory)
-        _verify_inventory(inventory, selected, manifest_digest)
+        _verify_inventory(inventory, selected, manifest_digest, required_roles=REQUIRED_ROLES)
         for package_id in ("runtime-instructions", "tool-instructions"):
             if not any(p["id"] == package_id and p["native"]["enabled"] for p in inventory["packages"]):
                 raise _failure("Missing required instruction package: " + package_id)
@@ -229,7 +245,14 @@ def initialize_installation(paths, prepared):
     return {"path": str(directory / RECORD), "sha256": digest(raw), "instance_id": layer.instance_id, "initial_commit": commit}
 
 
-def _verify_inventory(inventory, selected, manifest_digest):
+# Roles every stored binding has bound since the schema-2 layout. A stored record (the installed one, and every binding a
+# retained update witnessed) is verified against this set forever: a role added later must never be required of them.
+STORED_REQUIRED_ROLES = frozenset({"ordubashy", "global-worker", "learning-applier"})
+# Roles a binding built by this release (a fresh import or a managed update's target) must bind.
+REQUIRED_ROLES = STORED_REQUIRED_ROLES | {"watcher"}
+
+
+def _verify_inventory(inventory, selected, manifest_digest, *, required_roles=STORED_REQUIRED_ROLES):
     required = {"host", "roles", "email"}
     for owner in set(selected) & OPTIONAL.keys():
         required.update(OPTIONAL[owner]["sources"])
@@ -272,8 +295,12 @@ def _verify_inventory(inventory, selected, manifest_digest):
     expected = {"imported-host-builtins", "imported-roles", "imported-email-management", "imported-terminal-control"}
     if not expected <= packages.keys() or any(not packages[p]["native"]["enabled"] for p in expected):
         raise ValueError("Missing required active core packages")
+    _verify_roles(inventory, required_roles)
+
+
+def _verify_roles(inventory, required_roles):
     roles = {b["native_id"] for b in inventory["bindings"] if b["kind"] == "role" and b["enabled"]}
-    if not {"ordubashy", "global-worker", "learning-applier"} <= roles:
+    if not set(required_roles) <= roles:
         raise ValueError("Missing required role bindings")
 
 

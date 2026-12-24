@@ -30,7 +30,7 @@ def dispatch(request, *, root=None, state=None, instance_root=None):
         "inventory_sources": ({"source_roots", "selected_extensions"}, {"custom_sources", "email_guidance_root", "export_root"}),
         "build_import_plan": ({"inventory"}, {"existing_files", "previous_import"}),
         "apply_import_plan": ({"plan", "attribution"}, set()),
-        "upgrade_prepare": ({"export_root"}, {"selected_extensions", "acknowledge_grants"}),
+        "upgrade_prepare": ({"export_root"}, {"selected_extensions", "acknowledge_grants", "retire_extensions"}),
         "upgrade_apply": ({"plan", "attribution"}, set()),
     }
     if not isinstance(op, str) or op not in contracts:

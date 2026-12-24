@@ -16,7 +16,9 @@ ownership, so a running service refuses them. ``apply`` does exactly what the ow
 1. publish every package of the release's ``package-sources.json`` that the installation does not hold yet (a published version
    whose bytes differ is reported as a conflict and left alone);
 2. move each active agent's role pin and each plugin pin to the release's version when that is newer (a plugin's config is kept);
-3. give Ordubashy the plugins in ``ENSURED`` (the agent-control tools) when his profile has none, with an empty config.
+3. give Ordubashy the plugins in ``ENSURED`` (the agent-control tools) when his profile has none, with an empty config;
+4. create the Watcher when the installation has no active holder of the ``watcher`` role (``qorqut.watcher.seed.ensure_watcher``,
+   the function the fresh installation seeds it with);
 
 Every step is idempotent: a second run changes nothing, and an installation that is already current is not touched. Pins only
 move forward. One ``agents_update`` is made per agent that needs a change, and nothing is written to the instruction history.
@@ -30,7 +32,9 @@ from pathlib import Path
 
 from qorqut_operations.contracts import DomainError, InvocationOptions
 
+from qorqut.agents.roles import WATCHER_ROLE
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
+from qorqut.watcher.seed import ensure_watcher, holder
 
 # Plugin id -> the role whose profiles must hold it. A fresh installation gives these to Ordubashy at seed
 # (``bootstrap/initialize.py: ORDUBASHY_PLUGINS``); a profile without them is given them here.
@@ -78,8 +82,16 @@ def profile_changes(profile, refs):
     return changes, notes
 
 
+def watcher_step(connection, refs):
+    """The Watcher the release ships, or None: created only when the installation has no active holder of the role."""
+    role = refs.get(("role", WATCHER_ROLE))
+    if role is None or holder(connection) is not None:
+        return None
+    return {"action": "create", "role": role}
+
+
 def plan(runtime, workspace, paths):
-    """Read-only: what ``apply`` would do. Returns ``{"packages": [...], "profiles": [...], "conflicts": [...]}``."""
+    """Read-only: what ``apply`` would do. Returns ``{"packages": [...], "profiles": [...], "conflicts": [...], "watcher"?}``."""
     from qorqut.catalog.packages import load_package
     from qorqut.catalog.sources import load_sources
 
@@ -104,12 +116,16 @@ def plan(runtime, workspace, paths):
             if changes:
                 profiles.append({"agent_id": row["agent_id"], "name": row["name"], "revision": row["revision"],
                                  "changes": changes, "summary": notes})
-    return {"packages": packages, "profiles": profiles, "conflicts": conflicts}
+        watcher = watcher_step(uow.connection, refs)
+    result = {"packages": packages, "profiles": profiles, "conflicts": conflicts}
+    if watcher is not None:
+        result["watcher"] = watcher
+    return result
 
 
 def apply(runtime, owner_context, plan_):
-    """Publish, then move the pins, through the owner's own operations. Returns what was done."""
-    done = {"published": [], "profiles": []}
+    """Publish, then move the pins, then register the Watcher, through the owner's own operations. Returns what was done."""
+    done = {"published": [], "profiles": [], "watcher": None}
     try:
         _apply(runtime, owner_context, plan_, done)
     except ValueError as error:
@@ -137,6 +153,9 @@ def _apply(runtime, owner_context, plan_, done):
         if result.status != "ok":
             raise DomainError("adoption_failed", f"Updating the pins of {item['name']} was refused: {result.error}")
         done["profiles"].append({"agent_id": item["agent_id"], "name": item["name"], "summary": item["summary"]})
+    if plan_.get("watcher"):
+        done["watcher"] = {"action": "created", "agent_id": ensure_watcher(
+            runtime, owner_context, role_ref=plan_["watcher"]["role"])}
 
 
 def run(options):

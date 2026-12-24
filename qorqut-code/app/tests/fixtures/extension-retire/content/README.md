@@ -1,0 +1,1 @@
+The installed content extension.

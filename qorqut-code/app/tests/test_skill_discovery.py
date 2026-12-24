@@ -209,7 +209,10 @@ class PackageLoadingTests(unittest.TestCase):
         for name, entry in sources.items():
             with self.subTest(package=name):
                 package = load_package(ROOT / entry["path"], entry["manifest"], entry["kind"], Registry())
-                self.assertTrue(package.skills)
+                # Every skill the manifest declares is loaded; a role may declare none (the Watcher).
+                declared = yaml.safe_load((ROOT / entry["path"] / entry["manifest"]).read_text()).get("skills") or []
+                self.assertEqual(len(package.skills), len(declared))
+                self.assertTrue(package.skills or name == "watcher", name)
 
     def fixture(self, directory, front):
         root = Path(directory)

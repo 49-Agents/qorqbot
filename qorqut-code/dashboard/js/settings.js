@@ -298,7 +298,7 @@ function paintAgentClients(pane) {
 
 // One row per agent: client, model and effort (js/agent-options.js). The agent list is the one the agents menu shows, with
 // Ordubashy first and Learning Applier last, so the Context filing row (js/context-filing.js) sits right under Learning Applier's.
-const agentOptionsRank = role => role === 'ordubashy' ? 0 : role === 'learning-applier' ? 2 : 1;
+const agentOptionsRank = role => role === 'ordubashy' ? 0 : role === 'learning-applier' ? 2 : role === 'watcher' ? 3 : 1;
 async function paintAgentOptions(pane) {
   const host = pane.querySelector('[data-agent-options]'); if (!host) return;
   host.innerHTML = '<div class="st-rows"><p class="ao-empty">Reading your agents…</p></div>';

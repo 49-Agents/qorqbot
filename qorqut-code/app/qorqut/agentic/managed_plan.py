@@ -14,7 +14,7 @@ import sqlite3
 
 from qorqut_operations.contracts import DomainError
 
-from .installation import OVERSEER_REFS, _validated_installed_binding, prepare_installation
+from .installation import OVERSEER_REFS, OPTIONAL, RETIRED, _validated_installed_binding, prepare_installation
 from .layout_inspection import inspect_git, inspect_runtime, read_legacy_tree, catalog_issues, load_memory_catalog
 from .plans import _desired, _validate_manifest
 from .provisioning import plan as provision_plan
@@ -122,15 +122,85 @@ def _state_evidence(paths, state, files):
         os.close(fd)
 
 
-def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=False, install_extensions=False):
+def _retirement(retire_extensions, installed):
+    """The explicit request to drop retired extension ids from the recorded instruction selection."""
+    if (not isinstance(retire_extensions, (list, tuple, set)) or not retire_extensions
+            or any(not isinstance(item, str) or not item for item in retire_extensions)):
+        raise DomainError('invalid_plan', 'retire_extensions must be a non-empty explicit list of extension IDs')
+    removed = set(retire_extensions)
+    never = sorted(removed - RETIRED)
+    if never:
+        raise DomainError('invalid_plan', 'Only an extension the code table retires can be retired',
+                          details={'not_retired': never})
+    absent = sorted(removed - set(installed))
+    if absent:
+        raise DomainError('operation_conflict', 'A retired extension must be in the installed selection',
+                          details={'not_installed': absent})
+    return [value for value in installed if value not in removed]
+
+
+def _retired_paths(record, retired):
+    """The imported destination paths of the retired owners, for naming a locally edited file in the refusal."""
+    inventory = record.get('inventory') or {}
+    sources = {source for owner in retired if owner in OPTIONAL for source in OPTIONAL[owner]['sources']}
+    packages = {package['id'] for package in inventory.get('packages', ())
+                if package.get('native', {}).get('owner') in retired}
+    paths = {asset['destination'] for asset in inventory.get('assets', ())
+             if asset.get('source_id') in sources and isinstance(asset.get('destination'), str)}
+    return paths, tuple('plugins/' + package + '/' for package in sorted(packages))
+
+
+def _require_retirable(record, retired, plan):
+    """Refuse a retirement the prepared plan cannot apply: the export still supplies it, a conflict, an edited file."""
+    # The retirement must start from an export that no longer supplies the retired extension, or the inventory would
+    # keep its sources while the selection claim says it is gone.
+    target = plan.get('target_inventory') or {}
+    remaining = sorted({source for owner in retired if owner in OPTIONAL for source in OPTIONAL[owner]['sources']}
+                       & {source['id'] for source in target.get('sources', ())})
+    packages = sorted({package for owner in retired if owner in OPTIONAL for package in OPTIONAL[owner]['packages']}
+                      & {package['id'] for package in target.get('packages', ())})
+    if remaining or packages:
+        raise DomainError('operation_conflict',
+                          'The export still supplies the retired extension; a retirement needs an export without it',
+                          details={'sources': remaining, 'packages': packages, 'retired_extensions': list(retired)})
+    retired_paths, prefixes = _retired_paths(record, retired)
+    conflicts = list(plan.get('conflicts') or ())
+    edited = sorted(conflict['path'] for conflict in conflicts
+                    if conflict.get('code') == 'local_upstream_conflict'
+                    and isinstance(conflict.get('path'), str)
+                    and (conflict['path'] in retired_paths or conflict['path'].startswith(prefixes)))
+    if edited:
+        raise DomainError('operation_conflict',
+                          'A file of the retired extension was edited locally and is refused, not kept or deleted: '
+                          + edited[0], details={'paths': edited, 'retired_extensions': list(retired)})
+    if conflicts:
+        raise DomainError('operation_conflict', 'The retirement plan has unresolved conflicts',
+                          details={'conflicts': conflicts, 'retired_extensions': list(retired)})
+
+
+def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=False, install_extensions=False,
+            retire_extensions=None):
     record, record_sha = read_binding(paths)
     installed = _installed_selection(record)
-    selected = installed if selected_extensions is None else _requested_selection(selected_extensions)
-    if selected != installed and not (install_extensions is True and set(installed) < set(selected)):
-        raise DomainError('operation_conflict', 'Changing the installed extension selection requires a separate operation',
-                          details={'selected_extensions': installed, 'requested_extensions': selected})
+    retired = None
+    if retire_extensions is not None:
+        if install_extensions:
+            raise DomainError('operation_conflict', 'An extension install and an extension retirement cannot be one operation')
+        if selected_extensions is not None:
+            raise DomainError('operation_conflict', 'A retirement defines the new selection; do not request one as well')
+        selected = _retirement(retire_extensions, installed)
+        retired = sorted(set(installed) - set(selected))
+    else:
+        selected = installed if selected_extensions is None else _requested_selection(selected_extensions)
+        if selected != installed and not (install_extensions is True and set(installed) < set(selected)):
+            raise DomainError('operation_conflict', 'Changing the installed extension selection requires a separate operation',
+                              details={'selected_extensions': installed, 'requested_extensions': selected})
     try:
-        prepared = prepare_installation(export_root, selected)
+        # A recorded selection, or the smaller one a retirement defines, is not a new selection request: the export may
+        # still carry sources of an id the code table retires, and keeping another retired id until its own retirement
+        # must stay possible.
+        prepared = prepare_installation(export_root, selected,
+                                        _historical=selected_extensions is None or retired is not None)
     except DomainError as exc:
         missing = _missing_selected_components(export_root, selected)
         if missing:
@@ -145,7 +215,10 @@ def prepare(paths, export_root, selected_extensions=None, *, acknowledge_grants=
             _, locked_sha = read_binding(paths)
             if bound != record or locked_sha != record_sha:
                 raise ValueError('Binding changed during preparation')
-            return _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants)
+            plan = _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants, retired)
+            if retired is not None:
+                _require_retirable(record, retired, plan)
+            return plan
     except DomainError:
         raise
     except Exception as exc:
@@ -242,13 +315,14 @@ def _content_plan(record, prepared, target, comparison, files, metadata):
     return previous, imported, blocks, changes, preserved, conflicts
 
 
-def _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants):
+def _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants, retired=None):
     conflicts = []
     from .managed_sources import comparison_baseline, target_inventory
     comparison = comparison_baseline(paths, record)
     try:
+        from .installation import REQUIRED_ROLES
         target = target_inventory(record['inventory'], prepared['inventory'], prepared['selected_extensions'],
-                                  prepared['source_manifest_sha256'])
+                                  prepared['source_manifest_sha256'], required_roles=REQUIRED_ROLES)
     except (DomainError, ValueError, KeyError, TypeError) as exc:
         conflicts.append({'code': 'custom_inventory_conflict', 'reason': str(exc)})
         target = prepared['inventory']
@@ -326,7 +400,10 @@ def _prepare_locked(paths, record, record_sha, prepared, acknowledge_grants):
                              'local_edits': preserved}, 'identity': identity, 'git': git, 'state': state,
             'provisioning': provisioning, 'grants': _profile_grants(paths, immutable=True), 'acknowledge_grants': bool(acknowledge_grants),
             'conflicts': conflicts, 'complete': not conflicts, 'no_change': no_change}
-    if prepared['selected_extensions'] != record['selected_extensions']:
+    if retired is not None:
+        plan['extension_retire'] = {'before': record['selected_extensions'], 'removed': sorted(retired)}
+        plan['no_change'] = False
+    elif prepared['selected_extensions'] != record['selected_extensions']:
         before, after = set(record['selected_extensions']), set(prepared['selected_extensions'])
         if not before < after:
             raise DomainError('operation_conflict', 'An extension install can only add selections')

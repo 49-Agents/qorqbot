@@ -15,28 +15,26 @@ import hashlib
 
 from qorqut_context.integration import filing as context_filing
 from qorqut_operations.application.registry import CatalogEntry
-from qorqut_operations.application.plans import DATE, TEXT, UUID, apply_records, ref, require_revision, schema
+from qorqut_operations.application.plans import TEXT, UUID, apply_records, ref, require_revision
 from qorqut_operations.contracts import DomainError, OperationResult, new_id
 from qorqut_operations.documents.project_notes import KIND as PROJECT_NOTE, TARGET
 from qorqut_operations.documents.journal_access import JOURNAL_KINDS, require_owner
-from qorqut_operations.documents.materials import ENCOUNTER_ORIGINS
 from qorqut_operations.documents.note_snapshot import filing_snapshot, snapshot_hash
 from qorqut_operations.documents.operations import GLOBAL_NOTE_OPS, GLOBAL_OWNER_CONTEXT, DocumentSources, append_plan
 from qorqut_operations.documents.serialization import BODY, HASH, split_document
 from qorqut_operations.records.associations import TASK_IDS
 from qorqut_operations.team_channel import is_installation_owner
 
-from .filing import DOCUMENT_KINDS as FILED_KINDS, RECEIPT_OPERATION
+from .filing import DOCUMENT_KINDS as FILED_KINDS, RECEIPT_OPERATION, TRANSCRIPT_TAG
 
 # Journal uploads are owner-only Global note operations beside the source service's own.
 GLOBAL_NOTES = GLOBAL_NOTE_OPS | {"journal_upload_to_filer"}
-PARTICIPANT = schema({"person_id": UUID, "name": TEXT}, ("name",))
-PARTICIPANTS = {"type": "array", "items": PARTICIPANT, "maxItems": 20}
 MUTATIONS = {
     "notes_upload": ({"document_id": UUID, "expected_content_hash": HASH, "task_ids": TASK_IDS, TARGET: UUID}, ("document_id",)),
     "journal_upload_to_filer": ({"document_id": UUID, "expected_content_hash": HASH}, ("document_id", "expected_content_hash")),
-    "context_upload": ({"body": BODY, "title": TEXT, "source": TEXT, "task_ids": TASK_IDS,
-        "origin": {"enum": list(ENCOUNTER_ORIGINS)}, "occurred_on": DATE, "participants": PARTICIPANTS}, ("body",)),
+    # ``transcript: true`` marks the body as a verbatim call or meeting transcript (stored as the "transcript" tag).
+    "context_upload": ({"body": BODY, "title": TEXT, "source": TEXT, "task_ids": TASK_IDS, "transcript": {"type": "boolean"}},
+                       ("body",)),
     "context_retry": ({"upload_id": UUID}, ("upload_id",)),
     "context_retract": ({"upload_id": UUID}, ("upload_id",)),
     # The one completion operation of a registered Context filing job. It takes only the stable receipt ID; the
@@ -48,6 +46,13 @@ FILING_DESCRIPTIONS = {
     "context_retry": instruction_text('operations-retry-the-current-source-of-an-unfiled-upload'),
     "context_retract": instruction_text('operations-owner-only-queue-the-removal-of-the-exact'),
 }
+
+
+def upload_tags(args) -> dict:
+    """The stored metadata a direct ``context_upload`` adds: the "transcript" material tag when ``transcript`` is true."""
+    return {"tags": [TRANSCRIPT_TAG]} if args.get("transcript") is True else {}
+
+
 # The authority metadata of the filing operations (declared once, here; the host's registry takes it from ``registration``).
 ENTRIES = (
     CatalogEntry("notes_upload", True, "records"),
@@ -111,36 +116,6 @@ class FilingOperations:
             raise DomainError("validation_error", "Only context uploads are filed into the shared Context")
         return row
 
-    def _encounter(self, builder, uow, args):
-        """Validate call or meeting details and pin each picked Person to this plan."""
-        ctx, origin = builder.ctx, args.get("origin")
-        if origin is None:
-            if "participants" in args or "occurred_on" in args:
-                raise DomainError("validation_error", "Participants and dates apply to call or meeting uploads")
-            return {}
-        participants, identities, names = [], set(), set()
-        for item in args.get("participants", []):
-            name, identity = item["name"].strip(), item.get("person_id")
-            if not name:
-                raise DomainError("validation_error", "Participant name cannot be blank")
-            if name.casefold() in names:
-                raise DomainError("validation_error", "Participant names must be distinct")
-            names.add(name.casefold())
-            if identity:
-                if identity in identities:
-                    raise DomainError("validation_error", "Participant Persons must be distinct")
-                identities.add(identity)
-                row = self.store.get(ctx, identity, uow, kinds={"context_person"})
-                if row["project_id"] != ctx.project_id:
-                    raise DomainError("not_found", "Participant is not a Person in this project")
-                if row.get("archived"):
-                    raise DomainError("validation_error", "Participant is archived; restore them or choose another Person")
-                builder.expect(ref("documents", identity, ctx.project_id), row)
-            # The owner's chosen display name is kept; it is never replaced by the Person's stored name.
-            participants.append({"person_id": identity, "name": name} if identity else {"name": name})
-        return {"origin": origin, **({"occurred_on": args["occurred_on"]} if "occurred_on" in args else {}),
-                **({"participants": participants} if "participants" in args else {})}
-
     def _upload(self, builder, uow, *, body, title, source, metadata=None, source_refs=()):
         """Create the upload document and, in the same plan, its first source version, registered job and queue input."""
         identity = new_id()
@@ -199,7 +174,7 @@ class FilingOperations:
                 source_refs=[{"resource_type": "documents", "resource_id": source["id"]}])
         elif operation in {"context_upload", "notes_upload"}:
             source = self.store.get(ctx, args["document_id"], uow, kinds={"project_note", "journal", PROJECT_NOTE}, write=True) if operation == "notes_upload" else None
-            encounter = {}
+            tagged = {}
             if source:
                 self.sources.note_target(ctx, args, source)
                 require_revision(source, options.expected_revision)
@@ -212,10 +187,10 @@ class FilingOperations:
                 title = note_meta.get("title", "Untitled")
             else:
                 body, title = args["body"], args.get("title", "Context upload")
-                encounter = self._encounter(builder, uow, args)
+                tagged = upload_tags(args)
             identity = self._upload(builder, uow, body=body, title=title,
                 source=args.get("source", "notes" if source else "upload"),
-                metadata={"format": "notes-v1", "source_revision": source["revision"], "source_snapshot_hash": digest} if source else encounter,
+                metadata={"format": "notes-v1", "source_revision": source["revision"], "source_snapshot_hash": digest} if source else tagged,
                 source_refs=[{"resource_type": "documents", "resource_id": source["id"]}] if source else [])
             if source:
                 self.store.write(builder, uow, kind=PROJECT_NOTE if source["kind"] == PROJECT_NOTE else "project_note", before=source, metadata={**note_meta, "uploaded": builder.at, "upload_id": identity, "upload_snapshot_hash": digest},

@@ -817,17 +817,17 @@ function calendarCardBody(event, calendar, attendee, now = Date.now()) {
       <div class="sg-actionarea"><div class="sg-actions">${actions.join('')}</div></div></div></div></article></div></section></div></div>`;
 }
 
-// The card's comment is filed into Context as notes on this meeting, the way an Uploads "Meeting" is: the guests other
-// than the owner go as participants (at most 20, the route's limit) and the event's day as when it happened.
+// The card's comment is filed into Context as a plain upload: the event's title and day name it, and the guests other than
+// the owner are listed under the comment so the filer can link them.
 function calendarCommentPayload(event, calendar, text) {
-  const own = new Set((calendar?.organizers || []).map(address => address.toLowerCase())), seen = new Set(), participants = [];
+  const own = new Set((calendar?.organizers || []).map(address => address.toLowerCase())), seen = new Set(), guests = [];
   for (const a of event.attendees || []) {
     const name = calendarDisplayAddress(a.email).trim(), key = name.toLowerCase();
-    if (!name || own.has(key) || seen.has(key) || participants.length >= 20) continue;
-    seen.add(key); participants.push({name});
+    if (!name || own.has(key) || seen.has(key)) continue;
+    seen.add(key); guests.push(name);
   }
-  return {text:text.trim(), notes:`Meeting notes: ${event.title || 'Event'}`, origin:'meeting',
-    occurred_on:event.start.length === 10 ? event.start : calendarDateString(new Date(event.start)), ...(participants.length ? {participants} : {})};
+  const day = event.start.length === 10 ? event.start : calendarDateString(new Date(event.start));
+  return {text:text.trim() + (guests.length ? `\n\nGuests: ${guests.join(', ')}` : ''), notes:`Meeting notes: ${event.title || 'Event'}, ${day}`};
 }
 
 // `opts.card` (from the Focus strip) shows the Signoff card; `opts.onDone` runs after a status is saved or "Got it" is pressed.

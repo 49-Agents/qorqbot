@@ -423,7 +423,7 @@ test('a comment on the card is filed into Context as meeting notes with the gues
   const first = h.calls.filter(call => call.url === '/root/context/upload');
   assert.equal(first.length, 1);
   const {idempotency_key, ...payload} = first[0].args;
-  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {text:'Agreed on the pilot.', notes:'Meeting notes: Meeting', origin:'meeting', occurred_on:h.run(`calendarDateString(new Date('${h.occurrence.start}'))`), participants:[{name:'guest@example.com'}]});
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), {text:'Agreed on the pilot.\n\nGuests: guest@example.com', notes:`Meeting notes: Meeting, ${h.run(`calendarDateString(new Date('${h.occurrence.start}'))`)}`});
   assert.equal(root.error.textContent, 'Comment not saved. Offline.'); assert.equal(discarded, 0); assert.equal(h.session.isCurrent(), true);
   fail = false;
   await card(root, 'It happened').onclick({currentTarget: card(root, 'It happened')}); await h.flush();

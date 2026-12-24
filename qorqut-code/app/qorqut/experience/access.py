@@ -1,10 +1,11 @@
-"""Who may use the Learning Applier's workflow tools, and through whose eyes the owner's conversations are read."""
+"""Who may use the Learning Applier's workflow tools and the Trace's, and through whose eyes the owner's conversations are
+read."""
 from dataclasses import replace
 
 from qorqut_operations.contracts import DomainError
 
 from qorqut.agents.global_scope import active_role_holder
-from qorqut.agents.roles import LEARNING_APPLIER_ROLE
+from qorqut.agents.roles import LEARNING_APPLIER_ROLE, WATCHER_ROLE
 from qorqut.management.identity import configured_ordubashy, installation_owner
 
 CAPABILITY = 'manage_agentic_layer'
@@ -20,6 +21,17 @@ def applier(app, ctx, uow):
     if (ctx.principal_kind != 'agent' or ctx.delegation_assignment_id is not None
             or ctx.principal_id != active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)):
         raise DomainError('forbidden', 'This tool belongs to the Learning Applier')
+    return ctx
+
+
+def trace_reader(app, ctx, uow):
+    """The active Learning Applier or the active Watcher, in person, at Global: the two roles that read the Trace, and the
+    only two. Never the owner, another agent or a delegated identity."""
+    ctx = at_global(app, ctx, uow)
+    holders = {active_role_holder(uow.connection, role) for role in (LEARNING_APPLIER_ROLE, WATCHER_ROLE)} - {None}
+    if (ctx.principal_kind != 'agent' or ctx.delegation_assignment_id is not None
+            or ctx.principal_id not in holders):
+        raise DomainError('forbidden', 'This tool belongs to the Learning Applier and the Watcher')
     return ctx
 
 

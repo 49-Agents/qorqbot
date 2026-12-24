@@ -440,8 +440,9 @@ delivering it. Every publication requires an explicit note disposition.
 
 Focused tests use temporary repositories, injected model outputs and a synthetic
 app-server process. They do not call a model or touch live project data. Run
-the relevant named modules/cases, such as
-`python -m unittest tests.test_shared_actions`, rather than broad suites. Bounded real-model acceptance is separate; its private sources,
+the relevant focused files, such as
+`python3 qorqut-code/tools/run_tests.py --suite context -k test_driver_automatic_retry.py`,
+rather than broad suites (see [Running tests](../README.md#running-tests)). Bounded real-model acceptance is separate; its private sources,
 graph, receipts and observations stay outside this repository. Passing structural
 checks does not establish the factual accuracy of model interpretations.
 

@@ -8,7 +8,7 @@ phases of ``PolicyRules`` exactly where v1 evaluated them:
   refuse it (selected extension roles, the restricted user-input presentation, the CRM and Table-discussion operations that
   may never exceed the existing operation they build on, Global table archive, Project archive, terminal control, owner-action
   proposals, ``learning-applier`` only operations, the Learning Applier-only Context question tools and the coordinator-only
-  ``personal_set``, which both follow the caller's current ``context_edit`` decision);
+  ``personal_set``, which both follow the caller's current ``context_edit`` decision, and the Watcher's read-only rule set);
 * ``after_override``: standing core defaults that sit between the explicit override and the role default;
 * ``after_default``: core defaults that apply only when neither an override nor a role default names the operation, then
   the coordinator's owner parity: what is still undecided is allowed to ``ordubashy`` unless ``ORDUBASHY_WITHHELD`` names it.
@@ -28,7 +28,7 @@ from qorqut_operations.projects.archive import archive_approval_rule
 from qorqut_operations.tables import GLOBAL_TABLE_OPERATIONS, global_tables
 
 from qorqut import spend_approval
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_ROLE
 from qorqut.extensions import owner_sends_decision
 
 READS_AS_TASK = frozenset({"tasks_notes_list", "tasks_thread_get", "tasks_associated_records"})
@@ -92,8 +92,9 @@ ORDUBASHY_SETTINGS = frozenset({"settings_get", "settings_set"})
 EXTENSION_CHANGES = frozenset({"extensions_setup", "extensions_switch"})
 EXTENSION_READS = frozenset({"extensions_list"})
 # The experience extraction and the review and application (``qorqut.experience``): the tools of a run, and the reads.
-# The Trace read tools (``qorqut.trace.tools``) and ``instruction_at`` (``qorqut.trace.instructions``) are the Learning Applier's
-# alone in the same way. ``experience_conversations`` and ``experience_message_get`` are retired (``composition.catalog``).
+# The Trace read tools (``qorqut.trace.tools``) and ``instruction_at`` (``qorqut.trace.instructions``) are the Learning
+# Applier's and the Watcher's alone in the same way. ``experience_conversations`` and ``experience_message_get`` are retired
+# (``composition.catalog``).
 TRACE_READS = frozenset({"trace_overview", "trace_read", "trace_open", "trace_search", "instruction_at"})
 EXPERIENCE_WORK = TRACE_READS | frozenset({"experience_run_finish", "experience_tool_problems", "experience_tool_patterns",
                                            "experience_observations_submit", "experience_classes_list", "experience_class_add",
@@ -102,6 +103,10 @@ EXPERIENCE_READS = frozenset({"experience_run_get", "experience_run_request", "e
                               "experience_cluster_get", "agentic_delta_proposals_list", "agentic_delta_proposal_get"})
 EXPERIENCE_WORK = EXPERIENCE_WORK | frozenset({"flare_close"})
 EXPERIENCE_READS = EXPERIENCE_READS | frozenset({"flares_list", "flare_get"})
+# The Watcher, the read-only hourly agent (``qorqut.watcher``, docs/WATCHER.md §2): its own two operations and nobody
+# else's, and the one read it must not have even though Ordubashy may, because it would put a question to the owner.
+WATCHER_WORK = frozenset({"watcher_run_get", "watcher_report_send"})
+WATCHER_OWNER_CONTACT = frozenset({"request_user_input"})
 # Workflow runs (``qorqut.workflow_runs``): the owner and Ordubashy ask for runs and keep schedules, the agent that was given
 # a run reads, works and finishes it.
 WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel", "workflow_schedule_set",
@@ -182,9 +187,9 @@ HOST_STAGED_OPERATIONS = frozenset({EXPERIENCE_RULE_CHECK, spend_approval.OPERAT
 
 def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve):
     # The Learning Applier's two workflows. What reads and files in a run is that role's alone, and what shows the
-    # clusters, the delta proposals and the runs is also the coordinator's. No role file names these tools and none can
-    # give them to another role; an explicit deny in a role file or an override is still respected. Each handler proves
-    # the exact identity again.
+    # clusters, the delta proposals and the runs is also the coordinator's. The Trace reads are the one part the Watcher
+    # reads too (docs/WATCHER.md §2). No role file names these tools and none can give them to another role; an explicit
+    # deny in a role file or an override is still respected. Each handler proves the exact identity again.
     if name == "flare_raise":
         if "deny" in (overrides.get(name), defaults.get(name)):
             return PolicyDecision("deny", "experience_filing_denied")
@@ -196,7 +201,8 @@ def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve)
         return PolicyDecision("allow", "experience_filing")
     if name == EXPERIENCE_RULE_CHECK:
         return PolicyDecision("signoff", "experience_rule_check_owner")
-    roles = ((LEARNING_APPLIER_ROLE,) if name in EXPERIENCE_WORK else
+    roles = ((LEARNING_APPLIER_ROLE, WATCHER_ROLE) if name in TRACE_READS else
+             (LEARNING_APPLIER_ROLE,) if name in EXPERIENCE_WORK else
              (LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE) if name in EXPERIENCE_READS else None)
     if roles is None:
         return None
@@ -352,10 +358,57 @@ def _ordubashy_parity(name, defaults, overrides, registry, *, role_id, scope, re
         return PolicyDecision("allow", "ordubashy_owner_parity")
 
 
+def _plugin_tool(registry, name):
+    """Whether the operation comes from a plugin package: it names a plugin grant that must be held. A catalog name with no
+    handler installed (a retired one) is no plugin tool and is left to its own refusal."""
+    try:
+        return registry.required_plugin_for(name) is not None
+    except DomainError:
+        return False
+
+
+def _watcher(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    """The Watcher, the read-only hourly agent (docs/WATCHER.md §2): its whole rule set, decided before any role file or
+    override is consulted.
+
+    For role ``watcher``: its two own operations are allowed; every operation whose catalog effect kind is not ``read`` is
+    refused; so is a plugin's tool (a contract extension's tool is refused by the engine's own not-in-effect gate); the
+    Trace reads are allowed; and every other ``read`` with ``mcp`` exposure that Ordubashy is allowed is allowed by his own
+    route (his role-keyed reads and his owner parity), minus what the owner withholds from him and minus the one read that
+    would put a question to the owner. Everything else is refused. Every other role is refused the Watcher's own two
+    operations and left to the rest of the rules."""
+    if name in WATCHER_WORK:
+        return (PolicyDecision("allow", "watcher_work") if role_id == WATCHER_ROLE
+                else PolicyDecision("deny", "watcher_work_role"))
+    if role_id != WATCHER_ROLE:
+        return None
+    if name in WATCHER_OWNER_CONTACT:
+        return PolicyDecision("deny", "watcher_no_owner_contact")
+    if name == spend_approval.OPERATION:
+        # The owner's approval of a paid lookup has one deciding rule, and it is placed before this one.
+        return None
+    metadata = registry.metadata(name)
+    if metadata.effect_kind != "read":
+        return PolicyDecision("deny", "watcher_read_only")
+    if _plugin_tool(registry, name):
+        return PolicyDecision("deny", "watcher_core_only")
+    if name in TRACE_READS:
+        return PolicyDecision("allow", "watcher_trace_read")
+    if "mcp" in metadata.exposure and name not in ORDUBASHY_WITHHELD:
+        # Ordubashy's own route, judged with the Watcher's maps: an explicit deny in its role file or profile still
+        # narrows, and nothing can widen.
+        allowed = evaluate(name, defaults, overrides, registry, rules=HOST_POLICY_RULES, role_id=ORDUBASHY_ROLE, scope=scope)
+        if allowed.mode == "allow":
+            return PolicyDecision("allow", "watcher_ordubashy_read")
+    return PolicyDecision("deny", "watcher_not_allowed")
+
+
 HOST_POLICY_RULES = PolicyRules(
     # ``spend_approval.policy_rule`` is first: nothing may decide this name before it.
+    # The Watcher's rule set comes next, so for its role it decides before every role-keyed rule below (its point 5
+    # reuses the coordinator's route, which those rules would otherwise refuse it).
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
-    before_override=(spend_approval.policy_rule, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
+    before_override=(spend_approval.policy_rule, _watcher, _owner_sends, _extension_policy, _user_input, _ordubashy_reads,
                      _experience, _workflow_runs, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _context_questions, _personal_record),
     after_override=(_standing_defaults,),

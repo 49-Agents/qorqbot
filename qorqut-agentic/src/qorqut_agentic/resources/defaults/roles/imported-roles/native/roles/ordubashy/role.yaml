@@ -1,6 +1,6 @@
 schema_version: 1
 id: ordubashy
-version: 1.105.1
+version: 1.106.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/ordubashy/BRIEF.md

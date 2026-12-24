@@ -27,6 +27,8 @@ from qorqut_operations.contracts import DomainError, Principal
 from qorqut_operations.history_exports import TECHNICAL_EXCLUDED
 from qorqut_operations.storage.database import Database
 
+from db_template import initialize_target
+
 EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "extension-contract" / "network"
 VERSION = "1.7.0"
 ORDUBASHY, APPLIER = "agent-ordubashy", "agent-applier"
@@ -194,7 +196,7 @@ class StoreCase(Case):
         super().setUp()
         self.feed = ChangeFeed()
         self.database = Database(self.root / "operations.sqlite3", assembly=host_assembly(self.feed))
-        self.database.initialize_target()
+        initialize_target(self.database)
         self.addCleanup(self.database.close)
         self.layer = AgenticLayer.initialize(self.root / "agentic", self.root / "agentic-state", git_user=IDENTITY,
                                              attribution_source="host_authenticated")

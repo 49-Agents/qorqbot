@@ -90,6 +90,7 @@ the tool does not invent a license to make a build pass.
 Run the offline regression checks with:
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover \
-  -s tools/distribution -p test_runtime_source.py -v
+python3 qorqut-code/tools/run_tests.py --suite distribution -k test_runtime_source_terminals.py
 ```
+
+The runner and its options are described in [Running tests](../../README.md#running-tests).

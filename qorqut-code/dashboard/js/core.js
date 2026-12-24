@@ -90,6 +90,18 @@ function qorqbotLearningGlyph(color,size) {
     </g>
   </svg>`;
 }
+// The Watcher is Ordubashy's relative: a tall white ellipse with one of his eyes and his mustache, upright and centred.
+// The view box is wider than the other faces', so it is drawn a little smaller at the same size. The eye sits in the
+// shared gaze and blink groups, so it follows the cursor and blinks like every other face.
+function qorqbotWatcherGlyph(size) {
+  return `<svg class="ai qorqbot-agent qorqbot-watcher" width="${size}" height="${size}" viewBox="15.5 20.5 129 131" aria-hidden="true" focusable="false">
+    <ellipse cx="80" cy="86" rx="36" ry="51" fill="#fff"/>
+    <g fill="#000">
+      <g transform="translate(80 65) rotate(-12) scale(1.15)"><g class="qorqbot-gaze"><g class="qorqbot-eye"><path d="M0 -12 C8 -7 8 7 0 12 C-8 7 -8 -7 0 -12 Z"/></g></g></g>
+      <path transform="translate(80 100) scale(.69) translate(-91 -103)" d="${QORQBOT_MUSTACHES.classic}"/>
+    </g>
+  </svg>`;
+}
 function qorqbotAgentGlyph(color,size,variant={body:'round',mustache:'classic'}) {
   if(variant.body==='brain')return qorqbotLearningGlyph(color,size);
   return `<svg class="ai qorqbot-agent" width="${size}" height="${size}" viewBox="25 30 110 112" aria-hidden="true" focusable="false">
@@ -129,6 +141,7 @@ const agentGlyph = (m, size) => {
   m = {...m, ...m?.presentation, ...saved};
   const roleId = agentRole(m);
   if (roleId === 'global-worker') return tinySpiritGlyph(m, size);
+  if (roleId === 'watcher') return qorqbotWatcherGlyph(size);
   const mascotColor=qorqbotAgentColor(m);
   if(mascotColor)return qorqbotAgentGlyph(mascotColor,size,qorqbotAgentVariant(m));
   const icon = m?.icon || null;

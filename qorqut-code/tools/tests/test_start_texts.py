@@ -51,7 +51,7 @@ class Recording(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             first = start_texts.record(REPOSITORY, commit(), Path(work) / "first.json", work)
             second = start_texts.record(REPOSITORY, commit(), Path(work) / "second.json", work)
-        self.assertEqual(sorted(first["agents"]), ["learning-applier", "ordubashy"])
+        self.assertEqual(sorted(first["agents"]), ["learning-applier", "ordubashy", "watcher"])
         self.assertEqual(start_texts.compare(first, second), [])
 
 

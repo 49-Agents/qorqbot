@@ -729,6 +729,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # The Learning Applier's scheduled workflows: queue a run whose time has come, and let a delta proposal follow an
         # approval the Signoff observer missed. Starting a run is the native Chat backend's pass (``experience/runs.py``).
         isolated(uow, "Experience runs due", lambda: runtime.experience.runs.due(uow))
+        # The Watcher's hourly runs: queue the run the hour makes due. Starting it is the native Chat backend's pass
+        # (``watcher/runs.py``).
+        isolated(uow, "Watcher runs due", lambda: runtime.watcher.runs.due(uow))
         # Workflow runs: queue the run a schedule makes due and give a waiting run in an agent's current conversation to its
         # agent. Database work only; the engine calls are the backend pass's (``workflow_runs/runs.py``).
         isolated(uow, "Workflow runs due", lambda: runtime.workflow_runs.due(uow))
@@ -793,6 +796,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # their tools, the queue of runs, and the delta proposals that follow the owner's choice on their approval requests.
     from qorqut.experience.operations import Experience
     signoff_domains.observe(Experience(runtime).register().signoff_updated)
+    # The Watcher's hourly runs (``watcher/runs.py``) and the one report it may send (``watcher/operations.py``).
+    from qorqut.watcher.operations import Watcher
+    Watcher(runtime).register()
     # The Trace, the one ordered record of what every agent saw and did: the Learning Applier's four read tools over it.
     from qorqut.trace.tools import Trace
     Trace(runtime).register()

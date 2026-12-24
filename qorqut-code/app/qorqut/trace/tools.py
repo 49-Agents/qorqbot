@@ -1,7 +1,8 @@
-"""The Trace's read tools, for the Learning Applier: ``trace_overview``, ``trace_read``, ``trace_open``, ``trace_search``.
+"""The Trace's read tools, for the Learning Applier and the Watcher: ``trace_overview``, ``trace_read``, ``trace_open``,
+``trace_search``.
 
-Each is a read-only operation on the Global scope (docs/TRACE.md section 5). Which role may call them is the host's policy
-(``composition.policy.EXPERIENCE_WORK``); each handler proves the exact identity again, as the experience tools do. The
+Each is a read-only operation on the Global scope (docs/TRACE.md section 5). Which roles may call them is the host's policy
+(``composition.policy.TRACE_READS``); each handler proves the exact identity again, as the experience tools do. The
 Trace is not the Timeline of a Task or Project: nothing here reads or writes one.
 
 Arguments that name an agent take its name or its id. A time is ISO; a form with no offset is read in the owner's time zone
@@ -20,7 +21,7 @@ from qorqut_operations.application.plans import schema
 from qorqut_operations.contracts import DomainError
 
 from qorqut.experience import runs
-from qorqut.experience.access import applier
+from qorqut.experience.access import trace_reader
 
 from . import read
 
@@ -36,14 +37,14 @@ KINDS = ('owner_message, owner_interrupt, assistant_text, thinking, tool_call, a
 
 DESCRIPTIONS = {
     'trace_overview': (
-        'Learning Applier only. The Trace in numbers for a period: events per agent, per kind and per hour (per day, with a '
+        'Learning Applier and Watcher only. The Trace in numbers for a period: events per agent, per kind and per hour (per day, with a '
         'profile of the hours of the day, when the period is over 48 hours), the busiest hours, the failed tool calls per tool '
         'and error code, and the conversations started and the restarts per agent. ' + WHEN + ' to is not part of the period. '
         'agent is an agent\'s name or id and narrows the numbers to the events that agent was part of. The whole result stays '
         'under 30,000 characters: a long list is cut to its largest entries, and the report says which lists and how many. '
         'Changes nothing.'),
     'trace_read': (
-        'Learning Applier only. One page of the Trace in time order, the ordered record of what every agent saw and did, one '
+        'Learning Applier and Watcher only. One page of the Trace in time order, the ordered record of what every agent saw and did, one '
         'line per event: "HH:MM:SS ±hh:mm  actor → target  kind  text-or-summary  [id]", with a heading when the day changes. '
         'The owner\'s messages, the agents\' messages and replies and the owner\'s Signoff answers carry their whole text; '
         'thinking, tool calls, emails read, browser actions, inbox, sessions and notices show a summary line with their id. '
@@ -57,12 +58,12 @@ DESCRIPTIONS = {
         'from and to are required; to is not part of the period. ' + WHEN + ' agent is an agent\'s name or id and keeps the '
         'events that agent was part of. kinds keeps only these kinds: ' + KINDS + '. Changes nothing.'),
     'trace_open': (
-        'Learning Applier only. One Trace event by its id (the id in [brackets] in trace_read and trace_search) with its whole '
+        'Learning Applier and Watcher only. One Trace event by its id (the id in [brackets] in trace_read and trace_search) with its whole '
         'body, paged by character: cursor is the character to start at and next_cursor is where the next page starts. part picks '
         'input or result (a tool call), text (a message or a thinking text) or handoff (the start or handoff text of a '
         'conversation); without it you get everything the event has. Says so when the body cannot be read now. Changes nothing.'),
     'trace_search': (
-        'Learning Applier only. Find events by words: every word of text must appear, as a whole word and in any order (put '
+        'Learning Applier and Watcher only. Find events by words: every word of text must appear, as a whole word and in any order (put '
         'the text in double quotes for that exact phrase), in a message, a summary, a tool input or the start of a tool result. '
         'Newest first, one line per event with a short excerpt around the match, paged by size: while more remain the result '
         'has next_cursor, which you pass back unchanged with the same other arguments. from, to, agent and kinds narrow the '
@@ -198,7 +199,7 @@ class Trace:
     # ----- the four tools -------------------------------------------------------------------------------------------
 
     def overview(self, ctx, args, options, uow):
-        applier(self.app, ctx, uow)
+        trace_reader(self.app, ctx, uow)
         agents = self.agents(uow)
         view = self.context(uow, agents)
         with self.store() as trace:
@@ -207,7 +208,7 @@ class Trace:
         return {**self.shown(view, lo, hi, agent_id, agents), **result}
 
     def page(self, ctx, args, options, uow):
-        applier(self.app, ctx, uow)
+        trace_reader(self.app, ctx, uow)
         agents = self.agents(uow)
         view = self.context(uow, agents)
         with self.store() as trace:
@@ -217,13 +218,13 @@ class Trace:
         return {**self.shown(view, lo, hi, agent_id, agents), **result}
 
     def open_one(self, ctx, args, options, uow):
-        applier(self.app, ctx, uow)
+        trace_reader(self.app, ctx, uow)
         view = self.context(uow)
         with self.store() as trace:
             return read.open_event(trace, view.bound(trace), args['event_id'], part=args.get('part'), cursor=args.get('cursor'))
 
     def search(self, ctx, args, options, uow):
-        applier(self.app, ctx, uow)
+        trace_reader(self.app, ctx, uow)
         agents = self.agents(uow)
         view = self.context(uow, agents)
         with self.store() as trace:
