@@ -133,6 +133,20 @@ class NativeBackend:
         experience = getattr(self.runtime, 'experience', None)
         if experience is not None:
             experience.runs.step()
+        # The Trace: what is new in every agent's archived transcripts becomes events (``trace/indexer.py``). Bounded per pass,
+        # so the first build of a large installation proceeds in slices; a failure here never stops Chat.
+        trace = getattr(self.runtime, 'trace', None)
+        if trace is not None:
+            try:
+                if trace.step().more:
+                    self.wake()
+            except Exception:
+                LOG.debug("Trace indexing deferred", exc_info=True)
+
+        # Workflow runs (``workflow_runs/runs.py``): the engine calls the reconcile pass cannot make. Paced, and never a wait.
+        workflow_runs = getattr(self.runtime, 'workflow_runs', None)
+        if workflow_runs is not None:
+            workflow_runs.step()
 
     def undeliver_ineligible(self) -> None:
         """Settle the waiting inputs of every recipient that is no longer an operating supported global as ``undelivered``

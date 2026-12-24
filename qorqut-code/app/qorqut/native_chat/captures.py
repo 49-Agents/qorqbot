@@ -22,11 +22,16 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import stat
+import uuid
 
 from qorqut_operations.contracts import utc_now
+from qorqut_system import private_files
+from qorqut_system.errors import LayerError
 
 from qorqut.native_archive import CaptureBinding, CaptureError, FinalCaptureEvidence, TranscriptArchive
+from qorqut.native_archive._types import encode_component
 
 from . import store
 from .projection import Lineage, Projector, ProjectorState, PROVENANCE_VERSION, SPEAKER_USER
@@ -42,6 +47,77 @@ PERMANENT = frozenset({"source_unavailable", "source_replaced", "source_shrunk",
                        "session_mismatch", "workspace_mismatch", "agent_mismatch", "no_identity_evidence", "archive_integrity",
                        "unsafe_path", "archive_root_missing", "receipt_too_large", "final_evidence_conflict",
                        "final_evidence_mismatch", "not_found"})
+# Claude Code moves a large tool result out of the transcript into ``<session>/tool-results/<file>``; the archive keeps a copy
+# beside the conversation's ``payload.raw`` so the Trace can still open the result.
+TOOL_RESULTS = "tool-results"
+MAX_TOOL_RESULT_BYTES = 64 * 1024 * 1024
+MAX_TOOL_RESULT_FILES = 5000
+_TOOL_RESULT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,254}")
+
+
+def archive_tool_results(archive_root, session: dict) -> int:
+    """Copy the tool-result files of a Claude conversation next to its archived payload, each when it is new or changed (a
+    different size or modification time). Returns how many were copied. Never raises: the transcript is already durable, and the
+    next capture of a changed transcript tries again."""
+    try:
+        if session["provider"] != "claude":
+            return 0
+        source = Path(session["transcript_path"]).parent / session["conversation_id"] / TOOL_RESULTS
+        lineage = Path(archive_root) / session["provider"] / encode_component(session["conversation_id"])
+        if not lineage.is_dir() or lineage.is_symlink():
+            return 0
+        destination, copied = lineage / TOOL_RESULTS, 0
+        folder = private_files.open_folder(source, follow_link=True)
+        try:
+            with private_files.scan_folder(folder) as entries:
+                for count, entry in enumerate(entries):
+                    if count >= MAX_TOOL_RESULT_FILES:
+                        break
+                    copied += _copy_tool_result(folder, entry, destination)
+        finally:
+            folder.close()
+        return copied
+    except (OSError, KeyError, ValueError, LayerError):
+        LOG.debug("Archiving tool results was deferred", exc_info=True)
+        return 0
+
+
+def _copy_tool_result(folder, entry, destination: Path) -> int:
+    """Copy one file of the open ``tool-results`` folder into ``destination``: read without following a link, written to a
+    private temporary file, checked for a change while it was read, and then renamed over the target."""
+    if _TOOL_RESULT_NAME.fullmatch(entry.name) is None or not entry.is_file(follow_symlinks=False):
+        return 0
+    info = entry.stat(follow_symlinks=False)
+    if info.st_size > MAX_TOOL_RESULT_BYTES:
+        return 0
+    target = destination / entry.name
+    try:
+        current = os.lstat(target)
+        if current.st_size == info.st_size and current.st_mtime_ns == info.st_mtime_ns:
+            return 0
+    except FileNotFoundError:
+        pass
+    if destination.is_symlink():
+        return 0
+    inside = private_files.open_folder(destination, create=True)
+    temporary = f".tmp-{uuid.uuid4().hex}"
+    try:
+        with os.fdopen(private_files.open_read(folder, entry.name, nonblock=True), "rb") as origin, \
+                os.fdopen(private_files.create_file(inside, temporary), "wb") as copy:
+            private_files.set_private(copy.fileno())
+            while chunk := origin.read(1024 * 1024):
+                copy.write(chunk)
+        after = private_files.stat_entry(folder, entry.name)
+        if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+            return 0          # still being written: copied by a later capture
+        os.utime(destination / temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
+        private_files.rename_entry(inside, temporary, entry.name)
+        return 1
+    finally:
+        try:
+            private_files.remove_entry(inside, temporary, missing_ok=True)
+        finally:
+            inside.close()
 
 
 @dataclass
@@ -160,6 +236,9 @@ class Indexer:
                 return self._failed(capture, "invalid_binding", False, result)
             self._seen[key] = stamp
             result.captured = True
+            archived = getattr(archive, "archive_root", None)
+            if archived is not None:
+                archive_tool_results(archived, session)
         result.receipt_id = receipt.receipt_id
         try:
             self._index(archive, capture, session, receipt, final, result)
@@ -366,4 +445,4 @@ class Indexer:
         return result.error in PERMANENT or not result.retryable or self._attempts[key] >= FINAL_ATTEMPTS
 
 
-__all__ = ["Indexer", "StepResult"]
+__all__ = ["Indexer", "StepResult", "archive_tool_results"]

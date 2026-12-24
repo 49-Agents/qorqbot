@@ -22,11 +22,7 @@ class RunQueueTests(ExperienceCase):
                 'SELECT id FROM experience_runs WHERE kind=COALESCE(?,kind) ORDER BY slot, id', (kind,))]
 
     def finish(self, run_id):
-        run = self.row(run_id)
-        more = {}
-        if run['kind'] == 'extraction':
-            more['conversations_end'] = self.ok('experience_conversations', {'run_id': run_id})['end_token']
-        return self.ok('experience_run_finish', {'run_id': run_id, 'summary': 'Done.', **more})['run']
+        return self.ok('experience_run_finish', {'run_id': run_id, 'summary': 'Done.'})['run']
 
     # ----- what is due -------------------------------------------------------------------------------------------------
 
@@ -209,7 +205,7 @@ class RunQueueTests(ExperienceCase):
             """A run marked running whose conversation was never recorded, and the conversation the agent runs now."""
             run, = self.due()
             self.pass_()
-            self.runs._starting = None                # the service stopped before the open reported back
+            self.runs.driver._flows.clear()          # the service stopped before the open reported back
             with self.runtime.database.transaction() as uow:
                 uow.repository('experience_runs').update(run, {'conversation_id': None})
                 uow.connection.execute(

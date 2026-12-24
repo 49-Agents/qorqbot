@@ -28,7 +28,7 @@ from qorqut_operations.projects.archive import archive_approval_rule
 from qorqut_operations.tables import GLOBAL_TABLE_OPERATIONS, global_tables
 
 from qorqut import spend_approval
-from qorqut.agents.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut.agents.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 
 READS_AS_TASK = frozenset({"tasks_notes_list", "tasks_thread_get", "tasks_associated_records"})
 # Project records: one existing Project's inventory and explicit links. The handler itself admits only the installation
@@ -91,11 +91,24 @@ ORDUBASHY_SETTINGS = frozenset({"settings_get", "settings_set"})
 EXTENSION_CHANGES = frozenset({"extensions_setup", "extensions_switch"})
 EXTENSION_READS = frozenset({"extensions_list"})
 # The experience extraction and the review and application (``qorqut.experience``): the tools of a run, and the reads.
-EXPERIENCE_WORK = frozenset({"experience_run_finish", "experience_conversations", "experience_message_get",
-                             "experience_tool_problems", "experience_tool_patterns", "experience_observations_submit",
-                             "agentic_delta_proposal_submit", "agentic_delta_proposal_revise"})
+# The Trace read tools (``qorqut.trace.tools``) and ``instruction_at`` (``qorqut.trace.instructions``) are the Learning Applier's
+# alone in the same way. ``experience_conversations`` and ``experience_message_get`` are retired (``composition.catalog``).
+TRACE_READS = frozenset({"trace_overview", "trace_read", "trace_open", "trace_search", "instruction_at"})
+EXPERIENCE_WORK = TRACE_READS | frozenset({"experience_run_finish", "experience_tool_problems", "experience_tool_patterns",
+                                           "experience_observations_submit", "experience_classes_list", "experience_class_add",
+                                           "agentic_delta_proposal_submit", "agentic_delta_proposal_revise"})
 EXPERIENCE_READS = frozenset({"experience_run_get", "experience_run_request", "experience_clusters_list",
                               "experience_cluster_get", "agentic_delta_proposals_list", "agentic_delta_proposal_get"})
+# Workflow runs (``qorqut.workflow_runs``): the owner and Ordubashy ask for runs and keep schedules, the agent that was given
+# a run reads, works and finishes it.
+WORKFLOW_RUN_REQUESTS = frozenset({"workflow_run_request", "workflow_runs_list", "workflow_run_cancel", "workflow_schedule_set",
+                                   "workflow_schedule_pause", "workflow_schedule_remove", "workflow_schedules_list"})
+WORKFLOW_RUN_READS = frozenset({"workflow_run_get"})
+WORKFLOW_RUN_FINISH = frozenset({"workflow_run_finish"})
+# Working a run's steps: the agent that was given it marks steps done and supplies arguments (so may Ordubashy, who then acts
+# as the lead); only Ordubashy confirms or skips a step. The owner reaches all four through the dashboard.
+WORKFLOW_RUN_STEPS = frozenset({"workflow_step_done", "workflow_run_supply"})
+WORKFLOW_RUN_DECISIONS = frozenset({"workflow_step_confirm", "workflow_step_skip"})
 
 
 def _extension_policy(name, defaults, overrides, registry, **scope):
@@ -173,6 +186,21 @@ def _experience(name, defaults, overrides, registry, *, role_id, scope, resolve)
     if role_id not in roles or "deny" in (overrides.get(name), defaults.get(name)):
         return PolicyDecision("deny", "experience_workflow_role")
     return PolicyDecision("allow", "experience_workflow")
+
+
+def _workflow_runs(name, defaults, overrides, registry, *, role_id, scope, resolve):
+    # No role file names these tools and none can give them to another role; an explicit deny in a role file or an override
+    # is still respected. Each handler proves the exact identity again, and a run is read and finished by its own agent only
+    # Ordubashy is allowed every tool a worker is, because no worker he creates may hold a tool beyond his own mode; the handler
+    # of ``workflow_run_finish`` still refuses him, since the run is not his.
+    roles = (ORDUBASHY_ROLE,) if name in WORKFLOW_RUN_REQUESTS | WORKFLOW_RUN_DECISIONS else (
+        (ORDUBASHY_ROLE, GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE)
+        if name in WORKFLOW_RUN_READS | WORKFLOW_RUN_STEPS | WORKFLOW_RUN_FINISH else None)
+    if roles is None:
+        return None
+    if role_id not in roles or "deny" in (overrides.get(name), defaults.get(name)):
+        return PolicyDecision("deny", "workflow_run_role")
+    return PolicyDecision("allow", "workflow_run")
 
 
 def _owner_approvals(name, defaults, overrides, registry, *, role_id, scope, resolve):
@@ -311,7 +339,7 @@ HOST_POLICY_RULES = PolicyRules(
     # ``spend_approval.policy_rule`` is first: nothing may decide this name before it.
     # ``_prerequisites`` precedes the blanket Global-table rule so a new Table operation is never decided by it alone.
     before_override=(spend_approval.policy_rule, _extension_policy, _user_input, _ordubashy_reads,
-                     _experience, _prerequisites, global_tables, archive_approval_rule,
+                     _experience, _workflow_runs, _prerequisites, global_tables, archive_approval_rule,
                      _owner_approvals, _learning_applier, _context_questions, _personal_record),
     after_override=(_standing_defaults,),
     after_default=(_fallback_defaults, _ordubashy_parity),

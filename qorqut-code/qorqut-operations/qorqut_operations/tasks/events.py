@@ -83,9 +83,12 @@ def announce(uow, routing, project_id, task: Mapping, actor_id, kinds, *, respon
 # What happens to one step of a Task's plan. These are told to exactly the principals the host names, never to the
 # Task's followers: ``plan_step_started`` and ``plan_step_done`` (a step tagged for it became the step in hand, or was
 # finished) and ``plan_step_submitted`` (a step waits for confirmation) go to the coordinator; ``plan_step_approved``,
-# ``plan_step_returned`` and ``plan_step_skipped`` (the decision on a submitted step) go to the Task's workers.
+# ``plan_step_returned`` and ``plan_step_skipped`` (the decision on a submitted step) go to the Task's workers. A step's
+# hooks may tell any of the three sides of any of these six moments. ``plan_step_note`` carries the text a hook hands to
+# the Task's workers when the caller of the operation was not one of them, so it reaches them by their inbox instead of
+# in the answer of the call.
 STEP_EVENTS = ("plan_step_started", "plan_step_done", "plan_step_submitted", "plan_step_approved", "plan_step_returned",
-               "plan_step_skipped")
+               "plan_step_skipped", "plan_step_note")
 SETTLED = "Settled: the step no longer waits for confirmation"
 
 

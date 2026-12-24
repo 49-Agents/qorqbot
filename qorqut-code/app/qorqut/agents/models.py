@@ -97,6 +97,11 @@ class AgentProfile:
             raise DomainError("invalid_profile", "Plugin grants must have unique IDs")
         validate_policy(data["tool_policy"]["overrides"], registry)
         for name, mode in data["tool_policy"]["overrides"].items():
+            if not registry.known(name):
+                # A deny of a tool this installation does not have (an extension that is not or no longer installed)
+                # grants nothing, so it is kept, as a role's is: the profile still reads after the extension
+                # is removed, and holds again if it comes back. Granting such a tool is refused by validate_policy.
+                continue
             if registry.metadata(name).owner_only and mode != "deny":
                 raise DomainError("invalid_profile", f"Owner-only operation cannot be granted: {name}")
         data["plugins"] = sorted(data["plugins"], key=lambda item: item["id"])

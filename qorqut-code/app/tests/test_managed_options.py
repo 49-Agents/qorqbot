@@ -28,7 +28,7 @@ try:
 except ImportError:  # the service extras are not installed
     SERVICE = False
 
-from qorqut.managed_runtime import clients, options
+from qorqut.managed_runtime import clients, models, options
 from qorqut.managed_runtime import manager as hosts
 
 import test_managed_manager as base
@@ -40,6 +40,11 @@ OWNER = "owner-principal"
 
 def profile(runtime):
     return {"agent_id": AGENT, "profile_json": json.dumps({"runtime": runtime})}
+
+
+def role_profile(role, runtime="claude-code"):
+    """A profile row as the registry stores one: the role is ``role.id`` inside ``profile_json``."""
+    return {"agent_id": AGENT, "workspace": "/w", "profile_json": json.dumps({"runtime": runtime, "role": {"id": role}})}
 
 
 class OptionsFile(base.Fixture):
@@ -116,6 +121,29 @@ class OptionsFile(base.Fixture):
         else:
             path.chmod(0o644)
         self.assertEqual(options.read(self.paths, AGENT), options.Options(), "a file others can read is not ours")
+
+
+class ModelFamilies(base.Fixture):
+    def test_fable_is_a_claude_model_and_never_reaches_codex(self):
+        for name in ("fable", "Fable", "fable[1m]"):
+            with self.subTest(name=name):
+                self.assertEqual(models.family(name), "claude")
+                self.assertTrue(models.fits("claude", name))
+                self.assertFalse(models.fits("codex", name))
+        self.assertEqual(models.SUGGESTIONS["claude"], ("opus", "sonnet", "fable", "haiku"))
+
+
+class ProfileRole(base.Fixture):
+    def test_the_role_is_read_from_the_profile_json_text_or_object(self):
+        self.assertEqual(options.profile_role(role_profile("ordubashy")), "ordubashy")
+        self.assertEqual(options.profile_role({"profile_json": {"role": {"id": "learning-applier"}}}), "learning-applier")
+
+    def test_a_profile_that_names_no_usable_role_has_none(self):
+        for value in (profile("claude-code"), {"profile_json": "not json"}, {"profile_json": json.dumps({"role": "ordubashy"})},
+                      {"profile_json": json.dumps({"role": {"id": 5}})}, {"profile_json": json.dumps([1])}, {"role": "ordubashy"},
+                      {}, None, "ordubashy"):
+            with self.subTest(value=value):
+                self.assertIsNone(options.profile_role(value))
 
 
 class EffectiveClient(base.Fixture):
@@ -207,6 +235,25 @@ class ClientTable(base.Fixture):
         self.assertEqual(clients.launch_arguments("codex", "gpt", "high"), ["--model", "gpt", "--effort", "high", "--scoped-permissions"],
                          "Codex takes both, always together, plus its permission mode, through its driver")
 
+    def test_claude_code_starts_each_role_on_its_owner_chosen_model_and_effort(self):
+        self.assertEqual(clients.CLAUDE_ROLE_DEFAULTS, {"ordubashy": ("opus", "medium"), "learning-applier": ("fable", "medium"),
+                                                        "global-worker": ("sonnet", "high")})
+        for role, expected in (("ordubashy", ("opus", "medium")), ("learning-applier", ("fable", "medium")),
+                               ("global-worker", ("sonnet", "high")), ("dev", (None, None)), (None, (None, None))):
+            with self.subTest(role=role):
+                self.assertEqual(clients.role_defaults("claude", role), expected)
+                self.assertEqual(clients.role_defaults("codex", role), (None, None), "Codex's own role defaults are not this table")
+        self.assertEqual(clients.role_defaults("gemini", "ordubashy"), (None, None))
+
+    def test_a_stored_model_or_effort_wins_over_the_role_default_each_on_its_own(self):
+        for stored, expected in (((None, None), ("opus", "medium")), (("sonnet", None), ("sonnet", "medium")),
+                                 ((None, "max"), ("opus", "max")), (("claude-haiku-4-5", "low"), ("claude-haiku-4-5", "low"))):
+            with self.subTest(stored=stored):
+                self.assertEqual(clients.role_launch_choice("claude", "ordubashy", *stored), expected)
+        self.assertEqual(clients.role_launch_choice("claude", "dev", None, "low"), (None, "low"))
+        self.assertEqual(clients.role_launch_choice("codex", "ordubashy", None, None), (None, None))
+        self.assertEqual(clients.role_launch_choice("codex", "ordubashy", "gpt-x", None), ("gpt-x", None))
+
     def test_the_clients_own_compaction_is_switched_off_only_when_asked_and_only_where_there_is_a_switch(self):
         memory_off = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
         self.assertEqual(clients.launch_environment(clients.CLAUDE), memory_off)
@@ -243,6 +290,16 @@ class ClientTable(base.Fixture):
         clients.always_arguments(clients.CODEX).append("x")                                                  # a copy each time
         self.assertEqual(clients.TABLE[clients.CODEX]["always_arguments"], ["-c", "features.memories=false", "-c", "project_doc_max_bytes=1048576"])
 
+    def test_claude_code_is_asked_for_thinking_summaries_unless_the_installation_says_no_and_codex_never(self):
+        self.assertEqual(clients.thinking_arguments(clients.CLAUDE, {}), ["--thinking-display", "summarized"])
+        self.assertEqual(clients.thinking_arguments(clients.CLAUDE, {"QORQUT_SHOW_THINKING_SUMMARIES": " TRUE "}),
+                         ["--thinking-display", "summarized"])
+        self.assertEqual(clients.thinking_arguments(clients.CLAUDE, {"QORQUT_SHOW_THINKING_SUMMARIES": "false"}), [])
+        self.assertEqual(clients.thinking_arguments(clients.CODEX, {}), [])
+        with self.assertRaises(DomainError) as raised:
+            clients.thinking_arguments(clients.CLAUDE, {"QORQUT_SHOW_THINKING_SUMMARIES": "flase"})
+        self.assertEqual(raised.exception.code, "invalid_configuration")
+
     def test_permission_mode_fails_closed(self):
         workspace = self.base / "ws"
         (workspace / ".qorqut").mkdir(parents=True)
@@ -277,7 +334,7 @@ class ManagerLaunch(base.ManagerFixture):
     def test_without_options_the_launch_is_what_it_always_was(self):
         self.open()
         spec = self.spec()
-        self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json")])
+        self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized"])
         self.assertEqual((spec["client"], spec["driver"], spec["permission_mode"]),
                          ("claude", "qorqut.managed_runtime.claude_driver:ClaudeSession", "deny"))
         self.assertNotIn("send_role", spec)
@@ -287,13 +344,13 @@ class ManagerLaunch(base.ManagerFixture):
         (self.workspace / ".claude").mkdir()
         (self.workspace / ".claude/settings.json").write_text(json.dumps({"permissions": {"allow": ["mcp__qorqut__a"]}}))
         self.open(model="opus")
-        self.assertEqual(self.spec()["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"),
+        self.assertEqual(self.spec()["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized",
                                                "--allowedTools", "mcp__qorqut__a", "--model", "opus"])
 
     def test_model_and_effort_reach_the_command_line(self):
         self.open(model="claude-haiku-4-5", effort="low")
         spec = self.spec()
-        self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"),
+        self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized",
                                         "--model", "claude-haiku-4-5", "--effort", "low"])
         self.assertEqual((spec["model"], spec["effort"]), ("claude-haiku-4-5", "low"))
 
@@ -309,6 +366,67 @@ class ManagerLaunch(base.ManagerFixture):
         self.assertEqual(spec["model"], None)
         self.assertNotIn("haiku", spec["args"])
         self.assertEqual(options.read(self.paths, AGENT).model, "haiku", "what is stored is the owner's to change")
+
+    def open_role(self, role, **options_):
+        """Open the agent as a profile that holds ``role``; the launch it made is the last one recorded."""
+        if options_:
+            options.write(self.paths, AGENT, **options_)
+        self.launcher.inspections.clear()
+        self.manager.ensure_open(role_profile(role), 30)
+        return self.launcher.started[-1][1]
+
+    def test_a_fresh_agent_of_each_role_starts_on_its_role_default(self):
+        settings = ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized"]
+        for role, model, effort in (("ordubashy", "opus", "medium"), ("learning-applier", "fable", "medium"),
+                                    ("global-worker", "sonnet", "high")):
+            with self.subTest(role=role):
+                spec = self.open_role(role)
+                self.assertEqual(spec["args"], settings + ["--model", model, "--effort", effort])
+                self.assertEqual((spec["client"], spec["model"], spec["effort"]), ("claude", model, effort))
+                self.assertEqual(options.read(self.paths, AGENT).model, None, "a default is never stored")
+
+    def test_a_stored_model_or_effort_wins_over_the_role_default_each_on_its_own(self):
+        for chosen, expected in (({"model": "sonnet"}, ["--model", "sonnet", "--effort", "medium"]),
+                                 ({"effort": "xhigh"}, ["--model", "opus", "--effort", "xhigh"]),
+                                 ({"model": "sonnet", "effort": "low"}, ["--model", "sonnet", "--effort", "low"])):
+            with self.subTest(chosen=chosen):
+                spec = self.open_role("ordubashy", **chosen)
+                self.assertEqual(spec["args"][-4:], expected)
+                self.assertEqual((spec["model"], spec["effort"]), (expected[1], expected[3]))
+            options.write(self.paths, AGENT, model=None, effort=None)
+
+    def test_a_stored_model_of_the_other_client_leaves_the_role_default_to_apply(self):
+        spec = self.open_role("ordubashy", client="claude", model="gpt-6-luna")
+        self.assertEqual(spec["args"][-4:], ["--model", "opus", "--effort", "medium"])
+        self.assertEqual(options.read(self.paths, AGENT).model, "gpt-6-luna", "what is stored is the owner's to change")
+
+    def test_a_stored_fable_is_not_passed_to_a_codex_launch(self):
+        spec = self.open_role("ordubashy", client="codex", model="fable")
+        self.assertEqual(spec["client"], "codex")
+        self.assertIsNone(spec["model"])
+        self.assertNotIn("fable", spec["args"])
+        self.assertEqual(options.read(self.paths, AGENT).model, "fable", "what is stored is the owner's to change")
+
+    def test_a_role_without_a_default_and_an_agent_without_a_role_start_on_the_clients_own(self):
+        for role in ("dev", "someone-else"):
+            with self.subTest(role=role):
+                spec = self.open_role(role)
+                self.assertNotIn("--model", spec["args"])
+                self.assertNotIn("--effort", spec["args"])
+                self.assertEqual((spec["model"], spec["effort"]), (None, None))
+        self.assertEqual(self.open_role("dev", effort="max")["args"][-2:], ["--effort", "max"], "a stored choice still applies")
+
+    def test_codex_gets_no_role_default(self):
+        for chosen, expected in (({"client": "codex"}, ["--scoped-permissions"]),
+                                 ({"client": "codex", "model": "gpt-x", "effort": "high"},
+                                  ["--model", "gpt-x", "--effort", "high", "--scoped-permissions"])):
+            with self.subTest(chosen=chosen):
+                options.write(self.paths, AGENT, model=None, effort=None)
+                spec = self.open_role("ordubashy", **chosen)
+                self.assertEqual(spec["client"], "codex")
+                self.assertEqual(spec["args"][-len(expected):], expected)
+                self.assertNotIn("opus", spec["args"])
+                self.assertNotIn("medium", spec["args"])
 
     def test_the_client_is_started_with_the_owners_search_path_too(self):
         with mock.patch.object(hosts.agent_cli_launch, "search_environment", lambda env=None: {"PATH": "/owner/node/bin:/usr/bin"}):
@@ -510,6 +628,7 @@ class FakeChat:
         self.principal = OWNER
         self.agent = AGENT
         self.owner_ok = True
+        self.role = None
 
         @contextmanager
         def read():
@@ -522,7 +641,7 @@ class FakeChat:
             raise DomainError("forbidden", "Agent chat is for the installation owner")
         if agent_id != self.agent:
             raise DomainError("not_found", "Select an active registered agent")
-        return profile("claude-code")
+        return role_profile(self.role) if self.role else profile("claude-code")
 
 
 @unittest.skipUnless(SERVICE, "Starlette is not installed")
@@ -571,10 +690,40 @@ class Routes(base.Fixture):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["cache-control"], "private, no-store")
         self.assertEqual(response.json()["data"], {
-            "client": None, "model": None, "effort": None, "effective_client": "claude", "model_fits": True,
+            "client": None, "model": None, "effort": None, "default_model": None, "default_effort": None,
+            "effective_client": "claude", "model_fits": True,
             "clients": {"claude": {"ready": True}, "codex": {"ready": False}},
-            "suggestions": {"claude": ["opus", "sonnet", "haiku"], "codex": ["gpt-6-luna"]}, "session_open": False, "applied": False})
+            "suggestions": {"claude": ["opus", "sonnet", "fable", "haiku"], "codex": ["gpt-6-luna"]}, "session_open": False, "applied": False})
         self.assertFalse((self.paths.runtime / "managed-agents").exists(), "a read writes nothing")
+
+    def test_the_view_reports_the_default_that_applies_when_nothing_is_stored(self):
+        for role, model, effort in (("ordubashy", "opus", "medium"), ("learning-applier", "fable", "medium"),
+                                    ("global-worker", "sonnet", "high"), ("dev", None, None)):
+            with self.subTest(role=role):
+                self.chat.role = role
+                data = self.get().json()["data"]
+                self.assertEqual((data["model"], data["effort"]), (None, None))
+                self.assertEqual((data["default_model"], data["default_effort"]), (model, effort))
+        self.assertFalse((self.paths.runtime / "managed-agents").exists(), "a read writes nothing")
+
+    def test_a_stored_choice_is_reported_beside_the_default_it_replaces(self):
+        self.chat.role = "ordubashy"
+        data = self.post({"model": "sonnet", "effort": "high"}).json()["data"]
+        self.assertEqual((data["model"], data["effort"], data["default_model"], data["default_effort"]),
+                         ("sonnet", "high", "opus", "medium"))
+        self.assertEqual(options.read(self.paths, AGENT), options.Options(None, "sonnet", "high"), "the default is never stored")
+
+    def test_an_agent_whose_client_is_codex_reports_the_codex_role_default_and_a_worker_the_one_of_ordubashy(self):
+        from qorqut.bootstrap import codex_config
+        for role, expected in (("ordubashy", codex_config.ROLE_MODEL_DEFAULTS["ordubashy"]),
+                               ("learning-applier", codex_config.ROLE_MODEL_DEFAULTS["learning-applier"]),
+                               ("global-worker", codex_config.ROLE_MODEL_DEFAULTS["ordubashy"]), ("dev", (None, None))):
+            with self.subTest(role=role):
+                self.chat.role = role
+                data = self.post({"client": "codex"}).json()["data"]
+                self.assertEqual((data["effective_client"], data["default_model"], data["default_effort"]), ("codex", *expected))
+        self.chat.role = "ordubashy"
+        self.assertEqual(self.post({"client": "claude"}).json()["data"]["default_model"], "opus", "the default follows the client")
 
     def test_a_change_is_stored_and_the_view_returned(self):
         response = self.post({"model": "claude-haiku-4-5", "effort": "low"})

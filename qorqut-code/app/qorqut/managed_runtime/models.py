@@ -1,7 +1,7 @@
 """Which client a model name belongs to, so a model chosen for one client is never handed to the other.
 
 ``options.py`` only checks that a model is a plausible name. A model is free text (the owner may type any name the client accepts), but
-the names of the two families are told apart here: Claude Code takes ``opus``, ``sonnet``, ``haiku`` (optionally ``[1m]``) and ``claude-*``
+the names of the two families are told apart here: Claude Code takes ``opus``, ``sonnet``, ``fable``, ``haiku`` (optionally ``[1m]``) and ``claude-*``
 ids; Codex takes ``gpt-*``, ``codex-*`` and the ``o<digit>`` series. A name of neither family is left alone (it may be a new
 model); a name of the *other* family is the mismatch this module exists to catch. Nothing here starts anything or reads anything.
 """
@@ -13,8 +13,8 @@ import re
 CLAUDE, CODEX = "claude", "codex"
 NAMES = {CLAUDE: "Claude Code", CODEX: "Codex"}
 # What the dashboard offers as completions for each client (any other valid name may still be typed).
-SUGGESTIONS = {CLAUDE: ("opus", "sonnet", "haiku"), CODEX: ("gpt-6-luna",)}
-_CLAUDE_ALIAS = re.compile(r"^(opus|sonnet|haiku|opusplan|best)(\[[0-9a-z]+\])?$")
+SUGGESTIONS = {CLAUDE: ("opus", "sonnet", "fable", "haiku"), CODEX: ("gpt-6-luna",)}
+_CLAUDE_ALIAS = re.compile(r"^(opus|sonnet|fable|haiku|opusplan|best)(\[[0-9a-z]+\])?$")
 _CODEX_FAMILY = re.compile(r"^(gpt|codex|chatgpt|o[0-9])")
 
 

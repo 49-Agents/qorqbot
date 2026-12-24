@@ -53,7 +53,12 @@ def validate_modes(values, registry):
     if not isinstance(values, Mapping):
         raise DomainError("invalid_policy", "Permission rules must be an operation map")
     for name, mode in values.items():
-        if not registry.known(name) or registry.canonical_name(name) != name:
+        if not registry.known(name):
+            # Denying a tool this installation does not have (an uninstalled extension's tool) grants nothing.
+            if mode == "deny":
+                continue
+            raise DomainError("invalid_policy", "Permission rules require known canonical operation IDs")
+        if registry.canonical_name(name) != name:
             raise DomainError("invalid_policy", "Permission rules require known canonical operation IDs")
         metadata = registry.metadata(name)
         if mode not in MODES:

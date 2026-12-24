@@ -33,19 +33,41 @@ def path_fits(path) -> bool:
     return len(os.fsencode(str(path))) < FITTED_PATH_LIMIT
 
 
+def _answers(path) -> bool:
+    """Whether a process accepts connections at the socket ``path`` right now. A refused connection, a missing file or a
+    path that is no longer a socket all mean nobody does; only a successful connect means somebody does."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1.0)
+        probe.connect(str(path))
+        return True
+    except socket.timeout:
+        return True            # a listener whose queue is full still holds the path
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
 def listen(path, *, backlog=16, mode=CHANNEL_MODE, timeout=None):
     """Listen on ``path`` for this user only; ``UnsafePath`` when the path is too long for the system's socket address.
 
-    A socket file that a listener which is gone left behind is replaced. Anything else at the path is left alone and the
-    bind fails with ``OSError``. The returned listener is a socket: ``accept()``, ``settimeout()`` and ``close()``."""
+    A socket file that a listener which is gone left behind is replaced. A socket somebody still listens on is never taken
+    over: the bind fails with ``EADDRINUSE``. Anything else at the path is left alone and the bind fails with ``OSError``.
+    The returned listener is a socket: ``accept()``, ``settimeout()`` and ``close()``."""
     path = Path(path)
     if not places.channel_path_fits(path):
         raise UnsafePath("The path is too long for a local channel on this system")
     try:
         if path.is_socket():
+            if _answers(path):
+                raise OSError(errno.EADDRINUSE, "Another process is listening at this channel path")
             path.unlink()
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            raise
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     previous = os.umask(_BIND_UMASK)
     try:

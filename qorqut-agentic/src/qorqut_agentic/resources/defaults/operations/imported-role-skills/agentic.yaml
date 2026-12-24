@@ -113,15 +113,17 @@ entries:
 - id: asset-99bf41d25a6be7f04e67
   kind: skill
   description: Create a Project, the container for Tasks, assets, documents, tables,
-    code and routines, with project_create when the owner asks you for or agrees
-    to a new one. Only the configured Ordubashy creates projects. It takes a name,
-    an optional Description and a folder slug and makes only the record and a
-    project folder with an empty code folder, with no agents, setup, services or documents.
+    code and routines, with project_create whenever a piece of work needs its own
+    container. You decide; the owner's approval is not needed. Only the configured
+    Ordubashy creates projects. It takes a name, an optional Description and a
+    folder slug and makes only the record and a project folder with an empty code
+    folder, with no agents, setup, services or documents.
   when_to_use: Create a Project, the container for Tasks, assets, documents, tables,
-    code and routines, with project_create when the owner asks you for or agrees
-    to a new one. Only the configured Ordubashy creates projects. It takes a name,
-    an optional Description and a folder slug and makes only the record and a
-    project folder with an empty code folder, with no agents, setup, services or documents.
+    code and routines, with project_create whenever a piece of work needs its own
+    container. You decide; the owner's approval is not needed. Only the configured
+    Ordubashy creates projects. It takes a name, an optional Description and a
+    folder slug and makes only the record and a project folder with an empty code
+    folder, with no agents, setup, services or documents.
   path: native/skills/project-creation/SKILL.md
 - id: asset-d604a5d406a4deaa0e2c
   kind: skill
@@ -165,16 +167,18 @@ entries:
   path: native/skills/get-set-up/SKILL.md
 - id: asset-3e9a10c8c53c6a7ca327
   kind: skill
-  description: Run the daily experience extraction. Read the report of everything
-    the owner wrote and decided in the period, the failed tool calls and the
-    repeated tool-call patterns, and file observations (issues, complaints,
-    problems, never changes) under clusters. Use when a qorqut-workflow message
-    starts an experience extraction run.
-  when_to_use: Run the daily experience extraction. Read the report of everything
-    the owner wrote and decided in the period, the failed tool calls and the
-    repeated tool-call patterns, and file observations (issues, complaints,
-    problems, never changes) under clusters. Use when a qorqut-workflow message
-    starts an experience extraction run.
+  description: Run the daily experience extraction. Read the Trace of every
+    agent for the period, look for the owner's complaints and corrections, agent
+    failures, tool problems, inconsistent recording, instructions not followed
+    and wasted effort, and file observations (problems, never changes) with a
+    class and the event ids. Use when a qorqut-workflow message starts an
+    experience extraction run.
+  when_to_use: Run the daily experience extraction. Read the Trace of every
+    agent for the period, look for the owner's complaints and corrections, agent
+    failures, tool problems, inconsistent recording, instructions not followed
+    and wasted effort, and file observations (problems, never changes) with a
+    class and the event ids. Use when a qorqut-workflow message starts an
+    experience extraction run.
   path: native/skills/experience-extraction/SKILL.md
 - id: asset-489d4705d6256f9b7721
   kind: skill

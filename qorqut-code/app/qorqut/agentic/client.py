@@ -26,6 +26,14 @@ from .access import MANAGEMENT_OPERATIONS, validate_context
 from . import attention as workflow_attention
 
 
+def local_runtime():
+    """The runtime that runs a package tool as a local process, with no environment of its own.
+
+    The native helper registers it for every call it makes, and the host's step runner for its own (see
+    ``qorqut.agents.step_runner``); the service's plain layer registers none."""
+    return LocalProcessRuntime({"python": sys.executable}, env={})
+
+
 _OVERRIDES = frozenset({"actor", "actor_id", "actor_kind", "selection", "root", "state", "instance_id",
                         "runtime", "runtimes", "runtime_config", "git_executable", "rebind_root",
                         "interpreters", "env", "registration_id", "profile_revision", "can_manage"})
@@ -175,7 +183,7 @@ class NativeClient:
         # substitute for the frozen run context before progress.
         access = self.access(operation, {} if existing_workflow or operation in _HISTORICAL_TOOLS else context)
         # Runtime construction and the store open happen only after authenticated access.
-        runtime = LocalProcessRuntime({"python": sys.executable}, env={})
+        runtime = local_runtime()
         layer = AgenticLayer.open(access["root"], access["state"], runtimes={"python": runtime},
                                   attribution_source="host_authenticated")
         if layer.instance_id != access["instance_id"]:

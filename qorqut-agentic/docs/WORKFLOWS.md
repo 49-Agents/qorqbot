@@ -97,23 +97,27 @@ The host must establish whether a response actually came from the owner.
 
 A view contains `run_id`, `workflow_ref`, `workflow_revision`, `state`, `actor`,
 timestamps, argument records, `steps`, `ready_steps`, `argument_requests`, and
-ordered durable `events`. Each ready step includes `step_id`, frozen instructions
-and current argument values. A step exposes pending/active/completed state,
-verification state, instructions and reference revisions, completion note/output,
-start/completion attribution and all attempts.
+ordered durable `events`, and the run's `run`, `output_schema`, `output_description`,
+`output` and `output_summary` (see [Run block and output](#run-block-and-output)). Each ready
+step includes `step_id`, frozen instructions, current argument values and its
+resolved `context` (see [Step fields](#step-fields)). A step exposes
+pending/active/completed state, verification state, instructions and reference
+revisions, completion note/output, start/completion attribution and all
+attempts, and its `check`, `notify`, `context`, `hooks` and recorded `data`.
 
 | Run state | Meaning |
 | --- | --- |
 | `waiting_arguments` | Global or before-start values are unresolved. |
 | `running` | Explicit step progress is allowed. Some local arguments may still be missing. |
 | `paused` | No new arguments, steps or completions are accepted. |
-| `completed` | Every step completed. |
+| `completed` | Every step completed or skipped. |
 | `cancelled` | Terminal cancellation; further progress is rejected. |
 
 A run snapshots its workflow definition and referenced instruction bodies and
 revisions at start. Later catalog edits affect future runs. Verifier definition
 and code/resource revisions are pinned too: changed verification code yields a
 blocked attempt with `revision_conflict`, rather than silently running new code.
+The texts and tools named by step fields and the run block are frozen the same way.
 Invalid dependencies, cycles and references prevent start. SQLite transactions
 serialize competing argument changes and step progress; all state survives reopen.
 
@@ -124,8 +128,13 @@ Ready steps can proceed independently. `pause` requires a running/waiting run,
 
 ## Completion and verification
 
-With no configured verifier, completion is **declared**, never verified. With a
-verifier, an attempt is persisted before calling the tool with:
+With no configured verifier, completion is **declared**, never verified. A
+`check: {kind: tool, tool: <ref>}` is a verifier written another way: the two
+mean the same, a view returns both spellings, and a run stored before `check`
+existed reads its `verifier` as that tool check. The other check kinds are the
+host's to look up; the engine stores them and `{kind: review}` is the one it
+has calls for (`submit_step` and `review_step`). With a verifier, an attempt is
+persisted before calling the tool with:
 
 ```json
 {"run_id":"...", "step_id":"...", "arguments":{}, "output":{}, "completion_note":"..."}
@@ -166,24 +175,131 @@ with that underlying reason. Current control state is never
 overwritten. After resume, a new completion ID can verify again. Cancellation is
 terminal. A pause cannot undo a verifier's already executed external effects.
 
+## Run block and output
+
+A definition may carry `run` and `output` (see [file formats](FILE-FORMATS.md)).
+The engine stores and returns them; it never acts on them.
+
+- The view's `run` is `{session, add?, add_ref?}`: `session` is `current` when the
+  definition does not say, and `add` is the text to add to the run's first
+  message, resolved from the frozen entry when the definition used `add_ref`.
+  Every run has this block, plan runs with the default session only.
+- `output_schema` is the schema a result must match, or `null`, and
+  `output_description` the `description` its `output` block carries, or `null`
+  (the schema and the description are as frozen when the run started); `output`
+  and `output_summary` are the recorded result and its summary, `null` and `""`
+  until one is recorded. The event `output_recorded` carries them.
+
+```python
+set_output(run_id, actor, operation_id, output, summary="")
+```
+
+`set_output` records the result of a run, once. It is allowed only when the run
+is completed (every step completed or skipped); any other state is
+`state_conflict`, as is a second result under another operation ID. `summary`
+is text of at most 4000 characters. When the workflow has an `output.schema`
+the value must match it, else `invalid_request` with the validation message and
+the issues in its details; a plan run has no schema and accepts any JSON value.
+The same operation ID with the same request returns the stored result.
+
+## Step fields
+
+A step of a saved workflow or a plan carries `check`, `notify`, `context` and
+`hooks` when it declares them. The view returns each on every step: `check` (a
+`verifier` shows as its tool check, no check is `null`), `notify` (`null` when
+absent), `context` as declared (`[]` when absent), `hooks` (`{}` when absent) and
+`data`. In `hooks`, an action `{text_ref: ref}` also carries the frozen `text`.
+
+When the run starts, the engine freezes the text of every `ref`, `text_ref` and
+`add_ref` with its revision, and pins the definition and code revision of every
+tool a `check`, `context` source or hook names, as it does for instructions and
+verifiers. Later edits to the entries affect later runs only. A plan that names
+an entry it cannot use (missing, of the wrong kind, or outside its selection) is
+an `invalid_request`.
+
+A **ready** step in `ready_steps` adds `context`, the resolved sources in
+declared order:
+
+| Source | Resolved as |
+| --- | --- |
+| `{ref}` | `{source: "ref", ref, text}`, the frozen text. |
+| `{from_step}` | `{source: "step", step_id, note, output}`, the completion note and output of that step (its reason and `null` when it was skipped). |
+| `{tool}` | `{source: "tool", tool, state, value?, error?}`. `state` is `pending` until a result was recorded for it, then `recorded` (with `value`) or `failed` (with `error`); the latest record for that source decides. |
+
+The engine runs no hook: hooks are declared actions that the host performs when
+the event happens, and a failing hook never blocks a step. What the host did or
+learned is recorded as step data.
+
+## Step data and tools run for a step
+
+```python
+record_step_data(run_id, step_id, actor, operation_id, kind, data)
+run_step_tool(run_id, step_id, actor, operation_id, where)
+```
+
+`record_step_data` appends the event `step_data` with `{operation_id, step_id,
+kind, data}`. `kind` is `context` or `hook`; `data` is a JSON object of at most
+64,000 serialized characters. Any step of the run may take data, finished or not,
+while the run is running or completed; a paused or cancelled run is refused with
+`state_conflict`. A step's records come back in order as its `data`, each
+`{kind, data, at, actor}`. Recording never changes a step's state. A context
+record the host writes by hand uses the shape below, so the step's `context`
+reads it.
+
+`run_step_tool` runs one package tool a step names and records what it
+answered. `where` is `{"context": index}` for the `index`th context source or
+`{"hook": event, "action": index}` for a hook action, and must name a tool of the
+step, else `invalid_request`. The tool is the one pinned when the run started
+and is called through the tool API with an invocation ID derived from the run and
+the operation ID. Its input is
+
+```text
+{run_id, step_id, purpose: "context" | "hook", event?, arguments,
+ output?, outputs}
+```
+
+where `arguments` are the run's argument values, `output` is the step's own
+output when it has one (the completed output, or else its latest attempt's) and
+`outputs` maps each finished step this step depends on, directly or through other
+steps, to its output. The result is recorded with `step_data`, as
+`{index, tool, value}` for context or `{event, action, tool, value}` for a hook;
+when the tool fails, with `error: {code, message}` in place of `value`. A tool
+failure (a refusal such as `revision_conflict` or `runtime_unavailable`, a failed
+receipt, or an answer longer than the 64,000-character data limit, which reads
+`limit_exceeded`) is the recorded data and is never raised, and the step's state
+never changes. The call raises only for a wrong request or a run that does not
+take data. A repeated call under the same operation ID returns the stored result
+and does not run the tool again, even after an interruption: a retry reads the
+tool's receipt first.
+
 ## Plan runs
 
 A plan run has no catalog entry. The host hands over an ordered list of step
 instructions and the run is stored like any other, with `workflow_ref` set to
 `task-plan` (no slash, so it can never name a catalog entry):
 
-- `start_plan(steps, actor, origin, operation_id)` starts it. Steps get the IDs
-  `s1`, `s2`, ... and each depends on the one before. `origin` names the host
-  record the plan belongs to and is only stored. The operation ID is the host's
-  key for the run: the same steps under the same ID return the same run. A step
-  is its instruction text, or `{"instructions": text, "meta": object}` to carry
-  metadata (see below).
+- `start_plan(steps, actor, origin, operation_id, selection=None)` starts it.
+  Steps get the IDs `s1`, `s2`, ... and each depends on the one before. `origin`
+  names the host record the plan belongs to and is only stored. The operation ID
+  is the host's key for the run: the same steps under the same ID return the
+  same run. A step is its instruction text, or an object with `instructions` and
+  any of `meta` (see below) and the step fields `check`, `notify`, `context` and
+  `hooks`, written as in a saved workflow (see [Plan steps with fields](#plan-steps-with-fields)).
 - `plan_run(operation_id)` returns that run as it stands now, or `None` before
   it was started. It only reads.
-- `add_step(run_id, instructions, actor, operation_id, after=None, meta=None)`
-  adds one step to a running plan, right after `after` (default: after the last
-  step). The step that followed `after` then follows the new one, so it must
-  still be pending. Step IDs are never reused. `meta` is the new step's metadata.
+- `check_plan(steps, selection=None)` checks a list of step items as `start_plan`
+  would, and starts nothing: the items are validated and the entries they name are
+  looked up in the catalog under `selection`, with the same rules and the same
+  `invalid_request` refusals. It writes and freezes nothing and returns nothing
+  on success. A host uses it to refuse a plan when the plan is written, not when
+  its first step is worked.
+- `add_step(run_id, instructions, actor, operation_id, after=None, meta=None, *,
+  check=None, notify=None, context=None, hooks=None, selection=None)` adds one step
+  to a running plan, right after `after` (default: after the last step). The step
+  that followed `after` then follows the new one, so it must still be pending.
+  Step IDs are never reused. `meta` is the new step's metadata; the other
+  arguments are its step fields. Adding a step is the one step call that only a
+  plan run takes.
 - `skip_step(run_id, step_id, actor, operation_id, reason)` closes an unfinished
   step without doing it. The step's state becomes `skipped`, with the reason as
   its completion note and the actor as who closed it.
@@ -192,8 +308,10 @@ instructions and the run is stored like any other, with `workflow_ref` set to
 - `review_step(run_id, step_id, actor, operation_id, passed, feedback="")`
   decides on a submitted step.
 
-Each of these returns `{run, operation_id}` and is idempotent under its
-operation ID, like the other progress calls.
+`skip_step`, `submit_step` and `review_step` work on a run started from a
+catalog entry exactly as on a plan run. Each of these returns
+`{run, operation_id}` and is idempotent under its operation ID, like the other
+progress calls.
 
 ### Step metadata
 
@@ -206,9 +324,22 @@ or with an empty object, has no `meta` key. Metadata is part of the request, so
 the same operation ID with different metadata is a conflict; a plan made only of
 text is stored and fingerprinted exactly as it was before metadata existed.
 
+### Plan steps with fields
+
+A plan step takes the same `check`, `notify`, `context` and `hooks` as a definition
+step and is checked by the same rules, with the plan's own order: a `from_step`
+must name an earlier step (for an added step, one at or before the step it was
+added after). The entries they name are looked up in the catalog under
+`selection` (`start_plan`) or, for `add_step`, under its `selection` or else the
+run's own, and frozen like a workflow's. The run keeps the selection it was
+started with. A step with a tool check is completed through the same verifier
+path as a saved-workflow step. A plan made only of text, or of text and `meta`,
+is stored and fingerprinted exactly as before; fields and a given selection are
+part of the request, so the same operation ID with different ones is a conflict.
+
 ### Review
 
-A plan step can be completed outright with `complete_step`, or handed in and
+A step can be completed outright with `complete_step`, or handed in and
 decided by someone else. The engine does not decide who submits or who reviews;
 the host does.
 
@@ -239,8 +370,9 @@ and store the feedback, the reviewer (`details.reviewed_by`), the time
 becomes `withdrawn`, the step's `verification` returns to `none`, and the
 `step_skipped` event carries `withdrawn: true`. A paused
 run takes neither a submission nor a review. This review is a decision recorded
-by the host's reviewer; it runs no tool, and a plan still has no scripted
-verifier.
+by the host's reviewer; it runs no tool. A step may have a tool check as well, which
+`complete_step` runs; whether such a step may be handed in for review instead is
+the host's rule.
 
 ### Templates and limits
 
@@ -248,19 +380,23 @@ A saved workflow can serve as a template for a plan. `plan_template(ref, selecti
 returns its step instructions in an order that respects their dependencies, as
 `{ref, revision, steps}`. It only reads: the host copies the steps into its own
 record and starts a plan run from them, so the plan no longer depends on the
-workflow. A workflow that takes arguments or has a step with a verifier is
-refused, because a plan carries neither.
+workflow. A workflow that takes arguments or has a step with a verifier (or a
+tool check, which is the same) is refused. A template carries instruction text
+only: the other step fields and the run block of the workflow are not copied.
 
 A skipped step counts as finished: steps that depend on it become ready, and a
-run whose steps are all completed or skipped is completed. `add_step`,
-`skip_step`, `submit_step` and `review_step` are refused for a run started from
-a catalog entry, and for a run that is not running. A plan has at most 50 steps
-of at most 4000 characters. These seven calls (`start_plan`, `plan_run`,
-`add_step`, `skip_step`, `submit_step`, `review_step`, `plan_template`) are not
-part of the JSON CLI; the host decides who may use them.
+run whose steps are all completed or skipped is completed. `add_step` is refused
+for a run started from a catalog entry; it and `skip_step`, `submit_step` and
+`review_step` are refused for a run that is not running. A plan has at most 50
+steps of at most 4000 characters. These calls (`start_plan`, `plan_run`,
+`add_step`, `skip_step`, `submit_step`, `review_step`, `plan_template`, `check_plan`,
+`record_step_data`, `run_step_tool`, `set_output`) are not part of the JSON CLI;
+the host decides who may use them.
 
 In Qorqut a delegated Task carries its plan and the host starts the plan run on
-the first step action: see `qorqut-code/app/qorqut/agents/task_plans.py`.
+the first step action: see `qorqut-code/app/qorqut/agents/task_plans.py`. A
+workflow run starts the engine run of a saved workflow when it is requested and
+the agent works it through host operations: see `qorqut-code/docs/WORKFLOW-RUNS.md`.
 
 See the synthetic [example walkthrough](../examples/packages/example-project-workflow/README.md)
 for a complete sequence. The standalone facade and JSON CLI exercise this same

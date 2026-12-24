@@ -167,9 +167,23 @@ class StartAgentTest(Fixture):
         self.assertEqual(self.broker.typed, ["claude --model sonnet --effort high", clients.TAKE_UP_WORK])
         self.assertIn(("send-keys", "-t", "%1", "C-u"), self.broker.tmux_calls)
 
-    def test_a_first_launch_without_options_types_the_bare_client(self):
+    def test_a_first_launch_without_options_types_the_client_with_the_role_default(self):
         self.terminals()
         backend = self.backend([ABSENT, SHELL, CLIENT])
+        backend.start_agent("ordubashy")
+        self.assertEqual(self.broker.typed, ["claude --model opus --effort medium", clients.TAKE_UP_WORK])
+
+    def test_a_stored_effort_alone_keeps_the_default_model(self):
+        self.terminals()
+        options.write(self.paths, "ordubashy", effort="low")
+        backend = self.backend([ABSENT, SHELL, CLIENT])
+        backend.start_agent("ordubashy")
+        self.assertEqual(self.broker.typed, ["claude --model opus --effort low", clients.TAKE_UP_WORK])
+
+    def test_a_role_without_a_default_types_the_bare_client(self):
+        self.terminals()
+        other = {"agent_id": "ordubashy", "status": "active", "profile_json": json.dumps({"runtime": "claude-code", "role": {"id": "someone"}})}
+        backend = self.backend([ABSENT, SHELL, CLIENT], profile=other)
         backend.start_agent("ordubashy")
         self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
 
@@ -189,7 +203,7 @@ class StartAgentTest(Fixture):
         options.write(self.paths, "ordubashy", client="claude")
         backend = self.backend([ABSENT, SHELL, CLIENT], profile=self.CODEX_PROFILE, ready=lambda client: False)
         self.assertEqual(backend.start_agent("ordubashy"), {"agent_id": "ordubashy", "resumed": False})
-        self.assertEqual(self.broker.typed, ["claude", clients.TAKE_UP_WORK])
+        self.assertEqual(self.broker.typed, ["claude --model opus --effort medium", clients.TAKE_UP_WORK])
 
     def test_with_no_settings_choice_the_effective_client_function_decides(self):
         # Profile says Codex, nothing stored, only Claude Code ready: options.effective_client answers claude.
@@ -199,7 +213,7 @@ class StartAgentTest(Fixture):
         backend = self.backend([ABSENT, SHELL, CLIENT], profile=self.CODEX_PROFILE, ready=ready)
         self.assertEqual(backend.terminal_client(self.CODEX_PROFILE), "claude")
         self.assertEqual(backend.start_agent("ordubashy")["resumed"], False)
-        self.assertEqual(self.broker.typed[0], "claude")
+        self.assertEqual(self.broker.typed[0], "claude --model opus --effort medium")
 
     def test_with_no_settings_choice_and_codex_ready_the_agent_is_refused(self):
         self.terminals()

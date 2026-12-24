@@ -17,12 +17,61 @@ ENTRY_KINDS = ("skill", "instruction", "preference", "workflow", "tool", "templa
 TEXT_REF_KINDS = ("instruction", "skill", "preference", "template")
 ACQUISITION_MODES = ("default", "ask_before_start", "ask_at_step", "confirm_default", "derive")
 ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+SESSION_MODES = ("current", "fresh")
+RUN_ADD_LIMIT = 8000
+# What finishes a step besides the worker's word, and the one field that names the check's target. The host kinds and
+# their limits are the Task plans' own; ``tool`` is the verifier of a saved workflow.
+CHECK_KINDS = {"tool": "tool", "review": None, "signoff": "signoff_id", "task": "task_id", "file": "path"}
+CHECK_TARGET_LIMITS = {"signoff_id": 100, "task_id": 100, "path": 1000}
+NOTIFY_TAGS = ("start", "done", "both")
+CONTEXT_LIMIT = 8
+# The moments of a step's life a hook may name, and what a hook may do.
+STEP_EVENTS = ("started", "done", "submitted", "approved", "returned", "skipped")
+HOOK_RECIPIENTS = ("coordinator", "agent", "starter")
+HOOK_ACTION_LIMIT = 5
+HOOK_TEXT_LIMIT = 4000
 
 _ID = {"type": "string", "pattern": ID_PATTERN}
 _REF = {"type": "string", "pattern": REF_PATTERN}
 _TEXT = {"type": "string", "minLength": 1}
 _STRINGS = {"type": "array", "items": _TEXT, "uniqueItems": True, "maxItems": 200}
 _JSON_SCHEMA = {"type": ["object", "boolean"]}
+
+_CHECK_TARGETS = {"tool": _REF,
+                  **{name: {"type": "string", "minLength": 1, "maxLength": limit}
+                     for name, limit in CHECK_TARGET_LIMITS.items()}}
+STEP_CHECK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["kind"],
+    "properties": {"kind": {"enum": list(CHECK_KINDS)}, **_CHECK_TARGETS},
+    # A kind takes its own target field and no other; a tool check must name its tool.
+    "allOf": [{"if": {"required": ["kind"], "properties": {"kind": {"const": kind}}},
+               "then": {"properties": {name: False for name in _CHECK_TARGETS if name != own},
+                        **({"required": [own]} if kind == "tool" else {})}}
+              for kind, own in CHECK_KINDS.items()],
+}
+STEP_NOTIFY_SCHEMA: dict[str, Any] = {"enum": list(NOTIFY_TAGS)}
+STEP_CONTEXT_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "minItems": 1,
+    "maxItems": CONTEXT_LIMIT,
+    "items": {"type": "object", "additionalProperties": False, "minProperties": 1, "maxProperties": 1,
+              "properties": {"ref": _REF, "from_step": _ID, "tool": _REF}},
+}
+STEP_HOOKS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {event: {
+        "type": "array", "minItems": 1, "maxItems": HOOK_ACTION_LIMIT,
+        "items": {"type": "object", "additionalProperties": False, "minProperties": 1, "maxProperties": 1,
+                  "properties": {"text": {"type": "string", "minLength": 1, "maxLength": HOOK_TEXT_LIMIT},
+                                 "text_ref": _REF, "tool": _REF, "notify": {"enum": list(HOOK_RECIPIENTS)}}},
+    } for event in STEP_EVENTS},
+}
+# The step fields that saved workflows and plan runs share.
+STEP_FIELD_SCHEMAS: dict[str, Any] = {"check": STEP_CHECK_SCHEMA, "notify": STEP_NOTIFY_SCHEMA,
+                                      "context": STEP_CONTEXT_SCHEMA, "hooks": STEP_HOOKS_SCHEMA}
 
 MANIFEST_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -123,6 +172,22 @@ WORKFLOW_SCHEMA: dict[str, Any] = {
         "schema_version": {"const": 1},
         "id": _ID,
         "description": _TEXT,
+        "run": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "session": {"enum": list(SESSION_MODES)},
+                "add": {"type": "string", "minLength": 1, "maxLength": RUN_ADD_LIMIT},
+                "add_ref": _REF,
+            },
+            "not": {"required": ["add", "add_ref"]},
+        },
+        "output": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["schema"],
+            "properties": {"schema": _JSON_SCHEMA, "description": _TEXT},
+        },
         "arguments": {
             "type": "array",
             "items": {
@@ -152,6 +217,7 @@ WORKFLOW_SCHEMA: dict[str, Any] = {
                     "instruction_ref": _REF,
                     "depends_on": {"type": "array", "items": _ID, "uniqueItems": True},
                     "verifier": _REF,
+                    **STEP_FIELD_SCHEMAS,
                 },
                 "oneOf": [{"required": ["instructions"]}, {"required": ["instruction_ref"]}],
             },

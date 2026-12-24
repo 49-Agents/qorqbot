@@ -134,6 +134,19 @@ def profile_client(profile):
     return clients.runtime_client(runtime)
 
 
+def profile_role(profile):
+    """The role id a profile holds (``profile_json`` ``role.id``), or None when it names none. ``profile`` is read as in
+    ``profile_client``."""
+    value = profile.get("profile_json") if isinstance(profile, dict) else None
+    try:
+        value = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return None
+    role = value.get("role") if isinstance(value, dict) else None
+    role_id = role.get("id") if isinstance(role, dict) else None
+    return role_id if isinstance(role_id, str) else None
+
+
 def choose(stored, profile, ready) -> str:
     """The effective client from the pieces: see the module text. ``ready(client)`` is asked only when it can matter."""
     if stored in clients.CLIENTS:

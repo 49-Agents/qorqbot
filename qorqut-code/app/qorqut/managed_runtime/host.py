@@ -254,6 +254,7 @@ class ManagedHost:
         self.launch: dict = {}
         self._token = ""
         self._socket_path: Path | None = None
+        self._socket_identity = None
         self._managed_host_file: Path | None = None
 
     # -- entry --------------------------------------------------------------------------------------------------------------
@@ -292,7 +293,8 @@ class ManagedHost:
             self.events = EventLog(state / layout.EVENTS_FILE, launch["event_limit"])
             self.ledger = Ledger(state / layout.SENT_FILE)
             layout.write_private(state / TOKEN_FILE, self._token.encode("ascii"))
-            self._socket_path, fallback = (Path(launch["socket_path"]), True) if launch.get("socket_path") else layout.socket_path_for(state)
+            self._socket_path, fallback = ((Path(launch["socket_path"]), True) if launch.get("socket_path")
+                                           else layout.socket_path_for(state, launch["instance"]))
             self._bind(self._socket_path)
         except (OSError, RuntimeError, ValueError) as error:
             log("could not set up the control socket: " + type(error).__name__)
@@ -375,6 +377,7 @@ class ManagedHost:
         if not layout.socket_fits(path):
             raise RuntimeError("socket path too long")
         self._server = channel.listen(path, backlog=16, mode=0o600, timeout=0.25)
+        self._socket_identity = layout.socket_identity(path)      # this host's own file: the only one it may remove
 
     def _accept_loop(self):
         while self._serving:
@@ -710,12 +713,15 @@ class ManagedHost:
                     mine = layout.read_json(path) or {}
                     if mine.get("host_pid") != os.getpid():
                         continue
+                elif path == self._socket_path and (self._socket_identity is None
+                                                    or layout.socket_identity(path) != self._socket_identity):
+                    continue           # not the file this host bound (another process's socket is there now): not ours to remove
                 path.unlink()
             except OSError:
                 pass
         if self.record.get("socket_fallback") and self._socket_path is not None:
             try:
-                self._socket_path.parent.rmdir()
+                self._socket_path.parent.rmdir()        # fails, harmlessly, while anything else is still in it
             except OSError:
                 pass
         for item in (self.events, self.ledger):

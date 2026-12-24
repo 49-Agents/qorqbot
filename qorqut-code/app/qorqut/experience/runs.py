@@ -9,29 +9,30 @@ first run of a kind is queued only at its scheduled time, never for a time that 
 later, a time missed while the service was down is caught up. A run that is still waiting takes the newer time instead
 of a second run being queued behind it.
 
-``Runs.step`` (the native Chat backend's pass) starts the oldest waiting run when no run is running and the agent is not
-in the middle of a turn. Every run starts in a fresh conversation: the agent's idle conversation is closed and a new one
-is opened whose first message names the run. One run at a time: a run that is due while another is running waits until
-that one is finished. A run ends when the agent calls ``experience_run_finish``. One whose conversation ended without
-that is started once more in another fresh conversation, then given up as ``abandoned``; an abandoned extraction loses
-nothing, because the next extraction reads from the end of the last finished one.
+``Runs.step`` (the native Chat backend's pass) hands the queue to the fresh-conversation driver
+(``native_chat/fresh_runs.py``), which starts the oldest waiting run when no run is running and the agent is not in the
+middle of a turn. Every run starts in a fresh conversation: the agent's idle conversation is closed and a new one is opened
+whose first message names the run. One run at a time: a run that is due while another is running waits until that one is
+finished. A run ends when the agent calls ``experience_run_finish``. One whose conversation ended without that is started
+once more in another fresh conversation, then given up as ``abandoned``; an abandoned extraction loses nothing, because
+the next extraction reads from the end of the last finished one. What is specific to the Learning Applier stays here: the
+role, the two kinds, the schedule, the windows, the kickoff text and the ``experience_runs`` table, which ``ExperienceSource``
+shows to the driver.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import logging
 import os
-import threading
 import time
 from zoneinfo import ZoneInfo
 
 from qorqut_operations.background.schedule import RoutineError, parse_cron, prev_slot
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.contracts import new_id
 
 from qorqut.agents.global_scope import active_role_holder
 from qorqut.agents.roles import LEARNING_APPLIER_ROLE
-from qorqut.managed_runtime import mode
-from qorqut.native_chat import store
+from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, moment, stamp
 
 from .schema import RUNS
 
@@ -46,21 +47,7 @@ FIRST_WINDOW = {EXTRACTION: timedelta(days=1), REVIEW: timedelta(days=7)}
 LONGEST_WINDOW = timedelta(days=7)
 FIRST_RUN_GRACE = timedelta(hours=1)      # the first run of a kind is queued only this soon after its scheduled time
 DUE_SECONDS = 60.0                        # how often the reconcile pass looks at the schedules
-STEP_SECONDS = 20.0                       # how often the backend pass looks at the queue
-RETRY_SECONDS = 120.0                     # after a start that failed
-SEEN_SECONDS = 60.0                       # how often a running run's conversation is recorded as seen
-STALL = timedelta(minutes=20)             # a running run whose conversation has been gone this long is no longer running
-START_ATTEMPTS = 3                        # starts that fail before the run is given up
-RUN_ATTEMPTS = 2                          # conversations a run gets before it is given up
 TAG = 'qorqut-workflow'
-
-
-def stamp(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
-
-
-def moment(text: str) -> datetime:
-    return datetime.fromisoformat(text.replace('Z', '+00:00'))
 
 
 def system_zone() -> str | None:
@@ -135,15 +122,11 @@ class Runs:
         self.runtime = runtime
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic
-        self._spawn = spawn or self._thread
         self._environ, self._zone = environ, zone
-        self._due_at = self._step_at = self._retry_at = float('-inf')
-        self._seen: dict[str, float] = {}
-        self._starting: dict | None = None
-
-    @staticmethod
-    def _thread(target, *args) -> None:
-        threading.Thread(target=target, args=args, name='experience-run-start', daemon=True).start()
+        self._due_at = float('-inf')
+        # The starting and watching of the runs is the driver's; this class only shows it the table (``ExperienceSource``).
+        self.driver = FreshRuns(runtime, clock=self._clock, monotonic=monotonic, spawn=spawn)
+        self.driver.register(ExperienceSource(self))
 
     @property
     def zone(self):
@@ -162,11 +145,6 @@ class Runs:
     @staticmethod
     def running(uow):
         found = uow.connection.execute(f"SELECT id FROM {RUNS} WHERE state='running' ORDER BY started_at, id LIMIT 1").fetchone()
-        return uow.repository(RUNS).get(found['id']) if found else None
-
-    @staticmethod
-    def next_queued(uow):
-        found = uow.connection.execute(f"SELECT id FROM {RUNS} WHERE state='queued' ORDER BY slot, queued_at, id LIMIT 1").fetchone()
         return uow.repository(RUNS).get(found['id']) if found else None
 
     @staticmethod
@@ -235,159 +213,82 @@ class Runs:
             changed.append(identity)
         return changed
 
-    # ----- starting and watching ---------------------------------------------------------------------------------------
-
     def step(self) -> None:
-        """One look at the queue. Never waits and never raises: it runs on the backend's pass."""
-        tick = self._monotonic()
-        if tick - self._step_at < STEP_SECONDS:
-            return
-        self._step_at = tick
-        try:
-            self._step(tick)
-        except DomainError:
-            LOG.debug('Experience run step deferred', exc_info=True)       # writes are closed, or the agent cannot act now
-        except Exception:  # noqa: BLE001 - nothing here may stop the backend's pass
-            LOG.warning('Experience run step failed', exc_info=True)
-
-    def _opener(self):
-        return getattr(getattr(self.runtime, 'native_chat', None), 'opener', None)
-
-    def _step(self, tick) -> None:
-        if self._starting is not None:
-            self._started(self._starting)
-            return
-        opener = self._opener()
-        if opener is None or opener.managed is None or mode.switching(getattr(self.runtime, 'paths', None)):
-            return
-        with self.database.read() as uow:
-            running, queued = self.running(uow), self.next_queued(uow)
-            agent_id = active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)
-        if running is not None:
-            self._watch(opener, running, tick)
-        elif queued is not None and agent_id and tick >= self._retry_at:
-            self._start(opener, queued, agent_id)
-
-    def _conversation(self, opener, agent_id):
-        """``(conversation id or None when no session runs, phase)``; raises when the session cannot be verified now."""
-        host = opener.managed.handle(agent_id)
-        if host is None:
-            return None, None
-        status = host.client.status() if host.client is not None else None
-        if not isinstance(status, dict) or status.get('status') != 'ok':
-            raise DomainError('host_unverified', "The agent's session could not be read", retryable=True)
-        return str(status.get('session_id') or ''), status.get('phase')
-
-    def _began(self, agent_id, conversation):
-        """When this conversation was first observed, or ``None`` while it is not bound yet."""
-        with self.database.read() as uow:
-            found = uow.connection.execute('SELECT min(observed_at) FROM native_sessions WHERE agent_id=? AND conversation_id=?',
-                                           (agent_id, conversation)).fetchone()[0]
-        return moment(found) if found else None
-
-    def _watch(self, opener, run, tick) -> None:
-        """A running run stays running while its conversation runs. One whose conversation has been gone for ``STALL`` gets a
-        second fresh conversation, then is given up."""
-        try:
-            conversation, _ = self._conversation(opener, run['agent_id'])
-        except Exception:  # noqa: BLE001 - not known to be gone: looked at again on a later pass
-            return
-        now = self._clock()
-        if run['conversation_id'] and conversation == run['conversation_id']:
-            if tick - self._seen.get(run['id'], float('-inf')) >= SEEN_SECONDS:
-                self._seen[run['id']] = tick
-                self._write(run['id'], {'seen_at': stamp(now)}, state='running')
-            return
-        waited = True
-        if not run['conversation_id'] and conversation:
-            # The service stopped between starting this run and recording its conversation. A conversation that began after
-            # the run was started is the fresh one; an older one never got the run's first message.
-            began = self._began(run['agent_id'], conversation)
-            if began is None:
-                return
-            if began >= moment(run['started_at']):
-                self._write(run['id'], {'conversation_id': conversation, 'seen_at': stamp(now)}, state='running')
-                return
-            waited = False
-        last = run['seen_at'] or run['started_at']
-        if waited and last and now - moment(last) < STALL:
-            return
-        self._seen.pop(run['id'], None)
-        if run['attempts'] < RUN_ATTEMPTS:
-            self._write(run['id'], {'state': 'queued', 'conversation_id': None, 'seen_at': None}, state='running')
-            LOG.info('Experience run %s lost its conversation before it was finished; it will be started again', run['id'])
-        else:
-            self._write(run['id'], {'state': 'abandoned', 'finished_at': stamp(now),
-                                    'result_json': {'reason': 'The conversation ended before the run was finished'}}, state='running')
-            LOG.warning('Experience run %s was abandoned: its conversation ended before it was finished', run['id'])
-
-    def _start(self, opener, run, agent_id) -> None:
-        if not opener.wakeable(agent_id):
-            return                                   # off, paused, or an agent the product does not offer yet: the run waits
-        try:
-            conversation, phase = self._conversation(opener, agent_id)
-        except Exception:  # noqa: BLE001 - a session that cannot be read now is read again on a later pass
-            return
-        if conversation is not None and (conversation == '' or phase != 'idle'):
-            return                                   # in the middle of a turn, starting or closing: let it finish
-        with self.database.read() as uow:
-            profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
-        if profile is None:
-            return
-        now = stamp(self._clock())
-        with self.database.transaction(operation='experience.run-start') as uow:
-            self.runtime.application.ensure_writes_open(uow)
-            current = uow.repository(RUNS).get(run['id'])
-            if current is None or current['state'] != 'queued' or self.running(uow) is not None:
-                return
-            values = {'state': 'running', 'agent_id': agent_id, 'conversation_id': None, 'attempts': current['attempts'] + 1,
-                      'started_at': now, 'seen_at': now,
-                      'window_start': self.window_start(uow, current['kind'], current['window_end'], current['window_start'])}
-            uow.repository(RUNS).update(run['id'], values)
-            run = {**current, **values}
-        flow = {'run': run, 'profile': profile, 'closing': conversation or '', 'outcome': None}
-        self._starting = flow
-        self._spawn(self._open, opener, flow)
-
-    def _open(self, opener, flow) -> None:
-        """On a thread of its own: close the idle conversation and open the fresh one with the run's first message."""
-        run = flow['run']
-        try:
-            session = opener.replace(flow['profile'], flow['closing'], lambda: kickoff(run, self.zone),
-                                     f'experience:{run["id"]}:{run["attempts"]}')
-            flow['outcome'] = ('opened', session)
-        except Exception as error:  # noqa: BLE001 - reported to the pass, which decides whether to try again
-            LOG.info('Starting experience run %s failed', run['id'], exc_info=True)
-            flow['outcome'] = ('failed', str(getattr(error, 'code', None) or type(error).__name__))
-
-    def _started(self, flow) -> None:
-        """Record how a start ended. The flow is let go only once that is written: a write refused now is made on a later pass."""
-        outcome, run = flow['outcome'], flow['run']
-        if outcome is None:
-            return
-        if outcome[0] == 'opened':
-            self._write(run['id'], {'conversation_id': outcome[1], 'seen_at': stamp(self._clock())}, state='running')
-            LOG.info('Experience run %s (%s) started in conversation %s', run['id'], run['kind'], outcome[1])
-        elif run['attempts'] >= START_ATTEMPTS:
-            self._write(run['id'], {'state': 'abandoned', 'finished_at': stamp(self._clock()),
-                                    'result_json': {'reason': 'A fresh conversation could not be started', 'code': outcome[1]}},
-                        state='running')
-            LOG.warning('Experience run %s was abandoned: no fresh conversation could be started (%s)', run['id'], outcome[1])
-        else:
-            self._write(run['id'], {'state': 'queued', 'conversation_id': None}, state='running')
-        if outcome[0] != 'opened':
-            self._retry_at = self._monotonic() + RETRY_SECONDS
-        self._starting = None
-
-    def _write(self, identity, values, *, state) -> bool:
-        """Change one run that is still in ``state``. False when it is not: the agent finished it meanwhile."""
-        with self.database.transaction(operation='experience.run') as uow:
-            self.runtime.application.ensure_writes_open(uow)
-            current = uow.repository(RUNS).get(identity)
-            if current is None or current['state'] != state:
-                return False
-            uow.repository(RUNS).update(identity, values)
-            return True
+        """One look at the queue, by the fresh-conversation driver. Never waits and never raises: it runs on the backend's
+        pass."""
+        self.driver.step()
 
 
-__all__ = ['EXTRACTION', 'REVIEW', 'Runs', 'TITLES', 'kickoff', 'moment', 'schedules', 'stamp', 'zone_name']
+class ExperienceSource(RunSource):
+    """The Learning Applier's runs, as the fresh-conversation driver sees them. The one agent that can have a waiting run is
+    the holder of the role; the states are the table's own, and so are the texts."""
+
+    name = 'experience'
+    label = 'Experience run'
+    operation = 'experience.run'
+
+    def __init__(self, runs: Runs):
+        self.runs = runs
+
+    @staticmethod
+    def _row(found):
+        return dict(found) if found else None
+
+    def agents(self, conn) -> list[str]:
+        found = [row[0] for row in conn.execute(
+            f"SELECT DISTINCT agent_id FROM {RUNS} WHERE state='running' AND agent_id IS NOT NULL ORDER BY agent_id")]
+        if conn.execute(f"SELECT 1 FROM {RUNS} WHERE state='queued' LIMIT 1").fetchone():
+            holder = active_role_holder(conn, LEARNING_APPLIER_ROLE)
+            if holder and holder not in found:
+                found.append(holder)
+        return found
+
+    def running(self, conn, agent_id):
+        return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='running' AND agent_id=? ORDER BY started_at, id LIMIT 1",
+                                      (agent_id,)).fetchone())
+
+    def waiting(self, conn, agent_id):
+        if active_role_holder(conn, LEARNING_APPLIER_ROLE) != agent_id:
+            return None
+        return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='queued' ORDER BY slot, queued_at, id LIMIT 1").fetchone())
+
+    def mark_running(self, uow, run, agent_id, now):
+        current = uow.repository(RUNS).get(run['id'])
+        if current is None or current['state'] != 'queued' or Runs.running(uow) is not None:
+            return None
+        values = {'state': 'running', 'agent_id': agent_id, 'conversation_id': None, 'attempts': current['attempts'] + 1,
+                  'started_at': now, 'seen_at': now,
+                  'window_start': self.runs.window_start(uow, current['kind'], current['window_end'], current['window_start'])}
+        uow.repository(RUNS).update(run['id'], values)
+        return {**current, **values}
+
+    def mark_opened(self, uow, run, conversation_id, now):
+        return self._change(uow, run, {'conversation_id': conversation_id, 'seen_at': now})
+
+    def mark_seen(self, uow, run, now):
+        return self._change(uow, run, {'seen_at': now})
+
+    def mark_waiting(self, uow, run, *, clear_seen=False):
+        return self._change(uow, run, {'state': 'queued', 'conversation_id': None, **({'seen_at': None} if clear_seen else {})})
+
+    def mark_abandoned(self, uow, run, reason, code, now):
+        return self._change(uow, run, {'state': 'abandoned', 'finished_at': now,
+                                       'result_json': {'reason': reason, **({'code': code} if code else {})}})
+
+    def kickoff(self, run):
+        return kickoff(run, self.runs.zone)
+
+    def key(self, run):
+        return f'experience:{run["id"]}:{run["attempts"]}'
+
+    @staticmethod
+    def _change(uow, run, values) -> bool:
+        """Change one run that is still running. False when it is not: the agent finished it meanwhile."""
+        current = uow.repository(RUNS).get(run['id'])
+        if current is None or current['state'] != 'running':
+            return False
+        uow.repository(RUNS).update(run['id'], values)
+        return True
+
+
+__all__ = ['EXTRACTION', 'REVIEW', 'ExperienceSource', 'Runs', 'TITLES', 'kickoff', 'moment', 'schedules', 'stamp', 'zone_name']

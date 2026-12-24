@@ -50,5 +50,27 @@ changed output is a conflict. Missing runtime or changed verifier code persists 
 `verification_blocked` with the run view in its details. Existing runs keep their frozen instructions when the package is
 edited, but require the pinned verifier revision.
 
+## The release-note workflow
+
+`release-note` is a short workflow that shows the step fields and the run block;
+it contacts nothing and publishes nothing. `run` asks for a fresh session and
+adds a line of text to the run's first message; `output` names the schema the
+result must match. The `write` step is finished by a reviewer (`check: {kind:
+review}`), is announced when done (`notify`), is handed the frozen `brief` text
+and the output of `gather` when it becomes ready (`context`), and carries a hook
+text for when it is sent back (`hooks`).
+
+```python
+wf.complete_step(run_id, "gather", actor, "gathered", "listed", {"changes": ["a"]})
+ready = wf.get(run_id)["run"]["ready_steps"][0]
+# ready["context"]: the brief text, then gather's note and output
+wf.submit_step(run_id, "write", actor, "written", "done", {"title": "T", "body": "B"})
+wf.review_step(run_id, "write", reviewer, "reviewed", True)
+wf.set_output(run_id, actor, "result", {"title": "T", "body": "B"}, "Done")
+```
+
+The engine records all of this and runs none of it: the host reads `run.session`,
+looks up the `check`, tells whom `notify` names and performs the hook.
+
 For the complete API and trust boundary, see [workflows](../../../docs/WORKFLOWS.md)
 and [tools](../../../docs/TOOLS.md).

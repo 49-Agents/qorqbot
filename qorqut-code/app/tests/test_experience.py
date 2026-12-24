@@ -19,6 +19,7 @@ from qorqut.signoffs.ports import HostFocus, SignoffDomains
 from private_thread_runtime import build_runtime
 
 SUNDAY = datetime(2026, 11, 22, 3, 0, 30, tzinfo=timezone.utc)      # half a minute past the daily 03:00
+EVENT = '0123456789abcdef0123456789abcdef'                         # a Trace event id: 32 hex characters
 
 
 class Opener:
@@ -122,8 +123,8 @@ class ExperienceCase(unittest.TestCase):
             return uow.repository('experience_runs').get(run_id)
 
     def observation(self, text='Ordubashy said the invoice was sent; it was not.', **more):
-        return {'text': text, 'kind': 'agent_failure', 'subject': 'Ordubashy', 'evidence': [{'ref': 'chat:abc123', 'quote': 'sent'}],
-                **more}
+        return {'text': text, 'kind': 'agent_failure', 'class': 'agent_failure', 'events': [EVENT], 'subject': 'Ordubashy',
+                'evidence': [{'ref': 'chat:abc123', 'quote': 'sent'}], **more}
 
     def file(self, run, *observations):
         return self.ok('experience_observations_submit', {'run_id': run, 'observations': list(observations)})
@@ -147,8 +148,7 @@ class ExperienceCase(unittest.TestCase):
         filed = self.file(extraction, self.observation(new_cluster={'label': 'Ordubashy reports work done that is not done'}),
                           self.observation('Ordubashy told the owner the form was filed; the form was still a draft.',
                                            new_cluster={'label': 'ordubashy reports work done that is not done'}))
-        end = self.ok('experience_conversations', {'run_id': extraction})['end_token']
-        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.', 'conversations_end': end})
+        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.'})
         self.now += timedelta(hours=3)
         review = self.start('review')
         cluster = filed['observations'][0]['cluster']['id']
@@ -156,7 +156,7 @@ class ExperienceCase(unittest.TestCase):
             'run_id': review, 'title': 'Check the record before reporting work as done',
             'problem': 'Ordubashy reports work as done from memory, and twice it was not done.',
             'change': 'In the Ordubashy brief, require reading the Task or the sent item before telling the owner it is done.',
-            'cluster_ids': [cluster], 'observation_ids': [filed['observations'][1]['id']], **more})['proposal']
+            'target_kind': 'core', 'cluster_ids': [cluster], 'observation_ids': [filed['observations'][1]['id']], **more})['proposal']
         return review, cluster, made
 
 
@@ -199,11 +199,8 @@ class ObservationTests(ExperienceCase):
         for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker):
             self.refused('experience_observations_submit', arguments, ctx=ctx, code='forbidden')
         self.refused('experience_clusters_list', ctx=self.runtime.worker, code='forbidden')
-        # An extraction ends only once the report of conversations was read to its last page.
-        self.refused('experience_run_finish', {'run_id': run, 'summary': 'Done.'}, says='read to its end')
-        self.refused('experience_run_finish', {'run_id': run, 'summary': 'Done.', 'conversations_end': 'guess'}, says='read to its end')
-        end = self.ok('experience_conversations', {'run_id': run})['end_token']
-        finished = self.ok('experience_run_finish', {'run_id': run, 'summary': 'Read one quiet day.', 'conversations_end': end})['run']
+        # An extraction ends with a summary alone: no report has to be read to its end first.
+        finished = self.ok('experience_run_finish', {'run_id': run, 'summary': 'Read one quiet day.'})['run']
         self.assertEqual((finished['state'], finished['result']),
                          ('done', {'summary': 'Read one quiet day.', 'observations_filed': 0, 'clusters_created': 0}))
         self.refused('experience_observations_submit', arguments, code='invalid_transition', says='not running')
@@ -257,7 +254,8 @@ class ProposalTests(ExperienceCase):
         review = self.row(first['run_id'])['id']
         second = self.ok('agentic_delta_proposal_submit', {
             'run_id': review, 'title': 'A second one', 'problem': 'The same problem, seen from the tool side.',
-            'change': 'Rename the tool so its name says what it does.', 'observation_ids': [first['observations'][0]['id']]})['proposal']
+            'change': 'Rename the tool so its name says what it does.', 'target_kind': 'core',
+            'observation_ids': [first['observations'][0]['id']]})['proposal']
         self.answer(second['approval_request']['signoff_id'], selected_choices=['reject'])
         self.assertEqual([(item['number'], item['state']) for item in self.ok('agentic_delta_proposals_list', ctx=self.runtime.owner)['proposals']],
                          [(2, 'rejected'), (1, 'approved')])
@@ -266,7 +264,8 @@ class ProposalTests(ExperienceCase):
         # A rejected proposal no longer addresses anything; a new proposal may name it as the one it replaces.
         self.refused('agentic_delta_proposal_submit', {
             'run_id': review, 'title': 'Third', 'problem': 'The problem again.', 'change': 'Another way to solve it.',
-            'observation_ids': [first['observations'][0]['id']], 'replaces_id': 'missing'}, says='names no delta proposal')
+            'target_kind': 'core', 'observation_ids': [first['observations'][0]['id']], 'replaces_id': 'missing'},
+            says='names no delta proposal')
 
     def test_an_answer_in_words_leaves_the_proposal_waiting_until_it_is_revised(self):
         _, cluster, made = self.proposed()
@@ -295,7 +294,8 @@ class ProposalTests(ExperienceCase):
 
     def test_a_proposal_names_real_observations_and_is_filed_only_in_a_running_review(self):
         review, cluster, made = self.proposed()
-        base = {'run_id': review, 'title': 'Another', 'problem': 'A problem that was observed.', 'change': 'A change to make to it.'}
+        base = {'run_id': review, 'title': 'Another', 'problem': 'A problem that was observed.', 'change': 'A change to make to it.',
+                'target_kind': 'core'}
         self.refused('agentic_delta_proposal_submit', base, says='at least one observation or cluster')
         self.refused('agentic_delta_proposal_submit', {**base, 'cluster_ids': ['missing'], 'observation_ids': ['gone']},
                      says='No observation has the id gone. No cluster has the id missing.')
@@ -305,6 +305,106 @@ class ProposalTests(ExperienceCase):
         self.ok('experience_run_finish', {'run_id': review, 'summary': 'One proposal.'})
         self.refused('agentic_delta_proposal_submit', {**base, 'cluster_ids': [cluster]}, code='invalid_transition')
         self.assertEqual(len(self.ok('agentic_delta_proposals_list')['proposals']), 1)
+
+    def installation(self):
+        """Two plugins (one is an extension's own plugin part), the extensions the owner selected and the ones a folder holds."""
+        with self.runtime.database.transaction() as uow:
+            for name in ('email-management', 'treg'):
+                uow.connection.execute("INSERT INTO artifacts(kind,artifact_id,version,digest,stored_path,created_at) "
+                                       "VALUES('plugin',?,'1.0.0',?,'/p','now')", (name, name))
+        self.runtime.selection = NS(ids=('slack', 'whatsapp'))
+        self.runtime.extension_registry = NS(list=lambda connection: [NS(id='treg', folder='/e/treg'), NS(id='offered', folder=None)])
+
+    def test_a_proposal_has_one_target_that_the_reads_and_the_owner_s_card_show(self):
+        self.installation()
+        review, cluster, core = self.proposed()
+        base = {'run_id': review, 'title': 'Another', 'problem': 'A problem that was observed.', 'change': 'A change to make to it.',
+                'cluster_ids': [cluster]}
+        submit = lambda kind, name: self.ok('agentic_delta_proposal_submit', {**base, 'target_kind': kind, 'target_name': name})['proposal']
+        plugin, whatsapp, treg = (submit('plugin', 'email-management'), submit('extension', 'whatsapp'), submit('extension', 'treg'))
+        shown = lambda found: (found['target_kind'], found['target_name'])
+        self.assertEqual([shown(found) for found in (core, plugin, whatsapp, treg)],
+                         [('core', None), ('plugin', 'email-management'), ('extension', 'whatsapp'), ('extension', 'treg')])
+        # Both reads return the two fields, the list newest first.
+        self.assertEqual([shown(found) for found in self.ok('agentic_delta_proposals_list', ctx=self.runtime.owner)['proposals']],
+                         [('extension', 'treg'), ('extension', 'whatsapp'), ('plugin', 'email-management'), ('core', None)])
+        self.assertEqual(shown(self.proposal(plugin['id'])), ('plugin', 'email-management'))
+        with self.runtime.database.read() as uow:
+            row = uow.repository('agentic_delta_proposals').get(core['id'])
+        self.assertEqual((row['target_kind'], row['target_name']), ('core', None))
+        # The owner's card names the target on its first line, under the title.
+        for found, line in ((core, 'Target: core'), (plugin, 'Target: plugin · email-management'),
+                            (whatsapp, 'Target: extension · whatsapp'), (treg, 'Target: extension · treg')):
+            explanation = self.signoff(found['approval_request']['signoff_id'])['input']['explanation']
+            self.assertEqual(explanation.split('\n')[0], line)
+            self.assertTrue(explanation.split('\n\n')[1].startswith('The Learning Applier proposes this change'))
+
+    def test_a_target_is_refused_unless_its_kind_and_name_fit_what_this_installation_has(self):
+        self.installation()
+        review, cluster, made = self.proposed()
+        base = {'run_id': review, 'title': 'Another', 'problem': 'A problem that was observed.', 'change': 'A change to make to it.',
+                'cluster_ids': [cluster]}
+        # A kind is always required.
+        self.assertEqual(self.refused('agentic_delta_proposal_submit', base)['field_errors'],
+                         {'$': "'target_kind' is a required property"})
+        self.assertIn('target_kind', self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'engine'})['field_errors'])
+        self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'core', 'target_name': 'whatsapp'},
+                     says='The target core is Qorqbot itself and takes no target_name')
+        for kind in ('plugin', 'extension'):
+            self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': kind}, says=f'The target {kind} needs target_name')
+            self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': kind, 'target_name': 'nothing'},
+                         says=f'No {kind} has the id "nothing"')
+        self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'plugin', 'target_name': 'nothing'},
+                     says='The plugins of this installation: email-management.')
+        self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'extension', 'target_name': 'nothing'},
+                     says='The extensions of this installation: slack, treg, whatsapp.')
+        # Each name belongs to one kind: an extension's own plugin part is the extension's, and an extension folder with no code
+        # selected is still installed; an index entry with no folder is not.
+        self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'plugin', 'target_name': 'treg'},
+                     says='"treg" is an extension: use target_kind extension.')
+        self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'extension', 'target_name': 'email-management'},
+                     says='"email-management" is a plugin: use target_kind plugin.')
+        self.refused('agentic_delta_proposal_submit', {**base, 'target_kind': 'extension', 'target_name': 'offered'},
+                     says='No extension has the id "offered"')
+        # Nothing was filed by any of them.
+        self.assertEqual([item['id'] for item in self.ok('agentic_delta_proposals_list')['proposals']], [made['id']])
+
+    def test_a_revision_keeps_names_or_changes_the_target_and_a_proposal_without_one_must_name_it(self):
+        self.installation()
+        _, _, made = self.proposed()
+        revise = lambda **more: self.ok('agentic_delta_proposal_revise', {'proposal_id': made['id'], **more})['proposal']
+        # The target is kept when the revision does not name one.
+        self.assertEqual((revise(title='Check the record first')['target_kind'], self.proposal(made['id'])['target_name']), ('core', None))
+        moved = revise(target_kind='plugin', target_name='email-management', note='This belongs in the plugin.')
+        self.assertEqual((moved['target_kind'], moved['target_name']), ('plugin', 'email-management'))
+        self.assertEqual(self.signoff(moved['approval_request']['signoff_id'])['input']['explanation'].split('\n')[0],
+                         'Target: plugin · email-management')
+        # A name alone changes it within the kind the proposal has; a kind alone names the whole target again.
+        self.assertEqual(revise(target_name='treg', target_kind='extension')['target_name'], 'treg')
+        self.assertEqual(revise(target_name='whatsapp')['target_name'], 'whatsapp')
+        self.refused('agentic_delta_proposal_revise', {'proposal_id': made['id'], 'target_name': 'nothing'}, says='No extension has the id')
+        self.refused('agentic_delta_proposal_revise', {'proposal_id': made['id'], 'target_kind': 'plugin'}, says='needs target_name')
+        self.assertEqual(revise(target_kind='core')['target_name'], None)
+        self.refused('agentic_delta_proposal_revise', {'proposal_id': made['id'], 'target_name': 'whatsapp'}, says='takes no target_name')
+        # Nothing to change is still refused, with the target now part of what may change.
+        self.refused('agentic_delta_proposal_revise', {'proposal_id': made['id'], 'target_kind': 'core'}, says='Nothing changes')
+        # A proposal filed before targets existed has none; its revision names one.
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute('UPDATE agentic_delta_proposals SET target_kind=NULL, target_name=NULL WHERE id=?', (made['id'],))
+        old = self.proposal(made['id'])
+        self.assertEqual((old['target_kind'], old['target_name']), (None, None))
+        self.refused('agentic_delta_proposal_revise', {'proposal_id': made['id'], 'title': 'A fresh title'},
+                     says='names where its change lands')
+        fixed = revise(title='A fresh title', target_kind='extension', target_name='slack')
+        self.assertEqual((fixed['target_kind'], fixed['target_name']), ('extension', 'slack'))
+        # The database refuses a target that is half given, whatever the tools do.
+        for sql in ("UPDATE agentic_delta_proposals SET target_kind='plugin', target_name=NULL",
+                    "UPDATE agentic_delta_proposals SET target_kind='core', target_name='slack'",
+                    "UPDATE agentic_delta_proposals SET target_kind=NULL, target_name='slack'",
+                    "UPDATE agentic_delta_proposals SET target_kind='engine', target_name=NULL"):
+            with self.assertRaises(DomainError) as refusal, self.runtime.database.transaction() as uow:
+                uow.connection.execute(sql)
+            self.assertIn('data constraint', refusal.exception.message)
 
     def test_a_decision_the_observer_missed_is_made_up_for(self):
         _, _, made = self.proposed()
@@ -325,18 +425,24 @@ class PolicyTests(ExperienceCase):
         return resolve_operation_policy(name, defaults or {}, overrides or {}, self.runtime.registry, role_id=role, scope='global').mode
 
     def test_the_tools_of_a_run_are_the_learning_appliers_and_the_reads_also_the_coordinators(self):
-        from qorqut.composition.policy import EXPERIENCE_FILING, EXPERIENCE_READS, EXPERIENCE_RULE_CHECK, EXPERIENCE_WORK
+        from qorqut.composition.policy import (EXPERIENCE_FILING, EXPERIENCE_READS, EXPERIENCE_RULE_CHECK, EXPERIENCE_WORK,
+                                                TRACE_READS)
+        # ``experience_conversations`` and ``experience_message_get`` are retired: their names stay declared, nothing handles them.
+        retired = {'experience_conversations', 'experience_message_get'}
         registered = {entry.name for entry in self.runtime.registry.entries()
-                      if entry.name.startswith(('experience_', 'agentic_delta_proposal'))}
-        self.assertEqual(registered, EXPERIENCE_WORK | EXPERIENCE_READS | EXPERIENCE_FILING | {EXPERIENCE_RULE_CHECK})
-        for name in EXPERIENCE_WORK:
+                      if entry.name.startswith(('experience_', 'agentic_delta_proposal', 'instruction_at'))
+                      and entry.name not in retired}
+        # The four trace_* read tools are in the same set; ``test_trace_tools`` registers and checks them.
+        trace_tools = TRACE_READS - {'instruction_at'}
+        self.assertEqual(registered, (EXPERIENCE_WORK - trace_tools) | EXPERIENCE_READS | EXPERIENCE_FILING | {EXPERIENCE_RULE_CHECK})
+        for name in EXPERIENCE_WORK - trace_tools:
             self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'global-worker', None)],
                              ['allow', 'deny', 'deny', 'deny'], name)
         for name in EXPERIENCE_READS:
             self.assertEqual([self.decision(name, role) for role in ('learning-applier', 'ordubashy', 'global-worker', None)],
                              ['allow', 'allow', 'deny', 'deny'], name)
         # No role file and no override gives a tool to another role; a deny in either is respected.
-        self.assertEqual(self.decision('experience_conversations', 'ordubashy', overrides={'experience_conversations': 'allow'}), 'deny')
+        self.assertEqual(self.decision('experience_tool_problems', 'ordubashy', overrides={'experience_tool_problems': 'allow'}), 'deny')
         self.assertEqual(self.decision('experience_clusters_list', 'global-worker', defaults={'experience_clusters_list': 'allow'}), 'deny')
         self.assertEqual(self.decision('experience_clusters_list', 'ordubashy', overrides={'experience_clusters_list': 'deny'}), 'deny')
         self.assertEqual(self.decision('experience_run_finish', 'learning-applier', defaults={'experience_run_finish': 'deny'}), 'deny')
@@ -365,8 +471,9 @@ class FilingTests(ExperienceCase):
                                  (self.applier, 'Rule number three.', {'evidence': [{'ref': 'chat:abc123', 'quote': 'never'}]})):
             data = self.ok('experience_observation_file', self.point(text, kind='agent_failure', subject='  all   agents ', **extra), ctx=ctx)
             row = self.stored(created_by=ctx.principal_id)[0]
-            self.assertEqual(data, {'filed': {'id': row['id'], 'kind': 'agent_failure', 'subject': 'all agents',
-                                              'filed_at': row['created_at']}, 'note': FILED_NOTE})
+            self.assertEqual(data, {'filed': {'id': row['id'], 'kind': 'agent_failure', 'class': 'agent_failure',
+                                              'subject': 'all agents', 'filed_at': row['created_at']}, 'note': FILED_NOTE})
+            self.assertEqual((row['class_id'], row['events_json']), ('agent_failure', '[]'))
             self.assertEqual((row['run_id'], row['cluster_id'], row['kind'], row['subject'], row['text'], json.loads(row['evidence_json'])),
                              (None, AGENTS_CLUSTER, 'agent_failure', 'all agents', text.strip(), extra.get('evidence', [])))
             self.assertEqual((row['owner_check'], row['check_signoff_id']), (None, None))
@@ -431,13 +538,12 @@ class FilingTests(ExperienceCase):
     def test_a_delta_proposal_names_filed_observations_but_never_the_standing_cluster(self):
         from qorqut.experience.operations import AGENTS_CLUSTER
         extraction = self.start('extraction')
-        end = self.ok('experience_conversations', {'run_id': extraction})['end_token']
-        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.', 'conversations_end': end})
+        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.'})
         observation = self.ok('experience_observation_file', self.point(), ctx=self.runtime.worker)['filed']['id']
         self.now += timedelta(hours=3)
         review = self.start('review')
         base = {'run_id': review, 'title': 'Ask for a Signoff before sending mail', 'change': 'In the mail skill, require a Signoff first.',
-                'problem': 'Agents sent mail the owner had not approved.'}
+                'problem': 'Agents sent mail the owner had not approved.', 'target_kind': 'core'}
         self.refused('agentic_delta_proposal_submit', {**base, 'cluster_ids': [AGENTS_CLUSTER]}, says='not the cluster')
         before = self.ok('experience_clusters_list')['clusters'][0]['unaddressed']
         self.ok('agentic_delta_proposal_submit', {**base, 'observation_ids': [observation]})
@@ -556,14 +662,14 @@ class RuleCheckTests(ExperienceCase):
 
     def test_rejecting_a_rule_a_delta_proposal_already_names_marks_it_instead(self):
         extraction = self.start('extraction')
-        end = self.ok('experience_conversations', {'run_id': extraction})['end_token']
-        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.', 'conversations_end': end})
+        self.ok('experience_run_finish', {'run_id': extraction, 'summary': 'Read one day.'})
         filed = self.file_rule()['filed']['id']
         self.now += timedelta(hours=3)
         review = self.start('review')
         self.ok('agentic_delta_proposal_submit', {'run_id': review, 'title': 'Ask for a Signoff before sending mail',
                                                   'change': 'In the mail skill, require a Signoff first.',
-                                                  'problem': 'Agents sent mail the owner had not approved.', 'observation_ids': [filed]})
+                                                  'problem': 'Agents sent mail the owner had not approved.', 'target_kind': 'core',
+                                                  'observation_ids': [filed]})
         self.decide(self.rule(filed)['check_signoff_id'], 'reject')
         row = self.rule(filed)
         self.assertEqual((row['owner_check'], row['text']), ('rejected', self.RULE))

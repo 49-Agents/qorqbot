@@ -344,7 +344,7 @@ class EnsureOpen(ManagerFixture):
         (state_dir, spec, timeout), = self.launcher.started
         self.assertEqual(state_dir, self.paths.runtime / "managed-agents" / AGENT)
         self.assertEqual((spec["agent_id"], spec["folder"], spec["executable"]), (AGENT, str(self.workspace), str(self.cli)))
-        self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json")])
+        self.assertEqual(spec["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized"])
         self.assertEqual((spec["resume_session_id"], spec["idle_seconds"]), (None, 900))
         self.assertNotIn("send_role", spec, "the host is sent no first message of Qorqbot's own")
         self.assertNotIn("role_pending", opened)
@@ -363,7 +363,8 @@ class EnsureOpen(ManagerFixture):
             self.manager.ensure_open(PROFILE, 30)
             self.assertEqual(self.launcher.started[-1][1]["env"].get("DISABLE_AUTO_COMPACT"), expected)
             # Claude Code gets no argument for it: its arguments are the same either way.
-            self.assertEqual(self.launcher.started[-1][1]["args"], ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json")])
+            self.assertEqual(self.launcher.started[-1][1]["args"],
+                             ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized"])
         self.assertEqual(asked, [AGENT] * 3)
 
     def test_the_resumed_conversation_is_started_on_its_own_id(self):

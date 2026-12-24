@@ -337,6 +337,14 @@ configuration update. It also retains the exact retired binding under
 `<instance>/config/agentic-layer-history/<sha256>.json` (0700 directory, 0600 file) before any effect, so the
 original supplier provenance stays readable after the active binding names the new distribution.
 
+Every applied instruction update keeps its intent, journal and the binding it replaced in the same directory, and the
+whole chain is re-checked on each open under a cumulative size bound. So that the chain can keep growing, the next
+update first proves the whole chain offline and then folds all but the newest two updates into one small
+`ancestry-fold.json` (canonical, self-checking, written before anything is deleted). The folded intents, journals and
+intermediate snapshots are then deleted; the base binding and the tip binding are kept. A folded update is no longer
+re-derived, but every open still checks that its commit is in the Git ancestry and that its recorded feed event is
+unchanged. A cutover's backup and rollback must restore the history directory as a whole, fold file included.
+
 An installation whose agents still run in tmux terminals moves to managed sessions with the explicit offline
 `python -m qorqut.migration.managed_cutover <inspect|apply> --instance-root <path>`, run with the service stopped; see [managed agent sessions](MANAGED-RUNTIME.md#cutover-of-an-older-installation). It refuses on an
 installation set to Terminals (legacy); there, Settings > Model/Provider is the way back to managed sessions.

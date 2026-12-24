@@ -27,6 +27,7 @@ from .schemas import (
     schema_issues,
     validate_instance,
 )
+from .steps import TOOL, ancestors, step_issues, workflow_ref_uses
 from .util import is_id, load_yaml, sha256_hex, split_frontmatter
 
 PACKAGES_DIR = "packages"
@@ -466,11 +467,7 @@ def _build_entry(catalog: Catalog, package: Package, raw: dict[str, Any]) -> Ent
         definition = _build_workflow_definition(raw, text or "", root_path, problem)
         if definition is None:
             return None
-        for step in definition["steps"]:
-            if "instruction_ref" in step:
-                implied.append(step["instruction_ref"])
-            if "verifier" in step:
-                implied.append(step["verifier"])
+        implied.extend(ref for ref, _, _ in workflow_ref_uses(definition))
 
     applicability = raw.get("applicability", {})
     declared_requires = tuple(raw.get("requires", ()))
@@ -605,6 +602,12 @@ def workflow_semantic_issues(definition: dict[str, Any]) -> list[str]:
     cycle = _find_cycle(graph)
     if cycle:
         messages.append("step dependency cycle: " + " -> ".join(cycle))
+    for step in definition["steps"]:
+        messages.extend(step_issues(step["id"], step, ancestors(graph, step["id"])))
+    if "output" in definition:
+        bad = check_embedded_schema(definition["output"]["schema"])
+        if bad:
+            messages.append(f"output schema is not a usable JSON Schema: {bad}")
     seen_args: set[str] = set()
     for argument in definition.get("arguments", []):
         name = argument["name"]
@@ -691,11 +694,13 @@ def _prune_unresolvable(catalog: Catalog, valid: dict[str, Entry], declared: dic
 def _kind_problem(entry: Entry, ref: str, target: Entry) -> str | None:
     if entry.kind != "workflow":
         return None
-    for step in (entry.definition or {}).get("steps", ()):
-        if step.get("verifier") == target.ref and target.kind != "tool":
-            return f"verifier must be a tool entry, found {target.kind}"
-        if step.get("instruction_ref") == target.ref and target.kind not in TEXT_REF_KINDS:
-            return f"instruction_ref must be one of {list(TEXT_REF_KINDS)}, found {target.kind}"
+    for named, expected, what in workflow_ref_uses(entry.definition or {"steps": []}):
+        if named != target.ref:
+            continue
+        if expected == TOOL and target.kind != "tool":
+            return f"{what} must be a tool entry, found {target.kind}"
+        if expected != TOOL and target.kind not in TEXT_REF_KINDS:
+            return f"{what} must be one of {list(TEXT_REF_KINDS)}, found {target.kind}"
     return None
 
 

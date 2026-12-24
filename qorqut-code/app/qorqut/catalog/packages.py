@@ -155,11 +155,23 @@ def _descriptor(registry: Any, name: str) -> Any:
     return descriptor
 
 
+def _known(registry: Any, name: str) -> bool:
+    try:
+        descriptor = registry.metadata(name)
+    except (KeyError, DomainError):
+        return False
+    return descriptor is not None and descriptor.name == name
+
+
 def validate_policy(policy: Mapping[str, str], registry: Any) -> None:
     for name, mode in policy.items():
-        descriptor = _descriptor(registry, name)
         if mode not in {"allow", "signoff", "deny"}:
             _error(f"Invalid policy mode for {name}: {mode}")
+        # Denying a tool that this installation does not have (an extension's tool, e.g. Paper's, where that extension
+        # is not installed) grants nothing and changes nothing, so it is accepted; allowing or staging one is refused.
+        if mode == "deny" and not _known(registry, name):
+            continue
+        descriptor = _descriptor(registry, name)
         if mode == "signoff" and not descriptor.supports_signoff:
             _error(f"Operation {name} does not support deterministic signoff")
 

@@ -22,18 +22,50 @@ Per client:
                    memory is off, because what an agent has to keep is filed in Qorqbot's records
 ``always_arguments`` the same for a client that takes it on its command line (``always_arguments``): Codex's own memory
                    is off, and it reads the whole instruction file
+
+``CLAUDE_ROLE_DEFAULTS`` is the model and effort Claude Code starts each role on when the owner has stored none (``role_launch_choice``).
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tomllib
+
+from qorqut_operations.contracts import DomainError
+from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 
 CLAUDE, CODEX = "claude", "codex"
 # Claude Code's own memory (notes it keeps for itself under its configuration folder) is off in everything Qorqbot starts.
 CLAUDE_MEMORY_OFF = {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 CLAUDE_MEMORY_SETTING = {"autoMemoryEnabled": False}
+# Thinking summaries: the models Qorqbot runs return each thinking block empty unless the client asks the API for a summary. The
+# Trace reads the text from the session file, so a managed Claude Code session is started with ``--thinking-display summarized``.
+# It is an installation setting, on by default: ``QORQUT_SHOW_THINKING_SUMMARIES`` in the service's environment (``true`` or
+# ``false``); off, the client gets no argument and keeps its own default. Summaries are the model's own short account, never
+# the raw chain of thought. Checked on Claude Code 2.1.329 with claude-sonnet-5-5, one run each, started the way the driver starts
+# it (``-p --input-format stream-json --output-format stream-json --verbose``) on a question that needs reasoning: with
+# ``showThinkingSummaries`` alone in ``--settings`` the thinking block in the session file had text length 0 (signature 1224);
+# with ``--thinking-display summarized`` and no such key it had text length 462 (signature 1436). The setting is therefore not used.
+THINKING_SUMMARIES_VARIABLE = "QORQUT_SHOW_THINKING_SUMMARIES"
+THINKING_DISPLAY_ARGUMENTS = ("--thinking-display", "summarized")
+
+
+def show_thinking_summaries(environ=None) -> bool:
+    """Whether the installation has Claude Code keep thinking summaries: on unless the service's environment says ``false``."""
+    value = (os.environ if environ is None else environ).get(THINKING_SUMMARIES_VARIABLE, "true").strip().lower()
+    if value not in {"true", "false"}:
+        raise DomainError("invalid_configuration", f"{THINKING_SUMMARIES_VARIABLE} must be true or false")
+    return value == "true"
+
+
+def thinking_arguments(client, environ=None) -> list:
+    """The command-line arguments that make the client keep thinking summaries: Claude Code's ``--thinking-display summarized``
+    while the installation setting is on. Nothing for Codex, and nothing when the setting is off."""
+    return list(THINKING_DISPLAY_ARGUMENTS) if client == CLAUDE and show_thinking_summaries(environ) else []
+
+
 # Codex's own memory (``memories_1.sqlite`` under its folder), the same way, as command-line configuration.
 CODEX_MEMORY_OFF = ("-c", "features.memories=false")
 # Codex stops reading the instruction file (``AGENTS.md``) at 32 KiB by default and says nothing of the rest; Qorqbot writes that
@@ -56,6 +88,14 @@ CODEX_CONTEXT_WINDOW = 2_000_000
 CODEX_OWN_COMPACTION = ("-c", f"model_context_window={CODEX_CONTEXT_WINDOW}")
 CLIENTS = (CLAUDE, CODEX)
 NAMES = {CLAUDE: "Claude Code", CODEX: "Codex"}
+# Owner-chosen Claude Code startup defaults: (model, effort) by role. A model or effort the owner has stored for an agent always wins
+# over its role's default, each on its own; a role not listed here, and Codex (whose role defaults come from its prepared
+# configuration, ``bootstrap/codex_config.py``), have none.
+CLAUDE_ROLE_DEFAULTS = {
+    ORDUBASHY_ROLE: ("opus", "medium"),
+    LEARNING_APPLIER_ROLE: ("fable", "medium"),
+    GLOBAL_WORKER_ROLE: ("sonnet", "high"),
+}
 # What an agent is sent when it is started and nothing else is waiting for it (Ordubashy's start or restart of an agent, the
 # Start action of a terminal). Every such place sends this line and no other.
 TAKE_UP_WORK = "Take up your work: read your Todo and inbox and continue."
@@ -164,6 +204,19 @@ def codex_model_effort(model, effort, workspace):
     if model and not effort:
         effort = CODEX_DEFAULT_EFFORT
     return (model, effort) if model and effort else (None, None)
+
+
+def role_defaults(client, role_id):
+    """``(model, effort)`` a session of this client starts with for this role when the owner has stored neither; ``(None, None)`` for
+    Codex and for any role without a default."""
+    return CLAUDE_ROLE_DEFAULTS.get(role_id, (None, None)) if client == CLAUDE else (None, None)
+
+
+def role_launch_choice(client, role_id, model, effort):
+    """The ``(model, effort)`` a session is started with: the stored ``model`` and ``effort`` where there is one, and for each
+    that is empty, the default of the agent's role (``role_defaults``)."""
+    default_model, default_effort = role_defaults(client, role_id)
+    return model or default_model, effort or default_effort
 
 
 def launch_arguments(client, model, effort, workspace=None) -> list:

@@ -35,6 +35,7 @@ from qorqut_agentic.errors import AgenticError
 from qorqut_agentic.files import OverlaySource
 from qorqut_agentic.layout import import_dir
 from qorqut_agentic.schemas import WORKFLOW_SCHEMA, schema_issues
+from qorqut_agentic.steps import step_ref_uses
 from qorqut_agentic.catalog import load_catalog, workflow_semantic_issues
 from qorqut_agentic.util import load_yaml, split_frontmatter
 from qorqut_operations.contracts import OPERATION_NAME
@@ -721,11 +722,22 @@ def _workflow_findings(plugin: Path, ext_id: str) -> list[str]:
         if data["id"] != path.stem:
             found.append(f"The workflow file {name} has the id {data['id']!r}, which must equal its file name without "
                          f".yaml, {path.stem!r}.")
-        for step in data["steps"]:
-            for key in ("instruction_ref", "verifier"):
-                if key in step and step[key] not in entries:
-                    found.append(f"The workflow file {name}, step {step['id']!r}, has `{key}` {step[key]!r}, which is "
-                                 f"not '{ext_id}/' followed by a skill folder or workflow file name of this extension.")
+        found.extend(_reference_findings(name, data, entries, ext_id))
+    return found
+
+
+def _reference_findings(name: str, data: dict, entries: set[str], ext_id: str) -> list[str]:
+    """Every entry a workflow names must be one of this extension's own: a step's instruction, verifier, tool check,
+    context ``ref`` and ``tool``, hook ``text_ref`` and ``tool``, and the ``add_ref`` of the run block."""
+    found, where = [], f"The workflow file {name}"
+    ending = f"which is not '{ext_id}/' followed by a skill folder or workflow file name of this extension."
+    run = data.get("run") or {}
+    if "add_ref" in run and run["add_ref"] not in entries:
+        found.append(f"{where}, `run`, has `add_ref` {run['add_ref']!r}, {ending}")
+    for step in data["steps"]:
+        for ref, _kind, key in step_ref_uses(step):
+            if ref not in entries:
+                found.append(f"{where}, step {step['id']!r}, has `{key}` {ref!r}, {ending}")
     return found
 
 

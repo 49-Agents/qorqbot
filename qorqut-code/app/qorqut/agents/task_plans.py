@@ -9,32 +9,34 @@ Who may act is decided by the Task. Its recorded worker marks steps done and add
 installation owner. Only the coordinator or the owner skips a step, which is how a worker's question about a step is
 answered, and only they confirm a step that waits for confirmation.
 
-A step may carry a notify tag and a check; both travel with the step as its metadata in the plan run.
+What is the same for any run the host owns (the check lookup, the engine call outside the database transaction, the
+notices, the step's context and hooks, the answer) is the step runner's, ``qorqut.agents.step_runner``. This module is
+what is specific to a Task: the plan stored on it, its key, the rule on replacing it, the templates, the four
+``tasks_step_*`` operations with their answers, and ``TaskHome``, which tells the runner who the Task's coordinator,
+workers and starter are.
+
+A step may carry the step fields ``notify``, ``check``, ``context`` and ``hooks``; they are handed to the engine as the
+fields of the step in the plan run, and the runner acts on them (see its module). A plan run that was started with
+``notify`` and ``check`` in the steps' metadata keeps working: the runner reads a step's fields and falls back to the
+metadata, and a run that exists is never started again, so its key stays what it was.
 
 * ``notify`` (``start``, ``done`` or ``both``) tells the coordinator when the step becomes the step in hand, when it is
   finished, or both. The first step's start is the hand-over itself, so it is never announced, and neither is a step
   that becomes the step in hand by being added.
-* ``check`` says what finishes the step besides the worker's word. ``review``: the worker's ``tasks_step_done`` only
-  hands the step in, and it is finished when the coordinator or the owner confirms it (``tasks_step_confirm``, or their
-  own ``tasks_step_done``); sent back with feedback, the worker hands it in again. ``signoff``, ``task`` and ``file``
-  are looked up when the step is marked done, for every caller and before the plan run is touched: the owner has
-  responded to the Signoff (it is approved, applied or answered; what the answer was is not read), another Task is
-  done, the file exists in the caller's own agent folder or the Task's project folder and is not empty. The check
-  names its target, or the caller names it as ``evidence``. A check that does not hold refuses the call and records
-  nothing; skipping stays the coordinator's way out.
+* ``check`` says what finishes the step besides the worker's word: ``review`` (the coordinator or the owner confirms),
+  ``signoff``, ``task``, ``file`` or ``tool`` (see the runner).
+* ``context`` hands up to eight sources over with the step when it becomes the step in hand, and ``hooks`` run actions
+  when something happens to it. Both are shown to the worker for the step in hand: ``context`` and ``notes``.
 
 While a plan holds an unfinished step with a check, only the coordinator or the owner replaces or removes it
 (``TaskPlans.guard``, asked by every Task write that would change the stored plan).
 
 What a step action changed is told through the Task's event writer, inside the write transaction that saves the
-receipt: see ``qorqut_operations.tasks.events.STEP_EVENTS``. What to tell is read from the events the engine operation
-itself recorded in the plan run, which the engine answers a repeated operation with too, and each event written carries
-the operation as its marker (``plan_notice``). So an action whose write transaction failed is still told when it is
-repeated, and an action that was told is never told twice. The acting principal is never told.
+receipt: see ``qorqut_operations.tasks.events.STEP_EVENTS``.
 
-The engine takes the instruction store's lock for every change. That lock must never be waited for inside the
-database's write transaction, so the change is made in ``external``: after authorization, outside any transaction,
-before the short write transaction that saves the receipt.
+A plan that names entries of the instruction store (a tool check, a context source, a hook text or tool) is checked when
+it is written: the entries must resolve under the catalog selection the host gives the Task's first recorded worker, or
+the coordinator when it has none (``TaskPlans.check_references``).
 """
 
 from __future__ import annotations
@@ -44,21 +46,21 @@ import json
 import sqlite3
 import threading
 
-from qorqut_agentic.errors import AgenticError, StateConflictError
+from qorqut_agentic.errors import AgenticError
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import IDENTITY, TEXT, PlanBuilder, ref, schema, timestamp
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import DomainError, Principal, plain
 from qorqut_operations.tasks.events import announce_step, settle_submissions, step_announced
 from qorqut_operations.tasks.lookup import LOCATED
 from qorqut_operations.tasks.schema import CLOSED_STATES
 from qorqut_operations.tasks.scope import task_context, task_namespace
-from qorqut_operations.tasks.types import (CHECK_SCHEMA, CHECK_TARGETS, NOTIFY_SCHEMA, PLAN_STEP_LIMIT, PLAN_TEXT_LIMIT,
-                                           TARGET_LIMITS, attributes, normalize_step, step_tags, step_text)
+from qorqut_operations.tasks.types import (CHECK_SCHEMA, CONTEXT_SCHEMA, HOOKS_SCHEMA, NOTIFY_SCHEMA, PLAN_STEP_LIMIT,
+                                           PLAN_TEXT_LIMIT, STEP_FIELDS, TARGET_LIMITS, attributes, normalize_step,
+                                           step_fields, step_tags, step_text)
 
 from qorqut.agents.attention import task_workers
-from qorqut.composition.locations import agent_workspace_of, project_root, relative_to_operations
-from qorqut.file_viewer.files import open_regular
-from qorqut.file_viewer.paths import normalize_path
+from qorqut.agents.step_runner import (AWAITING, FINISHED, OUTCOME_LIMIT, SIGNOFF_DECIDED, Home, Sides, StepRunner,
+                                       field_of, handed_in, run_views, tagged)
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
 PLAN_OPERATIONS = ('tasks_step_done', 'tasks_step_add', 'tasks_step_skip', 'tasks_step_confirm')
@@ -69,16 +71,10 @@ LEAD_OPERATIONS = {
     'tasks_step_confirm': "Confirming a step is the coordinator's decision. He was told when the step was handed in; go on "
                           'with your next Task meanwhile',
 }
+ACTIONS = {'tasks_step_done': 'done', 'tasks_step_add': 'add', 'tasks_step_skip': 'skip', 'tasks_step_confirm': 'confirm'}
 # The plan run is started by the host on the Task's behalf; each step records the agent or person who acted on it.
 HOST_ACTOR = {'actor_id': 'task-plans', 'actor_kind': 'host'}
-FINISHED = ('completed', 'skipped')
-AWAITING, REJECTED = 'awaiting_review', 'rejected'
-# The Signoff states that finish a ``signoff`` step: the owner responded to it. A proposal was approved (``approved``,
-# and ``applied`` once it was carried out) or a request was answered (``answered``); what the answer says is not read.
-# Pending, rejected, failed, conflicted and cancelled do not, and neither does a replaced Signoff.
-SIGNOFF_DECIDED = ('approved', 'applied', 'answered')
-OUTCOME_LIMIT = 256
-TITLE_CLIP, TEXT_CLIP, NOTE_CLIP = 60, 100, 150
+TEXT_CLIP = 100
 
 SCOPE = {'scope': {'enum': ['project', 'global']}}
 STEP = {'type': 'string', 'minLength': 1, 'maxLength': 40,
@@ -96,13 +92,19 @@ DESCRIPTIONS = {
         "Task meanwhile. A step whose check is signoff, task or file is finished only when the owner has responded to "
         "that Signoff (approved or answered it; a rejected or cancelled one never passes), that other Task is done, or "
         "that file exists in your own agent folder or the Task's project folder and is not empty; name it in evidence "
-        "when the step does not. "
+        "when the step does not. A step whose check is tool is finished only when its check tool passes it: when it does "
+        "not, the step stays open and the hint carries the tool's feedback; when the check could not run, the hint says "
+        "why. "
+        "The answer shows the step in hand (next_step, and its entry in plan_steps) with its context, the sources "
+        "handed over with it, and its notes, the texts its hooks handed to you; notes at the top of the answer are what "
+        "this call's hooks handed to you, also for a step that is now finished. "
         "The coordinator is told about a step tagged notify. When the last step is finished, verify the result and "
         "close the Task with tasks_complete."),
     'tasks_step_add': (
         "Add a step to a Task's plan when the work turns out to need one. It goes right after the step named in after, "
         "or at the end of the plan when after is left out. A step cannot be placed before work that has already "
-        "started. notify and check mean what they mean in a plan handed over with tasks_delegate."),
+        "started. notify, check, context and hooks mean what they mean in a plan handed over with tasks_delegate; a "
+        "context from_step may name only a step at or before the one it goes after."),
     'tasks_step_skip': (
         "Close one unfinished step of a Task's plan without doing it, with the reason. This is the coordinator's or the "
         "owner's decision: a worker asks the coordinator and goes on with its next Task meanwhile. The worker is told "
@@ -126,56 +128,33 @@ def plan_key(task):
 
 
 def plan_items(plan):
-    """The Task's plan as the engine takes it: each step's text, with its tags as the step's metadata when it has any."""
-    return [{'instructions': step_text(step), 'meta': step_tags(step)} if step_tags(step) else step_text(step) for step in plan]
+    """The Task's plan as the engine takes it: each step's text, or the text with the step's fields (``notify``, ``check``,
+    ``context``, ``hooks``) when it has any."""
+    return [{'instructions': step_text(step), **step_fields(step)} if step_fields(step) else step_text(step) for step in plan]
 
 
-def tagged(view, tags):
-    """Add a step's notify tag and the kind of its check to its view, when it carries them."""
-    if tags.get('notify'):
-        view['notify'] = tags['notify']
-    if tags.get('check'):
-        view['check'] = tags['check']['kind']
-    return view
-
-
-def rejection(step):
-    """The feedback a step was last sent back with."""
-    return next((attempt.get('feedback') or '' for attempt in reversed(step.get('attempts', ()))
-                 if attempt['status'] == REJECTED), '')
+def refers(step):
+    """Whether a stored plan step names an entry of the instruction store: a tool check, a context ref or tool, a hook
+    text_ref or tool."""
+    fields = step_fields(step)
+    return ((fields.get('check') or {}).get('kind') == 'tool'
+            or any('ref' in item or 'tool' in item for item in fields.get('context', ()))
+            or any('text_ref' in action or 'tool' in action for actions in fields.get('hooks', {}).values() for action in actions))
 
 
 def step_views(plan, run):
     """One entry per step, in order: its id, text and state, the note it was closed with, and which step is current.
 
     A step also shows its ``notify`` tag and the kind of its ``check`` when it has them, ``awaiting_review`` while it
-    waits for confirmation, and ``feedback`` while it stands sent back."""
-    if run is None:
-        steps = [tagged({'id': f's{number}', 'text': step_text(step), 'state': 'pending'}, step_tags(step))
-                 for number, step in enumerate(plan, 1)]
-    else:
-        steps = []
-        for step in run['steps']:
-            view = {'id': step['id'], 'text': step['instructions'], 'state': step['state']}
-            if step.get('completion_note'):
-                view['note'] = step['completion_note']
-            if step.get('added'):
-                view['added'] = True
-            tagged(view, step.get('meta') or {})
-            if step['state'] not in FINISHED and step.get('verification') == AWAITING:
-                view['awaiting_review'] = True
-            elif step['state'] not in FINISHED and step.get('verification') == REJECTED:
-                view['feedback'] = rejection(step)
-            steps.append(view)
-    current = next((step for step in steps if step['state'] not in FINISHED), None)
-    if current is not None:
-        current['current'] = True
+    waits for confirmation, and ``feedback`` while it stands sent back. The step in hand also shows its ``context`` and
+    ``notes`` (see ``qorqut.agents.step_runner.run_views``). Before the plan run exists, the plan as stored."""
+    if run is not None:
+        return run_views(run)
+    steps = [tagged({'id': f's{number}', 'text': step_text(step), 'state': 'pending'}, step_tags(step).get('notify'),
+                    step_tags(step).get('check')) for number, step in enumerate(plan, 1)]
+    if steps:
+        steps[0]['current'] = True
     return steps
-
-
-def handed_in(step):
-    """The note a step of a plan run was last handed in with."""
-    return next((attempt.get('note') or '' for attempt in reversed(step.get('attempts', ())) if attempt['status'] == 'submitted'), '')
 
 
 def standing(plan, run):
@@ -202,99 +181,72 @@ def position(found):
     return f"step {found['number']} of {found['total']}" if found['number'] else f"all {found['total']} steps finished"
 
 
-def clip(text, limit):
-    text = ' '.join(str(text or '').split())
-    return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
-
-
-def sentence(lead, text, *more):
-    """``lead: text.`` followed by ``label: value.`` for every value given, and by each label that stands alone."""
-    parts = [f"{lead}: {clip(text, TEXT_CLIP).rstrip('.')}."]
-    for label, value in more:
-        if value is None:
-            parts.append(label)
-        elif value:
-            parts.append(f"{label}: {clip(value, NOTE_CLIP).rstrip('.')}.")
-    return ' '.join(parts)
-
-
-def notices(title, run, operation_id):
-    """What the engine operation ``operation_id`` did that somebody is told about: ``{to, kinds, summary, step}`` entries,
-    ``to`` the coordinator or the workers.
-
-    Read from the events the operation recorded in the plan run and from ``run``, the run as the operation left it. The
-    engine answers a repeated operation with the same run, so a repeated action finds the same notices; whether each was
-    already told is the announcer's question."""
-    events = {event['type']: event['payload'] for event in run.get('events', ())
-              if (event.get('payload') or {}).get('operation_id') == operation_id}
-    changed = next((events[kind] for kind in ('step_submitted', 'step_reviewed', 'step_completed', 'step_skipped')
-                    if kind in events), None)
-    if changed is None:
-        return []
-    steps = run['steps']
-    index = next(number for number, step in enumerate(steps) if step['id'] == changed['step_id'])
-    new = steps[index]
-    named = lambda step, said: f"Step {step['id']} of \"{clip(title, TITLE_CLIP)}\" {said}"
-    lead, workers = [], []
-    if 'step_submitted' in events:
-        lead.append(('plan_step_submitted', sentence(named(new, 'waits for your confirmation'), new['instructions'],
-                                                     ("Worker's note", handed_in(new)),
-                                                     ('Confirm it or send it back with tasks_step_confirm.', None))))
-    if 'step_reviewed' in events:
-        if events['step_reviewed']['passed']:
-            workers.append(('plan_step_approved', sentence(named(new, 'was confirmed'), new['instructions'],
-                                                           ('Go on with the plan.', None))))
-        else:
-            workers.append(('plan_step_returned', sentence(named(new, 'was sent back'), new['instructions'],
-                                                           ('Feedback', rejection(new)),
-                                                           ('Fix it and mark the step done again.', None))))
-    if events.get('step_skipped', {}).get('withdrawn'):
-        # Only a step that waited for confirmation: its worker was told it would hear of the decision.
-        workers.append(('plan_step_skipped', sentence(named(new, 'was skipped and no longer waits for confirmation'),
-                                                      new['instructions'], ('Reason', new.get('completion_note') or ''),
-                                                      ('Go on with the plan.', None))))
-    if 'step_completed' in events and (new.get('meta') or {}).get('notify') in ('done', 'both'):
-        lead.append(('plan_step_done', sentence(named(new, 'is done'), new['instructions'],
-                                                ('Note', new.get('completion_note') or ''))))
-    # The step in hand changed only when the step this operation finished was the one in hand: every step before it is
-    # finished. Skipping a later step leaves the step in hand where it was, so it is not announced again.
-    if (('step_completed' in events or 'step_skipped' in events)
-            and all(step['state'] in FINISHED for step in steps[:index])):
-        following = next((step for step in steps if step['state'] not in FINISHED), None)
-        if following is not None and (following.get('meta') or {}).get('notify') in ('start', 'both'):
-            said = f"Step {following['id']} is now in hand" if lead else named(following, 'is now in hand')
-            lead.append(('plan_step_started', sentence(said, following['instructions'])))
-    return [{'to': to, 'kinds': [kind for kind, _ in found], 'summary': ' '.join(text for _, text in found), 'step': new['id']}
-            for to, found in (('coordinator', lead), ('workers', workers)) if found]
-
-
-def settled(run, operation_id):
-    """The engine operations that handed in a step which ``operation_id`` then decided or skipped: their announcements
-    no longer apply."""
-    found = []
-    for event in run.get('events', ()):
-        payload = event.get('payload') or {}
-        if payload.get('operation_id') != operation_id:
-            continue
-        if event['type'] == 'step_reviewed' and payload.get('submission_operation_id'):
-            found.append(payload['submission_operation_id'])
-        elif event['type'] == 'step_skipped' and payload.get('withdrawn'):
-            step = next(step for step in run['steps'] if step['id'] == payload['step_id'])
-            found.extend(attempt['operation_id'] for attempt in step.get('attempts', ()) if attempt['status'] == 'withdrawn')
-    return found
-
-
 def checked(plan, run):
     """Whether the plan holds an unfinished step that carries a check: in the plan run when it was started, else as stored."""
     if run is not None:
-        return any(step['state'] not in FINISHED and (step.get('meta') or {}).get('check') for step in run['steps'])
+        return any(step['state'] not in FINISHED and field_of(step, 'check') for step in run['steps'])
     return any(step_tags(step).get('check') for step in plan)
+
+
+class TaskHome(Home):
+    """A Task's plan run, as the step runner needs to know it: the Task's key, its coordinator, workers and starter."""
+
+    actor = HOST_ACTOR
+
+    def __init__(self, plans, task, selection=None):
+        self.plans, self.task, self.selection = plans, task, selection
+        self.title, self.key = task['title'], plan_key(task)
+        self.project_id, self.record_id = task.get('project_id'), task['id']
+        self.origin = f"task:{task.get('project_id') or 'global'}:{task['id']}"
+
+    def open(self, workflows):
+        try:
+            workflows.start_plan(plan_items(attributes(self.task)['plan']), self.actor, self.origin, self.key,
+                                 selection=self.selection)
+        except AgenticError as error:
+            # A run that exists is used as it is, whatever fields its steps carry and wherever it keeps them. One started
+            # by an older host (``notify`` and ``check`` in the steps' metadata) or under another selection is the same
+            # run under the same key, so nothing starts a second one.
+            if error.code != 'operation_conflict':
+                raise
+        # ``start_plan`` answers a started plan with the run as it began, so where it stands now is read apart.
+        return workflows.plan_run(self.key)['run']
+
+    def read(self, workflows):
+        found = workflows.plan_run(self.key)
+        return found['run'] if found else None
+
+    def sides(self, uow):
+        coordinator = configured_ordubashy(uow)
+        workers = tuple(sorted(task_workers(self.task)))
+        creator = self.task.get('created_by')
+        kind = uow.connection.execute('SELECT kind FROM principals WHERE id=?', (creator,)).fetchone() if creator else None
+        coordinators = (coordinator,) if coordinator else ()
+        # The agent that created the Task, when it is not one of its workers; else the coordinator.
+        starters = (creator,) if kind is not None and kind[0] == 'agent' and creator not in workers else coordinators
+        return Sides(coordinators, workers, starters)
+
+    def scoped(self, ctx, arguments, uow):
+        return task_context(ctx, arguments, uow)
+
+    def refusal(self, error, action, arguments, run=None):
+        return self.plans.refusal(error, action, arguments, run if run is not None else self.plans.run(self.task))
+
+    def announced(self, uow, marker):
+        return step_announced(uow, self.project_id, self.task['id'], marker)
+
+    def announce(self, uow, ctx, kinds, summary, recipients, marker):
+        announce_step(uow, self.project_id, self.task, ctx.principal_id, kinds, summary, recipients, marker)
+
+    def settle(self, uow, operations):
+        settle_submissions(uow, self.project_id, self.task['id'], operations, at=timestamp(self.plans.tasks.clock))
 
 
 class TaskPlans:
     def __init__(self, runtime):
         self.runtime, self.app = runtime, runtime.application
         self.tasks = runtime.domains.tasks
+        self.runner = StepRunner(runtime)
         self.outcomes, self.lock = {}, threading.Lock()
 
     def register(self):
@@ -310,7 +262,7 @@ class TaskPlans:
             'tasks_step_add': ({'text': {**STEP_TEXT, 'description': 'The instruction of the new step.'},
                                 'after': {**STEP, 'description': 'The id of the step the new one follows; '
                                                                  'left out, the step goes at the end.'},
-                                'notify': NOTIFY_SCHEMA, 'check': CHECK_SCHEMA},
+                                'notify': NOTIFY_SCHEMA, 'check': CHECK_SCHEMA, 'context': CONTEXT_SCHEMA, 'hooks': HOOKS_SCHEMA},
                                ('task_id', 'text')),
             'tasks_step_skip': ({'step_id': STEP, 'reason': {**STEP_TEXT, 'description': 'Why the step is not needed.'}},
                                 ('task_id', 'step_id', 'reason')),
@@ -331,6 +283,8 @@ class TaskPlans:
         self.tasks.plan_template = self.template
         # Every Task write that would change the stored plan asks this one first.
         self.tasks.plan_guard = self.guard
+        # A write that sets a plan has the entries it names resolved through this one.
+        self.tasks.plan_check = self.check_references
         return self
 
     # -- reading ---------------------------------------------------------------------------------------------------
@@ -428,137 +382,48 @@ class TaskPlans:
 
     @staticmethod
     def said(name, arguments):
-        """Refuse what the input schema cannot: a step sent back without feedback, a check of the wrong shape."""
+        """Refuse what the input schema cannot: a step sent back without feedback, a step field of the wrong shape."""
         if name == 'tasks_step_confirm' and not arguments['approved'] and not (arguments.get('feedback') or '').strip():
             raise DomainError('validation_error', 'Send a step back with feedback: say what is missing so the worker can fix it')
         if name == 'tasks_step_add':
-            normalize_step({'text': arguments['text'], **{field: arguments[field] for field in ('notify', 'check')
-                                                          if arguments.get(field) is not None}})
+            normalize_step(TaskPlans.new_step(arguments))
 
-    # -- checks ----------------------------------------------------------------------------------------------------
+    @staticmethod
+    def new_step(arguments):
+        """The step ``tasks_step_add`` was asked for, as a plan step: its text and the fields it names."""
+        return {'text': arguments['text'], **{item: arguments[item] for item in STEP_FIELDS if arguments.get(item) is not None}}
 
-    def verify(self, ctx, arguments, step, task):
-        """Look up what a ``signoff``, ``task`` or ``file`` step is finished by; returns the check and its target.
+    # -- the plan's references ---------------------------------------------------------------------------------------
 
-        Refuses, in words the caller can act on, when the target is not named or the check does not hold. A refusal says
-        nothing of a target the caller could not read with its ordinary tools."""
-        check = step['meta']['check']
-        kind, field = check['kind'], CHECK_TARGETS[check['kind']]
-        named = check.get(field)
-        target = named or (arguments.get('evidence') or {}).get(field)
-        this = f"Step {step['id']}"
-        if not target:
-            needed = {'signoff': 'the Signoff the owner responds to', 'task': 'the Task that must be done first',
-                      'file': 'the file it produces'}[kind]
-            raise DomainError('validation_error', f"{this} is finished by a check: name {needed} as evidence.{field}")
-        with self.app.database.read() as uow:
-            scoped = task_context(ctx, arguments, uow)
-            if kind == 'file':
-                return {'check': kind, field: self.verify_file(this, target, self.file_scopes(scoped, task, uow))}
-            if kind == 'signoff':
-                self.verify_signoff(scoped, uow, this, target, bool(named))
-            elif target == task['id']:
-                raise DomainError('validation_error', f"{this} is finished once another Task is done; it cannot name its own "
-                                                      'Task. Name the Task that must be done first, or ask the coordinator')
-            else:
-                try:
-                    # Read as ``tasks_get`` would let this caller read it, so the refusal tells nothing more.
-                    self.app.authorize(scoped, self.app.registry.get('tasks_get'), (), uow,
-                                       namespace=task_namespace(scoped, arguments))
-                    other = self.tasks.require(scoped, uow, target)
-                except DomainError as error:
-                    if error.code not in ('not_found', 'forbidden', 'policy_denied'):
-                        raise
-                    raise DomainError('validation_error', f"{this} is finished by the Task {target}, and there is no such Task "
-                                                          'in this scope. Check the id, or ask the coordinator') from None
-                if other['status'] != 'done':
-                    raise DomainError('validation_error', f"{this} is finished once the Task {target} is done; it is "
-                                                          f"{other['status']}. Go on with your next Task meanwhile")
-        return {'check': kind, field: target}
-
-    def verify_signoff(self, scoped, uow, this, target, named):
-        """Hold a ``signoff`` step to its Signoff: one the caller may read as ``signoffs_get`` would let it, that decides
-        something, was not replaced, and that the owner has responded to. What the owner answered is not read."""
-        signoffs = getattr(self.app, 'signoffs', None)
-        if not hasattr(signoffs, '_row'):
-            raise DomainError('operation_unavailable', 'Signoffs cannot be read here, so this step cannot be checked')
-        try:
-            reader = signoffs._context(scoped, uow)
-            self.app.authorize(reader, self.app.registry.get('signoffs_get'), (), uow,
-                               namespace='project:' + reader.project_id if reader.project_id else 'global')
-            row = signoffs._row(reader, target, uow)
-        except DomainError as error:
-            if error.code not in ('not_found', 'forbidden', 'policy_denied'):
-                raise
-            # One answer for a Signoff that does not exist, one in another scope and one the caller may not read.
-            raise DomainError('validation_error', f"{this} is finished by the Signoff {target}, and you can read no such "
-                                                  'Signoff in this scope. Check the id, or ask the coordinator') from None
-        # A step whose plan names the Signoff is released only by the coordinator; one named as evidence can name another.
-        release = ('Only the coordinator releases the step: by skipping it, or with a plan that names another Signoff'
-                   if named else 'Name another Signoff as evidence, or ask the coordinator to skip the step')
-        if row['superseded_by_id']:
-            raise DomainError('validation_error', f"{this} is finished once the owner has responded to the Signoff {target}, "
-                                                  f"and that one was replaced by a newer one. {release}")
-        if row['state'] == 'pending':
-            raise DomainError('validation_error', f"{this} is finished once the owner has responded to the Signoff {target}; "
-                                                  'it is pending. Go on with your next Task meanwhile')
-        if row['state'] not in SIGNOFF_DECIDED:
-            raise DomainError('validation_error', f"{this} is finished once the owner has approved or answered the Signoff "
-                                                  f"{target}; it is {row['state']}, which never passes. {release}")
-
-    def file_scopes(self, ctx, task, uow):
-        """The folders a caller may name a ``file`` check's file in, operations-root-relative; ``None`` for the owner.
-
-        An agent names a file in its own agent folder or, for a Task of a project, in that project's folder. The owner
-        is held to the file viewer's rules alone, which already show the owner the whole operations root."""
-        if ctx.principal_kind != 'agent':
+    def selection(self, task, uow):
+        """The catalog selection the Task's plan is checked and started under: the first recorded worker's, as the host
+        gives it to an agent's own toolkit, or the coordinator's when the Task has no worker. ``None`` when the plan names
+        no entry (nothing is resolved then), and when this host has no way to derive one."""
+        if not any(refers(step) for step in attributes(task)['plan']):
             return None
-        paths = getattr(self.runtime, 'paths', None)
-        if paths is None:
-            raise DomainError('operation_unavailable', 'Files cannot be read here, so this step cannot be checked')
-        scopes = []
-        try:
-            if uow.connection.execute('SELECT 1 FROM agent_profiles WHERE agent_id=?', (ctx.principal_id,)).fetchone() is not None:
-                scopes.append(relative_to_operations(paths, agent_workspace_of(paths, ctx.principal_id)))
-            if task.get('project_id'):
-                project = uow.connection.execute('SELECT * FROM projects WHERE id=?', (task['project_id'],)).fetchone()
-                if project is not None:
-                    scopes.append(relative_to_operations(paths, project_root(paths, project)))
-        except DomainError:
-            raise DomainError('operation_unavailable', 'Files cannot be read here, so this step cannot be checked') from None
-        return scopes
+        view, resolver = getattr(self.runtime, 'agentic_view', None), getattr(self.runtime, 'resolver', None)
+        if view is None or resolver is None:
+            return None
+        workers = sorted(task_workers(task))
+        agent = workers[0] if workers else configured_ordubashy(uow)
+        if not agent:
+            return None
+        profile, _ = resolver.profile(Principal(agent, 'agent'), connection=uow.connection)
+        return view.selection(profile, project_id=task.get('project_id'))
 
-    def verify_file(self, this, target, scopes):
-        """The operations-root-relative path of the existing, non-empty regular file ``target`` names.
-
-        The path is held to the owner's file viewer rules: beneath the operations root, no ``..``, no symbolic link.
-        For an agent it must also lie in one of ``scopes``, which is decided from the path alone, before the file
-        system is looked at: a path elsewhere is refused the same way whether or not a file is there."""
-        paths = getattr(self.runtime, 'paths', None)
-        if paths is None:
-            raise DomainError('operation_unavailable', 'Files cannot be read here, so this step cannot be checked')
-        root = paths.operations
-        shown = clip(target, TEXT_CLIP)
+    def check_references(self, ctx, task, uow):
+        """Refuse a plan whose references cannot be resolved, with the engine's message. ``task`` is the Task as the write
+        leaves it. A plan that names no entry is not looked at: its shape was already checked."""
+        plan = attributes(task)['plan']
+        if not any(refers(step) for step in plan):
+            return
+        selection = self.selection(task, uow)
         try:
-            relative = normalize_path(target, tuple(dict.fromkeys((str(root), str(root.resolve())))))
-        except DomainError as error:
-            raise DomainError('validation_error', f"{this} is finished by the file {shown}: {error.message}. "
-                                                  'Name it by its path under the operations root') from None
-        if scopes is not None and not any(relative.startswith(scope + '/') for scope in scopes):
-            raise DomainError('validation_error', f"{this} is finished by a file in your own agent folder or the Task's "
-                                                  f"project folder; {shown} is not in either. Put the file there, or "
-                                                  'ask the coordinator')
-        try:
-            opened = open_regular(root, relative)
-        except DomainError as error:
-            raise DomainError('validation_error', f"{this} is finished by the file {shown}: {error.message}") from None
-        except OSError:
-            raise DomainError('validation_error', f"{this} is finished by the file {shown}, which cannot be read") from None
-        size = opened.size
-        opened.close()
-        if not size:
-            raise DomainError('validation_error', f"{this} is finished by the file {relative}, which is empty")
-        return relative
+            self.workflows().check_plan(plan_items(plan), selection)
+        except AgenticError as error:
+            if error.code == 'lock_timeout':
+                raise DomainError('operation_unavailable', 'The instruction store is busy; call the tool again') from None
+            raise DomainError('validation_error', f'The plan cannot be handed over: {error.message}') from None
 
     # -- the three stages ------------------------------------------------------------------------------------------
 
@@ -582,109 +447,51 @@ class TaskPlans:
             scoped = task_context(ctx, arguments, uow)
             task = self.tasks.require(scoped, uow, arguments['task_id'])
             lead = self.check(name, scoped, task, uow)
+            try:
+                selection = self.selection(task, uow)
+            except DomainError:
+                # The selection only matters to a run that is not started yet; one that is running goes on without it.
+                if self.run(task) is None:
+                    raise
+                selection = None
         self.said(name, arguments)
-        workflows, key = self.workflows(), plan_key(task)
-        actor = {'actor_id': ctx.principal_id, 'actor_kind': 'agent' if ctx.principal_kind == 'agent' else 'owner'}
-        try:
-            origin = f"task:{task.get('project_id') or 'global'}:{task['id']}"
-            run_id = workflows.start_plan(plan_items(attributes(task)['plan']), HOST_ACTOR, origin, key)['run']['run_id']
-            # ``start_plan`` answers a started plan with the run as it began, so where it stands now is read apart.
-            before = workflows.plan_run(key)['run']
-        except AgenticError as error:
-            raise self.refusal(error, name, arguments, self.run(task)) from None
-        step = next((item for item in before['steps'] if item['id'] == arguments.get('step_id')), None)
-        kind = ((step or {}).get('meta') or {}).get('check', {}).get('kind')
-        rejected = sum(attempt['status'] == REJECTED for attempt in (step or {}).get('attempts', ()))
-        waiting = step is not None and step['verification'] == AWAITING
-        finished = step is not None and step['state'] in FINISHED
-        output = None
-        if name == 'tasks_step_done' and kind == 'review':
-            # A worker only ever hands a review step in, also after it was sent back; the coordinator or the owner finishes
-            # it, which for a step that waits is its approval. A step that was finished by its approval is asked of the
-            # engine as that approval again, so repeating the action finds the operation that made it.
-            approving = waiting or (step['state'] == 'completed' and step['verification'] == 'reviewed')
-            action, output = ('approve' if approving else 'complete') if lead else 'submit', {'check': 'review'}
-        elif name == 'tasks_step_done':
-            action = 'complete'
-            if kind is not None and finished:
-                # Nothing is finished anew: the engine answers the action that finished the step, and refuses any other.
-                output = step.get('output')
-            elif kind is not None:
-                # The check is looked up before the plan run is touched, whatever the step's state: a step that cannot be
-                # marked now is refused here, so no later change of the run lets it through unchecked.
-                if not step['ready']:
-                    raise self.refusal(StateConflictError(f"step {step['id']!r} is not ready"), name, arguments, before)
-                output = self.verify(ctx, arguments, step, task)
-        else:
-            action = {'tasks_step_add': 'add', 'tasks_step_skip': 'skip', 'tasks_step_confirm': 'review'}[name]
-        said = {field: arguments.get(field) for field in ('step_id', 'note', 'text', 'after', 'reason')}
-        # What steps could not carry before is named only when given, so an action said in the old words keeps its key.
-        said.update({field: arguments[field] for field in ('evidence', 'notify', 'check', 'approved', 'feedback')
-                     if arguments.get(field) is not None})
-        # A step that was sent back is handed in again, and decided again, in the same words: each round is its own change.
-        rounds = rejected if action in ('submit', 'complete') else len(step['attempts']) if step and action in ('approve', 'review') else 0
-        if rounds:
-            said['round'] = rounds
-        # A repeated request reaches this stage again before its saved receipt is found, so the engine key is made from
-        # what was said, not from the request: saying the same thing twice changes the plan once.
-        operation_id ='step-' + hashlib.sha256(json.dumps([name, key, said], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:48]
-        try:
-            note, step_id = arguments.get('note') or '', arguments.get('step_id')
-            if action == 'complete':
-                run = workflows.complete_step(run_id, step_id, actor, operation_id, note, output)['run']
-            elif action == 'submit':
-                run = workflows.submit_step(run_id, step_id, actor, operation_id, note, output)['run']
-            elif action == 'approve':
-                run = workflows.review_step(run_id, step_id, actor, operation_id, True, note)['run']
-            elif action == 'review':
-                run = workflows.review_step(run_id, step_id, actor, operation_id, arguments['approved'],
-                                            arguments.get('feedback') or '')['run']
-            elif action == 'add':
-                tags = {field: arguments[field] for field in ('notify', 'check') if arguments.get(field) is not None}
-                meta = step_tags(normalize_step({'text': arguments['text'], **tags})) if tags else None
-                run = workflows.add_step(run_id, arguments['text'], actor, operation_id, after=arguments.get('after'),
-                                         meta=meta or None)['run']
-            else:
-                run = workflows.skip_step(run_id, step_id, actor, operation_id, arguments['reason'])['run']
-        except AgenticError as error:
-            raise self.refusal(error, name, arguments, self.run(task)) from None
-        # ``run`` is the run as this operation left it, also when the engine answered a repeated operation.
-        told = notices(task['title'], run, operation_id)
-        if finished:
-            # A hand-in repeated after the step was decided: nothing waits for the coordinator any more.
-            told = [notice for notice in told if notice['kinds'] != ['plan_step_submitted']]
+        fields = step_fields(normalize_step(self.new_step(arguments))) if name == 'tasks_step_add' else None
+        outcome = self.runner.act(TaskHome(self, task, selection), ctx, ACTIONS[name], arguments, lead=lead, name=name,
+                                  fields=fields)
         # Two requests that say the same thing share ``plan.payload_hash``; each is handed its own outcome, by the thread
         # that runs its ``external`` and then its ``apply``.
         with self.lock:
             while len(self.outcomes) >= OUTCOME_LIMIT:
                 self.outcomes.pop(next(iter(self.outcomes)))
-            self.outcomes[threading.get_ident(), plan.payload_hash] = (run, operation_id, told)
+            self.outcomes[threading.get_ident(), plan.payload_hash] = outcome
 
     def apply(self, ctx, plan, uow):
         with self.lock:
-            run, operation_id, told = self.outcomes.pop((threading.get_ident(), plan.payload_hash), (None, None, ()))
-        if run is None:
+            outcome = self.outcomes.pop((threading.get_ident(), plan.payload_hash), None)
+        if outcome is None:
             raise DomainError('operation_unavailable', 'The plan change was not carried out; call the tool again')
         arguments = plain(plan.arguments)
         scoped = task_context(ctx, arguments, uow)
         task = self.tasks.require(scoped, uow, arguments['task_id'])
-        self.announce(ctx, scoped, task, operation_id, told, uow)
-        # A step that was decided or skipped no longer waits: what told the coordinator of it is settled.
-        settle_submissions(uow, scoped.project_id, task['id'], settled(run, operation_id), at=timestamp(self.tasks.clock))
-        steps = step_views((), run)
-        following = next((step for step in steps if step.get('current')), None)
+        home = TaskHome(self, task)
+        answer, following = self.runner.apply(home, ctx, outcome, uow)
+        result = {'task_id': plan.arguments['task_id'], **answer}
         waiting = following is not None and following.get('awaiting_review')
-        result = {'task_id': plan.arguments['task_id'], 'plan_steps': steps,
-                  'next_step': {'id': following['id'], 'text': following['text']} if following and not waiting else None,
-                  'plan_finished': following is None}
-        if following is None:
+        if outcome.blocked:
+            result['hint'] = (f"Step {following['id']} could not be checked, so it is not finished: the check tool could not "
+                              f"give a verdict ({outcome.blocked}). Mark the step done again to have it checked again, or ask "
+                              'the coordinator to skip it.')
+        elif outcome.verdict:
+            result['hint'] = (f"Step {following['id']} is not finished: its check tool did not pass it. Feedback: "
+                              f"{outcome.verdict[1] or 'none given'} Fix what it names and mark the step done again.")
+        elif following is None:
             result['hint'] = 'Every step is finished. Verify the result, then close the Task with tasks_complete.'
         elif waiting:
             # Nothing of this plan can be worked until the step is decided, so no next step is named. That the coordinator
             # was told is said only when the event that told him exists.
-            handed = next((attempt['operation_id'] for item in run['steps'] if item['id'] == following['id']
+            handed = next((attempt['operation_id'] for item in outcome.now['steps'] if item['id'] == following['id']
                            for attempt in reversed(item.get('attempts', ())) if attempt['status'] == 'submitted'), None)
-            heard = handed is not None and step_announced(uow, scoped.project_id, task['id'], f'{handed}:coordinator')
+            heard = handed is not None and step_announced(uow, home.project_id, task['id'], f'{handed}:coordinator')
             result['hint'] = (f"Step {following['id']} waits for the coordinator's confirmation, "
                               + ('and the coordinator was told. ' if heard else
                                  'and no coordinator could be told: tell the coordinator or the owner yourself. ')
@@ -694,22 +501,6 @@ class TaskPlans:
             result['hint'] = (f"Step {following['id']} was sent back: {following['feedback']} "
                               'The worker fixes it and marks the step done again.')
         return result
-
-    def announce(self, ctx, scoped, task, operation_id, told, uow):
-        """Tell the coordinator or the Task's workers what the operation changed, once; the acting principal is never told.
-
-        Each event carries ``plan_notice``, the engine operation and the side told. A notice whose event exists was
-        already told, by this request or by an earlier one that said the same thing, and is not written again; one
-        whose write transaction failed left no event and is written now. The Task is only read: a step action does
-        not change its record or its revision."""
-        for notice in told:
-            marker = f"{operation_id}:{notice['to']}"
-            if step_announced(uow, scoped.project_id, task['id'], marker):
-                continue
-            recipients = [configured_ordubashy(uow)] if notice['to'] == 'coordinator' else sorted(task_workers(task))
-            announce_step(uow, scoped.project_id, task, ctx.principal_id, notice['kinds'], notice['summary'],
-                          [identity for identity in recipients if identity],
-                          {'plan_notice': marker, 'plan_operation': operation_id, 'plan_step': notice['step']})
 
     @staticmethod
     def refusal(error, name, arguments, run):

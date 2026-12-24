@@ -2,6 +2,7 @@
 effort), a selection that is not Claude Code, and the refusal on a managed installation. No tmux, no client, no real process."""
 
 from contextlib import contextmanager, nullcontext
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -87,11 +88,16 @@ class StateTest(Fixture):
         self.assertEqual((self.probed, self.pane_reads), ([], []))
 
 
+def profile_of(role=None):
+    """The profile row of ``ordubashy`` as the registry stores it; ``role`` is ``role.id`` inside ``profile_json``."""
+    return {"agent_id": "ordubashy", "workspace": "/w", "profile_json": json.dumps({"runtime": "claude-code", "role": {"id": role}})}
+
+
 class ResumeTest(Fixture):
-    def command(self):
+    def command(self, profile=None):
         with mock.patch.object(attachment, "effective_executable", return_value="/bin/claude"), \
                 mock.patch.object(attachment.features, "probe", return_value={"resume": True}):
-            return self.service._command(self.selected, 4242)
+            return self.service._command(self.selected, 4242, profile or profile_of())
 
     def test_the_resume_command_is_the_bare_resume_without_options(self):
         self.assertEqual(self.command(), "claude --resume " + CONVERSATION)
@@ -107,6 +113,17 @@ class ResumeTest(Fixture):
     def test_minimal_effort_is_written_as_claude_takes_it(self):
         options.write(self.paths, "ordubashy", effort="minimal")
         self.assertEqual(self.command(), "claude --resume " + CONVERSATION + " --effort low")
+
+    def test_an_agent_with_a_role_default_resumes_on_it_and_a_stored_choice_wins_per_field(self):
+        resume = "claude --resume " + CONVERSATION
+        for role, flags in (("ordubashy", " --model opus --effort medium"), ("learning-applier", " --model fable --effort medium"),
+                            ("global-worker", " --model sonnet --effort high"), ("dev", "")):
+            with self.subTest(role=role):
+                self.assertEqual(self.command(profile_of(role)), resume + flags)
+        options.write(self.paths, "ordubashy", model="sonnet")
+        self.assertEqual(self.command(profile_of("ordubashy")), resume + " --model sonnet --effort medium")
+        options.write(self.paths, "ordubashy", model=None, effort="max")
+        self.assertEqual(self.command(profile_of("ordubashy")), resume + " --model opus --effort max")
 
     def test_a_conversation_id_that_is_not_a_uuid_is_refused(self):
         self.selected = chosen(conversation="--model x")

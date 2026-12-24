@@ -19,7 +19,7 @@ from qorqut import file_identity
 from qorqut.private_files import fsync_directory, read_private_file, require_private_directory
 from qorqut_system import private_files
 from . import (layout_activation, layout_files, layout_git, layout_intent, managed_ancestry, managed_binding,
-               managed_feed, managed_files, managed_git, managed_intent, managed_journal, managed_plan,
+               managed_feed, managed_files, managed_fold, managed_git, managed_intent, managed_journal, managed_plan,
                managed_runtime_evidence, provisioning)
 from .installation import MAX_RECORD, open_installation
 from .layout_inspection import inspect_git, inspect_runtime
@@ -447,9 +447,14 @@ def apply(paths, plan, *, attribution, acknowledge_grants=False):
             with _validated_installed_binding(paths, timeout=10, offline_read_only=True) as current:
                 member = False
                 node = current
+                fold = managed_fold.load(paths)
                 for _ in range(128):
                     metadata = node.get('managed_upgrade')
                     if metadata is None:
+                        break
+                    if fold is not None and metadata['plan_digest'] == fold['nodes'][-1]['plan_digest']:
+                        # The binding of the newest folded update: folded updates have no retained evidence to
+                        # replay, and the snapshot before this one may be deleted, so never read past the tip.
                         break
                     if metadata['plan_digest'] == pd:
                         member = True
@@ -473,6 +478,7 @@ def apply(paths, plan, *, attribution, acknowledge_grants=False):
             raise _conflict('Another managed operation is incomplete')
         recovered = pair is not None
         if pair is None:
+            managed_fold.fold(paths)
             intent = managed_intent.capture(paths, plan, attribution=attribution)
             if intent is None:
                 return _receipt({'schema_version': 2, 'kind': 'agentic_managed_update_v2', 'plan_digest': pd,

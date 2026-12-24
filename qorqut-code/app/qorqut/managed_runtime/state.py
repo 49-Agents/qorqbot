@@ -44,6 +44,7 @@ HOST_FIELDS = ("schema_version", "agent_id", "instance", "host_pid", "host_ident
                "session_id", "transcript_path", "claude_pid", "claude_identity", "last_activity_at", "socket_path",
                "socket_fallback", "exit", "client")
 
+SHORT_FOLDER_PREFIX = "qorqut-managed-"
 HOST_RECORD_LIMIT = 64 * 1024
 TOKEN_LIMIT = 256
 LAUNCH_LIMIT = 4 * 1024 * 1024
@@ -291,16 +292,20 @@ def socket_fits(path) -> bool:
     return channel.path_fits(path)
 
 
-def short_socket_directory(state) -> Path:
+def short_socket_directory(state, unique=None) -> Path:
     """A private directory with a short path for the control socket of an agent whose state directory is too deep for one.
 
     The user's runtime directory is private by construction; the shared temporary directory is the fallback, and there the
-    directory must be ours alone. Anything else is refused, never adopted."""
+    directory must be ours alone. Anything else is refused, never adopted.
+
+    The name comes from the state directory's path text, which is the same for every installation that sees its instance at
+    that path (a live service and a rehearsal copy of it, mounted at the same place, share ``/run/user/<uid>``). ``unique``
+    (a host passes its own instance id) is mixed in, so one host start has a folder no other host start can have."""
     state = Path(state)
     runtime = places.run_folder()
-    digest = hashlib.sha256(os.fsencode(str(state))).hexdigest()[:12]
+    digest = hashlib.sha256(os.fsencode(str(state) + ("\0" + str(unique) if unique else ""))).hexdigest()[:12]
     for base in ([runtime] if runtime else []) + [places.temporary_folder(), Path("/tmp")]:
-        directory = base / ("qorqut-managed-" + digest)
+        directory = base / (SHORT_FOLDER_PREFIX + digest)
         if not socket_fits(directory / SOCKET_FILE):
             continue
         try:
@@ -315,17 +320,38 @@ def short_socket_directory(state) -> Path:
     raise RuntimeError("socket_directory_unsafe")
 
 
-def socket_path_for(state):
-    """``(path, fallback)``: the control socket inside the state directory, or a short private path when that is too long."""
+def socket_path_for(state, unique=None):
+    """``(path, fallback)``: the control socket inside the state directory, or a short private path when that is too long
+    (see ``short_socket_directory`` for ``unique``)."""
     preferred = Path(state) / SOCKET_FILE
     if socket_fits(preferred):
         return preferred, False
-    return short_socket_directory(state) / SOCKET_FILE, True
+    return short_socket_directory(state, unique) / SOCKET_FILE, True
+
+
+def socket_identity(path):
+    """``(device, inode)`` of the socket file at ``path``, or None when there is none: how a host recognises its own file."""
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino) if stat.S_ISSOCK(info.st_mode) else None
 
 
 def peer_credentials(connection):
     """``(pid, uid)`` of the other end of a connected Unix socket; either is ``None`` when the platform cannot say."""
     return channel.peer(connection)
+
+
+def running_elsewhere(record, state) -> bool:
+    """The record names a host that is running right now (its exact process, by boot identity and start time, still runs this
+    module for this state directory) although the caller found the lock free: the lock it looked at is not that host's. That
+    is another installation's host: a copy of this instance mounted at the same path has the same ``host.json`` and a lock
+    file of its own, and shares this machine's processes and ``/run/user``. Such a host is not stale, so none of its files,
+    sockets or processes may be touched from here."""
+    pid, identity = record.get("host_pid"), record.get("host_identity")
+    return (isinstance(pid, int) and not isinstance(pid, bool) and bool(identity)
+            and process_alive(pid, identity) and host_command_matches(pid, state))
 
 
 def clean_stale(state) -> bool:
@@ -340,6 +366,8 @@ def clean_stale(state) -> bool:
     live state), so the reason an agent's session ended stays readable."""
     state = Path(state)
     raw = read_json(state / HOST_FILE) or {}
+    if running_elsewhere(raw, state):
+        return False
     stopped = False
     if not lock_held(state / LOCK_FILE):          # nobody took over in the meantime
         stopped = terminate_process(raw.get("claude_pid"), raw.get("claude_identity"))
@@ -358,6 +386,13 @@ def clean_stale(state) -> bool:
                 path.unlink()
         except OSError:
             pass
+    if record and record.get("socket_fallback") and isinstance(record.get("socket_path"), str):
+        folder = Path(record["socket_path"]).parent
+        if folder.name.startswith(SHORT_FOLDER_PREFIX):
+            try:
+                folder.rmdir()                                # the short folder the dead host had; only when it is empty
+            except OSError:
+                pass
     if record and record["state"] in LIVE_STATES:
         record.update(state="failed", exit={"code": None, "reason": "host_gone", **({"claude_terminated": True} if stopped else {})})
         try:

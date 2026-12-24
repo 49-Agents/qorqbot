@@ -203,6 +203,9 @@ class TerminalProjection(Fixture):
         settings = json.loads(self.build(False).files[".qorqut/claude-launch-settings.json"])
         self.assertIs(settings["autoMemoryEnabled"], False)
         self.assertIn(settings["permissions"]["defaultMode"], ("bypassPermissions", "dontAsk"))
+        # Thinking summaries are a launch argument of the managed session (managed_runtime.clients.thinking_arguments); the settings
+        # key did not make the client keep them in that way of running.
+        self.assertNotIn("showThinkingSummaries", settings)
 
 
 if __name__ == "__main__":

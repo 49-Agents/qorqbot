@@ -433,13 +433,15 @@ class PlanTemplateTests(unittest.TestCase):
         self.assertTrue(found["revision"])
         self.assertEqual(self.workflows.list()["runs"], [])
 
-    def test_a_saved_workflow_takes_no_review(self):
+    def test_a_saved_workflow_takes_review_but_no_added_step(self):
         run = self.workflows.start("house-plans/publish-post", WORKER, operation_id="op-start")["run"]
         step_id = run["ready_steps"][0]["step_id"]
+        # Submit and review work as on a plan run (see test_workflow_step_model); only adding a step is plan-only.
+        run = self.workflows.submit_step(run["run_id"], step_id, WORKER, "op-submit")["run"]
+        self.assertEqual(next(step for step in run["steps"] if step["id"] == step_id)["verification"], "awaiting_review")
+        run = self.workflows.review_step(run["run_id"], step_id, LEAD, "op-review", False, "Once more")["run"]
         with self.assertRaises(StateConflictError):
-            self.workflows.submit_step(run["run_id"], step_id, WORKER, "op-submit")
-        with self.assertRaises(StateConflictError):
-            self.workflows.review_step(run["run_id"], step_id, LEAD, "op-review", True)
+            self.workflows.add_step(run["run_id"], "One more", WORKER, "op-add")
         run = self.workflows.complete_step(run["run_id"], step_id, WORKER, "op-1")["run"]
         done = next(step for step in run["steps"] if step["id"] == step_id)
         self.assertEqual((done["state"], done["verification"]), ("completed", "declared"))

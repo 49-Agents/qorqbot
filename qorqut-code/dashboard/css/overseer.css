@@ -12,6 +12,8 @@
 .overseer details { margin: 10px 0; }
 .overseer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .overseer-notice { color: var(--muted, #777); }
+/* Where a delta proposal's change lands: core, plugin or extension. */
+.overseer-target { display: inline-block; padding: 0 6px; border: 1px solid var(--border, #ddd); border-radius: 999px; font-size: 0.85em; color: var(--muted, #777); }
 
 /* Testing mode OFF: one centered availability state in place of Overseer's
    chat and right-hand workspace. */

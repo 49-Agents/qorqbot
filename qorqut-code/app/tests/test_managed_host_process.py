@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -44,6 +45,16 @@ class SocketPathTest(ManagedTestCase):
         self.assertTrue(layout.socket_fits(path))
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(path, layout.socket_path_for(state)[0])          # stable for the same directory
+
+    @unittest.skipIf(sys.platform == "win32", "a Windows channel's name is a digest of its path, so a state folder's "
+                                             "length never forces another one")
+    def test_each_host_start_gets_a_socket_folder_of_its_own(self):
+        state = self.deep_state()
+        first, _ = layout.socket_path_for(state, "instance-one")
+        second, _ = layout.socket_path_for(state, "instance-two")
+        self.addCleanup(lambda: [p.parent.exists() and p.parent.rmdir() for p in (first, second)])
+        self.assertNotEqual(first.parent, second.parent)           # the same state path text, two starts: two folders
+        self.assertEqual(first, layout.socket_path_for(state, "instance-one")[0])
 
     @unittest.skipIf(sys.platform == "win32", "a Windows channel's name is a digest of its path, so a state folder's "
                                              "length never forces another one")
@@ -895,6 +906,43 @@ class StaleClaudeTest(SubprocessHost):
         self.assertTrue(layout.clean_stale(self.state))               # lock free and the identity matches: now it is stopped
         bystander.wait(5)
         self.assertIsNotNone(bystander.poll())
+
+    def test_a_host_that_runs_elsewhere_is_not_stale_and_nothing_of_it_is_touched(self):
+        """A rehearsal copy of the instance, mounted at the same path, has this host.json and a lock file of its own: the lock
+        looks free, but the host and its client are another installation's live processes."""
+        host = subprocess.Popen([sys.executable, "-c", SLEEPER, layout.HOST_MODULE, "--state", str(self.state)], start_new_session=True)
+        client = subprocess.Popen([sys.executable, "-c", SLEEPER], start_new_session=True)
+        self.addCleanup(stop_and_wait, host)
+        self.addCleanup(stop_and_wait, client)
+        short = Path(tempfile.mkdtemp(prefix="qorqut-managed-", dir="/tmp"))
+        self.addCleanup(__import__("shutil").rmtree, short, True)
+        listener = channel.listen(short / layout.SOCKET_FILE)
+        self.addCleanup(listener.close)
+        layout.write_private(self.state / layout.TOKEN_FILE, b"token")
+        layout.write_json_private(self.state / layout.HOST_FILE, {
+            "schema_version": 1, "agent_id": self.agent, "instance": "i", "host_pid": host.pid,
+            "host_identity": layout.process_identity(host.pid), "protocol": 1, "state": "ready", "claude_pid": client.pid,
+            "claude_identity": layout.process_identity(client.pid), "socket_path": str(short / layout.SOCKET_FILE),
+            "socket_fallback": True})
+        before = (self.state / layout.HOST_FILE).read_bytes()
+        self.assertFalse(layout.clean_stale(self.state))
+        self.assertIsNone(client.poll(), "the other installation's Claude process was stopped")
+        self.assertIsNone(host.poll())
+        self.assertTrue((short / layout.SOCKET_FILE).is_socket(), "the other installation's socket was removed")
+        self.assertTrue((self.state / layout.TOKEN_FILE).exists())
+        self.assertEqual((self.state / layout.HOST_FILE).read_bytes(), before)       # still not marked failed
+
+    def test_a_host_never_removes_a_socket_that_is_not_the_one_it_bound(self):
+        running = InProcessHost(self)
+        client = running.ready()
+        path = Path(layout.read_host(self.state)["socket_path"])
+        self.assertEqual(client.hello()["status"], "ok")
+        path.unlink()                                  # another process takes this path over after this host bound it
+        other = channel.listen(path)
+        self.addCleanup(other.close)
+        running.stop.set()
+        running.join()
+        self.assertTrue(path.is_socket(), "the host removed a socket another process put at its path")
 
     def test_the_host_process_runs_from_a_neutral_directory_and_ignores_files_planted_in_the_state_directory(self):
         marker = self.root / "planted-ran"
