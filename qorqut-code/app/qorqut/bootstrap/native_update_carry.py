@@ -234,6 +234,7 @@ def _adopt(paths, workspace, selection, owner):
     from qorqut.composition.assembly import host_assembly, open_database
     from qorqut.composition.extension_tables import recorded
     from qorqut.migration import package_adoption
+    from qorqut.migration.role_adoption import MAIN_AGENT_UNUSABLE
     from qorqut.service.changes import ChangeFeed
     from qorqut.service.runtime import build_runtime
 
@@ -251,7 +252,18 @@ def _adopt(paths, workspace, selection, owner):
                 wanted = package_adoption.plan(runtime, workspace, paths)
                 if wanted['conflicts']:
                     raise Refused('adoption_conflict', 'Some agents could not be updated.')
-                result = package_adoption.apply(runtime, owner_context(_owner_id(paths)), wanted)
+                # The updater writes this program's stderr to ``.update-staging/carry-apply.log``.
+                for agent in wanted['profiles']:
+                    for note in agent['summary']:
+                        print(f"agent {agent['name']}: {note}", file=sys.stderr)
+                try:
+                    result = package_adoption.adopt(runtime, owner_context(_owner_id(paths)), wanted)
+                except DomainError as exc:
+                    if exc.code != MAIN_AGENT_UNUSABLE:
+                        raise
+                    raise Refused(exc.code, exc.message) from exc   # the owner reads this sentence in the updater
+                for line in result.get('named', ()):
+                    print(line, file=sys.stderr)
             finally:
                 try:
                     runtime.domains.shared_context.close()

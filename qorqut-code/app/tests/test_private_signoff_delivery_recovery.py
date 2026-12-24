@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.inbox.private_conversations import SIGNOFF_MESSAGE
 from qorqut.inbox.service import InboxService
 from qorqut_operations.contracts import new_id

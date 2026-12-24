@@ -6,7 +6,6 @@ Automatic is the default and follows the client Ordubashy uses; the owner may ch
 starts a CLI: the runner returned for an attempt is inspected, not run. The route runs through the real ``HTTPAPI`` dispatch
 with a stub runtime; without the service extras it is skipped.
 """
-import isolated_cli_environment  # noqa: F401  before any Qorqbot import
 
 from contextlib import contextmanager
 import json

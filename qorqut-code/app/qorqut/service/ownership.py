@@ -42,6 +42,11 @@ class InstanceOwnership:
         return self._lock is not None
 
     @property
+    def identity(self):
+        """The held lock file as ``(device, inode)``, or ``None`` while nothing is held."""
+        return self._identity
+
+    @property
     def path(self):
         return self._paths.runtime / LOCK_NAME
 

@@ -4,7 +4,6 @@ Creation makes the folder for a new project (``test_project_folder_layout``); th
 store already held. A second run changes nothing, a project whose folder is missing is skipped rather than repaired,
 and neither a ``work`` entry that is a file or a symbolic link nor a project folder that is a link is ever adopted. A
 project whose folder cannot be made is skipped with a warning, the others get theirs and the service starts."""
-import isolated_cli_environment
 
 import os
 import shutil

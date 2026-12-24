@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.database import mark_begun
 from qorqut_system import locks, private_files
 
 from qorqut import terminal_support
@@ -281,6 +282,7 @@ class RuntimeSwitch:
             try:
                 plan = self._check(to, force)
                 plan["trust"] = bool(trust and to == TERMINAL)
+                mark_begun()               # the journal and its failed end stay visible, also when the worker is refused below
                 mode.begin(self.paths, to, force=force)
             except BaseException:
                 self._close_flock(flock)

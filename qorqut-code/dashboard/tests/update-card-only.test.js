@@ -17,8 +17,8 @@ test('both update callers mark their note as an update card',()=>{
   assert.match(source('account-gate.js'),/notify\(\{update: true, text: notice\.text, sub: 'New version'/);
   assert.match(source('app-update.js'),/notify\(\{update: true, text, sub: 'Update'/);
 });
-test('the other corner surfaces stay hidden: the setup notices and the Signoff notice host',()=>{
+test('the other corner surfaces stay hidden, but for a card about backups: the setup notices and the Signoff notice host',()=>{
   const css=fs.readFileSync(path.join(__dirname,'../app.css'),'utf8');
-  assert.match(css,/\.setup-notices, #sg-toast-host \{ display: none !important; \}/);
+  assert.ok(css.includes('.setup-notices:not(:has(> .backup-notice)), .setup-notices > :not(.backup-notice), #sg-toast-host { display: none !important; }'));
   assert.match(fs.readFileSync(path.join(__dirname,'../css/file-viewer.css'),'utf8'),/\.fv-toast \{ display: none !important; \}/);
 });

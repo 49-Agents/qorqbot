@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
 from qorqut.composition.policy import resolve_operation_policy
@@ -668,12 +669,18 @@ class OwnerInputsTests(unittest.TestCase):
         chat = create(self.runtime, "Did the supplier confirm?")
         reply(self.runtime, chat, "Yes.")
         self.turn(self.lead, "Send the contract.", at(9))
+        # ``data_version`` moves when any other connection commits a change to any table. The watcher is therefore a connection
+        # of its own, open for the whole test: a read takes its connection from the store's pool.
+        watcher = self.runtime.database.dedicated_connection()
+        self.addCleanup(watcher.close)
+        version = lambda: watcher.execute("PRAGMA data_version").fetchone()[0]      # noqa: E731
         with self.runtime.database.read() as uow:
-            before = uow.connection.execute("SELECT total_changes()").fetchone()[0]
             reads = uow.connection.execute("SELECT count(*) FROM owner_conversation_reads").fetchone()[0]
+        before = version()
         self.read(ctx=self.runtime.owner)
         self.read({"last_n": 5})
         self.read({"query": "contract"})
+        self.assertEqual(version(), before, "a read committed a change to the store")
         with self.runtime.database.read() as uow:
             self.assertEqual(uow.connection.execute("SELECT count(*) FROM owner_conversation_reads").fetchone()[0], reads)
             self.assertEqual(uow.connection.execute("SELECT count(*) FROM native_reads").fetchone()[0], 0)

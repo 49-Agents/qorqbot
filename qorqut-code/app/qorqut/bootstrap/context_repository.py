@@ -4,8 +4,8 @@
 
 Reads and normal service startup never create a missing Context store; this is the one explicit creation. The fresh-instance
 initializer calls ``provision_context_repository``, and the packaged launcher runs this command for an installation that was
-initialized before the store was provisioned. Anything already at ``operations/context-graph`` is left exactly as found and
-reported as not created. The store is created without initial categories, with its canonical personal context node."""
+initialized before the store was provisioned. Anything already at ``operations/context-graph`` is left exactly as found.
+Incomplete or unverifiable setup is reported as a failure. A fresh store has no initial categories and a canonical person node."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from qorqut_system import private_files
 
 @dataclass(frozen=True)
 class ContextRepository:
-    """``created`` is False when the repository path already existed: nothing was read or changed, and ``revision`` is None."""
+    """An existing unmarked path gives ``created=False`` and ``revision=None`` without modifying the store."""
 
     path: Path
     runtime: Path
@@ -32,10 +32,15 @@ class ContextRepository:
 
 def provision_context_repository(paths: InstancePaths) -> ContextRepository:
     """Create the empty Context repository and its runtime unless something already exists at the repository path."""
+    from qorqut_context import Conflict, Context
+    from qorqut_context.engine import initialization_problem
+
     path, runtime = paths.context, paths.context_runtime
     if os.path.lexists(path):
+        problem = initialization_problem(path)
+        if problem:
+            raise Conflict(problem[1])
         return ContextRepository(path, runtime, False)
-    from qorqut_context.engine import Context
     context = Context.initialize(path, runtime)
     return ContextRepository(path, runtime, True, context.git.head())
 

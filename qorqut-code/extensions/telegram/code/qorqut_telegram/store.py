@@ -415,6 +415,25 @@ def enqueue_cleanup(uow, message_id, reason, *, now, not_before=None):
         "next_attempt_at": not_before, "created_at": now, "updated_at": now})
 
 
+def cleanup_secret(uow, known, state, *, now):
+    """Queue deletion of a settled secret input: its message, and the prompt it answered."""
+    enqueue_cleanup(uow, known["id"], "secret_" + state, now=now)
+    prompt = message(uow, known["reply_to_id"]) if known["reply_to_id"] else None
+    if prompt is not None and prompt["input_mode"] == "secret":
+        enqueue_cleanup(uow, prompt["id"], "secret_" + state, now=now)
+
+
+def cancel_waiting(uow, now):
+    """Cancel every owner input that still waits, so that none of them is delivered or turns an agent on. No notice goes out,
+    and the message stays in the agent's inbox. A row in ``submitting`` is left to the bridge, which never sends it again."""
+    repository = uow.repository("telegram_owner_inputs")
+    for row in uow.connection.execute("SELECT * FROM telegram_owner_inputs WHERE state='queued'").fetchall():
+        repository.update(row["id"], {"state": "cancelled", "error_code": "restored", "deferral_reason": None,
+                                      "next_attempt_at": None}, expected_revision=row["revision"])
+        if row["sensitive"]:
+            cleanup_secret(uow, message(uow, row["message_id"]), "cancelled", now=now)
+
+
 # The error code of a cleanup that stopped because its message's send is uncertain: nothing is known to delete until the
 # owner resolves that send, and only that resolution queues it again.
 CLEANUP_SEND_UNCERTAIN = "send_uncertain"

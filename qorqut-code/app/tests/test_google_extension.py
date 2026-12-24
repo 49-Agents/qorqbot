@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace as NS
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.composition.catalog import builtin_registry
 from qorqut.composition.policy import resolve_operation_policy
 from qorqut.extension_private import PrivateFolder

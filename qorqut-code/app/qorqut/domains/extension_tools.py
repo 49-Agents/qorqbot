@@ -104,14 +104,8 @@ class ExtensionTools:
         return self
 
     def register_worker(self, uow):
-        """Create the program's worker when it is missing, as ``BackgroundAuthority.register_workers`` does for every
-        program, but for this one only; a disabled worker is never made active again."""
-        identity = self.programs.authority.worker_id(PROGRAM, uow)
-        actor = uow.repository("principals").get(identity)
-        if actor is None:
-            uow.repository("principals").insert({"id": identity, "kind": "system", "display_name": PROGRAM + " worker"})
-        elif actor["kind"] != "system":
-            raise DomainError("invalid_principal", "Program principal identity is occupied")
+        """Create the program's worker when it is missing; a disabled worker is never made active again."""
+        self.programs.authority.register_worker(PROGRAM, uow)
 
     # -- who may ask ---------------------------------------------------------------------------------------------------
 

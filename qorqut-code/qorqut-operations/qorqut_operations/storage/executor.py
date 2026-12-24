@@ -4,15 +4,20 @@ The generic prepared file executor: the host supplies the trusted file-target re
 ``FileApplier``) and the explicit lock directories; this module owns the receipts, claims and sequencing."""
 
 from contextlib import contextmanager, nullcontext
+import logging
 from uuid import UUID, uuid5
 
 from qorqut_operations.contracts import ChangeSet, DomainError, InvocationOptions, OperationResult, canonical_hash, plain
 from qorqut_system.locks import open_lock
 from .locks import LockPaths
 from .receipts import ApplyReceipts, IdempotencyReceipts
-from .queue_indexes import RECOVER_PENDING
+from .queue_indexes import RECOVER_AT_START, RECOVER_PENDING
 
+LOGGER = logging.getLogger(__name__)
 APPLICATION_NAMESPACE = UUID("6a4d4a51-8fcb-4e49-82f1-e82d788db632")
+# Refusals that a later try meets again: the record, the rights or the operation are no longer those the change was made for.
+LASTING = frozenset({"revision_conflict", "forbidden", "policy_denied", "approval_required", "inactive_agent", "invalid_principal",
+                     "profile_conflict", "document_conflict", "authority_conflict", "not_found", "invalid_plan"})
 
 
 @contextmanager
@@ -127,6 +132,46 @@ class PreparedFileExecutor:
         with self.database.read() as uow:
             ids = [row[0] for row in uow.connection.execute(
                 RECOVER_PENDING, (limit,))]
+        return self._recover(app, ids)
+
+    def recover_at_start(self, app):
+        """``recover_pending``, and once more every change that was written in part and then failed, whatever its error says.
+
+        Only a start does this: an error that stays is then met once per start and not every few seconds. A change that can
+        never be finished is given up. No change stops the start or keeps the others from their turn."""
+        with self.database.read() as uow:
+            ids = [row[0] for query, values in ((RECOVER_PENDING, (-1,)), (RECOVER_AT_START, ()))     # -1: all
+                   for row in uow.connection.execute(query, values)]
+        results = []
+        for receipt_id in ids:
+            try:
+                result, = self._recover(app, [receipt_id])
+                results.append(result)
+                if result.status == "error":
+                    self._give_up(receipt_id, result.error)
+            except Exception as exc:  # noqa: BLE001 - whatever it is, the change keeps its claims for the next start
+                LOGGER.warning("The unfinished change %s stays for the next start: %r", receipt_id, exc)
+        return results
+
+    def _give_up(self, receipt_id, error):
+        """Release a half-done change that can never be finished, without touching a file: one holds other content than the old and
+        the new one, or the refusal is ``LASTING``. Any other error keeps the claims, and the next start tries again."""
+        with application_claim(self.file_applier.locks, receipt_id):
+            with self.database.read() as uow:
+                row = uow.repository("apply_receipts").get(receipt_id, required=True)
+                held = uow.connection.execute("SELECT 1 FROM resource_claims WHERE apply_id=? LIMIT 1", (receipt_id,)).fetchone()
+            if row["state"] not in ("failed", "conflicted") or held is None:
+                return
+            plan = ChangeSet.from_bytes(row["change_set"], expected_hash=row["payload_hash"])
+            known = all(self.file_applier.effect_state(receipt_id, change)[1] for change in plan.changes if change.kind == "file")
+            if known and error["code"] not in LASTING:
+                return
+            with self.database.transaction() as uow:
+                ApplyReceipts(uow).give_up(receipt_id)
+        LOGGER.warning("The half-done change %s (%s) is given up, and its files stay as they are: %s", receipt_id,
+                       row["operation_name"], error["code"] if known else "a file holds other content")
+
+    def _recover(self, app, ids):
         results = []
         for receipt_id in ids:
             try:

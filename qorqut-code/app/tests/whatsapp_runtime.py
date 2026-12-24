@@ -46,6 +46,7 @@ def put_package(case=None):
 
 put_package()
 
+import no_real_clients  # noqa: E402,F401 - before every product import
 from qorqut_operations.background import BackgroundAuthority, ProgramRegistry  # noqa: E402
 from qorqut_operations.background.service import JobControl  # noqa: E402
 from qorqut_operations.contracts import (DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal,  # noqa: E402

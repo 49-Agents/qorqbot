@@ -73,3 +73,23 @@ test('translating twice changes nothing', () => {
     assert.equal(explainFailure(code, once, 400), once);
   }
 });
+
+// The answers the real server gives to a refused change (`app/tests/test_refused_change.py` compares them with the server).
+const refused = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/refused-change.json'), 'utf8'));
+test('a change refused during a pause names the pause only when nothing was done', () => {
+  for (const {status, error, text} of refused) {
+    const result = {status: 'error', httpStatus: status, coreError: error, error: explainFailure(error.code, error.message, status, error.details)};
+    assert.equal(result.error, text);
+    let caught; try { coreData(result); } catch (failure) { caught = failure; }
+    assert.equal(caught.message, text);
+    assert.equal(uiFailure(caught), `${error.details?.nothing_done ? "Couldn't save this." : "Couldn't confirm this."} ${text}`);
+  }
+});
+
+test('a pause without an approved text, and any other failed change, keep the general text', () => {
+  for (const reason of ['something new'])
+    assert.match(explainFailure('maintenance', 'x', 503, {nothing_done: true, pause: {reason, part: null}}), /^Something went wrong inside Qorqbot/);
+  for (const reason of ['closed', 'replaced'])                      // the server did not say that nothing was done
+    assert.match(explainFailure('maintenance', 'x', 503, {pause: {reason, part: null}}), /^Something went wrong inside Qorqbot/);
+  assert.match(explainFailure('busy', 'x', 503, {nothing_done: true, pause: {reason: null}}), /^Something went wrong inside Qorqbot/);
+});

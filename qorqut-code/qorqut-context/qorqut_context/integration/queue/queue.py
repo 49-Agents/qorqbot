@@ -175,8 +175,12 @@ def action_payload(revision: dict) -> dict:
 
 
 def public_payload(payload: dict) -> dict:
-    """A stored payload as a queue read may show it: everything except the model-only Action metadata."""
-    return {key: value for key, value in payload.items() if key != ACTION_METADATA}
+    """A stored payload as a queue read may show it: everything except the model-only Action metadata, which an early
+    version stored inside ``provenance``."""
+    shown = {key: value for key, value in payload.items() if key != ACTION_METADATA}
+    if isinstance(shown.get("provenance"), dict):
+        shown["provenance"] = {key: value for key, value in shown["provenance"].items() if key != ACTION_METADATA}
+    return shown
 
 
 def admit_action_revision(ctx, revision: dict, uow, *, evidence=None) -> str:

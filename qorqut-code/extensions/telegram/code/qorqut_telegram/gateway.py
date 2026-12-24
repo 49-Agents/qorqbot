@@ -86,6 +86,7 @@ class Gateway:
         self._thread.start()
 
     def stop(self, timeout=5.0):
+        """Close the socket and wait for the server and its requests. ``TimeoutError`` while one of them is still alive."""
         self._stop.set()
         thread, server, path = self._thread, self._server, self.path
         if thread is not None:
@@ -99,7 +100,10 @@ class Gateway:
                 os.unlink(path)
             except OSError:
                 pass
-        self._thread = self._server = self.path = None
+        self._server = self.path = None
+        if any(item.is_alive() for item in (thread, *list(self._workers)) if item is not None):
+            raise TimeoutError("The Telegram gateway did not stop")
+        self._thread = None
 
     # ----- serving -------------------------------------------------------------------------------------
 

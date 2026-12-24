@@ -11,13 +11,19 @@ restored pair has passed the library's final ownership and event-integrity check
 
 from __future__ import annotations
 
+from contextlib import suppress
+from dataclasses import dataclass
+import os
 from pathlib import Path
+import secrets
+import stat
 
 from qorqut_context import recovery as component
 from qorqut_operations.contracts import DomainError, canonical_bytes
 from qorqut_operations.storage.quiescence import RecoveryBarrierProof
-from qorqut_operations.storage.safe_io import atomic_write
+from qorqut_operations.storage.safe_io import atomic_write, parent
 from qorqut_system import private_files
+from qorqut_system.errors import LayerError
 
 from qorqut_context.integration.driver import LOCK_NAME as QUEUE_DRIVER_LOCK
 
@@ -66,6 +72,86 @@ def _translate(error, phase):
                        details={"context_code": error.code, **error.details})
 
 
+@dataclass(frozen=True)
+class MarkerIdentity:
+    """One exact marker file: the file itself, when its metadata last changed, and its bytes.
+
+    Publication renames the folder above the marker, which moves none of these. The access time is left out because
+    reading moves it.
+    """
+
+    entry: tuple
+    changed: int
+    content: bytes
+
+
+class _MarkerChanged(Exception):
+    """The entry at the marker's name is not provably the marker this restore wrote."""
+
+
+_MARKER_ERRORS = (_MarkerChanged, DomainError, LayerError, OSError)
+
+
+def _marker_identity(folder, name):
+    """The marker as its own open file answers for it, never through a link and never waiting for a pipe's writer."""
+    descriptor = private_files.open_read(folder, name, nonblock=True)
+    try:
+        if not stat.S_ISREG(private_files.stat_folder(descriptor).st_mode):
+            raise _MarkerChanged("The restore marker is not a regular file")
+        content = os.read(descriptor, 65536)
+        info = private_files.stat_folder(descriptor)
+        return MarkerIdentity((info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns),
+                              private_files.changed_at(descriptor), content)
+    finally:
+        with suppress(OSError):  # It was only read; the first failure is the one to report.
+            os.close(descriptor)
+
+
+def _marker_incomplete(reason, **details):
+    return DomainError("restore_incomplete", "The Context pair was restored, but its incomplete marker could not be cleared "
+                       f"as the one this restore wrote; {reason}", details=details or None)
+
+
+def _remove_marker(folder, name, original):
+    """Remove the marker that was just identified, without ever removing an entry that took its name since.
+
+    No system call removes a name only while it holds one given file. The entry is first moved to a held name beside it
+    and identified again there, so what arrived after the first check is moved back, never removed. Neither move
+    replaces an entry. This is not atomic: the marker's name is empty for a moment, where a stopped process leaves the
+    held file, and a change to the held file between its check and its removal is not seen.
+    """
+    held = f"{name}.held-{secrets.token_hex(16)}"
+    private_files.rename_entry_exclusive(folder, name, held)
+    try:
+        found = _marker_identity(folder, held)
+        if (found.entry, found.content) != (original.entry, original.content):  # The move itself may set the change time.
+            raise _MarkerChanged("The restore marker was replaced while it was being cleared")
+        with suppress(FileNotFoundError):
+            private_files.stat_entry(folder, name)
+            raise _MarkerChanged("Another entry took the restore marker's name while it was being cleared")
+        private_files.remove_entry(folder, held)
+    except BaseException as error:
+        try:
+            private_files.rename_entry_exclusive(folder, held, name)
+        except FileNotFoundError:
+            pass  # Nothing is held any more.
+        except (LayerError, OSError):
+            kept = f"the entry that had its name was kept beside it as {held}"
+            if isinstance(error, Exception):
+                raise _marker_incomplete(kept, held=held) from error
+            error.add_note(f"The restore marker could not be moved back; {kept}")
+        raise
+    private_files.sync_folder(folder)
+
+
+def _clear_marker(marker, original):
+    """Remove ``marker`` if it is still the unchanged ``original``; refuse any other entry and leave it in place."""
+    with parent(marker) as (folder, name):
+        if original is None or _marker_identity(folder, name) != original:
+            raise _MarkerChanged("The restore marker is not the one this restore wrote")
+        _remove_marker(folder, name, original)
+
+
 class ContextRecovery:
     """Capture, verify and restore the instance's Context pair at the repository and runtime the host names, both beneath
     ``operations_root`` (restored pairs keep their position relative to it)."""
@@ -111,12 +197,23 @@ class ContextRecovery:
                                               "pending": "context"}) + b"\n")
         return marker
 
-    def restore(self, directory, recorded, root, marker=None) -> dict:
+    def marker_identity(self, marker) -> MarkerIdentity:
+        """The marker just written in the private staging root, taken before publication exposes it to other writers."""
+        try:
+            with parent(marker) as (folder, name):
+                return _marker_identity(folder, name)
+        except _MARKER_ERRORS as error:
+            raise DomainError("invalid_restore", "The staged restore marker could not be identified") from error
+
+    def restore(self, directory, recorded, root, marker=None, original=None) -> dict:
         """Restore the verified capture to the Context locations beneath ``root`` and clear ``marker``.
 
         ``root`` is the final restored operations root: the library rebinds the two ownership markers to the
         paths it is given, so the pair is restored where it will live, never in a staging directory. Nothing
         is started, repaired or replayed; a failure leaves the marker and the library's phase journal.
+
+        Only the marker whose staged ``marker_identity`` is ``original`` is cleared. A missing, changed, replaced or
+        unreadable marker is ``restore_incomplete``, and the entry at its name is kept.
         """
         self.verify(directory, recorded)
         repository, runtime = self.locations(root)
@@ -126,7 +223,11 @@ class ContextRecovery:
         except component.RecoveryError as error:
             raise _translate(error, "restore") from error
         if marker is not None:
-            Path(marker).unlink()
-            private_files.sync_folder(Path(marker).parent)
+            try:
+                _clear_marker(marker, original)
+            except _MARKER_ERRORS as error:
+                if isinstance(error, DomainError) and error.code == "restore_incomplete":
+                    raise
+                raise _marker_incomplete("the restored files were left in place") from error
         return {key: report[key] for key in ("status", "published_commit", "manifest_sha256", "pending_event")
                 if key in report} | {"repository": str(repository), "runtime": str(runtime)}

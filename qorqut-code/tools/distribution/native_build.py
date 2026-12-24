@@ -31,6 +31,7 @@ import tarfile
 import tempfile
 import zipfile
 
+import guides
 import payload_signing
 
 
@@ -398,7 +399,9 @@ def main(argv=None):
     launcher.write_text(LAUNCHER)
     launcher.chmod(0o755)
     guide = 'MACOS.md' if platform_tag else 'README.md'
-    shutil.copy2(Path(__file__).resolve().parents[2] / ('docs/distribution/' + guide), runtime / 'README.txt')
+    # Beside the code and not at the top: the updater of released versions refuses a file there that it does not know.
+    (runtime / 'README.txt').write_text(guides.package_guide(guide, 'runtime/BACKUP-AND-RESTORE.txt'), encoding='utf-8')
+    (runtime / 'BACKUP-AND-RESTORE.txt').write_text(guides.backup_guide(), encoding='utf-8')
     (output / 'qorqbot/README.txt').symlink_to('runtime/README.txt')
     for name in ('LICENSE', 'LICENSE-SCOPE.md', 'LICENSES/Apache-2.0.txt', 'RELEASE-LICENSES.json'):
         target = output / 'qorqbot' / name

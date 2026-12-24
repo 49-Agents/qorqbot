@@ -124,4 +124,5 @@ class CatalogOperations:
         return {"artifact": {"id": values["artifact_id"], "version": values["version"], "digest": values["digest"]}, "published": True}
 
     def validate_targets(self, ctx, plan, uow):
-        record = next((change for change in plan.changes if change.kind == "record"), None)
+        """Checks nothing here: ``apply`` refuses a published file whose bytes are not the plan's and a registered
+        version whose digest is not the plan's, inside the transaction that records the artifact."""

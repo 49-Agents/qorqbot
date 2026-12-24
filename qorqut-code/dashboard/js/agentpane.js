@@ -821,6 +821,7 @@ function agpadTick() {
   const p = _agpad;
   if (!agpadActive(p)) return;
   if (p.view === "timeline") agentTimelineTick(p);
+  if (p.view === "expert_agents") expertAgentsTick(p);
   agpadWorkspaceTick(p);
   if (agpadWorkspaceView(p.view)) return;
   if (p.view === 'globalTasks') return;

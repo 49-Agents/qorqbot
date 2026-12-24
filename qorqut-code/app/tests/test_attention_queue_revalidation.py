@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import InvocationOptions, new_id, plain
 
 import qorqut.attention_queue as attention_queue

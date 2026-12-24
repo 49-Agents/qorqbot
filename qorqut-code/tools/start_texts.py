@@ -47,6 +47,17 @@ def _entry(header):
     return re.sub(r"hash=sha256:[0-9a-f]{64}", "hash=<installation>", header.group(0))
 
 
+def _client_guard():
+    """Recording builds the service: keep it away from real Claude and Codex clients."""
+    if "no_real_clients" in sys.modules:
+        return
+    path = ROOT / "qorqut-code" / "app" / "tests" / "no_real_clients.py"
+    spec = importlib.util.spec_from_file_location("no_real_clients", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+
 def normalized(rendered, root, config):
     """The start text without the values that differ between two installations of the same commit."""
     text = ENTRY.sub(_entry, rendered.replace(str(root), "<run>"))
@@ -67,6 +78,7 @@ def _export(repository, commit, destination, exporter=None):
 
 def record(repository, commit, output, work=None, exporter=None, with_text=False):
     """Resolve every default agent's start text at one commit and write the hashes to ``output``."""
+    _client_guard()
     from qorqut.agentic.installation import initialize_installation, prepare_installation
     from qorqut.bootstrap.initialize import COMPONENT_SOURCES, seed_instance
     from qorqut.extensions import NO_EXTENSIONS

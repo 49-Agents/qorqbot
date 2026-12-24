@@ -13,6 +13,7 @@ from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 from qorqut.managed_runtime import mode
+from qorqut.native_chat.session_work import SessionWork
 
 try:
     from starlette.applications import Starlette
@@ -65,7 +66,7 @@ class RouteTest(unittest.TestCase):
             repository = SimpleNamespace(get=lambda name: {"owner_principal_id": OWNER})
             yield SimpleNamespace(repository=lambda name, **options: repository)
 
-        chat = SimpleNamespace(**{name: (lambda *a, **k: self.chat_calls.append(name)) for name in ("send", "close", "state")})
+        chat = SimpleNamespace(session_work=SessionWork(), **{name: (lambda *a, **k: self.chat_calls.append(name)) for name in ("send", "close", "state")})
         api = HTTPAPI.__new__(HTTPAPI)
         api.runtime = SimpleNamespace(database=SimpleNamespace(read=read), require_authority=lambda: None, native_chat=chat,
                                       runtime_switch=self.switch, paths=SimpleNamespace(runtime="/nonexistent"),

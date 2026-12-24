@@ -265,7 +265,7 @@ const api = async (p, opt = {}) => {
     Object.defineProperty(body, "httpStatus", { value: r.status, enumerable: false });
     if (body.status === "error" && body.error && typeof body.error === "object") {
       Object.defineProperty(body, "coreError", { value: body.error, enumerable: false });
-      body.error = explainFailure(body.error.code, body.error.message, r.status);
+      body.error = explainFailure(body.error.code, body.error.message, r.status, body.error.details);
     }
   }
   return body;
@@ -292,11 +292,25 @@ const FAILURE_INTERNAL = `Something went wrong inside Qorqbot, so this may not h
 const FAILURE_UNKNOWN = `Qorqbot couldn't finish this. Refresh the page and try again. ${FAILURE_RESTART}`;
 // Server messages are written for many readers. Only those free of internal vocabulary reach the owner unchanged.
 const FAILURE_TECHNICAL = /\b[a-z]+_[a-z_]+\b|[a-z]+=|[\/\\][\w.-]+[\/\\]|traceback|exception|endpoint|principal|idempotency|schema|operator|operational|runtime|payload|failed to fetch/i;
-function explainFailure(code, message, httpStatus) {
+// A change refused while Qorqbot is paused. The server says when nothing was done for it (`nothing_done`); without that the
+// result is unknown, and the general text stays.
+const refusedInPause = (code, details) => code === 'maintenance' && details?.nothing_done === true && pauseText(details.pause) !== null;
+function pauseText(pause) {
+  const part = `a part of it${pause?.part ? ` (${pause.part})` : ''}`;
+  if (!pause?.reason) return FAILURE_EXPLANATIONS.maintenance;
+  if (pause.reason === 'waiting') return `Qorqbot is paused because ${part} did not stop for a backup. Try again in a few minutes. If it stays like this, restart Qorqbot.`;
+  if (pause.reason === 'unwritable') return 'Qorqbot has been paused since the last backup. It could not write to its database. The disk may be full. Free some space. Changes open again by themselves.';
+  if (pause.reason === 'not_started') return `Qorqbot is paused because ${part} did not start again after a backup. Restart Qorqbot.`;
+  if (pause.reason === 'replaced') return 'Qorqbot is paused because its database file was replaced. Nothing was changed. Your latest changes may be lost. Copy what you can still read before you restart Qorqbot.';
+  if (pause.reason === 'closed') return 'Qorqbot has been paused since the last backup. Nothing was changed. Restart Qorqbot.';
+  return null;
+}
+function explainFailure(code, message, httpStatus, details) {
   const text = typeof message === "string" ? message.trim() : "";
   if (code === "signoff_required") return text;
   if (code === "network_unavailable" || code === "invalid_response") return FAILURE_EXPLANATIONS[code];
   if (/conflict|stale|revision|precondition|state_changed/i.test(code || "")) return FAILURE_CHANGED;
+  if (refusedInPause(code, details)) return pauseText(details.pause);
   if (httpStatus >= 500) return FAILURE_INTERNAL;
   if (text && text.length <= 240 && !FAILURE_TECHNICAL.test(text)) return text;
   return FAILURE_EXPLANATIONS[code] || FAILURE_UNKNOWN;
@@ -319,7 +333,7 @@ function coreData(result) {
   if (!result || !["ok", "accepted"].includes(result.status) || result.error || !result.data) {
     const source = result && (result.coreError || result.error);
     const code = (source && source.code) || (typeof source === "string" && source ? "" : "invalid_response");
-    const error = new Error(explainFailure(code, typeof source === "string" ? source : source && source.message, result && result.httpStatus));
+    const error = new Error(explainFailure(code, typeof source === "string" ? source : source && source.message, result && result.httpStatus, source && source.details));
     error.code = code || "invalid_response";
     // The server's own sentence, before the vocabulary filter above: a few refusals are written for the owner by name (agent, client).
     error.serverMessage = source && typeof source.message === "string" ? source.message.trim() : "";
@@ -338,9 +352,9 @@ const sourceGone = error => error?.httpStatus === 404 || error?.code === 'not_fo
 function uiFailure(error, {load = false} = {}) {
   const code = String(error?.code || '');
   if (code === 'signoff_required') return error.message;
-  const reason = explainFailure(code, error?.message, error?.httpStatus);
+  const reason = explainFailure(code, error?.message, error?.httpStatus, error?.details);
   if (reason === FAILURE_CHANGED) return reason;
-  const unconfirmed = !code || code === 'invalid_response' || code === 'network_unavailable' || error?.httpStatus >= 500;
+  const unconfirmed = !code || code === 'invalid_response' || code === 'network_unavailable' || (error?.httpStatus >= 500 && !refusedInPause(code, error.details));
   return `${load ? "Couldn't load this." : unconfirmed ? "Couldn't confirm this." : "Couldn't save this."} ${reason}`;
 }
 // One shared owner-session read for every view that needs the caller's identity.

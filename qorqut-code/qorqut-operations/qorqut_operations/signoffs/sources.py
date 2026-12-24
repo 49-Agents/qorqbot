@@ -14,6 +14,7 @@ from .prefix import SIGNOFF_ID, complete_signoff_id
 from .ports import ABSENT
 
 TABLE = 'signoff_source_links'
+BRIEF_SUBMIT = 'brief_submit'
 SOURCE = schema({'type': {'enum': ['task', 'table', 'project', 'reference']},
     'id': {'type': 'string', 'minLength': 1, 'maxLength': 300},
     'project_id': {'anyOf': [UUID, {'type': 'null'}]}}, ('type', 'id'))
@@ -48,17 +49,29 @@ def source_key(source):
     return (source['type'], source['id'], source['project_id'])
 
 
-def task_projection(task, requests, version):
+def hidden_briefs(service, ctx, identities, uow):
+    """The brief IDs among these references that the caller cannot read. Without a service none are readable."""
+    if not identities:
+        return set()
+    rows = uow.connection.execute('SELECT id AS signoff_id,review_project_id FROM signoffs '
+        'WHERE operation_name=? AND id IN (SELECT value FROM json_each(?))',
+        (BRIEF_SUBMIT, json.dumps(list(identities)))).fetchall()
+    visible = service.sources.readable(ctx, rows, uow) if service is not None and rows else {}
+    return {row['signoff_id'] for row in rows if row['signoff_id'] not in visible}
+
+
+def task_projection(task, requests, version, *, blocked=False):
     # Old freely-authored needs_input rows are retained for explicit reconciliation, but cannot claim a missing question.
     work_status = task.get('work_status', task['status'])
     missing = work_status == 'needs_input'
     if missing:
         work_status = 'open'
-    status = 'needs_input' if requests else work_status
+    needed = blocked or bool(requests)
+    status = 'needs_input' if needed else work_status
     return {**task, 'work_status': work_status, 'status': status,
             'closed': status in {'done', 'cancelled'}, 'paused': status == 'waiting',
-            'input_requests': requests, 'input_needed': bool(requests), 'input_version': version,
-            'input_request_missing': missing and not requests}
+            'input_requests': requests, 'input_needed': needed, 'input_version': version,
+            'input_request_missing': missing and not needed}
 
 
 class SignoffSources:
@@ -71,6 +84,7 @@ class SignoffSources:
         # Both name one Signoff: its review scope is found from the id when the caller selects none.
         common = dict(supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
             global_capability='read_global_context', locate_scope=self.service.lookup,
+            replay_validator=self.validate_brief_replay,
             resolve_namespace=lambda c, a: 'global' if a.get('scope') == 'global' else 'project:' + (c.project_id or ''))
         fields = {'scope': {'enum': ['project', 'global']}, 'source': SOURCE,
                   'signoff_id': SIGNOFF_ID}
@@ -160,32 +174,40 @@ class SignoffSources:
         return {'id': row['id'], 'revision': row['revision'], 'signoff_id': row['signoff_id'],
                 'source': {'type': row['source_type'], 'id': row['source_id'], 'project_id': row['source_project_id']}}
 
-    def pending(self, ctx, sources, uow):
-        """Batch indexed dependencies; canonical Signoff policy independently protects each review scope.
+    def validate_brief_replay(self, ctx, args, result, uow):
+        """Saved comments and links can name a brief or repeat its text. Ordinary receipts are unchanged."""
+        if hidden_briefs(self.service, ctx, [args['signoff_id']], uow):
+            raise DomainError('not_found', 'Proposal does not exist in this review scope')
 
-        An unreadable pending request remains an unavailable blocker, without exposing its ID, title or scope.
-        The caller must have already authorized reads of the supplied sources.
-        """
+    def pending(self, ctx, sources, uow):
+        """Pending dependencies of already authorized sources. Omit a hidden brief even as a placeholder."""
+        return self._pending(ctx, sources, uow)[0]
+
+    def _pending(self, ctx, sources, uow):
+        """Track sources blocked by hidden briefs separately from their visible requests."""
         result = {source_key(source): [] for source in sources}
-        if not sources:
-            return result
+        blocked = set()
         candidates = []
         for offset in range(0, len(sources), 150):
             batch = sources[offset:offset + 150]
             wanted = ' OR '.join('(l.source_type=? AND l.source_id=? AND l.source_project_id IS ?)' for _ in batch)
-            candidates.extend(uow.connection.execute('SELECT l.*,s.review_project_id,s.created_at AS requested_at FROM signoff_source_links l '
+            candidates.extend(uow.connection.execute('SELECT l.*,s.review_project_id,s.operation_name,s.created_at AS requested_at FROM signoff_source_links l '
                 'JOIN signoffs s ON s.id=l.signoff_id WHERE (' + wanted + ") AND s.state='pending' AND s.superseded_by_id IS NULL ORDER BY s.created_at,l.id",
                 [value for source in batch for value in source_key(source)]).fetchall())
         visible = self.readable(ctx, candidates, uow)
         for row in candidates:
+            key = (row['source_type'], row['source_id'], row['source_project_id'])
+            if row['operation_name'] == BRIEF_SUBMIT and row['signoff_id'] not in visible:
+                blocked.add(key)
+                continue
             entry = {'link_id': row['id'], 'link_revision': row['revision']}
             if row['signoff_id'] in visible:
                 entry.update(type='signoff', id=row['signoff_id'], project_id=row['review_project_id'],
                              title=visible[row['signoff_id']], created_at=row['requested_at'])
             else:
                 entry['unavailable'] = True
-            result[(row['source_type'], row['source_id'], row['source_project_id'])].append(entry)
-        return result
+            result[key].append(entry)
+        return result, blocked
 
     def readable(self, ctx, candidates, uow):
         """``{signoff id: title}`` of the candidate rows' Signoffs the caller may read, each judged in its own review scope."""
@@ -212,25 +234,27 @@ class SignoffSources:
 
         A decision is the owner's submitted response, whatever happened to the change afterwards; ``kind`` and
         ``selected_choices`` say in short what it was. One the caller may not
-        read is reported as unavailable, without its ID, title or scope. The caller must have already authorized reads of
-        the supplied sources."""
+        read is reported as unavailable, except that a private brief is omitted entirely. Never substitute an older
+        decision. The caller must have already authorized reads of the supplied sources."""
         candidates = []
         for offset in range(0, len(sources), 150):
             batch = sources[offset:offset + 150]
             wanted = ' OR '.join('(l.source_type=? AND l.source_id=? AND l.source_project_id IS ?)' for _ in batch)
             candidates.extend(uow.connection.execute(
-                'SELECT l.source_type,l.source_id,l.source_project_id,l.signoff_id,s.review_project_id,s.state,s.decision_json,'
+                'SELECT l.source_type,l.source_id,l.source_project_id,l.signoff_id,s.review_project_id,s.operation_name,s.state,s.decision_json,'
                 "coalesce(json_extract(s.decision_json,'$.at'),s.updated_at) AS decided_at FROM signoff_source_links l "
                 'JOIN signoffs s ON s.id=l.signoff_id WHERE (' + wanted
                 + ") AND s.decision_json IS NOT NULL AND s.state<>'pending'",
                 [value for source in batch for value in source_key(source)]).fetchall())
-        visible, result = self.readable(ctx, candidates, uow), {}
+        visible, result, seen = self.readable(ctx, candidates, uow), {}, set()
         for row in sorted(candidates, key=lambda row: (row['decided_at'], row['signoff_id']), reverse=True):
             key = (row['source_type'], row['source_id'], row['source_project_id'])
-            if key in result:
+            if key in seen:
                 continue
+            seen.add(key)
             if row['signoff_id'] not in visible:
-                result[key] = {'unavailable': True}
+                if row['operation_name'] != BRIEF_SUBMIT:
+                    result[key] = {'unavailable': True}
                 continue
             decision = json.loads(row['decision_json'])
             result[key] = {'type': 'signoff', 'id': row['signoff_id'], 'project_id': row['review_project_id'],
@@ -243,6 +267,7 @@ class SignoffSources:
         if self.service.ports.sources is ABSENT:
             return tasks
         sources = [{'type': 'task', 'id': task['id'], 'project_id': task['project_id']} for task in tasks]
-        pending = self.pending(ctx, sources, uow)
+        pending, blocked = self._pending(ctx, sources, uow)
         version = uow.connection.execute("SELECT value FROM change_sequences WHERE name='signoffs'").fetchone()[0]
-        return [task_projection(task, pending[source_key(source)], version) for task, source in zip(tasks, sources)]
+        return [task_projection(task, pending[key], version, blocked=key in blocked)
+                for task, key in zip(tasks, map(source_key, sources))]

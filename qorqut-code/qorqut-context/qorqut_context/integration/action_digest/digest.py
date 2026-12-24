@@ -63,6 +63,22 @@ def admit_revision(ctx, revision: dict, uow) -> None:
     return None
 
 
+def newer_revision_filed(uow, action_id: str, revision: int) -> bool:
+    """Whether a published digest part names the Action in a later revision than ``revision``.
+
+    A revision belongs to the digest that moved the cursor past it. That digest can have several parts, each its own input,
+    so the part must be published and its text must hold the Action's reference: the public id the digest registered when it
+    named the Action, or the stored id. This only reads, so it never draws a public id."""
+    connection = uow.connection
+    names = {public_ids.registered(connection, action_id, "record"), action_id} - {None}
+    return any(connection.execute(
+        f"SELECT 1 FROM {BACKLOG} b JOIN {DIGESTS} d ON d.through_sequence = "
+        f"(SELECT MIN(through_sequence) FROM {DIGESTS} WHERE through_sequence >= b.sequence) "
+        "JOIN context_inputs i ON i.id = d.input_id WHERE b.action_id = ? AND b.revision > ? AND i.state = 'published' "
+        "AND instr(json_extract(i.payload_json, '$.content'), ?) LIMIT 1",
+        (action_id, revision, f"(ref {name})")).fetchone() for name in names)
+
+
 def driver_submitter(uow) -> str | None:
     """The backend Context driver's principal, the digest's submitter; None until the Context services registered it."""
     from qorqut_context.integration.service import driver_principal_id

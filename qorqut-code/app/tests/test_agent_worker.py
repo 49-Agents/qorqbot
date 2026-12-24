@@ -14,6 +14,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_agentic.behavior.instructions import from_catalog
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -288,7 +289,7 @@ class WorkerInTheServiceTests(RuntimeCase):
         self.assertTrue(handoff.running(root))  # hooks now hand their bootstrap to the service
         names = [step.name for step in runtime.lifetime().steps]
         self.assertIn('agent_worker', names)
-        self.assertEqual(runtime.lifetime().stop_order[:3], ('recovery_admin', 'maintenance_capture', 'agent_worker'))
+        self.assertEqual(runtime.lifetime().stop_order[:4], ('recovery_admin', 'maintenance_capture', 'recovery_settler', 'agent_worker'))
         self.assertNotIn('agent_worker', runtime.recovery_quiescer.required)
         self.assertTrue(runtime.agent_worker.thread.is_alive())
         runtime.stop()

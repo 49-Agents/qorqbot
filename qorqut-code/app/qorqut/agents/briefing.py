@@ -204,10 +204,15 @@ class _Briefing:
                     self.notice(self.instructions.render('briefing-neighborhood-limit'))
         else:
             self.notice(self.instructions.render('briefing-project-selection'))
+        # The Signoff reads take Global by name; a selected project is already the caller's context.
+        scope = {} if self.ctx.project_id else {"scope": "global"}
         signoffs = self.listing("signoffs_list", args={**scope, "proposer_principal_id": self.ctx.agent_id}, limit=25)
         for row in signoffs:
-            # Detail includes failures and applied outcomes that list DTOs omit.
-            row = self.read("signoffs_get", {**scope, "signoff_id": row["id"]}).get("signoff", row)
+            # Detail includes failures and applied outcomes that list DTOs omit. A refused or missing detail leaves the
+            # whole proposal out: its list row would still name it. The read has already noted what was not available.
+            row = self.read("signoffs_get", {**scope, "signoff_id": row["id"]}).get("signoff")
+            if not row:
+                continue
             self.add("Decisions And Outcomes", row.get("title", "Signoff"), select(row,
                 ("id", "title", "state", "status_revision", "updated_at", "feedback", "decision", "error", "affected_scope", "category", "decision_state", "execution_state", "platform", "outcome")),
                 reason="your proposal or owner feedback", read=f"signoffs_get(signoff_id={row['id']})", limit=2500)

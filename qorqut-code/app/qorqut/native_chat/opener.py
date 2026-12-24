@@ -35,7 +35,9 @@ same flight, for Qorqbot's own compaction (``native_chat/compaction.py``, ``docs
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
+import functools
 import logging
 import threading
 import time
@@ -45,6 +47,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut.bootstrap import compaction_opening
 from qorqut.managed_runtime import clients, mode
 from . import briefing
+from .session_work import SessionWork
 
 LOG = logging.getLogger(__name__)
 
@@ -111,19 +114,32 @@ class OpenFailures:
 FAILURES = OpenFailures()
 
 
+def _counted(kind: str):
+    """The whole call is session work: refused while a hold is set, and waited for by the one who set it (``session_work.py``)."""
+    def wrap(method):
+        @functools.wraps(method)
+        def call(self, *args, **kwargs):
+            with self.work.counted(kind):
+                return method(self, *args, **kwargs)
+        return call
+    return wrap
+
+
 class SessionOpener:
     """See the module text. ``managed_of()`` returns the ``ManagedRuntime`` (or None while it is not composed). ``probe``, ``registry`` and
     ``locks`` are the native Chat's own; ``wake`` nudges the backend observer; ``adopt(profile)`` lets Chat adopt the new
     conversation; ``limits()`` returns ``(total, poll, record)`` seconds read late (tests change them);
-    ``failure(error)`` turns a manager error into the refusal callers show (default: unchanged)."""
+    ``failure(error)`` turns a manager error into the refusal callers show (default: unchanged). ``work`` counts every open,
+    close and replacement until it ends (``session_work.py``): stopping Chat refuses new ones and waits for the rest."""
 
     def __init__(self, runtime, *, managed_of, probe, registry, locks, wake, adopt, limits, failure=None, failures=FAILURES,
-                 clock=time.monotonic, sleep=time.sleep, spawn=None):
+                 clock=time.monotonic, sleep=time.sleep, spawn=None, work=None):
         self.runtime, self._managed_of, self.probe, self.registry, self.locks = runtime, managed_of, probe, registry, locks
         self._wake_backend, self._adopt, self._limits = wake, adopt, limits
         self._failure = failure or (lambda error: error)
         self.failures, self._clock, self._sleep = failures, clock, sleep
-        self._spawn = spawn or self._thread
+        self.work = work or SessionWork()
+        self._spawn = spawn or self.work.spawner("managed-wake")
         self._guard = threading.Lock()
         self._flights: dict[str, threading.Lock] = {}
         self._cool: dict[str, tuple[float, str]] = {}
@@ -212,6 +228,16 @@ class SessionOpener:
             store.bump(uow.connection, agent_id)
         return True
 
+    def stop_all(self) -> None:
+        """Turn every agent with a session record off. For a restore: it runs while Qorqbot is stopped and the gate is still
+        closed, where ``set_desired`` refuses. An agent without a record stays as it is."""
+        from . import store
+        with self.database.transaction(operation="native_chat.desired_state") as uow:
+            rows = uow.connection.execute("SELECT agent_id FROM native_session_owners WHERE desired_state<>'stopped'").fetchall()
+            for row in rows:
+                uow.connection.execute("UPDATE native_session_owners SET desired_state='stopped' WHERE agent_id=?", (row["agent_id"],))
+                store.bump(uow.connection, row["agent_id"])
+
     def turn_on(self, agent_id: str) -> bool:
         return self.set_desired(agent_id, "running")
 
@@ -225,6 +251,7 @@ class SessionOpener:
             found = self._opens.get(agent_id)
             return found is not None and found[0] == key and found[1] > self._clock()
 
+    @_counted("open")
     def open(self, profile: dict, text: str, key: str, new_conversation: bool = False, *, notice: bool = False) -> str:
         """The owner's message opens the agent: its session is made ready and bound, the message handed to the host as its first
         message (the admitted input carries the same uuid, so it is typed once). Returns the binding id the message is admitted for;
@@ -283,7 +310,7 @@ class SessionOpener:
         if wait:
             total = self._limits()[0]
             deadline = self._clock() + total
-            with self._flight(agent_id, deadline, SESSION_OPENING[0]):
+            with self.work.counted("wake"), self._flight(agent_id, deadline, SESSION_OPENING[0]):
                 return self._woken(profile, source, deadline, total)
         lock = self._lock(agent_id)
         if not lock.acquire(blocking=False):
@@ -313,10 +340,6 @@ class SessionOpener:
             LOG.warning("Background wake of %s for %s failed", profile.get("agent_id"), source, exc_info=True)
         finally:
             lock.release()
-
-    @staticmethod
-    def _thread(target, *args) -> None:
-        threading.Thread(target=target, args=args, name="managed-wake", daemon=True).start()
 
     def _woken(self, profile, source, deadline, total) -> str:
         """Under the agent's flight: the session is already bound (another open finished first), or it is opened now."""
@@ -386,6 +409,7 @@ class SessionOpener:
 
     # ----- replacing a conversation (Qorqbot's own compaction) --------------------------------------------------------
 
+    @_counted("replacement")
     def replace(self, profile: dict, closing: str | None, compose, key: str, *, close_seconds: float = 45.0, handoff=False) -> str:
         """Close the agent's conversation ``closing`` and open a fresh one whose next message after its instructions is the text
         ``compose()`` returns. ``closing`` is None when there is no current conversation to close. Returns the fresh conversation's id.
@@ -407,7 +431,7 @@ class SessionOpener:
         if managed is None:
             raise DomainError("managed_unavailable", "This agent's session is not open")
         total, poll = self._limits()[:2]
-        with self._flight(agent_id, self._clock() + total, SESSION_OPENING[0]):
+        with self._flight(agent_id, self._clock() + total, SESSION_OPENING[0]), self.admitted():
             self._require_on(agent_id)
             running = self._conversation(agent_id)
             if running == "":
@@ -439,6 +463,7 @@ class SessionOpener:
                 self.remember_briefing(agent_id, fresh, *briefing_state)
             return fresh
 
+    @_counted("restart")
     def restart(self, profile: dict, text: str | None, key: str, *, between=None, close_seconds: float = 45.0) -> str:
         """Close the agent's open session, run ``between()`` (a change that needs no session open, such as its client), and open it
         again, resuming the conversation the agent's client can resume (a conversation of the other client cannot be: the
@@ -456,7 +481,7 @@ class SessionOpener:
         if mode.switching(self._paths()):
             raise DomainError(*SWITCHING, retryable=True)
         total, poll = self._limits()[:2]
-        with self._flight(agent_id, self._clock() + total, SESSION_OPENING[0]):
+        with self._flight(agent_id, self._clock() + total, SESSION_OPENING[0]), self.admitted():
             self._require_on(agent_id)
             running = self._conversation(agent_id)
             if running == "":
@@ -476,6 +501,12 @@ class SessionOpener:
             if text is not None:
                 managed.send_first(agent_id, text, managed.first_message_uuid(agent_id, key, text), deadline)
             return binding
+
+    def admitted(self):
+        """A writer unit for a whole open, or for a close and the open that follows it. Binding a new session needs one, and a stop
+        or a recovery window refuses new ones but lets admitted work finish. So either nothing is touched, or it is completed."""
+        admission = getattr(getattr(self.runtime, "application", None), "writer_admission", None)
+        return admission.writer() if admission is not None else nullcontext()
 
     def _require_on(self, agent_id: str) -> None:
         if self.desired(agent_id) in NOT_WAKEABLE:
@@ -500,7 +531,6 @@ class SessionOpener:
         """Make the host ready, then wait for the session to bind; the first message goes to the host at once, since the host sends
         a session none of its own and nothing binds before the client has taken one up. Raises the manager's error."""
         agent_id = profile["agent_id"]
-        poll = self._limits()[1]
         found = self._live(profile)
         if found is not None:
             return found
@@ -522,6 +552,11 @@ class SessionOpener:
                     compaction_opening.rearm(profile["workspace"])
                     self._wake_backend()
                 raise DomainError("session_starting", "The handoff is still opening this conversation", retryable=True)
+        with self.admitted():
+            return self._opened_and_bound(profile, text, key, new_conversation, deadline, total, prepare_first, on_first)
+
+    def _opened_and_bound(self, profile, text, key, new_conversation, deadline, total, prepare_first, on_first) -> str:
+        agent_id, poll = profile["agent_id"], self._limits()[1]
         opened = self.managed.ensure_open(profile, timeout=total, new_conversation=new_conversation)
         if prepare_first is not None:
             text = prepare_first(opened)

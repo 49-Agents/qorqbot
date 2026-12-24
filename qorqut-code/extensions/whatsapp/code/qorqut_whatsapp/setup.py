@@ -111,8 +111,10 @@ class Setup:
 
     def stop(self, timeout=5):
         """End a pairing, the finisher and the receiver. The host calls this when the extension stops being ready or in
-        effect as well as at shutdown, so the setup can start again afterwards."""
+        effect as well as at shutdown, so the setup can start again afterwards. ``TimeoutError`` when one of them is still
+        alive at the end; a finisher that is stays told to end."""
         self.stopping.set()
+        finisher = None
         try:
             with self.lock:
                 self._end_pairing(timeout)
@@ -121,8 +123,11 @@ class Setup:
                 finisher.join(timeout)
             with self.lock:
                 self.receiver.stop(timeout)
+            if finisher is not None and finisher.is_alive():
+                raise TimeoutError("The WhatsApp set-up did not stop")
         finally:
-            self.stopping.clear()
+            if finisher is None or not finisher.is_alive():
+                self.stopping.clear()
 
     def running(self) -> bool:
         return (self.receiver.running() or self._pairing_alive()

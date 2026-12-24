@@ -12,7 +12,7 @@ import stat
 import subprocess
 import threading
 
-from qorqut_system import private_files
+from qorqut_system import platform, private_files
 
 from . import controlled
 from .input_modes import ACTION, GENERAL
@@ -140,8 +140,10 @@ def published_ref_signature(root) -> tuple | None:
 
 
 class Git:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, private: bool = False):
         self.root = root
+        # ``private``: what this Git makes is owner-only, whatever the umask of this process. Windows has no umask.
+        self._child = {"umask": 0o077} if private and platform.family() != "windows" else {}
 
     def _invocation(self, args, env):
         environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -156,7 +158,7 @@ class Git:
             check: bool = True) -> bytes:
         command, environment = self._invocation(args, env)
         result = subprocess.run(command, input=data, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=environment)
+                                stderr=subprocess.PIPE, env=environment, **self._child)
         if check and result.returncode:
             raise ContextError(f"Git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
         return result.stdout
@@ -164,7 +166,8 @@ class Git:
     def stream(self, *args, output, data: bytes | None = None, env: dict | None = None) -> None:
         """Run Git with the same fixed configuration, writing its standard output to the open binary file ``output``."""
         command, environment = self._invocation(args, env)
-        result = subprocess.run(command, input=data, stdout=output, stderr=subprocess.PIPE, env=environment)
+        result = subprocess.run(command, input=data, stdout=output, stderr=subprocess.PIPE, env=environment,
+                                **self._child)
         if result.returncode:
             raise ContextError(f"Git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
 

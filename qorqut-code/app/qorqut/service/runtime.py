@@ -6,6 +6,7 @@ from pathlib import Path
 from types import MappingProxyType
 import logging
 import threading
+import time
 
 from qorqut import retired_operations, spend_approval
 from qorqut.agents.operations import AgentOperations
@@ -63,10 +64,14 @@ def once(call):
 RECOVERY_WRITERS = ("native_chat", "inbox_nudges", "activity", "terminal_control", "broadcast_dispatcher", "changes",
                     "context", "history")
 RECOVERY_REQUIRED = RECOVERY_WRITERS
+# The refusal for each kind of open session the host writer inventory marks in the ``details`` of its own refusal.
+OPEN_SESSION_REFUSALS = {"agent": "An agent session is open, so the backup did not start.",
+                         "terminal": "A terminal session is open, so the backup did not start."}
 # How often the backend pass looks for workers whose sessions cannot take input.
 UNREACHABLE_PASS_SECONDS = 60.0
 # The runtime attribute behind a lifecycle step whose name differs from it.
 STEP_ATTRIBUTES = {"context": "context_services", "history": "history_observer"}
+BACKUP_WAIT_SECONDS = 20  # the most a recovery window waits for sessions that are being opened, before it stops anything
 
 
 @dataclass
@@ -106,6 +111,7 @@ class Runtime:
     browser_manager: object = None
     browser_turns: object = None
     recovery_admin: object = None
+    recovery_settler: object = None  # asks a writer that did not stop for a backup again (``recovery_settler``)
     maintenance_capture: object = None  # the nightly capture orchestrator, bound once by service composition
     focus: object = None
     activity: object = None
@@ -167,9 +173,9 @@ class Runtime:
         return ExportFolder(self.paths, extension_id)
 
     @contextmanager
-    def recovery_quiescence(self, **kwargs):
+    def recovery_quiescence(self, *, look_first=False, closed_by="recovery_admin", backup_id=None, **kwargs):
         """Trusted recovery caller entrypoint; no boolean quiescence assertion. It yields the barrier's active proof
-        (``RecoveryBarrierProof``).
+        (``RecoveryBarrierProof``). ``closed_by`` and ``backup_id`` go into the record of who closed the writes.
 
         Only the backend that owns the instance may enter: a window drains and freezes this process's writers and takes
         the installation lock, which a process that does not own the instance must not do. Everything happens on entry,
@@ -177,7 +183,10 @@ class Runtime:
         moment it is entered. One window at a time: a concurrent or recursive attempt is refused, before the inventory is
         touched or anything is refused, drained or frozen, and the guard is held until the proof is revoked and the thaw
         and restart have finished. The writer inventory is re-derived from the composition as it is now, so a service
-        installed after assembly joins it."""
+        installed after assembly joins it.
+
+        Before anything is stopped, sessions that are being opened are waited for (``session_starts_held``); with
+        ``look_first`` a window that finds one is refused at once instead, and holds nothing back."""
         if self.recovery_quiescer is None:
             raise DomainError("recovery_not_quiescent", "Recovery writer barrier is not installed")
         if not self.recovery_guard.acquire(blocking=False):
@@ -187,10 +196,72 @@ class Runtime:
                 raise DomainError("recovery_not_quiescent", "Recovery requires this backend to own the instance")
             self.ownership.verify()
             self.sync_recovery_writers()
-            with self.recovery_quiescer.quiesce(**kwargs) as proof:
-                yield proof
+            self.recovery_quiescer.refuse_replaced()    # before the look for sessions, which can hold a backup up all night
+            kwargs = self.refuse_open_sessions(**kwargs)
+            if self.recovery_quiescer.maintenance_gate is not None:
+                self.recovery_quiescer.maintenance_gate.window = (closed_by, backup_id)
+            with self.session_starts_held(look_first, kwargs) as kwargs:
+                quiescer = self.recovery_quiescer
+                before = quiescer._generation       # moves before the barrier's first step
+                try:
+                    with quiescer.quiesce(**kwargs) as proof:
+                        yield proof
+                except DomainError as error:
+                    if (quiescer._generation != before or not quiescer.admission.shutting_down
+                            or error.code == "database_replaced"):     # this one has stopped the services
+                        raise
+                    # A stop began, perhaps during the wait above, and the barrier has touched nothing: no failure of a backup.
+                    raise DomainError("service_stopping", "Qorqbot is stopping, so the backup did not start.") from error
         finally:
             self.recovery_guard.release()
+
+    @contextmanager
+    def session_starts_held(self, look_first, kwargs):
+        """Hold new session work back (the ``backup`` hold) and let what is in flight end before the barrier stops anything.
+        The barrier's stop of Chat fails when a session start outlives it, and a failed stop inside the barrier ends the
+        backup and pauses changes until Chat has stopped. Such a start is refused here instead, with the retryable ``sessions_opening``. A start
+        that ended meanwhile has usually left an open session, so those are asked for again. It yields the barrier's arguments
+        with the time that is left; the hold is removed on every way out, and what was kept then runs."""
+        work = getattr(self.native_chat, "session_work", None)
+        timeout = kwargs.get("timeout", 30)
+        if work is None or type(timeout) is not int or not 1 <= timeout <= 600:
+            yield kwargs  # no session work is composed, or the barrier refuses this timeout before it stops anything
+            return
+        opening = DomainError("sessions_opening", "An agent session is still being opened, so the backup did not start.",
+                              retryable=True)
+        began = time.monotonic()
+        limit = min(BACKUP_WAIT_SECONDS, timeout)
+        if not look_first:
+            work.hold("backup")
+        elif not work.hold_if_idle("backup", limit):
+            raise opening
+        try:
+            try:
+                work.wait(max(0.0, limit - (time.monotonic() - began)))
+            except TimeoutError as error:
+                raise opening from error
+            yield self.refuse_open_sessions(**{**kwargs, "timeout": max(1, int(timeout - (time.monotonic() - began)))})
+        finally:
+            work.release("backup")
+
+    def refuse_open_sessions(self, **kwargs):
+        """Ask the host writer inventory for open sessions before the barrier stops anything, and refuse the window when
+        one is open or the inventory cannot be read. The look only reads. It returns the barrier's arguments, with the time
+        that is left. The barrier asks again itself, once its boundary is closed."""
+        writers = self.recovery_quiescer.host_writers
+        timeout = kwargs.get("timeout", 30)
+        if writers is None or type(timeout) is not int or not 1 <= timeout <= 600:
+            return kwargs  # the barrier refuses both before it stops anything
+        began = time.monotonic()
+        try:
+            writers.inventory_and_freeze(timeout=timeout)
+        except Exception as error:  # what cannot be read is not proved free
+            opened = (error.details or {}).get("open_session") if isinstance(error, DomainError) else None
+            if opened:
+                raise DomainError("agent_sessions_open", OPEN_SESSION_REFUSALS[opened], retryable=True) from error
+            raise DomainError("session_inventory_unavailable",
+                              "Open agent sessions could not be checked, so the backup did not start.", retryable=True) from error
+        return {**kwargs, "timeout": max(1, int(timeout - (time.monotonic() - began)))}
 
     def sync_recovery_writers(self):
         """Complete the barrier's inventory from the lifetime steps: every writer class has a controller over the very
@@ -260,7 +331,13 @@ class Runtime:
     def validate_target(self):
         """Re-validate the stored target (identity and exact schema inventory) before serving, then the gate above."""
         self.database.open_existing()
-        self.require_authority()
+        try:
+            self.require_authority()
+        except DomainError as error:
+            from qorqut.storage.maintenance_gate import advice
+            if error.code != "maintenance" or not (text := advice(self.paths)):
+                raise
+            raise DomainError(error.code, "Qorqbot does not start. " + text, retryable=error.retryable) from error
 
     def freeze_registry(self):
         """End trusted registration: no operation can be declared or installed and no program registered once the
@@ -282,6 +359,10 @@ class Runtime:
         ``getattr`` and absent until composed; each stops only by its own typed evidence (``service.stopping``)."""
         def step(name, service, start=None, stop=None, absent=None, **options):
             return ServiceStep(name, service, (lambda: start(service)) if start else None, stop, absent, **options)
+
+        def undo_cut_off_backup():
+            from qorqut.storage.maintenance_gate import reopen_after_cut_off
+            reopen_after_cut_off(self.paths, self.database, self.ownership)
 
         def prepare_target():
             self.ownership.verify()
@@ -335,6 +416,14 @@ class Runtime:
                 from qorqut.bootstrap.extension_change import finish
                 finish(self.paths, report=self.extension_tools.report)
 
+        def register_nightly_worker():
+            # Setup makes an installation's workers before the nightly backup's program exists in that process, so a fresh
+            # installation, and an older one, gets this worker here. An existing worker stays as it is, a disabled one too.
+            # It makes no schedule.
+            if self.maintenance_capture is not None:
+                with self.database.transaction(operation="maintenance.register-worker") as uow:
+                    self.authority.register_worker("maintenance.nightly", uow)
+
         def start_chat(chat):
             chat.start()
             # The sessions whose extensions changed at this start can be restarted now that the opener can open them.
@@ -352,7 +441,7 @@ class Runtime:
                                declaration.stop or stop_with_timeout, None, declaration.timeout, True, "writer", declaration.running)
         steps = (
             step("native_chat", self.native_chat, start_chat, stopping.void(lambda x, timeout: x.stop_observer(timeout=timeout)),
-                 "no native chat", required=True, running=lambda x: worker_alive(x.backend)),
+                 "no native chat", required=True, running=lambda x: worker_alive(x.backend), timeout=20),
             # The expert sessions' tick: their runtime reads each open host's new events and syncs the session's name,
             # summary and reply mark. Installed by service composition; absent in a bare assembled runtime.
             step("expert_agents", self.expert_agents, lambda x: x.start(), stop_with_timeout,
@@ -394,6 +483,9 @@ class Runtime:
             step("history", getattr(self, "history_observer", None), lambda x: self._start_history(),
                  stopping.history_observer(lambda x, timeout: x.stop(timeout)), "operational history is not composed",
                  required=True, running=lambda x: x.state().started and not x.state().stopping),
+            # It starts the services that a failed window stopped, so a stop of Qorqbot ends it before it touches any of them.
+            step("recovery_settler", self.recovery_settler, lambda x: x.start(), stop_with_timeout, "no recovery settler",
+                 timeout=15, recovery="caller"),
             # The nightly maintenance capture runs outside the background worker the barrier drains: it enters the barrier
             # from its own thread, so like recovery administration it is a caller the barrier never joins, and it reports
             # ``{"stopped", "in_flight"}`` on stop. Started last, it is unwound first.
@@ -401,7 +493,7 @@ class Runtime:
                  stopping.capture_service(lambda x, timeout: x.stop(timeout=timeout)), "nightly capture is not bound",
                  recovery="caller", running=lambda x: bool(x.running)))
         # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
-        stop_order = ("recovery_admin", "maintenance_capture", "agent_worker", "context", "history", "inbox_nudges",
+        stop_order = ("recovery_admin", "maintenance_capture", "recovery_settler", "agent_worker", "context", "history", "inbox_nudges",
                       "expert_agents", "native_chat", "terminal_control", "broadcast_dispatcher", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
@@ -411,9 +503,10 @@ class Runtime:
             self.lifetime_state = LifetimeState(ownership=self.ownership, running=self.running)
         return ServiceLifetime(
             self.database, self.application.writer_admission, prepare_target,
-            (prepare_browser_turns, lambda: self.application.file_executor.recover_pending(self.application), sync_extensions,
-             register_public_ids, ensure_project_work_folders),
-            steps, stop_order, self.lifetime_state)
+            (prepare_browser_turns, lambda: self.application.file_executor.recover_at_start(self.application),
+             self.signoffs.recover_at_start, sync_extensions,
+             register_nightly_worker, register_public_ids, ensure_project_work_folders),
+            steps, stop_order, self.lifetime_state, before=undo_cut_off_backup)
 
     def start(self):
         """Take instance ownership, validate the target and maintenance state, admit mutations, reconcile prepared effects,
@@ -538,8 +631,18 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
     for ext_id, provider in extension_registry.failed_dependents(found, tables_refused).items():
         found, selection, loaded = extension_registry.unload(
             found, selection, loaded, ext_id, extension_registry.NEEDS_FAILED.format(provider))
-    from qorqut.agentic.installation import open_installation
-    agentic_layer, agentic_view = open_installation(paths, configured.ids)
+    from qorqut.agentic.installation import RecoveryPendingError, open_installation
+    try:
+        agentic_layer, agentic_view = open_installation(paths, configured.ids)
+    except DomainError as error:
+        if make_tables:     # the service's own start
+            if isinstance(error, RecoveryPendingError):
+                # The command it names locks the lifetime lock file and never creates it; a copy can lack the file.
+                _take_and_release_ownership(paths, refuse_held=False)
+            elif getattr(error.__cause__, "code", None) == "lock_timeout":
+                # The command that finishes an interrupted change holds both locks while it works.
+                _take_and_release_ownership(paths, refuse_held=True)
+        raise
     if database is None:
         from qorqut.service.changes import ChangeFeed
         database = open_database(paths, host_assembly(ChangeFeed(), selection, tables=recorded(paths.database)))
@@ -561,6 +664,16 @@ def build_runtime(workspace, *, paths, database=None, worker_profiles=None,
                            job_consequence_verifier=job_consequence_verifier,
                            global_capabilities_provider=global_capabilities_provider, job_programs=job_programs,
                            register_domains=register_domains, context=context, extension_registry=installed)
+
+
+def _take_and_release_ownership(paths, *, refuse_held):
+    """For a start that is refused anyway: take instance ownership and release it at once, which leaves the lifetime lock
+    file in place. ``refuse_held`` answers ``instance_in_use`` when another holds it, in place of the caller's refusal."""
+    try:
+        InstanceOwnership(paths).acquire().release()
+    except DomainError as error:
+        if refuse_held and error.code == "instance_in_use":
+            raise
 
 
 def compose_runtime(workspace, *, paths, database, selection, agentic_layer, agentic_view, registry, worker_profiles=None,
@@ -599,6 +712,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         global_capabilities_provider = partial(human_global_capabilities, additional=selection.global_capabilities)
     policy = PolicyResolver(registry, resolver, rules=HOST_POLICY_RULES, worker_profiles=worker_profiles,
         job_consequence_verifier=job_consequence_verifier, human_global_capabilities=global_capabilities_provider)
+    from qorqut.service.recovery_settler import RecoverySettler
+    from qorqut.storage.maintenance_gate import RecordedGate
     installation_recovery_lock = InstallationRecoveryLock(locks.recovery)
     # Mutations are refused from assembly: only the owned startup path (ownership, then target validation) admits them.
     recovery_admission = RecoveryAdmission(installation_lock=installation_recovery_lock, serving=False)
@@ -672,10 +787,12 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                                                      background=KnownZeroWriters("background", verify=lambda: runtime.background is None),
                                                      signoffs=BoundedWriter(signoffs, "signoffs"),
                                                      installation_lock=installation_recovery_lock,
+                                                     maintenance_gate=RecordedGate(database, paths),
                                                      required=RECOVERY_REQUIRED),
                    selection=selection, extensions=selection.instances())
     from qorqut.expert_agents.messages import ExpertMessages
     ExpertMessages(runtime).register()
+    runtime.recovery_settler = RecoverySettler(runtime.recovery_quiescer)
     from qorqut.browser.access import BrowserAccess
     runtime.browser_access = BrowserAccess(runtime)
     from qorqut.browser.operations import register_agent_browser_management, register_browser_operation
@@ -704,7 +821,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
         # A switch, or a status change into or out of ``ready``, restarts the open sessions whose extensions in effect changed.
         # Changes recorded while the service starts are held until Chat has started (``Runtime.lifetime``).
         from qorqut.native_chat.extension_restart import ExtensionRestarts
-        runtime.extension_restarts = ExtensionRestarts(runtime.native_chat, extension_registry, held=True)
+        runtime.extension_restarts = ExtensionRestarts(
+            runtime.native_chat, extension_registry, held=True,
+            start=lambda work: runtime.native_chat.session_work.later("extension-restart", work))
         from qorqut.extension_operations import register as register_extension_operations
         register_extension_operations(registry, extension_registry, runtime.extension_restarts, runtime=runtime)
         # Ordubashy's asks to install, update or remove a downloaded extension, held for the owner's approval.
@@ -713,7 +832,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # The terminal backend is installed later by service composition and read late (``runtime.terminal_control.backend``), so it
     # is not needed here. The switch reads everything late too; the service recovers an interrupted one once all of it exists.
     from qorqut.native_chat.runtime_switch import RuntimeSwitch
-    runtime.runtime_switch = RuntimeSwitch(runtime)
+    runtime.runtime_switch = RuntimeSwitch(runtime, spawn=runtime.native_chat.session_work.spawner("runtime-switch"))
     from qorqut.overseer.operations import OverseerOperations
     runtime.overseer = OverseerOperations(runtime).register()
     from qorqut.native_chat.nudges import NudgeBackend, delivery_view, isolated, paced
@@ -812,7 +931,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     # What asks for that handoff when the context fills, then closes the conversation and opens the next one. It runs on the
     # native Chat backend's pass and does nothing unless QORQUT_OWN_COMPACTION is set.
     from qorqut.native_chat.compaction import CompactionController
-    runtime.compaction = CompactionController(runtime)
+    runtime.compaction = CompactionController(runtime, spawn=runtime.native_chat.session_work.spawner("compaction-replace"))
     # The Trace's indexing step (``trace/indexer.py``): the transcripts of every agent, then the records, on the same pass; it
     # derives events into its own file.
     from qorqut.trace.indexer import TraceIndexer

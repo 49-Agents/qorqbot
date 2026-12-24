@@ -423,6 +423,8 @@ class AttentionTests(unittest.TestCase):
             validate(task)
         stored['status'] = 'needs_input'
         for requests, message in (
+                ([], 'This Task needs input: it waits for the owner\'s answer on a request you cannot read. '
+                     'It can be worked on again when that is answered.'),
                 ([{'title': 'Choose a date'}], 'This Task needs input: it waits for the owner\'s answer on "Choose a date". '
                                               'It can be worked on again when that is answered.'),
                 ([{'title': 'Choose a date'}, {'title': 'Confirm details'}, {'unavailable': True}],

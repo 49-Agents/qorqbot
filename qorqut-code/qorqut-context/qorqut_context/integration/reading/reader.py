@@ -2,22 +2,24 @@
 
 ``SharedContextReader(repository, runtime)`` is inert: it validates two absolute locations and touches nothing.
 Every read opens *existing, initialized* state only. A repository that is absent, empty or has no published revision
-answers ``not_initialized``; one that is present but unusable (an unsupported format, another runtime's binding, a
-symlinked location, a missing ``git``) answers ``unavailable``. Neither is ever repaired, initialized or created here,
-and no result is shaped like an empty graph unless an initialized, published graph really is empty.
+answers ``not_initialized`` unless first setup is marked incomplete. An unfinished or unverifiable setup, unsupported
+format, another runtime's binding, symlinked location or missing ``git`` gives ``unavailable``. Reads never change the
+store, and no result is shaped like an empty graph unless an initialized, published graph really is empty.
 
 Reads use the pinned engine's published ``Snapshot`` (pure Git objects at one commit) of format 2 or 3, validated by the
 engine's own ``config_version``; a format 2 history simply has no notes. They do not take the engine's writer lock, do
 not read the pending draft, run records or index in the Context runtime, and write nothing there; a
 reader therefore cannot block or be blocked by the writer, and a draft can never be shown. Search runs the engine's own
-``project`` and ``SQLiteIndex`` over the pinned snapshot in a process-private scratch index (disposable, bounded,
-removed on ``close``). Every successful response carries the published ``revision`` it was read at, and a paged read
-keeps that revision in its cursor, so a publication between pages never reorders or drops what was already promised."""
+``project`` and ``SQLiteIndex`` over the pinned snapshot in a process-private scratch index. The reader removes these
+indexes after ``close`` and the last active search. Every successful response carries the published ``revision`` it was
+read at, and a paged read keeps that revision in its cursor, so a publication between pages never reorders or drops
+what was already promised."""
 
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -26,6 +28,7 @@ import threading
 import weakref
 
 from qorqut_context import Context
+from qorqut_context.engine import initialization_problem
 from qorqut_context.git_store import config_version, published_ref_signature
 from qorqut_context.schema import ContextError, attributes as normalize_attributes
 from qorqut_context.search import SQLiteIndex, project
@@ -37,6 +40,7 @@ from .graph import KINDS, OBJECT_RELATIONSHIPS, PublishedGraph, ref as make_ref
 from .schemas import (CHANGES_LIMIT, EXPAND_LIMIT, FIND_LIMIT, HISTORY_LIMIT, HOME_LIMIT, MAX_SEARCH_WINDOW,
                       OVERVIEW_EDGES, OVERVIEW_NODES, PERSONAL_HIDDEN, TEXT_LIMIT)
 
+LOGGER = logging.getLogger(__name__)
 REF = re.compile(r"(?:(node|edge|note|source):)?([a-z0-9]{5})")
 UNSUPPORTED_FORMAT = "Unsupported context format"
 DIRECTIONS = ("out", "in", "both")
@@ -83,6 +87,7 @@ class SharedContextReader:
         self._known = None
         self._graphs: OrderedDict[str, PublishedGraph] = OrderedDict()
         self._indexes: OrderedDict[str, SQLiteIndex] = OrderedDict()
+        self._index_users: Counter[str] = Counter()
         self._scratch = None
         self._closed = False
 
@@ -99,12 +104,14 @@ class SharedContextReader:
         with self._lock, self._index_lock:
             self._closed = True
             self._graphs.clear()
-            self._indexes.clear()
-            if self._scratch is not None:
-                shutil.rmtree(self._scratch, ignore_errors=True)
-                self._scratch = None
+            self._prune_indexes()
 
     # ---- opening existing state
+
+    def _check_initialization(self):
+        problem = initialization_problem(self._repository)
+        if problem:
+            raise _NotReady("unavailable", *problem)
 
     def _bound(self):
         """``(context, head)`` of the initialized published repository; otherwise ``_NotReady``."""
@@ -116,6 +123,7 @@ class SharedContextReader:
             raise _NotReady("not_initialized", "repository_missing", "The shared Context has not been initialized")
         if not os.path.isdir(repository):
             raise _NotReady("unavailable", "not_a_context_repository", "The Context location is not a repository")
+        self._check_initialization()
         try:
             entries = os.listdir(repository)
         except OSError:
@@ -138,7 +146,10 @@ class SharedContextReader:
                 top = git.run("rev-parse", "--show-toplevel").decode().strip()
                 if os.path.realpath(top) != os.path.realpath(repository):
                     raise ContextError("not the repository root")
-                if not git.run("show-ref", check=False).strip():
+                refs = git.run("show-ref", check=False).strip()
+                # Setup may have started during the Git calls: check its marker again before accepting any ref.
+                self._check_initialization()
+                if not refs:
                     raise _NotReady("not_initialized", "no_published_revision", "The shared Context has no published revision")
                 head = git.head()
             self._check_binding(git)
@@ -326,10 +337,20 @@ class SharedContextReader:
         facts = {name: members for name, members in record["attributes"].items() if name not in PERSONAL_HIDDEN}
         missing = []
         if fields:
-            held = {name.casefold(): name for name in facts}
-            wanted = [held.get(name.casefold()) for name in fields]
-            missing = sorted({name for name, found in zip(fields, wanted) if found is None})
-            facts = {name: facts[name] for name in facts if name in set(wanted)}
+            unique = {}
+            for name in facts:
+                folded = name.casefold()
+                unique[folded] = None if folded in unique else name
+            wanted = set()
+            for name in set(fields):
+                if name in facts:
+                    wanted.add(name)
+                elif name in PERSONAL_HIDDEN or unique.get(name.casefold()) is None:
+                    missing.append(name)
+                else:
+                    wanted.add(unique[name.casefold()])
+            missing.sort()
+            facts = {name: members for name, members in facts.items() if name in wanted}
         return {"status": "ready", "revision": graph.revision, "ref": record["ref"], "summary": record["summary"],
                 "facts": facts, "fields": sorted(name for name in record["attributes"] if name not in PERSONAL_HIDDEN),
                 "missing": missing}
@@ -453,16 +474,18 @@ class SharedContextReader:
             raise _invalid("attributes", "attributes must map names to lists of text, numbers or booleans") from None
         scope = {"query": query, "kind": kind, "attributes": plain(filters)}
         pinned, offset = self._pin("context_find", scope, cursor, revision)
+        window = min(offset + limit + 1, MAX_SEARCH_WINDOW)
         try:
             graph = self._graph(pinned, self._origin(cursor))
-            index = self._index(graph)
+            index = self._acquire_index(graph)
         except _NotReady as error:
             return error.dto()
-        window = min(offset + limit + 1, MAX_SEARCH_WINDOW)
         try:
             hits, match = index.matched(graph.revision, query, kind=kind, attributes=filters or None, limit=window)
         except (ContextError, OSError) as error:
             raise DomainError("operation_unavailable", "Context search is unavailable", retryable=True) from error
+        finally:
+            self._release_index(graph.revision)
         selected = hits[offset:offset + limit]
         more = len(hits) > offset + limit
         exhausted = not more and len(hits) >= MAX_SEARCH_WINDOW
@@ -473,27 +496,66 @@ class SharedContextReader:
                               cursors.encode("context_find", scope, graph.revision, offset + len(selected)) if more else None,
                               window_exhausted=exhausted)}
 
-    def _index(self, graph) -> SQLiteIndex:
+    def _acquire_index(self, graph) -> SQLiteIndex:
+        """Admit the search under the same lock as close. Matching itself runs outside the lock."""
         with self._index_lock:
             if self._closed:
                 raise _NotReady("unavailable", "reader_closed", "The Context reader is closed")
             index = self._indexes.get(graph.revision)
-            if index is not None:
+            if index is None:
+                index = self._build_index(graph)
+                self._indexes[graph.revision] = index
+            else:
                 self._indexes.move_to_end(graph.revision)
-                return index
-            if self._scratch is None:
-                self._scratch = Path(private_files.make_temporary_folder(prefix="qorqut-shared-context-"))
-                weakref.finalize(self, shutil.rmtree, str(self._scratch), True)
-            index = SQLiteIndex(self._scratch / f"{graph.revision}.sqlite3")
-            try:
-                index.rebuild(graph.revision, project(graph.snapshot))
-            except (ContextError, KeyError, ValueError, OSError):
-                raise _NotReady("unavailable", "search_unavailable", "The published Context cannot be indexed") from None
-            self._indexes[graph.revision] = index
-            while len(self._indexes) > INDEX_CACHE:
-                _, old = self._indexes.popitem(last=False)
-                Path(old.path).unlink(missing_ok=True)
+            self._index_users[graph.revision] += 1
             return index
+
+    def _build_index(self, graph) -> SQLiteIndex:
+        if self._scratch is None:
+            self._scratch = Path(private_files.make_temporary_folder(prefix="qorqut-shared-context-"))
+            weakref.finalize(self, shutil.rmtree, str(self._scratch), True)
+        index = SQLiteIndex(self._scratch / f"{graph.revision}.sqlite3")
+        try:
+            index.rebuild(graph.revision, project(graph.snapshot))
+        except (ContextError, KeyError, ValueError, OSError):
+            raise _NotReady("unavailable", "search_unavailable", "The published Context cannot be indexed") from None
+        return index
+
+    def _release_index(self, revision):
+        with self._index_lock:
+            self._index_users[revision] -= 1
+            if not self._index_users[revision]:
+                del self._index_users[revision]
+                self._prune_indexes()
+
+    def _prune_indexes(self):
+        """Under _index_lock, retain the most recent indexes and any older ones still in use.
+
+        A file lock must not replace the search result or its exception. Keep failed removals
+        for another release or close and report them separately.
+        """
+        if self._closed:
+            self._indexes.clear()
+            if self._index_users or self._scratch is None:
+                return
+            try:
+                shutil.rmtree(self._scratch)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                LOGGER.warning("context_search_cleanup_failed operation=rmtree type=%s", type(error).__name__)
+                return
+            self._scratch = None
+        elif len(self._indexes) > INDEX_CACHE:
+            for revision in list(self._indexes)[:-INDEX_CACHE]:
+                if revision in self._index_users:
+                    continue
+                try:
+                    self._indexes[revision].path.unlink(missing_ok=True)
+                except OSError as error:
+                    LOGGER.warning("context_search_cleanup_failed operation=unlink type=%s", type(error).__name__)
+                else:
+                    del self._indexes[revision]
 
     # ---- expansion
 

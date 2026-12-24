@@ -161,7 +161,12 @@ test('Task detail: every field shares the look and the approved gaps hold at res
       const field = q('[data-task-overview]'), label = field.closest('label'), actions = q('.task-type-detail > .ef-actions'), next = q('.tdetail .flds');
       const range = document.createRange(); range.selectNodeContents([...label.childNodes].find(n => n.nodeType === 3 && n.textContent.trim()));
       const last = actions.hidden ? box(field).bottom : box(actions).bottom;
-      return {labelGap: box(field).top - range.getBoundingClientRect().bottom, labelLeft: range.getBoundingClientRect().left, fieldLeft: box(field).left,
+      // The label's one text line ends a line height below the label's top. The drawn letters are not measured: how high they are
+      // depends on the installed font.
+      const text = range.getBoundingClientRect(), css = getComputedStyle(label);
+      const lineTop = box(label).top + parseFloat(css.borderTopWidth) + parseFloat(css.paddingTop), lineBottom = lineTop + parseFloat(css.lineHeight);
+      const middle = text.top + text.height / 2;
+      return {labelGap: box(field).top - lineBottom, labelInLine: middle > lineTop && middle < lineBottom, labelLine: parseFloat(css.lineHeight) / parseFloat(css.fontSize), labelLeft: range.getBoundingClientRect().left, fieldLeft: box(field).left,
         fieldToActions: actions.hidden ? null : box(actions).top - box(field).bottom, nextGap: box(next).top - last,
         saveRight: actions.hidden ? null : box(actions.querySelector('.ef-save')).right, fieldRight: box(field).right, contentRight: box(q('.tdetail')).right};
     });
@@ -177,6 +182,8 @@ test('Task detail: every field shares the look and the approved gaps hold at res
     await page.locator('[data-task-overview]').click(); await page.locator('[data-task-overview]').fill('changed');
     const changed = await measure();
     assert.ok(Math.abs(rest.labelGap - 6) < 0.5, 'label to field 6px, got ' + rest.labelGap);
+    assert.ok(rest.labelInLine, 'the label text sits on the line above its field');
+    assert.ok(Math.abs(rest.labelLine - 1.1) < 0.01, 'a tight label line, so the gap looks like 6px, got ' + rest.labelLine);
     assert.equal(rest.labelLeft, rest.fieldLeft);
     assert.equal(changed.fieldToActions, 8); assert.equal(changed.saveRight, changed.fieldRight);
     assert.equal(rest.nextGap, changed.nextGap, 'next block sits the same distance below the last visible element');

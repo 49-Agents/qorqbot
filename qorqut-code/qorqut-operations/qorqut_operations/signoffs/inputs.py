@@ -24,6 +24,7 @@ from qorqut_operations.records.locate import ScopeReach, named_record_scope
 from qorqut_operations.records.references import Ref, References, _bound
 from qorqut_operations.storage.repositories import decode_row
 from .lookup import LOCATED
+from .owner_brief import OwnerBrief
 from .prefix import SIGNOFF_ID, complete_signoff_id
 from .ports import ABSENT
 from .sources import SOURCE
@@ -151,6 +152,7 @@ def validate_response(form, notes, selected):
 class InputRequests:
     def __init__(self, signoffs):
         self.service = signoffs
+        self.briefs = OwnerBrief(self)
 
     def descriptors(self):
         common = dict(supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
@@ -171,16 +173,17 @@ class InputRequests:
                        if 'signoff_id' in properties else dict(description=description))
             if 'signoff_id' in properties:
                 located['complete_references'] = complete_signoff_id(name)
+                located['replay_validator'] = self.validate_update_replay
             # A source and a report's Task name their records by type and id; their projects are found from the ids.
             if name == 'signoffs_input_create':
                 located['complete_references'] = References(Ref(('source',)), Ref(('report_task',), kind='task'))
                 located['locate_scope'] = self.locate_source
+                located['replay_validator'] = self.briefs.validate_input_replay
             scoped = common if name != 'signoffs_input_create' else {**common, 'resolve_namespace': self.request_namespace}
             descriptors.append(OperationDescriptor(name, schema({**SCOPE, **properties}, required), **scoped, **located,
                 prepare=lambda c,a,o,u,n=name: self.prepare(n,c,a,o,u), apply=self.apply))
         if self.service.ports.sources is not ABSENT:
-            from .owner_brief import OwnerBrief
-            descriptors.append(OwnerBrief(self).descriptor())
+            descriptors.append(self.briefs.descriptor())
         # Delegated management answers need the management domain; without it the operation is not installed.
         if self.service.ports.management is ABSENT:
             return tuple(descriptors)
@@ -263,6 +266,11 @@ class InputRequests:
         found = self.service.reports.check(ctx, task, uow)
         return ({**args, 'report_task': found} if found != task else args), None
 
+    def validate_update_replay(self, ctx, args, result, uow):
+        # A receipt discloses the signoff. Recheck visibility without requiring a cancelled request to be pending.
+        ctx = self.service._context(ctx, uow)
+        self.service._row(ctx, args['signoff_id'], uow)
+
     def prepare(self, name, ctx, args, options, uow):
         if args.get('scope') == 'global':
             ctx = replace(ctx, project_id=None, review_project_id=None)
@@ -300,6 +308,7 @@ class InputRequests:
             attention = normalize_attention(args.get('attention', {}), acknowledge=acknowledge)
             row = decode_row(uow.connection.execute("SELECT * FROM signoffs WHERE proposer_principal_id=? AND review_project_id IS ? AND request_key=? AND state='pending' AND superseded_by_id IS NULL",
                 (ctx.principal_id, ctx.project_id, args['request_key'])).fetchone())
+            self.briefs.reject_input_collision(ctx, args['request_key'], row, uow)
             replaced = None
             if row and row['preview_json'].get('input') != form:
                 # A new report under the same key takes the place of the one the owner has not acknowledged yet.
@@ -382,6 +391,8 @@ class InputRequests:
         identity, values = change.resource.resource_id, plain(change.values)
         repo = uow.repository('signoffs', project_id=change.resource.project_id)
         row = repo.get(identity)
+        if plan.operation_name == 'signoffs_input_create':
+            self.briefs.reject_input_collision(ctx, values['request_key'], row, uow)
         if change.action in {'attention_set', 'input_cancel'}:
             scoped = replace(ctx, project_id=change.resource.project_id, review_project_id=change.resource.project_id)
             row = self.service._row(scoped, identity, uow)

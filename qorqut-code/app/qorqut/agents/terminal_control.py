@@ -197,10 +197,12 @@ class TerminalControl:
         if profile is None:
             raise DomainError('not_delivered', 'The agent is not active')
         opener.turn_on(agent_id)
-        if action == 'restart' and opener.managed.close(agent_id, 'graceful'):
-            self._wait_closed(opener, agent_id)
         try:
-            opener.wake(profile, 'ordubashy', wait=True, force=True)
+            # Counted and admitted from before the close: once a stop has begun, a restart is refused with the session left open.
+            with opener.work.counted('worker-start'), opener.admitted():
+                if action == 'restart' and opener.managed.close(agent_id, 'graceful'):
+                    self._wait_closed(opener, agent_id)
+                opener.wake(profile, 'ordubashy', wait=True, force=True)
         except DomainError as error:
             raise DomainError('not_delivered', f'The session could not be opened ({error.code}): {error.message}') from None
         return 'Managed session restarted' if action == 'restart' else 'Managed session open'

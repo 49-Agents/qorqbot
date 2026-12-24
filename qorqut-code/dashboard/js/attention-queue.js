@@ -285,7 +285,11 @@ const attentionQueue=(()=>{
         });
         session.onDispose(()=>clearSelection(ls));
         paintList(ls);
-        if (typeof sgPrefetch==='function') whenIdle(()=>groupList(group, host).slice(0,3).forEach(s=>sgPrefetch('scope:global',s.id,s.review_project_id??null)));
+        if (typeof sgPrefetch==='function') whenIdle(()=>{
+          const isCurrent = () => selected === ls && session.isCurrent?.();
+          if (!isCurrent()) return;
+          for (const s of groupList(group, host).slice(0,3)) sgPrefetch('scope:global',s.id,s.review_project_id??null,isCurrent);
+        });
       }});
       if (!handle) restore();
     } catch (error) { restore(); toast(error.message); }

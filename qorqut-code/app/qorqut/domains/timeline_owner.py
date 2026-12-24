@@ -10,9 +10,10 @@ from __future__ import annotations
 import json
 
 from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.signoffs.sources import BRIEF_SUBMIT
 from qorqut_operations.timeline import state as timeline_state
 
-from qorqut.domains.timeline import GET_SCHEMA, LINKS_LIMIT
+from qorqut.domains.timeline import GET_SCHEMA, LINKS_LIMIT, VISIBLE_APPROVAL
 
 VIEW_DESCRIPTION = (
     "Owner dashboard read of the timeline of a Task or a Project: item names it as in timeline_get. Returns the title, "
@@ -41,12 +42,12 @@ class TimelineOwner:
         return self
 
     @staticmethod
-    def asks(item, uow):
+    def asks(item, uow, *, briefs=()):
         """The pending question Signoffs asked about ``item``, blocking ones first, in the shape of a timeline question."""
         rows = uow.connection.execute(
-            f"{QUESTION_ROW} WHERE {ASKS} AND EXISTS (SELECT 1 FROM signoff_source_links l WHERE l.signoff_id=s.id "
+            f"{QUESTION_ROW} WHERE {ASKS} AND {VISIBLE_APPROVAL} AND EXISTS (SELECT 1 FROM signoff_source_links l WHERE l.signoff_id=s.id "
             "AND l.source_type=? AND l.source_id=? AND l.source_project_id IS ?) ORDER BY blocking DESC, s.created_at, s.id LIMIT ?",
-            (item["type"], item["id"], item["project_id"], LINKS_LIMIT)).fetchall()
+            (BRIEF_SUBMIT, json.dumps(briefs), item["type"], item["id"], item["project_id"], LINKS_LIMIT)).fetchall()
         return [{"id": row["id"], "signoff_id": row["id"], "text": row["text"] or "", "blocking": bool(row["blocking"]),
                  "raised_by": "coordinator", "created_at": row["created_at"]} for row in rows]
 
@@ -56,13 +57,14 @@ class TimelineOwner:
         timeline = self.runtime.timeline
         title = timeline.readable(ctx, item, uow)
         held = timeline_state.state(uow.connection, item)
-        held = {**held, "questions": [*self.asks(item, uow), *held["questions"]]}
+        briefs = timeline.visible_briefs(ctx, item, uow)
+        held = {**held, "questions": [*self.asks(item, uow, briefs=briefs), *held["questions"]]}
         result = {"item": held["item"], "title": title, "revision": held["revision"], "state": held,
-                  "further": timeline.further_reading(item, uow)}
+                  "further": timeline.further_reading(item, uow, briefs=briefs)}
         if args.get("history"):
             cursor = int(args["cursor"]) if args.get("cursor") else 0
-            entries, after = timeline_state.history(uow.connection, item, args.get("limit", 50), cursor)
+            entries, after = timeline.history(ctx, item, uow, args.get("limit", 50), cursor)
             result.update(entries=entries, next_cursor=str(after) if after else None,
                           **({"closed_questions": timeline_state.closed_questions(uow.connection, item, LINKS_LIMIT),
-                              "links": timeline.links(item, uow, timeline.trusted(ctx, uow))} if not cursor else {}))
+                              "links": timeline.links(item, uow, timeline.trusted(ctx, uow), briefs=briefs)} if not cursor else {}))
         return result

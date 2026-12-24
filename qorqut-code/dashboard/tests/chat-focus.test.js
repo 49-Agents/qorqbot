@@ -3,6 +3,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const path=require('node:path');
+const {openChatInput}=require('./chat-input');
 let chromium;
 try { ({chromium}=require('playwright')); } catch (_) { /* Optional local browser dependency. */ }
 const executable=process.env.CHROME_PATH || chromium?.executablePath();
@@ -77,6 +78,7 @@ browserTest('focus strip is the top of the composer and never loads a Todo list'
     assert.ok(!(await page.locator('.wfpanel').innerText()).includes('Todo'));
     // One box: the strip is inside the composer form, above the text field, below the feed.
     assert.equal(await page.locator('.gchat-composer > .wfpanel').count(),1);
+    await openChatInput(page);
     const focus=await page.locator('.wfpanel').boundingBox(),feed=await page.locator('.gchat-scroll').boundingBox(),composer=await page.locator('.gchat-composer').boundingBox(),input=await page.locator('.gchat-composer textarea').boundingBox();
     assert.ok(feed.y+feed.height<=composer.y && Math.abs(focus.y-composer.y)<=1.5 && focus.y+focus.height<=input.y);
     assert.ok(focus.x<=composer.x+1.5 && focus.x+focus.width>=composer.x+composer.width-1.5);
@@ -159,6 +161,7 @@ browserTest('while Ordubashy works, the activity line takes the intent line and 
     assert.equal(await line.locator('.mchat-stop').isVisible(),false);
     const send=page.locator('.gchat-send');
     assert.equal(await send.getAttribute('aria-label'),'Stop');
+    await openChatInput(page);
     await page.locator('.gchat-composer textarea').fill('One more thing');
     assert.equal(await send.getAttribute('aria-label'),'Send');
     await page.locator('.gchat-composer textarea').fill('');
@@ -415,6 +418,7 @@ browserTest('mobile hides the board and stops reads; desktop restores it without
     await page.setViewportSize({width:701,height:700});
     await page.waitForFunction(()=>document.querySelector('.gchat-focus-label').textContent==='Coordinate launch');
     assert.equal(await page.locator('.wfpanel .gchat-working-tag').isVisible(),true);
+    await openChatInput(page);
     await page.locator('.gchat-composer textarea').fill('Keep my draft');
     await page.setViewportSize({width:700,height:700});
     assert.equal(await page.locator('.wfpanel').isVisible(),false);
@@ -446,10 +450,17 @@ browserTest('the strip has no resize grip and its marks centre on their text lin
     await page.evaluate(()=>{document.querySelector('.gchat-focus-label').textContent='A focus long enough to wrap onto a second line. '.repeat(6);});
     const first=await page.evaluate(()=>{
       const label=document.querySelector('.gchat-focus-label'),range=document.createRange();range.selectNodeContents(label);
-      const line=range.getClientRects()[0],avatar=document.querySelector('.wfpanel-focus-icon .identity-avatar').getBoundingClientRect();
-      return {lines:label.getClientRects()[0].height>30,inside:avatar.top+avatar.height/2>line.top && avatar.top+avatar.height/2<line.bottom};
+      const line=range.getClientRects()[0];
+      const inside=['.wfpanel-focus-icon .identity-avatar','.wfpanel-context-row .gchat-working-dots','.wfpanel-chevron svg'].every(mark=>{
+        const box=document.querySelector(mark).getBoundingClientRect();return box.top+box.height/2>line.top && box.top+box.height/2<line.bottom;
+      });
+      // The second line is looked for, not measured: how high and how many the lines are depends on the installed font. It can be
+      // seen from its upper to its lower part: nothing cuts it off there.
+      const tops=[...new Set([...range.getClientRects()].map(rect=>Math.round(rect.top)))],second=[...range.getClientRects()].find(rect=>Math.round(rect.top)===tops[1]);
+      const seen=second && [.25,.75].every(part=>label.contains(document.elementFromPoint(second.left+10,second.top+second.height*part)));
+      return {lines:tops.length>1,seen:!!seen,inside};
     });
-    assert.deepEqual(first,{lines:true,inside:true});
+    assert.deepEqual(first,{lines:true,seen:true,inside:true});
     assert.deepEqual(errors,[]);
   }finally{await browser.close();}
 });

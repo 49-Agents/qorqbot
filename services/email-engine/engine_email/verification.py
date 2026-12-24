@@ -9,8 +9,10 @@ def recipients(data, name):
     return sorted(item["emailAddress"]["address"].lower() for item in data.get(name, []))
 
 
-def verify_approved_message(provider, mailbox, message, observed, *, is_draft=True):
+def verify_approved_message(provider, mailbox, message, observed, *, is_draft=True, check_approval=None):
     if message.forward_message_id:
+        if check_approval is not None:
+            check_approval()
         message = provider.composed_project_message(mailbox, message)
     normalize = lambda value: value.replace("\r\n", "\n").rstrip("\n")
     if (observed.get("isDraft") is not is_draft or observed.get("subject") != message.subject
@@ -23,6 +25,8 @@ def verify_approved_message(provider, mailbox, message, observed, *, is_draft=Tr
                 (("toRecipients", "to"), ("ccRecipients", "cc"), ("bccRecipients", "bcc")))):
         raise ProviderError("provider_draft_changed")
     if message.reply_message_id:
+        if check_approval is not None:
+            check_approval()
         parent = provider.get_message(mailbox, message.reply_message_id)
         expected = (parent.get("internetMessageId") or "").strip("<>")
         if not expected or observed.get("inReplyTo") != [expected]:
@@ -30,7 +34,11 @@ def verify_approved_message(provider, mailbox, message, observed, *, is_draft=Tr
     elif observed.get("inReplyTo"):
         raise ProviderError("provider_reply_changed")
     actual = []
+    if check_approval is not None:
+        check_approval()
     for item in provider.attachments(mailbox, observed["id"]):
+        if check_approval is not None:
+            check_approval()
         content = provider.attachment(mailbox, observed["id"], item["id"])
         actual.append((item["name"], item["contentType"].lower(), hashlib.sha256(content).hexdigest()))
     expected = [(item.filename, item.content_type, item.sha256) for item in message.attachments]

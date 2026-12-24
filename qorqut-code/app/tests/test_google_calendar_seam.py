@@ -13,6 +13,7 @@ import unittest
 
 import httpx
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
 from qorqut.calendar.operations import CAPABILITY, CalendarOperations

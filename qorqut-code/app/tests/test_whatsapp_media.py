@@ -19,6 +19,7 @@ from types import SimpleNamespace as NS
 import unittest
 from urllib.parse import parse_qs, quote, urlsplit
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationContext, InvocationOptions, Principal, plain
 from qorqut_system import private_files
 

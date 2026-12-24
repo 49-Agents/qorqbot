@@ -47,7 +47,7 @@ class QueueSelectionTests(unittest.TestCase):
                         if claim:
                             self.connection.execute('INSERT INTO resource_claims VALUES(\'global\',\'test\',?,?,\'now\')',
                                                     (identifier, identifier))
-        expected = {limit: self.connection.execute(PREVIOUS_QUERY, (limit,)).fetchall() for limit in (1, 7, 50, 100)}
+        expected = {limit: self.connection.execute(PREVIOUS_QUERY, (limit,)).fetchall() for limit in (1, 7, 50, 100, -1)}     # -1: all, as a start asks
         self.indexes()
         for limit, rows in expected.items():
             self.assertEqual(self.connection.execute(RECOVER_PENDING, (limit,)).fetchall(), rows)

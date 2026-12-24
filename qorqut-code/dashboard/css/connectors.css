@@ -95,7 +95,7 @@ button.cx-link:hover { background: none; color: var(--fg); transform: none; }
   .cx-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { .cx-card { transition: none; } }
-/* Dashboard notices: Google Chrome missing (js/setup-notice.js) and updates (js/account-gate.js). Above the welcome tour and
+/* Dashboard notices: Google Chrome missing (js/setup-notice.js), backups (js/backup-notice.js) and updates (js/account-gate.js). Above the welcome tour and
    the first-run screens (.account-gate, .ac-gate), which leave them usable. */
 .setup-notices { position: fixed; right: 12px; bottom: 12px; z-index: 10060; display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   width: calc(50vw - 24px); max-width: 640px; pointer-events: none; }
@@ -103,6 +103,8 @@ button.cx-link:hover { background: none; color: var(--fg); transform: none; }
   padding: 9px 10px 9px 16px; border-radius: 22px; font-size: 13px;
   background: var(--elevated); color: var(--fg); border: 1px solid rgba(201,160,100,.45); box-shadow: 0 8px 28px rgba(0,0,0,.28); }
 .setup-notice > span { min-width: 0; }
+.backup-notice-problem { display: block; margin-top: 3px; color: var(--fg-2); }
+.backup-notice-problem[hidden] { display: none; }
 .setup-notice a, .setup-notice-close { flex: none; }
 .setup-notice a { font-weight: 600; color: var(--fg); text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
 .setup-notice-close { height: 24px; width: 24px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--fg-2); font-size: 16px; line-height: 1; }

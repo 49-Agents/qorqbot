@@ -1,5 +1,4 @@
 """The briefing sent as the first input to a waking or newly opened conversation."""
-import isolated_cli_environment  # noqa: F401 - isolate before importing Qorqut
 
 import json
 import sys

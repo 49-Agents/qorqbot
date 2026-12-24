@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 import qorqut
 from qorqut.bootstrap import agentic_migration
 from qorqut.composition.assembly import host_assembly
@@ -299,10 +300,13 @@ class AgenticMigrationOpenerTest(OpenerCase):
 
 PACKAGE = Path(qorqut.__file__).resolve().parent
 # Compositions that are never compared with an existing store, by file and enclosing function: the core-only reference
-# of two checks, and the composition of a new store, which has no record.
+# of two checks, the composition of a new store, which has no record, and the two descriptions of a store that is lost. These
+# two are handed to ``snapshot_database``, which reads the record of the saved store and composes with it.
 WITHOUT_A_STORE = {("composition/assembly.py", "require_selected_storage"),
                    ("composition/assembly.py", "require_additive_registrations"),
-                   ("bootstrap/initialize.py", "seed_instance")}
+                   ("bootstrap/initialize.py", "seed_instance"),
+                   ("storage/restore.py", "_store_database"),
+                   ("storage/plain_copy.py", "_store")}
 # Calls that pass a literal ``tables=()`` because they mean "no record", by file and enclosing function. None today: a
 # store that is opened always has its record read, and a new store is composed without the keyword.
 NO_RECORD_MEANT = set()
@@ -318,7 +322,11 @@ DATABASES = {("composition/assembly.py", "open_database"): 1, ("composition/asse
              # Its assembly is ``readback(paths.database)``: composed from what the store records.
              ("migration/telegram_tables.py", "apply"): 1,
              ("storage/recovery.py", "snapshot_database"): 1,
-             # Already fails on every installation: it passes no assembly at all.
+             # The restore's two descriptions of a lost store (see WITHOUT_A_STORE), then the restored store itself: the copy
+             # keeps the assembly of ``snapshot_database``, the others are composed from what the restored store records.
+             ("storage/restore.py", "_store_database"): 1, ("storage/plain_copy.py", "_store"): 1,
+             ("storage/plain_copy.py", "_close"): 1, ("storage/restore.py", "_finish"): 1,
+             # Its assembly is composed from what the store records.
              ("storage/routine_cost_repair.py", "main"): 1}
 
 

@@ -863,9 +863,13 @@ def end_orphans(machine, view, done, *, force, poll, term_wait=TERM_WAIT, kill_w
         if not force:
             raise CutoverError('client_did_not_end', f'leftover process(es) of the client {stuck} did not end within {term_wait:g} s of SIGTERM; '
                                're-run with --force to kill them')
+        killed = []
         for item in stuck:
-            _try(machine.kill, item)
-        done.append(f'SIGKILL to {stuck} (--force)')
+            if machine.alive(item, members[item]):  # right before its own kill, as in ``end_client``
+                _try(machine.kill, item)
+                killed.append(item)
+        if killed:
+            done.append(f'SIGKILL to {killed} (--force)')
         deadline = machine.now() + kill_wait
         while any(machine.alive(item, members[item]) for item in stuck) and machine.now() < deadline:
             machine.sleep(poll)
@@ -930,9 +934,14 @@ def end_client(machine, view, done, *, force, wait_seconds, poll, term_wait=TERM
             raise CutoverError('client_did_not_end', f'{view["client"]} pid {pid} did not end within {term_wait:g} s of SIGTERM '
                                f'(still running: {stuck}); re-run with --force to kill it')
         tokens = {pid: start, **members}
+        killed = []
         for item in stuck:
-            _try(machine.kill, item)
-        done.append(f'SIGKILL to {stuck} (--force)')
+            # Checked again right before its own kill: the kills before it take time, and a freed pid can be another process by now.
+            if machine.alive(item, tokens[item]):
+                _try(machine.kill, item)
+                killed.append(item)
+        if killed:
+            done.append(f'SIGKILL to {killed} (--force)')
         deadline = machine.now() + kill_wait
         while (machine.alive(pid, start) or remaining()) and machine.now() < deadline:
             machine.sleep(poll)

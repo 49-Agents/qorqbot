@@ -7,7 +7,8 @@ nothing on a board.
 
 Who may act is decided by the Task. Its recorded worker marks steps done and adds steps; so may the coordinator and the
 installation owner. Only the coordinator or the owner skips a step, which is how a worker's question about a step is
-answered, and only they confirm a step that waits for confirmation.
+answered, and only they confirm a step that waits for confirmation. A call repeated with its key is given its saved
+answer only while the caller may still take that action on the Task (``TaskPlans.replay``).
 
 What is the same for any run the host owns (the check lookup, the engine call outside the database transaction, the
 notices, the step's context and hooks, the answer) is the step runner's, ``qorqut.agents.step_runner``. This module is
@@ -41,6 +42,7 @@ the coordinator when it has none (``TaskPlans.check_references``).
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import sqlite3
@@ -52,6 +54,7 @@ from qorqut_operations.application.plans import IDENTITY, TEXT, PlanBuilder, ref
 from qorqut_operations.contracts import DomainError, Principal, plain
 from qorqut_operations.tasks.events import announce_step, settle_submissions, step_announced
 from qorqut_operations.tasks.lookup import LOCATED
+from qorqut_operations.tasks.relocation import moved_location, namespace
 from qorqut_operations.tasks.schema import CLOSED_STATES
 from qorqut_operations.tasks.scope import task_context, task_namespace
 from qorqut_operations.tasks.types import (CHECK_SCHEMA, CONTEXT_SCHEMA, HOOKS_SCHEMA, NOTIFY_SCHEMA, PLAN_STEP_LIMIT,
@@ -60,7 +63,7 @@ from qorqut_operations.tasks.types import (CHECK_SCHEMA, CONTEXT_SCHEMA, HOOKS_S
 
 from qorqut.agents.attention import task_workers
 from qorqut.agents.step_runner import (AWAITING, FINISHED, OUTCOME_LIMIT, SIGNOFF_DECIDED, Home, Sides, StepRunner,
-                                       field_of, handed_in, run_views, tagged)
+                                       field_of, handed_in, run_views, skip_warning, tagged, unknown_outcome)
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
 PLAN_OPERATIONS = ('tasks_step_done', 'tasks_step_add', 'tasks_step_skip', 'tasks_step_confirm')
@@ -250,11 +253,13 @@ class TaskPlans:
         self.tasks = runtime.domains.tasks
         self.runner = StepRunner(runtime)
         self.outcomes, self.lock = {}, threading.Lock()
+        # Where this thread's call found a Task it named by id alone (``locate``).
+        self.found = threading.local()
 
     def register(self):
         common = dict(supports_signoff=False, scope_kinds=frozenset({'project', 'global'}),
                       global_capability='read_global_context', resolve_namespace=task_namespace,
-                      locate_scope=self.tasks.lookup, external=self.external, apply=self.apply)
+                      locate_scope=self.locate, external=self.external, apply=self.apply)
         shared = {**SCOPE, 'task_id': IDENTITY, 'rationale': TEXT}
         inputs = {
             'tasks_step_done': ({'step_id': STEP, 'note': {'type': 'string', 'maxLength': 1000,
@@ -278,7 +283,8 @@ class TaskPlans:
         for name, (properties, required) in inputs.items():
             self.app.registry.register(OperationDescriptor(
                 name, schema({**shared, **properties}, required), description=DESCRIPTIONS[name] + LOCATED,
-                prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, uow), **common))
+                prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, uow),
+                replay_validator=lambda ctx, args, saved, uow, op=name: self.replay(op, ctx, args, uow), **common))
         # ``tasks_get`` shows where the plan stands through this reading.
         self.tasks.plan_steps = self.steps
         # ``tasks_delegate`` copies a named template's steps into the Task through this one.
@@ -349,11 +355,16 @@ class TaskPlans:
 
     @staticmethod
     def check(name, ctx, task, uow):
-        """Refuse a caller who may not take this action on the Task's plan; returns whether it is the coordinator or the owner."""
+        """Refuse a new call on the Task's plan, for the Task's state and then for the caller; returns as ``allowed`` does."""
         if not attributes(task)['plan']:
             raise DomainError('validation_error', 'This Task has no plan; work from its brief')
         if task['status'] in CLOSED_STATES:
             raise DomainError('validation_error', 'This Task is closed; its plan takes no more changes')
+        return TaskPlans.allowed(name, ctx, task, uow)
+
+    @staticmethod
+    def allowed(name, ctx, task, uow):
+        """Refuse a caller who may not take this action on the Task; returns whether it is the coordinator or the owner."""
         if ctx.principal_kind == 'agent':
             lead = ctx.principal_id == configured_ordubashy(uow)
             if not lead and ctx.principal_id not in task_workers(task):
@@ -394,6 +405,47 @@ class TaskPlans:
     def new_step(arguments):
         """The step ``tasks_step_add`` was asked for, as a plan step: its text and the fields it names."""
         return {'text': arguments['text'], **{item: arguments[item] for item in STEP_FIELDS if arguments.get(item) is not None}}
+
+    # -- saved answers ------------------------------------------------------------------------------------------------
+
+    def locate(self, ctx, arguments, uow):
+        """The Task lookup, remembering where it found a Task named by its id alone, for ``refuse_as_new``."""
+        arguments, found = self.tasks.lookup(ctx, arguments, uow)
+        self.found.call = (ctx.request_id, found)
+        return arguments, found
+
+    def replay(self, name, ctx, arguments, uow):
+        """Run by the engine before it returns a saved answer. The caller must still be allowed the action on the Task,
+        wherever the Task is now; how far the plan or the Task has got since takes nothing from that caller. A caller who
+        is no longer allowed it is refused as a new call would be."""
+        arguments = plain(arguments)
+        try:
+            scoped = task_context(ctx, arguments, uow)
+            task = uow.repository('tasks', project_id=scoped.project_id).get(arguments['task_id'])
+            if task is None:
+                moved = moved_location(uow, scoped.project_id, arguments['task_id'])
+                if moved is not None:
+                    scoped = self.moved_context(name, scoped, moved, uow)
+                task = self.tasks.require(scoped, uow, arguments['task_id'])
+            self.allowed(name, scoped, task, uow)
+        except DomainError:
+            self.refuse_as_new(name, ctx, arguments, uow)
+            raise
+
+    def moved_context(self, name, ctx, project_id, uow):
+        """The caller's context in the project that holds the Task now, once the operation is allowed there."""
+        ctx = replace(ctx.select_project(project_id), review_project_id=project_id)
+        self.app.authorize(ctx, self.app.registry.get(name), (), uow, namespace=namespace(project_id))
+        return ctx
+
+    def refuse_as_new(self, name, ctx, arguments, uow):
+        """Raise what a new call with these arguments is refused with: it looks for the Task where the call points, and
+        at the Task's state before the caller's place on it."""
+        request, found = getattr(self.found, 'call', (None, None))
+        if request == ctx.request_id and found and found.startswith('project:'):
+            ctx = self.moved_context(name, ctx, found.removeprefix('project:'), uow)
+        ctx = task_context(ctx, arguments, uow)
+        self.check(name, ctx, self.tasks.require(ctx, uow, arguments['task_id']), uow)
 
     # -- the plan's references ---------------------------------------------------------------------------------------
 
@@ -479,12 +531,16 @@ class TaskPlans:
         answer, following = self.runner.apply(home, ctx, outcome, uow)
         result = {'task_id': plan.arguments['task_id'], **answer}
         waiting = following is not None and following.get('awaiting_review')
-        if outcome.blocked:
-            result['hint'] = (f"Step {following['id']} could not be checked, so it is not finished: the check tool could not "
+        unknown, warning = unknown_outcome(outcome), skip_warning(outcome)
+        if unknown:
+            result['hint'] = (f"Step {outcome.checked} is not finished: its check tool may have run, but what came of it is "
+                              f'unknown ({outcome.blocked}), so it is not run again. ' + self.recovery(ctx, unknown))
+        elif outcome.blocked:
+            result['hint'] = (f"Step {outcome.checked} could not be checked, so it is not finished: the check tool could not "
                               f"give a verdict ({outcome.blocked}). Mark the step done again to have it checked again, or ask "
                               'the coordinator to skip it.')
         elif outcome.verdict:
-            result['hint'] = (f"Step {following['id']} is not finished: its check tool did not pass it. Feedback: "
+            result['hint'] = (f"Step {outcome.checked} is not finished: its check tool did not pass it. Feedback: "
                               f"{outcome.verdict[1] or 'none given'} Fix what it names and mark the step done again.")
         elif following is None:
             result['hint'] = 'Every step is finished. Verify the result, then close the Task with tasks_complete.'
@@ -502,7 +558,26 @@ class TaskPlans:
         elif following.get('feedback'):
             result['hint'] = (f"Step {following['id']} was sent back: {following['feedback']} "
                               'The worker fixes it and marks the step done again.')
+        if warning:
+            result['hint'] = ' '.join(filter(None, (warning, result.get('hint'))))
         return result
+
+    @staticmethod
+    def recovery(ctx, attempt):
+        """How the caller settles a check whose outcome is unknown. Only the agent or owner whose check it was is given its
+        invocation id: the receipt belongs to that actor, and nobody else can read or reconcile it."""
+        skip = 'Or ask the coordinator to skip the step.'
+        kind = 'agent' if ctx.principal_kind == 'agent' else 'owner'
+        if attempt['actor'] != {'actor_id': ctx.principal_id, 'actor_kind': kind}:
+            return 'Only the one who started this check can settle it. ' + skip
+        call = attempt['invocation_id']
+        operator = 'the authorized operator settles it with the trusted local recovery procedure for tool receipts'
+        if kind == 'owner':
+            return (f'The call is {call}: {operator}, and then you mark the step done again to have it checked again. '
+                    'Or skip the step.')
+        return (f'Find out what the tool did. Read its receipt with tools.receipt in your agentic helper, invocation_id {call}, '
+                'and record what you found with tools.reconcile, only with evidence for it. Then mark the step done again to '
+                f'have it checked again. If you cannot use the helper, {operator}. {skip}')
 
     @staticmethod
     def refusal(error, name, arguments, run):

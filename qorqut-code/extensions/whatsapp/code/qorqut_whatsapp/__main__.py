@@ -9,7 +9,7 @@ from uuid import UUID
 
 from qorqut.private_files import fsync_directory, require_private_directory, write_private_file
 from qorqut_operations.contracts import DomainError
-from . import binding
+from . import binding, privacy
 
 
 PRIVACY_OPTION = b"privacy-file"      # the option's name is in the bytes of every helper that knows it
@@ -107,7 +107,8 @@ def pair_command(instance, settings):
     data = require_private_directory(binding.data_path(instance), create=True)
     temporary = require_private_directory(data / "tmp", create=True)
     require_private_directory(Path(settings["socket"]).parent, create=True)
-    args = [settings["binary"], "serve", "--data-dir", str(data), "--socket", settings["socket"], "--pair", "--pair-only"]
+    args = [settings["binary"], "serve", "--data-dir", str(data), "--socket", settings["socket"], "--pair", "--pair-only",
+            "--privacy-file", str(privacy.path(instance))]
     return args, data, helper_environment(data, temporary)
 
 

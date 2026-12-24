@@ -17,6 +17,7 @@ import time
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import plain
 from qorqut_system import private_files
 

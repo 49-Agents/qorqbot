@@ -55,7 +55,8 @@ class SignoffNotes:
             effect_kind='read', read=lambda c,a,o,u:self.read(c,a,u)),
             OperationDescriptor('signoffs_comment', schema({**fields,
             'text': {'type':'string','minLength':1,'maxLength':20000}, 'refs': NOTE_REFS, 'summary': SUMMARY, 'relay': RELAY}, ('signoff_id','text')),
-            **common, complete_references=complete_signoff_id('signoffs_comment'), prepare=self.prepare, apply=self.apply))
+            **common, complete_references=complete_signoff_id('signoffs_comment'), prepare=self.prepare, apply=self.apply,
+            replay_validator=self.service.sources.validate_brief_replay))
 
     def context(self, ctx, args, uow):
         if args.get('scope') == 'global':

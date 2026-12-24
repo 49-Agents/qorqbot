@@ -114,6 +114,12 @@ function mountPhoneWorkspace(root) {
     choose(!!showWork);
   };
   root.phoneReveal = choose;
+  // For something opened from Chat that shows in Work: goes there and returns the way back, or null when Work is already on screen.
+  root.phoneOpenWork = () => {
+    if (!root.matches('.phone-compact:not(.phone-show-work)') || bar.hidden) return null;
+    work.onclick();
+    return () => { if (active) chat.onclick(); };
+  };
   const observer = new MutationObserver(() => {
     if (!root.isConnected) dispose();
     else render();
@@ -145,6 +151,7 @@ function mountPhoneWorkspace(root) {
     root.style.removeProperty('--phone-work-nav-top');
     delete root.phoneSelect;
     delete root.phoneReveal;
+    delete root.phoneOpenWork;
   }
   return dispose;
 }

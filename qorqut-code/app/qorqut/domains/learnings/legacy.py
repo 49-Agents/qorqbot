@@ -787,7 +787,7 @@ class _Effects:
         if snapshot != expected_digest:
             _forbidden("An accepted factual record carries a different learning snapshot than its effective state.")
         expected_envelope = envelope.source_document(
-            expected_body, document_metadata(upload_values["kind"], metadata, refs, None))
+            expected_body, document_metadata(upload_values["kind"], metadata, refs))
         expected_source_digest = envelope.fingerprint(expected_envelope)
 
         # Source version: first version of this new upload, with the actual caller attribution and exact values.
@@ -858,7 +858,7 @@ class _Effects:
         if not isinstance(content, str):
             _forbidden("A prepared Context input payload has no source document.")
         parsed = envelope.parse(content)
-        expected_metadata = document_metadata(upload_values["kind"], metadata, refs, None)
+        expected_metadata = document_metadata(upload_values["kind"], metadata, refs)
         if parsed["body"] != expected_body or parsed["metadata"] != expected_metadata \
                 or envelope.fingerprint(content) != expected_source_digest:
             _forbidden("A prepared Context input payload is not the exact accepted learning source.")

@@ -2,7 +2,6 @@
 
 ``agent_cli_install`` is replaced by a stand-in that says which copy is selected, so nothing is downloaded and no real
 Claude Code or Codex runs. """
-import isolated_cli_environment
 
 import json
 import os

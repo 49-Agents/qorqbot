@@ -70,8 +70,10 @@ class RecoveryCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         for module in (recovery, full_recovery):
             for name, stand_in in (("verify_snapshot", lambda directory: SimpleNamespace(fingerprint="authored",
-                                                                                         root=self.paths.operations)),
-                                   ("restore_snapshot", lambda directory, target: Path(target).mkdir(exist_ok=True))):
+                                                                                         root=self.paths.operations,
+                                                                                         data={"files": []})),
+                                   ("restore_snapshot", lambda directory, target: (Path(target).mkdir(exist_ok=True),
+                                                                                  SimpleNamespace(data={"files": []}))[1])):
                 patcher = mock.patch.object(module, name, stand_in)
                 patcher.start()
                 self.addCleanup(patcher.stop)

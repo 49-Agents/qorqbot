@@ -15,6 +15,10 @@ The updater checks free space before copying: twice the bytes being saved plus 5
 | `operations/.runtime/agentic-verified` | Cached checks of saved instruction history. |
 | `config` | The instruction record, its history and temporary files from publishing the record. |
 | `operations/.runtime/artifacts` | Published agent roles and plugins. |
+| `operations/context-graph`, `operations/.runtime/context` | The Context store, which the update creates when it is missing. |
+| `private/mail-engine`, `private/slack`, `private/whatsapp`, `private/whatsapp-personal-send.key`, `private/whatsapp-setup.json` | The old places of extension files that the update moves. |
+| `private/extensions/` with `treg`, `mail`, `openrouter`, `slack`, `telegram`, `google`, `fastmail`, and WhatsApp's `binding.json`, `send.key` and `linking.json` | The new places of these files. |
+| `private/extensions/whatsapp/data` | Only while `private/whatsapp` still exists. The WhatsApp message index can be large, and no other update touches it. |
 
 The lifetime lock and `operations/.runtime/locks` are excluded: they carry no data and the lifetime lock is held during
 restore. Backup requests naming either lock or a parent folder are refused. A lock inside a saved folder is saved with

@@ -30,6 +30,11 @@ BUNDLED = ("qorqut-code/extensions/treg/", "qorqut-code/extensions/openrouter/",
            "qorqut-code/extensions/telegram/")
 BACKEND = ("qorqut-code/app/", "qorqut-code/qorqut-operations/", "qorqut-code/qorqut-context/",
            "qorqut-agentic/", "dependencies/", "qorqut-code/tools/")
+# Application code the dashboard tests load or check, and the runner that runs both.
+DASHBOARD_INPUTS = ("qorqut-code/app/qorqut/transport/", "qorqut-code/app/qorqut/service/",
+                    "qorqut-code/app/qorqut/browser/", "qorqut-code/app/qorqut/extension_connections.py",
+                    "qorqut-code/tools/run_tests.py", "qorqut-code/tools/test_env.py",
+                    "qorqut-code/tools/remote_tests.py")
 # The system layer ships in the package and is imported by every first-party package: its tests and the packaging
 # checks both depend on it.
 LAYER = ("qorqut-system/",)
@@ -53,11 +58,13 @@ def select(paths, *, full=False):
             selected.update(backend=True, distribution=True, connectors=True)
         elif path.startswith(BUNDLED):
             selected.update(backend=True, distribution=True)
+            if "/assets/" in path:  # The extension's part of the dashboard, which the dashboard tests load.
+                selected["dashboard"] = True
         elif path.startswith("qorqut-code/dashboard/"):
             selected["dashboard"] = True
         elif path.startswith(BACKEND):
             selected["backend"] = True
-            if path.startswith(("qorqut-code/app/qorqut/transport/", "qorqut-code/app/qorqut/service/")):
+            if path.startswith(DASHBOARD_INPUTS):
                 selected["dashboard"] = True
         else:
             # New/unclassified build inputs must get coverage, not silently skip it.

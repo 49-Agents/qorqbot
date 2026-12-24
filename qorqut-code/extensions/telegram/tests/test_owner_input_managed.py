@@ -6,6 +6,11 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+import sys
+from pathlib import Path
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut.native_chat.contracts import InputResult, RESULT_DEFERRED, RESULT_REJECTED, STATE_SUBMITTED, STATE_UNCERTAIN
 from qorqut_telegram import owner_input
 from qorqut_telegram.owner_input import DEFERRALS, NOTICE_REASONS, OwnerInputs

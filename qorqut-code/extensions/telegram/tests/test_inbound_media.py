@@ -10,6 +10,10 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, new_id
 from qorqut_operations.storage.database import Database
@@ -188,10 +192,27 @@ class NormalizeMediaTests(unittest.TestCase):
     def test_filename_is_capped_at_a_utf8_boundary_and_audio_types_match(self):
         descriptor = normalize_update(update("document", attachment(file_name="é" * 200)))["media"][0]
         self.assertLessEqual(len(descriptor["file_name"].encode()), 255)
-        try:
-            from qorqut_openrouter.client import AUDIO_TYPES as reference
-        except ImportError:
+        # The transcription extension is optional. Its bundled code folder is used for this test alone when it is
+        # present; an installed package of the same name is used otherwise. Only a genuinely absent extension skips,
+        # and a present but broken one fails the test instead of hiding behind the skip.
+        from importlib.util import find_spec
+        bundled = Path(__file__).resolve().parents[2] / "openrouter" / "code"
+        if not bundled.is_dir() and find_spec("qorqut_openrouter") is None:
             self.skipTest("The optional transcription extension is not installed")
+        saved_path = list(sys.path)
+        saved_modules = {name: module for name, module in sys.modules.items()
+                         if name == "qorqut_openrouter" or name.startswith("qorqut_openrouter.")}
+        try:
+            if bundled.is_dir():
+                sys.path.insert(0, str(bundled))
+            from qorqut_openrouter.client import AUDIO_TYPES as reference
+        finally:
+            sys.path[:] = saved_path
+            for name in [name for name in sys.modules
+                         if (name == "qorqut_openrouter" or name.startswith("qorqut_openrouter."))
+                         and name not in saved_modules]:
+                del sys.modules[name]
+            sys.modules.update(saved_modules)
         self.assertEqual(AUDIO_TYPES, reference)
 
 

@@ -176,7 +176,7 @@ python3 qorqut-code/tools/run_tests.py --suite all
 
 Options:
 
-- `--suite app|system|tools|distribution|context|ci|dashboard|all` selects the suite (default: app).
+- `--suite app|system|tools|distribution|context|ci|email|telegram|dashboard|all` selects the suite (default: app).
 - `--jobs N` shards the suite's files over N worker processes (default `max(1, min(6, cpu_count - 2))`), scheduled slowest first from the timing cache.
 - `--changed [BASE]` runs only the test files affected by the diff against BASE (default `origin/dev`).
 - `--list` prints the selection and the reason for each file and runs nothing.
@@ -214,7 +214,9 @@ save about half the time; four workers (`--jobs 4`) bring what is left down to a
 
 Dashboard Node checks are part of the same runner:
 `python3 qorqut-code/tools/run_tests.py --suite dashboard`; browser-dependent checks
-report skips when their optional browser is absent. Backend tests also need `psutil`
+report skips when their optional browser is absent. With `--require-browser` the run fails
+when Playwright's Chromium or a command-line Chrome is missing, or when a case was skipped
+for lack of one. Backend tests also need `psutil`
 for mocked macOS process adapters on Linux. The migration, managed-witness and
 staging-preflight tests exercise upgrade boundaries. Startup does not implicitly
 migrate an old installation.

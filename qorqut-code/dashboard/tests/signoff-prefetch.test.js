@@ -423,3 +423,196 @@ browserTest('a Signoff that is a question or a report shows its header with no d
     assert.deepEqual(errors,[]);
   } finally { await close(); }
 });
+
+// Control each idle turn independently, including callbacks scheduled by a replacement list or card.
+const groupChip=group=>'[data-signoff-group="'+group+'"]';
+const detailRequests=(ids,status=200)=>ids.map(id=>['/root/signoffs/'+id,status,null]);
+const drainQueue=page=>page.waitForFunction(()=>!sgPrefetchBusy && !sgPrefetchQueue.length && !rig.active);
+async function controlledQueue(t,group='read') {
+  const {page,errors,close}=await open(rig=>{
+    for(let i=1;i<=5;i++) {
+      const created_at=new Date(Date.now()-(10-i)*60000).toISOString();
+      rig.add(rig.make.acknowledge('r'+i,{created_at}));
+      rig.add(rig.make.questionnaire('q'+i,{created_at}));
+      rig.add(rig.make.approval('m'+i,{created_at,operation_name:'telegram_send',preview:{effects:['To: Name '+i],changes:[]}}));
+    }
+  });
+  t.after(async()=>{await close();assert.deepEqual(errors,[]);});
+  await page.waitForSelector(groupChip(group));
+  await page.evaluate(()=>{
+    const idle=new Map();
+    let next=0;
+    window.requestIdleCallback=fn=>{idle.set(++next,fn);return next;};
+    window.cancelIdleCallback=id=>idle.delete(id);
+    rig.runIdle=()=>{
+      const batch=[...idle.values()];
+      idle.clear();
+      for(const fn of batch)fn({didTimeout:false,timeRemaining:()=>20});
+    };
+    // Count consumers as well as requests. A recipient or a foreground card can share a GET.
+    const read=window.sgReadSignoff;
+    rig.reads=[];rig.active=rig.peak=0;
+    window.sgReadSignoff=async(...args)=>{
+      rig.reads.push(args[1]);
+      rig.peak=Math.max(rig.peak,++rig.active);
+      try {return await read(...args);} finally {rig.active--;}
+    };
+  });
+  await hold(page,group==='message'?/^\/root\/signoffs\/m1$/:/^\/root\/signoffs\/r1$/);
+  if(group==='message')await page.evaluate(()=>{
+    rig.others=rig.hold((method,path)=>method==='GET' && /^\/root\/signoffs\/m[234]$/.test(path));
+  });
+  await page.click(groupChip(group));
+  await page.waitForSelector('[data-queue-id="'+(group==='message'?'m1':'r1')+'"]');
+  const capture=async stage=>{
+    const state=await page.evaluate(()=>({
+      reads:rig.reads,peak:rig.peak,cached:[...sgDetails.keys()].sort(),revision:sgDetails.get('r1')?.status_revision,
+      wire:rig.log.filter(r=>r.method==='GET' && /^\/root\/signoffs\/[^/?]+$/.test(r.path)).map(r=>[r.path,r.status??'pending',r.ifNoneMatch]),
+      view:{selected:document.querySelector('#queue [aria-current="true"]')?.dataset.signoffGroup??null,
+        title:document.querySelector('.agfocus-surface-title').textContent,
+        rows:[...document.querySelectorAll('.focus-queue-row')].map(el=>[el.dataset.queueId,el.querySelector('.focus-queue-title').textContent])},
+    }));
+    t.diagnostic(JSON.stringify({stage,...state}));
+    return state;
+  };
+  return {page,capture};
+}
+
+async function startFirstReport(page) {
+  await page.evaluate(()=>rig.runIdle());
+  await page.waitForFunction(()=>rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/r1' && r.status===undefined));
+}
+
+for(const move of ['close','switch'])for(const phase of ['before idle','with the first read held']) {
+  browserTest('queue cancellation on '+move+' '+phase,async t=>{
+    const {page,capture}=await controlledQueue(t);
+    const held=phase!=='before idle', switching=move==='switch';
+    if(held)await startFirstReport(page);
+    const first=held?['r1']:[];
+    assert.deepEqual((await capture('open')).wire,detailRequests(first,'pending'));
+    await page.click(groupChip(switching?'question':'read'));
+    await page.waitForSelector('[data-queue-id="r1"]',{state:'detached'});
+    if(switching)await page.waitForSelector('[data-queue-id="q1"]');
+    // A newer copy saved by another reader must survive the old response.
+    if(held && switching)await page.evaluate(()=>{sgDetails.set('r1',{...rig.signoffs.r1,status_revision:2,title:'Updated report'});});
+    const left=await capture('left');
+    await page.evaluate(()=>{rig.runIdle();gate.release();});
+    await drainQueue(page);
+    const after=await capture('drained');
+    const fresh=switching?['q1','q2','q3']:[];
+    assert.equal(after.view.selected,switching?'question':null);
+    assert.deepEqual(after.view.rows,switching?[1,2,3,4,5].map(i=>['q'+i,'Question q'+i]):[]);
+    if(switching)assert.equal(after.view.title,'Questions · 5');
+    assert.deepEqual(after.view,left.view);
+    assert.deepEqual(after.wire,detailRequests([...first,...fresh]));
+    assert.deepEqual(after.cached,[...fresh,...left.cached]);
+    assert.equal(after.revision,held && switching?2:undefined);
+    assert.ok(after.peak<=1);
+  });
+}
+
+browserTest('queue cancellation during extension loading stops the first GET before it starts',async t=>{
+  const {page,capture}=await controlledQueue(t);
+  await page.evaluate(()=>{
+    const loading=new Promise(resolve=>{rig.loaded=resolve;});
+    window.extensionsLoad=()=>loading;
+    rig.runIdle();
+  });
+  assert.deepEqual((await capture('loading extensions')).reads,['r1']);
+  await page.click(groupChip('read'));
+  await page.waitForSelector('[data-queue-id="r1"]',{state:'detached'});
+  await page.evaluate(()=>{gate.release();rig.loaded();});
+  await drainQueue(page);
+  const after=await capture('extensions loaded');
+  assert.deepEqual(after.wire,[]);
+  assert.deepEqual(after.cached,[]);
+  assert.equal(after.view.selected,null);
+});
+
+browserTest('fresh queue reopened during the old first read gets its own first three in order',async t=>{
+  const {page,capture}=await controlledQueue(t);
+  await startFirstReport(page);
+  await page.click(groupChip('read'));
+  await page.waitForSelector('[data-queue-id="r1"]',{state:'detached'});
+  await page.click(groupChip('read'));
+  await page.waitForSelector('[data-queue-id="r1"]');
+  await page.evaluate(()=>{
+    rig.runIdle();
+    // The old GET already has its gate. Hold the next request to inspect the cache between reads.
+    rig.next=rig.hold((method,path)=>method==='GET' && /^\/root\/signoffs\/r\d$/.test(path));
+  });
+  const reopened=await capture('reopened');
+  await page.evaluate(()=>gate.release());
+  await page.waitForFunction(()=>rig.count('GET',/^\/root\/signoffs\/r\d$/)>1 || !sgPrefetchBusy);
+  const checking=await capture('next request');
+  const etag=await page.evaluate(()=>etagCache.get('/api/root/signoffs/r1')?.etag);
+  await page.evaluate(()=>rig.next.release());
+  await drainQueue(page);
+  const after=await capture('fresh queue drained');
+  assert.deepEqual(reopened.wire,detailRequests(['r1'],'pending'));
+  assert.deepEqual(reopened.view,{selected:'read',title:'To read · 5',rows:[1,2,3,4,5].map(i=>['r'+i,'Report r'+i])});
+  assert.deepEqual(after.view,reopened.view);
+  assert.equal(typeof etag,'string');
+  assert.deepEqual(checking.cached,[]);
+  assert.deepEqual(checking.wire,[...detailRequests(['r1']),['/root/signoffs/r1','pending',etag]]);
+  assert.deepEqual(after.wire,[...detailRequests(['r1']),['/root/signoffs/r1',304,etag],...detailRequests(['r2','r3'])]);
+  assert.deepEqual(after.reads,['r1','r1','r2','r3']);
+  assert.deepEqual(after.cached,['r1','r2','r3']);
+  assert.equal(after.peak,1);
+});
+
+browserTest('queue cancellation leaves the shared first read to the opened card and its own next report',async t=>{
+  const {page,capture}=await controlledQueue(t);
+  await startFirstReport(page);
+  await page.click('[data-queue-id="r1"]');
+  await page.waitForFunction(()=>rig.reads.length===2 && document.querySelector('.sg-attention-meta'));
+  const shared=await capture('shared with card');
+  await page.evaluate(()=>gate.release());
+  const respond='.sg-row[data-id="r1"] [data-sg="respond"]:not([disabled])';
+  await page.waitForSelector(respond);
+  await drainQueue(page);
+  const opened=await capture('card ready');
+  await page.evaluate(()=>rig.runIdle());
+  await drainQueue(page);
+  const after=await capture('card idle');
+  assert.deepEqual(shared.reads,['r1','r1']);
+  assert.deepEqual(shared.wire,detailRequests(['r1'],'pending'));
+  assert.deepEqual(opened.view,{selected:'read',title:'Report r1',rows:[]});
+  assert.deepEqual(opened.wire,detailRequests(['r1']));
+  assert.deepEqual(opened.cached,['r1']);
+  assert.deepEqual(after.view,opened.view);
+  assert.deepEqual(after.wire,detailRequests(['r1','r2']));
+  assert.deepEqual(after.cached,['r1','r2']);
+  assert.equal(await page.locator(respond).isVisible(),true);
+});
+
+browserTest('queue cancellation preserves shared recipient reads and their labels on reopen',async t=>{
+  const {page,capture}=await controlledQueue(t,'message');
+  await page.waitForFunction(()=>rig.count('GET',/^\/root\/signoffs\/m\d$/)===4);
+  await page.evaluate(()=>rig.runIdle());
+  await page.waitForFunction(()=>rig.reads.length===5);
+  const shared=await capture('shared with recipient');
+  await page.click(groupChip('message'));
+  await page.waitForSelector('[data-queue-id="m1"]',{state:'detached'});
+  await page.evaluate(()=>gate.release());
+  // Keep m2 through m4 pending so recipient cache hits cannot hide a stale prefetch.
+  await page.waitForFunction(()=>sgDetails.has('m1') && (!sgPrefetchBusy || rig.reads.length>5));
+  await page.evaluate(()=>rig.others.release());
+  await drainQueue(page);
+  const closed=await capture('recipients finished');
+  await page.click(groupChip('message'));
+  await page.waitForFunction(()=>document.querySelector('[data-queue-id="m5"] .focus-queue-title')?.textContent==='Name 5');
+  await page.evaluate(()=>rig.runIdle());
+  await drainQueue(page);
+  const after=await capture('recipient labels');
+  const initial=['m1','m2','m3','m4'];
+  assert.deepEqual(shared.reads,[...initial,'m1']);
+  assert.deepEqual(shared.wire,detailRequests(initial,'pending'));
+  assert.equal(closed.view.selected,null);
+  assert.deepEqual(closed.view.rows,[]);
+  assert.deepEqual(closed.reads,shared.reads);
+  assert.deepEqual(closed.cached,initial);
+  assert.deepEqual(after.view,{selected:'message',title:'Messages · 5',rows:[1,2,3,4,5].map(i=>['m'+i,'Name '+i])});
+  assert.deepEqual(after.wire,detailRequests([...initial,'m5']));
+  assert.deepEqual(after.cached,[...initial,'m5']);
+});

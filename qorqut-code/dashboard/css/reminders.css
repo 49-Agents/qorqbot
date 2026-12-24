@@ -3,8 +3,7 @@
 .rem-fields dt{color:var(--fg-3)}
 .rem-fields dd{margin:0;min-width:0;overflow-wrap:anywhere}
 .rem-text{margin:0 0 12px}
-.rem-actions,.rem-snooze-presets,.rem-snooze-custom,.rem-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.rem-toolbar{margin-bottom:12px}
+.rem-actions,.rem-snooze-presets,.rem-snooze-custom{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .rem-snooze{margin-top:12px;display:flex;flex-direction:column;gap:8px}
 .rem-snooze-custom .inp{width:auto;flex:1;min-width:0}
 .rem-note{margin:8px 0 0;font-size:11px}
@@ -18,11 +17,6 @@
 .rem-form .rem-check input,.rem-inline input{width:auto;margin-right:6px}
 .rem-inline{margin-left:12px}
 .rem-link{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.rem-list{display:flex;flex-direction:column;gap:2px}
-.rem-row{display:flex;flex-direction:column;gap:2px;width:100%;padding:9px 10px;border:0;border-radius:10px;background:none;color:var(--fg);text-align:left}
-.rem-row:hover,.rem-row:focus-visible{background:var(--hover)}
-.rem-row-text{font:500 13px/20px var(--sans);overflow-wrap:anywhere}
-.rem-row-meta{font-size:11px}
 .rem-link-open{padding:0;border:0;background:none;text-decoration:underline;text-align:left}
 
 /* A mounted reminder detail reads inside the shared Focus sheet, which owns the padding. */

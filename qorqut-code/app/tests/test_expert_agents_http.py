@@ -4,7 +4,6 @@ Every route, what it hands the store and the runtime, what it answers, and the o
 header is refused before anything runs). The chat state and the older page are read from a real transcript fixture; a
 message opens and sends through a fake runtime; an attachment lands in the session's own work folder. Nothing here
 starts a host or a client. Needs the service extras (Starlette); without them the module is skipped."""
-import isolated_cli_environment  # before any Qorqbot import
 
 import asyncio
 from contextlib import contextmanager
@@ -247,6 +246,27 @@ class RouteTest(unittest.TestCase):
                 response = (self.get(tail, headers=headers) if method == "GET" else self.post(tail, body, headers=headers))
                 self.assertEqual((response.status_code, response.json()["error"]["code"]), (403, "forbidden"))
         self.assertEqual((self.store.calls, self.runtime.calls), ([], []))
+
+    def test_every_change_is_refused_whole_while_writes_are_paused_and_no_read_is(self):
+        self.runtime.status_view["open"] = False
+        self.surface.session_work.hold("backup")
+        for tail, body in (("sessions", {"class": "business-planner", "provider": "claude"}),
+                           (f"sessions/{SESSION}", {"name": "New", "state": "done"}),
+                           (f"sessions/{SESSION}/archive", None), (f"sessions/{SESSION}/seen", None),
+                           (f"sessions/{SESSION}/chat/messages", {"text": "hi", "idempotency_key": "key-000001"}),
+                           (f"sessions/{SESSION}/chat/interrupt", None),
+                           (f"sessions/{SESSION}/chat/options", {"model": "sonnet"})):
+            with self.subTest(tail=tail):
+                error = self.post(tail, body).json()["error"]
+                self.assertEqual((error["code"], error["message"]), ("maintenance", "Writes are unavailable during maintenance"))
+        error = self.post(f"sessions/{SESSION}/chat/attachments", b"bytes",
+                          headers={"X-File-Name": "note.txt", "Idempotency-Key": "key-000001"}).json()["error"]
+        self.assertEqual(error["code"], "maintenance")
+        self.assertFalse((self.work_folder / "uploads").exists())
+        self.assertEqual((set(self.store.names()) - {"get"}, set(self.runtime.names())), (set(), set()))
+        self.assertEqual(self.get("sessions").status_code, 200)
+        self.surface.session_work.release("backup")
+        self.assertEqual(self.post(f"sessions/{SESSION}/seen").status_code, 200)
 
     def test_an_installation_without_the_surface_is_not_found(self):
         self.api.runtime.expert_agents = None

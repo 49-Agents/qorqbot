@@ -12,6 +12,10 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_operations.application.engine import Application
 from qorqut_operations.contracts import DomainError, new_id
 from qorqut_operations.signoffs.inputs import validate_form

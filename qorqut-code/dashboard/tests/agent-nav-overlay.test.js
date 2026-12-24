@@ -171,6 +171,25 @@ browserTest('keyboard opens the menu, Escape restores the trigger, and long rost
   } finally {await browser.close();}
 });
 
+browserTest('Escape closes the menu while the pointer rests on its button; moving away and back opens it again',async()=>{
+  const {browser,page,errors}=await fixture();
+  try {
+    const open=()=>page.evaluate(()=>document.querySelector('.agent-nav-overlay').matches(':popover-open'));
+    await page.evaluate(()=>{
+      window.entered=[];
+      for(const name of ['agent-nav-trigger','agent-nav-overlay'])document.querySelector('.'+name).addEventListener('pointerenter',()=>entered.push(name));
+    });
+    // The menu opens over the button. After Escape the browser reports the resting pointer as entering the button once more.
+    await page.mouse.move(34,32);await page.waitForFunction(()=>entered.at(-1)==='agent-nav-overlay');
+    assert.equal(await open(),true);
+    await page.keyboard.press('Escape');await page.waitForFunction(()=>entered.length===3);
+    assert.equal(await page.evaluate(()=>entered.at(-1)),'agent-nav-trigger');assert.equal(await open(),false);
+    await page.mouse.move(420,780);await page.mouse.move(34,32);
+    await page.waitForFunction(()=>document.querySelector('.agent-nav-overlay').matches(':popover-open'));
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
 browserTest('touch opens and dismisses navigation without reserving a mobile sidebar',async()=>{
   const {browser,page,errors}=await fixture({mobile:true});
   try {

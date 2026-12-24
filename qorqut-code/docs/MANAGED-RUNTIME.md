@@ -280,6 +280,19 @@ but not those pins. Without this step the pinned manifest decides which tools an
 agent's identity is the pinned one. The step publishes what the installation lacks, moves each pin forward only, and gives
 Ordubashy the agent-control plugin when his profile has none; running it a second time changes nothing.
 
+A role that you changed keeps your changes. The step compares your `role.yaml` with the shipped role it came from: tool rules,
+skills and external connections that you changed stay, and the rest follows the release. The result is published under the next
+free number above your role's and the release's. A tool, skill or connection that this release no longer has is left out. When
+the shipped role yours came from is not known, the stricter of your rule and the release's rule counts for each tool. The
+step's output names for each agent what was kept and what could not be kept (`summary` and `named`); the packaged app writes
+the same lines to `.update-staging/carry-apply.log` and does not show them. The step also builds every active agent at its start and at its end. It fails with the
+agent's name and the reason when one cannot be built at the end; an agent that could not be built at the start either, for a
+reason outside its role, is only named, and its role and plugins stay as they were until the next update. Ordubashy is the
+exception: when he cannot be built at the end or his change is refused, the step always stops and says why, and the packaged app
+shows that sentence and puts the old version back. The sentence never quotes a setting or a text; the full reason is in the
+step's output (`details`) and in `.update-staging/carry-apply.log`. When he was already broken before the update, repair that first. `qorqut-code/tools/shipped_roles.py --write` adds a changed `role.yaml` of the product to the
+list of shipped roles; do this in the same commit as the role change.
+
 The owner-note handling of acknowledged reports ships as one change: the owner-input skill and the inbox checkpoint text
 (Ordubashy 1.97.0 and Learning Applier 1.32.0 carry the skill) together with `inbox_acknowledge`'s `note_refs` check. After
 the adoption `apply`, verify the version pinned in each agent profile and read the acknowledgement rule back from the

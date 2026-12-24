@@ -663,10 +663,29 @@ class Workflows:
             return self._result(conn, run_id, run_id, operation_id)
 
     def skip_step(self, run_id, step_id, actor, operation_id, reason):
-        """Close one unfinished step of a running run without doing it; the reason and who decided are recorded."""
+        """Close one unfinished step of a running run without doing it; the reason and who decided are recorded.
+
+        A skip is refused while the step's check tool runs, as long as nobody has settled its receipt and the process that
+        started it is alive or nobody can tell whether it is. Once that process is gone, the skip is accepted and says
+        that the tool may have run. After a hard stop of Qorqut the tool itself may still be running, with no time limit,
+        so look at its work before you go on.
+
+        A refused skip changes nothing, and the same request may be repeated once the check has ended. A check that was cut
+        short is closed with the skip: its attempt is ``blocked`` with the reason ``step_skipped``, or ``control_changed``
+        when the run was paused since. It keeps what its receipt says and never starts the tool afterwards.
+        """
         actor = normalize_actor(actor)
         text = self._plan_text(reason, "reason")
         fingerprint = self._fingerprint("skip_step", actor, run_id=run_id, step_id=step_id, reason=text)
+        with self.ctx.store.reader() as conn:
+            checks = [row[0] for row in conn.execute("SELECT invocation_id FROM run_attempts WHERE run_id = ? AND step_id = ? "
+                                                     "AND status = 'verifying'", (run_id, step_id))]
+        for invocation_id in checks:
+            try:
+                # Reading a receipt settles it when its process is known to be gone. Else it stays ``in_flight``.
+                self.tools.receipt(invocation_id)
+            except NotFoundError:
+                pass
         with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
             self.ctx.guard_overseer_admission(conn, run_id=run_id)
             run = self._run(conn, run_id)
@@ -679,18 +698,33 @@ class Workflows:
                                                (run_id, step_id)).fetchone()
             if state in FINISHED_STEP_STATES:
                 raise StateConflictError(f"step {step_id!r} is already {state}", details={"step_id": step_id})
+            # An attempt stays ``verifying`` until its outcome is recorded. Without a receipt its tool has not started, and
+            # ``_admit`` keeps it from starting once this transaction has committed.
+            attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND step_id = ? AND status = 'verifying'",
+                                   (run_id, step_id)).fetchone()
+            receipt = attempt and self.tools.recorded(conn, attempt["invocation_id"])
+            if receipt is not None and receipt["status"] == "in_flight":
+                raise StateConflictError(f"step {step_id!r} is being verified; it can be skipped once its check has ended",
+                                         details={"step_id": step_id})
             self._reserve(conn, run_id, operation_id, fingerprint)
             now = self.ctx.now()
             # Work that waited for review is withdrawn with the step; nothing is left to review.
             conn.execute("UPDATE run_attempts SET status = 'withdrawn', updated_at = ? "
                          "WHERE run_id = ? AND step_id = ? AND status = 'submitted'", (now, run_id, step_id))
             conn.execute("UPDATE run_steps SET state = 'skipped', completed_at = ?, completed_by = ?, completion_note = ?, "
-                         "verification = CASE WHEN verification = ? THEN 'none' ELSE verification END "
-                         "WHERE run_id = ? AND step_id = ?", (now, dumps(actor), text, AWAITING_REVIEW, run_id, step_id))
-            # ``withdrawn`` is recorded only for a step that waited for review, so its submitter can be told.
+                         "verification = ? WHERE run_id = ? AND step_id = ?",
+                         (now, dumps(actor), text, "none" if verification == AWAITING_REVIEW else
+                          "blocked" if attempt is not None else verification, run_id, step_id))
+            # ``withdrawn`` is recorded only for a step that waited for review, so its submitter can be told; ``unresolved``
+            # only when a check of the step may have run its tool and nobody has established what came of it.
             self._event(conn, run_id, "step_skipped", actor,
                         {"operation_id": operation_id, "step_id": step_id, "reason": text,
-                         **({"withdrawn": True} if verification == AWAITING_REVIEW else {})})
+                         **({"withdrawn": True} if verification == AWAITING_REVIEW else {}),
+                         **({"unresolved": True} if self._unresolved(conn, run_id, step_id) else {})})
+            if attempt is not None:
+                self._record_verification(conn, run_id, step_id, loads(attempt["actor"]), attempt["operation_id"], receipt,
+                                          None if receipt else {"code": "step_skipped", "details": {},
+                                                                "message": "the step was skipped before its check ran"})
             self._finish_if_done(conn, run_id, actor, now)
             return self._result(conn, run_id, run_id, operation_id)
 
@@ -1116,6 +1150,11 @@ class Workflows:
                     raise StateConflictError(f"step {step_id!r} awaits review; it is completed by its review",
                                              details={"step_id": step_id})
                 run, definition, view = self._ready_step(conn, run_id, step_id)
+                # The tool may have had its effect while its receipt is unresolved, so no new operation runs it again.
+                if self._unresolved(conn, run_id, step_id):
+                    raise StateConflictError(f"step {step_id!r} has an earlier check whose outcome is unknown; its receipt "
+                                             "needs reconciliation before the step can be checked again, or the step is skipped",
+                                             details={"step_id": step_id})
                 self._reserve(conn, run_id, operation_id, fingerprint)
                 invocation_id = ("wf-" + json_digest([run_id, operation_id])) if "verifier" in definition else None
                 details = {"control_generation": self._control_generation(conn, run_id),
@@ -1141,7 +1180,7 @@ class Workflows:
         self.ctx.hook("after_workflow_attempt_recorded", run_id=run_id, operation_id=operation_id)
         verifier_input = {"run_id": run_id, "step_id": step_id, "arguments": details["arguments"],
                           "output": output, "completion_note": completion_note}
-        receipt, error = None, None
+        receipt, error, started = None, None, False
         try:
             if retry:
                 try:
@@ -1151,20 +1190,26 @@ class Workflows:
                     # There is no receipt: no runtime effect has been dispatched.
                     receipt = None
             if receipt is None:
+                def admit(conn):
+                    self._admit(conn, run_id, step_id, operation_id, details["control_generation"])
+
+                def start(conn):
+                    nonlocal started
+                    admit(conn)
+                    # A receipt that is there already belongs to an identical call; then this one starts nothing.
+                    started = self.tools.recorded(conn, attempt["invocation_id"]) is None
                 with self.ctx.store.reader() as conn:
-                    current = self._run(conn, run_id)
-                    changed = (current["control"] != "running" or
-                               self._control_generation(conn, run_id) != details["control_generation"])
-                if changed:
-                    error = {"code": "control_changed", "message": "control changed before verifier dispatch", "details": {}}
-                else:
-                    receipt = self.tools.invoke(definition["verifier"], verifier_input, attempt["invocation_id"],
-                                                actor, selection,
-                                                expected_definition_revision=definition["verifier_revision"],
-                                                expected_code_revision=definition["verifier_code_revision"])["receipt"]
+                    admit(conn)
+                # Asked again in the transaction that saves the receipt: a pause, a skip or the end of an identical call comes
+                # before it or after it.
+                receipt = self.tools.invoke(definition["verifier"], verifier_input, attempt["invocation_id"],
+                                            actor, selection,
+                                            expected_definition_revision=definition["verifier_revision"],
+                                            expected_code_revision=definition["verifier_code_revision"],
+                                            admit=start)["receipt"]
         except AgenticError as exc:
             error = exc.to_dict()
-        return self._finish_verification(run_id, step_id, actor, operation_id, receipt, error)
+        return self._finish_verification(run_id, step_id, actor, operation_id, receipt, error, started)
 
     def _complete(self, conn, run_id, step_id, actor, note, output, verification, operation_id):
         now = self.ctx.now()
@@ -1182,60 +1227,101 @@ class Workflows:
             conn.execute("UPDATE runs SET control = 'completed', completed_at = ? WHERE run_id = ?", (now, run_id))
             self._event(conn, run_id, "completed", actor, {})
 
-    def _finish_verification(self, run_id, step_id, actor, operation_id, receipt, error):
+    def _admit(self, conn, run_id, step_id, operation_id, generation):
+        """Refuse to start a check when its run was paused or cancelled, its step skipped, or its attempt closed by an
+        identical call, since it was recorded."""
+        if self._run(conn, run_id)["control"] != "running" or self._control_generation(conn, run_id) != generation:
+            raise AgenticError("control changed before verifier dispatch", code="control_changed")
+        if self._skipped(conn, run_id, step_id):
+            raise AgenticError("the step was skipped before verifier dispatch", code="step_skipped")
+        if conn.execute("SELECT 1 FROM run_attempts WHERE run_id = ? AND operation_id = ? AND status = 'verifying'",
+                        (run_id, operation_id)).fetchone() is None:
+            raise StateConflictError("the check was closed before verifier dispatch", details={"step_id": step_id})
+
+    @staticmethod
+    def _unresolved(conn, run_id, step_id):
+        """Whether a check of the step may have run its tool without anybody knowing what came of it."""
+        return conn.execute("SELECT 1 FROM run_attempts a JOIN invocations i ON i.invocation_id = a.invocation_id "
+                            "WHERE a.run_id = ? AND a.step_id = ? AND i.status IN ('in_flight', 'indeterminate')",
+                            (run_id, step_id)).fetchone() is not None
+
+    @staticmethod
+    def _skipped(conn, run_id, step_id):
+        return conn.execute("SELECT 1 FROM run_steps WHERE run_id = ? AND step_id = ? AND state = 'skipped'",
+                            (run_id, step_id)).fetchone() is not None
+
+    def _finish_verification(self, run_id, step_id, actor, operation_id, receipt, error, started):
+        """Record what came of a check. ``started`` says whether this very call started the tool."""
         with self.ctx.store.lock(exclusive=True), self.ctx.store.transaction() as conn:
             self.ctx.guard_overseer_admission(conn, run_id=run_id)
-            run = self._run(conn, run_id)
             op = conn.execute("SELECT * FROM workflow_ops WHERE scope = ? AND operation_id = ?",
                               (run_id, operation_id)).fetchone()
             if op["result"] is not None:
                 return loads(op["result"])
-            attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND operation_id = ?",
-                                   (run_id, operation_id)).fetchone()
-            details = loads(attempt["details"])
-            if receipt is not None and receipt["status"] == "in_flight":
-                # Another completion call still owns this invocation; keep its reservation.
-                return {"run": self._view(conn, run_id), "operation_id": operation_id}
-            verdict = None
-            feedback, block = None, None
-            if error:
-                block = error["code"]
-                feedback = error["message"]
-                details["error"] = error
-            elif receipt["status"] == "succeeded":
-                output = receipt["output"]
-                if (not isinstance(output, dict) or type(output.get("passed")) is not bool
-                        or not isinstance(output.get("feedback"), str)):
-                    block, feedback = "invalid_verdict", "verifier must return {passed: bool, feedback: string}"
-                else:
-                    verdict, feedback = output["passed"], output["feedback"]
+            if receipt is None:
+                # An identical call may have started the tool since this one looked: its receipt says what came of it, and
+                # while the tool runs the check stays open. The call that started the tool has ended it, so it closes the check.
+                invocation_id, = conn.execute("SELECT invocation_id FROM run_attempts WHERE run_id = ? AND operation_id = ?",
+                                              (run_id, operation_id)).fetchone()
+                found = self.tools.recorded(conn, invocation_id)
+                if found is not None and found["actor"] == actor and not (started and found["status"] == "in_flight"):
+                    receipt, error = found, None
+            return self._record_verification(conn, run_id, step_id, actor, operation_id, receipt, error)
+
+    def _record_verification(self, conn, run_id, step_id, actor, operation_id, receipt, error):
+        """Record what came of a check on its attempt and step, and store it as the answer of its operation."""
+        run = self._run(conn, run_id)
+        attempt = conn.execute("SELECT * FROM run_attempts WHERE run_id = ? AND operation_id = ?",
+                               (run_id, operation_id)).fetchone()
+        details = loads(attempt["details"])
+        if receipt is not None and receipt["status"] == "in_flight":
+            # Another completion call still owns this invocation; keep its reservation.
+            return {"run": self._view(conn, run_id), "operation_id": operation_id}
+        verdict = None
+        feedback, block = None, None
+        if error:
+            block = error["code"]
+            feedback = error["message"]
+            details["error"] = error
+        elif receipt["status"] == "succeeded":
+            output = receipt["output"]
+            if (not isinstance(output, dict) or type(output.get("passed")) is not bool
+                    or not isinstance(output.get("feedback"), str)):
+                block, feedback = "invalid_verdict", "verifier must return {passed: bool, feedback: string}"
             else:
-                block = receipt["failure_code"] or receipt["status"]
-                feedback = (receipt.get("diagnostics") or {}).get("message") or f"verifier receipt is {receipt['status']}"
-            details["verdict"] = verdict
-            details["receipt"] = receipt
-            details["verifier_block_reason"] = block
-            if (run["control"] != "running"
-                    or self._control_generation(conn, run_id) != details["control_generation"]):
-                block = "control_changed"
-                details["control_state"] = run["control"]
-            status = "blocked" if block else ("verified" if verdict else "failed")
-            conn.execute("UPDATE run_attempts SET status = ?, feedback = ?, block_reason = ?, details = ?, updated_at = ? "
-                         "WHERE run_id = ? AND operation_id = ?",
-                         (status, feedback, block, dumps(details), self.ctx.now(), run_id, operation_id))
-            if status == "verified":
-                self._complete(conn, run_id, step_id, actor, attempt["note"], loads(attempt["output"]), "verified", operation_id)
-            else:
-                conn.execute("UPDATE run_steps SET verification = ? WHERE run_id = ? AND step_id = ?",
-                             (status, run_id, step_id))
-                self._event(conn, run_id, "verification_" + status, actor,
-                            {"operation_id": operation_id, "step_id": step_id, "feedback": feedback, "block_reason": block})
-            result = self._result(conn, run_id, run_id, operation_id)
-            if status == "blocked":
-                result = {"error": {
-                    "code": "verification_blocked", "message": f"verification blocked: {block}",
-                    "details": {**result, "reason": block, "attempt_recorded": True},
-                }}
-                conn.execute("UPDATE workflow_ops SET result = ? WHERE scope = ? AND operation_id = ?",
-                             (dumps(result), run_id, operation_id))
-            return result
+                verdict, feedback = output["passed"], output["feedback"]
+        else:
+            block = receipt["failure_code"] or receipt["status"]
+            feedback = (receipt.get("diagnostics") or {}).get("message") or f"verifier receipt is {receipt['status']}"
+        details["verdict"] = verdict
+        details["receipt"] = receipt
+        details["verifier_block_reason"] = block
+        if self._unresolved(conn, run_id, step_id):
+            details["unresolved"] = True
+        if (run["control"] != "running"
+                or self._control_generation(conn, run_id) != details["control_generation"]):
+            block = "control_changed"
+            details["control_state"] = run["control"]
+        elif self._skipped(conn, run_id, step_id):
+            # The recorded skip stands; the late outcome is kept on the attempt only.
+            block = "step_skipped"
+        status = "blocked" if block else ("verified" if verdict else "failed")
+        conn.execute("UPDATE run_attempts SET status = ?, feedback = ?, block_reason = ?, details = ?, updated_at = ? "
+                     "WHERE run_id = ? AND operation_id = ?",
+                     (status, feedback, block, dumps(details), self.ctx.now(), run_id, operation_id))
+        if status == "verified":
+            self._complete(conn, run_id, step_id, actor, attempt["note"], loads(attempt["output"]), "verified", operation_id)
+        else:
+            conn.execute("UPDATE run_steps SET verification = ? WHERE run_id = ? AND step_id = ? AND state != 'skipped'",
+                         (status, run_id, step_id))
+            self._event(conn, run_id, "verification_" + status, actor,
+                        {"operation_id": operation_id, "step_id": step_id, "feedback": feedback, "block_reason": block})
+        result = self._result(conn, run_id, run_id, operation_id)
+        if status == "blocked":
+            result = {"error": {
+                "code": "verification_blocked", "message": f"verification blocked: {block}",
+                "details": {**result, "reason": block, "attempt_recorded": True},
+            }}
+            conn.execute("UPDATE workflow_ops SET result = ? WHERE scope = ? AND operation_id = ?",
+                         (dumps(result), run_id, operation_id))
+        return result

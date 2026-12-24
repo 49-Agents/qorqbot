@@ -98,7 +98,8 @@ class HostTerminalWriters:
                 raise ValueError("Host writer timeout must be bounded")
             return QuiescenceProof("registered_host_terminals", "frozen")
         if any(self._sessions(timeout=timeout, socket=socket) for socket in self.sockets):
-            raise DomainError("recovery_not_quiescent", "Live host terminal sessions require explicit drain")
+            raise DomainError("recovery_not_quiescent", "Live host terminal sessions require explicit drain",
+                              details={"open_session": "terminal"})
         return QuiescenceProof("registered_host_terminals", "frozen")
 
     def thaw(self) -> None:
@@ -138,7 +139,8 @@ class ManagedHostWriters:
         if type(timeout) is not int or not 1 <= timeout <= 600:
             raise ValueError("Host writer timeout must be bounded")
         if self.running():
-            raise DomainError("recovery_not_quiescent", "Live managed agent sessions require explicit close", retryable=True)
+            raise DomainError("recovery_not_quiescent", "Live managed agent sessions require explicit close", retryable=True,
+                              details={"open_session": "agent"})
         return QuiescenceProof("registered_managed_hosts", "frozen")
 
     def thaw(self) -> None:

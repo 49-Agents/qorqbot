@@ -134,9 +134,11 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     from qorqut.expert_agents.service import build as build_expert_agents
     runtime.expert_agents = build_expert_agents(runtime, endpoint=endpoint)
     if nightly_maintenance is _DEFAULT_MAINTENANCE:
+        from qorqut.storage import backup_place
         from qorqut.storage.versioning import NightlyMaintenance
-        nightly_maintenance = NightlyMaintenance(runtime.database, runtime.paths, locks=runtime.locks,
-                                                 extensions=runtime.selection, git_enabled=True)
+        folder, check_place = backup_place.for_nightly(runtime.paths)
+        nightly_maintenance = NightlyMaintenance(runtime.database, runtime.paths, locks=runtime.locks, extensions=runtime.selection,
+                                                 backup_destination=folder, check_place=check_place, git_enabled=True)
     local = LocalFiles(runtime)
     from qorqut_context.integration.reading import PublishedContextText
     published_context = PublishedContextText(runtime.domains.shared_context)
@@ -202,6 +204,15 @@ def assemble(workspace, *, paths, origins, endpoint, bootstrap_token="", shell="
     runtime.freeze_registry()
     return create_app(runtime, dashboard_root=component(paths, 'dashboard'), authentication=authentication, origins=origins,
         compatibility=compatibility, terminals=terminals)
+
+
+def refused_start(error, code):
+    """The exit code of a start that failed with ``error``: ``code``, or the one that says the disk is the reason."""
+    from qorqut.service import no_room
+    if not no_room.stopped_by_disk(error):
+        return code
+    logging.getLogger(__name__).error(no_room.TEXT)
+    return no_room.EXIT_NO_ROOM
 
 
 def terminals_selected(args) -> bool:
@@ -384,8 +395,8 @@ def main(argv=None):
         restart.attach(server)
         server.run()
         if not server.started:
-            return 3
+            return refused_start(getattr(app.state, "start_error", None), 3)
         return restart.EXIT_RESTART if restart.requested() else 0
     except (DomainError, OSError, ValueError) as exc:
         logging.getLogger(__name__).error("Service configuration rejected: %s", exc)
-        return 1
+        return refused_start(exc, 1)

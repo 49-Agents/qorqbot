@@ -739,8 +739,22 @@ def ignore_hangup():
 
 
 def _signal_group(pid, number):
-    """Send ``number`` to the process group led by ``pid``, with the system call's own result and errors."""
-    os.killpg(pid, number)
+    """Send ``number`` to the process group led by ``pid``, with the system call's own result and errors.
+
+    macOS refuses the signal for a group whose processes have all ended and only wait to be collected. Linux accepts it
+    there, so that refusal is not an error here either."""
+    try:
+        os.killpg(pid, number)
+    except PermissionError:
+        if not darwin() or not _has_ended(pid):
+            raise
+
+
+def _has_ended(pid):
+    try:
+        return is_zombie(pid)
+    except ProcessLookupError:
+        return True
 
 
 def terminate_pid(pid):

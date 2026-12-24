@@ -1,7 +1,15 @@
 """One bounded error/result translation for both transports."""
 
+from contextvars import ContextVar
+from dataclasses import replace
+
 from qorqut_operations.contracts import DomainError, OperationResult, new_id
+from qorqut_operations.storage.database import REQUEST_TIMING
 from starlette.responses import JSONResponse
+
+
+# For one HTTP request: a call that says why its runtime refuses changes (``backup_notices.refusal``).
+PAUSE = ContextVar("pause", default=None)
 
 
 def http_status(result, *, created=False, statuses=None):
@@ -36,7 +44,19 @@ def http_status(result, *, created=False, statuses=None):
     return 422
 
 
+def _untouched(result):
+    """A change refused during a pause, before anything was done for it, says so and why. Without this mark the dashboard
+    cannot promise the owner that nothing happened, and it does not."""
+    why, timing = PAUSE.get(), REQUEST_TIMING.get()
+    if result.error["code"] != "maintenance" or why is None or timing is None or not timing.untouched:
+        return result
+    details = {**(result.error.get("details") or {}), "nothing_done": True, "pause": why()}
+    return replace(result, error={**result.error, "details": details})
+
+
 def response(result, *, created=False, statuses=None):
+    if result.status == "error":
+        result = _untouched(result)
     headers = {"Cache-Control": "no-store"}
     if result.status == "error" and result.error.get("retryable"):
         headers["Retry-After"] = "2"

@@ -163,9 +163,37 @@ Attempts contain their operation and invocation IDs, actor, submitted note and
 output, timestamps, verdict and bounded receipt diagnostics. The deterministic
 invocation ID lets an interrupted completion reuse its stored tool receipt after
 reopen. In-flight receipts remain pending; indeterminate or reconciled receipts
-cannot imply successful verification. Reconcile effects through the tool API,
-then explicitly use a new completion operation ID for another attempt. Retrying
-the old finalized operation raises the same saved exception, code and details.
+cannot imply successful verification. Retrying the old finalized operation raises
+the same saved exception, code and details.
+
+An attempt stays `verifying` until its outcome is recorded, and until then a
+completion under a new operation ID is refused. If its call was cut short, the
+identical `complete_step` (same operation ID, actor and request) takes
+it up again and goes by the receipt. A receipt read as `in_flight` becomes
+`indeterminate` once its process is known to be gone.
+
+| Receipt | The repeated call |
+| --- | --- |
+| none | Runs the tool, unless the run was paused or cancelled (`control_changed`) or the step skipped (`step_skipped`) since. |
+| `succeeded` | Records the saved verdict without running the tool again. |
+| `failed` | Is blocked with the receipt's failure code. |
+| `indeterminate` | Is blocked with `indeterminate`; the tool is not run again. |
+| `reconciled` | Is blocked with the receipt's failure code, or else `reconciled`; the tool is not run again. |
+| `in_flight` | Returns the current view and leaves the check to its process. |
+
+Identical calls may overlap. The tool is started by at most one of them, and only
+while the attempt is `verifying`. A call that fails before there is a receipt
+closes the attempt; the others then start nothing and raise the same saved
+exception. A call that fails after another one saved the receipt goes by that
+receipt, as in the table.
+
+While the receipt of an earlier check of the step is `in_flight` or
+`indeterminate`, a completion under a new operation ID is refused with
+`state_conflict`: the tool may have had its effect. Reconcile the effect through
+the tool API or skip the step. Reconciliation does not verify the step; only a
+new completion after it can, and it runs the tool again. If the attempt is still
+`verifying`, first repeat its identical call, which closes it without running the
+tool.
 
 A pause or cancel during verification is detected using the recorded control-event
 generation, including a pause followed by resume before the tool returns. The
@@ -174,6 +202,51 @@ actual verdict and receipt remain in the attempt, but it is blocked with
 with that underlying reason. Current control state is never
 overwritten. After resume, a new completion ID can verify again. Cancellation is
 terminal. A pause cannot undo a verifier's already executed external effects.
+
+### A check that does not end by itself
+
+A receipt stays `in_flight` when nobody can tell whether its process is gone, for
+example after a crash during a check followed by a change of the computer's name
+or a move of the store to another computer. In a Qorqut installation, marking the
+step done and skipping it are then both refused (`s1` is the step's ID):
+
+```text
+The plan refused this change: step 's1' is not ready
+The plan refused this change: step 's1' is being verified; it can be skipped once its check has ended
+```
+
+A workflow run's answers begin with `The run refused this change:` instead. The
+same answers are given while a check really runs. The person who owns the
+computer ends a stuck check:
+
+1. Make sure that the old tool is no longer running, also on the old computer if
+   the store was moved. If you cannot be sure, do not reconcile.
+2. Find the run, then read the `verifying` attempt's `invocation_id` and `actor`.
+   `<operations>` is the installation's operations folder. Use `paused` as the
+   state for a paused run.
+
+   ```sh
+   printf '%s\n' '{"operation":"workflows.list","arguments":{"state":"running"}}' |
+     qorqut-agentic --root <operations>/agentic --state <operations>/.runtime/agentic
+   printf '%s\n' '{"operation":"workflows.get","arguments":{"run_id":"<run_id>"}}' |
+     qorqut-agentic --root <operations>/agentic --state <operations>/.runtime/agentic
+   ```
+
+3. Reconcile the receipt. Use `effect_confirmed` when you have established that
+   the tool's effect happened, and `no_effect_confirmed` when you have
+   established that it did not.
+
+   ```sh
+   printf '%s\n' '{"operation":"tools.reconcile","arguments":{"invocation_id":"<invocation_id>","resolution":"no_effect_confirmed","note":"<who did this and why>","actor":{"actor_id":"<actor_id>","actor_kind":"<actor_kind>"}}}' |
+     qorqut-agentic --root <operations>/agentic --state <operations>/.runtime/agentic
+   ```
+
+   `actor` must be the one recorded on the receipt, so the record shows that actor
+   as the one who reconciled, not you. Say in `note` who did it and why.
+4. Skip the step, or have it checked again: the same caller marks it done with the
+   same note, evidence and output, which closes the old attempt without running
+   the tool, and then marks it done once more, which runs the tool. It runs after
+   either resolution, so skip the step if running it again would repeat an effect.
 
 ## Run block and output
 
@@ -312,6 +385,20 @@ instructions and the run is stored like any other, with `workflow_ref` set to
 catalog entry exactly as on a plan run. Each of these returns
 `{run, operation_id}` and is idempotent under its operation ID, like the other
 progress calls.
+
+`skip_step` is refused with `state_conflict` while the receipt of the step's open
+check is `in_flight`, so the tool may still be running. Nothing is stored, and the
+same request may be repeated once the check has ended. Otherwise the skip closes
+an open check: its attempt becomes `blocked` with `step_skipped` (or
+`control_changed` after a pause since the attempt began), keeps its receipt and
+any verdict, and never starts the tool. A skipped step never counts as verified.
+When a check of the step may have run its tool with an unknown outcome, the
+receipt stays unresolved and the `step_skipped` event carries `unresolved: true`.
+
+A step that an older version skipped while its check was open stays skipped. The
+late completion records its outcome on the attempt only and raises
+`verification_blocked` with `step_skipped`, or with `control_changed` when that
+skip finished the run.
 
 ### Step metadata
 

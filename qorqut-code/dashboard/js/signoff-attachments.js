@@ -131,7 +131,7 @@ async function sgAttachFileBody(ref, section) {
   // A video plays from the route that serves only files whose own bytes say video, with seeking by byte ranges.
   if (meta.preview_kind === 'video' && typeof meta.urls?.video === 'string' && meta.urls.video.startsWith('/api/root/files/video?')) {
     const video = sgAttachNode('video', 'sg-attachment-video');
-    video.controls = true; video.preload = 'metadata'; video.playsInline = true; video.src = meta.urls.video;
+    video.controls = true; video.preload = 'metadata'; video.playsInline = true; video.src = `${meta.urls.video}#t=0.001`; // The moment makes Safari on a phone show a picture before Play.
     video.onerror = () => video.replaceWith(sgAttachNode('p', 'sg-notice', 'This video could not be played.'));
     return [video];
   }

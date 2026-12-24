@@ -849,8 +849,8 @@ class Attention:
                 if not membership or membership['task_created_at'] != task['created_at']: raise DomainError('not_found', 'Work item is not on Todo')
                 if args['focus']['type'] == 'task' and task.get('status') == 'needs_input':
                     requests = task['input_requests']
-                    first = requests[0]
-                    waiting = 'a request you cannot read' if first.get('unavailable') else f'"{first["title"]}"'
+                    waiting = ('a request you cannot read' if not requests or requests[0].get('unavailable')
+                               else f'"{requests[0]["title"]}"')
                     if len(requests) > 1:
                         waiting += f' and {len(requests) - 1} more'
                     raise DomainError('validation_error', f"This Task needs input: it waits for the owner's answer on {waiting}. "

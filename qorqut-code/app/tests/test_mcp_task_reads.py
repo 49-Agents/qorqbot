@@ -41,7 +41,7 @@ def task(**overrides):
                        {"id": "s2", "text": "second", "state": "pending", "current": True}],
         "tags": ["billing"], "fields": {"budget": 10}, "kind": "request_to_owner",
         "overview": "Long maintained summary.", "outcomes": [{"id": "outcome-1"}],
-        "related_tasks": [{"id": "task-9"}], "stalled": False, "created_by_name": "Harbor",
+        "related_tasks": [{"id": "task-9"}], "stalled": False,
     }
     value.update(overrides)
     return value

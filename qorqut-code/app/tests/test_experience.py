@@ -1,5 +1,6 @@
 """The Learning Applier's two workflows over the real Signoff service: observations and their clusters, delta proposals
 and the approval request each one gets, and what the owner's answer does to a proposal."""
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal, new_id, plain
 
 from qorqut.domains.owner_inputs import OwnerInputs
@@ -35,6 +37,9 @@ class Opener:
 
     def wakeable(self, agent_id):
         return self.wake
+
+    def admitted(self):
+        return nullcontext()
 
     def replace(self, profile, closing, compose, key):
         if self.fail:

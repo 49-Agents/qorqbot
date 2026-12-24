@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import schema
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain

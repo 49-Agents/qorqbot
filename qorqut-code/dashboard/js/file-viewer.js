@@ -634,7 +634,8 @@ function renderBody() {
       onerror: () => parts.body.replaceChildren(h("p", {class: "fv-error", role: "alert"}, "This image could not be displayed."), downloadButton(state.meta.urls.download))});
   }
   else if (payload.kind === "video") {
-    node = h("video", {class: "fv-video", src: state.meta.urls.video, controls: "", preload: "metadata", playsinline: "",
+    // Safari on a phone shows a blank box until Play unless the address names a moment to show.
+    node = h("video", {class: "fv-video", src: `${state.meta.urls.video}#t=0.001`, controls: "", preload: "metadata", playsinline: "",
       onerror: () => parts.body.replaceChildren(h("p", {class: "fv-error", role: "alert"}, "This video could not be played."), downloadButton(state.meta.urls.download))});
   }
   else if (textShown()) node = textNode(payload.text);
@@ -643,6 +644,8 @@ function renderBody() {
   else node = frameNode(payload);
   // Both embedded document types fill the space below the reader controls.
   root.classList.toggle("fv-fill", (node.classList.contains("fv-frame") || node.classList.contains("fv-pdf")) && window.self !== window.top);
+  root.classList.toggle("fv-watch", payload.kind === "video");
+  root.classList.toggle("fv-framed", window.self !== window.top);
   if (window.frameElement) window.frameElement.toggleAttribute("data-native-pdf", payload.kind === "pdf");
   parts.body.replaceChildren(node);
 }

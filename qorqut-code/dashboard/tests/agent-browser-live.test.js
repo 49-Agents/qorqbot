@@ -312,11 +312,19 @@ test('pointer moves alone wait for the answer, and a key behind them does not', 
     await settle(page);
     let sent = await inputs(page);
     assert.equal(sent.length, 1, 'only the first moves went out while their answer is awaited');
+    // Look again when half the pause that gathers moves is over. The key press itself starts this timer, so it does not depend on a fast computer.
+    await page.evaluate(() => document.addEventListener('keydown', () => setTimeout(() => {
+      window.keyLeft = window.sent.some(item => item.body.events?.some(input => input.type === 'key' && input.action === 'down'));
+    }, AGLIVE_SEND_MS / 2), {capture: true, once: true}));
     await page.keyboard.press('x');
     await settle(page);
     sent = await inputs(page);
+    assert.equal(await page.evaluate(() => window.keyLeft), true, 'the key does not wait for the pause that gathers moves');
     // The key goes at once, behind the one latest pointer position that was waiting.
-    assert.deepEqual(sent[1].events.map(item => [item.type, item.action, item.x ?? item.key, item.y ?? '']), [['mouse', 'move', 100, 100], ['key', 'down', 'x', '']]);
+    const listed = batches => batches.flatMap(batch => batch.events).map(item => [item.type, item.action, item.x ?? item.key, item.y ?? '']);
+    assert.deepEqual(listed(sent.slice(1, 2)).slice(0, 2), [['mouse', 'move', 100, 100], ['key', 'down', 'x', '']]);
+    // Its release follows it: in the same request when it came before that one left, otherwise in the next.
+    assert.deepEqual(listed(sent.slice(1)), [['mouse', 'move', 100, 100], ['key', 'down', 'x', ''], ['key', 'up', 'x', '']]);
     assert.deepEqual(sent.map(item => item.order), sent.map((_, index) => sent[0].order + index));
   } finally { await browser.close(); }
 });

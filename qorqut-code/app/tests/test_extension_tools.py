@@ -9,6 +9,7 @@ from unittest import mock
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.background import BackgroundAuthority, ProgramRegistry
 from qorqut_operations.contracts import DomainError, InvocationOptions, PolicyDecision, new_id, plain
 from qorqut_operations.storage.repositories import decode_row

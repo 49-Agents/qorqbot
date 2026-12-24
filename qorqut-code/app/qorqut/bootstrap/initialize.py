@@ -72,7 +72,8 @@ ORDUBASHY_PLUGINS = ("email-management", "agent-terminal-control")
 AGENTS = (("ordubashy", "ordubashy", "Ordubashy", runtime_seed('initial-ordubashy-assignment')),
           ("learning-applier", "learning-applier", "Learning Applier", runtime_seed('initial-learning-assignment')))
 # The shipped profile grants: the Overseer additionally reads its dedicated experience sources, which the ordinary
-# global read does not imply. No other role is broadened.
+# global read does not imply. No other role is broadened. Ordubashy also holds ``coordinate_projects`` so that an
+# installation with no project yet has someone who can create its first one; the owner asks him.
 AGENT_CAPABILITIES = {"ordubashy": ["read_global_context", "manage_ecosystem_agents", "coordinate_projects"],
                       "learning-applier": ["read_global_context", "read_agent_experience", "manage_agentic_layer"]}
 

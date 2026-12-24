@@ -4,6 +4,10 @@ import sqlite3
 import tempfile
 import unittest
 
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut_operations.contracts import new_id
 from qorqut_operations.storage.database import Database
 from qorqut.composition.assembly import host_assembly

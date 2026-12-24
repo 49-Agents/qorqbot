@@ -3,7 +3,9 @@ from dataclasses import replace
 import json
 import unittest
 
+from qorqut.signoffs.ports import PrivateSignoffVisibility
 from qorqut_operations.contracts import new_id, plain
+from qorqut_operations.global_agents import is_coordinator
 import test_signoff_sources as fixture
 import test_signoff_acknowledge as agents
 
@@ -220,6 +222,72 @@ class ResearchSpecRequestTests(unittest.TestCase):
         result = self.submit(transport_key=nonce)
         self.assertEqual(result.status, 'error')
         self.assertEqual(self.count('signoffs'), 1)
+
+    def check_update_replay(self, operation, project):
+        # Narrow visibility in this fixture while keeping the caller active and the operation granted.
+        visibility = PrivateSignoffVisibility({
+            'brief_submit': lambda ctx, uow: is_coordinator(uow.connection, ctx.principal_id),
+        })
+        self.signoffs.ports = replace(self.signoffs.ports, narrowing=visibility)
+        payload = self.payload()
+        if project:
+            del payload['scope']
+            payload['source'] = {'type': 'task', 'id': 'project-work', 'project_id': project}
+        brief = self.ok(self.submit(payload))['signoff']
+        self.assertEqual(brief['review_project_id'], project)
+        # A full id and explicit scope reach receipt lookup without first inferring scope from a visible row.
+        target = {'signoff_id': brief['id']}
+        if not project:
+            target['scope'] = 'global'
+        args = {**target, 'attention': {'notify': False}} if operation == 'signoffs_attention_set' else target
+
+        def update(key):
+            return self.app.invoke(self.coordinator, operation, args, {'project_id': project, 'idempotency_key': key})
+
+        nonce = new_id()
+        saved = self.ok(update(nonce))
+        self.assertIn(payload['owner_ask'], saved['signoff']['input']['explanation'])
+        if operation == 'signoffs_attention_set':
+            self.assertFalse(saved['signoff']['attention']['notify'])
+            # The exact retry must return the saved response without undoing the owner's later edit.
+            current = self.invoke(operation, {**target, 'attention': {'notify': True, 'reason': 'Private reminder'}},
+                                  project=project)
+            self.assertTrue(current['signoff']['attention']['notify'])
+        else:
+            self.assertEqual(saved['signoff']['state'], 'cancelled')
+            current = saved
+        receipts = self.count('idempotency_receipts')
+        self.assertEqual(self.ok(update(nonce)), saved)
+
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE installation SET management_coordinator_id=NULL WHERE id='service'")
+        for key in (nonce, new_id()):
+            with self.subTest(cached=key == nonce):
+                result = update(key)
+                self.assertEqual(result.status, 'error')
+                self.assertEqual(result.error['code'], 'not_found')
+                self.assertIsNone(result.data)
+                response = str(result.to_dict())
+                for private in (brief['id'], payload['title'], payload['owner_ask'], payload['summary'],
+                                'Private reminder'):
+                    self.assertNotIn(private, response)
+
+        self.assertEqual(self.invoke('signoffs_get', target, project=project), current)
+        self.assertEqual(self.count('idempotency_receipts'), receipts)
+        self.assertEqual(self.count('signoffs'), 1)
+        self.assertEqual(self.count('signoff_source_links'), 1)
+
+    def test_global_attention_replay_rechecks_visibility(self):
+        self.check_update_replay('signoffs_attention_set', None)
+
+    def test_project_attention_replay_rechecks_visibility(self):
+        self.check_update_replay('signoffs_attention_set', self.project)
+
+    def test_global_cancellation_replay_rechecks_visibility(self):
+        self.check_update_replay('signoffs_input_cancel', None)
+
+    def test_project_cancellation_replay_rechecks_visibility(self):
+        self.check_update_replay('signoffs_input_cancel', self.project)
 
     def test_verbatim_excerpt_retains_whitespace_and_attachment_guidance(self):
         excerpt = '  Client: Keep the source as-is.\n\n```\n\tOwner: Please send the details.  '

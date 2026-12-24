@@ -10,6 +10,10 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
+import sys
+# The extension is not installed (nor in CI): its package comes from its own code folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "code"))
+
 from qorqut.managed_runtime import mode
 from qorqut.native_chat.contracts import InputResult, RESULT_DEFERRED
 from qorqut_telegram import __main__ as cli

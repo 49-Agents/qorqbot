@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import no_real_clients  # noqa: E402,F401 - before every product import
 from test_extension_runtime import EXAMPLE, RuntimeCase  # noqa: E402
 
 from qorqut.mail_engine.client import ENDPOINT_FILE, Engine, engine_directory  # noqa: E402

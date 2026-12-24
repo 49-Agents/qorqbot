@@ -73,6 +73,20 @@ observation does not automatically create a task. The module also exposes
 `overseer.applications.list` and `overseer.applications.save_plan`. Effects recheck
 the current registration, authority, admitted run and exact agreement.
 
+A publication can be cut off: the process ends, or an error happens and Qorqbot
+is stopped before anything recovers it. A running Qorqbot recovers it with
+`overseer_application_recover`. A stopped one refuses to start with
+`agentic_installation_invalid`, and the refusal prints one command with this
+installation's own paths (in the log; for a packaged installation
+`instance/logs/application.log`). The command is the module's portable
+`lifecycle.recover` (see the module's `INTERFACES.md`). The owner runs that line
+while Qorqbot is stopped, then starts Qorqbot. It finishes only what was already
+approved and saved. It also covers an interrupted authoring change. A start
+publishes nothing. So that the command has a file to lock, the service's own
+start, when it refuses for this reason, takes and releases instance ownership,
+which creates `operations/.runtime/instance-lifetime.lock` if a copy of the
+instance came without it. On Windows the line is written for PowerShell.
+
 Replanning is pre-merge and needs a new plan Signoff; an old answer or candidate
 cannot authorize a new revision. Preserve plan revisions, journals, drafts and check
 attempts. After merge, failed or uncertain checks leave the merge in place and

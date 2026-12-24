@@ -9,6 +9,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut import extension_registry as registry
 from qorqut.agentic.installation import IDENTITY
 from qorqut.extension_private import PrivateFolder

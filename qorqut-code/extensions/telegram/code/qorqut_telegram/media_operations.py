@@ -237,7 +237,8 @@ class TelegramFiles:
         self.media.stage(
             principal_id=ctx.principal_id, request_key=prepared["key"], arguments_hash=prepared["arguments_hash"],
             source_binding=manifest, expected_sha256=args["expected_sha256"], filename=prepared["filename"],
-            send_as=args["send_as"], opener=lambda: self._open(authorized), validate_snapshot=validate_snapshot)
+            send_as=args["send_as"], opener=lambda: self._open(authorized), validate_snapshot=validate_snapshot,
+            source_kind=authorized.kind, existing_request=saved is not None)
 
     def apply(self, ctx, plan, uow):
         prepared = self._prepared(ctx, plan)

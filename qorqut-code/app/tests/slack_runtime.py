@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extensions" / "slack" / "code"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import no_real_clients  # noqa: E402,F401 - before every product import
 from qorqut_operations.background import BackgroundAuthority, ProgramRegistry  # noqa: E402
 from qorqut_operations.background.service import JobControl  # noqa: E402
 from qorqut_operations.contracts import (DomainError, InvocationContext, InvocationOptions, PolicyDecision, Principal,  # noqa: E402

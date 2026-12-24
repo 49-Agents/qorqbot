@@ -26,6 +26,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, new_id, plain
 
 from qorqut.composition.policy import TRACE_READS, WATCHER_WORK

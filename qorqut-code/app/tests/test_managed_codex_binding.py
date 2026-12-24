@@ -8,7 +8,6 @@ Pure rules run against a fake process table. The strictness runs against real pr
 and below it a process named ``codex`` (a copy of the Python interpreter) that takes a real ``flock`` on ``thread-writer-locks/<thread>.lock``
 exactly as the real app-server does and runs, on request, a command as its child (a "hook"). No model, no network, no real Codex.
 """
-import isolated_cli_environment  # before any Qorqbot import: tests never touch the real user's CLI files
 
 import json
 import os

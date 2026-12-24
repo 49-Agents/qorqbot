@@ -3,7 +3,6 @@
 required, what each route hands the facade, what comes back and how refusals are reported. The change stream (SSE) runs the real
 ``_events`` generator over the real facade. Nothing here starts a host or a CLI. Needs the service extras (Starlette, anyio); without
 them the module is skipped."""
-import isolated_cli_environment  # before any Qorqbot import
 
 from contextlib import contextmanager
 import asyncio
@@ -22,6 +21,8 @@ try:
 except ImportError:  # the service extras are not installed
     SERVICE = False
 
+from qorqut.native_chat.session_work import SessionWork
+
 import test_managed_chat_send as base
 
 OWNER = "owner-principal"
@@ -36,6 +37,7 @@ class FakeChat:
 
     def __init__(self):
         self.calls = []
+        self.session_work = SessionWork()
         self.reply = {}
         self.error = None
         self.session_commands = SimpleNamespace(compact=lambda *args: self._call("compact", *args),

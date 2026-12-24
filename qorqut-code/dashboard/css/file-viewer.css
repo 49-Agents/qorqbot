@@ -143,6 +143,29 @@ button { font: inherit; }
 }
 
 .fv-video { display: block; max-width: 100%; max-height: calc(100dvh - 110px); width: auto; height: auto; margin: 0 auto; background: #000; }
+/* A video takes the room its page really has, so its controls are never cut off. The saved-versions panel needs a scrolling page instead. */
+.fv-watch:not(:has(.fv-history)) { display: flex; flex-direction: column; height: 100dvh; padding-bottom: 20px; }
+.fv-watch:not(:has(.fv-history)) .fv-body { flex: 1; min-height: 0; }
+.fv-watch:not(:has(.fv-history)) .fv-video { max-height: 100%; }
+/* On a phone the video fills the screen edge to edge. Inside the dashboard the name is already above the frame. */
+@media (max-width: 700px), (max-height: 500px) {
+  .fv-watch:not(:has(.fv-history)) { max-width: none; padding: 0; }
+  .fv-watch .fv-head { flex-wrap: nowrap; align-items: center; gap: 12px; padding: 4px 10px; border-bottom: 0; background: #000; color: #fff; }
+  .fv-watch .fv-title { flex: 1 1 0; }
+  .fv-watch .fv-title h1 { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fv-watch .fv-path, .fv-watch.fv-framed .fv-title { display: none; }
+  .fv-watch .fv-actions { flex: none; width: auto; margin-left: auto; flex-wrap: nowrap; }
+  .fv-watch .fv-icon { width: 44px; height: 44px; padding: 13px; border-color: transparent; color: #fff; }
+  .fv-watch:not(:has(.fv-history)) .fv-body { margin: 0; background: #000; }
+  .fv-watch:not(:has(.fv-history)) .fv-video { width: 100%; height: 100%; object-fit: contain; }
+}
+/* Turned sideways, height is what runs out: the buttons stand beside the video. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .fv-watch.fv-framed:not(:has(.fv-history)) { flex-direction: row-reverse; }
+  .fv-watch.fv-framed:not(:has(.fv-history)) .fv-head { align-items: flex-start; padding: 4px; }
+  .fv-watch.fv-framed:not(:has(.fv-history)) .fv-actions { flex-direction: column; }
+  .fv-watch.fv-framed:not(:has(.fv-history)) .fv-body { min-width: 0; }
+}
 .fv-image { display: block; max-width: 100%; max-height: calc(100dvh - 110px); width: auto; height: auto; object-fit: contain; margin: 0 auto; }
 .fv-pdf { display: block; width: 100%; height: calc(100dvh - 110px); min-height: 360px; border: 0; }
 

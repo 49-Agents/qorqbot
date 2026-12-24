@@ -289,7 +289,10 @@ class TelegramBridge:
         self._ready.clear()
         self.degrade(self._component(exc.code), exc.code)
         if stop_gateway and self.gateway is not None and self.gateway.running:
-            self.gateway.stop()
+            try:
+                self.gateway.stop()
+            except TimeoutError:            # its socket is closed; a request that is still open ends by its own deadline
+                LOGGER.warning("telegram_gateway_still_ending")
 
     # ----- lifecycle -----------------------------------------------------------------------------------
 

@@ -36,19 +36,20 @@ class BackgroundAuthority:
     def register_workers(self, uow, *, reactivate=()):
         """Create the missing worker of every program. A worker that exists stays as it is, an inactive one included, except
         the worker of a program named in ``reactivate``, which is made active again (its extension was connected again)."""
+        return [self.register_worker(program.id, uow, reactivate=program.id in reactivate) for program in self.programs]
+
+    def register_worker(self, program_id, uow, *, reactivate=False):
+        """Create the worker of one program when it is missing; an inactive one is made active again only on request."""
         uow.require_write()
-        ids = []
-        for program in self.programs:
-            identity = self.worker_id(program.id, uow)
-            actor = uow.repository("principals").get(identity)
-            if actor is None:
-                uow.repository("principals").insert({"id": identity, "kind": "system", "display_name": program.id + " worker"})
-            elif actor["kind"] != "system":
-                raise DomainError("invalid_principal", "Program principal identity is occupied")
-            elif not actor["active"] and program.id in reactivate:
-                uow.repository("principals").update(identity, {"active": 1}, expected_revision=actor["revision"])
-            ids.append(identity)
-        return ids
+        identity = self.worker_id(program_id, uow)
+        actor = uow.repository("principals").get(identity)
+        if actor is None:
+            uow.repository("principals").insert({"id": identity, "kind": "system", "display_name": program_id + " worker"})
+        elif actor["kind"] != "system":
+            raise DomainError("invalid_principal", "Program principal identity is occupied")
+        elif not actor["active"] and reactivate:
+            uow.repository("principals").update(identity, {"active": 1}, expected_revision=actor["revision"])
+        return identity
 
     def retire_worker(self, program_id, uow):
         """Set the worker of one program inactive, so it runs nothing and nothing is proposed for it. The principal stays:

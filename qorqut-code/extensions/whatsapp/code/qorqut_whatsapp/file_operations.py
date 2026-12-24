@@ -21,7 +21,7 @@ import os
 import stat
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace as NS
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
@@ -241,19 +241,22 @@ class WhatsAppFileOperations:
     def _freeze(self, ctx, args, kind, expected_sha256, caption, uow):
         """Copy the authorized source once into the outbox under its digest and describe what was sealed."""
         authorized = self.sources.authorize(ctx, args["source"], uow)
-        with self.outbox.folder() as folder:
-            temporary, descriptor = self.outbox.temporary(folder)
-            try:
-                with self.sources.open_source(authorized) as opened:
-                    with os.fdopen(descriptor, "wb") as sink:
+        # Open the source first, but keep the folder available for discard if closing the source fails.
+        with ExitStack() as outbox, ExitStack() as pending:
+            with self.sources.open_source(authorized) as opened:
+                folder = outbox.enter_context(self.outbox.folder())
+                temporary, descriptor = self.outbox.temporary(folder)
+                try:
+                    pending.callback(self.outbox.discard, folder, temporary)
+                    with os.fdopen(descriptor, "wb", closefd=False) as sink:
                         copied = opened.copy_to(sink, limit=media_send.LIMITS[kind], expected_sha256=expected_sha256)
                         sink.flush()
                         os.fsync(sink.fileno())
-                mime = self._kind_check(folder, temporary, kind, authorized.filename)
-                self.outbox.keep(folder, temporary, copied.sha256, copied.size)
-            except BaseException:
-                self.outbox.discard(folder, temporary)
-                raise
+                finally:
+                    os.close(descriptor)
+            mime = self._kind_check(folder, temporary, kind, authorized.filename)
+            self.outbox.keep(folder, temporary, copied.sha256, copied.size)
+            pending.pop_all()
             thumbnail = self._thumbnail(folder, copied.sha256, kind) if kind == "image" else ""
             self.outbox.prune(folder)
         return {"sha256": copied.sha256, "name": authorized.filename, "kind": kind, "mime": mime, "size": copied.size,

@@ -453,6 +453,10 @@
 .sg-attachment-text { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .sg-attachment-image { display:block; max-width:100%; height:auto; }
 .sg-attachment-video { display:block; width:100%; max-height:70vh; background:#000; border-radius:8px; }
+@media (max-width:700px), (max-height:500px) and (pointer:coarse) {
+  .sg-attachment-full > .sg-attachment-body:has(> .sg-attachment-video) { display:flex; padding:0; overflow:hidden; background:#000; }
+  .sg-attachment-video { flex:1; min-width:0; height:100%; max-height:none; border-radius:0; object-fit:contain; }
+}
 .sg-attachment-pdf, .sg-attachment-html { display:block; width:100%; height:100%; border:0; background:var(--bg); }
 .sg-attachment-table { max-width:100%; overflow-x:auto; margin:0 0 6px; }
 .sg-attachment-table table { border-collapse:collapse; font-size:12px; }

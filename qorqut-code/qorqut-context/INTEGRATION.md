@@ -115,7 +115,10 @@ reference IDs remain intact. Namespace-local Task IDs prefer the Action's owning
 its associated projects and Global within the caller's grants. No comments, external URLs or models are read.
 Removals do not capture fresh excerpts. The queue freezes observations once: processing, retry and recovery use those
 same bytes, and existing queued or published filings are not rewritten. An input queued before `action_metadata`
-existed has none and submits exactly as before.
+existed has none and submits exactly as before. An early version stored `action_metadata` inside `provenance`, which is
+published. The driver blocks such an input before any attempt, not retryable and with the reason, and `context_queue_get`
+shows its payload without the metadata; it stays until it is discarded. In the same way the driver blocks an old Action
+input once a published daily digest carries a later revision of that Action, so the old text never becomes current again.
 
 The driver uses `transitions` with the active `system` principal
 only: `order`, `get`, `head`, `used_event_ids`, `request_automatic_retry`, `start_attempt(context_event_id)`,

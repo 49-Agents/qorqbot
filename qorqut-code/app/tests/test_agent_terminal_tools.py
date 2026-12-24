@@ -19,6 +19,7 @@ from qorqut.agents import terminal_control
 from qorqut.agents.terminal_control import DESCRIPTIONS, PREFIX, TerminalControl, execution_outcome
 from qorqut.native_chat import selection, store
 from qorqut.native_chat.contracts import RESULT_DEFERRED, STATE_SUBMITTED, STATE_UNCERTAIN, InputResult
+from qorqut.native_chat.session_work import SessionWork
 
 AGENT = "11111111-1111-4111-8111-111111111111"
 IDENTITY = {"conversation_id": "conv-1", "pid": 4343, "started": "777", "owner": "host:4242:555"}
@@ -45,6 +46,10 @@ class FakeManaged:
 class FakeOpener:
     def __init__(self, managed):
         self.managed, self.off, self.log, self.open_error = managed, False, [], None
+        self.work = SessionWork()
+
+    def admitted(self):
+        return nullcontext()
 
     def is_off(self, agent_id):
         return self.off

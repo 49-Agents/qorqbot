@@ -88,8 +88,22 @@ from `(client_id, intent_id)`; `category` is always the envelope's
 `"cold_outreach"`; `workflow_owner`/`stop_key` come from `correlation`). Its
 `expires_at` must equal the envelope's `expires_at` exactly — one deadline,
 not two independently editable ones. `expires_at` is a hard deadline for the
-worker to stop trying, never a scheduled send time; submission always queues
-immediately.
+worker to stop trying, never a scheduled send time. Each newly accepted
+intent enters the queue immediately.
+
+The worker checks the deadline before each provider call that prepares a
+send, including quota refresh, draft creation or lookup, and each verification
+read. It checks again after recording and flushing the `sending` state,
+immediately before calling `send_draft`. At or after `expires_at`, a worker
+that knows submission has not started records `failed` with
+`result.error: "approval_expired"`, `result.not_sent: true` and
+`transmission_began: false`. This releases that send's unused reservation
+even if a preparation call failed or found no draft.
+
+An on-time submission can finish after expiry. If it may have started,
+including when a worker recovers a `sending` row after a restart, the worker
+keeps the reservation while the outcome is unknown. It can still read
+provider evidence to reconcile the send. It never submits it again.
 
 Response is `202` with `state: "queued"` and `transmission_began: false` on a
 first-time accept; deferred to the worker to actually reserve capacity and
@@ -102,6 +116,12 @@ cross-field domain rule such as an out-of-scope mailbox or a mismatched
 `expires_at`).
 
 ### Idempotency and conflicts
+
+For a new submission, the engine commits the intent, its queued send and
+the `send.prepared` outbox event (when private history is enabled) in one
+SQLite transaction. If intake stops before commit, none of those rows
+survive. If the response is lost after commit, retrying the same submission
+returns the current receipt. The worker still handles dispatch separately.
 
 Idempotent on `(client_id, intent_id)`. A replay with byte-identical resulting
 `Outgoing` content (via `Outgoing.digest()`) returns the exact same receipt,
@@ -133,26 +153,40 @@ Returns the current receipt, or `404 intent_not_found`. A tombstoned
 |---|---|
 | `queued` | Accepted, not yet claimed by the worker. |
 | `capacity_deferred` | Worker tried to reserve capacity and the shared 150 ceiling or the sender's own rolling limit was exhausted; `result.retry_at` carries when to look again (possibly `null`, meaning an unresolved reservation is holding the budget). |
-| `sending` | Past the reply-stop guard's cancellation boundary; draft created and/or submission in flight. Not further cancellable. |
+| `sending` | The worker is preparing a draft or submission may be in flight. Client cancellation is closed. The reply guard still applies until the final dispatch decision. |
 | `confirmed` | Provider accepted the submission (`sends.state == "sent"`). |
 | `failed` | Terminal failure, e.g. `approval_expired` before dispatch, or a non-transient provider error. |
-| `cancelled` | Either the client cancelled it while still `queued`, or the reply-stop guard cancelled it at the worker's final send claim. `result.reason` distinguishes `integration_canceled` from `stop_guard`. |
-| `uncertain` | Dispatch outcome unknown (e.g. a transient/connection failure after the provider call). Never auto-resubmitted; a later lookup or background pass reconciles it from the saved evidence, exactly like the legacy send ledger. |
+| `cancelled` | The client cancelled a queued send, a route was revoked, or the reply guard stopped dispatch. See `result.reason`. |
+| `uncertain` | Dispatch outcome unknown. The engine never resubmits automatically. With a send record, the worker can reconcile the outcome using saved evidence. |
 
-`transmission_began` is `true` only once the row has actually left `queued`
+For a recorded send, `transmission_began` is `true` only once the row has left `queued`
 toward the provider (i.e. reached `creating`/`draft`/`sending`/`accepted`/
 `sent`, or a terminal `failed`/`uncertain` reached *after* that point) — it is
 `false` for every outcome the ledger's own `result.not_sent` flag marks as
-never dispatched (owner-cancel, guard-cancel, or expiry caught before the
-provider call), even though the ledger `state` itself has already moved to a
+never dispatched (owner-cancel, guard-cancel, or expiry caught before
+submission), even though the ledger `state` itself has already moved to a
 terminal value like `canceled` or `failed`.
+
+### Saved intent with no send record
+
+Older engines could save an intent separately from its send. If the send
+record is missing, lookup, a matching submission and cancellation all
+return HTTP `200` with the same receipt, even after restart. It keeps the
+original intent and request IDs, sets `state` to `"uncertain"` and
+`result.error` to `"missing_send_record"`, and uses the intent's `created_at`
+as `updated_at`.
+
+Here `transmission_began: true` means only that transmission cannot be ruled
+out. It provides no proof of delivery. The receipt omits `result.not_sent`.
+The engine leaves reservations intact, creates no send or cancellation
+tombstone, and makes no provider call. Changed content still returns
+`409 intent_conflict`.
 
 ## POST /integrations/intents/{intent_id}/cancel
 
-Cancels only if still `queued`; otherwise returns the current (unchanged)
-receipt. The response always reports whether transmission had already begun
-(`transmission_began`), so a caller cannot mistake "too late to cancel" for
-"cancelled".
+For a saved intent, the engine cancels only a `queued` send. Otherwise it
+returns the current receipt unchanged, including the `uncertain` receipt
+when the send record is missing.
 
 ### Cancellation tombstone
 
@@ -171,11 +205,10 @@ normal receipt shape plus `"tombstone": true`:
 }
 ```
 
-This closes a race where `POST /integrations/intents` waits on the same
-internal lock the tombstone check runs under: a submission that was already
-queued behind a slow request sees the tombstone the instant it acquires that
-lock and is rejected `409 intent_cancelled` (see above) instead of quietly
-queuing a send the caller had already given up on. `GET` for a tombstoned
+Submission and cancellation check the same key inside their SQLite write
+transactions. If cancellation commits first, a competing submission sees
+the tombstone and returns `409 intent_cancelled`. If submission commits
+first, cancellation checks the existing send. `GET` for a tombstoned
 `intent_id` returns this same `200` receipt rather than `404`. Cancelling an
 already-tombstoned id again is idempotent (the original `created_at` is
 kept). Cancelling an intent that *was* actually submitted is unchanged by
@@ -189,39 +222,41 @@ recorded yet", not "will never be recorded".
 
 ## Reply-stop guard
 
-Keyed on `(stop_key.contact_key, stop_key.project_id)` — the contact/project
-scope, deliberately not the workflow owner, so a reply to either producer's
-cold message silences the other producer's pending cold sends to that contact
-for that project. `workflow_owner` is still recorded on the stop for
-attribution and on the reply annotation. A stop record is written in the same
-transaction as a correlated inbound reply (`EmailService.sync` ->
-`Store.correlate_replies`, run once per mailbox at the end of every completed
-sync pass).
+A reply to a `cold_outreach` send stops subsequent cold sends to the same
+`(stop_key.contact_key, stop_key.project_id)` across workflow owners,
+mailboxes and both submission paths. This applies to envelope intents and
+labelled legacy `/sends`. Ordinary and conversational sends are unaffected.
+The first stop keeps its original owner, reply ID and timestamp, including
+after a handoff or another reply.
 
-`correlate_replies` matches a reply by RFC Message-ID (`inReplyTo`/
-`references`) against a `sent` ledger row's own Internet Message-ID. The
-matched row is labelled for the guard either by its `integration_intents`
-entry (envelope intents) or, for a legacy `/sends` row, by the label in that
-row's own stored `Outgoing` payload (see "Legacy `/sends` cold-outreach
-label"); a match is recorded only when the label's category is
-`"cold_outreach"`. Each inbound message is keyed once, by
-`(mailbox, message_id)`, in `message_correlations`; a later label-only
-revision of the same message (e.g. a folder-move update) is skipped, so a
-guard-triggering reply is never processed twice and a later edit cannot
-un-trigger it.
+At the end of a completed sync, `Store.correlate_replies` compares
+`inReplyTo` and `references` with confirmed sends in the same mailbox and
+project. It uses the sent Internet Message-ID, falling back to the draft's
+saved Internet Message-ID. Deleted messages and sent copies cannot trigger a
+match. The engine uses the envelope's saved label or the legacy send's
+stored `Outgoing` label.
 
-The worker's final send claim (`EmailService.start_send`, before any provider
-call, before capacity reservation) checks the guard for every send whose
-ledger row is still `queued`; the check keys off the *same*
-`(contact_key, project_id)` scope, so it cancels every other pending
-`cold_outreach` send that shares that scope — envelope intent or labelled
-legacy `/sends` row alike, whatever their workflow owners — not just the send
-whose reply triggered the guard. Ordinary/conversational sends
-(`Outgoing.category` unset or `"conversational"`, and any legacy `/sends`
-submission without the label) are never touched by the guard. The underlying
-`integration_stops` table is unique per `(contact_key, project_id)`; the
-write is idempotent (`INSERT OR IGNORE`) and keeps the owner that triggered
-the first stop.
+When a reply arrives first, the engine keeps its unmatched references
+eligible even after a poll or a label change. As soon as the original
+becomes `sent`, the same transaction records the match, advances the reply's
+cache revision and records the stop. No further sync is needed. At startup
+the engine also checks unowned messages behind the cursor for missed
+matches with already confirmed sends before it starts queued work. A
+matched reply keeps its correlation on replay, including its current owner.
+
+The worker checks the guard before preparation, when reserving shared
+capacity and at the final dispatch decision after draft verification and
+the `sending` history flush. This decision and stop writes are serialized
+in SQLite. A stop committed first cancels the send, releases its unused
+reservation and records `result.reason: "stop_guard"`, `result.not_sent: true`
+and `transmission_began: false` on the intent receipt. This can happen
+after a poll shows `sending`. The worker closes the transaction
+before provider I/O and checks the approval deadline immediately before
+submission.
+
+Once submission may have begun, a later stop leaves the receipt and
+reservation evidence intact. A worker recovering a `sending`, `accepted`
+or `uncertain` row only reconciles the outcome. It never sends again.
 
 ## Legacy `/sends` cold-outreach label
 
@@ -277,10 +312,9 @@ filtered out of `items` for an integration caller, so paging cannot stall on
 a run of sent-copy rows.
 
 A reply's own mailbox-cache page can be committed (and delivered by a poll)
-before `correlate_replies` has run for it; that poll sees the item without a
-`correlation`. When `correlate_replies` later records the correlation, it
-also bumps that message's revision, so the *same message id* is delivered
-again at a higher revision, this time with `correlation` populated. A handoff
+before the reply has a `correlation`. A first match during sync, send
+confirmation or startup advances the revision once. A poll past the previous
+revision receives the *same message id* with `correlation` populated. A handoff
 that changes a thread's owner re-points an existing correlation's
 `workflow_owner` the same way. Consumers must therefore deduplicate by
 message id (last write wins), not assume each id is delivered at most once.
@@ -409,20 +443,18 @@ the server from the envelope correlation rather than by the caller.
 3. **Reply-cache route**: reused the existing `GET /mailboxes/{mailbox}/messages`
    route with dual credential support, instead of adding a new path, per the
    email-outreach plan's own explicit instruction.
-4. **Submission never dispatches synchronously**: even when capacity is
-   trivially available, `POST /integrations/intents` always returns `queued`
-   and defers to the worker pass. This keeps the reply-stop guard's mandated
-   pre-send check point deterministic and gives the guard's race window a
-   fixed, testable shape rather than depending on incidental timing.
+4. **Submission never dispatches synchronously**. On first acceptance,
+   `POST /integrations/intents` returns `queued` even when capacity is
+   available. The worker checks the reply-stop guard before sending.
 5. **Cross-caller ledger key namespace**: the integration's send-ledger
    `request_id` is deterministically derived (`itg-<sha256 prefix>` of
    `client_id:intent_id`) rather than reusing the caller-supplied
    `message.request_id`, so an Outreach-chosen ID can never collide with a
    direct send client ID in the shared `sends` table.
-6. **`transmission_began` semantics**: defined as "the row reached
-   `start_send`'s post-guard code", using the ledger's own `not_sent` marker
-   rather than raw ledger state, since a cancelled/failed-before-dispatch row
-   still shows a terminal `state` but must report `transmission_began: false`.
+6. **`transmission_began` semantics**. A recorded send that has left
+   `queued` reports `true` unless `result.not_sent` establishes that it
+   never dispatched. A [missing send record](#saved-intent-with-no-send-record)
+   requires a conservative `true` because the outcome is unknown.
 7. **`category` and digest**: an unset `category` is excluded from the digest
    (backward compatible); an explicitly set value participates in it, exactly
    like the existing `transport` field. A test asserting the opposite (any
@@ -433,11 +465,9 @@ the server from the envelope correlation rather than by the caller.
    first-call-only flag (e.g. "created"), so repeated calls with the same
    idempotency key are byte-identical, matching "repeated calls return the
    same result" literally.
-9. **Guard scope**: the guard cancels every pending `cold_outreach` send
-   sharing the same `(contact_key, project_id)` scope, across every workflow
-   owner and both submission paths, not only the send whose reply triggered
-   it — a contact who replies mid-sequence should stop the whole sequence,
-   and a reply to one producer must stop the other producer's sends.
+9. **Guard scope**. A committed stop covers every `cold_outreach` send with
+   the same `(contact_key, project_id)` through the final dispatch decision,
+   across workflow owners and both submission paths.
 10. **Qorqut cold-producer labeling**: implemented on both sides. The engine
    accepts and guards the legacy `/sends` label described above; the Qorqut
    cold-batch producer sets it in
@@ -452,13 +482,10 @@ the server from the envelope correlation rather than by the caller.
    made every real handoff impossible. `handoff_destinations` makes the set
    of allowed destinations explicit configuration, not implicit trust of
    whatever owner a caller names.
-13. **Correlation revision bump**: a message's cache revision only advances
-   from `sync_page`; `correlate_replies` runs afterward and previously left
-   it unchanged, so a poll between the two could never later observe the
-   correlation. Reusing the same revision counter for a newly recorded (or
-   handoff-retargeted) correlation makes `GET .../messages?after=` the single
-   source of truth again, at the cost of a message id being deliverable more
-   than once.
+13. **Correlation revision bump**. A first match and a handoff that changes
+   ownership each advance the same revision counter as `sync_page`. This
+   lets a poller see the new correlation with `GET .../messages?after=` even
+   if it has already read the message.
 14. **Handoff source ownership**: destination legality alone let any client
    sharing a mailbox retarget another producer's correlation, and an
    uncorrelated target was silently recorded as `"transferred"`. A first-time
@@ -468,15 +495,12 @@ the server from the envelope correlation rather than by the caller.
    correlation rejects as retryable `404 handoff_target_not_found` with
    nothing persisted, rather than a pending row, since a client can simply
    retry once `correlate_replies` records it.
-15. **Cancellation tombstone (C2)**: `POST /integrations/intents` recording an
-   intent and `GET .../intents/{id}` reading one were asymmetric on locking —
-   the POST waits on `send_lock`, the GET does not — so a caller whose slow
-   POST was still queued behind the lock could GET a `404`, wrongly conclude
-   the intent would never arrive, and later have that same POST queue the
-   send anyway once the lock freed up. A cancel of a never-submitted id now
-   tombstones it durably and the submit path's tombstone check runs inside
-   the same `send_lock` section as the write it is guarding against, closing
-   the race rather than narrowing its window.
+15. **Cancellation tombstone (C2)**. A lookup can return `404` before an
+   in-flight submission reaches the ledger. Cancel the id to prevent late
+   acceptance. Submission and lookup take only `intent_lock` so they can
+   proceed during provider I/O. Cancellation takes `send_lock` first and
+   then `intent_lock`. The SQLite transaction also serializes competing
+   submissions and cancellations on separate connections.
 16. **Transfer receipt reuse (C3)**: source-ownership verification (#14) is
    necessarily against the correlation's *current* owner, but a legitimate
    second handoff call for an already-transferred message will always see an

@@ -16,7 +16,8 @@ from .verification import verify_approved_message
 
 ACCOUNT_CURSOR = "@account"
 RECONCILIATION_RETRY_DELAYS = (60, 120, 300, 600, 900, 1800, 3600)
-PENDING_SEND_STATES = {"queued", "creating", "draft", "sending", "accepted", "uncertain"}
+PRE_DISPATCH_STATES = {"queued", "creating", "draft"}
+PENDING_SEND_STATES = PRE_DISPATCH_STATES | {"sending", "accepted", "uncertain"}
 
 # Ledger state -> intent envelope receipt state (docs/INTEGRATION-CONTRACT.md).
 INTENT_RECEIPT_STATES = {"sent": "confirmed", "canceled": "cancelled", "failed": "failed", "uncertain": "uncertain"}
@@ -55,7 +56,11 @@ class EmailService:
             from .outlook_web import OutlookWeb
             outlook_provider = OutlookWeb(settings.outlook_web, store=store, history=self.history, fastmail=provider)
         self.outlook_provider = outlook_provider
-        if store.bind_mailboxes(settings.mailboxes):
+        changed = store.bind_mailboxes(settings.mailboxes)
+        # Repair misses from older engines before resetting any cache or dispatching work.
+        for mailbox in settings.mailboxes:
+            store.correlate_replies(mailbox.ref, mailbox.project_id, recover=True)
+        if changed:
             self.reset_sync()
         self.send_lock, self.sync_lock = threading.Lock(), threading.Lock()
         self.history_lock = threading.Lock()
@@ -178,7 +183,8 @@ class EmailService:
             self.sync_lock.release()
 
     def verify_draft(self, mailbox, message, draft, *, provider=None):
-        verify_approved_message(provider or self.provider, mailbox, message, draft)
+        verify_approved_message(provider or self.provider, mailbox, message, draft,
+            check_approval=lambda: self._check_approval(message))
 
     def submit(self, message):
         mailbox = self.settings.mailbox(message.mailbox)
@@ -198,22 +204,32 @@ class EmailService:
     def expired(message):
         return message.expires_at is not None and datetime.fromisoformat(message.expires_at) <= datetime.now(timezone.utc)
 
-    def stop_guard_intent(self, message):
-        """The cold-outreach label (envelope intent or legacy /sends) a reply-stop guard has silenced."""
-        intent = self.store.integration_intent_by_request(message.request_id)
-        if intent is not None:
-            if intent["category"] != "cold_outreach":
-                return None
-            owner, contact, project = (intent["workflow_owner"], intent["stop_contact_key"],
-                intent["stop_project_id"])
-        else:
-            label = message.cold_outreach_label()
-            if label is None:
-                return None
-            owner, contact, project = label
-        if not self.store.stop_exists(contact, project):
-            return None
-        return {"workflow_owner": owner, "intent_id": intent["intent_id"] if intent is not None else None}
+    def _check_approval(self, message):
+        if self.expired(message):
+            raise ProviderError("approval_expired", status=400)
+
+    def _expired_receipt(self, row, *, exc=None, stage=None):
+        """Only the dispatcher that knows submission never started may release the reservation."""
+        result = {"error": "approval_expired", "not_sent": True}
+        if exc is not None:
+            if isinstance(exc, ProviderError):
+                result["provider_status"] = exc.status
+            result["reconciliation"] = self.reconciliation_diagnostics({**row, "state": "failed"}, result,
+                stage=stage, exc=exc, previous=json.loads(row["result"]).get("reconciliation"), retry=False)
+        return Store.receipt(self.store.save_send(row["request_id"], "failed", result=result))
+
+    def _flush_before_dispatch(self, row, message):
+        try:
+            self.store.flush_history()
+        except Exception as exc:
+            # The outbox stays durable. Report the storage failure even if the
+            # approval also expired while the dispatcher was waiting for history.
+            if self.expired(message):
+                self._expired_receipt(row)
+                if isinstance(exc, (ProviderError, ValueError)):
+                    # Keep the provider/configuration handlers from rewriting this failure.
+                    raise RuntimeError("Failed to flush send history") from exc
+            raise
 
     def integration_revoked(self, message):
         """Current client scope is rechecked at dispatch, not only when queued."""
@@ -225,41 +241,43 @@ class EmailService:
             message.sender_ref)
 
     def start_send(self, mailbox, message, row, sender, *, scheduled=False):
-        # The worker's final send claim: once a row leaves 'queued' here, the guard
-        # can no longer cancel it (matching the existing owner-cancel boundary).
         if row["state"] == "queued" and self.integration_revoked(message):
             return Store.receipt(self.store.save_send(message.request_id, "canceled",
                 result={"reason": routes.REVOKED_REASON, "not_sent": True}))
-        guard = self.stop_guard_intent(message)
-        if guard is not None:
-            result = {"reason": "stop_guard", "not_sent": True, "workflow_owner": guard["workflow_owner"]}
-            if guard["intent_id"] is not None:
-                result["intent_id"] = guard["intent_id"]
-            return Store.receipt(self.store.save_send(message.request_id, "canceled", result=result))
+        stopped = self.store.guard_dispatch(row)
+        if stopped is not None:
+            return stopped
         if self.expired(message):
-            return Store.receipt(self.store.save_send(message.request_id, "failed",
-                result={"error": "approval_expired", "not_sent": True}))
+            return self._expired_receipt(row)
         if sender and self.outlook_provider is not None:
             try:
                 refresh = getattr(self.outlook_provider, "refresh_quota", None)
                 if refresh is not None:
+                    self._check_approval(message)
                     refresh()
             except Exception as exc:
                 # This read-only preflight precedes reservations and draft writes.
                 # The existing queued approval can retry; never consume capacity
                 # or expose provider exception text when its snapshot is unavailable.
                 error = exc if isinstance(exc, (ProviderError, ValueError)) else ProviderError("outlook_quota_refresh_failed")
+                if self.expired(message):
+                    return self._expired_receipt(row, exc=error, stage="quota")
                 return self.reconciliation_receipt(row, error, stage="quota", scheduled=scheduled)
             if self.expired(message):
-                return Store.receipt(self.store.save_send(message.request_id, "failed",
-                    result={"error": "approval_expired", "not_sent": True}))
+                return self._expired_receipt(row)
         if sender:
             reserved, row = self.store.reserve(message.request_id, sender)
+            if row["state"] in PRE_DISPATCH_STATES and self.expired(message):
+                return self._expired_receipt(row)
             if not reserved:
                 return Store.receipt(row)
-        self.store.flush_history()
+        self._flush_before_dispatch(row, message)
+        stopped = self.store.guard_dispatch(row)
+        if stopped is not None:
+            return stopped
         try:
             provider = self.outbound_provider(row)
+            self._check_approval(message)
             draft = provider.create_draft(mailbox, message)
             identity = draft.get("id")
             if not isinstance(identity, str) or not identity:
@@ -267,28 +285,39 @@ class EmailService:
             self.store.save_send(message.request_id, "draft", draft_id=identity)
             return self.prepare_and_send(mailbox, message, identity, scheduled=scheduled)
         except ProviderError as exc:
-            return self.record_error(message.request_id, exc, scheduled=scheduled)
+            return self.record_error(message.request_id, exc, scheduled=scheduled, approval=message)
 
     def prepare_and_send(self, mailbox, message, identity, *, scheduled=False):
         try:
             sender = self.settings.sender(mailbox, message)
         except ValueError as exc:
             raise ProviderError("mailbox_configuration_changed") from exc
-        if self.expired(message):
-            raise ProviderError("approval_expired", status=400)
+        self._check_approval(message)
         if sender:
             reserved, row = self.store.reserve(message.request_id, sender)
+            if row["state"] in PRE_DISPATCH_STATES and self.expired(message):
+                return self._expired_receipt(row)
             if not reserved:
                 return Store.receipt(row)
         row = self.store.send(message.request_id)
         if row["transport"] != (message.transport or "fastmail"):
             raise ProviderError("saved_transport_mismatch", status=400)
         provider = self.outbound_provider(row)
+        self._check_approval(message)
         draft = provider.get_message(mailbox, identity)
+        self._check_approval(message)
         self.verify_draft(mailbox, message, draft, provider=provider)
+        self._check_approval(message)
         # No recovery path resubmits after this durable boundary.
-        self.store.save_send(message.request_id, "sending", draft_internet_message_id=draft.get("internetMessageId"))
-        self.store.flush_history()
+        row = self.store.save_send(message.request_id, "sending", draft_internet_message_id=draft.get("internetMessageId"))
+        self._flush_before_dispatch(row, message)
+        # Only this live call knows that the durable 'sending' row is still unsent.
+        # Release the decision transaction before the deadline check and provider I/O.
+        stopped = self.store.guard_dispatch(row, final=True)
+        if stopped is not None:
+            return stopped
+        if self.expired(message):
+            return self._expired_receipt(row)
         submission = provider.send_draft(mailbox, identity, message)
         # RFC 8621 permits immediate removal of submission objects after sending.
         return self.reconcile(self.store.save_send(message.request_id, "accepted",
@@ -396,8 +425,10 @@ class EmailService:
             diagnostics["failure"] = current_failure
         return diagnostics
 
-    def record_error(self, request_id, exc, *, stage=None, scheduled=False):
+    def record_error(self, request_id, exc, *, stage=None, scheduled=False, approval=None):
         row = self.store.send(request_id)
+        if row["state"] in PRE_DISPATCH_STATES and approval is not None and self.expired(approval):
+            return self._expired_receipt(row, exc=exc, stage=stage)
         transient = self.transient_error(exc)
         if row["state"] in {"sending", "accepted"} and (transient or exc.status is None):
             state = "uncertain"
@@ -406,7 +437,7 @@ class EmailService:
         else:
             state = "failed"
         result = {"error": exc.code, "provider_status": exc.status,
-            **({"not_sent": True} if state == "failed" and row["state"] in {"queued", "creating", "draft"} else {})}
+            **({"not_sent": True} if state == "failed" and row["state"] in PRE_DISPATCH_STATES else {})}
         previous = json.loads(row["result"])
         prior_diagnostics = previous.get("reconciliation")
         failure = {"stage": self.failure_stage({**row, "state": state}, stage), "code": self.failure_code(exc),
@@ -451,33 +482,41 @@ class EmailService:
         if row["state"] in {"sent", "failed", "canceled"}:
             return Store.receipt(row)
         stage = None
+        original = None
         try:
             mailbox = self.settings.mailbox(row["mailbox"])
             original = Outgoing.model_validate_json(row["payload"])
             if row["transport"] != (original.transport or "fastmail"):
                 raise ValueError("Saved transport does not match the approval")
-            if row["state"] in {"queued", "creating", "draft"}:
+            if row["state"] in PRE_DISPATCH_STATES:
                 try:
                     sender = self.settings.sender(mailbox, original)
                 except ValueError:
-                    return self.record_error(row["request_id"], ProviderError("mailbox_configuration_changed", status=400), scheduled=scheduled)
+                    return self.record_error(row["request_id"], ProviderError("mailbox_configuration_changed", status=400),
+                        scheduled=scheduled, approval=original)
                 if self.expired(original):
-                    return Store.receipt(self.store.save_send(row["request_id"], "failed",
-                        result={"error": "approval_expired", "not_sent": True}))
+                    return self._expired_receipt(row)
                 if row["state"] == "queued":
                     return self.start_send(mailbox, original, row, sender, scheduled=scheduled)
+                stopped = self.store.guard_dispatch(row)
+                if stopped is not None:
+                    return stopped
             provider = self.outbound_provider(row)
             stage = "draft"
             if not row["draft_id"]:
+                if row["state"] in PRE_DISPATCH_STATES:
+                    self._check_approval(original)
                 draft = provider.find_draft(mailbox, row["request_id"])
                 if draft is None:
+                    if row["state"] in PRE_DISPATCH_STATES and self.expired(original):
+                        return self._expired_receipt(row)
                     return self.reconciliation_receipt(row, scheduled=scheduled)
                 row = self.store.save_send(row["request_id"], "draft" if row["state"] == "creating" else "uncertain", draft_id=draft["id"])
             if row["state"] == "draft":
                 try:
                     return self.prepare_and_send(mailbox, original, row["draft_id"], scheduled=scheduled)
                 except ProviderError as exc:
-                    return self.record_error(row["request_id"], exc, scheduled=scheduled)
+                    return self.record_error(row["request_id"], exc, scheduled=scheduled, approval=original)
             stage = "submission"
             submission = json.loads(row["result"]).get("submission")
             if not submission or submission.get("undoStatus") not in {"final", "canceled"}:
@@ -503,8 +542,10 @@ class EmailService:
                 row = self.store.save_send(row["request_id"], "failed", result={"error": "provider_submission_canceled"})
             return self.reconciliation_receipt(row, scheduled=scheduled)
         except (ProviderError, ValueError) as exc:
-            return self.reconciliation_receipt(self.store.send(row["request_id"]) or row, exc,
-                stage=stage, scheduled=scheduled)
+            row = self.store.send(row["request_id"]) or row
+            if row["state"] in PRE_DISPATCH_STATES and original is not None and self.expired(original):
+                return self._expired_receipt(row, exc=exc, stage=stage)
+            return self.reconciliation_receipt(row, exc, stage=stage, scheduled=scheduled)
 
     def reconcile_pending(self, *, scheduled=False):
         with self.send_lock:
@@ -531,6 +572,12 @@ class EmailService:
 
     @staticmethod
     def intent_receipt(intent_row, send_row):
+        identity = {key: intent_row[key] for key in
+            ("intent_id", "client_id", "request_id", "category", "workflow_owner")}
+        if send_row is None:
+            # Older engines could commit the intent alone. We cannot rule out transmission.
+            return {**identity, "state": "uncertain", "transmission_began": True,
+                "updated_at": intent_row["created_at"], "result": {"error": "missing_send_record"}}
         result = json.loads(send_row["result"]) if isinstance(send_row["result"], str) else send_row["result"]
         state = INTENT_RECEIPT_STATES.get(send_row["state"])
         if state is None:
@@ -539,16 +586,12 @@ class EmailService:
             elif send_row["state"] == "queued":
                 state = "queued"
             else:
-                # creating/draft/sending/accepted: already past the guard's cancel boundary.
+                # Draft preparation and in-flight submission share the same public state.
                 state = "sending"
-        # not_sent marks rows that left 'queued' straight to a terminal state without
-        # ever reaching start_send's provider call (owner/guard cancel, pre-send expiry).
+        # The live dispatcher may prove non-submission even after preparing a draft.
         transmission_began = send_row["state"] != "queued" and not result.get("not_sent")
-        return {"intent_id": intent_row["intent_id"], "client_id": intent_row["client_id"],
-            "request_id": intent_row["request_id"], "category": intent_row["category"],
-            "workflow_owner": intent_row["workflow_owner"], "state": state,
-            "transmission_began": transmission_began, "updated_at": send_row["updated_at"],
-            "result": result}
+        return {**identity, "state": state, "transmission_began": transmission_began,
+            "updated_at": send_row["updated_at"], "result": result}
 
     @staticmethod
     def tombstone_receipt(client, intent_id, tombstone):
@@ -558,7 +601,7 @@ class EmailService:
             "result": {"reason": "integration_canceled", "not_sent": True}}
 
     def submit_intent(self, client, submission):
-        """Validate and enqueue; always 'queued' for the worker to dispatch later.
+        """Queue a new intent for later dispatch or return an existing receipt.
         See docs/INTEGRATION-CONTRACT.md "Resolved ambiguities"."""
         correlation = submission.correlation
         message_payload = submission.message
@@ -586,31 +629,31 @@ class EmailService:
         message = Outgoing.model_validate(substituted)
         mailbox = self.settings.mailbox(message.mailbox)
         payload_digest = message.digest()
-        with self.intent_lock:
-            # Checked inside the same critical section as begin_integration_intent below, so a
-            # cancel that tombstoned this id always wins a race with a late, lock-queued submit.
-            if self.store.cancellation_tombstone(client.client_id, submission.intent_id):
+        # Serialize with cancellation across connections before checking for a prior
+        # decision. The intent, queued send and prepared history event commit together.
+        with self.intent_lock, self.store.write_transaction() as db:
+            if self.store.cancellation_tombstone(client.client_id, submission.intent_id, db=db):
                 raise IntentCancelled("Intent was cancelled before this submission")
-            existing_intent = self.store.integration_intent(client.client_id, submission.intent_id)
+            existing_intent = self.store.integration_intent(client.client_id, submission.intent_id, db=db)
             if existing_intent:
                 if existing_intent["payload_digest"] != payload_digest:
                     raise IntentConflict("Intent already recorded with different content")
-                return self.intent_receipt(existing_intent, self.store.send(existing_intent["request_id"]))
+                return self.intent_receipt(existing_intent, self.store.send(existing_intent["request_id"], db=db))
             # Fail fast on an unresolvable sender/project combination rather than
             # leaving a doomed row queued for the background pass to discover.
             self.settings.sender(mailbox, message)
-            intent_row, _ = self.store.begin_integration_intent(client_id=client.client_id,
+            intent_row, _ = self.store.begin_integration_intent(db=db, client_id=client.client_id,
                 intent_id=submission.intent_id, request_id=request_id, payload_digest=payload_digest,
                 workflow_owner=client.workflow_owner, project_id=message.project_id, mailbox=message.mailbox,
                 category=submission.category, campaign_id=correlation.campaign_id,
                 enrollment_id=correlation.enrollment_id, step_index=correlation.step_index,
                 manifest_digest=correlation.manifest_digest, stop_contact_key=correlation.stop_key.contact_key,
                 stop_project_id=correlation.stop_key.project_id, correlation=correlation.model_dump())
-            row, _ = self.store.begin_send(message, queued=True)
+            row, _ = self.store.begin_send(message, queued=True, db=db)
             return self.intent_receipt(intent_row, row)
 
     def intent(self, client, intent_id):
-        # Hide the short interval between the intent and send-ledger commits.
+        # Wait for any in-process enqueue or cancellation to finish.
         with self.intent_lock:
             intent_row = self.store.integration_intent(client.client_id, intent_id)
             if intent_row is not None:
@@ -624,13 +667,16 @@ class EmailService:
         """A never-submitted id is tombstoned rather than 404ed, so a late submit that was
         waiting on intent_lock is rejected instead of silently queuing; see the contract doc."""
         with self.send_lock, self.intent_lock:
-            intent_row = self.store.integration_intent(client.client_id, intent_id)
-            if intent_row is not None:
-                row = self.store.cancel_send_if_queued(intent_row["request_id"], reason="integration_canceled")
+            with self.store.write_transaction() as db:
+                intent_row = self.store.integration_intent(client.client_id, intent_id, db=db)
+                if intent_row is None:
+                    tombstone = self.store.record_cancellation_tombstone(client.client_id, intent_id, db=db)
+                    return self.tombstone_receipt(client, intent_id, tombstone)
+                row = self.store.cancel_send_if_queued(intent_row["request_id"], reason="integration_canceled",
+                    missing_ok=True, db=db)
+            if row is not None:
                 self.store.flush_history()
-                return self.intent_receipt(intent_row, row)
-            tombstone = self.store.record_cancellation_tombstone(client.client_id, intent_id)
-        return self.tombstone_receipt(client, intent_id, tombstone)
+            return self.intent_receipt(intent_row, row)
 
     def handoff(self, client, thread_or_message_id, request):
         """request.workflow_owner is the DESTINATION; must be the client's own owner

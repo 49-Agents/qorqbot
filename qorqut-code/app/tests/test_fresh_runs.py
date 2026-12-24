@@ -8,8 +8,10 @@ import unittest
 from unittest.mock import patch
 
 from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.admission import RecoveryAdmission
 
 from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, stamp
+from qorqut.native_chat.session_work import SessionWork
 
 NOW = datetime(2026, 12, 1, 3, 0, 0, tzinfo=timezone.utc)
 TAKE_UP = 'Take up your work.'
@@ -41,7 +43,7 @@ class Hosts:
 
     def __init__(self):
         self.managed, self.conversations, self.phases, self.off = self, {}, {}, set()
-        self.fail, self.opened, self.attempts = {}, [], []
+        self.fail, self.opened, self.attempts, self.admission = {}, [], [], RecoveryAdmission()
 
     def handle(self, agent_id):
         conversation = self.conversations.get(agent_id)
@@ -52,6 +54,9 @@ class Hosts:
 
     def wakeable(self, agent_id):
         return agent_id not in self.off
+
+    def admitted(self):
+        return self.admission.writer()
 
     def replace(self, profile, closing, compose, key):
         agent_id = profile['agent_id']
@@ -392,6 +397,98 @@ class FinishedRunTests(DriverCase):
         self.source.asked.clear()
         self.passes()
         self.assertEqual((self.source.asked, len(self.hosts.opened)), ([], 1))
+
+
+
+class HeldTests(DriverCase):
+    """While new session work is held back (``session_work.py``), a start ends at its two early points and its run waits."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = self.runtime.native_chat.session_work = SessionWork()
+        self.source.add('r1', 'agent-a')
+        self.hosts.conversations['agent-a'] = 'yesterday'
+
+    def hold_in(self, name):
+        """Set the hold just before this method of the hosts does its work."""
+        call = getattr(self.hosts, name)
+        setattr(self.hosts, name, lambda *args: (self.work.hold('stop'), call(*args))[1])
+
+    def test_a_start_is_cancelled_before_the_replacement_and_its_run_waits(self):
+        self.driver._spawn = lambda target, *args: (self.work.hold('stop'), target(*args))
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual((self.hosts.attempts, self.state('r1')), ([], ('waiting', 1, None)))
+
+    def test_a_start_is_cancelled_between_the_close_and_the_open(self):
+        self.hold_in('replace')
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual((self.hosts.attempts, self.hosts.opened), (['agent-a'], []))
+        self.assertEqual(self.state('r1'), ('waiting', 1, None))
+
+    def test_a_cancelled_start_never_gives_its_run_up_and_is_not_paced(self):
+        self.source.runs['r1']['attempts'] = self.source.start_attempts - 1
+        self.hold_in('replace')
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual(self.state('r1'), ('waiting', self.source.start_attempts, None))
+        self.assertEqual(self.driver._retry_at, {})
+
+    def test_an_open_refused_because_writes_are_closed_is_no_failure_of_the_run(self):
+        self.source.runs['r1']['attempts'] = self.source.start_attempts - 1
+        self.hosts.fail['agent-a'] = 'maintenance'
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual(self.state('r1'), ('waiting', self.source.start_attempts, None))
+
+    def test_a_run_waits_unmarked_while_writes_are_closed_and_starts_once_they_open(self):
+        self.hosts.admission.close_and_wait(timeout=1)
+        for _ in range(5):
+            self.pass_()
+        self.assertEqual((self.hosts.attempts, self.state('r1')), ([], ('waiting', 0, None)))
+        self.hosts.admission.open()
+        self.pass_()
+        self.pass_()
+        self.assertEqual((self.hosts.attempts, self.state('r1')), (['agent-a'], ('running', 1, 'conversation-1')))
+
+    def test_the_replacement_after_a_finished_run_is_cancelled_only_before_its_close(self):
+        source = self.driver.register(Source('closing', closes=True))
+        source.add('r2', 'agent-b').update(state='done', agent_id='agent-b', conversation_id='finished')
+        self.source.runs.clear()
+        self.hosts.conversations['agent-b'] = 'finished'
+        self.driver._spawn = lambda target, *args: (self.work.hold('stop'), target(*args))
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual((self.hosts.attempts, source.runs['r2']['closed'], self.driver._closings), ([], False, {}))
+        self.work.release('stop')
+        self.driver._spawn = lambda target, *args: target(*args)
+        self.hold_in('replace')                                          # now the hold comes once the close may have begun
+        self.pass_()
+        self.driver.settle()
+        self.assertEqual((len(self.hosts.opened_for('agent-b')), source.runs['r2']['closed']), (1, True))
+
+    def test_settling_names_a_run_whose_start_has_not_ended_and_goes_on_past_a_refused_record(self):
+        self.source.add('r2', 'agent-b')
+        self.driver._spawn = lambda target, opener, flow: target(opener, flow) if flow['run']['id'] == 'r2' else None
+        self.pass_()
+
+        def refuse(uow):
+            raise DomainError('maintenance', 'Writes are unavailable during maintenance')
+        self.runtime.application.ensure_writes_open = refuse
+        with self.assertLogs('qorqut.native_chat.fresh_runs', 'WARNING') as logged:
+            self.driver.settle()
+        self.assertEqual(len(logged.output), 2)
+        self.assertIn('r1', logged.output[0]), self.assertIn('r2', logged.output[1])
+        self.assertEqual(sorted(self.driver._flows), ['agent-a', 'agent-b'])    # nothing is let go unrecorded
+
+    def test_a_run_that_adopts_a_conversation_is_named_in_a_warning(self):
+        self.source.runs['r1'].update(state='running', agent_id='agent-a', attempts=1, started_at=stamp(NOW), seen_at=stamp(NOW))
+        self.bound('agent-a', 'yesterday', NOW + timedelta(seconds=5))
+        with self.assertLogs('qorqut.native_chat.fresh_runs', 'WARNING') as logged:
+            self.pass_()
+        self.assertIn('r1', logged.output[0])
+        self.assertEqual(self.state('r1'), ('running', 1, 'yesterday'))
 
 
 if __name__ == '__main__':

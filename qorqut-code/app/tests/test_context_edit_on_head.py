@@ -14,6 +14,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_context import Pipeline, graph_edits as library
 from qorqut_context.engine import Context
 from qorqut_context.git_store import CONFIG_PATH

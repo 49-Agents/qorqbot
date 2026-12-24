@@ -21,6 +21,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError
 from qorqut_system import private_files
 
@@ -286,7 +287,8 @@ class LinkingTest(Base):
         self.assertTrue(binding.setup_marker_path(self.root).is_file())
         [pairing] = self.pairings()
         self.assertEqual(pairing.args[1:], ["serve", "--data-dir", str(binding.data_path(self.root)), "--socket",
-                                            value["socket"], "--pair", "--pair-only"])
+                                            value["socket"], "--pair", "--pair-only",
+                                            "--privacy-file", str(binding.private_path(self.root) / "privacy.json")])
         self.assertNotIn("--managed-send-socket", pairing.args)
         # The pairing log names the code image, so it is kept beside it in the private data folder.
         self.assertTrue((binding.data_path(self.root) / "pair.log").is_file())

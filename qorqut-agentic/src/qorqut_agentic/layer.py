@@ -12,7 +12,7 @@ from .authoring import Authoring
 from .catalog_api import CatalogReader
 from .changes import Changes
 from .core import LayerContext
-from .errors import InvalidRequestError, StoreError
+from .errors import AgenticError, InvalidRequestError, RecoveryConflictError, StoreError
 from .history import GitRunner, History
 from .store import Store
 from .tools import Tools
@@ -207,3 +207,46 @@ class AgenticLayer:
     def recover(self) -> dict[str, Any]:
         """Complete interrupted changes whose files still match their recorded hashes."""
         return self.authoring.recover()
+
+    # The two below are for the portable command of a stopped host. A running host reaches the two methods above, and
+    # finishes a publication only through the application's own admitted operation.
+    def stopped_recovery_status(self) -> dict[str, Any]:
+        """Pending interrupted publications and changes, in the order ``recover_stopped`` finishes them."""
+        with self._ctx.store.lock(exclusive=False):
+            publications = self.overseer.applications.pending_publications()
+            status = self.authoring.recovery_status()
+        if not publications:
+            return status
+        conflict = any(f["state"] == "conflict" for p in publications for f in p["files"])
+        return {"required": True, "resolvable": status["resolvable"] and not conflict,
+                "pending": publications + status["pending"]}
+
+    def recover_stopped(self) -> dict[str, Any]:
+        """Complete interrupted publications, then interrupted changes, whose files still match their recorded hashes.
+
+        A publication needs ``overseer.applications.configure_runtime`` first. It goes first because it requires a
+        clean worktree and finishing a change leaves its files uncommitted. A conflict in a change is found before
+        anything is finished.
+        """
+        applications = self.overseer.applications
+        with self._ctx.store.lock(exclusive=True):
+            if not applications.pending_publications():
+                return self.authoring.recover()
+            changes = self.authoring.recovery_status()
+            if not changes["resolvable"]:
+                raise RecoveryConflictError(
+                    "an interrupted change cannot be completed; nothing was changed",
+                    details={"conflicts": [{"change_id": p["change_id"], **f} for p in changes["pending"]
+                                           for f in p["files"] if f["state"] == "conflict"]})
+            published = applications.recover_pending()
+            events = [self.changes.get(item["change_id"])["change"] for item in published]
+            try:
+                result = self.authoring.recover()
+            except Exception as exc:
+                raise AgenticError(
+                    f"the interrupted publication is finished; the interrupted change is not and stays pending: {exc}",
+                    code=getattr(exc, "code", "internal_error"),
+                    details={**getattr(exc, "details", {}),
+                             "finished_change_ids": [item["change_id"] for item in published]}) from exc
+            return {"recovered": True, "changes": events + result["changes"],
+                    "removed_temp_files": result["removed_temp_files"]}

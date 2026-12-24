@@ -4,7 +4,7 @@ import json
 import os
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 
 from .fastmail import internet_message_id
@@ -143,6 +143,11 @@ class Store:
                     computed_at TEXT NOT NULL, PRIMARY KEY(mailbox, message_id));
                 CREATE TABLE IF NOT EXISTS correlation_cursor (
                     mailbox TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS pending_reply_references (
+                    mailbox TEXT NOT NULL, message_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                    internet_message_id TEXT NOT NULL, PRIMARY KEY(mailbox,message_id,internet_message_id));
+                CREATE INDEX IF NOT EXISTS pending_reply_match ON pending_reply_references(
+                    mailbox,project_id,internet_message_id);
                 CREATE TABLE IF NOT EXISTS arrivals (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, kind TEXT NOT NULL,
                     address TEXT NOT NULL, message_id TEXT NOT NULL, thread_id TEXT, sender TEXT NOT NULL,
@@ -292,6 +297,19 @@ class Store:
         finally:
             db.close()
 
+    def _connection(self, db):
+        # Entering a borrowed SQLite connection as a context manager would
+        # commit or roll back the caller's transaction on exit.
+        return self.connect() if db is None else nullcontext(db)
+
+    @contextmanager
+    def write_transaction(self, db=None):
+        """Join the caller's transaction or take the write lock before reading."""
+        with self._connection(db) as connection:
+            if db is None:
+                connection.execute("BEGIN IMMEDIATE")
+            yield connection
+
     @staticmethod
     def revision(db):
         return db.execute("UPDATE email_engine_metadata SET revision=revision+1 WHERE singleton=1 RETURNING revision").fetchone()[0]
@@ -374,9 +392,8 @@ class Store:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM mailbox_sync ORDER BY mailbox")]
 
-    def begin_send(self, message, *, queued=False):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+    def begin_send(self, message, *, queued=False, db=None):
+        with self.write_transaction(db) as db:
             row = db.execute("SELECT * FROM sends WHERE request_id=?", (message.request_id,)).fetchone()
             if row:
                 if row["digest"] != message.digest():
@@ -453,6 +470,10 @@ class Store:
             row = db.execute("SELECT * FROM sends WHERE request_id=?", (request_id,)).fetchone()
             if row["state"] not in {"queued", "creating", "draft"}:
                 return False, dict(row)
+            # Quota refresh may have waited on the provider while a stop committed.
+            stopped = self._cancel_stopped_in(db, row)
+            if stopped is not None:
+                return False, stopped
             existing = db.execute("SELECT * FROM sender_reservations WHERE request_id=?", (request_id,)).fetchone()
             if existing:
                 if existing["account_ref"] != sender.account_ref or existing["state"] != "reserved":
@@ -500,26 +521,26 @@ class Store:
                 raise ValueError("Send not found")
             return self._cancel_if_queued_in(db, row, reason="owner_canceled")
 
-    def cancel_send_if_queued(self, request_id, *, reason="owner_canceled"):
-        """As ``cancel_queued``, but scoped by the caller (already checked ownership)."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+    def cancel_send_if_queued(self, request_id, *, reason="owner_canceled", missing_ok=False, db=None):
+        """Caller checks ownership. With missing_ok, return None for an intent whose send is absent."""
+        with self.write_transaction(db) as db:
             row = db.execute("SELECT * FROM sends WHERE request_id=?", (request_id,)).fetchone()
             if row is None:
+                if missing_ok:
+                    return None
                 raise ValueError("Send not found")
             return self._cancel_if_queued_in(db, row, reason=reason)
 
     def _cancel_if_queued_in(self, db, row, *, reason):
-        # Only 'queued' is still cancellable; matches start_send's guard boundary.
+        # Explicit cancellation is limited to queued sends.
         if row["state"] == "queued":
             db.execute("UPDATE sends SET state='canceled',result=?,updated_at=? WHERE request_id=?",
                 (json.dumps({"reason": reason, "not_sent": True}), now(), row["request_id"]))
             self._history(db, row["request_id"], "send.canceled")
         return dict(db.execute("SELECT * FROM sends WHERE request_id=?", (row["request_id"],)).fetchone())
 
-    def save_send(self, request_id, state, *, draft_id=None, draft_internet_message_id=None, result=None):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+    def save_send(self, request_id, state, *, draft_id=None, draft_internet_message_id=None, result=None, db=None):
+        with self.write_transaction(db) as db:
             db.execute("UPDATE sends SET state=?,draft_id=COALESCE(?,draft_id),draft_internet_message_id=COALESCE(draft_internet_message_id,?),result=?,updated_at=? WHERE request_id=?",
                 (state, draft_id, draft_internet_message_id, json.dumps(result or {}), now(), request_id))
             if state in {"failed", "canceled"}:
@@ -528,10 +549,13 @@ class Store:
                 # Confirmation time is conservative if the provider's send timestamp is unavailable.
                 db.execute("UPDATE sender_reservations SET state='sent',used_at=? WHERE request_id=? AND state='reserved'", (now(), request_id))
             self._history(db, request_id, "send." + state)
-        return self.send(request_id)
+            row = self.send(request_id, db=db)
+            if state == "sent" and row is not None:
+                self._match_pending_replies(db, row["mailbox"], row["project_id"], (row,))
+            return row
 
-    def send(self, request_id):
-        with self.connect() as db:
+    def send(self, request_id, *, db=None):
+        with self._connection(db) as db:
             row = db.execute("SELECT * FROM sends WHERE request_id=?", (request_id,)).fetchone()
             return dict(row) if row else None
 
@@ -670,10 +694,9 @@ class Store:
 
     def begin_integration_intent(self, *, client_id, intent_id, request_id, payload_digest, workflow_owner,
             project_id, mailbox, category, stop_contact_key, stop_project_id, correlation=None,
-            campaign_id=None, enrollment_id=None, step_index=None, manifest_digest=None):
-        """Durably reserve ``(client_id, intent_id)`` before touching the send ledger."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            campaign_id=None, enrollment_id=None, step_index=None, manifest_digest=None, db=None):
+        """Reserve the intent in the caller's enqueue transaction."""
+        with self.write_transaction(db) as db:
             row = db.execute("SELECT * FROM integration_intents WHERE client_id=? AND intent_id=?",
                 (client_id, intent_id)).fetchone()
             if row:
@@ -687,8 +710,8 @@ class Store:
             return dict(db.execute("SELECT * FROM integration_intents WHERE client_id=? AND intent_id=?",
                 (client_id, intent_id)).fetchone()), True
 
-    def integration_intent(self, client_id, intent_id):
-        with self.connect() as db:
+    def integration_intent(self, client_id, intent_id, *, db=None):
+        with self._connection(db) as db:
             row = db.execute("SELECT * FROM integration_intents WHERE client_id=? AND intent_id=?",
                 (client_id, intent_id)).fetchone()
             return dict(row) if row else None
@@ -698,17 +721,16 @@ class Store:
             row = db.execute("SELECT * FROM integration_intents WHERE request_id=?", (request_id,)).fetchone()
             return dict(row) if row else None
 
-    def record_cancellation_tombstone(self, client_id, intent_id):
+    def record_cancellation_tombstone(self, client_id, intent_id, *, db=None):
         """Idempotent per (client_id, intent_id); a repeat cancel keeps the first timestamp."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.write_transaction(db) as db:
             db.execute("INSERT OR IGNORE INTO integration_cancellations(client_id,intent_id,created_at) "
                 "VALUES(?,?,?)", (client_id, intent_id, now()))
             return dict(db.execute("SELECT * FROM integration_cancellations WHERE client_id=? AND "
                 "intent_id=?", (client_id, intent_id)).fetchone())
 
-    def cancellation_tombstone(self, client_id, intent_id):
-        with self.connect() as db:
+    def cancellation_tombstone(self, client_id, intent_id, *, db=None):
+        with self._connection(db) as db:
             row = db.execute("SELECT * FROM integration_cancellations WHERE client_id=? AND "
                 "intent_id=?", (client_id, intent_id)).fetchone()
             return dict(row) if row else None
@@ -723,10 +745,47 @@ class Store:
             return dict(db.execute("SELECT * FROM integration_stops WHERE contact_key=? AND "
                 "project_id=?", (contact_key, project_id)).fetchone())
 
-    def stop_exists(self, contact_key, project_id):
-        with self.connect() as db:
+    def stop_exists(self, contact_key, project_id, *, db=None):
+        with self._connection(db) as db:
             return db.execute("SELECT 1 FROM integration_stops WHERE contact_key=? AND "
                 "project_id=?", (contact_key, project_id)).fetchone() is not None
+
+    @staticmethod
+    def _cold_label(db, row):
+        """Use the same owner and stop scope for incoming replies and outgoing dispatch."""
+        intent = db.execute("SELECT * FROM integration_intents WHERE request_id=?", (row["request_id"],)).fetchone()
+        if intent is not None:
+            if intent["category"] != "cold_outreach":
+                return None
+            return intent["workflow_owner"], intent["stop_contact_key"], intent["stop_project_id"], intent["intent_id"]
+        label = legacy_cold_label(row)
+        return (*label, None) if label else None
+
+    def _cancel_stopped_in(self, db, row):
+        label = self._cold_label(db, row)
+        if label is None:
+            return None
+        owner, contact, project, intent_id = label
+        if not self.stop_exists(contact, project, db=db):
+            return None
+        result = {"reason": "stop_guard", "not_sent": True, "workflow_owner": owner}
+        if intent_id is not None:
+            result["intent_id"] = intent_id
+        return self.save_send(row["request_id"], "canceled", result=result, db=db)
+
+    def guard_dispatch(self, row, *, final=False):
+        """Return a receipt to halt dispatch, or serialize permission with reply writers.
+
+        Only the live dispatcher immediately before submission may pass final=True.
+        A recovered 'sending' row could already have reached the provider.
+        """
+        with self.write_transaction() as db:
+            current = self.send(row["request_id"], db=db)
+            allowed = {"sending"} if final else {"queued", "creating", "draft"}
+            if current["state"] != row["state"] or current["state"] not in allowed:
+                return self.receipt(current)
+            stopped = self._cancel_stopped_in(db, current)
+            return self.receipt(stopped) if stopped is not None else None
 
     def begin_handoff(self, thread_or_message_id, idempotency_key, *, client_id, source_owner,
             destination_owner, payload_digest, result, mailboxes=(), project_ids=()):
@@ -796,71 +855,106 @@ class Store:
             db.execute("UPDATE messages SET revision=? WHERE mailbox=? AND id=?",
                 (self.revision(db), mailbox, message_id))
 
-    def correlate_replies(self, mailbox, project_id):
-        """Annotate replies to a cold_outreach intent and record its stop, one transaction.
-        Keyed once per (mailbox, message_id); a later label-only revision is skipped."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            cursor_row = db.execute("SELECT revision FROM correlation_cursor WHERE mailbox=?", (mailbox,)).fetchone()
-            after = cursor_row[0] if cursor_row else 0
-            rows = db.execute("SELECT * FROM messages WHERE mailbox=? AND revision>? ORDER BY revision",
-                (mailbox, after)).fetchall()
-            max_revision = after
-            sent_rows = None
+    @staticmethod
+    def _reply_references(content):
+        if content.get("requestId"):
+            return set()
+        return {identity for key in ("inReplyTo", "references") for value in content.get(key) or []
+            if (identity := internet_message_id(value))}
+
+    @staticmethod
+    def _sent_identity(row):
+        return (internet_message_id(json.loads(row["result"]).get("internet_message_id"))
+            or internet_message_id(row["draft_internet_message_id"]))
+
+    def _apply_reply(self, db, mailbox, message_id, identity, request_id, label):
+        owner, contact, project, intent_id = label
+        correlation = {"matched_internet_message_id": identity, "sent_request_id": request_id}
+        db.execute("UPDATE message_correlations SET workflow_owner=?,intent_id=?,request_id=?,"
+            "correlation=?,computed_at=? WHERE mailbox=? AND message_id=?",
+            (owner, intent_id, request_id, json.dumps(correlation), now(), mailbox, message_id))
+        db.execute("INSERT OR IGNORE INTO integration_stops(contact_key,project_id,workflow_owner,"
+            "reason,source_kind,source_id,created_at) VALUES(?,?,?,?,?,?,?)",
+            (contact, project, owner, "reply_detected", "reply", message_id, now()))
+        db.execute("DELETE FROM pending_reply_references WHERE mailbox=? AND message_id=?", (mailbox, message_id))
+        # A poller may already have passed the unannotated message.
+        db.execute("UPDATE messages SET revision=? WHERE mailbox=? AND id=?",
+            (self.revision(db), mailbox, message_id))
+
+    def _match_pending_replies(self, db, mailbox, project_id, sends):
+        """Visit sent IDs in ledger order, then apply matches in inbound revision order.
+
+        Stage only candidate IDs in SQLite. Never hold a mailbox of bodies in
+        memory or change message revisions while walking their index.
+        """
+        db.execute("CREATE TEMP TABLE reply_matches (revision INTEGER, message_id TEXT, "
+            "internet_message_id TEXT, request_id TEXT)")
+        for sent in sends:
+            identity = self._sent_identity(sent)
+            if identity:
+                db.execute("INSERT INTO reply_matches SELECT m.revision,m.id,?,? FROM pending_reply_references p "
+                    "JOIN messages m ON m.mailbox=p.mailbox AND m.id=p.message_id "
+                    "JOIN message_correlations c ON c.mailbox=p.mailbox AND c.message_id=p.message_id "
+                    "WHERE p.mailbox=? AND p.project_id=? AND p.internet_message_id=? AND m.deleted=0 "
+                    "AND c.is_sent_copy=0 AND c.workflow_owner IS NULL",
+                    (identity, sent["request_id"], mailbox, project_id, identity))
+
+        matched_revision = None
+        for match in db.execute("SELECT * FROM reply_matches ORDER BY revision,rowid"):
+            if match["revision"] == matched_revision:
+                continue
+            request_id = match["request_id"]
+            label = self._cold_label(db, self.send(request_id, db=db))
+            if label is None:
+                continue
+            # A newer page may have committed before its correlation pass.
+            message_id, identity = match["message_id"], match["internet_message_id"]
+            content = db.execute("SELECT content FROM messages WHERE mailbox=? AND id=?",
+                (mailbox, message_id)).fetchone()[0]
+            if identity in self._reply_references(json.loads(content)):
+                self._apply_reply(db, mailbox, message_id, identity, request_id, label)
+                matched_revision = match["revision"]
+        db.execute("DROP TABLE temp.reply_matches")
+
+    def correlate_replies(self, mailbox, project_id, *, recover=False):
+        """Index unmatched references and correlate them with already confirmed sends.
+
+        On startup include old misses behind the cursor. Owned replies (including
+        handoffs) and sent copies are final, even on a label-only replay.
+        """
+        with self.write_transaction() as db:
+            cursor = db.execute("SELECT revision FROM correlation_cursor WHERE mailbox=?", (mailbox,)).fetchone()
+            after = cursor[0] if cursor else 0
+            rows = db.execute("SELECT m.id,m.deleted,m.content,c.message_id FROM messages m "
+                "LEFT JOIN message_correlations c ON c.mailbox=m.mailbox AND c.message_id=m.id "
+                "WHERE m.mailbox=? AND m.revision>? AND c.workflow_owner IS NULL "
+                "AND COALESCE(c.is_sent_copy,0)=0 ORDER BY m.revision", (mailbox, 0 if recover else after))
+            pending = False
             for row in rows:
-                max_revision = max(max_revision, row["revision"])
                 message_id = row["id"]
+                if row["message_id"] is not None:
+                    db.execute("DELETE FROM pending_reply_references WHERE mailbox=? AND message_id=?",
+                        (mailbox, message_id))
                 if row["deleted"]:
                     continue
-                if db.execute("SELECT 1 FROM message_correlations WHERE mailbox=? AND message_id=?",
-                        (mailbox, message_id)).fetchone():
-                    continue
                 content = json.loads(row["content"])
-                is_sent_copy = bool(content.get("requestId"))
-                workflow_owner = intent_id = matched_request_id = None
-                correlation_payload = None
-                if not is_sent_copy:
-                    candidates = set()
-                    for key in ("inReplyTo", "references"):
-                        for value in content.get(key) or []:
-                            normalized = internet_message_id(value)
-                            if normalized:
-                                candidates.add(normalized)
-                    if candidates:
-                        if sent_rows is None:
-                            sent_rows = db.execute("SELECT * FROM sends WHERE project_id=? AND mailbox=? "
-                                "AND state='sent'", (project_id, mailbox)).fetchall()
-                        for send_row in sent_rows:
-                            result = json.loads(send_row["result"])
-                            sent_identity = (internet_message_id(result.get("internet_message_id"))
-                                or internet_message_id(send_row["draft_internet_message_id"]))
-                            if not sent_identity or sent_identity not in candidates:
-                                continue
-                            intent = db.execute("SELECT * FROM integration_intents WHERE request_id=?",
-                                (send_row["request_id"],)).fetchone()
-                            if intent is not None and intent["category"] == "cold_outreach":
-                                workflow_owner, intent_id = intent["workflow_owner"], intent["intent_id"]
-                                contact, stop_project = intent["stop_contact_key"], intent["stop_project_id"]
-                            else:
-                                label = legacy_cold_label(send_row)
-                                if intent is not None or label is None:
-                                    continue
-                                workflow_owner, intent_id = label[0], None
-                                contact, stop_project = label[1], label[2]
-                            matched_request_id = send_row["request_id"]
-                            correlation_payload = {"matched_internet_message_id": sent_identity,
-                                "sent_request_id": send_row["request_id"]}
-                            db.execute("INSERT OR IGNORE INTO integration_stops(contact_key,project_id,"
-                                "workflow_owner,reason,source_kind,source_id,created_at) VALUES(?,?,?,?,?,?,?)",
-                                (contact, stop_project, workflow_owner, "reply_detected", "reply",
-                                 message_id, now()))
-                            break
-                if correlation_payload is not None:
-                    # Bump so a poller already past this row's old revision sees the reply again.
-                    db.execute("UPDATE messages SET revision=? WHERE mailbox=? AND id=?",
-                        (self.revision(db), mailbox, message_id))
-                db.execute("INSERT INTO message_correlations VALUES(?,?,?,?,?,?,?,?)",
-                    (mailbox, message_id, int(is_sent_copy), workflow_owner, intent_id, matched_request_id,
-                     json.dumps(correlation_payload) if correlation_payload else None, now()))
-            db.execute("INSERT INTO correlation_cursor VALUES(?,?) ON CONFLICT(mailbox) DO UPDATE SET "
-                "revision=excluded.revision", (mailbox, max_revision))
+                is_copy = bool(content.get("requestId"))
+                if row["message_id"] is None:
+                    db.execute("INSERT INTO message_correlations VALUES(?,?,?,NULL,NULL,NULL,NULL,?)",
+                        (mailbox, message_id, int(is_copy), now()))
+                elif is_copy:
+                    db.execute("UPDATE message_correlations SET is_sent_copy=1,computed_at=? "
+                        "WHERE mailbox=? AND message_id=?", (now(), mailbox, message_id))
+                references = self._reply_references(content)
+                if references:
+                    db.executemany("INSERT INTO pending_reply_references VALUES(?,?,?,?)",
+                        ((mailbox, message_id, project_id, ref) for ref in references))
+                    pending = True
+            if pending:
+                sends = db.execute("SELECT request_id,result,draft_internet_message_id FROM sends "
+                    "WHERE mailbox=? AND project_id=? AND state='sent' ORDER BY rowid", (mailbox, project_id))
+                self._match_pending_replies(db, mailbox, project_id, sends)
+            latest = db.execute("SELECT MAX(revision) FROM messages WHERE mailbox=?", (mailbox,)).fetchone()[0]
+            if latest and latest > after:
+                db.execute("INSERT INTO correlation_cursor VALUES(?,?) ON CONFLICT(mailbox) DO UPDATE SET "
+                    "revision=excluded.revision", (mailbox, latest))

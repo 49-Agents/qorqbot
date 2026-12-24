@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, Principal, new_id, plain
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
 from qorqut_operations.signoffs.inputs import BROWSER_ACTION_ANSWERS, validate_form

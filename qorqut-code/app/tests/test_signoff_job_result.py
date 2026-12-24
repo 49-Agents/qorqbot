@@ -10,6 +10,7 @@ TESTS_DIR = Path(__file__).resolve().parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
+import no_real_clients  # noqa: E402,F401 - before every product import
 from private_thread_runtime import Policy, build_runtime  # noqa: E402
 from qorqut.background.approved_send import approved_send_plan  # noqa: E402
 from qorqut.signoffs.execution import execution_sql, execution_state  # noqa: E402

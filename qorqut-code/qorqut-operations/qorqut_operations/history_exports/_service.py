@@ -178,6 +178,12 @@ class History:
         finally:
             handle.close()
 
+    @contextmanager
+    def locked(self):
+        """Hold the history lock, so no snapshot or initialization changes the repository."""
+        with self._locations() as locations, self._lock(locations.runtime):
+            yield
+
     def _git(self, locations, guard):
         return Git(locations.repository, runner=self._runner, timeout=self._timeout, guard=guard)
 

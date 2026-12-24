@@ -1,6 +1,5 @@
 """What follows a change of account (``native_chat/account_switch.py``, ``SessionOpener.restart``), over ``test_managed_chat_send``'s
 fakes: the real probe, registry, arbiter and opener, and a fake managed runtime. Nothing starts a real session or CLI."""
-import isolated_cli_environment  # noqa: F401 - before any Qorqbot import
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -176,7 +175,27 @@ class RestartProductTests(RestartCase):
         self.managed.start = lambda: None
         self.backend.start = lambda: None
         self.chat.start()
-        self.assertEqual(agent_cli_sign_in._completion_handler, self.chat.account_switch.after_sign_in)
+        told, work = [], self.chat.session_work
+        handler = agent_cli_sign_in._completion_handler
+        with mock.patch.object(self.chat.account_switch, "after_sign_in", lambda *args: told.append(args)):
+            handler("claude", {"at": "now"})
+            work.wait(10)                                    # the restarts are counted work of their own
+            self.assertEqual(told, [("claude", {"at": "now"})])
+            work.hold("stop")
+            handler("codex", {"at": "later"})
+            work.wait(10)
+            self.assertEqual(len(told), 1)                   # kept while Chat is stopped, never lost
+            self.chat.start()
+            work.wait(10)
+            self.assertEqual(told[1:], [("codex", {"at": "later"})])
+
+    def test_a_restart_after_a_sign_in_that_fails_still_ends_the_switch(self):
+        account_state.record_switch("claude", previous_account=None, account={"email": "b@x.y", "plan": "max"}, changed=True,
+                                    state="restarting")
+        with mock.patch.object(self.chat.account_switch, "after_sign_in", side_effect=RuntimeError("synthetic")):
+            self.chat._after_sign_in("claude", {"at": "now"})
+            self.chat.session_work.wait(10)
+        self.assertEqual(account_state.switch("claude")["state"], "done")
 
 
 class UseOtherProductTests(RestartCase):

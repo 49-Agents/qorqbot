@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_context import Pipeline
 from qorqut_context.engine import Context
 from qorqut_context.integration.filing.source_operations import ContextSourceOperations

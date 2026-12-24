@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -1251,6 +1252,76 @@ def read_update_request(root):
 
 # The service's exit code asking to be started again (qorqut/service/restart.py EXIT_RESTART): sysexits' EX_TEMPFAIL.
 RESTART = getattr(os, "EX_TEMPFAIL", 75)   # sysexits.h; Windows has no os.EX_TEMPFAIL
+# Its exit code when the disk took no write (qorqut/service/no_room.py EXIT_NO_ROOM, and the same text).
+NO_ROOM = 74
+NO_ROOM_TEXT = ('Qorqbot does not start. It could not write to the disk. The disk may be full. Free some space. '
+                'Then start Qorqbot again.')
+
+
+def ask_gate(root, env, command, *options):
+    """The answer of the installed version's own command about a closed installation (``qorqut.storage.maintenance_gate``)."""
+    done = subprocess.run([str(root / 'runtime/venv/bin/python'), '-I', '-B', '-m', 'qorqut.storage.maintenance_gate',
+                           '--instance-root', str(root / 'instance'),
+                           '--extensions-config', str(root / 'instance/config/extensions.json'), *options, command],
+                          env={**env, 'QORQBOT_COMMAND': shlex.quote(str(root / 'qorqbot'))}, cwd=root,
+                          capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        raise RuntimeError('This installation could not be checked: ' + done.stderr.strip()[-2000:]) from None
+
+
+def stopped_state(root, env):
+    """What the saved data of an installation says about it; nothing when it is not set up yet or cannot be asked."""
+    if not (root / INITIALIZATION_RECEIPT).exists():
+        return {}
+    try:
+        return ask_gate(root, env, 'status').get('result') or {}
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return {}
+
+
+def closed_advice(root, env):
+    """Why a stopped installation is closed and what to do, or None."""
+    return stopped_state(root, env).get('advice')
+
+
+def running_notices(url):
+    """The texts of the owner's cards about backups, as the running Qorqbot gives them to its dashboard; none when it does not
+    answer. Only the running process knows that it has paused changes."""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                url.rstrip('/') + '/api/root/backup-notices', timeout=5) as answer:
+            return [notice['text'] for notice in json.load(answer)['data']['notices']]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def reopen(root, env, not_from_a_backup):
+    """Open an installation that a backup or a finished restore left closed. Every check is the installed version's own."""
+    answer = ask_gate(root, env, 'open', *(['--database-not-from-a-backup'] if not_from_a_backup else []))
+    if not answer.get('ok'):
+        raise RuntimeError(answer['error']['message'])
+    if answer['result']['state'] == 'already_open':
+        return 'Qorqbot was not closed. Nothing was changed. Run ./qorqbot to start.'
+    left = answer['result'].get('unfinished_changes')
+    return 'Qorqbot is open again. ' + ('The next start finishes the changes that were cut off. ' if left else '') \
+        + 'Run ./qorqbot to start.'
+
+
+def backup_or_restore(root, env, command, options):
+    """Make a backup of the stopped installation (``qorqut.storage.backup``), or bring a lost one back
+    (``qorqut.storage.restore``). Every check and every word is the installed version's own."""
+    done = subprocess.run([str(root / 'runtime/venv/bin/python'), '-I', '-B', '-m', 'qorqut.storage.' + command,
+                           '--instance-root', str(root / 'instance'), '--prepared-root', str(root / 'runtime'), *options],
+                          env={**env, 'QORQBOT_COMMAND': shlex.quote(str(root / 'qorqbot'))}, capture_output=True, text=True)
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError:
+        raise RuntimeError(f'The {command} did not run: ' + done.stderr.strip()[-2000:]) from None
+    if not answer['ok']:
+        raise RuntimeError(answer['error']['message'])
+    return answer['result']['text']
 
 
 def run_service(argv, *, env, cwd, log, state, url, show):
@@ -1281,7 +1352,8 @@ def run_service(argv, *, env, cwd, log, state, url, show):
                 if child.poll() is not None:
                     if stop_requested and child.returncode in (0, -signal.SIGTERM, -signal.SIGINT):
                         return 0
-                    raise RuntimeError('Qorqbot exited during startup. Details are in instance/logs/application.log')
+                    raise RuntimeError((NO_ROOM_TEXT if child.returncode == NO_ROOM else closed_advice(cwd, env))
+                                       or 'Qorqbot exited during startup. Details are in instance/logs/application.log')
                 try:
                     with opener.open(url, timeout=1) as response:
                         if response.status == 200:
@@ -1333,17 +1405,29 @@ def run_service(argv, *, env, cwd, log, state, url, show):
         state.unlink(missing_ok=True)
 
 
+def failure_text(error):
+    """What the owner reads when a command fails. The launcher writes files too, so the disk can stop it before the service."""
+    number = error.errno if isinstance(error, OSError) else None
+    if number in (errno.ENOSPC, errno.EDQUOT):
+        return 'The disk is full. Free some space. Then try again.'
+    return NO_ROOM_TEXT if number == errno.EIO else str(error)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Run Qorqbot in this folder.')
     parser.add_argument('command', nargs='?', default='start',
-                        choices=('start', 'stop', 'status', 'verify', 'setup', 'calendar-connect', 'install-command'))
+                        choices=('start', 'stop', 'status', 'reopen', 'backup', 'restore', 'verify', 'setup', 'calendar-connect', 'install-command'))
     parser.add_argument('--port', type=int, help='Local port. Defaults to the port this folder last used, first 1049.')
     parser.add_argument('--no-open', action='store_true', help='Do not open the dashboard in your browser.')
     parser.add_argument('--dir', type=Path, help='install-command: directory for the qorqbot command.')
     parser.add_argument('--remove', action='store_true', help='install-command: remove the qorqbot command.')
+    parser.add_argument('--database-not-from-a-backup', action='store_true',
+                        help='reopen: say that the database file was not copied here out of a backup.')
     args, remaining = parser.parse_known_args(argv)
-    if remaining and args.command != 'calendar-connect':
+    if remaining and args.command not in ('calendar-connect', 'backup', 'restore'):
         parser.error('Unrecognized arguments: ' + ' '.join(remaining))
+    if args.database_not_from_a_backup and args.command != 'reopen':
+        parser.error('--database-not-from-a-backup belongs to reopen only')
     root = Path(__file__).resolve().parent.parent
     runtime = root / 'runtime'
     if args.command == 'install-command':
@@ -1365,6 +1449,11 @@ def main(argv=None):
     if args.command == 'status':
         # The desktop app reads "from Terminal" to leave a Terminal-started server running when it quits.
         print(('Running at ' + existing['url'] + (' from Terminal' if existing.get('terminal') else '')) if existing else 'Stopped')
+        saved = stopped_state(root, os.environ)
+        told = {**saved, 'notices': running_notices(existing['url']), 'advice': None} if existing else saved
+        for text in (*told.get('notices', ()), told.get('advice'), told.get('backup_place')):
+            if text:
+                print(text)
         return 0 if existing else 1
     if args.command == 'stop':
         if existing:
@@ -1386,6 +1475,11 @@ def main(argv=None):
         if show:
             open_browser(existing['url'])
         return 0
+    if args.command in ('reopen', 'backup', 'restore') and existing:
+        raise RuntimeError('Qorqbot is running. Stop it first with ./qorqbot stop')
+    if args.command in ('reopen', 'backup') and not (root / INITIALIZATION_RECEIPT).exists():
+        raise RuntimeError('Qorqbot is not set up in this folder yet, so there is nothing to '
+                           + ('open' if args.command == 'reopen' else 'back up'))
     with (run_dir / 'app.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1395,11 +1489,23 @@ def main(argv=None):
         require_completed_update(root)
         env = environment(root, runtime / 'setup-state')
         require_prerequisites(env, self_contained=bool(bundled(runtime)))
+        if args.command == 'restore':       # before the set-up: a lost installation must not be replaced by a new one
+            prepare(root, env)
+            print('This can take some minutes.', flush=True)
+            print(backup_or_restore(root, env, 'restore', remaining))
+            return 0
         if not (root / INITIALIZATION_RECEIPT).exists():
             # Set-up output goes to its log (``setup_log``); the owner sees this line, then the address.
             print('Setting up Qorqbot for the first time. This takes about half a minute.', flush=True)
         prepare(root, env)
         record = initialize(root, env)
+        if args.command == 'reopen':
+            print(reopen(root, environment(root, root / 'instance/home'), args.database_not_from_a_backup))
+            return 0
+        if args.command == 'backup':
+            print('This can take some minutes.', flush=True)
+            print(backup_or_restore(root, environment(root, root / 'instance/home'), 'backup', remaining))
+            return 0
         # First launch installs the agents' browser tool; later launches find it in place.
         try:
             _, browser_problem = ensure_agent_browser(root)
@@ -1441,5 +1547,5 @@ if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print('Qorqbot: ' + str(error), file=sys.stderr)
+        print('Qorqbot: ' + failure_text(error), file=sys.stderr)       # the last line: the Mac app shows the end of this log
         raise SystemExit(1)

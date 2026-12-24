@@ -14,6 +14,7 @@ from time import monotonic
 
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks
+from .database import mark_begun
 
 
 class InstallationRecoveryLock:
@@ -119,6 +120,7 @@ class RecoveryAdmission:
                     if refusal is not None:
                         raise DomainError("maintenance", refusal, retryable=True)
                     self._active += 1
+                    mark_begun()
                 self._local.depth = depth + 1
             try:
                 yield

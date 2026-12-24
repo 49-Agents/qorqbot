@@ -5,12 +5,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import string
 
-from qorqut_system import locks, private_files
+from qorqut_system import locks, platform, private_files
 
 from .git_store import CONFIG_PATH, CURRENT_CONFIG, FORMAT_VERSION, Git, Snapshot
 from .schema import (Conflict, ContextError, RECORD_KINDS, change_details, digest, encode,
@@ -26,6 +28,40 @@ from . import controlled, graph_edits, input_modes as modes, personal, questions
 import threading as _threading
 _SNAPSHOTS, _SNAPSHOTS_LOCK, _SNAPSHOTS_KEPT = {}, _threading.Lock(), 4
 
+_INITIALIZING = "initializing"
+_UNVERIFIABLE = ("operation_unavailable",
+                 "Context setup status could not be verified. Preserve the repository and runtime, "
+                 "then retry when they can be inspected.")
+
+
+def initialization_problem(repository: Path) -> tuple[str, str] | None:
+    """Inspect first setup without opening the marker or following links to it.
+
+    Only a store with its own ``.git`` folder is checked: that is the only kind ``Context.initialize`` makes."""
+    git = repository / ".git"
+    try:
+        mode = git.lstat().st_mode
+        if stat.S_ISLNK(mode) or git.is_junction():
+            return _UNVERIFIABLE
+        if not stat.S_ISDIR(mode):
+            return None
+        coordination = git / "qorqut-context"
+        mode = coordination.lstat().st_mode
+        if stat.S_ISLNK(mode) or coordination.is_junction():
+            return _UNVERIFIABLE
+        if not stat.S_ISDIR(mode):
+            return None
+        marker = (coordination / _INITIALIZING).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return _UNVERIFIABLE
+    if not stat.S_ISREG(marker.st_mode):
+        return _UNVERIFIABLE
+    return ("initialization_incomplete",
+            "Context initialization is incomplete. Preserve the store and its runtime, then restore from a verified "
+            "backup, or for a new installation remove both and start again.")
+
 
 def atomic_write(path: Path, content: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,7 +71,8 @@ def atomic_write(path: Path, content: bytes):
 
 @contextmanager
 def file_lock(path: Path):
-    with path.open("a+b") as handle:
+    # A lock file that is made here is owner-only, whatever the umask: a restore makes new ones.
+    with open(path, "a+b", opener=lambda name, flags: os.open(name, flags, private_files.FILE_MODE)) as handle:
         try:
             locks.acquire(handle, exclusive=True, wait=False)
         except BlockingIOError as error:
@@ -98,7 +135,15 @@ class Context:
             context.git.run("init", "-b", "main")
         except ContextError as error:
             raise Conflict("Could not prepare the empty Git repository for initialization") from error
-        with context._lock(initializing=True):
+        # Refuse a linked Git or coordination directory before opening the first writer lock.
+        problem = initialization_problem(context.root)
+        if problem:
+            raise Conflict(problem[1])
+        with context._lock(initializing=True) as coordination:
+            # Record first setup after both ownership checks, before any publication. The person
+            # event and its pointer use separate writer locks, so the marker spans all three.
+            private_files.create_entry(coordination, _INITIALIZING, b"")
+            private_files.sync_folder(coordination)
             files = {CONFIG_PATH: encode(CURRENT_CONFIG),
                      "graph/catalogs/nodes.json": encode({"basic_entity_type": list(dict.fromkeys(seeds))}),
                      "graph/catalogs/edges.json": encode({})}
@@ -108,6 +153,9 @@ class Context:
             context._ensure_index(context.snapshot())
         if personal_context:
             personal.initialize(context)
+        # Leave the marker on every interrupted path, including after publishing the pointer.
+        private_files.remove_entry(coordination, _INITIALIZING)
+        private_files.sync_folder(coordination)
         return context
 
     @contextmanager
@@ -134,7 +182,7 @@ class Context:
                     atomic_write(marker, encode(expected))
                 if not bound:
                     atomic_write(binding, encode(expected_runtime))
-                yield
+                yield coordination if initializing else None
 
     def snapshot(self, revision=None) -> Snapshot:
         resolved = self.git.resolve(revision)

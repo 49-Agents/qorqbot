@@ -100,7 +100,7 @@ test('a video attachment opens as a player from the video route', {skip: (!chrom
     await page.click('button.sg-attachment-pill');
     await page.waitForSelector('.sg-attachment-full video.sg-attachment-video', {state: 'attached', timeout: 10000});
     const video = await page.$eval('.sg-attachment-full video', v => ({src: v.getAttribute('src'), controls: v.controls}));
-    assert.deepEqual(video, {src: '/api/root/files/video?path=notes%2Fwalkthrough.mp4', controls: true});
+    assert.deepEqual(video, {src: '/api/root/files/video?path=notes%2Fwalkthrough.mp4#t=0.001', controls: true});
     assert.equal(await page.$$eval('.sg-attachment-full .sg-notice', n => n.length), 0, 'no "cannot be shown" notice');
     assert.equal(await page.evaluate(() => reads.filter(u => u.includes('/content')).length), 0, 'the video is never read as text');
   } finally { await browser.close(); }

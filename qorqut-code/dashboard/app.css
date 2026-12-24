@@ -450,5 +450,6 @@ details[open] summary { color: var(--fg); }
 @media(prefers-reduced-motion:reduce){.qorqbot-agent .qorqbot-eye{animation:none!important}}
 
 /* The corner shows one kind of notification card: the update card (js/core.js notify, only notes with `update: true`).
-   The setup notices and the Signoff notice host stay hidden. */
-.setup-notices, #sg-toast-host { display: none !important; }
+   The setup notices and the Signoff notice host stay hidden. The one exception is a card about backups (js/backup-notice.js):
+   it alone tells the owner that a backup failed or that changes are paused. */
+.setup-notices:not(:has(> .backup-notice)), .setup-notices > :not(.backup-notice), #sg-toast-host { display: none !important; }

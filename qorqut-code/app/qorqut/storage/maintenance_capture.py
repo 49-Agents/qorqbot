@@ -9,16 +9,22 @@ the job's application claim, enters ``runtime.recovery_quiescence()`` from its o
 exact failure, is saved in the same receipt; the job's next background invocation verifies the sealed generation
 and continues. The capture never reuses a ``JobControl`` of the background service (its stop flag is exactly
 what the quiescence drain sets), keeps the request's single deadline, and is never repeated for a generation
-that is already sealed. Constructing the service starts nothing.
+that is already sealed. A window refused before it stopped anything (``RETRIED_CODES``) leaves the request waiting in
+its receipt until the next try; nothing is held in between. Constructing the service starts nothing.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.executor import application_claim
+
+from . import backup_notices
+
+LOGGER = logging.getLogger(__name__)
 
 PROGRAM = "maintenance.nightly"
 ACTIVE = ("requested", "capturing")
@@ -27,6 +33,9 @@ RECEIPT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 MAX_RECEIPTS = 10000
 REQUEST_KEYS = frozenset({"schema_version", "job_id", "kind", "installation", "definition_digest", "principal_id",
                           "arguments", "requested_at", "deadline_at"})
+# Refusals made before the barrier stopped any service: the same request is tried again. Every other failure is final.
+RETRIED_CODES = ("agent_sessions_open", "session_inventory_unavailable", "sessions_opening")
+RETRY_SECONDS = 60  # between two tries, and the least time the last one leaves before the request's deadline
 
 
 class _Run:
@@ -45,6 +54,11 @@ class MaintenanceCaptureService:
         self.last_error = None
         self._run, self._lock = None, threading.Lock()
         self._busy = threading.Event()
+        # The generations whose end may not be in ``backup_runs`` yet, and what a receipt should say that could not be written.
+        # The receipts of earlier runs are looked through once, at the first poll.
+        self._untold, self._unwritten, self._earlier_read = set(), {}, False
+        # What the owner is told about backups is in the log as well: the texts that are there, and whether to look again.
+        self._logged, self._logged_pause, self._look = (), None, True
 
     # -- lifecycle -----------------------------------------------------------------------------------------
     @property
@@ -96,19 +110,42 @@ class MaintenanceCaptureService:
                 self.last_error = None
             except Exception as exc:
                 self.last_error, progressed = type(exc).__name__, False
+            self.log_notices(progressed)
             if not progressed:
                 run.wake.wait(self.interval)
                 run.wake.clear()
 
+    def log_notices(self, progressed=False):
+        """Write the text of each card for the owner (``backup_notices``) to the log once, when it comes up; and that changes are
+        open again. It looks only when there may be something new."""
+        pause = getattr(self.runtime.recovery_quiescer, "paused", None)
+        if not (self._look or progressed or pause != self._logged_pause):
+            return
+        self._look = False
+        try:
+            notices = backup_notices.view(self.runtime)["notices"]
+        except Exception as error:  # noqa: BLE001 - the card itself still says it
+            self._look, self.last_error = True, type(error).__name__
+            return
+        if self._logged_pause is not None and pause is None:
+            LOGGER.warning("Changes are open again.")
+        texts = tuple(notice["text"] for notice in notices)
+        for text in texts:
+            if text not in self._logged:
+                LOGGER.warning("Backup: %s", text)
+        self._logged, self._logged_pause = texts, pause
+
     # -- requests ------------------------------------------------------------------------------------------
-    def _pending(self):
-        directory = self.maintenance.receipt_directory()
-        found = []
-        for index, path in enumerate(sorted(directory.iterdir())):
+    def _receipts(self):
+        for index, path in enumerate(sorted(self.maintenance.receipt_directory().iterdir())):
             if index >= MAX_RECEIPTS:
                 break
-            if not RECEIPT.fullmatch(path.name) or path.is_symlink() or not path.is_file():
-                continue
+            if RECEIPT.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+                yield path
+
+    def _pending(self):
+        found = []
+        for path in self._receipts():
             try:
                 state = self.maintenance.read_receipt(path.stem)
             except (OSError, ValueError, DomainError):
@@ -121,6 +158,7 @@ class MaintenanceCaptureService:
     def poll_once(self, run=None) -> bool:
         """Capture at most one requested generation; ``True`` when a request was resolved (sealed or failed)."""
         run = run or self._run or _Run()
+        self._tell()
         for generation in self._pending():
             if run.stop.is_set():
                 return False
@@ -130,6 +168,53 @@ class MaintenanceCaptureService:
             except Exception as exc:
                 self.last_error = type(exc).__name__  # one unreadable request never blocks the others
         return False
+
+    def tell(self, generation, request, error=None):
+        """The job itself ended this request (a time limit), or could not write its receipt (``error``)."""
+        if error is not None:
+            self._unwritten[generation] = {"state": "failed", "request": request, "ended_at": self.maintenance.wall_clock(),
+                                           "error": self._no_receipt(error)}
+        self._untold.add(generation)
+        self.wake()
+
+    def held(self):
+        """``{generation: capture}`` of the ended backups that only this process knows of, or that have no row yet although the
+        disk is the reason: the owner is told of them from here until the row can be written."""
+        return dict(self._unwritten)
+
+    @staticmethod
+    def _no_receipt(error):
+        return DomainError(backup_notices.NO_RECEIPT, "The receipt of the backup could not be written",
+                           details={"exception": type(error).__name__}).to_dict()
+
+    def _tell(self):
+        """Put the end of a backup that never reached its copy where the owner is told of it (``backup_notices``). While writes
+        are refused, after a service did not stop for example, the receipt alone holds it: a file that outlives the process. So
+        it is tried again at every poll, and at the next start. While the disk takes no row, this process holds it (``held``)."""
+        if not self._earlier_read:
+            self._untold.update(path.stem for path in self._receipts())
+            self._earlier_read = True
+        for generation in sorted(tuple(self._untold)):
+            capture = None
+            try:
+                capture = self._unwritten.get(generation) or (self.maintenance.read_receipt(generation) or {}).get("capture")
+                if isinstance(capture, dict) and capture.get("state") == "failed" and isinstance(capture.get("request"), dict):
+                    with self.runtime.application.writer_admission.writer():
+                        backup_notices.remember_refused(self.maintenance.database, self.maintenance.backups.destination / generation,
+                                                        generation, capture)
+            except DomainError as error:
+                unwritable = error.code == "storage_error" or backup_notices.refusal(self.runtime)["reason"] == "unwritable"
+                if unwritable and capture is not None and type(capture["request"].get("requested_at")) in (int, float):
+                    self._look = self._look or generation not in self._unwritten
+                    self._unwritten[generation] = capture
+                    continue
+                if error.code in ("maintenance", "busy", "storage_error"):
+                    return
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.last_error = type(error).__name__      # one unreadable receipt says nothing and holds nothing up
+            self._untold.discard(generation)
+            self._unwritten.pop(generation, None)
+            self._look = True
 
     # -- one capture ---------------------------------------------------------------------------------------
     def _check_request(self, state, request, generation):
@@ -145,6 +230,7 @@ class MaintenanceCaptureService:
             raise DomainError("configuration_changed", "Resume this nightly job with its original configuration; new settings cannot expand its effects")
         if request.get("job_id") != generation or request.get("kind") != PROGRAM or request.get("arguments") != {}:
             raise DomainError("invalid_plan", "The capture request does not name this nightly job")
+        self.maintenance.check_place()
         if self.maintenance.wall_clock() >= request["deadline_at"]:
             raise DomainError("timeout", "The nightly backup capture did not complete within its time limit")
         with background.database.read() as uow:
@@ -188,8 +274,24 @@ class MaintenanceCaptureService:
         request = capture["request"]
 
         def save(**values):
+            """The receipt is written before a window begins, so a backup whose receipt cannot be written stops nothing. It is
+            tried again until its time limit, and the owner is told at once: if it ends well after all, its row says that."""
+            if values["state"] == "failed":
+                values["ended_at"] = self.maintenance.wall_clock()
+            before = dict(capture)
             capture.update(values)
-            self.maintenance.write_receipt(generation, state)
+            try:
+                self.maintenance.write_receipt(generation, state)
+            except OSError as error:
+                if capture["state"] == "failed":
+                    self._unwritten[generation] = capture
+                elif capture["state"] == "capturing":
+                    self._unwritten[generation] = {**before, "state": "failed", "ended_at": self.maintenance.wall_clock(),
+                                                   "error": self._no_receipt(error)}
+                self._untold.add(generation)
+                raise
+            if capture["state"] == "failed":
+                self._untold.add(generation)
 
         sealed = self.maintenance.backups.destination / generation
         if sealed.exists():
@@ -199,18 +301,30 @@ class MaintenanceCaptureService:
             except DomainError as error:
                 save(state="failed", error=error.to_dict())
                 return True
+            with self.runtime.application.writer_admission.writer():
+                self.maintenance.backups.remember_sealed(generation, metadata)
             save(state="complete", result=self._result(metadata))
+            return True
+        refusal = capture.get("refusal")  # of the previous try; the request is waiting for its next one
+        if refusal and self.maintenance.wall_clock() > request["deadline_at"] - RETRY_SECONDS:
+            save(state="failed", error=self._last_refusal(refusal))
             return True
         try:
             self._check_request(state, request, generation)
         except DomainError as error:
             save(state="failed", error=error.to_dict())
             return True
-        save(state="capturing", attempts=capture.get("attempts", 0) + 1)
+        if refusal and self.maintenance.wall_clock() < capture["retry_at"]:
+            return False
+        # Only the first try waits for sessions that are being opened. A later one looks first, also after a restart of the
+        # service, so that it holds no start back while one is in flight.
+        tried = capture.get("attempts", 0)
+        save(state="capturing", attempts=tried + 1)
         metadata, leave = None, None
         try:
             remaining = max(1, int(request["deadline_at"] - self.maintenance.wall_clock()))
-            with self.runtime.recovery_quiescence(timeout=min(self.quiesce_timeout, remaining)) as barrier:
+            with self.runtime.recovery_quiescence(timeout=min(self.quiesce_timeout, remaining), look_first=tried > 0,
+                                                  closed_by="nightly", backup_id=generation) as barrier:
                 self._busy.set()
                 try:
                     check = self._check(run, state, request, generation)
@@ -224,6 +338,13 @@ class MaintenanceCaptureService:
                 if error.code == "service_stopping":
                     save(state="requested")  # not a failure: the next start captures the same generation
                     return False
+                if error.code in RETRIED_CODES:
+                    retry_at = self.maintenance.wall_clock() + RETRY_SECONDS
+                    if retry_at <= request["deadline_at"] - RETRY_SECONDS:
+                        save(state="requested", refusal=error.to_dict(), retry_at=retry_at)
+                        return False
+                    save(state="failed", error=self._last_refusal(error.to_dict()))
+                    return True
                 save(state="failed", error=error.to_dict())
                 return True
             leave = error
@@ -242,6 +363,10 @@ class MaintenanceCaptureService:
         if leave is not None:
             raise leave
         return True
+
+    @staticmethod
+    def _last_refusal(refusal):
+        return {**refusal, "message": "The backup was tried until its time limit. Last reason: " + refusal["message"]}
 
     @staticmethod
     def _result(metadata):

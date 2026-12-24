@@ -4,6 +4,7 @@ folder, then starts of ``build_runtime``.
 
 The instance is made from an export of this checkout's last commit (``tools/export-unified.py``), which gives the role
 and instruction sources; the code that runs is the code being tested. Without a Git checkout the test is skipped."""
+import errno
 import gc
 import json
 import logging
@@ -17,6 +18,7 @@ import time
 import unittest
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import InvocationOptions, Principal, new_id, plain
 from qorqut_system import private_files
 
@@ -83,6 +85,27 @@ def _commit():
                               check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
+
+
+class RemoveTreeTest(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows changes the mark and tries again")
+    def test_a_folder_that_gets_a_file_while_it_is_removed_can_be_removed_afterwards(self):
+        root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, root, True)
+        busy = root / "instance" / "busy"
+        busy.mkdir(parents=True)
+        rmdir, late = os.rmdir, []
+
+        def arrives(name, *args, **kwargs):
+            if Path(name).name == "busy" and not late:
+                late.append(busy / "late")
+                late[0].touch()
+            return rmdir(name, *args, **kwargs)
+        with mock.patch.object(os, "rmdir", arrives), self.assertRaises(OSError) as caught:
+            remove_tree(root / "instance")
+        self.assertEqual(caught.exception.errno, errno.ENOTEMPTY)
+        remove_tree(root / "instance")
+        self.assertFalse((root / "instance").exists())
 
 
 class RuntimeCase(unittest.TestCase):

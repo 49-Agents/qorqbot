@@ -12,6 +12,7 @@ import tempfile
 from types import SimpleNamespace as NS
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.extension_private import PrivateFolder
 from qorqut_operations.background import ProgramRegistry
 from qorqut_operations.background.authority import BackgroundAuthority

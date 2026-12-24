@@ -15,9 +15,11 @@ release folder and a download), downloaded ones in ``<instance>/extensions/<id>/
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from collections.abc import Mapping
 import importlib
-from dataclasses import dataclass, replace
+from importlib.machinery import ModuleSpec, NamespaceLoader
+from dataclasses import dataclass, field, replace
 import logging
 import operator
 import os
@@ -225,6 +227,7 @@ class Loaded:
     entries: tuple
     folder: Path
     tables: dict | None = None
+    _imports: _Imports | None = field(default=None, kw_only=True, repr=False, compare=False)
 
 
 def tables_note(ext_id, exc) -> str:
@@ -278,19 +281,166 @@ def _import_folders(code):
     return [code, site] if site.is_dir() else [code]
 
 
-def _forget(code):
-    """Take a refused code folder off the import path (the entries its loading added: ``code/`` and its ``deps/site/``)
-    and out of the imported modules."""
-    folders = [Path(code), extension_deps.site(Path(code).parent)]
-    for entry in map(str, folders):
-        if entry in sys.path:
-            del sys.path[len(sys.path) - 1 - sys.path[::-1].index(entry)]
-    for name, module in list(sys.modules.items()):
-        origin = getattr(getattr(module, "__spec__", None), "origin", None) or getattr(module, "__file__", None)
-        locations = [origin, *(getattr(module, "__path__", None) or ())]
-        if any(place and any(Path(place).resolve().is_relative_to(folder.resolve()) for folder in folders)
-               for place in locations):
-            del sys.modules[name]
+_MISSING = object()
+
+
+def _module_namespace(module):
+    """Read the stored bindings without invoking a lazy module's attribute hooks."""
+    try:
+        return object.__getattribute__(module, "__dict__")
+    except Exception:  # noqa: BLE001 - e.g. a blocked import held as None in sys.modules, or a module that raises
+        return {}
+
+
+def _import_state():
+    """Names already taken, and the attributes that importing a child of an existing package could overwrite."""
+    state = {}
+    for name, module in sys.modules.copy().items():
+        namespace = _module_namespace(module)
+        state[name] = (module, namespace.copy()) if "__path__" in namespace else None
+    return state
+
+
+def _module_locations(module):
+    """Where this module is, as best as its stored bindings can say: one location that cannot be read must not hide
+    the others, nor stop the load."""
+    namespace = _module_namespace(module)
+    try:
+        yield getattr(namespace.get("__spec__"), "origin", None) or namespace.get("__file__")
+    except Exception:  # noqa: BLE001 - a custom spec's attribute can raise anything; __file__ says as much
+        yield namespace.get("__file__")
+    locations = namespace.get("__path__")
+    try:
+        yield from locations or ()
+    except Exception:  # noqa: BLE001 - a replaced module's object, or a custom path, can raise anything
+        # A failed initializer can vanish from sys.modules before a child's namespace path refreshes.
+        # CPython keeps the last known locations in _NamespacePath._path.
+        try:
+            yield from getattr(locations, "_path", None) or ()
+        except Exception:  # noqa: BLE001 - the last known locations can be unreadable too; the module has none
+            return
+
+
+def _local_modules(roots, before=()):
+    """Find new modules under these roots before removing the load's search paths."""
+    local = {}
+    for name, module in sys.modules.copy().items():
+        if name in before:
+            continue
+        for place in _module_locations(module):
+            try:
+                if not place:
+                    continue
+                path = Path(place)
+                if path not in roots:
+                    path = path.resolve()
+                if any(path.is_relative_to(root) for root in roots):
+                    local[name] = module
+                    break
+            except Exception:  # noqa: BLE001 - a stored location that is not a path says nothing; try the next one
+                continue
+    return local
+
+
+def _namespace_spec(module):
+    spec = _module_namespace(module).get("__spec__")
+    if isinstance(spec, ModuleSpec) and isinstance(spec.loader, NamespaceLoader):
+        return spec
+    return None
+
+
+@dataclass(frozen=True)
+class _Imported:
+    """One local addition and the binding it displaced on its parent."""
+    name: str
+    module: object
+    package: object | None
+    previous: object
+
+    def discard(self, children):
+        parent, _, child = self.name.rpartition(".")
+        if sys.modules.get(self.name) is self.module:
+            spec = _namespace_spec(self.module)
+            if spec is not None:
+                # A sibling can belong to a different registry or an independent importer. Leave the
+                # original namespace in place and defer just its own cleanup to the last child.
+                if children[self.name]:
+                    spec._qorqut_pending = self
+                    return
+                if getattr(spec, "_qorqut_pending", None) is self:
+                    del spec._qorqut_pending
+            del sys.modules[self.name]
+            children[parent] -= 1
+
+        if self.package is None:
+            return
+        namespace = _module_namespace(self.package)
+        if namespace.get(child) is self.module:
+            if self.previous is _MISSING:
+                del namespace[child]
+            else:
+                namespace[child] = self.previous
+
+        if not children[parent] and sys.modules.get(parent) is self.package:
+            pending = getattr(_namespace_spec(self.package), "_qorqut_pending", None)
+            if isinstance(pending, _Imported) and pending.module is self.package and pending.name == parent:
+                pending.discard(children)
+
+
+class _Imports:
+    """The entries this load inserted and the imports made during its own startup steps."""
+
+    def __init__(self, code):
+        folders = _import_folders(code)
+        self.entries = tuple(map(str, folders))
+        self.roots = tuple(folder.resolve() for folder in folders)
+        self.modules = []
+
+    def remember(self, before):
+        added = _local_modules(self.roots, before)
+        for name, module in added.items():
+            parent, _, child = name.rpartition(".")
+            if (existing := before.get(parent)) is not None:
+                package, namespace = existing
+                previous = namespace.get(child, _MISSING)
+            else:
+                # A namespace created in this very step can outlive this child.
+                package = added.get(parent)
+                if package is not None and _namespace_spec(package) is None:
+                    package = None
+                previous = _MISSING
+            self.modules.append(_Imported(name, module, package, previous))
+
+    def discard(self):
+        if not self.modules:
+            return
+        # Count cached children once, including imports made outside the tracked load stages.
+        children = Counter(name.rpartition(".")[0] for name in sys.modules.copy() if isinstance(name, str))
+        # A later step can re-import an evicted child while the parent still points to the first copy.
+        # Unwind both imports unless an independent binding has taken their place.
+        for added in reversed(self.modules):
+            added.discard(children)
+
+
+def _forget(code, imports=None):
+    """Undo this load's additions. A caller giving only a folder requests the original full unload of that folder."""
+    if imports is None:
+        folders = [Path(code), extension_deps.site(Path(code).parent)]
+        modules = _local_modules(tuple(folder.resolve() for folder in folders)).items()
+        for entry in map(str, folders):
+            if entry in sys.path:
+                del sys.path[len(sys.path) - 1 - sys.path[::-1].index(entry)]
+        for name, module in modules:
+            if sys.modules.get(name) is module:
+                del sys.modules[name]
+    else:
+        # Code goes before the first wheel site. The last equal entry can belong to another load.
+        for entry in imports.entries:
+            for index, current in enumerate(sys.path):
+                if current is entry:
+                    del sys.path[index]
+                    break
+        imports.discard()
     importlib.invalidate_caches()
 
 
@@ -486,19 +636,20 @@ def _loaded(item, others=()):
     module_name, _, attribute = item.manifest.factory.partition(":")
     # After the app's own packages, so the app's distributions always win; every extension's code/ before any deps/site,
     # so no wheel takes the name of another extension's package.
-    folders = _import_folders(code)
+    imports = _Imports(code)
     sites = [index for index, entry in enumerate(sys.path) if extension_deps.is_site(entry)]
-    sys.path.insert(sites[0] if sites else len(sys.path), str(code))
-    sys.path.extend(map(str, folders[1:]))
+    before = _import_state()
+    sys.path.insert(sites[0] if sites else len(sys.path), imports.entries[0])
+    sys.path.extend(imports.entries[1:])
     problem = None
     try:
         module = importlib.import_module(module_name)
         origin = Path(getattr(module, "__file__", None) or "").resolve()
-        if not origin.is_relative_to(code):
-            _forget(code)
-            return None, ("other_module", module_name)
-        made = getattr(module, attribute)()
-        if not isinstance(made, Extension) or made.id != item.id:
+        local = origin.is_relative_to(code)
+        made = getattr(module, attribute)() if local else None
+        if not local:
+            problem = ("other_module", module_name)
+        elif not isinstance(made, Extension) or made.id != item.id:
             problem = ("not_the_extension", None)
         elif _own(made, "storage", Extension.storage):
             problem = ("storage", None)
@@ -524,10 +675,11 @@ def _loaded(item, others=()):
                     problem = (f"member_{broken}", None)
     except Exception as problem_raised:  # noqa: BLE001 - the folder is refused; only the kind of fault is said
         problem = ("fault", type(problem_raised).__name__)
+    imports.remember(before)
     if problem is not None:
-        _forget(code)
+        _forget(code, imports)
         return None, problem
-    return Loaded(made, entries, code), None
+    return Loaded(made, entries, code, _imports=imports), None
 
 
 def _load(item, others=()):
@@ -573,21 +725,21 @@ def load_code(found, selection, *, recorded=()):
             continue
         made, problem = _load(item, others - {item.id})
         if made is not None:
+            before = _import_state()
             row, problem = declared_tables(item, made.extension, recorded)
+            if problem is None and (clash := _clash(made.extension, chosen)) is not None:
+                problem = load_finding(f"member_{clash}", item.id)
+            if problem is None:
+                try:
+                    chosen = ExtensionSet((*chosen.extensions, made.extension))
+                except Exception as refusal:  # noqa: BLE001 - only the kind of fault is said
+                    problem = NOT_LOADED.format(type(refusal).__name__)
+            made._imports.remember(before)
             if problem is not None:
-                _forget(made.folder)
+                _forget(made.folder, made._imports)
                 made = None
             else:
                 made = replace(made, tables=row)
-        if made is not None and (clash := _clash(made.extension, chosen)) is not None:
-            _forget(made.folder)
-            made, problem = None, load_finding(f"member_{clash}", item.id)
-        if made is not None:
-            try:
-                chosen = ExtensionSet((*chosen.extensions, made.extension))
-            except Exception as refusal:  # noqa: BLE001 - only the kind of fault is said
-                _forget(made.folder)
-                made, problem = None, NOT_LOADED.format(type(refusal).__name__)
         if made is None:
             LOGGER.warning("extension_not_loaded extension=%s", item.id)
             item = replace(item, findings=(*item.findings, problem))
@@ -605,7 +757,7 @@ def unload(found, selection, loaded, ext_id, finding):
     from qorqut.extensions import ExtensionSet
     made = loaded.get(ext_id)
     if made is not None:
-        _forget(made.folder)
+        _forget(made.folder, made._imports)
     LOGGER.warning("extension_not_loaded extension=%s", ext_id)
     found = tuple(replace(item, findings=(*item.findings, finding)) if item.id == ext_id else item for item in found)
     loaded = {key: value for key, value in loaded.items() if key != ext_id}
@@ -675,6 +827,7 @@ def install_code(runtime, extensions, operations):
         collected = _Collecting(operations)
         problem = None
         core = names()
+        before = _import_state() if item._imports is not None else None
         try:
             item.extension.install(_InstallView(runtime, collected))
             declared = {entry.name for entry in item.entries}
@@ -704,6 +857,8 @@ def install_code(runtime, extensions, operations):
                     scratch.register(descriptor)
             except Exception as fault:  # noqa: BLE001 - what it registers fails the registry's own checks
                 problem = NOT_LOADED.format(type(fault).__name__)
+        if item._imports is not None:
+            item._imports.remember(before)
         if problem is not None:
             extensions.refuse_code(ext_id, problem, stray=stray)
             for dependent, provider in failed_dependents(extensions.found, {ext_id}).items():
@@ -957,7 +1112,7 @@ class ExtensionRegistry:
         self._registered[ext_id] = kept
         self._unloaded[ext_id] = finding
         if item is not None:
-            _forget(item.folder)
+            _forget(item.folder, item._imports)
         LOGGER.warning("extension_not_loaded extension=%s", ext_id)
 
     def _found(self, ext_id):

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import tarfile
@@ -12,7 +13,10 @@ from typing import Any
 
 from qorqut_operations.contracts import canonical_hash, freeze, plain
 from qorqut_system import private_files
+from qorqut_system.errors import PrivateFileError
 from .authority import AuthorityError
+
+LOGGER = logging.getLogger(__name__)
 
 
 SCHEMA_VERSION = 1
@@ -127,20 +131,48 @@ def _fsync_directory(path):
     private_files.fsync_directory(path)
 
 
+def folder_modes(folders, files):
+    """``{path: mode}`` of the recorded folders above ``files``; ``ValueError`` for a record that is not valid."""
+    above = {parent.as_posix() for name in files for parent in PurePosixPath(name).parents if parent.parts}
+    modes = {}
+    for item in folders:
+        path, mode = item["path"], item["mode"]
+        if path not in above or path in modes or type(mode) is not int or not 0 <= mode <= 0o777:
+            raise ValueError("A recorded folder is not valid")
+        modes[path] = mode
+    return modes
+
+
+def set_folder_modes(root, modes):
+    """Give the restored folders their recorded rights, the deepest first so that a closed one does not hide another.
+
+    Called when everything is restored, so a folder that does not take its rights is no failure of the restore: it
+    stays private, the others still get theirs, and its path is in the list that is returned."""
+    kept = []
+    for path in sorted(modes, key=lambda name: name.count("/"), reverse=True):
+        try:
+            private_files.set_private(root / path, mode=modes[path])
+        except (OSError, PrivateFileError):
+            kept.append(path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace"))
+    if kept:
+        LOGGER.warning("restore_folders_kept_private count=%d", len(kept))
+    return sorted(kept)
+
+
 def restore_snapshot(snapshot: str | Path, destination: str | Path) -> SourceManifest:
     """Restore to an empty isolated directory, never merge over live project data."""
     snapshot, destination = Path(snapshot), Path(destination).absolute()
     manifest = verify_snapshot(snapshot)
     if destination.is_symlink() or destination.exists() and any(destination.iterdir()):
         raise AuthorityError("restore_not_empty", "Restore requires an empty separate directory.")
-    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private_files.make_private_folders(destination)
     with tarfile.open(snapshot / "sources.tar", mode="r:") as archive:
         for member in archive:
             target = destination / _relative(member.name)
             if not target.resolve().is_relative_to(destination.resolve()):
                 raise AuthorityError("snapshot_invalid", "Restore path escapes its destination.")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as output:
+            private_files.make_private_folders(target.parent)
+            with os.fdopen(private_files.create_file(target.parent, target.name), "wb") as output:
                 source = archive.extractfile(member)
                 for block in iter(lambda: source.read(1024 * 1024), b""):
                     output.write(block)

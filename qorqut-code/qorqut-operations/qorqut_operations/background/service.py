@@ -171,6 +171,10 @@ class BackgroundService:
         if callable(finish_job):
             finish_job(row, uow)
 
+    def end(self, job_id, error):
+        """End a job that has not ended, for a caller that runs while the service is stopped."""
+        self._fail(job_id, error)
+
     def _fail(self, job_id, error):
         with self.database.transaction() as uow:
             row = decode_row(uow.connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())

@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+import no_real_clients  # noqa: E402,F401 - before every product import
 from private_thread_runtime import build_runtime, invoke  # noqa: E402
 from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id  # noqa: E402
 
@@ -54,6 +55,7 @@ class MailArrivalsCase(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.tmp = Path(self.directory.name)
         self.runtime = build_runtime(self.tmp)
+        self.addCleanup(self.runtime.database.close)      # before the folder goes: Windows keeps an open file
         self.runtime.paths.instance_root = self.tmp / "instance"
         self.source = FakeSource()
         self.now = [START]

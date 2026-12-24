@@ -6,6 +6,7 @@ replaced except where a test says so."""
 import logging
 from unittest import mock
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut.bootstrap import extension_tables as making
 from qorqut_operations.contracts import plain
 

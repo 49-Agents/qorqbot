@@ -25,7 +25,9 @@ engine client. The extension adds the inbox source `mail_arrivals`, whose stored
 The engine's database, its endpoint file and the arrival cursors are in `private/extensions/mail/` of the installation (folder
 0700, files 0600). An installation made before this extension kept them in `private/mail-engine/`; the carry-over
 `qorqut.bootstrap.mail_carry_over` moves that folder by one rename while no engine runs, so the cursors are kept and no mail is
-noted twice. The engine's log is `logs/mail-engine/engine.log`.
+noted twice. The engine's log is `logs/mail-engine/engine.log`. The running engine's `owner.json` beside the
+endpoint file says which installation, start and process it belongs to, so that after a crash only this installation's own engine
+is stopped and replaced ([what to do when mail stays unavailable](../../docs/INSTALLATION.md)).
 
 ## What it does not do
 

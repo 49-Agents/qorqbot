@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, ref, schema
 from qorqut_operations.contracts import ChangeSet, DomainError, InvocationOptions, PolicyDecision, new_id, plain

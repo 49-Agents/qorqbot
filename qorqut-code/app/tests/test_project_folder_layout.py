@@ -2,7 +2,6 @@
 
 Locations, the permissions prepared for an agent, the code a preparation leaves alone, the shape of a created project
 and full recovery of a project without a code folder."""
-import isolated_cli_environment
 
 import json
 import os
@@ -72,11 +71,16 @@ class Permissions(PreparationFixture):
         codex = tomllib.loads(projection.files[".codex/config.toml"].decode())["permissions"]["qorqut-agent"]["filesystem"]
         return projection, claude, codex
 
+    # Both filters take this instance's whole projects folder: a grant on another project must be seen too, and a
+    # "projects" folder above the instance must not count.
+    def in_projects(self, codex):
+        projects = str(self.folder.parent)                      # the Codex file list names native paths
+        return {path: mode for path, mode in codex.items() if path == projects or path.startswith(projects + os.sep)}
+
     def project_rules(self, claude, codex):
-        in_a_rule = "/projects/"                                # a Claude rule spells a path in POSIX form
-        below_projects = os.sep + "projects" + os.sep           # the Codex file list names native paths
-        mine = [rule for rule in claude["allow"] if in_a_rule in rule]
-        return mine, {path: mode for path, mode in codex.items() if below_projects in path}
+        projects = rule_path(self.folder.parent)                # a Claude rule spells a path in POSIX form
+        mine = [rule for rule in claude["allow"] if f"({projects}/" in rule or f"({projects})" in rule]
+        return mine, self.in_projects(codex)
 
     def test_a_missing_code_folder_grants_no_code_root(self):
         projection, claude, codex = self.prepared()
@@ -105,8 +109,7 @@ class Permissions(PreparationFixture):
             if code:
                 (self.folder / "code").mkdir(parents=True)
             _, _, codex = self.prepared()
-            below_projects = os.sep + "projects" + os.sep
-            self.assertEqual({path: mode for path, mode in codex.items() if mode == "read" and below_projects in path},
+            self.assertEqual({path: mode for path, mode in self.in_projects(codex).items() if mode == "read"},
                              {str(self.folder / name): "read" for name in ("CLAUDE.md", "context", "tasks", "log")})
             self.assertNotIn(str(self.folder), codex)
 

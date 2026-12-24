@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import InvocationOptions, new_id
 
 from private_thread_runtime import build_runtime, create, invoke, source

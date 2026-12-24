@@ -4,7 +4,6 @@ Everything outside the object is a stand-in: the managed runtime, the terminal b
 clock. No process starts and no tmux runs. The mode file is the real one, in a temporary folder, so "the mode is written last" is
 checked against what the stand-ins see when they are called.
 """
-import isolated_cli_environment  # before any Qorqbot import
 
 from contextlib import contextmanager
 import json

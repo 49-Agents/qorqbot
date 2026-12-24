@@ -2,7 +2,6 @@
 of a cursor that is ahead, the heartbeat, the ``done`` event of a refused read and that a disconnect ends the stream's reads. The
 intervals are shortened so nothing here waits long; reads are counted, never timed. Needs the service extras (Starlette, anyio);
 without them the module is skipped."""
-import isolated_cli_environment  # before any Qorqbot import
 
 import asyncio
 import threading

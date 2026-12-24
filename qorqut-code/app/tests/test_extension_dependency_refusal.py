@@ -9,6 +9,7 @@ from unittest import mock
 
 import yaml
 
+import no_real_clients  # noqa: F401 - before every product import
 from qorqut import extension_registry as registry
 from qorqut.composition.catalog import builtin_registry
 from qorqut.extension_private import PrivateFolder
