@@ -356,6 +356,83 @@ def tool_annotations(descriptor):
         openWorldHint=descriptor.external_read or descriptor.effect_kind == "job")
 
 
+def option_record(database, value):
+    """Which record a project or Signoff option names, when the value is a public id: only six characters are looked
+    up, and only a record's name (``record`` is the kind of every record, Projects and Signoffs among them). Anything
+    else resolves to nothing and keeps the option's own refusal."""
+    if not public_ids.is_public(value):
+        return None
+    with database.read() as uow:
+        found = public_ids.resolve(uow.connection, value)
+    return found[1] if found is not None and found[0] == "record" else None
+
+
+def named_result(database, name, value, request_id):
+    """The result with every internal id an agent would read replaced by its public id: the one place a successful
+    result is named, so an idempotent replay is named like the execution it replays. An error envelope is left whole
+    (its correlation id is not a record), and naming is presentation only: a failure here costs no one their read."""
+    if database is None or not isinstance(value, dict) or value.get("status") != "ok":
+        return value
+    try:
+        pairs = mcp_presentation.internal_ids(value, name)
+        if not pairs:
+            return value
+        return mcp_presentation.named(value, public_names.names(database, pairs), name)
+    except Exception:
+        logger.exception("MCP public ids were not named: %s", request_id)
+        return value
+
+
+def bounded_result(registry, name, value, request_id):
+    """The result cut to the size a harness accepts, each cut named in it. Every entry of a batch is bounded by
+    itself, so a batch never loses a whole entry's receipt. A failure here must not hide a finished operation."""
+    try:
+        def narrowing():
+            try:
+                return tuple(tool_schema(registry, name).get("properties", {}))
+            except Exception:
+                return ()
+        bounded, notice = mcp_presentation.bound(value, narrowing=_Lazy(narrowing))
+    except Exception:
+        logger.exception("MCP result bounding failed: %s", request_id)
+        return value
+    if notice is not None:
+        logger.warning("MCP result cut to fit: operation=%s request=%s full_characters=%s lists=%s texts=%s",
+            name, request_id, notice.get("full_characters"),
+            [(row["path"], row["returned"], row["of"]) for row in notice.get("lists", [])],
+            [(row["path"], row["returned_characters"], row["of_characters"]) for row in notice.get("texts", [])])
+    return bounded
+
+
+def tool_read(application, context, name, arguments):
+    """One read's result exactly as the same call returns it through MCP, with no transport request behind it.
+
+    The arguments are bound and the transport selections split off the way ``call_tool`` splits them (a guessed argument
+    name, ``response_detail``, ``tool_names``, ``sections``, and the options that name a record), the application runs the
+    read, and the result is presented as ``_single_result`` presents it: compact index rows for a compact operation, then
+    public ids, then the size bound. It exists for a caller that reads outside a tool call (``expert_agents/startup.py``)
+    and must show the ids and rows the agent's own call shows. What belongs to the request rather than the read — the
+    caller's exposure, its authority, a read token — is not checked here."""
+    request_id = new_id()
+    descriptor = application.registry.get(name)
+    canonical_name = descriptor.name
+    arguments, _renamed = rename_arguments(descriptor, dict(arguments or {}))
+    arguments, detail = mcp_presentation.split_detail(canonical_name, arguments)
+    arguments, tool_names = mcp_presentation.split_tool_names(canonical_name, arguments, detail)
+    arguments, sections = mcp_presentation.split_sections(canonical_name, arguments, detail)
+    # A Global-only operation may target a project without selecting its scope; an operation that takes project_id as
+    # its own argument keeps that one field (``own_project``).
+    domain_fields = (descriptor.input_schema.get("properties", {}) if descriptor.scope_kinds == {"global"}
+                     else ("project_id",) if own_project(descriptor) else ())
+    args, options = split_options(arguments, domain_fields=domain_fields,
+                                  resolve=lambda value: option_record(application.database, value))
+    args = application.registry.bind_arguments(canonical_name, args)
+    presented = mcp_presentation.present(canonical_name, application.invoke(context, name, args, options).to_dict(),
+                                         detail, tool_names=tool_names, sections=sections, arguments=args)
+    return bounded_result(application.registry, name,
+                          named_result(application.database, name, presented, request_id), request_id)
+
+
 class RegisteredAgentCaller:
     """Existing registered-agent MCP behavior; other routes install their own caller."""
 
@@ -653,14 +730,7 @@ class MCPTransport:
         return blocks
 
     def _option_record(self, value):
-        """Which record a project or Signoff option names, when the value is a public id: only six characters are looked
-        up, and only a record's name (``record`` is the kind of every record, Projects and Signoffs among them). Anything
-        else resolves to nothing and keeps the option's own refusal."""
-        if not public_ids.is_public(value):
-            return None
-        with self.runtime.database.read() as uow:
-            found = public_ids.resolve(uow.connection, value)
-        return found[1] if found is not None and found[0] == "record" else None
+        return option_record(self.runtime.database, value)
 
     async def _single_result(self, name, arguments, actor=None):
         request_id = new_id()
@@ -677,20 +747,7 @@ class MCPTransport:
             _log_slow_tool(timing, request_id, started)
 
     def _public_names(self, name, value, request_id):
-        """The result with every internal id an agent would read replaced by its public id: the one place a successful
-        result is named, so an idempotent replay is named like the execution it replays. An error envelope is left whole
-        (its correlation id is not a record), and naming is presentation only: a failure here costs no one their read."""
-        database = getattr(self.runtime, "database", None)
-        if database is None or not isinstance(value, dict) or value.get("status") != "ok":
-            return value
-        try:
-            pairs = mcp_presentation.internal_ids(value, name)
-            if not pairs:
-                return value
-            return mcp_presentation.named(value, public_names.names(database, pairs), name)
-        except Exception:
-            logger.exception("MCP public ids were not named: %s", request_id)
-            return value
+        return named_result(getattr(self.runtime, "database", None), name, value, request_id)
 
     async def _extension_notes(self, name, operation, value, actor, request_id):
         """The result with the ``after_tool`` notes of the agent's extensions beside it (``extension_hooks``). The result
@@ -745,24 +802,7 @@ class MCPTransport:
             return value
 
     def _bounded(self, name, value, request_id):
-        """The result cut to the size a harness accepts, each cut named in it. Every entry of a batch is bounded by
-        itself, so a batch never loses a whole entry's receipt. A failure here must not hide a finished operation."""
-        try:
-            def narrowing():
-                try:
-                    return tuple(tool_schema(self.runtime.registry, name).get("properties", {}))
-                except Exception:
-                    return ()
-            bounded, notice = mcp_presentation.bound(value, narrowing=_Lazy(narrowing))
-        except Exception:
-            logger.exception("MCP result bounding failed: %s", request_id)
-            return value
-        if notice is not None:
-            logger.warning("MCP result cut to fit: operation=%s request=%s full_characters=%s lists=%s texts=%s",
-                name, request_id, notice.get("full_characters"),
-                [(row["path"], row["returned"], row["of"]) for row in notice.get("lists", [])],
-                [(row["path"], row["returned_characters"], row["of_characters"]) for row in notice.get("texts", [])])
-        return bounded
+        return bounded_result(self.runtime.registry, name, value, request_id)
 
     async def _single_result_timed(self, name, arguments, actor, request_id, timing):
         detail = "full"

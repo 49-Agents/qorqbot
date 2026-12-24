@@ -226,10 +226,14 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     api = HTTPAPI(runtime, authentication, origins, compatibility=compatibility, terminals=terminals)
     mcp = MCPTransport(runtime, authentication, origins)
     owner_mcp = None
+    expert_mcp = None
     if not agent_only:
         from qorqut.transport.owner_mcp import OwnerSessionCaller
         owner_mcp = MCPTransport(runtime, authentication, origins,
                                  caller=OwnerSessionCaller(runtime, authentication))
+        from qorqut.transport.expert_mcp import ExpertSessionCaller
+        expert_mcp = MCPTransport(runtime, authentication, origins,
+                                  caller=ExpertSessionCaller(runtime, authentication))
     if dashboard_root is None:
         from qorqut.installation import component
         dashboard_root = component(runtime.paths, "dashboard")
@@ -244,6 +248,8 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
                 await stack.enter_async_context(mcp.manager.run())
                 if owner_mcp is not None:
                     await stack.enter_async_context(owner_mcp.manager.run())
+                if expert_mcp is not None:
+                    await stack.enter_async_context(expert_mcp.manager.run())
                 if manage_lifecycle:
                     async def prepare_agent_browsers():
                         from qorqut.browser.setup import ensure_all, loop_wait
@@ -362,6 +368,8 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     mcp_routes = [MCPRoute(mcp, {"/mcp", "/mcp/"})]
     if owner_mcp is not None:
         mcp_routes.append(MCPRoute(owner_mcp, {"/mcp/owner", "/mcp/owner/"}))
+    if expert_mcp is not None:
+        mcp_routes.append(MCPRoute(expert_mcp, {"/mcp/expert", "/mcp/expert/"}))
     # The selected extensions' ASGI routes (an embedded proxy, a canvas) go before the wildcard API route. A route
     # contribution grants no authority: each extension handler applies the owner and bearer checks it needs.
     contributions = [extension.web(api, agent_only=agent_only) for extension in runtime.selection.extensions]
@@ -384,6 +392,7 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
     application.state.authentication = authentication
     application.state.mcp = mcp
     application.state.owner_mcp = owner_mcp
+    application.state.expert_mcp = expert_mcp
     application.state.http_api = api
     application.add_middleware(ServiceBoundary, origins=origins, frame_rules=frame_rules)
     # Added after ServiceBoundary: Starlette's add_middleware inserts at the

@@ -842,6 +842,8 @@ class HTTPAPI:
                 return response(OperationResult.ok({"routes": self.route_counters.snapshot()}, request_id=request_id))
             if parts[:2] == ["root", "files"]:
                 return await self.files_route(request, actor, parts[2:])
+            if parts[:2] == ["root", "expert-agents"]:
+                return await self.expert_agents_route(request, parts[2:], request_id)
             if parts == ["root", "events"] and request.method == "GET":
                 if request.headers.get("sec-fetch-site") not in (None, "same-origin"):
                     raise DomainError("csrf_required", "The change feed stream must originate in this dashboard")
@@ -1119,6 +1121,20 @@ class HTTPAPI:
                 raise DomainError("not_found", "Project is not available to this principal")
             return self.context(actor, row["slug"])[0]
         return scope
+
+    async def expert_agents_route(self, request, tail, request_id):
+        """The expert sessions' owner routes (``qorqut/expert_agents/http.py``), handed the path after the prefix.
+
+        Reached only after the Host/Origin checks, by the private tokenless owner dashboard: the same boundary as the
+        file routes. Any explicit ``Authorization`` header, human, agent, integration or invalid, is refused here
+        before the session store or the disk is touched (the surface repeats the check). Never a registered operation,
+        so it is not exposed to MCP. An installation that did not compose the expert agents answers ``not_found``."""
+        if request.headers.get("authorization") is not None:
+            raise DomainError("forbidden", "Expert agents are for the owner's dashboard")
+        surface = getattr(self.runtime, "expert_agents", None)
+        if surface is None:
+            raise DomainError("not_found", "Expert agents are not available on this installation")
+        return await surface.route(request, tail, request_id)
 
     async def files_route(self, request, actor, tail):
         """The owner's file viewer reads directories, metadata, previews, downloads and saved history, and saves one edit.

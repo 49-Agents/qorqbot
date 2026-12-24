@@ -1,0 +1,402 @@
+'use strict';
+// The Expert agents tab: the owner's sessions beside Ordubashy's own chat, each with its work folder.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+let chromium;
+try { ({chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright')); } catch (_) { /* Browser checks are optional. */ }
+const executable = process.env.CHROME_PATH || chromium?.executablePath();
+const available = !!chromium && fs.existsSync(executable);
+const root = path.join(__dirname, '..');
+const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+const script = () => read('js/expert-agents.js');
+
+// The task ball's tables, as tasks.js defines them, and the two icons the tab draws.
+function context() {
+  return vm.createContext({window: {}, T_VIEW_LABEL: {}, T_VIEW_ICON: {}, AICONS: {zap: '<path d="zap"/>'},
+    aicon: name => `<svg data-icon="${name}"></svg>`,
+    T_ORDER: ['open', 'working', 'waiting', 'done'],
+    T_STATES: ['open', 'working', 'blocked', 'needs_input', 'waiting', 'done', 'cancelled'],
+    T_LABEL: {open: 'Open', working: 'Working', blocked: 'Blocked', needs_input: 'Needs your input', waiting: 'Waiting', done: 'Done', cancelled: 'Cancelled'}});
+}
+
+test('the tab is Ordubashy’s: named Expert agents, and the lightning glyph', () => {
+  const loaded = context();
+  vm.runInContext(script(), loaded);
+  assert.equal(loaded.T_VIEW_LABEL.expert_agents, 'Expert agents');
+  assert.match(String(loaded.T_VIEW_ICON.expert_agents), /data-icon="zap"/);
+  // The pane's own two one-line declarations allow it, beside the Explorer's.
+  const pane = read('js/agentpane.js');
+  assert.match(pane, /roleId === "ordubashy" \? \["work", "explorer", "files", "expert_agents"\]/);
+  assert.match(pane, /if \(view === "expert_agents"\) \{ expertAgentsMount\(p\); return; \}/);
+  // The page loads the tab's file and style sheet after the Files ones it reuses.
+  const html = read('index.html');
+  for (const asset of ['/js/expert-agents.js', '/css/expert-agents.css']) assert.ok(html.includes(asset), asset);
+  assert.ok(html.indexOf('/js/agent-files.js') < html.indexOf('/js/expert-agents.js'));
+
+  const paneContext = vm.createContext({window: {}, T_VIEW_LABEL: {}, T_VIEW_ICON: {}, setInterval() {}});
+  vm.runInContext(read('js/testing-mode.js'), paneContext);
+  vm.runInContext(read('js/agentpane.js'), paneContext);
+  paneContext.testingModeSetState(true);
+  const views = paneContext.agentPaneViews('global', 'ordubashy');
+  assert.equal(views.indexOf('expert_agents'), views.indexOf('files') + 1);
+  for (const role of ['global-worker', 'learning-applier', null])
+    assert.ok(!paneContext.agentPaneViews('global', role, [], false, 'agent-1').includes('expert_agents'), String(role));
+  // The left-hand chat is one hook in and one hook out; the chat itself belongs to the other file.
+  assert.match(script(), /window\.expertAgentsOpenChat\?\.\(session\)/);
+  assert.match(script(), /window\.expertAgentsCloseChat\?\.\(\)/);
+});
+
+test('the row model, the ball’s cycle and the bodies the routes take', () => {
+  const loaded = context();
+  vm.runInContext(script(), loaded);
+  const row = {...loaded.expertAgentsRowModel({id: 'abc234', class: 'business-planner', name: '  Growth plan ',
+    summary: ' Plan\n the  quarter ', state: 'waiting', unread: true})};
+  assert.deepEqual(row, {id: 'abc234', classId: 'business-planner', name: 'Growth plan',
+    summary: 'Plan the quarter', state: 'waiting', unread: true});
+  // A session the model has not named reads as Untitled; a state the ball does not know reads as Open.
+  const unnamed = {...loaded.expertAgentsRowModel({id: 'abc235', class: 'business-planner'})};
+  assert.equal(unnamed.name, 'Untitled');
+  assert.equal(unnamed.summary, '');
+  assert.equal(unnamed.state, 'open');
+  assert.equal(unnamed.unread, false);
+  assert.equal(loaded.expertAgentsRowModel({id: 'abc236', state: 'not_a_state'}).state, 'open');
+  // Unread is exactly the route's flag: a new reply after the last time the owner saw the chat.
+  assert.equal(loaded.expertAgentsRowModel({id: 'a', unread: 'true'}).unread, false);
+  assert.equal(loaded.expertAgentsRowModel({id: 'a', unread: true}).unread, true);
+  // A click cycles the task ball's four states; a right-click offers the picker's six, without needs_input.
+  const cycle = [];
+  let state = 'open';
+  for (let step = 0; step < 4; step++) { cycle.push(state); state = loaded.expertAgentsBallNext(state); }
+  assert.deepEqual(cycle, ['open', 'working', 'waiting', 'done']);
+  assert.equal(state, 'open');
+  assert.equal(loaded.expertAgentsBallNext('not_a_state'), 'open');
+  assert.deepEqual([...loaded.xaStateMenu()], ['open', 'working', 'blocked', 'waiting', 'done', 'cancelled']);
+  // The state save carries the state alone; the rename carries the owner's trimmed name.
+  assert.deepEqual({...loaded.expertAgentsStateBody('done')}, {state: 'done'});
+  assert.deepEqual({...loaded.expertAgentsNameBody('  Quarterly plan  ')}, {name: 'Quarterly plan'});
+  assert.deepEqual({...loaded.expertAgentsCreateBody({classId: 'business-planner', provider: 'claude', name: ' Q4 '})},
+    {class: 'business-planner', provider: 'claude', name: 'Q4'});
+  assert.deepEqual({...loaded.expertAgentsCreateBody({classId: 'business-planner', provider: '', name: '  '})},
+    {class: 'business-planner'});
+});
+
+async function fixture(browser) {
+  const page = await browser.newPage({viewport: {width: 1100, height: 700}});
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  // The reference elements the tab copies: the Journal's notes nav and the Files tab's list and reader, inside the
+  // same `.tasks` host so the same rules reach both. Hidden, so only their computed styles are read.
+  await page.setContent(`<body style="margin:0"><aside class="tasks agpad" id="agpad" style="display:flex;flex-direction:column;height:700px;width:1100px">
+    <div class="tbody" id="agpad-body" style="flex:1;min-height:0"></div>
+    <div id="xa-refs" hidden>
+      <section class="agent-journal-host nt"><div class="nted"><div class="ntside">
+        <div class="ntsidectrl"><button class="nticon ntnewpage" data-ref="new"><svg data-icon="plus"></svg></button></div>
+        <div class="ntlist"><div class="ntrow"><span class="ntrttl" data-ref="name">Title</span><span class="ntrtime" data-ref="time">Dec</span></div></div>
+        <div class="ntfoot" data-ref="foot">3 pages</div>
+      </div></div></section>
+      <section class="agfiles">
+        <header class="agfiles-head"><div><strong data-ref="strong">Operations files</strong><span data-ref="span">projects</span></div></header>
+        <div class="agfiles-layout"><div class="agfiles-tree"><div class="agfiles-row"><button class="agfiles-name"><span data-ref="fname">plan.md</span></button></div></div>
+          <section class="agfiles-detail"><div class="agfiles-folder-head"><h2 data-ref="h2">Folder</h2><p data-ref="p">text</p><div class="agfiles-folder-path" data-ref="path">projects</div></div></section></div>
+      </section>
+    </div>
+  </aside></body>`);
+  for (const file of ['app.css', 'css/notes.css', 'css/tasks.css', 'css/agent-files.css', 'css/expert-agents.css'])
+    await page.addStyleTag({path: path.join(root, file)});
+  await page.evaluate(() => {
+    // A blank test page has no storage; a plain in-memory one stands in for it. The draggable dividers read and write
+    // `localStorage` directly (as the Explorer's split does), so it gets the same stand-in.
+    const stored = new Map();
+    Object.defineProperty(window, 'localStorage', {configurable: true, value: {
+      getItem: key => stored.has(String(key)) ? stored.get(String(key)) : null,
+      setItem: (key, value) => { stored.set(String(key), String(value)); },
+      removeItem: key => { stored.delete(String(key)); },
+    }});
+    window.ls = (key, value) => {
+      if (value === undefined) return stored.has(key) ? stored.get(key) : null;
+      stored.set(key, String(value));
+      return null;
+    };
+    window.esc = value => String(value ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+    window.$ = (selector, host = document) => host.querySelector(selector);
+    window.T_VIEW_LABEL = {};
+    window.T_VIEW_ICON = {};
+    window.AICONS = {zap: '<path d="zap"/>'};
+    window.aicon = name => `<svg data-icon="${name}"></svg>`;
+    window.T_ORDER = ['open', 'working', 'waiting', 'done'];
+    window.T_STATES = ['open', 'working', 'blocked', 'needs_input', 'waiting', 'done', 'cancelled'];
+    window.T_LABEL = {open: 'Open', working: 'Working', blocked: 'Blocked', needs_input: 'Needs your input', waiting: 'Waiting', done: 'Done', cancelled: 'Cancelled'};
+    window.ICO_PLUS = '<svg data-icon="plus"></svg>';
+    window.ICO_PENCIL = '<svg data-icon="pencil"></svg>';
+    window.toast = message => { (window.toasts ||= []).push(message); };
+    window.coreData = answer => {
+      if (!answer || !['ok', 'accepted'].includes(answer.status) || answer.error || !answer.data) throw new Error('The stub refused this request.');
+      return answer.data;
+    };
+    window.uiFailure = error => error?.message || 'This did not work.';
+    // The real menu and dialog components draw into the page; here their items are what a test reads.
+    window.menus = [];
+    window.dropdowns = [];
+    window.ctxMenu = (x, y, items) => { window.menus.push(items.map(item => item.label)); };
+    window.dropdown = (anchor, items, pick, current) => { window.dropdowns.push({items: items.map(item => item.label), current, pick}); };
+    window.modal = () => ({el: document.body, close() {}});
+    window.opened = [];
+    window.closeCalls = 0;
+    window.expertAgentsOpenChat = session => { window.opened.push(session.id); };
+    window.expertAgentsCloseChat = () => { window.closeCalls += 1; };
+    window.sessions = [
+      {id: 's1', class: 'business-planner', name: 'Growth plan', summary: 'Plans the quarter with the owner.',
+        state: 'waiting', unread: true, open: true, turn_running: false},
+      {id: 's2', class: 'business-planner', name: '', summary: '', state: 'open', unread: false, open: false, turn_running: false},
+    ];
+    window.workfolder = {
+      'expert-agents/work/business-planner/s1': [
+        {path: 'expert-agents/work/business-planner/s1/plan.md', name: 'plan.md', kind: 'file', size: 2048},
+        {path: 'expert-agents/work/business-planner/s1/notes', name: 'notes', kind: 'directory'},
+      ],
+      'expert-agents/work/business-planner/s1/notes': [
+        {path: 'expert-agents/work/business-planner/s1/notes/today.md', name: 'today.md', kind: 'file', size: 12},
+      ],
+    };
+    window.reads = [];
+    window.writes = [];
+    window.api = async url => {
+      window.reads.push(url);
+      if (url === '/root/expert-agents/sessions') return {status: 'ok', data: {sessions: sessions.map(row => ({...row}))}};
+      if (url.startsWith('/root/files/directory?')) {
+        const params = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+        const entries = (workfolder[params.get('path')] || []).map(entry => ({...entry}));
+        return {status: 'ok', data: {entries, total: entries.length, next_cursor: null}};
+      }
+      throw new Error('Unexpected read: ' + url);
+    };
+    window.post = async (url, body) => {
+      window.writes.push([url, body]);
+      if (url === '/root/expert-agents/sessions/s2') return {status: 'ok', data: {...sessions[1], ...body}};
+      if (url === '/root/expert-agents/sessions/s1') return {status: 'ok', data: {...sessions[0], ...body}};
+      if (url === '/root/expert-agents/sessions/s1/archive') return {status: 'ok', data: {...sessions[0]}};
+      throw new Error('Unexpected write: ' + url);
+    };
+  });
+  // The Files script registers its own tab on load; only its icon helpers and classes are reused here. The Explorer's
+  // script carries the work folder's tree/reader divider (`agentSplitMount`), which the tab reuses.
+  await page.addScriptTag({path: path.join(root, 'js/agent-files.js')});
+  await page.addScriptTag({path: path.join(root, 'js/agent-explorer.js')});
+  await page.addScriptTag({path: path.join(root, 'js/expert-agents.js')});
+  await page.evaluate(() => {
+    window.p = {workspaceRole: 'ordubashy', el: document.querySelector('#agpad'), view: 'expert_agents'};
+    expertAgentsMount(p);
+  });
+  await page.locator('.xa-row').first().waitFor();
+  return {page, errors};
+}
+
+test('the nav lists sessions with the ball, the name, one summary line and the unread dot', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.xa-row')].map(row => ({
+      name: row.querySelector('.ntrttl').textContent,
+      summary: row.querySelector('.xa-sum').textContent,
+      ball: row.querySelector('.ball').getAttribute('class'),
+      unread: row.hasAttribute('data-unread'),
+    }))), [
+      {name: 'Growth plan', summary: 'Plans the quarter with the owner.', ball: 'ball waiting', unread: true},
+      {name: 'Untitled', summary: '', ball: 'ball open', unread: false},
+    ]);
+    assert.equal(await page.locator('#xa-foot').textContent(), '2 sessions');
+
+    // A click opens that session's chat through the one hook and selects its row.
+    await page.click('[data-id="s2"]');
+    assert.deepEqual(await page.evaluate(() => opened), ['s2']);
+    assert.equal(await page.locator('[data-id="s2"]').getAttribute('aria-current'), 'true');
+    assert.equal(await page.locator('[data-id="s1"]').getAttribute('aria-current'), 'false');
+
+    // The ball cycles on a click and saves that state alone.
+    await page.click('[data-ball="s2"]');
+    await page.waitForFunction(() => window.writes.some(([url, body]) => url === '/root/expert-agents/sessions/s2' && body.state === 'working'));
+    assert.equal(await page.locator('[data-ball="s2"]').getAttribute('class'), 'ball working');
+    assert.deepEqual(await page.evaluate(() => writes.filter(([url]) => url === '/root/expert-agents/sessions/s2').at(-1)), ['/root/expert-agents/sessions/s2', {state: 'working'}]);
+
+    // Right-clicking the ball offers the six states; right-clicking a row offers Rename and Archive.
+    await page.click('[data-ball="s1"]', {button: 'right'});
+    const picker = await page.evaluate(() => ({items: dropdowns.at(-1).items, current: dropdowns.at(-1).current}));
+    assert.deepEqual(picker, {items: ['Open', 'Working', 'Blocked', 'Waiting', 'Done', 'Cancelled'], current: 'waiting'});
+    await page.click('[data-id="s1"]', {button: 'right'});
+    assert.deepEqual(await page.evaluate(() => menus.at(-1)), ['Rename', 'Archive']);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('the work folder is the selected session’s, read with the Files route and shown in its viewer', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    assert.match(await page.locator('.xa-empty').textContent(), /Select a session/);
+
+    await page.click('[data-id="s1"]');
+    await page.locator('[data-file-row]').first().waitFor();
+    assert.ok(await page.evaluate(() => reads.some(url => url.startsWith('/root/files/directory?')
+      && new URLSearchParams(url.slice(url.indexOf('?') + 1)).get('path') === 'expert-agents/work/business-planner/s1')));
+    assert.equal(await page.locator('[data-files-title]').textContent(), 'Growth plan');
+    assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('[data-file-row]')].map(row => row.dataset.fileRow)),
+      ['expert-agents/work/business-planner/s1/plan.md', 'expert-agents/work/business-planner/s1/notes']);
+
+    // A folder opens inside the tree; a file is previewed beside it through the viewer page.
+    await page.click('[data-file-toggle="expert-agents/work/business-planner/s1/notes"]');
+    await page.locator('[data-file-row="expert-agents/work/business-planner/s1/notes/today.md"]').waitFor();
+    await page.click('[data-file-select="expert-agents/work/business-planner/s1/plan.md"]');
+    assert.equal(await page.locator('.agfiles-viewer').getAttribute('src'),
+      '/files/view?path=expert-agents%2Fwork%2Fbusiness-planner%2Fs1%2Fplan.md#explorer');
+    assert.equal(await page.locator('.agfiles-viewer').getAttribute('title'), 'Preview: plan.md');
+
+    // Leaving the tab hands the left side back once, and stops the client's mark on the pane.
+    await page.evaluate(() => { p.workspaceDispose(); expertAgentsDispose(p); });
+    assert.equal(await page.evaluate(() => closeCalls), 1);
+    assert.equal(await page.evaluate(() => document.querySelector('#agpad-body').classList.contains('xagents-host')), false);
+
+    // Returning reopens the session that was open, and reads the list again at the poll cadence only.
+    await page.evaluate(() => expertAgentsMount(p));
+    await page.locator('.xa-row.on').waitFor();
+    assert.equal(await page.locator('.xa-row.on').getAttribute('data-id'), 's1');
+    assert.deepEqual(await page.evaluate(() => opened), ['s1', 's1']);
+    const reads = () => page.evaluate(() => window.reads.filter(url => url === '/root/expert-agents/sessions').length);
+    const before = await reads();
+    await page.evaluate(() => expertAgentsTick(p));
+    assert.equal(await reads(), before);
+    await page.evaluate(() => { p.expertAgentsState.polledAt -= 10000; expertAgentsTick(p); });
+    await page.waitForFunction(count => window.reads.filter(url => url === '/root/expert-agents/sessions').length === count + 1, before);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+// The sizes the existing views use, read from their own elements in the same page: the Journal's notes nav, the Files
+// tab's head, tree and reader, and (in tests/expert-chat.test.js) the thread head.
+const XA_BEFORE_PAIRS = {
+  'the session’s name': ['.xa-row .ntrttl', '[data-ref="name"]'],
+  'the summary under it': ['.xa-row .xa-sum', '[data-ref="time"]'],
+  'the “New chat” control': ['#xa-new', '[data-ref="new"]'],
+  'its icon': ['#xa-new svg', '[data-ref="new"] svg'],
+  'the footer count': ['#xa-foot', '[data-ref="foot"]'],
+  'the reader’s empty state': ['.xa-empty h2', '[data-ref="h2"]'],
+  'its text': ['.xa-empty p', '[data-ref="p"]'],
+};
+const XA_AFTER_PAIRS = {
+  'the work folder head': ['.xa-files .agfiles-head strong', '[data-ref="strong"]'],
+  'the session name in it': ['[data-files-title]', '[data-ref="span"]'],
+  'a tree row': ['.xa-files .agfiles-row', '[data-ref="fname"]'],
+  'the path line': ['.xa-files .agfiles-folder-path', '[data-ref="path"]'],
+};
+const XA_BOX_PAIRS = new Set(['the “New chat” control', 'its icon']);
+
+test('every text in the tab keeps the size of the view it copies', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    const read = pairs => page.evaluate(pairs => {
+      const font = selector => {
+        const el = document.querySelector(selector);
+        if (!el) throw new Error('Missing: ' + selector);
+        const s = getComputedStyle(el);
+        return {size: s.fontSize, weight: s.fontWeight, width: s.width, height: s.height};
+      };
+      return Object.fromEntries(Object.entries(pairs).map(([label, [ours, reference]]) =>
+        [label, {ours: font(ours), reference: font(reference)}]));
+    }, pairs);
+    // The reader's empty state is what the pane shows before a session is chosen; the work folder follows a click.
+    const before = await read(XA_BEFORE_PAIRS);
+    await page.click('[data-id="s1"]');
+    await page.locator('.xa-files .agfiles-row').first().waitFor();
+    const after = await read(XA_AFTER_PAIRS);
+
+    for (const [label, pair] of Object.entries({...before, ...after})) {
+      assert.equal(pair.ours.size, pair.reference.size, `${label}: font size`);
+      assert.equal(pair.ours.weight, pair.reference.weight, `${label}: font weight`);
+      if (XA_BOX_PAIRS.has(label)) {
+        assert.equal(pair.ours.width, pair.reference.width, `${label}: width`);
+        assert.equal(pair.ours.height, pair.reference.height, `${label}: height`);
+      }
+    }
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('two dividers resize the three areas, within their minimums, and the widths survive a remount', {skip: !available}, async () => {
+  const browser = await chromium.launch({headless: true, executablePath: executable});
+  try {
+    const {page, errors} = await fixture(browser);
+    await page.click('[data-id="s1"]');
+    await page.locator('.xa-files .agfiles-row').first().waitFor();
+    await page.locator('.xa-files .agfiles-split').waitFor();
+    const box = selector => page.evaluate(selector => {
+      const r = document.querySelector(selector).getBoundingClientRect();
+      return {x: r.x, y: r.y, width: r.width, height: r.height, right: r.right};
+    }, selector);
+    const dragTo = async (selector, clientX) => {
+      const handle = await box(selector), y = handle.y + handle.height / 2;
+      await page.mouse.move(handle.x + handle.width / 2, y);
+      await page.mouse.down();
+      await page.mouse.move(clientX, y, {steps: 5});
+      await page.mouse.up();
+    };
+    const widths = () => page.evaluate(() => ({
+      nav: document.querySelector('.xagents .xa-nav').getBoundingClientRect().width,
+      work: document.querySelector('.xagents .xa-work').getBoundingClientRect().width,
+      tree: document.querySelector('.xa-files .agfiles-tree').getBoundingClientRect().width,
+      reader: document.querySelector('.xa-files .agfiles-detail').getBoundingClientRect().width,
+    }));
+    const stored = key => page.evaluate(key => localStorage.getItem(key), key);
+
+    // The session list's divider: dragging right widens the list and narrows the work folder.
+    const nted = await box('.xagents .nted');
+    const navBefore = (await widths()).nav;
+    await dragTo('.xagents .xa-split', nted.x + 400);
+    const navWide = (await widths()).nav;
+    assert.ok(navWide > navBefore + 40, `nav ${navBefore} -> ${navWide}`);
+    assert.ok(Math.abs(Number(await stored('qorqut.expertAgents.navWidth')) - navWide) < 1.5);
+
+    // The work folder's divider: tree and reader, kept under this tab's own key.
+    const layout = await box('.xa-files .agfiles-layout');
+    const treeBefore = (await widths()).tree;
+    await dragTo('.xa-files .agfiles-split', layout.x + layout.width - 60);
+    const treeWide = (await widths()).tree;
+    assert.ok(treeWide > treeBefore + 40, `tree ${treeBefore} -> ${treeWide}`);
+    assert.ok(Math.abs(Number(await stored('qorqut.expertAgents.workWidth')) - treeWide) < 1.5);
+
+    // The tree keeps the Explorer's minimums, and the reader never closes under its own.
+    for (let pass = 0; pass < 3; pass++) await dragTo('.xa-files .agfiles-split', layout.x + 2);
+    let shown = await widths();
+    assert.ok(shown.tree >= 200 - .5, JSON.stringify(shown));
+    assert.ok(shown.reader >= 320 - .5, JSON.stringify(shown));
+    await dragTo('.xa-files .agfiles-split', layout.right - 2);
+    shown = await widths();
+    assert.ok(shown.reader >= 320 - .5, JSON.stringify(shown));
+    assert.ok(shown.tree <= layout.width - 320 + .5, JSON.stringify(shown));
+
+    // Past its end: the list keeps its minimum and the work folder keeps its own. Less room than both minimums
+    // (a very narrow pane) is split by the same bounds; the pane here is wide enough for both.
+    for (let pass = 0; pass < 3; pass++) await dragTo('.xagents .xa-split', nted.x + 2);
+    shown = await widths();
+    assert.ok(shown.nav >= 160 - .5, JSON.stringify(shown));
+    assert.ok(shown.work >= 240 - .5, JSON.stringify(shown));
+    await dragTo('.xagents .xa-split', nted.right - 2);
+    shown = await widths();
+    assert.ok(shown.nav <= nted.width - 240 + .5, JSON.stringify(shown));
+    assert.ok(shown.work >= 240 - .5, JSON.stringify(shown));
+
+    // Leaving the tab and coming back reopens the session with the widths it had.
+    await dragTo('.xagents .xa-split', nted.x + 300);
+    await page.waitForTimeout(50);
+    const kept = await widths();
+    await page.evaluate(() => { p.workspaceDispose(); expertAgentsMount(p); });
+    await page.locator('.xa-files .agfiles-split').waitFor();
+    // The list's width eases in (css/notes.css `transition: width .2s`); let it settle before measuring.
+    await page.waitForTimeout(300);
+    const again = await widths();
+    assert.ok(Math.abs(again.nav - kept.nav) < 1.5, `nav ${kept.nav} -> ${again.nav}`);
+    assert.ok(Math.abs(again.tree - kept.tree) < 1.5, `tree ${kept.tree} -> ${again.tree}`);
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});

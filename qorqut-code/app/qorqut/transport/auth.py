@@ -72,6 +72,10 @@ class AuthenticatedPrincipal:
     # Trusted owner-session project binding from credential metadata; clients
     # cannot supply it. Domain writes still receive only the owner principal.
     project_id: str | None = None
+    # Trusted expert-session binding from credential metadata: the session and
+    # its class, never an argument or an option.
+    expert_session_id: str | None = None
+    expert_class_id: str | None = None
     # Registered application integration identity; unrelated to owner/agent tokens.
     integration_id: str | None = None
     integration_slug: str | None = None
@@ -208,6 +212,39 @@ class Authentication:
             if row["principal_id"] != owner.id:
                 raise DomainError("unauthenticated", "Owner-session credential is invalid or revoked")
             return AuthenticatedPrincipal(owner, row["id"], project_id=binding["project_id"])
+
+    def expert_session(self, authorization):
+        """Resolve an explicitly issued expert-session credential to the installation owner.
+
+        The session and its class come only from trusted credential metadata. A registered agent credential
+        never resolves here, and an expert-session credential satisfies neither :meth:`agent` nor
+        :meth:`owner_session`.
+        """
+        from qorqut.expert_agents.credentials import credential_binding
+        if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+            raise DomainError("unauthenticated", "An expert-session bearer credential is required")
+        token = authorization[7:]
+        if not 32 <= len(token) <= 512 or any(char.isspace() for char in token):
+            raise DomainError("unauthenticated", "Invalid expert-session credential")
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self.database.read() as uow:
+            row = uow.connection.execute("SELECT c.*, p.kind, p.active principal_active FROM credentials c JOIN principals p ON p.id=c.principal_id WHERE c.token_hash=?", (digest,)).fetchone()
+            binding = credential_binding(row["metadata_json"]) if row else None
+            if (row is None or binding is None or row["kind"] != "human"
+                    or not row["principal_active"] or row["revoked_at"]):
+                raise DomainError("unauthenticated", "Expert-session credential is invalid or revoked")
+            if row["expires_at"]:
+                try:
+                    expires = datetime.fromisoformat(row["expires_at"]).astimezone(timezone.utc).timestamp()
+                except (ValueError, TypeError):
+                    raise DomainError("unauthenticated", "Expert-session credential expiry is invalid") from None
+                if expires <= self.clock():
+                    raise DomainError("unauthenticated", "Expert-session credential has expired")
+            owner, _, _ = self.installation_owner(connection=uow.connection)
+            if row["principal_id"] != owner.id:
+                raise DomainError("unauthenticated", "Expert-session credential is invalid or revoked")
+            return AuthenticatedPrincipal(owner, row["id"], expert_session_id=binding["session_id"],
+                expert_class_id=binding["class_id"])
 
     def verify_bootstrap_token(self, token):
         return isinstance(token, str) and bool(self.bootstrap_token) and hmac.compare_digest(token, self.bootstrap_token)
