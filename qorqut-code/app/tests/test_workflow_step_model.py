@@ -1,4 +1,4 @@
-"""One step model for saved workflows and plan runs: step fields, run block and output, step data, tools run for a step.
+"""One step model for saved workflows: step fields, run block and output, step data, tools run for a step.
 
 Definitions are judged by the schema and the semantic rules alone; runs are made on a synthetic package in a temporary
 folder. Package tools run on a stand-in runtime that answers from the name of the staged code file and keeps what it was
@@ -19,7 +19,7 @@ from qorqut_agentic.layer import AgenticLayer
 from qorqut_agentic.runtime import ExecutionResult
 from qorqut_agentic.schemas import WORKFLOW_SCHEMA, schema_issues
 
-HOST = {"actor_id": "task-plans", "actor_kind": "host"}
+HOST = {"actor_id": "host", "actor_kind": "host"}
 WORKER = {"actor_id": "worker-1", "actor_kind": "agent"}
 LEAD = {"actor_id": "lead-1", "actor_kind": "agent"}
 NOTE = "step-model/note"
@@ -44,6 +44,9 @@ entries:
   - {id: new-style, kind: workflow, description: A tool check., when_to_use: Never., path: workflows/new-style.yaml}
   - {id: with-add-ref, kind: workflow, description: Text from an entry., when_to_use: Never., path: workflows/with-add-ref.yaml}
   - {id: plain, kind: workflow, description: No new field., when_to_use: Never., path: workflows/plain.yaml}
+  - {id: crash-tool, kind: workflow, description: Tool failure., when_to_use: Never., path: workflows/crash-tool.yaml}
+  - {id: big-tool, kind: workflow, description: Large tool output., when_to_use: Never., path: workflows/big-tool.yaml}
+  - {id: arg-tool, kind: workflow, description: Context tool with arguments., when_to_use: Never., path: workflows/arg-tool.yaml}
 """
 TOOL = """schema_version: 1
 description: A tool.
@@ -119,6 +122,33 @@ steps:
     instruction_ref: step-model/note
     depends_on: [one]
 """
+CRASH_TOOL = """schema_version: 1
+id: crash-tool
+description: A step whose context and hook tools fail.
+steps:
+  - id: only
+    instructions: One.
+    context: [{tool: step-model/crash}]
+    hooks: {done: [{tool: step-model/crash}]}
+"""
+BIG_TOOL = """schema_version: 1
+id: big-tool
+description: A step whose context tool exceeds the data limit.
+steps:
+  - id: only
+    instructions: One.
+    context: [{tool: step-model/big}]
+"""
+ARG_TOOL = """schema_version: 1
+id: arg-tool
+description: A step whose context tool receives workflow arguments.
+arguments:
+  - {name: topic, schema: {type: string}, prompt: Topic?, acquisition: default, default: billing}
+steps:
+  - id: only
+    instructions: One.
+    context: [{tool: step-model/lookup}]
+"""
 FILES = {
     "agentic.yaml": MANIFEST,
     "instructions/note.md": "Keep to the owner's tone.\n",
@@ -130,6 +160,8 @@ FILES = {
     "tools/big.yaml": TOOL.format(name="big", output="{type: object}"),
     "workflows/full.yaml": FULL, "workflows/old-style.yaml": OLD_STYLE, "workflows/new-style.yaml": NEW_STYLE,
     "workflows/with-add-ref.yaml": WITH_ADD_REF, "workflows/plain.yaml": PLAIN,
+    "workflows/crash-tool.yaml": CRASH_TOOL, "workflows/big-tool.yaml": BIG_TOOL,
+    "workflows/arg-tool.yaml": ARG_TOOL,
 }
 
 
@@ -289,9 +321,6 @@ class StepModelCase(unittest.TestCase):
 
     def start(self, ref="step-model/full", **kwargs):
         return self.workflows.start(ref, HOST, operation_id=self.op(), **kwargs)["run"]
-
-    def plan(self, steps, **kwargs):
-        return self.workflows.start_plan(steps, HOST, "task:t1", self.op(), **kwargs)["run"]
 
     def step(self, run, step_id):
         return next(step for step in run["steps"] if step["id"] == step_id)
@@ -572,11 +601,6 @@ class SavedWorkflowStepTests(StepModelCase):
         run = self.workflows.review_step(run["run_id"], "check", LEAD, self.op(), True)["run"]
         self.assertEqual((run["state"], self.step(run, "check")["verification"]), ("completed", "reviewed"))
 
-    def test_adding_a_step_is_still_only_for_plans(self):
-        run = self.start("step-model/plain")
-        with self.assertRaises(StateConflictError):
-            self.workflows.add_step(run["run_id"], "One more", WORKER, self.op())
-
     def test_review_calls_keep_their_other_rules_on_a_saved_workflow(self):
         run = self.start("step-model/plain")
         with self.assertRaises(StateConflictError):
@@ -588,6 +612,41 @@ class SavedWorkflowStepTests(StepModelCase):
         self.workflows.pause(run["run_id"], LEAD, self.op())
         with self.assertRaises(StateConflictError):
             self.workflows.submit_step(run["run_id"], "one", WORKER, self.op())
+
+    def test_a_review_requires_valid_passed_and_feedback_and_completes_the_run(self):
+        run = self.start("step-model/plain")
+        self.workflows.submit_step(run["run_id"], "one", WORKER, self.op(), "found it")
+        for passed, feedback in ((1, ""), ("yes", ""), (None, ""), (False, ""), (False, "  "), (True, 3),
+                                 (False, "x" * 4001)):
+            with self.assertRaises(InvalidRequestError):
+                self.workflows.review_step(run["run_id"], "one", LEAD, self.op(), passed, feedback)
+        self.workflows.pause(run["run_id"], LEAD, self.op())
+        with self.assertRaises(StateConflictError):
+            self.workflows.review_step(run["run_id"], "one", LEAD, self.op(), True)
+        self.workflows.resume(run["run_id"], LEAD, self.op())
+        self.workflows.review_step(run["run_id"], "one", LEAD, self.op(), True)
+        self.workflows.submit_step(run["run_id"], "two", WORKER, self.op(), "done")
+        done = self.workflows.review_step(run["run_id"], "two", LEAD, self.op(), True)["run"]
+        self.assertEqual(done["state"], "completed")
+        self.assertIsNotNone(done["completed_at"])
+
+    def test_a_repeated_submit_or_review_changes_nothing_and_conflicts_on_mismatch(self):
+        run = self.start("step-model/plain")
+        submit_op, review_op = self.op(), self.op()
+        first = self.workflows.submit_step(run["run_id"], "one", WORKER, submit_op, "found it")
+        self.assertEqual(first, self.workflows.submit_step(run["run_id"], "one", WORKER, submit_op, "found it"))
+        with self.assertRaises(OperationConflictError):
+            self.workflows.submit_step(run["run_id"], "one", WORKER, submit_op, "something else")
+        with self.assertRaises(OperationConflictError):
+            self.workflows.review_step(run["run_id"], "one", LEAD, submit_op, True)
+        back = self.workflows.review_step(run["run_id"], "one", LEAD, review_op, False, "Wrong file")
+        self.assertEqual(back, self.workflows.review_step(run["run_id"], "one", LEAD, review_op, False, "Wrong file"))
+        with self.assertRaises(OperationConflictError):
+            self.workflows.review_step(run["run_id"], "one", LEAD, review_op, True)
+        # A step sent back can also be completed outright.
+        done = self.workflows.complete_step(run["run_id"], "one", WORKER, self.op(), "fixed")["run"]
+        self.assertEqual((self.step(done, "one")["state"], self.step(done, "one")["verification"]),
+                         ("completed", "declared"))
 
 
 class StepDataTests(StepModelCase):
@@ -678,11 +737,6 @@ class StepDataTests(StepModelCase):
         with self.assertRaises(StateConflictError):
             self.record(cancelled)
 
-    def test_data_is_taken_by_a_plan_run_too(self):
-        run = self.plan(["One", "Two"])
-        run = self.record(run, step_id="s2")
-        self.assertEqual(self.step(run, "s2")["data"][0]["data"], {"event": "done"})
-
 
 class StepToolTests(StepModelCase):
     def setUp(self):
@@ -737,43 +791,43 @@ class StepToolTests(StepModelCase):
         self.assertNotIn("write", asked["outputs"])
 
     def test_the_run_arguments_are_handed_over(self):
-        run = self.plan([{"instructions": "One", "context": [{"tool": LOOKUP}]}])
-        self.run_tool(run, {"context": 0}, step_id="s1")
+        run = self.start("step-model/arg-tool")
+        self.run_tool(run, {"context": 0}, step_id="only")
         asked = self.runtime.calls[-1][1]
-        self.assertEqual((asked["arguments"], asked["outputs"]), ({}, {}))
+        self.assertEqual((asked["arguments"], asked["outputs"]), ({"topic": "billing"}, {}))
         self.assertNotIn("output", asked)
         self.assertNotIn("event", asked)
 
     def test_a_tool_that_fails_is_recorded_and_never_raises(self):
-        run = self.plan([{"instructions": "One", "hooks": {"done": [{"tool": CRASH}]}, "context": [{"tool": CRASH}]}])
-        result = self.run_tool(run, {"context": 0}, step_id="s1")
-        step = self.step(result["run"], "s1")
+        run = self.start("step-model/crash-tool")
+        result = self.run_tool(run, {"context": 0}, step_id="only")
+        step = self.step(result["run"], "only")
         self.assertEqual(step["data"][0]["data"]["error"]["code"], "nonzero_exit")
         self.assertIn("status 3", step["data"][0]["data"]["error"]["message"])
         self.assertNotIn("value", step["data"][0]["data"])
         self.assertEqual((step["state"], step["verification"]), ("pending", "none"))
-        self.assertEqual(self.ready(result["run"])["s1"]["context"][0]["state"], "failed")
-        self.assertEqual(self.ready(result["run"])["s1"]["context"][0]["error"]["code"], "nonzero_exit")
-        result = self.run_tool(result["run"], {"hook": "done", "action": 0}, step_id="s1")
-        data = self.step(result["run"], "s1")["data"][1]
+        self.assertEqual(self.ready(result["run"])["only"]["context"][0]["state"], "failed")
+        self.assertEqual(self.ready(result["run"])["only"]["context"][0]["error"]["code"], "nonzero_exit")
+        result = self.run_tool(result["run"], {"hook": "done", "action": 0}, step_id="only")
+        data = self.step(result["run"], "only")["data"][1]
         self.assertEqual((data["kind"], data["data"]["event"], data["data"]["error"]["code"]),
                          ("hook", "done", "nonzero_exit"))
 
     def test_a_tool_that_cannot_be_run_is_recorded_too(self):
         # A tool whose code changed after the run started is not run: the pinned revision no longer holds.
-        run = self.plan([{"instructions": "One", "context": [{"tool": BIG}]}])
+        run = self.start("step-model/big-tool")
         path = self.base / "tree" / "plugins" / "step-model" / "tools" / "big.py"
         path.write_text("# changed\n")
         try:
-            result = self.run_tool(run, {"context": 0}, step_id="s1")
+            result = self.run_tool(run, {"context": 0}, step_id="only")
         finally:
             path.write_text("# stand-in\n")
-        self.assertEqual(self.step(result["run"], "s1")["data"][0]["data"]["error"]["code"], "revision_conflict")
+        self.assertEqual(self.step(result["run"], "only")["data"][0]["data"]["error"]["code"], "revision_conflict")
 
     def test_an_answer_longer_than_the_data_limit_is_recorded_as_an_error(self):
-        run = self.plan([{"instructions": "One", "context": [{"tool": BIG}]}])
-        result = self.run_tool(run, {"context": 0}, step_id="s1")
-        data = self.step(result["run"], "s1")["data"][0]["data"]
+        run = self.start("step-model/big-tool")
+        result = self.run_tool(run, {"context": 0}, step_id="only")
+        data = self.step(result["run"], "only")["data"][0]["data"]
         self.assertEqual(data["error"]["code"], "limit_exceeded")
         self.assertNotIn("value", data)
         self.assertEqual((data["index"], data["tool"]), (0, BIG))
@@ -939,268 +993,12 @@ class OutputTests(StepModelCase):
                 self.assertEqual(view["output"], value)
                 self.assertEqual(len(self.events(view, "output_recorded")), 1)
 
-    def test_a_plan_run_takes_any_json_value(self):
-        run = self.plan(["One"])
-        self.assertIsNone(run["output_schema"])
-        self.complete(run, "s1")
-        view = self.workflows.set_output(run["run_id"], WORKER, self.op(), {"anything": [1, None]}, "Done")["run"]
-        self.assertEqual((view["output"], view["output_summary"]), ({"anything": [1, None]}, "Done"))
-
     def test_a_value_that_is_not_json_is_refused(self):
-        run = self.plan(["One"])
-        self.complete(run, "s1")
+        run = self.start("step-model/with-add-ref")
+        self.complete(run, "only")
         for value in (object(), {"n": float("nan")}, {1, 2}):
             with self.assertRaises(InvalidRequestError):
                 self.workflows.set_output(run["run_id"], WORKER, self.op(), value)
-
-
-class PlanStepFieldTests(StepModelCase):
-    FIELDS = {"check": {"kind": "signoff", "signoff_id": "so-1"}, "notify": "done",
-              "context": [{"ref": NOTE}, {"from_step": "s1"}],
-              "hooks": {"approved": [{"text": "Well done."}, {"text_ref": NOTE}, {"notify": "starter"}]}}
-
-    def test_a_plan_step_carries_the_step_fields(self):
-        run = self.plan(["One", {"instructions": "Two", "meta": {"tag": 1}, **self.FIELDS}])
-        first, second = self.step(run, "s1"), self.step(run, "s2")
-        self.assertEqual((first["check"], first["notify"], first["context"], first["hooks"], first["data"]),
-                         (None, None, [], {}, []))
-        self.assertEqual((second["check"], second["notify"], second["context"]),
-                         (self.FIELDS["check"], "done", self.FIELDS["context"]))
-        self.assertEqual(second["hooks"]["approved"], [{"text": "Well done."},
-                                                    {"text_ref": NOTE, "text": "Keep to the owner's tone.\n"},
-                                                    {"notify": "starter"}])
-        self.assertEqual(second["meta"], {"tag": 1})
-        self.assertEqual(run["run"], {"session": "current"})
-        _, selection, snapshot = self.stored(run)
-        self.assertEqual(selection, {"package_ids": None, "project_id": None, "work_type": None})
-        self.assertEqual(snapshot["texts"][NOTE]["text"], "Keep to the owner's tone.\n")
-        self.assertNotIn("tools", snapshot)
-
-    def test_the_context_of_a_plan_step_is_resolved_when_it_is_ready(self):
-        run = self.plan(["One", {"instructions": "Two", "context": [{"from_step": "s1"}, {"ref": NOTE}]}])
-        self.complete(run, "s1", "first", {"n": 1})
-        self.assertEqual(self.ready(self.get(run))["s2"]["context"], [
-            {"source": "step", "step_id": "s1", "note": "first", "output": {"n": 1}},
-            {"source": "ref", "ref": NOTE, "text": "Keep to the owner's tone.\n"}])
-
-    def test_the_fields_are_part_of_the_request(self):
-        steps = ["One", {"instructions": "Two", **self.FIELDS}]
-        operation_id = self.op()
-        first = self.workflows.start_plan(steps, HOST, "task:t1", operation_id)["run"]
-        again = self.workflows.start_plan(steps, HOST, "task:t1", operation_id)["run"]
-        self.assertEqual(first["run_id"], again["run_id"])
-        self.assertEqual(self.workflows.plan_run(operation_id)["run"]["run_id"], first["run_id"])
-        for other in (["One", "Two"], ["One", {"instructions": "Two", **{**self.FIELDS, "notify": "start"}}],
-                      ["One", {"instructions": "Two", "check": {"kind": "review"}}]):
-            with self.assertRaises(OperationConflictError):
-                self.workflows.start_plan(other, HOST, "task:t1", operation_id)
-        # The selection is part of the request when it is given.
-        selected = self.op()
-        self.workflows.start_plan(["One"], HOST, "task:t1", selected, selection={"project_id": "p1"})
-        with self.assertRaises(OperationConflictError):
-            self.workflows.start_plan(["One"], HOST, "task:t1", selected)
-
-    def test_a_plan_of_text_and_metadata_is_stored_exactly_as_before(self):
-        operation_id = self.op()
-        run = self.workflows.start_plan(["One", {"instructions": "Two", "meta": {"tag": 1}}, "Three"], HOST, "task:t1",
-                                        operation_id, selection=None)["run"]
-        revision, selection, snapshot = self.stored(run)
-        expected = {"plan": True, "origin": "task:t1", "steps": [
-            {"id": "s1", "instructions": "One"},
-            {"id": "s2", "instructions": "Two", "depends_on": ["s1"], "meta": {"tag": 1}},
-            {"id": "s3", "instructions": "Three", "depends_on": ["s2"]}]}
-        self.assertEqual(snapshot, expected)
-        digest = lambda value: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
-                                                         ensure_ascii=False).encode("utf-8")).hexdigest()
-        self.assertEqual(revision, digest(expected))
-        with self.workflows.ctx.store.reader() as conn:
-            fingerprint = conn.execute("SELECT fingerprint FROM workflow_ops WHERE scope = 'start' AND operation_id = ?",
-                                       (operation_id,)).fetchone()["fingerprint"]
-        self.assertEqual(fingerprint, digest({"operation": "start_plan", "actor": HOST, "origin": "task:t1",
-                                              "steps": ["One", "Two", "Three"], "meta": [None, {"tag": 1}, None]}))
-        self.assertEqual(selection, {"package_ids": None, "project_id": None, "work_type": None})
-        for step in run["steps"]:
-            self.assertEqual((step["check"], step["notify"], step["context"], step["hooks"], step["data"]),
-                             (None, None, [], {}, []))
-
-    def test_a_step_with_a_field_that_breaks_a_rule_is_refused(self):
-        bad = ({"check": {"kind": "command"}}, {"check": "review"}, {"check": {"kind": "tool"}},
-               {"check": {"kind": "review", "path": "x"}}, {"notify": "never"}, {"notify": None},
-               {"context": []}, {"context": [{"ref": NOTE}] * 9}, {"context": [{"ref": NOTE, "tool": LOOKUP}]},
-               {"hooks": {"later": [{"text": "x"}]}}, {"hooks": {"done": []}}, {"hooks": {"done": [{"text": "x" * 4001}]}},
-               {"hooks": {"done": [{"notify": "owner"}]}}, {"verifier": VERIFY}, {"depends_on": []},
-               {"context": [{"from_step": "s2"}]}, {"context": [{"from_step": "s3"}]},
-               {"context": [{"from_step": "s9"}]})
-        for fields in bad:
-            with self.subTest(fields=fields):
-                operation_id = self.op()
-                with self.assertRaises(InvalidRequestError):
-                    self.workflows.start_plan(["One", {"instructions": "Two", **fields}, "Three"], HOST, "task:t1",
-                                              operation_id)
-                self.assertIsNone(self.workflows.plan_run(operation_id))
-        with self.assertRaises(InvalidRequestError):
-            self.workflows.start_plan([{"instructions": "One", "context": [{"from_step": "s1"}]}], HOST, "task:t1",
-                                      self.op())
-
-    def test_a_plan_that_names_an_entry_it_cannot_use_is_an_invalid_request(self):
-        cases = ({"context": [{"ref": "step-model/missing"}]}, {"context": [{"ref": "nowhere/note"}]},
-                 {"context": [{"ref": LOOKUP}]}, {"context": [{"tool": NOTE}]},
-                 {"hooks": {"done": [{"text_ref": LOOKUP}]}}, {"hooks": {"done": [{"tool": NOTE}]}},
-                 {"check": {"kind": "tool", "tool": NOTE}}, {"check": {"kind": "tool", "tool": "step-model/missing"}})
-        for fields in cases:
-            with self.subTest(fields=fields):
-                operation_id = self.op()
-                with self.assertRaises(InvalidRequestError):
-                    self.workflows.start_plan([{"instructions": "One", **fields}], HOST, "task:t1", operation_id)
-                self.assertIsNone(self.workflows.plan_run(operation_id))
-        # An entry outside the selection is not usable either.
-        with self.assertRaises(InvalidRequestError):
-            self.plan([{"instructions": "One", "context": [{"ref": NOTE}]}], selection={"package_ids": ["other-package"]})
-        run = self.plan([{"instructions": "One", "context": [{"ref": NOTE}]}], selection={"package_ids": ["step-model"]})
-        self.assertEqual(self.stored(run)[1], {"package_ids": ["step-model"], "project_id": None, "work_type": None})
-
-    def operations(self):
-        with self.workflows.ctx.store.reader() as conn:
-            return [conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("runs", "workflow_ops", "run_events")]
-
-    def test_a_plan_is_checked_without_being_started(self):
-        before = self.operations()
-        steps = ["One", {"instructions": "Two", "check": {"kind": "tool", "tool": VERIFY}, **{
-            key: value for key, value in self.FIELDS.items() if key not in ("check",)}}]
-        self.assertIsNone(self.workflows.check_plan(steps))
-        self.assertIsNone(self.workflows.check_plan(steps, selection={"package_ids": ["step-model"]}))
-        self.assertIsNone(self.workflows.check_plan(["Only text"]))
-        # Nothing was started, written or frozen.
-        self.assertEqual(self.operations(), before)
-
-    def test_a_plan_is_checked_by_the_rules_and_the_catalog_that_start_plan_uses(self):
-        cases = ({"context": [{"ref": "step-model/missing"}]}, {"context": [{"ref": LOOKUP}]}, {"context": [{"tool": NOTE}]},
-                 {"hooks": {"done": [{"text_ref": LOOKUP}]}}, {"hooks": {"done": [{"tool": NOTE}]}},
-                 {"check": {"kind": "tool", "tool": NOTE}}, {"check": {"kind": "command"}}, {"context": [{"from_step": "s1"}]},
-                 {"hooks": {"done": []}}, {"notify": "never"})
-        for fields in cases:
-            with self.subTest(fields=fields):
-                steps = [{"instructions": "One", **fields}]
-                with self.assertRaises(InvalidRequestError) as checked:
-                    self.workflows.check_plan(steps)
-                with self.assertRaises(InvalidRequestError) as started:
-                    self.workflows.start_plan(steps, HOST, "task:t1", self.op())
-                self.assertEqual(checked.exception.message, started.exception.message)
-        # The selection counts, and so do the number of steps and what an item may be.
-        with self.assertRaises(InvalidRequestError):
-            self.workflows.check_plan([{"instructions": "One", "context": [{"ref": NOTE}]}],
-                                      selection={"package_ids": ["other-package"]})
-        for bad in ([], "text", [7], [{"meta": {}}], ["x"] * 51):
-            with self.subTest(steps=bad), self.assertRaises(InvalidRequestError):
-                self.workflows.check_plan(bad)
-
-    def test_a_plan_step_with_a_tool_check_is_verified_like_a_saved_workflow_step(self):
-        run = self.plan(["One", {"instructions": "Two", "check": {"kind": "tool", "tool": VERIFY}}])
-        verify = self.entry(VERIFY)
-        _, _, snapshot = self.stored(run)
-        step = snapshot["steps"][1]
-        self.assertEqual((step["verifier"], step["check"]), (VERIFY, {"kind": "tool", "tool": VERIFY}))
-        self.assertEqual((step["verifier_revision"], step["verifier_code_revision"]),
-                         (verify.revision, verify.code_revision))
-        self.complete(run, "s1")
-        failed = self.complete(run, "s2", "done", {"ok": False})
-        self.assertEqual((self.step(failed, "s2")["state"], self.step(failed, "s2")["verification"]), ("active", "failed"))
-        self.assertEqual(self.step(failed, "s2")["attempts"][0]["feedback"], "not ok")
-        passed = self.complete(run, "s2", "done again", {"ok": True})
-        self.assertEqual((passed["state"], self.step(passed, "s2")["verification"]), ("completed", "verified"))
-        self.assertEqual(self.step(passed, "s2")["check"], {"kind": "tool", "tool": VERIFY})
-
-    def test_a_step_is_added_with_fields(self):
-        run = self.plan(["One", "Two"])
-        self.complete(run, "s1", "first", {"n": 1})
-        operation_id = self.op()
-        run = self.workflows.add_step(
-            run["run_id"], "Between", WORKER, operation_id, after="s1", meta={"tag": 2},
-            check={"kind": "tool", "tool": VERIFY}, notify="both",
-            context=[{"from_step": "s1"}, {"ref": NOTE}, {"tool": LOOKUP}],
-            hooks={"submitted": [{"text_ref": NOTE}, {"tool": LOOKUP}]})["run"]
-        self.assertEqual([step["id"] for step in run["steps"]], ["s1", "s3", "s2"])
-        added = self.step(run, "s3")
-        self.assertEqual((added["check"], added["notify"], added["meta"], added["added"]),
-                         ({"kind": "tool", "tool": VERIFY}, "both", {"tag": 2}, True))
-        self.assertEqual(added["verifier"], VERIFY)
-        self.assertEqual(added["hooks"]["submitted"][0], {"text_ref": NOTE, "text": "Keep to the owner's tone.\n"})
-        self.assertEqual(self.ready(run)["s3"]["context"], [
-            {"source": "step", "step_id": "s1", "note": "first", "output": {"n": 1}},
-            {"source": "ref", "ref": NOTE, "text": "Keep to the owner's tone.\n"},
-            {"source": "tool", "tool": LOOKUP, "state": "pending"}])
-        _, _, snapshot = self.stored(run)
-        self.assertEqual(sorted(snapshot["texts"]), [NOTE])
-        self.assertEqual(sorted(snapshot["tools"]), [LOOKUP])
-        # The same request again is the same answer; another one under that ID is a conflict.
-        again = self.workflows.add_step(
-            run["run_id"], "Between", WORKER, operation_id, after="s1", meta={"tag": 2},
-            check={"kind": "tool", "tool": VERIFY}, notify="both",
-            context=[{"from_step": "s1"}, {"ref": NOTE}, {"tool": LOOKUP}],
-            hooks={"submitted": [{"text_ref": NOTE}, {"tool": LOOKUP}]})["run"]
-        self.assertEqual(len(again["steps"]), 3)
-        with self.assertRaises(OperationConflictError):
-            self.workflows.add_step(run["run_id"], "Between", WORKER, operation_id, after="s1")
-        self.complete(run, "s3", "between", {"ok": False})
-        self.assertEqual(self.step(self.get(run), "s3")["verification"], "failed")
-
-    def test_an_added_step_takes_context_from_the_steps_before_it_only(self):
-        run = self.plan(["One", "Two", "Three"])
-        for fields in ({"context": [{"from_step": "s2"}]}, {"context": [{"from_step": "s3"}]},
-                       {"context": [{"from_step": "s9"}]}):
-            with self.subTest(fields=fields):
-                with self.assertRaises(InvalidRequestError):
-                    self.workflows.add_step(run["run_id"], "Between", WORKER, self.op(), after="s1", **fields)
-        run = self.workflows.add_step(run["run_id"], "Between", WORKER, self.op(), after="s1",
-                                      context=[{"from_step": "s1"}])["run"]
-        self.assertEqual(len(run["steps"]), 4)
-        run = self.workflows.add_step(run["run_id"], "Last", WORKER, self.op(), context=[{"from_step": "s2"}])["run"]
-        self.assertEqual(len(run["steps"]), 5)
-        for fields in ({"check": "review"}, {"notify": "never"}, {"context": []}, {"hooks": {"done": []}}):
-            with self.assertRaises(InvalidRequestError):
-                self.workflows.add_step(run["run_id"], "Bad", WORKER, self.op(), **fields)
-        self.assertEqual(len(self.get(run)["steps"]), 5)
-
-    def test_an_added_step_names_only_entries_the_run_can_use(self):
-        run = self.plan(["One"], selection={"package_ids": ["step-model"]})
-        with self.assertRaises(InvalidRequestError):
-            self.workflows.add_step(run["run_id"], "Two", WORKER, self.op(), context=[{"ref": "step-model/missing"}])
-        with self.assertRaises(InvalidRequestError):
-            self.workflows.add_step(run["run_id"], "Two", WORKER, self.op(), context=[{"tool": NOTE}])
-        # With no selection of its own the step is looked up under the run's.
-        with self.assertRaises(InvalidRequestError):
-            self.workflows.add_step(run["run_id"], "Two", WORKER, self.op(), context=[{"ref": NOTE}],
-                                    selection={"package_ids": ["other-package"]})
-        run = self.workflows.add_step(run["run_id"], "Two", WORKER, self.op(), context=[{"ref": NOTE}])["run"]
-        self.assertEqual(len(run["steps"]), 2)
-        with self.assertRaises(NotFoundError):
-            self.workflows.add_step("run_nothing", "Two", WORKER, self.op(), context=[{"ref": NOTE}])
-        # A plain text step needs no catalog and keeps the call as it was.
-        run = self.workflows.add_step(run["run_id"], "Three", WORKER, self.op())["run"]
-        self.assertEqual(len(run["steps"]), 3)
-        _, _, snapshot = self.stored(run)
-        self.assertEqual(snapshot["steps"][2], {"id": "s3", "instructions": "Three", "depends_on": ["s2"], "added": True})
-
-    def test_a_text_that_was_frozen_at_the_start_stays_frozen_for_a_later_step(self):
-        run = self.plan([{"instructions": "One", "context": [{"ref": NOTE}]}])
-        frozen = self.stored(run)[2]["texts"][NOTE]
-        run = self.workflows.add_step(run["run_id"], "Two", WORKER, self.op(), hooks={"done": [{"text_ref": NOTE}]})["run"]
-        self.assertEqual(self.stored(run)[2]["texts"][NOTE], frozen)
-
-    def test_a_plan_takes_review_skip_and_data_like_any_other_run(self):
-        run = self.plan([{"instructions": "One", "check": {"kind": "review"}}, "Two"])
-        run = self.workflows.submit_step(run["run_id"], "s1", WORKER, self.op(), "done")["run"]
-        run = self.workflows.review_step(run["run_id"], "s1", LEAD, self.op(), True)["run"]
-        run = self.workflows.skip_step(run["run_id"], "s2", LEAD, self.op(), "Not needed")["run"]
-        self.assertEqual(run["state"], "completed")
-
-    def test_a_template_with_a_tool_check_is_refused_like_one_with_a_verifier(self):
-        for ref in ("step-model/old-style", "step-model/new-style"):
-            with self.subTest(ref=ref):
-                with self.assertRaises(InvalidRequestError) as raised:
-                    self.workflows.plan_template(ref)
-                self.assertIn("verifier", raised.exception.message)
-        self.assertEqual(self.workflows.plan_template("step-model/plain")["steps"][0], "Do the first thing.")
 
 
 EXAMPLE = Path(__file__).resolve().parents[3] / "qorqut-agentic" / "examples" / "packages" / "example-project-workflow"

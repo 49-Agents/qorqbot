@@ -131,8 +131,7 @@ class RecordLookup:
         scope it may read, with Global stated in the arguments when the operation takes it from its scope argument."""
         family = self.family
         record_id = arguments.get(family.id_argument)
-        if (not isinstance(record_id, str) or self.application is None or ctx.owner_session_project_id is not None
-                or ctx.delegation_assignment_id is not None):
+        if (not isinstance(record_id, str) or self.application is None or ctx.owner_session_project_id is not None):
             return arguments, None
         selected, here = self.selection(ctx, arguments)
         if selected:

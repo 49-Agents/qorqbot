@@ -113,8 +113,10 @@ class IntakeLedgerTests(unittest.TestCase):
         before = read_objects(connection)
         self.assertNotIn(('table', 'intake_ledger'), before)
         previous = upgrade.STATES[upgrade.STATES.index(intake_ledger.NAME) - 1]
-        self.assertEqual(upgrade.apply(connection)['added'], [intake_ledger.NAME])
-        self.assertEqual(set(read_objects(connection)) - set(before), intake_ledger.OBJECTS)
+        # Applying runs every step from the ledger's on, in the chain's own order.
+        self.assertEqual(upgrade.apply(connection)['added'], list(upgrade.STATES[upgrade.STATES.index(intake_ledger.NAME):]))
+        # The steps after the ledger's add their own objects; the ledger's are among what appeared.
+        self.assertLessEqual(intake_ledger.OBJECTS, set(read_objects(connection)) - set(before))
         # The read mark table comes in with the same step. It holds no retained content, so a rollback drops it
         # with the step, like the start row.
         self.assertIn(('table', 'inbox_reads'), read_objects(connection))

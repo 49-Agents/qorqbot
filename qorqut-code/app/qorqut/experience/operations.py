@@ -98,7 +98,7 @@ CHANGE = {'type': 'string', 'minLength': 10, 'maxLength': 4000}
 TARGET_KIND = {'enum': list(TARGET_KINDS), 'description': (
     'Where the change lands, one target per proposal. core: Qorqbot itself, the app\'s code and its built-in agentic layer '
     '(shared instructions, built-in roles and briefs, built-in skills, built-in tools: names, descriptions, logic). plugin: an '
-    'agent plugin listed on agent profiles (for example email-management or agent-terminal-control): its skills, tools or '
+    'agent plugin listed on agent profiles (for example email-management): its skills, tools or '
     'guidance. extension: an installed extension (for example whatsapp, telegram, google, slack, treg or '
     'openrouter): its tools, skills, code or settings.')}
 TARGET_NAME = {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': r'\S', 'description': (
@@ -177,8 +177,8 @@ DESCRIPTIONS = {
         'change at the target: which instruction, skill, tool, tool name or description, and how); target_kind and target_name '
         '(where the change lands: core is Qorqbot itself, the app\'s code and its built-in agentic layer, meaning shared '
         'instructions, built-in roles and briefs, built-in skills and built-in tools with their names, descriptions and logic, '
-        'and takes no target_name; plugin is an agent plugin listed on agent profiles, for example email-management or '
-        'agent-terminal-control, with its skills, tools or guidance, and target_name is its id from plugins_list; extension is '
+        'and takes no target_name; plugin is an agent plugin listed on agent profiles, for example email-management, '
+        'with its skills, tools or guidance, and target_name is its id from plugins_list; extension is '
         'an installed extension, for example whatsapp, telegram, google, slack, treg or openrouter, with its '
         'tools, skills, code or settings, and target_name is its id from extensions_list; one target per proposal, so a change '
         'that touches two places is two proposals); observation_ids and cluster_ids (everything this proposal applies to, '

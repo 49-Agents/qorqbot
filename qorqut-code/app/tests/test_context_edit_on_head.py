@@ -76,10 +76,10 @@ class Instance:
         coordinator = lambda uow: uow.connection.execute(        # noqa: E731
             "SELECT management_coordinator_id FROM installation WHERE id='service'").fetchone()[0]
         supply = iter(ids or ())
-        self.edits = GraphEdits(runtime.application, GraphEditPorts(self.context), roles={"ordubashy", "global-worker"},
+        self.edits = GraphEdits(runtime.application, GraphEditPorts(self.context), roles={"ordubashy", "session"},
                                 coordinator=coordinator, id_source=(lambda: next(supply)) if ids else None)
         ContextSourceOperations(filing=None, clock=utc_clock, graph_edits=self.edits,
-                                instruct_roles={"ordubashy", "global-worker"}).register(runtime.application.registry)
+                                instruct_roles={"ordubashy", "session"}).register(runtime.application.registry)
         install_contribution(runtime.application.registry, shared_context_contribution(reader))
         self.lead = replace(runtime.coordinator, role_artifact_ref=role("ordubashy"))
         # The driver re-resolves the original caller from its registration; the fixture's policy has no attention work to do it.

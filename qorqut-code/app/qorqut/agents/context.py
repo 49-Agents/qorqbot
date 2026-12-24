@@ -19,10 +19,9 @@ from .roles import SUPPORTED_GLOBAL_ROLES
 from qorqut_agentic.behavior import composition as instruction_policy
 from qorqut.agentic.text import bundled, render
 
-# A generous total delivery budget, roughly 20k tokens for ordinary English.
+# A generous total delivery budget, roughly 60k tokens for ordinary English.
 # This is a character bound, not an assertion about a model's tokenizer.
-MAX_CONTEXT_CHARACTERS = 160000
-VIEWBOX_GUIDANCE = (bundled("host", "app/qorqut/agentic/assets/viewbox-guidance.md"))
+MAX_CONTEXT_CHARACTERS = 250000
 
 
 FILES_LINK_GUIDANCE = (bundled("host", "app/qorqut/agentic/assets/files-link-guidance.md"))
@@ -208,7 +207,6 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
         "trusted-handoffs": render(agentic_view, "host", "app/qorqut/agentic/assets/trusted-handoffs.md"),
         "project-briefing": render(agentic_view, "host", "app/qorqut/agentic/assets/project-briefing.md"),
         "capability-handoffs": render(agentic_view, "host", "app/qorqut/agentic/assets/capability-handoffs.md"),
-        "viewbox-guidance": render(agentic_view, "host", "app/qorqut/agentic/assets/viewbox-guidance.md"),
         "environment-set": render(agentic_view, "host", "app/qorqut/agentic/assets/environment-set.md"),
         "environment-get": render(agentic_view, "host", "app/qorqut/agentic/assets/environment-get.md"),
         "operation-batches": render(agentic_view, "host", "app/qorqut/agentic/assets/operation-batches.md"),
@@ -232,7 +230,8 @@ def compose_context(profile: AgentProfile, role: ArtifactPackage, sources: Mappi
     orientation.extend(extension_guidance)
     orientation.extend(guidance_by_name[path]
                        for path in instruction_policy.orientation_tail(available_operations))
-    if {'inbox_list', 'inbox_acknowledge'} <= available_operations:
+    # A session has no inbox loop; only the other roles carry the inbox guidance.
+    if role.id != 'session' and {'inbox_list', 'inbox_acknowledge'} <= available_operations:
         inbox_instructions = render(agentic_view, "host", "app/qorqut/agentic/assets/inbox.md")
         add("Agent inbox", ContextSource("core:agent-inbox", inbox_instructions, 1,
             content_hash(inbox_instructions.encode()), "qorqut-core:agent-inbox", "core"),

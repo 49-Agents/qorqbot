@@ -127,7 +127,7 @@ class RuntimeSwitch:
     def _backend(self):
         if self._backend_seam is not None:
             return self._backend_seam
-        return getattr(getattr(self.runtime, "terminal_control", None), "backend", None)
+        return getattr(self.runtime, "terminal_backend", None)
 
     def _native(self):
         return getattr(self.runtime, "native_chat", None)

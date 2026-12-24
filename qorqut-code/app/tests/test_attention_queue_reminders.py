@@ -12,8 +12,9 @@ import no_real_clients  # noqa: F401 - before every product import
 from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, new_id, plain
 
 from qorqut.attention_queue import queue
+from qorqut.schedules.engine import ScheduleEngine
 
-from private_thread_runtime import build_runtime, create
+from private_thread_runtime import build_runtime, create, with_schedules
 
 SHOWN = ('reminder_id', 'occurrence_id', 'revision', 'text', 'updated_at')
 
@@ -22,7 +23,7 @@ class DueReminderTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = runtime = build_runtime(Path(directory.name))
+        self.runtime = runtime = with_schedules(build_runtime(Path(directory.name)))
         self.addCleanup(runtime.database.close)
         self.resolved = []
 
@@ -43,17 +44,28 @@ class DueReminderTests(unittest.TestCase):
             uow.connection.execute("UPDATE reminders SET linked_item_json=json_set(linked_item_json,'$.id',?) WHERE id=?",
                                    (self.hidden, self.ids['hidden']))
         self.ids['later'] = self.remind('later', minutes=60)
-        runtime.reminders.clock = lambda: self.soon + timedelta(minutes=5)
-        with runtime.database.transaction() as uow:
-            self.assertEqual(runtime.reminders.reconcile(uow)['fired'], 4)
+        self.fire(self.soon + timedelta(minutes=5))
+        self.assertEqual(len(self.due_ids()), 4)
         self.resolved.clear()
+
+    def fire(self, now):
+        """Let the engine claim every slot that is due at ``now`` (its first pass stores the slots, the next one fires them)."""
+        self.runtime.reminders.clock = lambda: now
+        engine = ScheduleEngine(self.runtime, clock=lambda: now, interval=2.0)
+        for _ in range(3):
+            engine.tick()
+
+    def due_ids(self):
+        with self.runtime.database.read() as uow:
+            return [r[0] for r in uow.connection.execute("SELECT id FROM reminders WHERE current_occurrence_id IS NOT NULL")]
 
     def remind(self, text, link=None, minutes=5, at=None):
         at = (at or datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-        created = self.runtime.application.invoke(self.runtime.owner, 'reminders_create',
-            {'text': text, 'at': at, **({'linked_item': link} if link else {})}, InvocationOptions(idempotency_key=new_id()))
+        created = self.runtime.application.invoke(self.runtime.owner, 'schedules_message_set',
+            {'shape': 'reminder', 'target': 'owner', 'text': text, 'when': {'kind': 'once', 'at': at},
+             **({'linked_item': link} if link else {})}, InvocationOptions(idempotency_key=new_id()))
         self.assertEqual(created.status, 'ok', plain(created.error))
-        return plain(created.data)['reminder']['reminder_id']
+        return plain(created.data)['schedule']['id']
 
     def old(self, ctx):
         """The due reminders as the queue listed them: every page of the reminder list."""
@@ -86,10 +98,7 @@ class DueReminderTests(unittest.TestCase):
         runtime = self.runtime
         for number in range(110):
             self.remind(f'extra {number}', at=self.soon + timedelta(minutes=15))
-        runtime.reminders.clock = lambda: self.soon + timedelta(minutes=30)
-        with runtime.database.transaction() as uow:
-            for _ in range(8):
-                runtime.reminders.reconcile(uow)
+        self.fire(self.soon + timedelta(minutes=30))
         old, new = self.old(runtime.owner), self.new(runtime.owner)
         self.assertGreater(len(old), 100)
         self.assertEqual(new, old)

@@ -87,13 +87,13 @@ class SignoffInboxNotesTests(unittest.TestCase):
 
     def test_another_agent_comment_without_a_decision_reaches_the_proposer(self):
         signoff = self.posted(self.worker)
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         result = self.app.invoke(peer, 'signoffs_comment',
             {'scope': 'global', 'signoff_id': signoff['id'], 'text': 'Please check the figures.'},
             {'idempotency_key': new_id()})
         self.assertEqual(result.status, 'ok', result.error)
         item = self.item(signoff['id'], 'note_added')
-        self.assertEqual(item['entries'], [{'kind': 'note', 'text': 'Please check the figures.', 'by': 'global-worker'}])
+        self.assertEqual(item['entries'], [{'kind': 'note', 'text': 'Please check the figures.', 'by': 'session'}])
         self.assertEqual(json.loads(self.stored(item['id'])['visibility_json'])['note_ids'], [plain(result.data)['note']['id']])
 
     def test_long_note_is_bounded_and_marked(self):
@@ -161,13 +161,13 @@ class SignoffInboxNotesTests(unittest.TestCase):
         self.assertEqual(other_answer.status, 'ok', other_answer.error)
         other_id = plain(other_answer.data)['signoff']['decision']['message_id']
         signoff = self.posted(self.worker)
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         with self.db.transaction() as uow:
             row = self.signoffs._row(peer, signoff['id'], uow)
             own = self.signoffs.notes.append(self.worker, row, 'My own note.', uow)
             notes = [self.signoffs.notes.append(peer, row, 'Note ' + str(index), uow) for index in range(14)]
         item = self.item(signoff['id'], 'note_added')
-        expected = [{'kind': 'note', 'text': note['body'], 'by': 'global-worker'} for note in notes[:12]]
+        expected = [{'kind': 'note', 'text': note['body'], 'by': 'session'} for note in notes[:12]]
         self.assertEqual(item['entries'], expected)
         self.assertEqual(item['entries_more'], 2)
         mixed_id = self.insert_event(signoff, [own['id'], other_id, *(note['id'] for note in notes)])
@@ -183,7 +183,7 @@ class SignoffInboxNotesTests(unittest.TestCase):
 
     def test_presentation_capture_keeps_its_own_event_without_note_ids(self):
         signoff = self.posted(self.worker)
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         card_id = new_id()
         stamp = '2026-11-01T00:00:00Z'
         binding = {'type': 'signoff', 'id': signoff['id'], 'project_id': None}

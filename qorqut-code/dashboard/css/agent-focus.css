@@ -213,7 +213,7 @@
 .attention-queue.agfocus-queues{height:auto;min-height:0}
 .agfocus-queues .agfocus-surfaces{flex:none;width:100%;box-sizing:border-box}
 
-/* Browser, Desktop or a Viewbox item replaces the board below the launcher row and fills its height. */
+/* Browser, Desktop or Calendar replaces the board below the launcher row and fills its height. */
 .agfocus-surface[hidden]{display:none}
 .agpad .tbody > .agfocus > .agfocus-surface{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
 .agfocus-surface-bar{flex:none;display:flex;align-items:center;gap:12px;min-height:36px;padding:2px 0 8px}

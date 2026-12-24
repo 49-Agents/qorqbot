@@ -119,13 +119,13 @@ def prepare_layout(paths, record, record_sha256, prepared):
         except (DomainError, ValueError, KeyError, TypeError) as exc:
             conflicts.append({'code': 'invalid_target_inventory_or_receipt', 'reason': str(exc)})
         required_packages = {'agentic-management', 'overseer', 'imported-roles', 'imported-host-builtins',
-                             'imported-email-management', 'imported-terminal-control'}
+                             'imported-email-management'}
         installed_packages = {path.split('/')[1] for path in legacy if len(path.split('/')) >= 3}
         for package in sorted(required_packages - installed_packages):
             conflicts.append({'code': 'missing_required_package', 'path': 'packages/' + package})
         native_roles = {binding.get('native_id') for binding in inventory.get('bindings', [])
                         if binding.get('kind') == 'role' and binding.get('enabled')}
-        for role in sorted({'global-worker', 'learning-applier', 'ordubashy'} - native_roles):
+        for role in sorted({'learning-applier', 'ordubashy'} - native_roles):
             conflicts.append({'code': 'missing_required_native_role', 'native_id': role})
         for binding in inventory.get('bindings', []):
             if binding.get('kind') == 'role' and binding.get('enabled'):

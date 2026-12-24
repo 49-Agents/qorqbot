@@ -29,13 +29,11 @@ def profile(role, version, plugins=()):
 
 
 class ProfileChangesTest(unittest.TestCase):
-    def test_an_installation_made_by_a_released_version_gets_the_control_plugin_and_the_new_role(self):
+    def test_an_installation_made_by_a_released_version_gets_the_new_role_and_no_plugin_is_added(self):
         changes, notes = adoption.profile_changes(profile("ordubashy", "1.78.0", [grant("email-management", "3.2.0")]), REFS)
         self.assertEqual(changes["role"], REFS[("role", "ordubashy")])
-        self.assertEqual([item["id"] for item in changes["plugins"]], ["email-management", "agent-terminal-control"])
-        self.assertEqual(changes["plugins"][1], {**REFS[("plugin", "agent-terminal-control")], "config": {}})
-        self.assertEqual(changes["plugins"][0], grant("email-management", "3.2.0"))
-        self.assertEqual(notes, ["role ordubashy 1.78.0 -> 1.79.0", "plugin agent-terminal-control added at 1.2.0"])
+        self.assertNotIn("plugins", changes)
+        self.assertEqual(notes, ["role ordubashy 1.78.0 -> 1.79.0"])
 
     def test_an_existing_pin_moves_up_and_keeps_its_config(self):
         held = grant("agent-terminal-control", "1.1.0", {"kept": True})

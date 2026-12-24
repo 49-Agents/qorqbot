@@ -247,12 +247,11 @@ class OwnerInputs:
 
     def caller(self, ctx, uow, *, any_agent=False):
         """The installation owner or the configured coordinator in person, at Global; with ``any_agent``, any agent in person.
-        A delegated identity acts for its parent on one assignment and never reads the owner's words across the installation."""
+"""
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         owner, coordinator = installation_owner(uow), configured_ordubashy(uow)
-        personal = ctx.delegation_assignment_id is None
         agent = ctx.principal_kind == "agent" and (any_agent or coordinator and ctx.principal_id == coordinator)
-        if not personal or not owner or not ((ctx.principal_kind == "human" and ctx.principal_id == owner) or agent):
+        if not owner or not ((ctx.principal_kind == "human" and ctx.principal_id == owner) or agent):
             raise DomainError("forbidden", "The conversation with the owner is read by the owner or Ordubashy")
         return _Reading(self, ctx, uow, owner, coordinator)
 

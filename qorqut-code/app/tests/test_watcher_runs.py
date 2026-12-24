@@ -1,5 +1,4 @@
 """The Watcher's runs every 4 hours: when a run is due, the window it reads, and the one report it sends Ordubashy."""
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace as NS
@@ -475,11 +474,6 @@ class WatcherCase(ExperienceCase):
             with self.assertRaises(DomainError) as refusal:
                 self.report([self.item()], ctx=ctx)
             self.assertEqual(refusal.exception.code, 'forbidden')
-        delegated = replace(self.watcher, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                            delegation_generation=1)
-        with self.assertRaises(DomainError) as refusal:
-            self.report([self.item()], ctx=delegated)
-        self.assertEqual(refusal.exception.code, 'forbidden')
         self.assertEqual(self.row(run_id)['state'], 'running')
 
     def test_a_report_with_no_run_id_completes_the_callers_own_running_run(self):

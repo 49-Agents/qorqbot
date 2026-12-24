@@ -33,7 +33,7 @@ endpoint, flag, port, service name or shell argument either: the host derives al
 | `restart` | Restarts the Shared browser, for every agent. Refused with `browser_in_use` while a browser command is running. |
 | `stop` | Stops the Shared browser, for every agent. Same refusal while a command runs. Automatic setup leaves a browser stopped this way off until `ensure`. |
 
-`agents` in every answer lists Ordubashy and each active permanent worker with `connected`. An agent that cannot be
+`agents` in every answer lists Ordubashy and each active session with `connected`. An agent that cannot be
 connected has a `problem` instead (its folder is not there until the agent has been started once; nothing is written
 through a symbolic link). One agent's problem never fails the action for the others. `ensure`, `repair` and `restart`
 connect an agent by replacing whatever `browser.json` its workspace had, so an agent that was given a browser by hand
@@ -344,13 +344,13 @@ record may name a different port; the profile directory is always the same one.
 
 ## Ordubashy using a worker's tabs
 
-`agent_browser_manage` only maintains the browser. To work in a worker's tabs, for example to check there that the owner has signed in to
-a website (see [Website sign-in](#website-sign-in)), the configured Ordubashy selects it with `browser_turn`: `list` names each active permanent worker's
-tabs under the worker's agent ID, and `acquire` with `protocol: "handles"` and that `browser_id` returns a handle bound to
-it. Every call with that handle proves afresh that the caller is the configured Ordubashy and that the worker is still an
-active permanent worker. Commands hold the browser's use lock like the worker's own, so a restart or stop is refused while one
-runs, and artifacts stay in Ordubashy's own folder. No other agent can select another agent's tabs. This is the one place an agent ID still selects anything. The worker's own access
-is not paused, so the worker waits while Ordubashy works there.
+`agent_browser_manage` only maintains the browser. To work in a session's tabs, for example to check there that the owner has signed in to
+a website (see [Website sign-in](#website-sign-in)), the configured Ordubashy selects it with `browser_turn`: `list` names each active session's
+tabs under the session's agent ID, and `acquire` with `protocol: "handles"` and that `browser_id` returns a handle bound to
+it. Every call with that handle proves afresh that the caller is the configured Ordubashy and that the session is still
+active. Commands hold the browser's use lock like the session's own, so a restart or stop is refused while one
+runs, and artifacts stay in Ordubashy's own folder. No other agent can select another agent's tabs. This is the one place an agent ID still selects anything. The session's own access
+is not paused, so the session waits while Ordubashy works there.
 
 ## Browsers installed by hand
 

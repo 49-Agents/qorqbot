@@ -150,11 +150,9 @@ class ResearchSpecRequestTests(unittest.TestCase):
         self.assertEqual((replay["id"], replay["input"]["explanation"]), (original["id"], old))
         self.assertEqual(self.submit({**args, "summary": "Changed text"}).error["code"], "request_conflict")
 
-    def test_worker_owner_and_delegated_coordinator_are_not_issuers(self):
-        delegated = replace(self.coordinator, delegation_assignment_id=new_id(), delegation_binding_id=new_id(),
-                            delegation_generation=1)
-        for ctx in (self.agent('global-worker'), self.ctx, delegated):
-            with self.subTest(kind=ctx.principal_kind, delegated=bool(ctx.delegation_assignment_id)):
+    def test_worker_and_owner_are_not_issuers(self):
+        for ctx in (self.agent('session'), self.ctx):
+            with self.subTest(kind=ctx.principal_kind):
                 self.assertEqual(self.submit(ctx=ctx).status, 'error')
                 self.assertEqual(self.count('signoffs'), 0)
         # Role alone is insufficient when the installation has no active coordinator binding.

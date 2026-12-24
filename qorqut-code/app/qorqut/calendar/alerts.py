@@ -3,7 +3,8 @@
 A background read (one daemon thread, at most every ``FETCH_SECONDS``) asks every configured calendar connection for the
 events around now and keeps the answer in memory. It never writes. The inbox reconcile pass calls ``apply`` inside its
 write unit, and that turns the latest read into reminders: a one-off, time-critical reminder to the installation owner at
-each lead time still ahead. Its id comes from the event, its start and the lead, so a pass that runs twice, or a later
+each lead time still ahead (a one-off ``message`` schedule plus its reminder payload, made through the reminder service: no
+card). Its id comes from the event, its start and the lead, so a pass that runs twice, or a later
 read of the same event, makes one reminder. The reminders are delivered like any other owner reminder: the owner's
 transport (Telegram), the Focus bell and the dashboard's alert sound.
 
@@ -23,7 +24,6 @@ from qorqut_system import private_files
 
 from qorqut.management.identity import is_active_installation_owner
 from qorqut.reminders import timing
-from qorqut.reminders.service import CANCEL, CREATE, UPDATE
 
 LOG = logging.getLogger(__name__)
 
@@ -180,23 +180,27 @@ class CalendarAlerts:
             return
         service = self.runtime.reminders
         ctx = service.app.policy.context_for(owner, project_id=None, review_project_id=None, uow=uow)
-        service.authorize_operation(ctx, CREATE, uow)
-        access, now = service.caller(ctx, uow), service.clock()
+        now = service.clock()
         wanted = alerts(read) if fresh else {}
         before = dict(tracked)
         for identity, alert in wanted.items():
             row = service.load(uow, identity)
             if row is None and alert["at"] > now:
-                made = service.new_row(access, {"text": alert["text"], "at": timing.stamp(alert["at"]), "time_critical": True}, now, uow)
-                made["id"] = identity
-                service.insert(uow, made)
+                try:
+                    service.create(uow, ctx, {"id": identity, "text": alert["text"], "time_critical": True},
+                                   {"kind": "once", "at": timing.stamp(alert["at"])}, now=now)
+                except DomainError as error:
+                    # One alert that cannot be made must never roll back the whole pass (it writes nothing before it raises).
+                    if error.code != "validation_error":
+                        raise
+                    LOG.debug("Calendar alert %s not made", identity, exc_info=True)
+                    continue
                 tracked[identity] = timing.stamp(alert["start"])
-            elif row is not None and row["state"] in ("scheduled", "due"):
+            elif row is not None and row["sched_status"] != "ended":
                 # Kept again if the saved ids were lost, so it is still cancelled once its event starts.
                 tracked.setdefault(identity, timing.stamp(alert["start"]))
-                if row["state"] == "scheduled" and row["text"] != alert["text"]:
-                    service.mutate(UPDATE, access, {"reminder_id": identity, "revision": row["revision"], "text": alert["text"]},
-                                   uow, apply=True)
+                if row["state"] != "due" and row["text"] != alert["text"]:
+                    service.edit(uow, ctx, identity, {"text": alert["text"]}, None, row["revision"])
         # A complete fresh read that no longer has the event at that start: cancelled, declined, moved or deleted.
         window = read["at"] - BEHIND if fresh else None
         for identity, started in list(tracked.items()):
@@ -205,8 +209,8 @@ class CalendarAlerts:
             if not gone and start > now:
                 continue
             row = service.load(uow, identity)
-            if row is not None and row["state"] in ("scheduled", "due"):
-                service.mutate(CANCEL, access, {"reminder_id": identity, "revision": row["revision"]}, uow, apply=True)
+            if row is not None and row["sched_status"] != "ended":
+                service.cancel(uow, ctx, identity)
             del tracked[identity]
         if tracked != before:
             self.remember(tracked)

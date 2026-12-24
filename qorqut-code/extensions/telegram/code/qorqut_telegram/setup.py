@@ -533,7 +533,7 @@ class SetUpTool:
         from qorqut.management.identity import configured_ordubashy
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         coordinator = configured_ordubashy(uow)
-        if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None
+        if (ctx.principal_kind != "agent"
                 or not coordinator or ctx.principal_id != coordinator):
             raise DomainError("forbidden", NOT_ORDUBASHY)
         return ctx.principal_id

@@ -1,6 +1,6 @@
 """The workflow engine as workflow runs use it.
 
-The host owns the engine run of a workflow run, as it does for a Task's plan (``agents/task_plans.py``): it starts the engine
+The host owns the engine run of a workflow run: it starts the engine
 run under one fixed host actor and the agent acts only through host operations. The engine takes the instruction store's lock
 for every change, and that lock must never be waited for inside the database's write transaction, so every method here is
 called outside any unit of work. A method that needs a table reads it in a unit of its own and lets it go before the engine

@@ -1,6 +1,6 @@
 """The one input arbiter: every input to an agent's session passes through ``InputArbiter.submit``.
 
-Chat, Telegram owner input, broadcasts, direct messages and the inbox nudge dispatcher build an ``InputRequest`` and receive an
+Chat, Telegram owner input, direct messages and the inbox nudge dispatcher build an ``InputRequest`` and receive an
 ``InputResult``. The arbiter alone decides whether the exact registered session is verifiably there, makes the durable claim,
 calls the managed adapter and records what it reported. It never starts or resumes a session itself: an asleep agent is opened by
 the opener (``opener.py``) in the branch below.
@@ -20,9 +20,9 @@ Delivery rules, in order of precedence:
   command of Claude, or a Codex built-in other than ``/model <name>`` and ``/exit``) is refused (``managed_command``) before
   anything is stored or sent. Qorqbot's ``/compact`` and ``/clear`` session commands are refused before admission and guarded again
   by the managed adapter.
-* An asleep agent that is on (``opener.py``) is opened by the producers that attempt once (Telegram owner input, broadcast,
+* An asleep agent that is on (``opener.py``) is opened by the producers that attempt once (Telegram owner input,
   direct message) instead of being reported closed: Telegram's attempt starts the open in the background and is told
-  ``session_starting``, and asks again on its own schedule; a broadcast or direct message waits for the open and is then delivered
+  ``session_starting``, and asks again on its own schedule; a direct message waits for the open and is then delivered
   in the same call. The wake carries none of the input: the input is delivered afterwards by its own claim, exactly once. An agent
   that is off is reported ``session_closed``, except that Telegram owner input turns it on first.
 * In Terminals mode (``managed_runtime.mode``, asked on every input) none of the wake rules applies: nothing is woken, nothing is
@@ -42,14 +42,13 @@ from typing import Callable, Mapping
 from qorqut_operations.contracts import DomainError
 
 from qorqut.bootstrap import compaction_opening
-from qorqut.inbox.owner_forwarding import forward_owner_message
 
 from qorqut.managed_runtime import mode
 
 from . import store
 from .commands import unrunnable
 from .contracts import (INPUT_TYPES, MAX_TEXT_CHARS, ORIGIN_SYSTEM, RESULT_DEFERRED, RESULT_REJECTED, STATE_FAILED,
-                        STATE_SUBMITTED, STATE_SUBMITTING, STATE_UNCERTAIN, STATE_UNDELIVERED, STATE_WAITING, TYPE_BROADCAST,
+                        STATE_SUBMITTED, STATE_SUBMITTING, STATE_UNCERTAIN, STATE_UNDELIVERED, STATE_WAITING,
                         TYPE_CHAT, TYPE_DIRECT, TYPE_NUDGE, TYPE_RECOVERY, TYPE_TELEGRAM, InputRequest, InputResult, NativeChatError,
                         MESSAGE_MARKER_PREFIX)
 from .probe import (ProbeResult, REASON_CAPTURE_DISABLED, REASON_LIVE, REASON_NO_MARKER, REASON_PROCESS_GONE, REASON_SESSION_END,
@@ -63,10 +62,9 @@ MANAGED_COMMAND = "managed_command"
 SESSION_CLOSED = "session_closed"
 TERMINAL_OFFLINE = "terminal_offline"
 SESSION_STARTING = "session_starting"
-# The attempt-once producers that wake an asleep, on agent; the owner's own input also turns an off agent on. A broadcast or a
-# direct message waits for the open (its caller has its own record of the attempt); Telegram's queue never blocks on it.
-WAKING_TYPES = frozenset({TYPE_TELEGRAM, TYPE_BROADCAST, TYPE_DIRECT})
-WAKING_WAITS = frozenset({TYPE_BROADCAST, TYPE_DIRECT})
+# The attempt-once producers that wake an asleep, on agent; the owner's own input also turns an off agent on. A direct message waits for the open (its caller has its own record of the attempt); Telegram's queue never blocks on it.
+WAKING_TYPES = frozenset({TYPE_TELEGRAM, TYPE_DIRECT})
+WAKING_WAITS = frozenset({TYPE_DIRECT})
 TURNS_ON = frozenset({TYPE_TELEGRAM})
 # The probe's reasons for "no session": only these are an agent asleep (a capture or runtime refusal is not).
 NO_SESSION = frozenset({REASON_NO_MARKER, REASON_PROCESS_GONE, REASON_SESSION_END})
@@ -98,6 +96,11 @@ class AgentLocks:
     def __call__(self, agent_id: str) -> threading.RLock:
         with self._guard:
             return self._locks.setdefault(agent_id, threading.RLock())
+
+    def forget(self, agent_id: str) -> None:
+        """Drop the lock of an agent that will not run again (a session that ended). A thread still holding it keeps it."""
+        with self._guard:
+            self._locks.pop(agent_id, None)
 
 
 class StaleSession(Exception):
@@ -239,10 +242,6 @@ class InputArbiter:
                             from qorqut.agents.attention_delivery import record_attention_activity
                             record_attention_activity(uow, request.agent_id, 'owner_message', row['created_at'],
                                 'native-input:' + row['id'], attention=self.runtime.application.ordubashy_attention)
-                        # The message is accepted here, whether or not its delivery is later delayed; a worker's owner message
-                        # is noted to Ordubashy in this same transaction and never from the scrubbed input.
-                        forward_owner_message(uow, kind="chat", source_id=row["id"], sender_id=request.principal_id,
-                                              worker_id=request.agent_id, body=request.text, accepted_at=row["created_at"])
                 self.wake()
                 return self._result(row)
             if self._opening_pending(profile, session):

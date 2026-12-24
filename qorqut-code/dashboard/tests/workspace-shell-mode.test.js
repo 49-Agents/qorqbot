@@ -28,7 +28,7 @@ async function fixture({mode='absent',remembered=SHELL,link=null}={}) {
     window.saved=new Map([['ag:scope:global',remembered],['agent-nav:global','0']]);window.toasts=[];window.toast=text=>toasts.push(text);
     window.ls=(key,value)=>value===undefined?saved.get(key):saved.set(key,value);
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
-      {agent_id:'atlas',display_name:'Atlas',role:{id:'global-worker'},scope:{kind:'ecosystem'}}];
+      {agent_id:'applier',display_name:'Learning Applier',role:{id:'learning-applier'},scope:{kind:'ecosystem'}}];
     window.agentRole=agent=>agent?.role?.id || agent?.role_id || agent?.kind;
     window.primaryAgent=agent=>agent?.role?.id==='ordubashy';
     window.agentGlyph=(agent,size)=>'<svg width="'+size+'" height="'+size+'" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="currentColor"/></svg>';
@@ -92,8 +92,8 @@ browserTest('Terminals mode: a linked shell id selects it, and choosing an agent
   const {browser,page,errors}=await fixture({mode:'terminal',remembered:'ord',link:SHELL});
   try {
     assert.deepEqual(await page.evaluate(()=>mounts),['shell:/root/workspace-terminal']);
-    await page.evaluate(()=>document.querySelector('[data-global-agent="atlas"]').click());
-    assert.deepEqual(await page.evaluate(()=>mounts),['shell:/root/workspace-terminal','atlas']);
+    await page.evaluate(()=>document.querySelector('[data-global-agent="applier"]').click());
+    assert.deepEqual(await page.evaluate(()=>mounts),['shell:/root/workspace-terminal','applier']);
     assert.equal(await page.evaluate(()=>torn),1);
     await page.evaluate(id=>document.querySelector('[data-global-agent="'+id+'"]').click(),SHELL);
     assert.equal(await page.locator('.global-agent-session').innerText(),'Workspace shell');
@@ -116,11 +116,11 @@ browserTest('the mode answer arrives after the first paint: the entry appears an
 browserTest('a late Terminals answer shows the entry but does not override a choice made meanwhile',async()=>{
   const {browser,page,errors}=await fixture({mode:'managed'});
   try {
-    await page.evaluate(()=>document.querySelector('[data-global-agent="atlas"]').click());
+    await page.evaluate(()=>document.querySelector('[data-global-agent="applier"]').click());
     await page.evaluate(()=>setMode('terminal'));
     assert.equal(await page.locator(entry).count(),1);
-    // Atlas stays the choice; its Chat is mounted again so it gets its Terminal view.
-    assert.deepEqual(await page.evaluate(()=>mounts),['ord','atlas','atlas']);
+    // The Learning Applier stays the choice; its Chat is mounted again so it gets its Terminal view.
+    assert.deepEqual(await page.evaluate(()=>mounts),['ord','applier','applier']);
     assert.deepEqual(errors,[]);
   } finally { await browser.close(); }
 });

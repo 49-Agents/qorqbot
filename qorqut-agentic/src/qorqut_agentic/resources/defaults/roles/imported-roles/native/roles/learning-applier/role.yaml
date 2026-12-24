@@ -1,6 +1,6 @@
 schema_version: 1
 id: learning-applier
-version: 1.38.0
+version: 1.41.0
 scope_kinds:
 - ecosystem
 brief: roles/imported-roles/native/roles/learning-applier/BRIEF.md
@@ -86,22 +86,10 @@ default_tool_policy:
   notes_delete: deny
   notes_move_to_project: deny
   notes_move_to_project_preview: deny
-  reminders_create: deny
-  reminders_list: deny
-  reminders_update: deny
-  reminders_snooze: deny
-  reminders_cancel: deny
-  reminders_get: deny
-  reminders_dismiss: deny
-  broadcast_recipients: deny
-  broadcasts_cancel: deny
-  broadcasts_create: deny
-  broadcasts_get: deny
-  broadcasts_list: deny
-  broadcasts_pause: deny
-  broadcasts_resume: deny
-  broadcasts_send_now: deny
-  broadcasts_update: deny
+  schedules_message_snooze: deny
+  schedules_message_dismiss: deny
+  schedules_pause: deny
+  schedules_remove: deny
   workflow_run_finish: deny
   workflow_run_get: deny
   workflow_run_supply: deny
@@ -112,3 +100,5 @@ default_tool_policy:
   tables_move_to_project: deny
   tables_move_to_project_preview: deny
   crm_activity_list: deny
+  schedules_message_set: deny
+  schedules_run_now: deny

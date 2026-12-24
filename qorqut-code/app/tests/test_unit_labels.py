@@ -28,10 +28,7 @@ UNIT_CALLS = {"transaction", "write_if_needed"}
 # (file under the code directory, function, the unit names its calls must pass)
 LABELLED = (
     ("app/qorqut/agents/activity.py", "sample", {"agents_activity.sample"}),
-    ("app/qorqut/agents/terminal_control.py", "_tick", {"terminal_control.tick_claim", "terminal_control.tick_settle"}),
-    ("qorqut-operations/qorqut_operations/inbox/dispatch.py", "_tick", {"inbox_dispatch.tick"}),
-    ("qorqut-operations/qorqut_operations/inbox/dispatch.py", "_deliver",
-     {"inbox_dispatch.deliver_record", "inbox_dispatch.deliver_settle"}),
+    ("qorqut-operations/qorqut_operations/inbox/dispatch.py", "_deliver", {"inbox_dispatch.deliver_record"}),
     ("app/qorqut/mail_engine/arrivals.py", "_write", {"mail_arrivals.write"}),
     ("qorqut-context/qorqut_context/integration/usage/collector.py", "_page", {"usage_collector.page"}),
     ("qorqut-context/qorqut_context/integration/usage/collector.py", "_unavailable", {"usage_collector.unavailable"}),
@@ -105,7 +102,6 @@ BACKGROUND = {
     "app/qorqut/native_chat/fresh_runs.py": {"_step", "_began", "_start", "_close", "_end"},
     "app/qorqut/agents/attention_delivery.py": {"send_due"},
     "app/qorqut/agents/activity.py": {"sample"},
-    "app/qorqut/agents/terminal_control.py": {"_execute", "_has_queued"},
     "app/qorqut/extension_hooks.py": {"send_due"},
     "app/qorqut/overseer/retention_drain.py": {"step", "_event", "_native", "ref", "_task"},
     "app/qorqut/background/learnings.py": {"snapshots", "run"},

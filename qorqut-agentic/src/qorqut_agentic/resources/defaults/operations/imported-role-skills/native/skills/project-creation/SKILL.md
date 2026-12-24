@@ -75,7 +75,7 @@ it calls no provider. Do not describe it as more than that.
 ## After creation
 
 The project is usable as it is. Create ordinary Tasks (`tasks_create` with its
-`project_id`), upload assets, create documents and tables, and create routines
+`project_id`), upload assets, create documents and tables, and create script schedules (`schedules_script_set`)
 explicitly under their normal Signoff rules, all owned by that project. Project
 documents and tags are ordinary and written when the owner wants them. A mailbox, domain
 or other provider account starts only from an explicit request under its own procedure

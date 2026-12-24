@@ -3,7 +3,8 @@
 from datetime import timedelta
 import json
 
-from qorqut_operations.contracts import canonical_hash
+from qorqut_operations.application.plans import page, page_position
+from qorqut_operations.contracts import DomainError, canonical_hash
 from qorqut_operations.storage.repositories import decode_row
 
 
@@ -71,3 +72,35 @@ def activity(uow, ctx, args, now):
         record.pop("_scan_rowid")
         records.append(record)
     return {"items": records}
+
+
+def history(uow, ctx, args, now):
+    """The routine run history (``view`` recent/hourly: grouped activity; ``costs``: USD totals; otherwise a page of runs).
+    A scope is a project (``ctx.project_id``) or Global (``scope: global``)."""
+    project = None if args.get("scope") == "global" else ctx.project_id
+    if args.get("view"):
+        return activity(uow, ctx, args, now)
+    clause, parameters = history_scope(ctx, args)
+    if args.get("costs"):
+        values = [decode_row(row) for row in uow.connection.execute(
+            "SELECT namespace,routine_id,project_id,cost_json FROM routine_runs WHERE " + clause, parameters)]
+        by_routine, by_project = {}, {}
+        for value in values:
+            key = value["namespace"] + "/" + value["routine_id"]
+            amount = value["cost_json"].get("usd", 0)
+            by_routine[key] = round(by_routine.get(key, 0) + amount, 8)
+            target = value["project_id"] or "global"
+            by_project[target] = round(by_project.get(target, 0) + amount, 8)
+        return {"usd": round(sum(x["cost_json"].get("usd", 0) for x in values), 8), "runs": len(values),
+            "routines": by_routine, "projects": by_project}
+    _, after = page_position(args, project, "routines_runs")
+    if after is not None:
+        if len(after) != 2 or any(not isinstance(value, str) for value in after):
+            raise DomainError("validation_error", "Invalid routine history cursor")
+        clause += " AND (created_at,id)<(?,?)"
+        parameters.extend(after)
+    values = [decode_row(row) for row in uow.connection.execute(
+        "SELECT * FROM routine_runs WHERE " + clause + " ORDER BY created_at DESC,id DESC LIMIT ?",
+        [*parameters, args.get("limit", 50) + 1])]
+    items, cursor = page(values, args, project, "routines_runs")
+    return {"items": items, "next_cursor": cursor}

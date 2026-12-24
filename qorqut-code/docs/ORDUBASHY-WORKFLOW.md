@@ -12,7 +12,7 @@ The same list shows work for the owner and agents, with Everyone, You and Agents
 
 ### Shared Todo and focus reminders
 
-Ordubashy and enrolled permanent workers use the same reminder clock. An unfocused
+Ordubashy uses the reminder clock. An unfocused
 agent with actionable board tasks is nudged after three minutes without activity;
 a board containing only blocked, waiting or needs-input tasks is reassessed every
 30 minutes. Empty and Done/Cancelled-only boards schedule no ordinary board nudge.
@@ -61,14 +61,6 @@ When Ordubashy's conversation fills up he files a handoff with `compaction_hando
 - **No index, and what a search costs.** Nothing is copied into a table: each search reads the newest messages of the period (at most 6,000; `searched_from` says where it stopped) from the tables and the archive. One message is read as exactly its own bytes (`iter_records(..., end=)`), not with the megabyte that follows it. A search reads newest first and stops once it has `limit` hits, so most return in under a second. On an installation where Ordubashy writes about 200 replies a day, a search that had to read every message of 4 days took about three seconds and one of 10 days about five, in a fresh process; most of that is the first verification of each conversation file in the process.
 - **A possibly private input.** An owner turn marked `redacted` has no text and is not searched, and a reply that came after it in that conversation is not returned.
 
-### Unreachable workers
-
-Inbox notices are delivered into an agent's session, and a notice for a sleeping worker opens its session first (in Terminals mode nothing opens a terminal by itself, so a worker with waiting work and no running terminal is reported from the moment it waits, with `agent_terminal_start` as the repair). When a permanent worker has pending inbox items and, for at least 20 minutes, either the worker is off (the owner ended its session or Ordubashy killed it) or opening its session has kept failing for a reason that repeats (its client is missing, its earlier conversation cannot be resumed, its session cannot start), the backend pass sends the configured Ordubashy one `unreachable` inbox event for that worker, and again after six hours while it lasts (`qorqut/agents/unreachable.py`). A worker in a running turn is not reported. The event names the worker, since when, why and how many inbox items wait, and his core rules tell him to repair it himself with `agent_terminal_status` and then the `agent_terminal_start` or `agent_terminal_restart` the event names, then to reassign the worker's open Tasks and tell the owner if that does not hold. The pass reads the nudge attempts; it touches no session and adds no table. Learning Applier is not a worker and is not reported here.
-
-### Worker messages
-
-A permanent worker's message to Ordubashy is at most 1,200 characters; a longer one is refused whole with where the detail belongs (the Task's result, a thread note or a linked file). Finished work is reported by closing the Task with its result, and progress on a longer goal is the Task's `status_line`; neither needs a message. Ordubashy writes no note to accept a closed Task.
-
 ## Recording on behalf of the owner
 
 Task, Action and Table discussions, Signoff notes, private item conversations and agent messages accept attributed relays. `explicit_owner_statement` records a reported statement; `owner_intent` marks Ordubashy's interpretation; `agent_report` reports another registered agent. The actual writer remains recorded, and agent-message replies continue routing to the actual sender. Relayed owner text is right-aligned with agent colouring and a recorder label.
@@ -81,7 +73,7 @@ Formal Signoff approvals and activation of standing instruction changes keep the
 
 ## Adoption and compatibility
 
-Fresh Ordubashy profiles include `manage_ecosystem_agents`, which is required in addition to the role's tool grants to create and manage permanent workers. Existing installations must explicitly adopt the updated Agentic packages, role revision and profile capability; preserve their local instruction edits and policy overrides.
+Fresh Ordubashy profiles include `manage_ecosystem_agents`, which is required in addition to the role's tool grants to manage the ecosystem's agents. Existing installations must explicitly adopt the updated Agentic packages, role revision and profile capability; preserve their local instruction edits and policy overrides.
 
 The attribution side table is part of the composed schema; ordinary startup never alters a database. Messages without an attribution row display as authored by their original sender.
 

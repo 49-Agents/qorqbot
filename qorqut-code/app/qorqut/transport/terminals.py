@@ -235,43 +235,6 @@ class TerminalService:
         return [{"agent": row["name"], "agent_id": row["agent_id"], "done": False}
                 for row in agents if self.binding(row, broker)[1] in sessions]
 
-    def input_existing(self, project_id, agent_id, data, key=None):
-        """Trusted broadcast port: only an already-attached mirror is writable.
-
-        It intentionally has no owner check because the dispatcher has already
-        persisted an authorized broadcast.  It never calls open/ensure_session.  A host-native agent's input goes through the
-        shared native input arbiter (``key`` is the broadcast delivery's idempotency key); a remote target keeps
-        its broker transport.
-        """
-        if not isinstance(data, str) or len(data) > 65536:
-            raise DomainError("validation_error", "Terminal input requires bounded text")
-        if not mode.is_terminal(self._paths()):
-            return {"state": "unavailable", "detail": "Agents run as managed sessions on this installation"}
-        with self.runtime.database.read() as uow:
-            project = uow.repository("projects").get(project_id) if project_id else None
-            row = None if project_id is not None else uow.connection.execute(
-                "SELECT * FROM agent_profiles WHERE agent_id=? AND status='active'", (agent_id,)).fetchone()
-            if row is None or active_global(uow.connection, agent_id) is None:
-                return {"state": "unavailable", "detail": "Agent is unavailable"}
-        execution = self.execution(project)
-        if execution.target_identity is None and execution.broker is self.broker and key is not None:
-            return self._native_input(agent_id, data, key)
-        broker = execution.broker
-        if broker is None or not broker.tmux_available():
-            return {"state": "unavailable", "detail": "Terminal backend is unavailable"}
-        key, session, _ = self.binding(row, broker)
-        terminal = broker.get(key)
-        if terminal is None or getattr(terminal, "done", False) or not broker.session_alive(session):
-            return {"state": "unavailable", "detail": "No live terminal mirror is attached"}
-        try:
-            # Keep paste and submit separate through the owning pane.
-            # The broker waits for client paste handling before sending Enter.
-            broker.submit_input(session, data)
-        except Exception:
-            # The broker cannot prove whether a failed write reached the PTY.
-            return {"state": "uncertain", "detail": "Terminal write outcome is uncertain"}
-        return {"state": "delivered"}
-
     def attachment(self):
         """The runtime's shared selected-conversation attachment service, or None when native Chat is not composed."""
         native = getattr(self.runtime, "native_chat", None)
@@ -300,22 +263,6 @@ class TerminalService:
             raise DomainError("invalid_transition", view["detail"] or "The terminal cannot be reconnected")
         self.open(context, project, selector, cols=cols, rows=rows, execution=execution)
         return service.reconnect(row["agent_id"], revision)
-
-    def _native_input(self, agent_id, data, key):
-        """One broadcast delivery to a host-native session through the arbiter, reported in the dispatcher's vocabulary."""
-        from qorqut.native_chat.contracts import InputRequest, NativeChatError, STATE_FAILED, STATE_SUBMITTED, STATE_UNCERTAIN, TYPE_BROADCAST
-        try:
-            result = self.runtime.native_chat.arbiter.submit(InputRequest(agent_id, TYPE_BROADCAST, key, data))
-        except NativeChatError as error:
-            return {"state": "failed", "detail": error.message}
-        if result.state == STATE_SUBMITTED:
-            return {"state": "delivered", "evidence": result.evidence}
-        if result.state == STATE_UNCERTAIN:
-            return {"state": "uncertain", "detail": "Terminal write outcome is uncertain"}
-        if result.state == STATE_FAILED:
-            return {"state": "failed", "detail": result.reason or "Terminal input failed"}
-        # Rejected or deferred: nothing was typed.
-        return {"state": "unavailable", "detail": result.reason or "No verified native session is ready"}
 
     def _prepare(self, execution, agent_id):
         versions = execution.version_provider()

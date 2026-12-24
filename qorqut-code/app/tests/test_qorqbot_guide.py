@@ -37,11 +37,11 @@ class QorqbotGuideTest(unittest.TestCase):
                        "**End session**", "stays off until the owner", "**How agents run**", "**Managed sessions (recommended)**",
                        "**Terminals (legacy)**", "the default", "under the current settings permissions", "tmux",
                        "Claude Code roster",
-                       "conversations carry over", "`managed: true`", "nothing starts it by itself",
+                       "conversations carry over", "the dashboard shows which mode applies", "nothing starts it by itself",
                        "until the owner opens that Terminal and runs `claude` there"):
             self.assertIn(phrase, text)
         for gone in (">_", "Trusted agent folders", "trust this folder", "Chat has no Start button.\n- To start Ordubashy",
-                     "Qorqbot starts every agent itself", "starts and runs itself"):
+                     "Qorqbot starts every agent itself", "starts and runs itself", "agent_terminal_status"):
             self.assertNotIn(gone, text)
 
     def test_it_matches_the_dashboard_and_default_project_policy(self):

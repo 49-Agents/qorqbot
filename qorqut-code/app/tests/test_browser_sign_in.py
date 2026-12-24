@@ -176,5 +176,5 @@ class PolicyTest(unittest.TestCase):
         from qorqut.composition.policy import _owner_approvals
         decide = lambda role, overrides=None: _owner_approvals("website_sign_in", {}, overrides or {}, None, role_id=role, scope=None, resolve=None).mode
         self.assertEqual(decide("ordubashy"), "allow")
-        self.assertEqual(decide("global-worker"), "deny")
+        self.assertEqual(decide("session"), "deny")
         self.assertEqual(decide("ordubashy", {"website_sign_in": "deny"}), "deny")

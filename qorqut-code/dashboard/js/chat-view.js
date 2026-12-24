@@ -852,7 +852,7 @@ function mountChatView(host, options = {}) {
       media.addEventListener('error', () => { if (media.isConnected) previewContent.textContent = 'This image could not be displayed.'; });
     } else {
       media.setAttribute('aria-label', title + ' preview');
-      // Viewbox uses these same reader shells; arbitrary websites retain its sandbox.
+      // Arbitrary websites retain their sandbox.
       if (!target.viewer) media.setAttribute('sandbox', 'allow-scripts allow-forms');
       media.src = target.url.href;
     }

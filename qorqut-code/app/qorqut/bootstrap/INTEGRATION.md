@@ -13,7 +13,7 @@ and invocation enforces the same lookup before canonicalization; requests_create
 keeps its generic canonical permission. Domain payload grants are also checked.
 
 AgentOperations(resolver).register(registry, application) installs profile and
-catalog reads plus agents_create/update/deactivate, permissions_set, and
+catalog reads plus agents_update/deactivate, permissions_set, and
 plugins_enable/disable. CatalogOperations(catalog, sources=...) installs
 roles_publish/plugins_publish. Source registrations are trusted service paths
 mapped by source ID to (kind, repository_root, manifest_relative_path).

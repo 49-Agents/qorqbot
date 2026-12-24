@@ -491,7 +491,7 @@ class AgentBrowserManager:
         """Only the installation owner (``owner_control``) or the configured Ordubashy may manage the browser. Returns the
         permanent agents that use it (Ordubashy and the active global workers), lead agent first."""
         from qorqut.agents.global_scope import active_global
-        from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE
+        from qorqut.agents.roles import ORDUBASHY_ROLE, SESSION_ROLE
         from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
         from qorqut.browser.operations import AGENT_BROWSER_MANAGE
         application = self.runtime.application
@@ -511,7 +511,7 @@ class AgentBrowserManager:
             agents = []
             for row in rows:
                 data = active_global(uow.connection, row["agent_id"])
-                if data and data["role"]["id"] in {ORDUBASHY_ROLE, GLOBAL_WORKER_ROLE}:
+                if data and data["role"]["id"] in {ORDUBASHY_ROLE, SESSION_ROLE}:
                     agents.append(SimpleNamespace(
                         agent_id=row["agent_id"], name=row["display_name"], lead=data["role"]["id"] == ORDUBASHY_ROLE,
                         workspace=agent_workspace_of(self.paths, row["agent_id"])))

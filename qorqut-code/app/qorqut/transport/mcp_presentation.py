@@ -18,7 +18,7 @@ from qorqut_operations.contracts import DomainError
 
 
 TASK_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_comment",
-                         "tasks_delegate", "tasks_outcome_report"})
+                         "tasks_outcome_report"})
 SUBMISSION_WRITES = frozenset({
     "signoffs_submission_claim", "signoffs_submission_resolve", "signoffs_submission_handle",
     "signoffs_submission_block", "signoffs_submission_track"})
@@ -26,7 +26,7 @@ SIGNOFF_COMPLETION_WRITES = frozenset({
     "signoffs_reject", "signoffs_input_cancel", "signoffs_input_answer_delegated"})
 RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "brief_submit", "inbox_resolve"})
 INDEX_READS = frozenset({"signoffs_list", "signoffs_get", "inbox_list", "agents_activity_list",
-    "agents_messages_list", "agents_message_recipients", "broadcast_recipients", "tables_rows_list",
+    "agents_messages_list", "agents_message_recipients", "tables_rows_list",
     "tasks_get", "tasks_notes_list", "operations_describe"})
 # Already-lean reads gain default elision and the full-detail escape hatch only.
 ELIDE_ONLY_READS = frozenset({"tasks_overview", "assignees_list", "tables_list"})
@@ -53,7 +53,7 @@ ELIDE_PRESERVED_KEYS = frozenset({
     # These are authored or arbitrary user-data sections. Their empty, false,
     # zero and null values are meaningful and must not be treated as platform
     # defaults by recursive presentation elision.
-    "attention", "attribution", "body", "cells", "content", "custom_fields", "data_json", "delegation_attribution",
+    "attention", "attribution", "body", "cells", "content", "custom_fields", "data_json",
     "deferred_until",
     "metadata", "notes", "payload", "reason", "references", "requested_response", "source",
     "summary", "values",
@@ -70,8 +70,8 @@ TASK_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status"
     "unresolved_blockers", "blocks", "parent", "kind", "closed", "paused", "archived", "tags", "created_by", "updated_at",
     "worker_ids", "status_line", "next_step", "stalled")
 # A Task write's receipt: identity and state to carry into the next call, the values this
-# call set as they were stored, and what the write itself reported (a note, closed children,
-# a delegate's handoff). Notes, children, plans and the rest stay behind detail="full".
+# call set as they were stored, and what the write itself reported (a note, closed children).
+# Notes and children stay behind detail="full".
 TASK_RECEIPT_STATE = ("due", "snoozed_until", "snoozed", "unresolved_blockers", "input_requests",
     "input_needed", "input_request_missing", "archived")
 # A write's argument spelling beside the record key that shows the same value as stored: the
@@ -82,10 +82,9 @@ TASK_WRITE_FIELDS = (("title", "title"), ("task_type", "task_type"), ("record_ty
     ("fields", "fields"), ("archived", "archived"), ("customer_kind", "customer_kind"),
     ("customer_state", "customer_state"), ("customer_profile", "customer_profile"),
     ("email_conversation_id", "email_conversation_id"), ("parent_id", "parent"),
-    ("assignee_ids", "assignees"), ("worker_ids", "workers"), ("blocked_by", "blockers"),
-    ("plan", "plan"), ("plan_template", "plan_template"))
+    ("assignee_ids", "assignees"), ("worker_ids", "workers"), ("blocked_by", "blockers"))
 # A write that carries its own discussion entry says so by naming one of these.
-TASK_NOTE_ARGUMENTS = ("note", "text", "brief", "result", "relay", "summary")
+TASK_NOTE_ARGUMENTS = ("note", "text", "result", "relay", "summary")
 TASK_RECEIPT_CHILD_LIMIT = 10
 # Prose longer than this is the caller's own text: the receipt confirms it by size, not by repeating it.
 TASK_RECEIPT_TEXT_LIMIT = 200
@@ -127,15 +126,15 @@ ENTRY_READS = {"tasks": "tasks_get", "signoffs": "signoffs_notes_list"}
 MESSAGE_TEXT_LIMIT = 300
 # A reminder event's compact pointer: the identities the reminder operations take back, the due time, the explicit urgency and
 # the recipient-authorized link. The text is already the event summary.
-REMINDER_POINTER_FIELDS = ("reminder_id", "occurrence_id", "revision", "due_at", "time_critical", "project_id")
+REMINDER_POINTER_FIELDS = ("reminder_id", "occurrence_id", "due_at", "time_critical", "project_id")
 REMINDER_LINK_FIELDS = ("type", "id", "project_id")
 REMINDER_VALUE_LIMIT = 200
 MESSAGE_ITEM_FIELDS = ("id", "event_id", "thread_id", "reply_to", "sender_id", "sender_name",
     "recipient_id", "recipient_name", "current_sender_id", "current_sender_name", "current_recipient_id",
     "current_recipient_name", "counterpart_id", "body", "summary", "created_at", "acknowledged_at", "outcome",
-    "delegation_attribution", "author_id", "recorder_id", "recorder_name", "attribution", "is_owner")
+    "author_id", "recorder_id", "recorder_name", "attribution", "is_owner")
 ACTIVITY_AGENT_FIELDS = ("agent_id", "name", "role_id", "project_id", "project_slug",
-    "state", "last_seen_at", "sessions", "inbox", "current_work")
+    "state", "last_seen_at", "sessions", "inbox")
 ACTIVITY_SESSION_FIELDS = ("session_id", "runtime", "state", "last_seen_at", "work_revision",
     "items", "item_keys", "items_complete", "items_replacement_safe", "checkpoint", "inbox_owner", "work_stale")
 RECIPIENT_FIELDS = ("agent_id", "name", "role_id", "project_id", "project_slug", "group")
@@ -151,15 +150,15 @@ FASTMAIL_IDENTITY_FIELDS = ("id", "email", "name")
 # An agent that ran many sessions costs the most: its newest ones are where its current work is, and the rest are counted.
 ACTIVITY_SESSIONS = 3
 # A Task read is the decision view: identity/revision, state, holders, blocked/due/snooze, the pending owner input, the
-# parent and the bounded children, the plan's current step and counts, and the owner's words; every other field is complete
-# in full detail.
+# parent and the bounded children. Agent reads carry a conversation pointer and omit settled outcomes by default,
+# including in full detail.
 TASK_DECISION_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
     "created_by", "created_by_name",
     "input_needed", "input_requests", "input_version", "input_request_missing", "due", "snoozed", "snoozed_until",
     "assignee_ids", "assignees", "worker_ids", "workers", "blocked_by", "blockers", "unresolved_blockers",
     "parent_id", "parent", "status_line", "next_step", "note_count")
 # An index row is what picking the next Task needs: identity/revision, state, holders, blocked state, due/snooze, project
-# and a bounded next step. It carries no note, plan or authored text; those come from tasks_get or full detail.
+# and a bounded next step. Read the full Task with tasks_get and the conversation with tasks_notes_list.
 TASK_INDEX_FIELDS = ("id", "project_id", "project_name", "revision", "title", "status", "work_status", "kind",
     "assignees", "workers", "blocked_by", "unresolved_blockers", "due", "snoozed", "snoozed_until", "next_step")
 TASK_PERSON_FIELDS = ("id", "kind", "name", "display_name")
@@ -296,34 +295,24 @@ def _task_children(task):
     return result
 
 
-def _task_plan(task):
-    """The plan's current step and counts of the rest; the handed-over plan itself when no step reading came with it."""
-    steps = task.get("plan_steps")
-    if isinstance(steps, list) and steps:
-        return {"plan": {"total": len(steps),
-                         "states": dict(Counter(step.get("state") for step in steps if isinstance(step, dict))),
-                         **({"current": next(step for step in steps if isinstance(step, dict) and step.get("current"))}
-                            if any(isinstance(step, dict) and step.get("current") for step in steps) else {})}}
-    return {"plan": {"steps": task["plan"]}} if task.get("plan") else {}
-
-
-def _task_outcomes(task):
-    """Every outstanding outcome, with what proves it and who acts next; settled ones are read in full detail."""
+def _task_outcomes(task, *, include_settled=False):
+    """The requested outcomes, with what proves them and who acts next."""
     outstanding = [select(row, TASK_OUTCOME_FIELDS) for row in task.get("outcomes") or ()
-                   if isinstance(row, dict) and row.get("state") in ("open", "blocked")]
+                   if isinstance(row, dict) and (include_settled or row.get("state") in ("open", "blocked"))]
     return {"outcomes": outstanding} if outstanding else {}
 
 
-def task_decision(value):
-    """The decision view of one Task; omitted fields and notes are complete in full detail."""
+def task_decision(value, *, include_settled=False):
+    """The decision view of one Task; full detail includes the other fields requested by the caller."""
     result = select(value, TASK_DECISION_FIELDS)
     for key in ("assignees", "workers"):
         if isinstance(result.get(key), list):
             result[key] = [select(person, TASK_PERSON_FIELDS) if isinstance(person, dict) else person
                            for person in result[key]]
     result.update(_task_children(value))
-    result.update(_task_plan(value))
-    result.update(_task_outcomes(value))
+    result.update(_task_outcomes(value, include_settled=include_settled))
+    if value.get("outcomes_settled"):
+        result["outcomes_settled"] = value["outcomes_settled"]
     result.update(_task_notes(value))
     for key in ("notes_next_cursor", "notes_hidden"):
         if value.get(key) is not None:
@@ -1024,7 +1013,8 @@ def task_receipt(name, task, arguments):
     The identity and state a caller carries into its next call stay whole; the fields the call
     set show the stored value (an asked-for snooze time as it was kept, holders and parent as
     names beside their ids), and long authored values are bounded with the way to read them.
-    Everything the write did not touch stays out of the receipt and is read through detail="full".
+    Other fields stay out of the receipt and can be read through detail="full"; comments and settled outcomes require
+    their own selections on an agent Task read.
     """
     arguments = arguments if isinstance(arguments, dict) else {}
     changes = arguments.get("changes") if isinstance(arguments.get("changes"), dict) else {}
@@ -1035,10 +1025,6 @@ def task_receipt(name, task, arguments):
         set_fields.add("status")            # completion defaults to done
         if "result" in arguments:
             set_fields.add("status_line")   # the outcome becomes the status line
-    elif name == "tasks_delegate":
-        set_fields.add("worker_ids")        # the worker the hand-off names
-        if "plan" in arguments or "template" in arguments:
-            set_fields.update(("plan", "plan_template"))
     receipt = select(task, ("id", "revision", "status"))
     receipt["work_status"] = task.get("work_status") or task.get("status")
     for field in TASK_RECEIPT_STATE:
@@ -1072,11 +1058,10 @@ def task_receipt(name, task, arguments):
         receipt.update(select(task, ("title", "project_id", "blocked_by", "blockers", *diagnostics)))
         receipt["outcomes"] = [changed] + [
             select(row, ("id", "revision", "state", *diagnostics)) for row in outcomes if row is not changed]
-        receipt["next_read"] = {"operation": "tasks_get", "arguments": {"task_id": task["id"], "response_detail": "full"}}
+        receipt["next_read"] = {"operation": "tasks_get", "arguments": {
+            "task_id": task["id"], "response_detail": "full", "include_settled_outcomes": True}}
     elif name == "tasks_assign":
         receipt["assignees"] = task.get("assignees") or []
-    elif name == "tasks_delegate" and task.get("workers"):
-        receipt["workers"] = task["workers"]
     if any(key in arguments for key in TASK_NOTE_ARGUMENTS):
         notes = task.get("notes") if isinstance(task.get("notes"), list) else []
         if notes and isinstance(notes[0], dict):
@@ -1177,11 +1162,6 @@ def _activity_summary(data):
             continue
         row = select(agent, ("agent_id", "name", "role_id", "project_id",
             "project_slug", "state", "last_seen_at", "inbox"))
-        if isinstance(agent.get("current_work"), dict):
-            # A worker's one shared assignment is small and authoritative; only its expanded blocker records are left out.
-            work = agent["current_work"]
-            row["current_work"] = {**select(work, ("revision", "item_key", "updated_at", "reviewed_at", "stale")),
-                "item": _activity_work_item(work.get("item"))}
         sessions = []
         findings = {}
         identities_available = True
@@ -1462,13 +1442,13 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
         data = _fastmail_capability(data)
     elif name in {"timeline_file", "timeline_file_answer"} and isinstance(data.get("filed"), dict):
         data = _timeline_receipt(data)
-    elif name in {"agents_message_recipients", "broadcast_recipients"}:
+    elif name in {"agents_message_recipients"}:
         rows("items", RECIPIENT_FIELDS)
     elif name == "tables_rows_list":
         rows("items", TABLE_ROW_FIELDS)
         rows("rows", TABLE_ROW_FIELDS)
     elif name == "tasks_get" and isinstance(data.get("task"), dict):
-        data["task"] = task_decision(data["task"])
+        data["task"] = task_decision(data["task"], include_settled=(arguments or {}).get("include_settled_outcomes") is True)
     elif name == "tasks_notes_list":
         for key in ("notes", "items"):
             if isinstance(data.get(key), list):

@@ -16,7 +16,7 @@ import qorqut.reply_notifications as reply_notifications
 from qorqut.attention_queue import discarded, queue, viewed
 from qorqut.reply_notifications import replies
 
-from private_thread_runtime import build_runtime, create, reply
+from private_thread_runtime import build_runtime, create, reply, with_schedules
 from test_attention_queue_revalidation import STAMP
 
 PROFILE_QUERY = re.compile(r'FROM agent_profiles\s+WHERE\s+agent_id', re.I)
@@ -27,7 +27,7 @@ class Build(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        self.runtime = runtime = build_runtime(self.directory)
+        self.runtime = runtime = with_schedules(build_runtime(self.directory))
         self.addCleanup(runtime.database.close)
         runtime.changes = runtime.database.assembly.change_publisher
         self.statements = []
@@ -47,17 +47,17 @@ class Build(unittest.TestCase):
             connection.set_trace_callback(self.statements.append)
 
     def agent(self, name):
-        """An active supported global with a board item, so the queue lists it as a candidate."""
+        """An active supported global with an unread reply, so the queue lists it as a candidate."""
         identity = new_id()
         with self.runtime.database.transaction() as uow:
             uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': name})
             uow.repository('agent_profiles', project_id=None).insert({'agent_id': identity, 'principal_id': identity,
                 'name': name, 'workspace': str(self.directory / name), 'status': 'active',
-                'profile_json': {'name': name, 'status': 'active', 'role': {'id': 'global-worker'}, 'runtime': 'test',
+                'profile_json': {'name': name, 'status': 'active', 'role': {'id': 'session'}, 'runtime': 'test',
                     'icon': 'star', 'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
-            uow.connection.execute('INSERT INTO agent_viewbox_items(id,agent_id,canonical_link,link,title,created_at,placed_at,'
-                'placement_sequence) VALUES(?,?,?,?,?,?,?,1)', (new_id(), identity, 'https://e/' + name, 'https://e/' + name,
-                'Board of ' + name, STAMP, STAMP))
+            uow.connection.execute('INSERT INTO native_replies(id,agent_id,provider,conversation_id,archive_id,identity_kind,identity_key,'
+                'completion_sequence,receipt_id,raw_offset,raw_length,completed_at,indexed_at,preview) VALUES(?,?,?,?,?,?,?,1,?,0,1,?,?,?)',
+                (new_id().replace('-', '') * 2, identity, 'claude', name, name, 'native_id', name, name, STAMP, STAMP, 'A finished reply'))
         return identity
 
     def stored_presentation(self, agent_id):
@@ -81,7 +81,8 @@ class ProfileQueryTests(Build):
                 self.assertEqual(item['presentation'], self.stored_presentation(item['agent_id']), item['kind'])
             else:
                 self.assertNotIn('presentation', item)
-        self.assertTrue({item['agent_id'] for item in items if item['kind'] == 'viewbox'} >= set(agents))
+        self.assertTrue({item['agent_id'] for item in items if item['kind'] == 'global'} >= set(agents))
+        self.assertNotIn('viewbox', {item['kind'] for item in items})
 
     def test_a_queue_with_no_agent_candidates_reads_no_profile(self):
         self.trace()

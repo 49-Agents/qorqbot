@@ -12,7 +12,11 @@ from __future__ import annotations
 
 from qorqut_operations.storage.assembly import StorageContribution
 
-from qorqut.workflow_runs.schema import INDEXES, OWNER, RUNS, SCHEDULES
+from qorqut.workflow_runs.schema import INDEXES as RUN_INDEXES, OWNER, RUNS
+
+SCHEDULES = 'workflow_schedules'
+LEGACY_INDEX = 'workflow_schedules_agent'
+INDEXES = (*RUN_INDEXES, LEGACY_INDEX)
 
 NAME = 'workflow_runs'
 OBJECTS = frozenset({('table', RUNS), ('table', SCHEDULES), *(('index', name) for name in INDEXES)})
@@ -43,4 +47,6 @@ def backward(connection):
 
 def held_rows(connection):
     """How many rows ``backward`` would drop."""
-    return sum(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] for table in (RUNS, SCHEDULES))
+    exists = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return sum(connection.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0]
+               for table in (RUNS, SCHEDULES) if table in exists)

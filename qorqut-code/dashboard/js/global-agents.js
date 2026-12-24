@@ -1,4 +1,4 @@
-// The Global Agents page lists the supported global agents (including every permanent worker).
+// The Global Agents page lists the supported persistent agents.
 let globalAgentsGeneration = 0;
 let globalTestingModeUnsubscribe = null;
 let globalRosterUnsubscribe = null;
@@ -64,14 +64,14 @@ const globalWorkspaceTerminal = id => globalWorkspaceTerminalId(id)
 // The shell is offered only while agents run in terminals. Where it is not offered, a saved or linked shell id is not an agent:
 // it is read as "nothing saved" and the page opens Ordubashy without a message.
 const globalRetiredSelection = globalWorkspaceTerminalId;
-// Ordubashy, Learning Applier and the Watcher are singletons; any number of permanent workers share `global-worker`.
-const GLOBAL_AGENT_ROLES = ['ordubashy', 'global-worker', 'learning-applier', 'watcher'];
+// Ordubashy, Learning Applier and the Watcher are singletons.
+const GLOBAL_AGENT_ROLES = ['ordubashy', 'learning-applier', 'watcher'];
 // Keep the owner's primary agents first, independent of API order.
 const globalAgentNavRank = agent => {
   const role = agent.role?.id || agent.role_id;
   if (role === 'ordubashy') return 0;
   if (role === 'learning-applier') return 1;
-  if (role === 'watcher') return 1.5; // right under Learning Applier, above the workers
+  if (role === 'watcher') return 1.5; // right under Learning Applier
   return 2;
 };
 // Size varies by location; the saved profile and shared renderer select the artwork.
@@ -336,7 +336,7 @@ async function renderGlobalAgents(c) {
     }
   };
   paintOverseerEntry();
-  // The roster changes while the page is open (a worker is created, one is retired): the menu follows without touching the chat,
+  // The roster changes while the page is open (an agent is added or retired): the menu follows without touching the chat,
   // the agent pane or the selection.
   const rosterKey = list => list.map(agent => [agent.agent_id, agent.display_name || agent.name, agent.role?.id, agent.presentation?.glyph ?? '', agent.presentation?.color ?? ''].join('|')).join('\n');
   let rosterReading = false, rosterAgain = false;
@@ -429,7 +429,7 @@ async function renderGlobalAgents(c) {
     if (event.ctrlKey || event.metaKey) { event.preventDefault(); agentOpenTab(id); return; }
     select(workspaceShell(id) ? GLOBAL_WORKSPACE_TERMINAL : agents.find(a => a.agent_id === id));
   };
-  $('.global-agents', c).openAgent = async (id, {chat = false, view = null, viewboxItem = null} = {}) => {
+  $('.global-agents', c).openAgent = async (id, {chat = false, view = null} = {}) => {
     ++selectionVersion;
     if (!current()) return;
     const agent = agents.find(candidate => candidate.agent_id === id);
@@ -441,8 +441,7 @@ async function renderGlobalAgents(c) {
     // must stay where it is; no chat or workspace control is focused.
     if (selection !== selectionVersion || selectedResult === false || !current() || selected !== id || gated || _agpad?.agentId !== id) return false;
     if (!gateTarget && view && agpadShownView(_agpad) !== view) return false;
-    root.phoneReveal?.(!chat && !!(view || viewboxItem));
-    if (viewboxItem) agviewboxReveal(_agpad, viewboxItem);
+    root.phoneReveal?.(!chat && !!view);
     if (chat) {
       pane.querySelector('.gchat-jump')?.click();
       pane.querySelector('.gchat-composer textarea')?.focus({preventScroll: true});

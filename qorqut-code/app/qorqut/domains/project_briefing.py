@@ -45,8 +45,6 @@ class ProjectBriefing:
         return self
 
     def read(self, ctx, args, options, uow):
-        if ctx.delegation_assignment_id is not None:
-            raise DomainError("forbidden", "Delegated workers read explicit records, not project briefings")
         return _Briefing(self.app, ctx, uow, self.clock()).build()
 
 
@@ -172,13 +170,13 @@ class _Briefing:
 
     def processes(self):
         result, found = {}, False
-        routines = self.optional(lambda: self.call("routines_list", {"limit": 100})["items"])
+        routines = self.gated("schedules_list", self.script_schedules)
         if routines is not None:
             found = True
             result["routines"] = [compact({"id": row["id"], "name": clip(row["name"], 60), "status": row["status"],
-                "schedule": row.get("schedule"), "program": row.get("program") or row.get("job_kind")})
+                "schedule": row.get("schedule"), "program": row.get("program")})
                 for row in sorted(routines, key=lambda row: row["status"] != "active")[:CAPS["routines"]]]
-        runs = self.gated("routines_runs", self.run_summary)
+        runs = self.gated("schedules_history", self.run_summary)
         if runs is not None:
             found = True
             own = {row["id"] for row in routines or []}
@@ -194,8 +192,17 @@ class _Briefing:
             result.update(jobs)
         if not found:
             raise DomainError("policy_denied", "Routine and job reads are not available")
-        result["more"] = "routines_list; routines_runs(routine_id); jobs_get(job_id)"
+        result["more"] = "schedules_list; schedules_history(schedule_id); jobs_get(job_id)"
         return result
+
+    def script_schedules(self):
+        """The project's routines: their script schedules (an ended one is a removed routine) with the program each runs."""
+        return [{"id": row["id"], "name": row["name"], "status": row["status"], "program": row["job_kind"],
+                 "schedule": json.loads(row["when_json"]).get("cron")}
+                for row in self.uow.connection.execute(
+                    "SELECT s.id, s.name, s.status, s.when_json, r.job_kind FROM schedules s JOIN routines r ON r.id = s.id "
+                    "WHERE s.action_kind='script' AND s.project_id=? AND s.status!='ended' ORDER BY s.created_at, s.id LIMIT 100",
+                    (self.ctx.project_id,))]
 
     def run_summary(self):
         # routine_runs_project_started bounds this to one project's recent window.
@@ -302,15 +309,6 @@ class _Briefing:
         listing = self.call("agents_activity_list", {"limit": 50})
 
         def work_of(row):
-            current = row.get("current_work")
-            if current is not None:  # A worker's one shared assignment; its old session list is never a second one.
-                # Its source is redacted to no project when this reader cannot read it, so only work visibly belonging to
-                # this project is briefed (the global team view keeps the public text).
-                item = current.get("item")
-                if not item or item.get("project_id") != self.ctx.project_id:
-                    return []
-                return [clip(item.get("summary") or item.get("title") or item.get("blocked_reason") or "Task in progress", 100)
-                        + (" (blocked)" if item.get("blocked") else "")]
             return [clip(item.get("summary"), 100) + (" (blocked)" if item.get("blocked") else "")
                     for session in row.get("sessions", []) for item in session.get("items", [])]
         rows = [row for row in listing["agents"] if work_of(row)]

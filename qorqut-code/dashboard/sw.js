@@ -324,7 +324,7 @@ async function checkForUpdate() {
   // The first check only completes the cache a load already filled; it has nothing new to announce.
   if (!meta || !meta.complete) return;
   const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
-  for (const client of clients) client.postMessage({type: 'shell-updated'});
+  for (const client of clients) client.postMessage({type: 'shell-updated', generation});
 }
 
 self.addEventListener('message', event => {

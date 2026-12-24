@@ -1,6 +1,6 @@
 """An operation that names one existing record by its id runs where that record is, from the id alone.
 
-Tables and rows, CRM entries, Routines, Reminders, Relationships, Learnings and Notes/documents take the generic
+Tables and rows, CRM entries, Relationships, Learnings and Notes/documents take the generic
 ``RecordLookup`` hook. Finding a record's project never lets a caller do or learn anything it could not by selecting that
 project itself: the hook looks only in the scopes the caller reaches and may read, says nothing about anything else, and a
 selection always stands."""
@@ -24,7 +24,6 @@ except ImportError:
     SERVICE = False
 
 from qorqut.domains.learnings.operations import LearningOperations
-from qorqut.reminders.service import ReminderService
 from qorqut_operations.background import BackgroundAuthority, Program, ProgramRegistry
 from qorqut_operations.contracts import InvocationContext, OperationResult, Principal
 from qorqut_operations.crm.operations import CRMOperations
@@ -35,7 +34,6 @@ from qorqut_operations.items import ItemContribution, ItemResolver
 from qorqut_operations.records.locate import RecordLookup
 from qorqut_operations.relationships.operations import RelationshipOperations
 from qorqut_operations.relationships.ports import RelationshipPorts, ReviewEdit
-from qorqut_operations.routines.operations import RoutineOperations
 from qorqut_operations.tables.operations import TableOperations
 
 from test_task_project_lookup import Harness, STAMP
@@ -46,15 +44,11 @@ WIRED = {
     'tables': ('tables_get', 'tables_rows_list', 'tables_history', 'tables_update', 'tables_rows_write', 'tables_archive',
                'tables_thread_get', 'tables_comment', 'tables_follow'),
     'crm': ('crm_entries_list', 'crm_entries_add', 'crm_entries_update', 'crm_entries_remove'),
-    'routines': ('routines_get', 'routines_update', 'routines_delete', 'routines_pause', 'routines_resume', 'routines_run',
-                 'routines_stop', 'routines_runs', 'routines_costs'),
-    'reminders': ('reminders_get', 'reminders_update', 'reminders_snooze', 'reminders_dismiss', 'reminders_cancel'),
     'relationships': ('relationships_get', 'relationships_update', 'relationships_remove'),
     'learnings': ('learnings_get', 'learnings_decide', 'learnings_review', 'learnings_edit', 'learnings_keep_both',
                   'learnings_intake_status', 'learnings_review_get'),
 }
-UNWIRED = ('tables_list', 'tables_create', 'tables_history_retry', 'tables_move_to_project', 'routines_list', 'routines_create',
-           'routines_preview', 'reminders_create', 'reminders_list', 'relationships_list', 'relationships_create',
+UNWIRED = ('tables_list', 'tables_create', 'tables_history_retry', 'tables_move_to_project', 'relationships_list', 'relationships_create',
            'context_items_get', 'learnings_list', 'learnings_extract', 'notes_list', 'notes_create', 'context_get',
            'context_topics_move', 'context_notes_move')
 
@@ -120,10 +114,6 @@ class Fixture(Harness):
         programs = ProgramRegistry()
         programs.register(Program('probe.project', 1, {'type': 'object'}, lambda *a: None))
         authority = BackgroundAuthority(self.db, programs)
-        for descriptor in RoutineOperations(programs, authority).descriptors():
-            self.registry.register(descriptor)
-        ReminderService(NS(application=self.app, inbox=NS(clock=None), selection=NS(extensions=(), owner_transport=lambda: None),
-                           focus=None)).register()
         LearningOperations(self.app, programs, authority).register()
         store = DocumentStore(self.db, operations_root=self.root,
                               document_root=lambda project, path: self.root / (project['slug'] if project else '_global'))
@@ -148,21 +138,6 @@ class Fixture(Harness):
         identity = str(uuid4())
         self.sql('INSERT INTO relationships(project_id,id,from_type,from_id,to_type,to_id,role,context,created_at,updated_at,created_by) '
                  'VALUES(?,?,?,?,?,?,?,?,?,?,?)', (scope, identity, 'task', 'one', 'task', 'two', 'concerns', '', STAMP, STAMP, self.owner))
-        return identity
-
-    def routine(self, scope):
-        identity = str(uuid4())
-        self.sql('INSERT INTO routines(namespace,project_id,id,name,scope,target,schedule,timezone,status,job_kind,arguments_json,'
-                 'timeout_seconds,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                 (scope or 'global', scope, identity, 'Routine', 'project' if scope else 'global', 'project' if scope else 'root',
-                  '0 9 * * *', 'UTC', 'active', 'probe.project', '{}', 60, STAMP, STAMP))
-        return identity
-
-    def reminder(self, scope):
-        identity = str(uuid4())
-        self.sql('INSERT INTO reminders(id,project_id,creator_id,authority_principal_id,recipient_id,text,state,next_at,created_at,'
-                 'updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)', (identity, scope, self.agent, self.agent, self.agent, 'Call', 'scheduled',
-                                                              '2030-01-01T00:00:00Z', STAMP, STAMP))
         return identity
 
     def learning(self, scope):
@@ -193,11 +168,6 @@ class Fixture(Harness):
                         ('tables_follow', lambda i: {'table_id': i, 'following': True}, {})),
             'relationships': Case('relationships', self.edge, ('relationships_get', lambda i: {'relationship_id': i}),
                                   ('relationships_remove', lambda i: {'relationship_id': i}, {'expected_revision': 1})),
-            'routines': Case('routines', self.routine, ('routines_get', lambda i: {'routine_id': i}),
-                             ('routines_pause', lambda i: {'routine_id': i}, {'expected_revision': 1}), stated=True),
-            'reminders': Case('reminders', self.reminder, ('reminders_get', lambda i: {'reminder_id': i}),
-                              ('reminders_snooze', lambda i: {'reminder_id': i, 'revision': 1, 'at': LATER}, {}),
-                              selected_refuses=False),
             'learnings': Case('learnings', self.learning, ('learnings_get', lambda i: {'learning_id': i}),
                               ('learnings_review', lambda i: {'learning_id': i, 'state': 'rejected'}, {'expected_revision': 1}),
                               write_caller='owner'),
@@ -291,20 +261,6 @@ class RecordLookupTests(Fixture):
                 self.assertEqual(written.status, 'ok', written.to_dict())
                 self.assertEqual(self.receipts(key), ['global'])
 
-    def test_a_routine_in_global_has_the_global_scope_stated_for_it(self):
-        case = self.cases['routines']
-        identity, key = case.make(None), str(uuid4())
-        located = self.invoke(case, 'write', identity, idempotency_key=key)
-        self.assertEqual(located.status, 'ok', located.to_dict())
-        # The call is the explicit ``scope=global`` call in every respect: its key replays its receipt.
-        explicit = self.call('routines_pause', {'routine_id': identity, 'scope': 'global'}, ctx=self.agent_ctx,
-                             idempotency_key=key, expected_revision=1)
-        self.assertEqual(explicit.status, 'ok', explicit.to_dict())
-        self.assertEqual(self.receipts(key), ['global'])
-        # With no Global capability the same call is the ordinary scope_required one.
-        weak = replace(self.agent_ctx, global_capabilities=frozenset({'read_global_context'}))
-        self.refused(self.call('routines_get', {'routine_id': identity}, ctx=weak), 'scope_required')
-
     # -- nothing outside the caller's reach is searched or disclosed ---------------------------------------------------
 
     def test_a_record_the_caller_may_not_reach_answers_like_an_unknown_id(self):
@@ -326,21 +282,12 @@ class RecordLookupTests(Fixture):
 
     def test_a_family_the_caller_may_not_read_in_a_project_is_not_searched_there(self):
         for name, case in self.cases.items():
-            if name == 'reminders':
-                continue  # a reminder is loaded by its id alone and reached by its recipient
             with self.subTest(family=name):
                 identity = case.make(self.beta)
                 self.policy.modes[(self.agent, self.beta, case_read_operation(name))] = 'deny'
                 hidden = self.invoke(case, 'read', identity, who='agent')
                 self.assertEqual(self.answer(hidden), self.answer(self.unknown(case, 'read', who='agent')))
                 self.policy.modes.clear()
-
-    def test_a_reminder_the_caller_cannot_locate_gets_the_ordinary_answer(self):
-        case = self.cases['reminders']
-        for scope in (self.delta, self.gamma):
-            with self.subTest(project=scope):
-                hidden = self.invoke(case, 'write', case.make(scope))
-                self.assertEqual(self.answer(hidden), self.answer(self.unknown(case, 'write')))
 
     # -- a selection always wins -------------------------------------------------------------------------------------
 
@@ -376,7 +323,7 @@ class RecordLookupTests(Fixture):
                     self.assertNotIn('details', hidden.error or {})
 
     def test_a_stated_scope_is_a_selection_too(self):
-        for name in ('tables', 'relationships', 'routines'):
+        for name in ('tables', 'relationships'):
             case = self.cases[name]
             with self.subTest(family=name):
                 identity = case.make(self.beta)
@@ -393,12 +340,8 @@ class RecordLookupTests(Fixture):
         for name, case in self.cases.items():
             with self.subTest(family=name):
                 identity = case.make(self.alpha)
-                if name == 'reminders':
-                    self.sql('UPDATE reminders SET recipient_id=? WHERE id=?', (self.owner, identity))
                 self.assertEqual(self.invoke(case, 'read', identity, who='owner').status, 'ok')
                 self.assertEqual(self.ran_in(case.read[0]), [self.alpha])
-                if name == 'reminders':
-                    continue  # the dashboard owner is not the recipient of the agent's reminders
                 outside = self.invoke(case, 'read', case.make(self.delta), who='owner')
                 self.assertEqual(self.answer(outside), self.answer(self.unknown(case, 'read', who='owner')))
 
@@ -412,13 +355,12 @@ class RecordLookupTests(Fixture):
                     result = self.call(operation, arguments, ctx=worker)
                 self.assertNotEqual(self.ran_in(operation), [self.alpha])
 
-    def test_an_owner_session_and_a_delegated_worker_are_not_looked_up_elsewhere(self):
-        session = NS(owner_session_project_id=self.alpha, delegation_assignment_id=None, project_id=None)
-        delegated = NS(owner_session_project_id=None, delegation_assignment_id=str(uuid4()), project_id=None)
+    def test_an_owner_session_is_not_looked_up_elsewhere(self):
+        session = NS(owner_session_project_id=self.alpha, project_id=None)
         for name, case in self.cases.items():
             descriptor = self.registry.get(case.read[0])
             identity = case.make(self.alpha)
-            for who, ctx in (('owner session', session), ('delegated worker', delegated)):
+            for who, ctx in (('owner session', session),):
                 with self.subTest(family=name, caller=who):
                     arguments = case.read[1](identity)
                     with self.db.read() as uow, patch.object(RecordLookup, 'place', side_effect=AssertionError('looked up')):
@@ -436,7 +378,7 @@ class RecordLookupTests(Fixture):
 
     def test_only_the_exact_id_is_matched(self):
         for name, case in self.cases.items():
-            if name in ('notes', 'reminders'):
+            if name == 'notes':
                 continue
             with self.subTest(family=name):
                 identity = case.make(self.alpha)
@@ -485,7 +427,7 @@ class RecordLookupTests(Fixture):
                 self.assertNotIsInstance(descriptor.locate_scope, RecordLookup)
 
     def test_each_hook_reads_its_family_with_that_familys_read_operation(self):
-        reads = {'tables': 'tables_get', 'crm': 'tables_get', 'routines': 'routines_get', 'reminders': 'reminders_get',
+        reads = {'tables': 'tables_get', 'crm': 'tables_get',
                  'relationships': 'relationships_get', 'learnings': 'learnings_get'}
         for family, read in reads.items():
             for name in WIRED[family]:
@@ -495,7 +437,7 @@ class RecordLookupTests(Fixture):
                          {'notes_get', 'content_get', 'context_people_get', 'context_get'})
 
     def test_the_description_says_the_id_alone_is_enough(self):
-        for name in ('tables_get', 'routines_get', 'reminders_get', 'relationships_get', 'learnings_get', 'notes_get'):
+        for name in ('tables_get', 'relationships_get', 'learnings_get', 'notes_get'):
             with self.subTest(operation=name):
                 self.assertIn('Name the record by its id alone', self.registry.get(name).description)
 
@@ -547,7 +489,6 @@ class RootRouteTests(Fixture):
     def test_the_route_still_refuses_a_project_option_and_a_project_scope(self):
         identity = self.table(self.alpha)
         for operation, body in (('tables_get', {'table_id': identity, 'project_id': self.alpha}),
-                                ('routines_runs', {'routine_id': self.routine(self.alpha), 'review_project_id': self.alpha}),
                                 ('relationships_get', {'relationship_id': self.edge(self.alpha), 'project_id': self.alpha})):
             with self.subTest(operation=operation):
                 refused = self.post(operation, body)
@@ -556,20 +497,14 @@ class RootRouteTests(Fixture):
         self.assertEqual(scoped['error']['code'], 'forbidden', scoped)
 
     def test_the_routes_other_operations_find_their_record_without_a_project(self):
-        for operation, body in (('routines_runs', {'routine_id': self.routine(self.beta)}),
-                                ('relationships_get', {'relationship_id': self.edge(self.beta)}),
+        for operation, body in (('relationships_get', {'relationship_id': self.edge(self.beta)}),
                                 ('notes_get', {'document_id': self.note(self.alpha)})):
             with self.subTest(operation=operation):
                 result = self.post(operation, body)
                 self.assertEqual(result['status'], 'ok', result)
-        # A routine's runs still refuse a stated scope that is not Global.
-        refused = self.post('routines_runs', {'routine_id': self.routine(self.alpha), 'scope': 'project'})
-        self.assertEqual(refused['error']['code'], 'forbidden', refused)
 
     def test_the_route_serves_no_operation_it_did_not_list(self):
-        for operation, body in (('routines_get', {'routine_id': self.routine(self.alpha)}),
-                                ('routines_pause', {'routine_id': self.routine(self.alpha)}),
-                                ('learnings_get', {'learning_id': self.learning(self.alpha)}),
+        for operation, body in (('learnings_get', {'learning_id': self.learning(self.alpha)}),
                                 ('notes_update', {'document_id': self.note(self.alpha), 'body': 'x'})):
             with self.subTest(operation=operation):
                 refused = self.post(operation, body)

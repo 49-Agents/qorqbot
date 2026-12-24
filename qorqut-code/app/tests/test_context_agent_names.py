@@ -10,7 +10,7 @@ from qorqut_context.runner import RunResult, RunnerConfig
 from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import PolicyDecision, new_id, utc_now
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
+from qorqut_operations.roles import SESSION_ROLE, LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 from qorqut_operations.storage.database import Database
 from qorqut.composition.assembly import host_assembly
 from qorqut.service.changes import ChangeFeed
@@ -56,10 +56,10 @@ class HostAgentNames(unittest.TestCase):
         now = utc_now()
         # (display name, profile name, principal active, profile status, role)
         agents = [("Nimbus", "nimbus", 1, "active", ORDUBASHY_ROLE),
-                  ("Brightwell", "brightwell", 1, "active", GLOBAL_WORKER_ROLE),
+                  ("Brightwell", "brightwell", 1, "active", SESSION_ROLE),
                   ("Quillan Applier", "quillan", 1, "active", LEARNING_APPLIER_ROLE),
-                  ("Dormant Fern", "fern", 0, "inactive", GLOBAL_WORKER_ROLE),
-                  ("Retired Opal", "opal", 1, "retired", GLOBAL_WORKER_ROLE)]
+                  ("Dormant Fern", "fern", 0, "inactive", SESSION_ROLE),
+                  ("Retired Opal", "opal", 1, "retired", SESSION_ROLE)]
         with self.db.transaction() as uow:
             uow.connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) VALUES (?,?,?,?,?)",
                                    (new_id(), "human", "Synthetic Owner", now, now))
@@ -78,7 +78,7 @@ class HostAgentNames(unittest.TestCase):
         self.assertEqual({"brightwell", "Brightwell", "nimbus", "Nimbus", ORDUBASHY_ROLE,
                           "quillan", "Quillan Applier", LEARNING_APPLIER_ROLE}, set(names))
         self.assertEqual(8, len(names))
-        self.assertNotIn(GLOBAL_WORKER_ROLE, names)
+        self.assertNotIn(SESSION_ROLE, names)
         for absent in ("Dormant Fern", "fern", "Retired Opal", "opal", "Synthetic Owner"):
             self.assertNotIn(absent, names)
 
@@ -95,7 +95,7 @@ class HostAgentNames(unittest.TestCase):
         [line] = [line for line in instructions.splitlines() if line.startswith(LIST_START)]
         for name in ("Brightwell", "learning-applier", "Nimbus", "ordubashy", "Quillan Applier", "quillan"):
             self.assertIn(f'"{name}"', line)
-        for absent in ("Fern", "fern", "Opal", "opal", "Synthetic Owner", GLOBAL_WORKER_ROLE):
+        for absent in ("Fern", "fern", "Opal", "opal", "Synthetic Owner", SESSION_ROLE):
             self.assertNotIn(absent, line)
         # Case-insensitive duplicates collapse to one entry each, in a stable order.
         self.assertEqual(1, line.casefold().count('"nimbus"'))

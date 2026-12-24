@@ -3,7 +3,7 @@
 Four events about a run or a schedule, all of the source ``workflow_runs`` (the run's id, or the schedule's, is the source id)
 and all *required* for the one agent they are about: ``workflow_run_assigned`` to the agent a run in its current conversation
 was given to, ``workflow_run_cancelled`` to the agent whose running run was cancelled, ``workflow_run_finished`` to the
-coordinator when a run is finished, and ``workflow_schedule_paused`` to the coordinator when a schedule can make no more
+coordinator when a run is finished, and ``schedule_paused`` to the coordinator when a schedule can make no more
 runs.
 
 And the events of working a run's steps, which the host's step runner writes (``agents/step_runner.py``), named like the plan
@@ -20,8 +20,10 @@ from qorqut.management.identity import configured_ordubashy
 
 SOURCE_TYPE = 'workflow_runs'
 ASSIGNED, CANCELLED, FINISHED, SCHEDULE_PAUSED = ('workflow_run_assigned', 'workflow_run_cancelled', 'workflow_run_finished',
-                                                  'workflow_schedule_paused')
-# The events of working a run's steps, named like a Task's plan step events (``qorqut_operations.tasks.events.STEP_EVENTS``).
+                                                  'schedule_paused')
+WORKERS_RETIRED = 'workers_retired'     # the upgrade retired the permanent workers; its notice names the HANDOVER.md listing everything
+SCHEDULE_BLOCKED = 'schedule_blocked'     # a schedule skips its firings because its session is waiting (once per session)
+# The events of working a run's steps, named like the runner's step event kinds.
 STEP_EVENTS = ('workflow_step_started', 'workflow_step_done', 'workflow_step_submitted', 'workflow_step_approved',
                'workflow_step_returned', 'workflow_step_skipped', 'workflow_step_note')
 # What an event that said a step waits for confirmation is acknowledged with once the step is decided or skipped.
@@ -35,7 +37,7 @@ def clip(text, limit: int = SUMMARY_LIMIT) -> str:
 
 def visible(ctx, row, uow) -> bool:
     """Whether ``ctx`` may see this event: it is an agent in person and the event was required for it."""
-    if ctx.principal_kind != 'agent' or ctx.delegation_assignment_id is not None:
+    if ctx.principal_kind != 'agent':
         return False
     return uow.connection.execute('SELECT 1 FROM inbox_deliveries WHERE event_id=? AND agent_id=? AND required=1',
                                   (row['id'], ctx.principal_id)).fetchone() is not None

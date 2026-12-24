@@ -106,7 +106,7 @@ class TelegramOperations:
     def agent_chat(self, ctx, uow):
         """The caller's own chat, or an error. Delegated identities and other roles or agents are refused."""
         ctx = self.app.current_context(ctx, uow)
-        if ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+        if ctx.principal_kind != "agent":
             raise DomainError("forbidden", "Telegram tools are limited to the configured Global agents themselves")
         config = self.bridge.config
         if not config.enabled:
@@ -289,7 +289,7 @@ class TelegramOperations:
     # ----- telegram_notify -----------------------------------------------------------------------------
 
     def notify_producer(self, ctx):
-        if ctx.principal_kind == "agent" or ctx.delegation_assignment_id is not None:
+        if ctx.principal_kind == "agent":
             raise DomainError("forbidden", "Agents notify the owner through their own Telegram chat")
         return "owner" if ctx.principal_kind == "human" else f"principal:{ctx.principal_id}"
 

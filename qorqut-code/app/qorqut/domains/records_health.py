@@ -85,7 +85,7 @@ CHECKS = {
         f"tasks t WHERE {WORK} AND t.status IN ('waiting','blocked') AND t.updated_at<:parked_before", None),
     "reminder_on_closed_task": ("Live reminders linked to a done or cancelled Task",
         f"reminders r {LINKED.format(column='r.linked_item_json')} "
-        f"WHERE r.state IN ('scheduled','due') AND json_extract(r.linked_item_json,'$.type')='task' AND {CLOSED} "
+        f"WHERE EXISTS (SELECT 1 FROM schedules rs WHERE rs.id=r.id AND rs.status!='ended') AND json_extract(r.linked_item_json,'$.type')='task' AND {CLOSED} "
         f"AND {ACTIVE}",
         "r.id AS reminder_id"),
     "focus_card_on_closed_task": ("Focus cards still shown for a done or cancelled Task",

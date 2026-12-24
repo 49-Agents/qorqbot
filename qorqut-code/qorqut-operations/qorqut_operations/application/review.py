@@ -46,9 +46,8 @@ class ReviewScopeException:
     resource_types: frozenset[str] = frozenset()
     # Resource types allowed only when bound to an operation argument.
     bound_resources: Mapping[str, BoundResource] = field(default_factory=dict)
-    # Restrict to these principal kinds (None: any), and optionally refuse delegated workers.
+    # Restrict to these principal kinds (None: any).
     principal_kinds: frozenset[str] | None = None
-    allow_delegated: bool = True
 
     def __post_init__(self):
         if not self.operations or any(not isinstance(name, str) for name in self.operations):
@@ -66,8 +65,6 @@ class ReviewScopeException:
         if plan.operation_name not in self.operations:
             return False
         if self.principal_kinds is not None and context.principal_kind not in self.principal_kinds:
-            return False
-        if not self.allow_delegated and context.delegation_assignment_id:
             return False
         if resource.resource_type in self.resource_types:
             return True

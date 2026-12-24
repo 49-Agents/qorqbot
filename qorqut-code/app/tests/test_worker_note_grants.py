@@ -22,7 +22,7 @@ from qorqut.agents.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE, WATCHER_R
 from qorqut.bootstrap.tool_permissions import permissions
 from qorqut.catalog.packages import validate_policy
 from qorqut.composition.catalog import builtin_registry
-from qorqut.composition.policy import WORKER_NOTE_OPERATIONS, WORKER_ROLES, resolve_operation_policy
+from qorqut.composition.policy import WORKER_NOTE_OPERATIONS, WORKER_NOTE_ROLES, resolve_operation_policy
 
 ROLES = Path(qorqut_agentic.__file__).resolve().parent / "resources/defaults/roles/imported-roles/native/roles"
 FIVE = ("notes_get", "notes_list", "notes_create", "notes_update", "notes_register")
@@ -75,7 +75,7 @@ class ShippedRoleGrants(unittest.TestCase):
 
     def test_every_non_coordinator_non_watcher_role_grants_the_five(self):
         found = {path.parent.name for path in sorted(ROLES.glob("*/role.yaml"))}
-        self.assertEqual(found, {"ordubashy", "global-worker", "learning-applier", "watcher"},
+        self.assertEqual(found, {"ordubashy", "session", "learning-applier", "watcher"},
                          "a shipped role was added: this test, the watcher exemption and the grant all need a decision")
         for role_id in sorted(found - {ORDUBASHY_ROLE, WATCHER_ROLE}):
             manifest = yaml.safe_load((ROLES / role_id / "role.yaml").read_text(encoding="utf-8"))
@@ -97,10 +97,10 @@ class ShippedRoleGrants(unittest.TestCase):
         # The protected grant is the role's own entry, not the rule: a role default that denies again is decided by the
         # ordinary precedence, which is the override, then the role default.
         plain = resolve_operation_policy("notes_get", {"notes_get": "deny"}, {}, self.registry,
-                                         role_id="global-worker", scope="project")
+                                         role_id="session", scope="project")
         self.assertEqual((plain.mode, plain.provenance), ("deny", "role_default"))
         overridden = resolve_operation_policy("notes_get", {"notes_get": "deny"}, {"notes_get": "deny"}, self.registry,
-                                              role_id="global-worker", scope="project")
+                                              role_id="session", scope="project")
         self.assertEqual(overridden.mode, "deny")
 
 
@@ -116,7 +116,7 @@ class WorkerNoteOverrideProtection(unittest.TestCase):
                                         self.registry, role_id=role_id, scope="project")
 
     def test_every_worker_role_allows_the_five_over_any_override(self):
-        for role_id in sorted(WORKER_ROLES):
+        for role_id in sorted(WORKER_NOTE_ROLES):
             for name in FIVE:
                 self.assertEqual(self.decide(role_id, name).mode, "allow", (role_id, name))
                 denied = self.decide(role_id, name, {name: "deny"})
@@ -126,8 +126,8 @@ class WorkerNoteOverrideProtection(unittest.TestCase):
                     self.assertEqual((staged.mode, staged.provenance), ("allow", "worker_note_tools"), (role_id, name))
 
     def test_an_allow_override_and_other_operations_are_untouched(self):
-        self.assertEqual(self.decide("global-worker", "notes_get", {"notes_get": "allow"}).provenance, "agent_override")
-        self.assertEqual(self.decide("global-worker", "tasks_get", {"tasks_get": "deny"}).mode, "deny")
+        self.assertEqual(self.decide("session", "notes_get", {"notes_get": "allow"}).provenance, "agent_override")
+        self.assertEqual(self.decide("session", "tasks_get", {"tasks_get": "deny"}).mode, "deny")
 
     def test_the_coordinator_keeps_its_own_lever(self):
         self.assertEqual(self.decide(ORDUBASHY_ROLE, "notes_create", {"notes_create": "deny"}).mode, "deny")
@@ -150,7 +150,7 @@ class WorkerNoteSettings(unittest.TestCase):
         return {name for name in permissions(tools)["allow"]}
 
     def test_the_worker_settings_allow_the_five(self):
-        for role_id in sorted(WORKER_ROLES):
+        for role_id in sorted(WORKER_NOTE_ROLES):
             rows = {tool["canonical_operation"]: tool for tool in self.tools(role_id)}
             for name in FIVE:
                 self.assertTrue(rows[name]["available"], (role_id, name))
@@ -161,14 +161,14 @@ class WorkerNoteSettings(unittest.TestCase):
 
     def test_a_deny_override_does_not_reach_the_settings(self):
         overrides = {name: "deny" for name in FIVE}
-        allowed = self.settings_allow(self.tools("global-worker", overrides))
+        allowed = self.settings_allow(self.tools("session", overrides))
         for name in FIVE:
             self.assertIn("mcp__qorqut__" + name, allowed, name)
 
     def test_the_worker_note_grant_is_reported_as_the_role_source(self):
-        rows = {tool["canonical_operation"]: tool for tool in self.tools("global-worker", {"notes_create": "deny"})}
+        rows = {tool["canonical_operation"]: tool for tool in self.tools("session", {"notes_create": "deny"})}
         self.assertEqual(rows["notes_create"]["source"], {"kind": "role_default", "role": {
-            "id": "global-worker", "version": "test", "digest": "sha256:" + "0" * 64}})
+            "id": "session", "version": "test", "digest": "sha256:" + "0" * 64}})
 
 
 class WorkerNoteOverrideValidation(unittest.TestCase):
@@ -178,7 +178,7 @@ class WorkerNoteOverrideValidation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.registry = note_tool_registry()
-        cls.role = NS(id="global-worker", manifest={"default_tool_policy": shipped_defaults(cls.registry, "global-worker")})
+        cls.role = NS(id="learning-applier", manifest={"default_tool_policy": shipped_defaults(cls.registry, "learning-applier")})
 
     def profile(self, overrides):
         return NS(data={"tool_policy": {"overrides": overrides}})
@@ -201,7 +201,7 @@ class WorkerNoteOverrideValidation(unittest.TestCase):
                                                             before, (self.role,))
 
     def test_a_role_that_does_not_grant_one_is_not_protected(self):
-        role = NS(id="global-worker", manifest={"default_tool_policy": {"notes_get": "allow"}})
+        role = NS(id="learning-applier", manifest={"default_tool_policy": {"notes_get": "allow"}})
         AgentOperations._validate_worker_note_overrides(self.profile({"notes_create": "deny"}), None, (role,))
 
     def test_other_roles_and_the_watcher_are_not_protected(self):

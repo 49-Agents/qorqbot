@@ -177,3 +177,13 @@ entries:
     owner asks. Use when a qorqut-workflow message starts a review and application
     run, and when the owner answers or discusses a delta proposal.
   path: native/skills/delta-proposals/SKILL.md
+- id: asset-31b37dd400481a286e89
+  kind: skill
+  description: Set up and manage recurring or future work across session, message and script schedules, and ship private-extension updates through the owner's approval card.
+  when_to_use: Set up and manage recurring or future work across session, message and script schedules, and ship private-extension updates through the owner's approval card.
+  path: native/skills/recurring-work/SKILL.md
+- id: asset-3a63607f0c1c8b76732c
+  kind: skill
+  description: Start, follow, direct and stop sessions for work assigned to Ordubashy.
+  when_to_use: Start, follow, direct and stop sessions for work assigned to Ordubashy.
+  path: native/skills/session-management/SKILL.md

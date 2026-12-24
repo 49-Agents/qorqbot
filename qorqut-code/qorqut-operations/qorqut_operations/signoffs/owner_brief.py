@@ -183,7 +183,7 @@ class OwnerBrief:
         if args.get("scope") == "global":
             ctx = replace(ctx, project_id=None, review_project_id=None)
         ctx = self.service._context(ctx, uow)
-        if (ctx.delegation_assignment_id is not None or ctx.principal_kind != "agent"
+        if (ctx.principal_kind != "agent"
                 or not is_coordinator(uow.connection, ctx.principal_id)):
             raise DomainError("forbidden", "Only the configured Ordubashy may submit a handoff brief.")
         self.service.sources.check_source(ctx, args["source"], uow)

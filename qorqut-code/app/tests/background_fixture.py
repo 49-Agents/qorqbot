@@ -1,7 +1,8 @@
-"""A real store with the real routine scheduler and background service over one synthetic Global program.
+"""A real store with the real schedule engine (script handler) and background service over one synthetic Global program.
 
-``build`` gives the database, the program registry, authority, routine operations, scheduler and background service;
-``routine`` saves an active every-minute routine for the program; ``WriteUnits`` counts the write units a database opens.
+``build`` gives the database, the program registry, authority, routine operations, script service, engine and background service;
+``routine`` saves an active every-minute routine for the program; ``tick`` passes time to the engine and returns the job ids it
+queued; ``WriteUnits`` counts the write units a database opens.
 """
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -10,14 +11,15 @@ from qorqut_operations.application import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.background.authority import BackgroundAuthority
 from qorqut_operations.background.programs import Program, ProgramRegistry, ProgramResult
-from qorqut_operations.background.routines import RoutineScheduler
 from qorqut_operations.background.service import BackgroundService
-from qorqut_operations.contracts import PolicyDecision, new_id
+from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal, new_id
 from qorqut_operations.routines.operations import RoutineOperations
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.locks import LockPaths
 
 from qorqut.composition.assembly import host_assembly
+from qorqut.schedules.engine import ScheduleEngine
+from qorqut.schedules.scripts import ScriptService
 from qorqut.service.changes import ChangeFeed
 
 from db_template import initialize_target
@@ -66,7 +68,7 @@ class WriteUnits:
         return taken
 
 
-def build(root, *, clock=None, run=None):
+def build(root, *, clock=None, run=None, scope_kinds=('global',)):
     clock = clock or (lambda: datetime(2026, 11, 1, 9, 0, 30, tzinfo=timezone.utc))
     database = initialize_target(Database(root / 'operations.sqlite', assembly=host_assembly(ChangeFeed())))
     owner = new_id()
@@ -78,7 +80,7 @@ def build(root, *, clock=None, run=None):
         return ProgramResult()
     for identity, queue in ((PROGRAM, 'general'), (OTHER_PROGRAM, OTHER_QUEUE)):
         programs.register(Program(identity, 1, {'type': 'object', 'additionalProperties': False}, run or default_run,
-                                  scope_kinds=('global',), background_queue=queue))
+                                  scope_kinds=scope_kinds, background_queue=queue))
     programs.freeze()
     authority = BackgroundAuthority(database, programs)
     with database.transaction() as uow:
@@ -87,19 +89,45 @@ def build(root, *, clock=None, run=None):
         authority.register_workers(uow)
     application = Application(database, OperationRegistry(), policy=Policy())
     routines = RoutineOperations(programs, authority, clock=clock)
-    scheduler = RoutineScheduler(routines, database)
+    service = ScriptService(routines, clock=lambda: state.now)
+    state = SimpleNamespace(now=clock())
     background = BackgroundService(application, programs, authority, locks=LockPaths.under(root / 'locks'),
-                                   scheduler=scheduler, clock=clock, queues={OTHER_QUEUE: [OTHER_PROGRAM]})
-    return SimpleNamespace(database=database, programs=programs, authority=authority, routines=routines,
-                           scheduler=scheduler, background=background, application=application, calls=calls, clock=clock)
+                                   clock=clock, queues={OTHER_QUEUE: [OTHER_PROGRAM]})
+    runtime = SimpleNamespace(database=database, application=application, script_service=service, background=background)
+    engine = ScheduleEngine(runtime, clock=lambda: state.now)
+
+    def tick(now):
+        """Pass time to ``now`` and run the engine once; the ids of the jobs it queued."""
+        state.now = now
+        return [job for ref in engine.tick() for job in ref.get('job_ids', [])]
+    return SimpleNamespace(database=database, programs=programs, authority=authority, routines=routines, service=service,
+                           engine=engine, tick=tick, owner=owner, background=background, application=application, calls=calls,
+                           clock=clock)
 
 
-def routine(fixture, schedule='* * * * *', program=PROGRAM):
+def context(fixture, project_id=None):
+    return InvocationContext(Principal(fixture.owner, 'human', 'owner'), project_id=project_id, source='dashboard',
+                             global_capabilities={'manage_global_routines'}, allowed_project_ids=_projects(fixture))
+
+
+def _projects(fixture):
+    with fixture.database.read() as uow:
+        return frozenset(row[0] for row in uow.connection.execute('SELECT id FROM projects WHERE archived_at IS NULL'))
+
+
+def routine(fixture, schedule='* * * * *', program=PROGRAM, *, target='root', project_id=None, name='Example'):
+    """Save an active routine (and its script schedule) at the fixture's current time; its id."""
+    definition = {'name': name, 'program': program, 'arguments': {}, 'target': target, 'timeout_seconds': 60}
+    with fixture.database.transaction() as uow:
+        return fixture.service.create(uow, context(fixture, project_id), definition,
+                                      {'kind': 'cron', 'cron': schedule, 'timezone': 'UTC'})
+
+
+def project(fixture, slug, *, archived=False):
     identity = new_id()
     with fixture.database.transaction() as uow:
-        uow.repository('routines', project_id=None).insert({'namespace': 'global', 'id': identity, 'project_id': None,
-            'name': 'Example', 'scope': 'global', 'target': 'root', 'schedule': schedule, 'timezone': 'UTC',
-            'status': 'active', 'job_kind': program, 'arguments_json': {}, 'timeout_seconds': 60, 'metadata_json': {}})
+        uow.repository('projects').insert({'id': identity, 'slug': slug, 'name': slug, 'workspace': slug,
+                                           **({'archived_at': '2026-10-01T00:00:00Z'} if archived else {})})
     return identity
 
 

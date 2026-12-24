@@ -16,7 +16,7 @@ from qorqut_operations.application.engine import Application
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import InvocationContext, PolicyDecision, Principal, plain
 from qorqut_operations.items import ItemContribution, ItemResolver
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 from qorqut_operations.signoffs import ABSENT, SignoffPorts
 from qorqut_operations.records import public_ids
 from qorqut_operations.records.references import KINDS, Ref, References
@@ -27,7 +27,6 @@ from qorqut_operations.storage.locks import LockPaths
 from qorqut_operations.tasks import TaskOperations
 
 from test_task_change_records import ports as task_ports
-from test_task_project_lookup import Delegation
 
 STAMP = '2026-11-10T12:00:00Z'
 ELSEWHERE = 'Proposal does not exist in any review scope you can reach'
@@ -71,7 +70,7 @@ class Harness(unittest.TestCase):
                 active=1, created_at=STAMP, updated_at=STAMP))
             uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=self.agent, principal_id=self.agent,
                 name='ordubashy', workspace='/tmp/ordubashy',
-                status='active', profile_json={'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                status='active', profile_json={'status': 'active', 'role': {'id': SESSION_ROLE}, 'scope': {
                     'kind': 'ecosystem', 'project_id': None, 'global_capabilities': ['read_global_context']}},
                 created_at=STAMP, updated_at=STAMP))
             for project, name in ((self.alpha, 'Alpha'), (self.beta, 'Beta'), (self.gamma, 'Gamma')):
@@ -293,45 +292,6 @@ class SignoffScopeLookupTests(Harness):
             self.assertEqual(self.call('signoffs_get', {'signoff_id': mine['id']}, ctx=session).status, 'ok')
             self.refused(self.call('signoffs_get', {'signoff_id': elsewhere['id']}, ctx=session), HERE)
 
-    def test_a_delegated_worker_is_looked_up_only_in_the_scope_its_assignment_binds(self):
-        mine, elsewhere, general = self.ask(self.alpha), self.ask(self.beta), self.ask(None)
-        worker_of = lambda project: self.worker(Delegation(self.agent, project, ('signoffs_get',), ()))
-        worker = worker_of(self.alpha)
-        with self.db.read() as uow:
-            for signoff, namespace in ((mine, 'project:' + self.alpha), (elsewhere, None), (general, None)):
-                arguments = {'signoff_id': signoff['id']}
-                self.assertEqual(self.signoffs.lookup(worker, arguments, uow), (arguments, namespace))
-            # A selection of its own is never looked up, and never told where the Signoff is.
-            selected = replace(worker, project_id=self.beta, review_project_id=self.beta)
-            self.assertEqual(self.signoffs.lookup(selected, {'signoff_id': mine['id']}, uow), ({'signoff_id': mine['id']}, None))
-        # Through the engine: the worker reads its assignment's Signoff by id alone, and one reviewed elsewhere keeps the
-        # call's own answer, which says nothing about where that Signoff is.
-        read = self.call('signoffs_get', {'signoff_id': mine['id']}, ctx=worker)
-        self.assertEqual((read.status, read.data['signoff']['review_project_id']), ('ok', self.alpha), read.to_dict())
-        refused = self.call('signoffs_get', {'signoff_id': elsewhere['id']}, ctx=worker)
-        self.assertEqual(refused.error['code'], 'scope_required', refused.to_dict())
-        self.assertNotIn('details', refused.error)
-        # A Global assignment finds a Global Signoff, stated as scope=global, and nothing in a project.
-        worker = worker_of(None)
-        with self.db.read() as uow:
-            self.assertEqual(self.signoffs.lookup(worker, {'signoff_id': general['id']}, uow),
-                             ({'signoff_id': general['id'], 'scope': 'global'}, 'global'))
-            self.assertEqual(self.signoffs.lookup(worker, {'signoff_id': mine['id']}, uow), ({'signoff_id': mine['id']}, None))
-
-    def worker(self, delegation):
-        """The context of a delegated worker of the agent, whose assignment the application now knows."""
-        self.app.delegation = delegation
-        with self.db.transaction() as uow:
-            # The parent agent holds the capability to delegate; its worker acts under the parent's own profile.
-            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json, "
-                                   "'$.scope.global_capabilities', json('[\"read_global_context\",\"manage_delegated_assignments\"]')) "
-                                   "WHERE agent_id=?", (self.agent,))
-        delegation.selector_kinds = lambda operation: {'signoff_id': 'signoffs'}
-        scope = delegation.assignment_row['scope_json']
-        scope['record_ids']['signoffs'] = AnyRecord()
-        scope['kind'] = 'project' if delegation.assignment_row['project_id'] else 'global'
-        return delegation.context(self.agent_ctx)
-
     # -- which operations --------------------------------------------------------------------------------------------
 
     def test_every_agent_operation_naming_one_signoff_locates_it_and_says_so(self):
@@ -379,8 +339,7 @@ class TransportLookupTests(Harness):
         # The scope options' public ids are read from the database.
         runtime = NS(registry=self.registry, application=self.app, agent_context=agent_context, database=self.db)
         self.transport = mcp.MCPTransport(runtime, None, None)
-        self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()),
-                        delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        self.actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()))
 
     def shown(self, internal):
         """Agents over MCP are shown a record's public id, never its internal one."""

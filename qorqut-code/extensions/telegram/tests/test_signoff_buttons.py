@@ -95,8 +95,10 @@ class FakeApi:
     def get_updates(self, offset, timeout, allowed_updates=()):
         return self.updates
 
-    def send_message(self, chat_id, text, reply_to_message_id=None, message_thread_id=None, reply_markup=None):
-        self.sent.append({"chat_id": chat_id, "text": text, "thread": message_thread_id, "markup": reply_markup})
+    def send_message(self, chat_id, text, reply_to_message_id=None, message_thread_id=None, reply_markup=None,
+                     disable_notification=False):
+        self.sent.append({"chat_id": chat_id, "text": text, "thread": message_thread_id, "markup": reply_markup,
+                          "silent": disable_notification})
         result = {"message_id": 700 + len(self.sent), "chat": {"id": chat_id}}
         if message_thread_id is not None:
             result.update(message_thread_id=message_thread_id, is_topic_message=True)
@@ -611,6 +613,87 @@ class SendingTests(Fixture):
         self.assertTrue(self.bridge.dispatcher.dispatch_one(uploads=False))
         self.assertIsNone(self.api.sent[0]["markup"])
         self.assertIn(BROWSER_ACTION_HELP, self.api.sent[0]["text"])
+
+
+class RenotifyTests(Fixture):
+    """A Signoff the owner was already told about on Telegram does not notify him again while it is the same proposal."""
+
+    create_post = SendingTests.create_post
+
+    def send_all(self):
+        while self.bridge.dispatcher.dispatch_one(uploads=False):
+            pass
+
+    def retire_last(self, reason):
+        post = store.decode(self.read("SELECT * FROM telegram_signoff_posts ORDER BY rowid DESC LIMIT 1")[0])
+        with self.database.transaction() as uow:
+            self.bridge.signoff_bridge.retire(uow, post, reason, NOW)
+
+    def test_the_first_post_notifies(self):
+        self.create_post()
+        self.send_all()
+        self.assertFalse(self.api.sent[0]["silent"])
+
+    def test_the_same_proposal_posted_again_is_silent(self):
+        self.create_post()
+        self.send_all()
+        for reason in ("refreshed", "notify_cleared"):
+            with self.subTest(reason=reason):
+                self.retire_last(reason)
+                with self.database.read() as uow:
+                    row = dict(self.bridge.signoff_bridge.signoff(uow, self.bridge.runtime.signoffs.row["id"]))
+                item = {"id": row["id"], "review_project_id": None, "project_name": None, "project_slug": None,
+                        "proposal_revision": row["proposal_revision"], "payload_hash": row["payload_hash"],
+                        "status_revision": row["status_revision"]}
+                with self.database.transaction() as uow:
+                    self.assertTrue(self.bridge.signoff_bridge._create_post(uow, Context(), {"id": new_id()}, item,
+                                                                            store.get_state(uow), NOW))
+                self.send_all()
+                self.assertTrue(self.api.sent[-1]["silent"])
+
+    def test_a_snoozed_card_comes_back_with_a_sound(self):
+        post = self.create_post()
+        self.send_all()
+        self.retire_last("snoozed")
+        with self.database.transaction() as uow:
+            uow.connection.execute("DELETE FROM telegram_signoff_posts WHERE id!=?", (post["id"],))
+        signoff_id = post["signoff_id"]
+        with self.database.read() as uow:
+            row = dict(self.bridge.signoff_bridge.signoff(uow, signoff_id))
+        item = {"id": row["id"], "review_project_id": None, "project_name": None, "project_slug": None,
+                "proposal_revision": row["proposal_revision"], "payload_hash": row["payload_hash"],
+                "status_revision": row["status_revision"]}
+        with self.database.transaction() as uow:
+            self.bridge.signoff_bridge._create_post(uow, Context(), {"id": new_id()}, item, store.get_state(uow), NOW)
+        self.send_all()
+        self.assertFalse(self.api.sent[-1]["silent"])
+
+    def test_a_new_delivery_of_the_same_proposal_keeps_the_card(self):
+        post = store.decode(self.create_post())
+        self.send_all()
+        post = store.decode(self.read("SELECT * FROM telegram_signoff_posts WHERE id=?", post["id"])[0])
+        with self.database.read() as uow:
+            row = dict(self.bridge.signoff_bridge.signoff(uow, post["signoff_id"]))
+        item = {"id": row["id"], "proposal_revision": row["proposal_revision"], "payload_hash": row["payload_hash"],
+                "status_revision": row["status_revision"]}
+        newer = {"id": new_id()}
+        bridge = self.bridge.signoff_bridge
+        with self.database.transaction() as uow:
+            self.assertIsNone(bridge._retire_reason(uow, post, {row["id"]: (newer, item)}, NOW, self.owner))
+            self.assertTrue(bridge._follow_delivery(uow, post, newer))
+        kept = self.read("SELECT state, notification_id FROM telegram_signoff_posts WHERE id=?", post["id"])[0]
+        self.assertEqual(kept, {"state": "active", "notification_id": newer["id"]})
+        self.assertEqual(len(self.api.sent), 1)
+
+    def test_a_changed_proposal_still_replaces_the_card(self):
+        post = store.decode(self.create_post())
+        self.send_all()
+        post = store.decode(self.read("SELECT * FROM telegram_signoff_posts WHERE id=?", post["id"])[0])
+        item = {"id": post["signoff_id"], "proposal_revision": post["proposal_revision"] + 1,
+                "payload_hash": post["payload_hash"], "status_revision": post["expected_status_revision"]}
+        with self.database.read() as uow:
+            self.assertEqual(self.bridge.signoff_bridge._retire_reason(
+                uow, post, {post["signoff_id"]: ({"id": post["notification_id"]}, item)}, NOW, self.owner), "replaced")
 
 
 class DecisionKeyTests(unittest.TestCase):

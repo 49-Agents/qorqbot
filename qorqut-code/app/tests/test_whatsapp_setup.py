@@ -252,7 +252,7 @@ class DormantTest(Base):
 
     def test_sending_refuses_with_the_fixed_not_set_up_text(self):
         operations = WhatsAppSendOperations(NS(current_context=lambda ctx, uow: ctx), self.paths, NS())
-        agent = NS(principal_kind="agent", delegation_assignment_id=None, project_id=None, principal_id=AGENT)
+        agent = NS(principal_kind="agent", project_id=None, principal_id=AGENT)
         with self.assertRaises(DomainError) as caught:
             operations._access(agent, NS())
         self.assertEqual((caught.exception.code, str(caught.exception)), ("operation_unavailable", NOT_SET_UP))

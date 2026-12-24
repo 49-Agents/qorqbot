@@ -21,9 +21,9 @@ Binding cannot appear before the client has taken up a first message, and the ho
   nudge engine's attempt, the reminder claim, the Telegram queue, the broadcast delivery. The notice carries no input and no secret, so a failed open leaves every input exactly as it was, and an input is
   delivered once, by its own claim, never by the wake.
 
-The wake notice includes the current startup briefing when its material work state changed since the last briefing delivered
-to that conversation, or the last briefing is unknown. Qorqut's opening of a new conversation carries it too; an owner Chat
-message opens the session as itself and has no briefing attached.
+A wake that resumes an existing conversation carries no startup briefing: the inbox already delivers each new event, so the wake
+notice is sent alone. Only a new conversation carries the startup briefing (a wake/notice open that starts a fresh conversation,
+or Qorqut's opening of a new conversation); an owner Chat message opens the session as itself and has no briefing attached.
 
 An agent blocked on a context that stays too large (``docs/COMPACTION.md``, "Blocked") is opened only by the owner's own
 input and by Ordubashy's start and restart, each with one fresh conversation from the bounded opening; every other wake is
@@ -68,7 +68,7 @@ OFF_STATES = frozenset({"stopped"})
 NOT_WAKEABLE = frozenset({"stopped", "paused"})
 # The sources that are the owner's own words (they turn an off agent on; none opens an agent the product does not offer).
 OWNER_SOURCES = frozenset({"chat", "telegram"})
-# Open failures that repeat until someone changes something: what ``agents/unreachable.py`` tells Ordubashy about.
+# Open failures that repeat until someone changes something; pacing backs off between attempts.
 REPEATING = frozenset({"cli_unavailable", "cli_not_signed_in", "resume_failed", "resume_unavailable", "driver_unavailable"})
 # A host that is merely busy, starting or slow: asked again soon, never an alarm.
 TRANSIENT = frozenset({"open_busy", "session_opening", "open_timeout", "host_unverified", "session_starting", "session_closed",
@@ -90,7 +90,7 @@ def _utc() -> datetime:
 
 
 class OpenFailures:
-    """The streak of failed opens per agent, for ``agents/unreachable.py``: ``(code, since, count)`` while the last opens failed
+    """The streak of failed opens per agent: ``(code, since, count)`` while the last opens failed
     with one of the ``REPEATING`` codes. Memory only; a service restart starts the count again."""
 
     def __init__(self, clock=_utc):
@@ -150,7 +150,6 @@ class SessionOpener:
         self._cool: dict[str, tuple[float, str]] = {}
         self._streak: dict[str, int] = {}
         self._episodes: dict[str, str] = {}
-        self._briefings: dict[tuple[str, str], tuple[str, list]] = {}
         # The pinless owner message that last opened (or tried to open) each agent: ``agent_id -> (key, expires)``. A retry of it,
         # after the open gave up while the host kept starting, is admitted for the session that has come up.
         self._opens: dict[str, tuple[str, float]] = {}
@@ -373,7 +372,7 @@ class SessionOpener:
 
     def wake_quietly(self, profile: dict, source: str) -> None:
         """``wake`` in the background for a source that has no result to give (reminders, overseer, Ordubashy's inbox): whatever
-        stops it is already recorded for pacing and unreachable alerts."""
+        stops it is already recorded for pacing."""
         try:
             self.wake(profile, source)
         except DomainError:
@@ -413,48 +412,31 @@ class SessionOpener:
         return "live"
 
     def _bind_notice(self, profile, text, key, new_conversation, deadline, total, *, owner_open=False):
-        agent_id, delivered = profile['agent_id'], {}
+        agent_id = profile['agent_id']
 
         def first(opened):
-            rendered, material_hash, tasks = briefing.compose(self.runtime, agent_id)
-            conversation = opened.get('session_id')
-            with self._guard:
-                previous = self._briefings.get((agent_id, conversation)) if conversation else None
-            if previous is not None and material_hash is not None and previous[0] == material_hash:
+            if self._is_resumed(agent_id, opened, new_conversation):
                 return text
-            if previous is not None and material_hash is not None:
-                try:
-                    lines = briefing.removed(self.runtime, agent_id, previous[1], tasks)
-                    if lines:
-                        rendered += '\n\n' + '\n'.join(lines)
-                except Exception:  # noqa: BLE001 - a failed detail read must not stop a wake
-                    LOG.info('Changes to previous work of %s could not be read', agent_id, exc_info=True)
-                    material_hash = None
-            if len(rendered) > briefing.CHARACTERS:
-                rendered, material_hash, tasks = briefing.POINTER, None, []
-            delivered.update(conversation=conversation, material_hash=material_hash, tasks=tasks)
-            return text + '\n\n' + briefing.wrap(rendered)
+            return text + '\n\n' + briefing.wrap(briefing.compose(self.runtime, agent_id))
 
-        def sent():
-            delivered['sent'] = True
+        return self._bound(profile, text, key, new_conversation, deadline, total, owner_open=owner_open, prepare_first=first)
 
-        found = self._bound(profile, text, key, new_conversation, deadline, total, owner_open=owner_open,
-                            prepare_first=first, on_first=sent)
-        if delivered.get('sent'):
-            conversation = delivered.get('conversation') or self._selected_conversation(agent_id)
-            self.remember_briefing(agent_id, conversation, delivered.get('material_hash'), delivered.get('tasks', []))
-        return found
+    def _is_resumed(self, agent_id, opened, new_conversation):
+        if new_conversation:
+            return False
+        if isinstance(opened, dict) and opened.get('resumed') is not None:
+            return bool(opened['resumed'])
+        session_id = opened.get('session_id') if isinstance(opened, dict) else None
+        selected = self._selected_conversation(agent_id)
+        if session_id:
+            return selected is not None and session_id == selected
+        return selected is not None
 
     def _selected_conversation(self, agent_id):
         from .selection import selected
         with self.database.read() as uow:
             chosen = selected(uow.connection, agent_id)
         return chosen.conversation_id if chosen else None
-
-    def remember_briefing(self, agent_id, conversation, material_hash, tasks):
-        if conversation and material_hash is not None:
-            with self._guard:
-                self._briefings[(agent_id, conversation)] = (material_hash, tasks)
 
     # ----- replacing a conversation (Qorqbot's own compaction) --------------------------------------------------------
 
@@ -472,7 +454,7 @@ class SessionOpener:
 
         This is not an input source. An agent that is off or paused is refused (``agent_off``) and never turned on; nothing is
         turned off (the host is asked to close gracefully, as an idle close does); a failure is neither paced nor counted in the
-        streak ``agents/unreachable.py`` reads. Only ``closing`` is ever closed: when another conversation already runs (an
+        failure streak. Only ``closing`` is ever closed: when another conversation already runs (an
         earlier try got that far) it is only given the text. The fresh conversation becomes the selected one when it binds, as
         any new conversation does; until then the closed one stays selected, so a replacement that fails before that leaves the
         agent asleep and its next input resumes the conversation that was closed. ``DomainError`` when it was not replaced."""
@@ -495,11 +477,8 @@ class SessionOpener:
                 self._require_on(agent_id)                               # the owner may have ended it while it closed
                 running = None
             text = compose()
-            briefing_state = None
             if running is None and not handoff:
-                rendered, material_hash, tasks = briefing.compose(self.runtime, agent_id)
-                text += '\n\n' + briefing.wrap(rendered)
-                briefing_state = (material_hash, tasks)
+                text += '\n\n' + briefing.wrap(briefing.compose(self.runtime, agent_id))
             deadline = self._clock() + total
             self._bound(profile, text, key, running is None, deadline, total, handoff=handoff)
             # A session that was already bound when ``_bound`` looked was not given the text by it; the host keeps one copy of
@@ -508,8 +487,6 @@ class SessionOpener:
             fresh = self._conversation(agent_id)
             if not fresh or fresh == closing:
                 raise DomainError("not_replaced", "The closed conversation was opened again", retryable=True)
-            if briefing_state is not None:
-                self.remember_briefing(agent_id, fresh, *briefing_state)
             return fresh
 
     @_counted("restart")
@@ -576,7 +553,7 @@ class SessionOpener:
     # ----- the open itself --------------------------------------------------------------------------------------------
 
     def _bound(self, profile, text, key, new_conversation, deadline, total, *, handoff=False, owner_open=False,
-               prepare_first=None, on_first=None) -> str:
+               prepare_first=None) -> str:
         """Make the host ready, then wait for the session to bind; the first message goes to the host at once, since the host sends
         a session none of its own and nothing binds before the client has taken one up. Raises the manager's error."""
         agent_id = profile["agent_id"]
@@ -602,9 +579,9 @@ class SessionOpener:
                     self._wake_backend()
                 raise DomainError("session_starting", "The handoff is still opening this conversation", retryable=True)
         with self.admitted():
-            return self._opened_and_bound(profile, text, key, new_conversation, deadline, total, prepare_first, on_first)
+            return self._opened_and_bound(profile, text, key, new_conversation, deadline, total, prepare_first)
 
-    def _opened_and_bound(self, profile, text, key, new_conversation, deadline, total, prepare_first, on_first) -> str:
+    def _opened_and_bound(self, profile, text, key, new_conversation, deadline, total, prepare_first) -> str:
         agent_id, poll = profile["agent_id"], self._limits()[1]
         opened = self.managed.ensure_open(profile, timeout=total, new_conversation=new_conversation)
         if prepare_first is not None:
@@ -624,8 +601,6 @@ class SessionOpener:
             if not delivered:
                 self.managed.send_first(agent_id, text, message_uuid, deadline)
                 delivered = True
-                if on_first is not None:
-                    on_first()
             if now >= deadline:
                 raise DomainError("open_timeout", "The session did not become ready in time", retryable=True)
             self._sleep(poll)
@@ -653,6 +628,16 @@ class SessionOpener:
             return False
 
     # ----- one open at a time, pacing ---------------------------------------------------------------------------------
+
+    def forget(self, agent_id: str) -> None:
+        """Drop what is kept in memory for an agent that will not open again (a session that ended)."""
+        with self._guard:
+            lock = self._flights.get(agent_id)
+            if lock is not None and not lock.locked():
+                del self._flights[agent_id]
+            for table in (self._cool, self._streak, self._episodes, self._opens):
+                table.pop(agent_id, None)
+        self.failures.opened(agent_id)
 
     def _lock(self, agent_id: str) -> threading.Lock:
         with self._guard:

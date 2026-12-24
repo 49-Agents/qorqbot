@@ -19,7 +19,7 @@ TABLE_NAMES = ("inbox_changes", "broadcasts", "broadcast_deliveries", "agent_mes
 
 TABLE_SPECS = {
     "agent_messages": TableSpec(("id",), "project_id", False, None),
-    "broadcasts": TableSpec(("id",), "project_id"),
+    "broadcasts": TableSpec(("id",), "project_id", revision_column=None),
     "broadcast_deliveries": TableSpec(("broadcast_id", "occurrence", "recipient_id"), "project_id", revision_column=None),
     "inbox_changes": TableSpec(("id",), revision_column=None),
 }
@@ -99,22 +99,12 @@ BROADCAST_SCHEMA = (
  id TEXT PRIMARY KEY,
  project_id TEXT REFERENCES projects(id),
  sender_id TEXT NOT NULL REFERENCES principals(id),
- name TEXT NOT NULL,
  created_by TEXT NOT NULL REFERENCES principals(id),
  delivery TEXT NOT NULL CHECK(delivery IN ('inbox','input')),
  message TEXT NOT NULL CHECK(length(message) BETWEEN 1 AND 16000),
  recipients_json TEXT NOT NULL CHECK(json_valid(recipients_json)),
- timing_json TEXT NOT NULL CHECK(json_valid(timing_json)),
- status TEXT NOT NULL CHECK(status IN ('active','paused','cancelled')),
- max_occurrences INTEGER CHECK(max_occurrences IS NULL OR max_occurrences > 0),
- occurrence_count INTEGER NOT NULL DEFAULT 0 CHECK(occurrence_count >= 0),
- manual_count INTEGER NOT NULL DEFAULT 0 CHECK(manual_count >= 0),
- next_due_at TEXT,
- revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
- created_at TEXT NOT NULL,
- updated_at TEXT NOT NULL
+ created_at TEXT NOT NULL
 )""",
-    """CREATE INDEX broadcasts_due ON broadcasts(status,next_due_at)""",
     """CREATE TABLE broadcast_deliveries (
  broadcast_id TEXT NOT NULL REFERENCES broadcasts(id),
  occurrence INTEGER NOT NULL CHECK(occurrence > 0),
@@ -143,28 +133,19 @@ MESSAGE_SCHEMA = (
  body TEXT NOT NULL CHECK(length(body) BETWEEN 1 AND 24000),
  created_at TEXT NOT NULL,
  summary TEXT,
- delegation_assignment_id TEXT REFERENCES operational_assignments(id),
- delegation_generation INTEGER CHECK(delegation_generation IS NULL OR delegation_generation >= 1),
- delegation_binding_id TEXT REFERENCES operational_delegation_bindings(id),
- delegation_plan_revision INTEGER CHECK(delegation_plan_revision IS NULL OR delegation_plan_revision >= 1),
  current_sender_id TEXT NOT NULL REFERENCES principals(id),
  current_recipient_id TEXT NOT NULL REFERENCES principals(id)
 )""",
     """CREATE INDEX agent_messages_sender ON agent_messages(sender_id,event_id)""",
     """CREATE INDEX agent_messages_recipient ON agent_messages(recipient_id,event_id)""",
     """CREATE INDEX agent_messages_thread ON agent_messages(thread_id,event_id)""",
-    """CREATE INDEX agent_messages_delegation ON agent_messages(delegation_assignment_id,delegation_generation,event_id)""",
     """CREATE INDEX agent_messages_current_sender ON agent_messages(current_sender_id,event_id)""",
     """CREATE INDEX agent_messages_current_recipient ON agent_messages(current_recipient_id,event_id)""",
     """CREATE TRIGGER agent_messages_immutable_update BEFORE UPDATE ON agent_messages
 WHEN NEW.id IS NOT OLD.id OR NEW.event_id IS NOT OLD.event_id OR NEW.project_id IS NOT OLD.project_id
  OR NEW.sender_id IS NOT OLD.sender_id OR NEW.recipient_id IS NOT OLD.recipient_id
  OR NEW.reply_to IS NOT OLD.reply_to OR NEW.thread_id IS NOT OLD.thread_id OR NEW.body IS NOT OLD.body
- OR NEW.created_at IS NOT OLD.created_at OR NEW.summary IS NOT OLD.summary
- OR NEW.delegation_assignment_id IS NOT OLD.delegation_assignment_id
- OR NEW.delegation_generation IS NOT OLD.delegation_generation
- OR NEW.delegation_binding_id IS NOT OLD.delegation_binding_id
- OR NEW.delegation_plan_revision IS NOT OLD.delegation_plan_revision BEGIN
+ OR NEW.created_at IS NOT OLD.created_at OR NEW.summary IS NOT OLD.summary BEGIN
  SELECT RAISE(ABORT,'Agent messages are immutable'); END""",
     """CREATE TRIGGER agent_messages_immutable_delete BEFORE DELETE ON agent_messages BEGIN
  SELECT RAISE(ABORT,'Agent messages are immutable'); END""",

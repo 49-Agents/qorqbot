@@ -75,15 +75,6 @@ def _canonical_uuid(value) -> bool:
         return False
 
 
-def delegation_of(ctx) -> dict | None:
-    """The delegation of an authenticated invocation context: ``None`` for a direct caller, otherwise the binding, assignment and
-    generation it was authenticated with (a context cannot carry a partial triplet)."""
-    parts = (ctx.delegation_binding_id, ctx.delegation_assignment_id, ctx.delegation_generation)
-    if all(part is None for part in parts):
-        return None
-    return dict(zip(("binding_id", "assignment_id", "generation"), parts))
-
-
 def check_delegation(attribution: dict, code: str = "validation_error") -> None:
     """The attribution's closed ``delegation`` value: present, and ``None`` for a direct caller or exactly the delegated agent's
     binding ID, assignment ID (canonical UUIDs) and positive integer generation. No credential, lease or decision is part of it."""
@@ -154,8 +145,8 @@ def admit(builder, uow, *, plan: dict, content: str, plan_digest: str, reserved_
 
     ``plan`` is the host's normalized primitive plan (a JSON object that carries its own ``expected_revision``), ``content``
     its canonical source text and ``plan_digest`` the SHA-256 of that text's UTF-8 bytes. ``attribution`` is the original
-    caller (``principal_id`` must be the builder's caller, ``principal_kind`` the caller's kind, ``delegation`` the caller's own
-    authenticated delegation triplet or ``None``) and ``targets`` the frozen target evidence. ``project_id`` is the selected owning namespace and must be the caller's selected scope."""
+    caller (``principal_id`` must be the builder's caller, ``principal_kind`` the caller's kind, ``delegation`` always ``None``: it is
+    kept in the stored attribution, which the schema requires) and ``targets`` the frozen target evidence. ``project_id`` is the selected owning namespace and must be the caller's selected scope."""
     ctx = builder.ctx
     if project_id != ctx.project_id:
         _refuse("A graph edit is queued in the caller's selected scope", "forbidden")
@@ -167,8 +158,8 @@ def admit(builder, uow, *, plan: dict, content: str, plan_digest: str, reserved_
                    attribution, ctx.principal_id, targets)
     if attribution["principal_kind"] != ctx.principal.kind:
         _refuse("The graph edit's attribution must name its submitter")
-    if attribution["delegation"] != delegation_of(ctx):
-        _refuse("The graph edit's attribution must carry the delegation the caller was authenticated with", "forbidden")
+    if attribution["delegation"] is not None:
+        _refuse("The graph edit's attribution carries no delegation: durable delegation is gone", "forbidden")
     if reserved_event_id in taken_event_ids(uow):
         raise DomainError("conflict", "The reserved Context event ID is already used; prepare the edit again",
                           details={"reserved_event_id": reserved_event_id})

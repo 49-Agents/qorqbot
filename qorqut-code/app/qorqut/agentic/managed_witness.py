@@ -325,6 +325,11 @@ def validate(root, manifest_raw, standard, seeds, witnesses, selected):
     inv = _WitnessInventory(relocated_instructions=any(
         package['id'] == 'runtime-instructions' for package in standard['packages']),
         host_package='bazarlyk' if legacy_host else 'qorqut')
+    # Old witnessed sources included the retired terminal plugin as a core selection.
+    witnessed_core = set(CORE)
+    if any(package['id'] == 'imported-terminal-control' and package['native']['enabled']
+           for package in standard['packages']):
+        witnessed_core.add('agent-terminal-control')
     for source in standard['sources']:
         sid = source['id']
         name, prefix = _location(source)
@@ -332,7 +337,7 @@ def validate(root, manifest_raw, standard, seeds, witnesses, selected):
         # The content-library mapping is retired-only data: a retained update that witnessed content re-derives through it.
         # Never remove it while any binding or retained intent records the id.
         owner = {'email': 'email-management', 'content-library': 'content'}.get(sid, sid)
-        enabled = sid in {'host', 'roles'} or owner in (set(selected) | CORE)
+        enabled = sid in {'host', 'roles'} or owner in (set(selected) | witnessed_core)
         if component is None:
             if source['owner'] != owner or source['enabled'] is not enabled:
                 raise ValueError('Installed source ownership differs')
@@ -349,7 +354,7 @@ def validate(root, manifest_raw, standard, seeds, witnesses, selected):
                 or source['source_manifest_sha256'] != manifest_sha):
             raise ValueError('Standard source provenance differs from component')
         inv.sources[sid] = _WitnessSource(source, component, *mappings[name], witnesses[name]['used_files'], inv.diagnostics, manifest_sha)
-    actual = _compose_inventory(inv, set(selected) | CORE, (), None)
+    actual = _compose_inventory(inv, set(selected) | witnessed_core, (), None)
     if actual != standard:
         raise ValueError('Standard inventory differs from witnessed inputs')
     return manifest

@@ -51,7 +51,7 @@ from qorqut.watcher.seed import ensure_watcher, holder
 
 # Plugin id -> the role whose profiles must hold it. A fresh installation gives these to Ordubashy at seed
 # (``bootstrap/initialize.py: ORDUBASHY_PLUGINS``); a profile without them is given them here.
-ENSURED = {"agent-terminal-control": "ordubashy"}
+ENSURED = {}
 # Capabilities that were retired (``agents.models.RETIRED_GLOBAL_CAPABILITIES``) and that this release takes out of stored profiles.
 DROPPED_CAPABILITIES = ("manage_delegated_assignments",)
 

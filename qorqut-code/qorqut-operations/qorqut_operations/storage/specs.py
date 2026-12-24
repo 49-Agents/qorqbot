@@ -28,7 +28,8 @@ CORE_TABLES = {
     "apply_receipts": TableSpec(("id",)),
     "resource_claims": TableSpec(("target_namespace", "resource_type", "resource_id"), revision_column=None),
     "maintenance_state": TableSpec(("id",)),
-    "routines": TableSpec(("namespace", "id"), "project_id"),
+    # Timing, status and revision belong to the schedule with the same id.
+    "routines": TableSpec(("namespace", "id"), "project_id", revision_column=None),
     "routine_runs": TableSpec(("id",), "project_id"),
     "routine_slots": TableSpec(("namespace", "routine_id", "target_namespace")),
     "jobs": TableSpec(("id",), "project_id"),

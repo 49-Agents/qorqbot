@@ -46,15 +46,6 @@ CHILDREN = {"enum": ["close"],
 RESULT = {"type": "string", "minLength": 1, "maxLength": 1000,
           "description": "The outcome in one plain sentence for the owner, at most 240 characters. It becomes the Task's "
                          "status line and, when no note is given, the closing comment, so nothing else needs to repeat it."}
-DELEGATE = ("Hand a Task to the agent who will do it, in one write: that agent becomes the Task's recorded worker and the "
-            "brief is posted on the Task. handoff.state=queued confirms a required inbox delivery was saved for the worker; "
-            "it does not say the worker saw it or started. handoff.state=recorded confirms the assignment without a new "
-            "required delivery. Use this instead of a separate message plus a board entry; the Task stays yours to answer "
-            "for. After the owner's assignment decision, put the permitted Operations and Context reading guide or "
-            "a verified accessible index in brief. This is a shared Task comment. Keep private material out. "
-            "Use plan or template for an existing authorized procedure when applicable. Position "
-            "places the Task in the worker's queue. The result carries the timelines above the item (goal, decisions, "
-            "facts, progress), as tasks_get does.")
 
 
 def work(task) -> bool:
@@ -152,7 +143,7 @@ def closed_values(task, status, at) -> dict:
     return values
 
 
-__all__ = ["ALLOW_DUPLICATE", "CHILDREN", "CHILD_LIMIT", "DELEGATE", "OWNER_REQUESTED", "RESULT", "beneath", "check", "closed_at", "closed_values", "stalled", "work"]
+__all__ = ["ALLOW_DUPLICATE", "CHILDREN", "CHILD_LIMIT", "OWNER_REQUESTED", "RESULT", "beneath", "check", "closed_at", "closed_values", "stalled", "work"]
 
 
 def closed_at(uow, row):

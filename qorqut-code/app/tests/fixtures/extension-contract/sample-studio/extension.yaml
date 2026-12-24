@@ -1,0 +1,13 @@
+contract: 1
+id: sample_studio_work
+name: Sample studio work
+summary: Everyday work for a sample studio. Pages for its website, written by a session, and finished pages put online by Ordubashy after the owner's sign-off.
+version: 0.7.1
+delivery: downloadable
+platforms: [linux]
+requires:
+  qorqbot: ">=1.7.0"
+setup:
+  kind: none
+agents:
+  allowed: [ordubashy, global-worker, session]

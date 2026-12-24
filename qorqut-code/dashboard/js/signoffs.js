@@ -265,9 +265,27 @@ function sgPlatformPreview(s) {
 const SG_HIDDEN_KEY = /pass(word|wd|phrase|code)|secret|credential|private[_-]?key|authorization|(access|refresh|auth|api|bearer|session)[_-]?(token|key)|(^|[_-])tokens?$|content_base64|attachment[_-]?bytes|(^|[_-])bytes$/i;
 const SG_INTERNAL_KEY = /(^|[_-])(hash|digest|sha256|sha512|revision|etag|idempotency[_-]?key|request[_-]?id|principal[_-]?id|nonce|timestamp)s?($|[_-])|(^|[_-])(created|updated|applied|decided|deleted|last_attempt|first_seen|last_seen)_at$/i;
 const SG_LABELS = { status: 'Status', state: 'Status', assignee: 'Assignee', assignee_id: 'Assignee', assigned_to: 'Assignee', owner: 'Owner', schedule: 'Schedule', cron: 'Schedule',
-  permission: 'Permission', permissions: 'Permissions', tool_policy: 'Permission', role: 'Role', title: 'Title', name: 'Name', description: 'Description', due: 'Due date', due_date: 'Due date' };
+  permission: 'Permission', permissions: 'Permissions', tool_policy: 'Permission', role: 'Role', id: 'ID', title: 'Title', name: 'Name', description: 'Description', due: 'Due date', due_date: 'Due date',
+  task_ids: 'Tasks' };
 const SG_FIRST_CHANGES = 4;
 const sgPlain = v => !!v && typeof v === 'object' && !Array.isArray(v);
+const sgEmptyValue = v => v == null || v === '' || (Array.isArray(v) && !v.length);
+const sgIsCreationChange = change => !!change && change.kind === 'structured'
+  && change.resource?.resource_id === 'new'
+  && Array.isArray(change.fields) && change.fields.some(f => f && f.before == null && !sgEmptyValue(f.after))
+  && change.fields.every(f => !f || f.before == null);
+const sgCreationHeading = target => !target ? 'New item' : /^new\b/i.test(target) ? target : `New ${target[0].toLowerCase()}${target.slice(1)}`;
+const SG_CREATION_ORDER = new Map([
+  ['task', 0], ['tasks', 0], ['task_ids', 0],
+  ['workflow', 1], ['type', 2], ['toolkits', 3], ['client', 4], ['model', 5], ['effort', 6], ['arguments', 7], ['when', 8],
+  ['brief', 10],
+]);
+const SG_CREATION_ORDERS = {
+  agent_type: new Map([
+    ['id', 0], ['title', 1], ['description', 2], ['toolkits', 3], ['client', 4], ['model', 5], ['effort', 6], ['workflow', 7],
+    ['instructions', 10],
+  ]),
+};
 function sgEqual(a, b) {
   if (a === b) return true;
   if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => sgEqual(x, b[i]));
@@ -404,24 +422,34 @@ function sgInputExplanation(explanation) {
 function sgChangeRows(changes) {
   const rows = [];
   const target = change => change.resource && (typeof change.resource === 'string' ? change.resource : change.resource.label) || (change.resource && change.resource.resource_type ? sgLabel(change.resource.resource_type) : 'Change');
-  const add = (to, segments, before, after) => {
+  const add = (to, segments, before, after, create = false, resourceType = '') => {
     if (segments.some(k => SG_INTERNAL_KEY.test(k)) || sgEqual(before ?? null, after ?? null)) return;
-    if (segments.some(k => SG_HIDDEN_KEY.test(k))) { rows.push({ target: to, label: segments.map(sgLabel).join(' › '), hidden: true }); return; }
+    if (create && sgEmptyValue(after)) return;
+    const topKey = String(segments[0] || '').toLowerCase();
+    if (segments.some(k => SG_HIDDEN_KEY.test(k))) { rows.push({ target: to, resourceType, label: segments.map(sgLabel).join(' › '), hidden: true, create, topKey }); return; }
     if ((before == null || sgPlain(before)) && (after == null || sgPlain(after)) && (sgPlain(before) || sgPlain(after)) && segments.length < 6) {
-      for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) add(to, [...segments, k], before?.[k], after?.[k]);
+      for (const k of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) add(to, [...segments, k], before?.[k], after?.[k], create, resourceType);
       return;
     }
-    rows.push({ target: to, label: segments.map(sgLabel).join(' › '), before, after });
+    rows.push({ target: to, resourceType, label: segments.map(sgLabel).join(' › '), before, after, create, topKey });
   };
   for (const change of changes) {
     const to = target(change);
+    const resourceType = change.resource && typeof change.resource === 'object' ? (change.resource.resource_type || '') : '';
     if (change.kind === 'text') {
-      if (change.before !== change.after) rows.push({ target: to, label: 'Text', text: true, before: change.before, after: change.after });
-    } else for (const field of change.fields || []) if (field && typeof field.path === 'string') add(to, sgSegments(field.path), field.before, field.after);
+      if (change.before !== change.after) rows.push({ target: to, resourceType, label: 'Text', text: true, before: change.before, after: change.after });
+    } else {
+      const create = sgIsCreationChange(change);
+      for (const field of change.fields || []) if (field && typeof field.path === 'string') add(to, sgSegments(field.path), field.before, field.after, create, resourceType);
+    }
   }
   return rows;
 }
 function sgRowHtml(r) {
+  if (r.create) {
+    if (r.hidden) return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd><span class="sg-none">Value hidden</span></dd></div>`;
+    return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd>${sgValue(r.after)}</dd></div>`;
+  }
   if (r.hidden) return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd><span class="sg-none">Changed · value hidden</span></dd></div>`;
   if (r.text) {
     const body = r.after == null ? '<span class="sg-none">Removed</span>' : sgTextBlock(r.after, `Proposed text for ${r.target}`);
@@ -429,10 +457,13 @@ function sgRowHtml(r) {
   }
   return `<div class="sg-change"><dt>${esc(r.label)}</dt><dd><span class="sg-from">${sgValue(r.before)}</span><span class="sg-arrow" role="img" aria-label="changed to">→</span><span class="sg-to">${r.after == null ? '<span class="sg-none">Removed</span>' : sgValue(r.after)}</span></dd></div>`;
 }
-function sgRowGroups(rows) {
+function sgGroupRows(rows) {
   const groups = [];
-  for (const r of rows) { const last = groups[groups.length - 1]; if (last && last.target === r.target) last.rows.push(r); else groups.push({ target: r.target, rows: [r] }); }
-  return groups.map(g => `<section class="sg-change-group"><h4>${esc(g.target)}</h4><dl class="sg-changes">${g.rows.map(sgRowHtml).join('')}</dl></section>`).join('');
+  for (const r of rows) { const last = groups[groups.length - 1]; if (last && last.target === r.target) last.rows.push(r); else groups.push({ target: r.target, resourceType: r.resourceType || '', rows: [r] }); }
+  return groups;
+}
+function sgRowGroups(rows) {
+  return sgGroupRows(rows).map(g => `<section class="sg-change-group"><h4>${esc(g.target)}</h4><dl class="sg-changes">${g.rows.map(sgRowHtml).join('')}</dl></section>`).join('');
 }
 function sgJobRows(changes) {
   const rows = [];
@@ -455,6 +486,13 @@ function sgChangesHtml(preview) {
   if (!rows.length) {
     const jobs = all.every(change => type(change) === 'jobs') ? sgJobRows(all) : [];
     return jobs.length ? `<div class="sg-content sg-changes-wrap"><h3>Proposed change</h3>${jobs.map(r => `<section class="sg-change-group"><h4>${esc(r.target)}</h4><dl class="sg-changes"><div class="sg-change"><dt>${esc(r.label)}</dt><dd>${sgValue(r.value)}</dd></div></dl></section>`).join('')}</div>` : '';
+  }
+  if (rows.every(r => r.create)) {
+    return `<div class="sg-content sg-changes-wrap sg-create-wrap">${sgGroupRows(rows).map(g => {
+      const order = SG_CREATION_ORDERS[g.resourceType] || SG_CREATION_ORDER;
+      const ordered = [...g.rows].sort((a, b) => (order.get(a.topKey) ?? 9) - (order.get(b.topKey) ?? 9));
+      return `<section class="sg-change-group"><h3>${esc(sgCreationHeading(g.target))}</h3><dl class="sg-changes">${ordered.map(sgRowHtml).join('')}</dl></section>`;
+    }).join('')}</div>`;
   }
   const rest = rows.slice(SG_FIRST_CHANGES);
   return `<div class="sg-content sg-changes-wrap"><h3>Proposed change</h3>${sgRowGroups(rows.slice(0, SG_FIRST_CHANGES))}${rest.length ? `<details class="sg-more-changes"><summary>Show all changes (${rest.length} more)</summary>${sgRowGroups(rest)}</details>` : ''}</div>`;

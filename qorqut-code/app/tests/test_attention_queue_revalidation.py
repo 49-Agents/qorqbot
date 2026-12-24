@@ -18,7 +18,7 @@ from qorqut.extensions import Extension, ExtensionSet
 from qorqut.reply_notifications import replies
 import qorqut.reply_notifications as reply_notifications
 
-from private_thread_runtime import build_runtime, create, fill_row, invoke, reply, report_task
+from private_thread_runtime import build_runtime, create, fill_row, fire_due, invoke, reply, report_task, with_schedules
 
 try:
     from starlette.applications import Starlette
@@ -149,7 +149,7 @@ class RevalidationTests(unittest.TestCase):
         from qorqut.transport.http import HTTPAPI
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = runtime = build_runtime(Path(directory.name))
+        self.runtime = runtime = with_schedules(build_runtime(Path(directory.name)))
         self.addCleanup(runtime.database.close)
         runtime.changes = runtime.database.assembly.change_publisher
         attention_queue.watch(runtime.changes, runtime.selection)       # what the service does at start
@@ -214,12 +214,6 @@ class RevalidationTests(unittest.TestCase):
         tag, _ = self.first()
         source = {'type': 'signoff', 'id': self.signoff['id'], 'project_id': None}
 
-        def placement():
-            with runtime.database.transaction() as uow:
-                uow.connection.execute('INSERT INTO agent_viewbox_items(id,agent_id,canonical_link,link,title,created_at,placed_at,'
-                    'placement_sequence) VALUES(?,?,?,?,?,?,?,1)', (new_id(), coordinator, 'https://e/1', 'https://e/1', 'Board item',
-                    STAMP, STAMP))
-
         def presentation():
             with runtime.database.transaction() as uow:
                 uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.icon','star') WHERE agent_id=?",
@@ -244,7 +238,7 @@ class RevalidationTests(unittest.TestCase):
             runtime.changes.publish_wildcard()   # what the external-writer ticker does on its next second
 
         writes = {'a new coordinator reply': lambda: reply(runtime, self.signoff, 'Another answer'), 'a read boundary': read_boundary,
-                  'a new Signoff': lambda: create(runtime, title='Second'), 'a board placement': placement,
+                  'a new Signoff': lambda: create(runtime, title='Second'),
                   'an agent profile': presentation, 'an installation row': installation, 'another process': another_process}
         for name, write in writes.items():
             with self.subTest(write=name):
@@ -333,8 +327,9 @@ class RevalidationTests(unittest.TestCase):
     def test_a_reminder_falling_due_and_a_new_day_answer_fresh(self):
         runtime = self.runtime
         at = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-        created = runtime.application.invoke(runtime.owner, 'reminders_create', {'text': 'Call back', 'at': at},
-                                              InvocationOptions(idempotency_key=new_id()))
+        created = runtime.application.invoke(runtime.owner, 'schedules_message_set',
+            {'shape': 'reminder', 'target': 'owner', 'text': 'Call back', 'when': {'kind': 'once', 'at': at}},
+            InvocationOptions(idempotency_key=new_id()))
         self.assertEqual(created.status, 'ok', plain(created.error))
         tag, data = self.first()
         self.assertNotIn('reminder', {item['kind'] for item in data['items']})
@@ -342,8 +337,7 @@ class RevalidationTests(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(minutes=10)
         runtime.reminders.clock = lambda: later
         self.assert_unchanged(tag)
-        with runtime.database.transaction() as uow:
-            self.assertEqual(runtime.reminders.reconcile(uow)['fired'], 1)
+        self.assertEqual(fire_due(runtime, later), 1)
         tag, data = self.assert_fresh(tag)
         self.assertIn('reminder', {item['kind'] for item in data['items']})
         # The discard retention window moves with the day, so a new day is a new tag.

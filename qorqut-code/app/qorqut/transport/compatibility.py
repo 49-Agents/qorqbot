@@ -376,7 +376,7 @@ class DashboardCompatibility:
             checked_fields(body, {"pairs"}, {"pairs"})
             return JSONResponse({"ok": True, **self.local_files.replace_environment(context, body["pairs"])}, headers={"Cache-Control": "no-store"})
         if tail[:1] == ["routines"]:
-            return self.routine_post(context, tail[1:], body)
+            return self.routine_refused()
         if len(tail) == 4 and tail[0] == "learnings" and tail[2:] == ["intake", "retry"]:
             checked_fields(body, set())
             result = self.runtime.background.learnings.resume_intake(context, tail[1])
@@ -946,14 +946,30 @@ class DashboardCompatibility:
             return self.runtime.policy.context_for(context.principal_id, project_id=row["id"], review_project_id=row["id"], uow=uow)
 
     def routine_view(self, context, row):
+        """One script schedule as the dashboard's routine row: the program view over the schedule's own timing and status."""
         scope = "global" if row["scope"] == "global" else "project"
-        preview = self.data(context, "routines_preview", {"schedule": row["schedule"], "timezone": row["timezone"],
-            **({"scope": "global"} if scope == "global" else {})}) if row["status"] == "active" else {"slots": []}
+        next_at = row.get("next_at") if row["status"] == "active" else None
+        if row["status"] == "active" and not next_at and row.get("schedule"):
+            slots = self.data(context, "schedules_preview", {"when": {"kind": "cron", "cron": row["schedule"],
+                "timezone": row["timezone"]}})["slots"]
+            next_at = slots[0]["utc"] if slots else None
         return {**row, "scope": scope, "key": row["namespace"] + "/" + row["id"],
             "location": "global" if scope == "global" else "project:" + context.project_id,
             "review_scope": {"kind": "global"} if scope == "global" else {"kind": "project", "project_id": context.project_id}, "when": row["schedule"], "tz": row["timezone"], "zone": row["timezone"],
-            "next": preview["slots"][0]["utc"] if preview["slots"] else None, "timeout": row["timeout_seconds"],
-            "why": row["metadata_json"].get("why", ""), "run": [row["program"]], "commit": []}
+            "next": next_at, "timeout": row["timeout_seconds"],
+            "why": row.get("why", ""), "run": [row["program"]], "commit": []}
+
+    def script_rows(self, context, *, global_scope):
+        """The script schedules the dashboard lists (ended ones are not shown), as old-shaped routine rows."""
+        def listed(ctx, scope):
+            found = self.collection(ctx, "schedules_list", {"kind": "script"}, key="schedules")
+            return [item["routine"] for item in found if item.get("routine") and item["status"] != "ended" and item["scope"] == scope]
+        if global_scope:
+            return listed(context, "global")
+        rows = listed(context, "project")
+        if "manage_global_routines" in context.global_capabilities:
+            rows.extend(listed(replace(context, project_id=None, review_project_id=None), "global"))
+        return rows
 
     run_view = staticmethod(run_view)
 
@@ -961,15 +977,16 @@ class DashboardCompatibility:
     def _routine_context(uow):
         projects = {row["id"]: row["slug"] for row in uow.connection.execute("SELECT id,slug FROM projects")}
         definitions = {(row["namespace"], row["id"]): {"name": row["name"], "timezone": row["timezone"]}
-            for row in uow.connection.execute("SELECT namespace,id,name,timezone FROM routines")}
+            for row in uow.connection.execute("SELECT r.namespace,r.id,r.name,json_extract(s.when_json,'$.timezone') AS timezone "
+                                              "FROM routines r LEFT JOIN schedules s ON s.id=r.id")}
         return projects, definitions
 
     def routine_history(self, context, *, limit=50, global_scope=False, routine_id=None, hourly=False):
-        args = {"routine_id": routine_id} if routine_id else {}
-        args.update(view="hourly" if hourly else "recent", limit=limit or 200)
-        records = [] if global_scope else self.data(context, "routines_runs", args)["items"]
+        args = {"schedule_id": routine_id} if routine_id else {}
+        args.update(runs=True, view="hourly" if hourly else "recent", limit=limit or 200)
+        records = [] if global_scope else self.data(context, "schedules_history", args)["runs"]
         if global_scope or "manage_global_routines" in context.global_capabilities:
-            records.extend(self.data(context, "routines_runs", {**args, "scope": "global"})["items"])
+            records.extend(self.data(context, "schedules_history", {**args, "scope": "global"})["runs"])
         # A project history read may contain this project's global executions.
         # Global aggregation requires the explicit capability above; never label
         # a partial project-only cost as the total for a global routine.
@@ -1048,7 +1065,7 @@ class DashboardCompatibility:
 
     def routine_processes_view(self, context, *, global_scope):
         """current/queued/invalid only, straight from BackgroundService.status():
-        no routines_list, no routine_history(), no schedule previews. Root asks
+        no schedules_list, no routine_history(), no schedule previews. Root asks
         for the global-scoped job pool (project_id=None); a project asks for
         its own. Unlike routine_status(), status() is not routine-linked-jobs-
         only -- current/recent can be any job kind for that scope -- which is
@@ -1065,9 +1082,7 @@ class DashboardCompatibility:
             if request.query_params.get("view") == "processes":
                 return revalidated(request, self.runtime.changes, {"jobs_routines"}, context.project_id,
                     lambda: JSONResponse(self.routine_processes_view(context, global_scope=global_scope)))
-            rows = self.collection(context, "routines_list", scope)
-            if not global_scope and "manage_global_routines" in context.global_capabilities:
-                rows.extend(self.collection(context, "routines_list", {"scope": "global"}))
+            rows = self.script_rows(context, global_scope=global_scope)
             status = self.background.routine_status(context) if self.background else {"current": None, "queued": [], "invalid": [], "error": "Background service is not attached"}
             current = status["current"]
             programs = [{key: value for key, value in program.definition.items() if key in {"id", "version", "input_schema", "scope_kinds", "timeout_seconds", "unavailable_reason"}}
@@ -1079,40 +1094,23 @@ class DashboardCompatibility:
         if tail == ["next"]:
             args = {**scope, "schedule": request.query_params.get("when", request.query_params.get("schedule", "")),
                 "timezone": request.query_params.get("tz") or request.query_params.get("timezone") or "UTC"}
-            return JSONResponse({"next": self.data(context, "routines_preview", args)["slots"]})
+            return JSONResponse({"next": self.data(context, "schedules_preview", {"when": {"kind": "cron", "cron": args["schedule"],
+                "timezone": args["timezone"]}})["slots"]})
         if tail == ["runs"] or len(tail) == 2 and tail[1] == "runs":
             limit = integer_parameter(request.query_params.get("n", "50"), "Run limit", 1, 200)
             return JSONResponse(self.routine_history(context, limit=limit, global_scope=global_scope,
                 routine_id=tail[0] if len(tail) == 2 else None))
         if len(tail) == 1:
-            return response(self.invoke(context, "routines_get", {**scope, "routine_id": tail[0]}))
+            found = self.data(context, "schedules_get", {"schedule_id": tail[0]})["schedule"]
+            if found["kind"] != "script" or not found.get("routine"):
+                raise DomainError("not_found", "Routine does not exist in this scope")
+            return JSONResponse({"routine": found["routine"]})
         raise DomainError("not_found", "Routine endpoint is not registered")
 
-    def routine_post(self, context, tail, body, *, global_scope=False):
-        if tail:
-            raise DomainError("not_found", "Routine action is not registered")
-        scope = {"scope": "global"} if global_scope else {}
-        allowed = {"op", "id", "definition", "review_project_id", "job_id", "target_project_id"} | OPTIONS
-        checked_fields(body, allowed, {"op"})
-        if "review_project_id" in body and body["review_project_id"] != context.project_id:
-            raise DomainError("validation_error", "Review destination is determined by routine ownership")
-        operation = {"add": "routines_create", "set": "routines_update", "pause": "routines_pause", "resume": "routines_resume",
-            "rm": "routines_delete", "run": "routines_run", "stop": "routines_stop"}.get(body["op"])
-        if operation is None:
-            raise DomainError("validation_error", "Unknown routine operation")
-        args, revision = dict(scope), None
-        if operation != "routines_create":
-            before = self.data(context, "routines_get", {**scope, "routine_id": body.get("id")})["routine"]
-            args["routine_id"], revision = before["id"], before["revision"]
-        if operation in {"routines_create", "routines_update"}:
-            if "definition" not in body:
-                raise DomainError("validation_error", "Routine editing requires a registered program and typed definition; shell commands are retired")
-            args["definition"] = body["definition"]
-        for key in ("job_id", "target_project_id"):
-            if key in body:
-                args[key] = body[key]
-        result = self.invoke(context, operation, args, self.options(body, revision=revision))
-        return response(result)
+    def routine_refused(self):
+        """The dashboard only reads routines (script schedules): they are created, changed, paused, run and stopped through the
+        ``schedules_*`` tools, so no route here writes them."""
+        raise DomainError("not_found", "Routines are read-only here; Ordubashy and the owner manage them as script schedules")
 
     def background_global(self, request, context, parts, body):
         if self.background is None:
@@ -1136,13 +1134,9 @@ class DashboardCompatibility:
         if parts[:2] == ["root", "routines"]:
             if "manage_global_routines" not in context.global_capabilities:
                 raise DomainError("forbidden", "Global routines require the registered global capability")
-            return self.routine_get(request, context, parts[2:], global_scope=True) if request.method == "GET" else self.routine_post(context, parts[2:], body, global_scope=True)
-        if parts == ["routines", "run"] and request.method == "POST":
-            checked_fields(body, {"location", "id", "review_project_id"} | OPTIONS, {"location", "id"})
-            return self.routine_post(context, [], {key: value for key, value in {**body, "op": "run"}.items() if key != "location"}, global_scope=global_scope)
-        if parts == ["routines", "kill"] and request.method == "POST":
-            checked_fields(body, {"location", "id", "job_id", "review_project_id", "target_project_id"} | OPTIONS, {"id", "job_id"})
-            return self.routine_post(context, [], {key: value for key, value in {**body, "op": "stop"}.items() if key != "location"}, global_scope=global_scope)
+            return self.routine_get(request, context, parts[2:], global_scope=True) if request.method == "GET" else self.routine_refused()
+        if parts[:1] == ["routines"] and request.method == "POST":
+            self.routine_refused()
         if parts == ["routines", "costs"] and request.method == "GET":
             args = {}
             if request.query_params.get("days"):
@@ -1150,7 +1144,7 @@ class DashboardCompatibility:
                 args["since"] = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
             elif request.query_params.get("since"):
                 args["since"] = request.query_params["since"]
-            return JSONResponse(self.data(context, "routines_costs", args))
+            return JSONResponse(self.data(context, "schedules_script_costs", args))
         if parts == ["routines"] and request.method == "GET":
             return self.routine_get(request, context, [])
         if parts in (["filer"], ["bridge", "status"]) and request.method == "GET":

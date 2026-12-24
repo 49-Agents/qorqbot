@@ -6,33 +6,32 @@ keep schedules that make runs. The agent that was given a run reads it (``workfl
 (``composition.policy._workflow_runs``); each handler proves the exact identity again (``access.py``).
 
 A request starts the engine run at once, under the host's own actor. The engine takes the instruction store's lock, which must
-never be waited for inside the database's write transaction, so the call is made in the operation's ``external`` stage
-(``agents/task_plans.py`` does the same): after authorization, outside any transaction, before the short write transaction that
-saves the record. The run id is made from the caller and the idempotency key, so a request that is repeated finds the engine
-run it already started instead of starting another.
+never be waited for inside the database's write transaction, so the call is made in the operation's ``external`` stage: after
+authorization, outside any transaction, before the short write transaction that saves the record. The run id is made from the
+caller and the idempotency key, so a request that is repeated finds the engine run it already started instead of starting another.
 
 ``workflow_run_get`` answers with the record and a part read from the engine: the workflow's own text, its steps as the step
 operations answer them, the step in hand with its context and notes, and the arguments the run asks for now (``steps.py``). The
 agent works the steps with ``workflow_step_done`` and ``workflow_run_supply``, and Ordubashy and the owner decide with
-``workflow_step_confirm`` and ``workflow_step_skip``: all four go through the host's step runner (``agents/step_runner.py``), as
-a Task's plan does. The request runs the first step's context and ``started`` hooks right after the engine run is started.
+``workflow_step_confirm`` and ``workflow_step_skip``: all four go through the host's step runner (``agents/step_runner.py``). The
+request runs the first step's context and ``started`` hooks right after the engine run is started.
 """
 from __future__ import annotations
 
-from datetime import datetime
 import threading
 from uuid import NAMESPACE_URL, uuid5
-from zoneinfo import ZoneInfo
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import PlanBuilder, apply_records, ref, schema, timestamp, utc_clock
-from qorqut_operations.background.schedule import RoutineError, next_slot, parse_cron
-from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.contracts import DomainError, plain
+
+from qorqut.schedules.operations import register as register_schedules
+from qorqut.sessions import store
 
 from . import access, inbox
 from .engine import check_arguments, needs, unfinished
 from .runs import WorkflowRuns
-from .schema import RUN_STATES, RUNS, SCHEDULES, SESSIONS
+from .schema import RUN_STATES, RUNS, SESSIONS
 from .steps import DESCRIPTIONS as STEP_DESCRIPTIONS, WorkflowRunSteps
 
 GLOBAL = {'scope': {'const': 'global'}}
@@ -49,11 +48,11 @@ OUTCOME_LIMIT = 256
 
 DESCRIPTIONS = {
     'workflow_run_request': (
-        'Ask for a run of a saved workflow by an agent: workflow (package-id/entry-id), agent_id (an active permanent worker, '
-        'or the Learning Applier; never Ordubashy), arguments the workflow takes before it starts, and session, current (in '
-        'the agent\'s conversation) or fresh (in a conversation opened for this run alone), which the workflow\'s own run '
-        'block decides when left out. The run waits until the agent has no running workflow run, and, for a fresh '
-        'conversation, no Task in progress. A workflow that still needs arguments before it can start is refused, naming them.'),
+        'Ask for a run of a saved workflow by the Learning Applier (agent_id): workflow (package-id/entry-id), arguments the '
+        'workflow takes before it starts, and session, current (in its conversation) or fresh (in a conversation opened for this '
+        'run alone), which the workflow\'s own run block decides when left out. The run waits until the Learning Applier has no '
+        'running workflow run. Every other run is a session: start one with sessions_start (workflow, arguments). A workflow that '
+        'still needs arguments before it can start is refused, naming them.'),
     'workflow_run_get': (
         'Read a workflow run: the record, the workflow\'s description and added text, its steps with their states (the step in '
         'hand carries its context, the sources handed over with it, and its notes, the texts its hooks handed to you), the '
@@ -71,20 +70,6 @@ DESCRIPTIONS = {
         'workflow\'s output schema asks for. Every step must be finished first; the answer names the ones that are not. An '
         'output that does not match the schema is refused with the reason. Ordubashy is told the run is finished. Call it '
         'once, as the last step.'),
-    'workflow_schedule_set': (
-        'Make a schedule that asks for a run of a saved workflow by an agent: workflow, agent_id, cron (five fields), timezone '
-        '(an IANA name; the owner\'s own when left out) and arguments each run is given. With schedule_id the schedule is '
-        'replaced. A time that has just passed when the schedule is made runs; later, only the latest time missed while '
-        'the service was down runs, and none while a run of the schedule is still waiting or running. For the owner and '
-        'Ordubashy.'),
-    'workflow_schedule_pause': (
-        'Pause a schedule (paused true) or resume it (paused false). A resumed schedule runs only a time that has just passed, '
-        'never the ones it missed while paused. For the owner and Ordubashy.'),
-    'workflow_schedule_remove': (
-        'Remove a schedule. Runs it already made are not changed. For the owner and Ordubashy.'),
-    'workflow_schedules_list': (
-        'List the schedules of workflow runs with their next time, and the time zone used when a schedule names none. For the '
-        'owner and Ordubashy. Changes nothing.'),
     **STEP_DESCRIPTIONS,
 }
 
@@ -98,36 +83,9 @@ def run_view(run: dict) -> dict:
             'closed_at': run['closed_at'], 'result': run['result_json']}
 
 
-def schedule_view(schedule: dict, zone: str, now: datetime) -> dict:
-    found = {'id': schedule['id'], 'workflow': schedule['workflow_ref'], 'agent_id': schedule['agent_id'],
-             'cron': schedule['cron'], 'timezone': schedule['timezone'], 'arguments': schedule['arguments_json'],
-             'status': schedule['status'], 'paused_reason': schedule['paused_reason'], 'last_slot': schedule['last_slot'],
-             'created_by': schedule['created_by'], 'created_at': schedule['created_at'], 'updated_at': schedule['updated_at']}
-    if schedule['status'] == 'active':
-        try:
-            found['next_at'] = next_slot(schedule['cron'], now, schedule['timezone'] or zone).isoformat(timespec='seconds') \
-                .replace('+00:00', 'Z')
-        except RoutineError:
-            found['next_at'] = None
-    return found
-
-
 def request_run_id(ctx, options) -> str:
     """The id of the run a request makes, and the key of its engine run: one per caller and idempotency key."""
     return str(uuid5(NAMESPACE_URL, f'workflow-run:{ctx.principal_id}:{options.idempotency_key}'))
-
-
-def check_when(cron: str, timezone: str | None) -> None:
-    """Refuse a schedule time that is not five cron fields, or a zone that is not an IANA name."""
-    try:
-        parse_cron(cron)
-    except RoutineError as error:
-        raise DomainError('validation_error', f'The cron is not five fields (minute hour day month weekday): {error}') from None
-    if timezone is not None:
-        try:
-            ZoneInfo(timezone)
-        except (KeyError, ValueError, OSError):
-            raise DomainError('validation_error', f'{timezone} is not an IANA time zone name, such as Europe/Berlin') from None
 
 
 class WorkflowRunOperations:
@@ -169,17 +127,9 @@ class WorkflowRunOperations:
         write('workflow_run_finish', {'run_id': IDENTITY, 'summary': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
                                       'output': {'description': 'The result, as the workflow\'s output schema asks for it.'}},
               ('run_id', 'summary'), self.finish_prepare, self.finish_apply, exposure=agent, external=self.finish_external)
-        write('workflow_schedule_set', {'workflow': WORKFLOW, 'agent_id': IDENTITY,
-                                        'cron': {'type': 'string', 'minLength': 9, 'maxLength': 100},
-                                        'timezone': {'type': 'string', 'minLength': 1, 'maxLength': 100},
-                                        'arguments': ARGUMENTS, 'schedule_id': IDENTITY}, ('workflow', 'agent_id', 'cron'),
-              self.schedule_prepare, self.schedule_apply, external=self.schedule_external)
-        write('workflow_schedule_pause', {'schedule_id': IDENTITY, 'paused': {'type': 'boolean'}}, ('schedule_id', 'paused'),
-              self.pause_prepare, self.pause_apply)
-        write('workflow_schedule_remove', {'schedule_id': IDENTITY}, ('schedule_id',), self.remove_prepare, self.remove_apply)
-        read('workflow_schedules_list', {}, (), self.schedules_list)
         self.steps.register(write)
         self.runtime.workflow_runs = self.runs
+        register_schedules(self.runtime, clock=self.clock, runs=self.runs)
         return self
 
     def builder(self, ctx, name, args, title):
@@ -214,18 +164,11 @@ class WorkflowRunOperations:
             raise DomainError('not_found', 'No workflow run has this id; workflow_runs_list shows them')
         return found
 
-    @staticmethod
-    def schedule(uow, identity) -> dict:
-        found = uow.repository(SCHEDULES).get(identity)
-        if found is None:
-            raise DomainError('not_found', 'No schedule has this id; workflow_schedules_list shows them')
-        return found
-
     # ----- asking for a run ---------------------------------------------------------------------------------------------
 
     def request_prepare(self, ctx, args, options, uow):
         ctx, kind = access.requester(self.app, ctx, uow)
-        refused = access.refusal(uow.connection, args['agent_id'])
+        refused = access.applier_refusal(uow.connection, args['agent_id'])
         if refused:
             raise DomainError('validation_error', refused)
         builder = self.builder(ctx, 'workflow_run_request', args, 'Ask for a workflow run')
@@ -244,7 +187,7 @@ class WorkflowRunOperations:
         values, identity = plain(plan.changes[0].values), plan.changes[0].resource.resource_id
         with self.app.database.read() as uow:
             access.requester(self.app, ctx, uow)
-            refused = access.refusal(uow.connection, values['agent_id'])
+            refused = access.applier_refusal(uow.connection, values['agent_id'])
         if refused:
             raise DomainError('validation_error', refused)
         selection = self.engine.selection(values['agent_id'])
@@ -340,6 +283,11 @@ class WorkflowRunOperations:
                 settled = True
             except DomainError:
                 pass          # the workflow store is busy: the cancellation is recorded and the outside pass cancels the engine run
+        if run['state'] == 'running' and getattr(self.runtime, 'sessions', None) is not None:
+            with self.app.database.read() as uow:
+                session = store.get(uow.connection, run['agent_id'])
+            if session is not None and session['state'] in store.LIVE_STATES:
+                self.runtime.sessions.close_host(run['agent_id'])      # a cancelled run ends its session
         self.keep(plan, settled)
 
     def cancel_apply(self, ctx, plan, uow):
@@ -352,7 +300,11 @@ class WorkflowRunOperations:
             'result_json': {'reason': args.get('reason') or 'The run was cancelled', 'code': 'cancelled'}})
         # A step handed in for confirmation no longer waits: what told the coordinator of it is settled.
         inbox.settle_submissions(uow, run['id'], at=now)
-        if run['state'] == 'running':
+        session = store.get(uow.connection, run['agent_id'])
+        if session is not None:
+            if session['state'] in store.OPEN_STATES:
+                store.change(uow.connection, session['id'], state='ended', ended_at=now, end_reason='cancelled')
+        elif run['state'] == 'running':
             inbox.tell(uow, inbox.CANCELLED, run['id'], f'Workflow run {run["id"]} ({run["workflow_ref"]}) was cancelled: '
                        f'{args.get("reason") or "no reason was given"}. Stop working on it.', run['agent_id'],
                        actor_id=ctx.principal_id)
@@ -411,86 +363,17 @@ class WorkflowRunOperations:
         uow.repository(RUNS).update(run['id'], {'state': 'done', 'finished_at': now, 'engine_settled_at': now,
                                                 'result_json': {'summary': args['summary'], 'output': args.get('output')}})
         name = (uow.repository('principals').get(run['agent_id']) or {}).get('display_name') or 'An agent'
+        session = store.get(uow.connection, run['agent_id'])
+        if session is not None:
+            if session['state'] in store.LIVE_STATES and session['end_reason'] != 'done':
+                # The run of a session is the session's work: finishing it reports done and ends the session after this turn.
+                # That update is the coordinator's one notice (with the result): no second one.
+                self.runtime.sessions.report_in_uow(uow, session, 'done', args['summary'], args.get('output'))
+            return {'run': run_view(uow.repository(RUNS).get(run['id']))}
         # The acting principal is never told, so a coordinator who finishes the run himself hears nothing.
         inbox.tell_coordinator(uow, inbox.FINISHED, run['id'], f'Workflow run finished: {run["workflow_ref"]} by {name}. '
                                f'{args["summary"]}', actor_id=ctx.principal_id)
         return {'run': run_view(uow.repository(RUNS).get(run['id']))}
-
-    # ----- schedules ----------------------------------------------------------------------------------------------------
-
-    def schedule_prepare(self, ctx, args, options, uow):
-        ctx, _ = access.requester(self.app, ctx, uow)
-        refused = access.refusal(uow.connection, args['agent_id'])
-        if refused:
-            raise DomainError('validation_error', refused)
-        check_when(args['cron'], args.get('timezone'))
-        before = self.schedule(uow, args['schedule_id']) if args.get('schedule_id') else None
-        identity, now = (before or {}).get('id') or new_id(), self.now()
-        builder = self.builder(ctx, 'workflow_schedule_set', args, 'Replace a workflow schedule' if before else 'Make a workflow schedule')
-        # A schedule that is made or replaced is looked at as for the first time: a time that has just passed runs.
-        values = {'workflow_ref': args['workflow'], 'agent_id': args['agent_id'], 'cron': args['cron'],
-                  'timezone': args.get('timezone'), 'arguments_json': args.get('arguments') or {}, 'status': 'active',
-                  'paused_reason': None, 'last_slot': None, 'updated_at': now}
-        if before is None:
-            values.update(id=identity, created_by=ctx.principal_id, created_at=now)
-        builder.record(SCHEDULES, identity, before, values, label='Workflow schedule')
-        return builder.build()
-
-    def schedule_external(self, ctx, plan):
-        """The same checks on the workflow, the agent and the arguments as a request makes, without starting an engine run:
-        the saved workflow's definition is read as the agent would see it and the arguments are held to it."""
-        values = plain(plan.changes[0].values)
-        with self.app.database.read() as uow:
-            access.requester(self.app, ctx, uow)
-            refused = access.refusal(uow.connection, values['agent_id'])
-        if refused:
-            raise DomainError('validation_error', refused)
-        definition = self.engine.definition(values['workflow_ref'], self.engine.selection(values['agent_id']))
-        check_arguments(definition, values['arguments_json'])
-
-    def schedule_apply(self, ctx, plan, uow):
-        access.requester(self.app, ctx, uow)
-        row = apply_records(ctx, plan, uow)[0]
-        return {'schedule': schedule_view(row, self.runs.zone, self.clock())}
-
-    def pause_prepare(self, ctx, args, options, uow):
-        ctx, kind = access.requester(self.app, ctx, uow)
-        before = self.schedule(uow, args['schedule_id'])
-        builder = self.builder(ctx, 'workflow_schedule_pause', args, 'Pause a workflow schedule' if args['paused'] else 'Resume a workflow schedule')
-        if args['paused']:
-            values = {'status': 'paused', 'paused_reason': f'Paused by {"the owner" if kind == access.OWNER else "Ordubashy"}'}
-        else:
-            refused = access.refusal(uow.connection, before['agent_id'])
-            if refused:
-                raise DomainError('validation_error', f'This schedule cannot be resumed: {refused}')
-            values = {'status': 'active', 'paused_reason': None, 'last_slot': None}
-        builder.record(SCHEDULES, before['id'], before, {**values, 'updated_at': builder.at}, label='Workflow schedule')
-        return builder.build()
-
-    def pause_apply(self, ctx, plan, uow):
-        access.requester(self.app, ctx, uow)
-        row = apply_records(ctx, plan, uow)[0]
-        return {'schedule': schedule_view(row, self.runs.zone, self.clock())}
-
-    def remove_prepare(self, ctx, args, options, uow):
-        ctx, _ = access.requester(self.app, ctx, uow)
-        before = self.schedule(uow, args['schedule_id'])
-        builder = self.builder(ctx, 'workflow_schedule_remove', args, 'Remove a workflow schedule')
-        builder.record(SCHEDULES, before['id'], before, {}, action='delete', label='Workflow schedule')
-        return builder.build()
-
-    def remove_apply(self, ctx, plan, uow):
-        access.requester(self.app, ctx, uow)
-        apply_records(ctx, plan, uow)
-        return {'removed': plain(plan.arguments)['schedule_id']}
-
-    def schedules_list(self, ctx, args, options, uow):
-        access.requester(self.app, ctx, uow)
-        zone, now = self.runs.zone, self.clock()
-        repository = uow.repository(SCHEDULES)
-        return {'schedules': [schedule_view(repository.get(row['id']), zone, now) for row in uow.connection.execute(
-                    f'SELECT id FROM {SCHEDULES} ORDER BY created_at, id')],
-                'time_zone': str(zone)}
 
 
 def register(runtime, *, clock=utc_clock, runs=None) -> WorkflowRunOperations:
@@ -498,4 +381,4 @@ def register(runtime, *, clock=utc_clock, runs=None) -> WorkflowRunOperations:
     return WorkflowRunOperations(runtime, clock=clock, runs=runs).register()
 
 
-__all__ = ['DESCRIPTIONS', 'WorkflowRunOperations', 'register', 'run_view', 'schedule_view']
+__all__ = ['DESCRIPTIONS', 'WorkflowRunOperations', 'register', 'run_view']

@@ -14,24 +14,21 @@ import unittest
 from unittest import mock
 
 from qorqut_operations.contracts import DomainError
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE
+from qorqut.agents.roles import SESSION_ROLE, ORDUBASHY_ROLE
 from qorqut.bootstrap import browser, mcp_reconnect
 from qorqut.browser import access as access_module, agent_browsers, operations, setup
 from qorqut.browser.access import BrowserAccess
-from qorqut.browser.handles import BrowserHandles, _compact
+from qorqut.browser.handles import BrowserHandles
 from qorqut.transport import mcp_presentation
 
 ORDUBASHY = "0a6f3c52-9d1e-4b7a-8c35-2f4e6d8b1a90"
 ATLAS = "8fdca155-2f3b-4735-800f-41624c6d26cc"
-ASSIGNMENT = "5d2e7c1a-6b30-4f9e-8a41-0c7d9e3b2f18"
 FOLDER = "work/browser/qorqut-test"
 REAL_VALIDATE = browser.validate_arguments
 
 
-def actor(principal_id, *, assignment=None):
-    return SimpleNamespace(principal=SimpleNamespace(id=principal_id), registration_id="registration", credential_id="credential",
-                           delegation_assignment_id=assignment, delegation_generation=1 if assignment else None,
-                           delegation_binding_id=None)
+def actor(principal_id):
+    return SimpleNamespace(principal=SimpleNamespace(id=principal_id), registration_id="registration", credential_id="credential")
 
 
 def step(code=0, stdout="ok", stderr="", took=0.0, raises=None, writes=None):
@@ -67,7 +64,7 @@ class BatchCase(unittest.TestCase):
         self.holding = False
         self.validated_before_first_run = None
         workers = [{"agent_id": ORDUBASHY, "name": "Ordubashy", "role": ORDUBASHY_ROLE},
-                   {"agent_id": ATLAS, "name": "Atlas", "role": GLOBAL_WORKER_ROLE}]
+                   {"agent_id": ATLAS, "name": "Atlas", "role": SESSION_ROLE}]
 
         def target(browser_key, owner):
             self.resolved.append((browser_key, owner))
@@ -204,18 +201,6 @@ class BatchRefusalTest(BatchCase):
         self.assertEqual((caught.exception.code, len(self.ran)), ("browser_failed", 1))
         self.assertIn("Another browser command", caught.exception.message)
 
-    def test_a_delegated_assignment_keeps_one_command_per_call(self):
-        class Turns:
-            def begin_action(self, *_arguments, **_keywords):
-                raise AssertionError("an intent was written for a refused batch")
-        self.access.turns = Turns()
-        with self.assertRaises(DomainError) as caught:
-            self.access._turn_command(actor(ATLAS, assignment=ASSIGNMENT), {"commands": [["click", "e1"]]}, turn_id="turn",
-                                      lease_id="lease", requester=ASSIGNMENT, generation=1, browser_key="configured:" + ATLAS,
-                                      owner_id=ASSIGNMENT)
-        self.assertEqual(caught.exception.code, "validation_error")
-        self.assertIn("one command per call", caught.exception.message)
-        self.assertEqual(self.ran, [])
 
 
 class BatchStopTest(BatchCase):
@@ -407,16 +392,6 @@ class BatchReplyTravelTest(BatchCase):
                                                                            "commands": FILL_THEN_ENTER})
         self.assertEqual(set(called), {"results", "exit_code", "stopped"})
         self.assertEqual((len(called["results"]), called["stopped"]["reason"]), (2, "exit_code"))
-
-    def test_the_compact_reply_keeps_results_and_stopped_and_still_drops_an_empty_artifacts(self):
-        reply = {**self.stopped_reply(), "artifacts": [], "stderr": ""}
-        compact = _compact(reply, "b0123456789ab", operation="command")
-        self.assertEqual(compact["results"], reply["results"])
-        self.assertEqual(compact["stopped"], reply["stopped"])
-        self.assertEqual(compact["exit_code"], 1)
-        self.assertNotIn("artifacts", compact)
-        self.assertNotIn("stderr", compact)
-        self.assertEqual(compact["results"][1]["stderr"], "e2 not found")     # a nested stderr is not an empty top-level one
 
     def test_the_mcp_envelope_does_not_reshape_it(self):
         reply = self.stopped_reply()

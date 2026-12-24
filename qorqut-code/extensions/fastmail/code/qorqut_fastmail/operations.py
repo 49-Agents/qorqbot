@@ -167,7 +167,7 @@ def forward_source(client, message_id):
 
 def account_authority(ctx, uow, resolver):
     """The one account gate: the installation owner, the configured ecosystem Ordubashy or an explicitly granted global worker."""
-    from qorqut.agents.worker_access import is_worker
+    from qorqut.agents.session_access import is_session
     if ctx.project_id is not None or CAPABILITY not in ctx.global_capabilities:
         raise DomainError("forbidden", "Fastmail requires the explicit Global account grant")
     installation = uow.repository("installation").get("service")
@@ -185,8 +185,8 @@ def account_authority(ctx, uow, resolver):
     from qorqut.management import ManagementService
     coordinator = profile.data["role"]["id"] == "ordubashy" and ManagementService._coordinator(uow) == ctx.principal_id
     if (profile.data["status"] != "active" or profile.scope.kind != "ecosystem"
-            or not (coordinator or is_worker(uow.connection, ctx.principal_id))):
-        raise DomainError("forbidden", "Fastmail requires the configured ecosystem Ordubashy or an authorized global worker")
+            or not (coordinator or is_session(uow.connection, ctx.principal_id))):
+        raise DomainError("forbidden", "Fastmail requires the configured ecosystem Ordubashy or a session started with it")
 
 
 def check_sender(identities, identity_id: str, from_address: str) -> dict:

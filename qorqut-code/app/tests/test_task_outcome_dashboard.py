@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from uuid import uuid4
 
 from qorqut.transport.http import HTTPAPI
-from test_task_closure_actions import Harness
+from task_harness import Harness
 
 from starlette.applications import Starlette
 from starlette.routing import Route

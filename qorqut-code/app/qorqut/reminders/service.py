@@ -1,18 +1,21 @@
-"""The shared host reminder service: one transport-independent store for the owner, Ordubashy and other registered agents.
+"""The shared host reminder service: the payload, authority and delivery side of reminders.
 
-A reminder is a definition row (recipient, text, optional link, one-off time or recurrence, snooze, the next durable due
-boundary and the one current due occurrence). Each due moment is an immutable occurrence row that earns at most one durable
-delivery receipt. Seven operations manage them; the inbox reconcile hook (``reconcile``) turns due boundaries into
-occurrences and hands each to ``ReminderDelivery``, which writes the existing inbox event or selected connector receipt in the same
-transaction. The service never sends anything itself.
+A reminder is a ``message`` schedule (the engine owns WHEN and STATUS: ``schedules.when_json``, ``next_at``, ``status``) plus a
+payload row in ``reminders`` with the SAME id (recipient, text, optional link, urgency, the one current due occurrence). Each due
+moment is an immutable occurrence row that earns at most one durable delivery receipt. The engine's message handler claims a due
+slot (``reminders.firing.claim``: it makes the occurrence); the reminder pass (``reconcile``, about every 3 seconds in the inbox
+reconcile hook) only PUBLISHES pending occurrences through ``ReminderDelivery``, which writes the existing inbox event or the
+selected connector receipt in the same transaction. Nothing here selects due reminders and the service never sends anything itself.
+
+The plain service functions the tools call, each inside the caller's write unit: ``create``, ``edit``, ``snooze``, ``dismiss``,
+``cancel``; the reads ``get``, ``list`` and ``due_for_queue``.
 
 Authority: the installation owner and the configured Ordubashy manage every reminder; any other agent manages only the
 reminders addressed to itself. ``creator_id`` stays the origin; ``authority_principal_id`` is whoever last authorized the
 schedule, recipient or a snooze, and is the principal delivery rechecks. Recipient, scheduling authority and the linked item's
 readability for both are rechecked when a delivery is published, when a queued owner delivery is admitted and when an inbox event
-is read; delegated identities never manage reminders."""
+is read; delegated identities never manage reminders. A session is never a recipient."""
 
-from qorqut_agentic.behavior.tool_help import text as instruction_text
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -21,45 +24,42 @@ import json
 import logging
 import time
 
-from qorqut_operations.application import OperationDescriptor
-from qorqut_operations.application.plans import PlanBuilder, UUID, page_position, schema, timestamp, utc_clock
+from qorqut_operations.application.plans import page_position, timestamp, utc_clock
 from qorqut_operations.project_lifecycle import is_archived_project
-from qorqut_operations.records.locate import LOCATED, Family, RecordLookup
-from qorqut_operations.records.references import KINDS, Ref, References
-from qorqut_operations.signoffs.lookup import reference_kind
 from qorqut_operations.contracts import DomainError, canonical_bytes, new_id, plain
 from qorqut.agents.global_scope import active_global
-from qorqut.agents.roles import WATCHER_REFUSAL, WATCHER_ROLE, is_watcher
-from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
+from qorqut.agents.roles import SESSION_REFUSAL, WATCHER_REFUSAL, WATCHER_ROLE, is_session, is_watcher
+from qorqut.management.identity import configured_ordubashy, installation_owner, is_active_installation_owner
 
 from . import timing
-from .views import legacy, record, stored_link
+from .firing import close_occurrence
+from .views import record, stored_link
 
 LOG = logging.getLogger(__name__)
 
-CREATE, GET, LIST, UPDATE, SNOOZE, DISMISS, CANCEL = (
-    "reminders_create", "reminders_get", "reminders_list", "reminders_update", "reminders_snooze", "reminders_dismiss", "reminders_cancel")
-OPERATIONS = (CREATE, GET, LIST, UPDATE, SNOOZE, DISMISS, CANCEL)
-STATES = ("scheduled", "due", "dismissed", "cancelled")
-ACTIVE = ("scheduled", "due")
+STATES = ("scheduled", "due", "paused", "dismissed", "cancelled")
+ACTIVE = ("scheduled", "due", "paused")
 DEFAULT_PAGE, MAX_PAGE, SCAN_CHUNK, SCAN_LIMIT = 25, 100, 100, 500
-# One reconcile pass is bounded: due boundaries turned into occurrences, publishes per recipient and in all, and wall time.
-FIRE_BATCH, PUBLISH_PER_RECIPIENT, PUBLISH_BATCH, PASS_SECONDS = 20, 5, 25, 1.5
-RETRY_BASE_SECONDS, RETRY_CAP_SECONDS, DEFER_SECONDS = 30, 900, 600
+# One reminder pass publishes a bounded number of occurrences: per recipient, in all, and in wall time.
+PUBLISH_PER_RECIPIENT, PUBLISH_BATCH, PASS_SECONDS = 5, 25, 1.5
+RETRY_BASE_SECONDS, RETRY_CAP_SECONDS = 30, 900
 DUE_SORT = "COALESCE(CASE WHEN state='due' THEN due_at END, next_at, due_at, created_at)"
+# The operation an agent recipient must still be allowed (when it exists) to be handed its own due notice, and the one the
+# scheduling authority of an agent-made reminder must still pass: the reminder tools of the ``schedules_*`` family.
+ACT = "schedules_message_snooze"
+AUTHORITY = "schedules_message_set"
+NAME_LIMIT = 100
 
-ID = {"type": "string", "minLength": 1, "maxLength": 200}
-REVISION = {"type": "integer", "minimum": 1}
-TEXT = {"type": "string", "minLength": 1, "maxLength": 240,
-        "description": instruction_text('service-one-concise-sentence-the-recipient-will-read-when')}
-AT = {"type": "string", "format": "date-time", "description": instruction_text('service-a-time-with-its-timezone-offset-for-example')}
-RECURRENCE = {"anyOf": [schema({"schedule": {"type": "string", "minLength": 9, "maxLength": 200,
-                                              "description": instruction_text('service-five-field-cron-minute-hour-day-of-month')},
-                                "timezone": {"type": "string", "minLength": 1, "maxLength": 100,
-                                             "description": instruction_text('service-iana-timezone-name-for-example-america-new-york')}},
-                               ("schedule", "timezone")), {"type": "null"}]}
-LINK = {"anyOf": [schema({"type": ID, "id": ID, "project_id": {"anyOf": [UUID, {"type": "null"}]}}, ("type", "id")),
-                  {"type": "null"}]}
+# The reminder as callers see it: payload row + its schedule. ``state`` is derived: due = an open occurrence on a schedule
+# that is not ended; an ended schedule is dismissed when its last occurrence closed that way, else cancelled.
+ROWS = (
+    "SELECT r.*, s.status AS sched_status, s.paused_reason AS paused_reason, s.next_at AS next_at, s.last_slot AS last_slot, "
+    "s.revision AS revision, s.updated_at AS updated_at, s.when_json AS when_text, "
+    "CASE WHEN r.current_occurrence_id IS NOT NULL AND s.status!='ended' THEN 'due' "
+    "WHEN s.status='ended' THEN CASE WHEN (SELECT o.close_reason FROM reminder_occurrences o WHERE o.reminder_id=r.id "
+    "ORDER BY o.created_at DESC, o.id DESC LIMIT 1)='dismissed' THEN 'dismissed' ELSE 'cancelled' END "
+    "WHEN s.status='paused' THEN 'paused' ELSE 'scheduled' END AS state "
+    "FROM reminders r JOIN schedules s ON s.id=r.id")
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,10 @@ def savepoint(uow, name):
     uow.connection.execute(f"RELEASE SAVEPOINT {name}")
 
 
+def when_text(value):
+    return canonical_bytes(value).decode("utf-8")
+
+
 class ReminderService:
     def __init__(self, runtime):
         self.runtime, self.app = runtime, runtime.application
@@ -93,49 +97,8 @@ class ReminderService:
         from .defaults import BrowserCleanupDefaults
         self.defaults = BrowserCleanupDefaults(self)
 
-    # ----- registration ------------------------------------------------------------------------------------------
-
     def register(self):
-        common = dict(supports_signoff=False, scope_kinds=frozenset({"project", "global"}), global_capability="read_global_context",
-                      exposure=frozenset({"mcp", "dashboard", "worker"}), resolve_namespace=lambda ctx, args: self.namespace(ctx))
-        write_fields = {
-            CREATE: ({"text": TEXT, "recipient_id": ID, "at": AT, "recurrence": RECURRENCE, "time_critical": {"type": "boolean"},
-                      "linked_item": LINK}, ("text",),
-                     instruction_text('service-create-a-reminder-for-yourself-the-owner-and')),
-            UPDATE: ({"reminder_id": UUID, "revision": REVISION, "text": TEXT, "recipient_id": ID, "at": AT, "recurrence": RECURRENCE,
-                      "time_critical": {"type": "boolean"}, "linked_item": LINK}, ("reminder_id", "revision"),
-                     instruction_text('service-change-a-reminder-using-its-current-revision-a')),
-            SNOOZE: ({"reminder_id": UUID, "revision": REVISION, "at": AT}, ("reminder_id", "revision", "at"),
-                     instruction_text('service-defer-a-scheduled-or-due-reminder-to-a')),
-            DISMISS: ({"reminder_id": UUID, "revision": REVISION, "occurrence_id": UUID}, ("reminder_id", "revision", "occurrence_id"),
-                      instruction_text('service-clear-the-current-due-occurrence-using-its-occurrence')),
-            CANCEL: ({"reminder_id": UUID, "revision": REVISION}, ("reminder_id", "revision"),
-                     instruction_text('service-stop-the-whole-reminder-or-series-and-discard')),
-        }
-        # A reminder named by its id runs in its own project (its receipt and policy scope are the record's) when the caller
-        # selected none. A caller that selected a project keeps being served: a reminder is loaded by its id alone.
-        lookup = RecordLookup(Family("reminders", "reminder_id", "reminders_get", "Reminder", scope_argument=None,
-                                     refuses_elsewhere=False))
-        located = dict(locate_scope=lookup)
-        # A linked item names its record by type and id; its project is found from the id.
-        links = References(Ref(("linked_item",)), kinds={**KINDS, "signoff": reference_kind(self.app.signoffs)})
-        for name, (fields, required, description) in write_fields.items():
-            self.app.registry.register(OperationDescriptor(name, schema(fields, required), **common,
-                **({**located, "description": description + LOCATED} if "reminder_id" in fields else {"description": description}),
-                **({"complete_references": links} if "linked_item" in fields else {}),
-                replay_validator=lambda ctx, args, replay, uow, op=name: self.replay(op, ctx, args, replay, uow),
-                prepare=lambda ctx, args, options, uow, op=name: self.prepare(op, ctx, args, uow), apply=self.apply))
-        self.app.registry.register(OperationDescriptor(GET, schema({"reminder_id": UUID}, ("reminder_id",)), **common, **located,
-            effect_kind="read", description=instruction_text('service-read-one-reminder-you-may-see-its-state') + LOCATED,
-            read=self.get))
-        self.app.registry.register(OperationDescriptor(LIST, schema({
-            "recipient_id": ID, "all_recipients": {"type": "boolean"}, "all_scopes": {"type": "boolean"},
-            "states": {"type": "array", "items": {"enum": list(STATES)}, "maxItems": 4, "uniqueItems": True},
-            "cursor": {"type": "string", "maxLength": 2000}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE}}),
-            **common, effect_kind="read", description=instruction_text('service-list-your-reminders-scheduled-and-due-by-default'),
-            read=self.list))
-        from .legacy import LegacyReminders
-        self.legacy = LegacyReminders(self).register()
+        """No tools live here any more (``schedules_*`` carry them): this only wires delivery and the runtime handles."""
         from .delivery import ReminderDelivery
         self.delivery = ReminderDelivery(self.runtime, self)
         self.app.reminders = self
@@ -150,8 +113,6 @@ class ReminderService:
 
     def caller(self, ctx, uow):
         ctx = self.app.current_context(ctx, uow)
-        if ctx.delegation_assignment_id is not None:
-            raise DomainError("forbidden", "Delegated identities cannot manage reminders")
         if ctx.principal_kind == "human":
             if not is_active_installation_owner(uow, ctx.principal_id, ctx.principal_kind):
                 raise DomainError("forbidden", "Only the installation owner and registered agents manage reminders")
@@ -160,28 +121,6 @@ class ReminderService:
             raise DomainError("forbidden", "Only the installation owner and registered agents manage reminders")
         return Access(ctx, "coordinator" if ctx.principal_id == configured_ordubashy(uow) else "agent")
 
-    def authorize_operation(self, ctx, operation, uow):
-        """The normal policy decision for ``operation`` in the caller's scope; an explicit deny or a missing grant refuses."""
-        decision = self.app.authorize(ctx, self.app.registry.get(operation), (), uow, namespace=self.namespace(ctx))
-        if decision.mode != "allow":
-            raise DomainError("forbidden", "That operation is not permitted by the active policy")
-
-    def replay(self, operation, ctx, args, replay, uow):
-        """Before a saved reminder result is returned again: the caller must still be allowed the operation, still reach the
-        reminder (a readdressed reminder is no longer an agent's), and still read the linked item the saved view carries."""
-        access = self.caller(ctx, uow)
-        self.authorize_operation(access.ctx, operation, uow)
-        self.check_saved(access, plain(args), plain(replay.data or {}).get("reminder"), uow)
-
-    def check_saved(self, access, args, saved, uow):
-        reminder_id = (saved or {}).get("reminder_id") or args.get("reminder_id")
-        if not reminder_id:
-            return
-        self.required(access, reminder_id, uow)
-        link = (saved or {}).get("linked_item")
-        if link is not None and self.read_link(access.ctx, link, uow) is None:
-            raise DomainError("forbidden", "The linked item is no longer readable; read the reminder again")
-
     def require_recipient(self, access, recipient_id):
         if not access.manager and recipient_id != access.ctx.principal_id:
             raise DomainError("forbidden", "Only the owner and Ordubashy may set reminders for another recipient")
@@ -189,6 +128,8 @@ class ReminderService:
     def refuse_watcher(self, uow, recipient_id):
         if is_watcher(uow.connection, recipient_id):
             raise DomainError("validation_error", WATCHER_REFUSAL)
+        if is_session(uow.connection, recipient_id):
+            raise DomainError("validation_error", SESSION_REFUSAL)
 
     def recipient_ok(self, uow, recipient_id, project_id, memo=None):
         """The recipient is the active owner, or an active agent that can act in the reminder's scope."""
@@ -227,8 +168,9 @@ class ReminderService:
         return decision.mode == "allow"
 
     def authority_ok(self, uow, row):
-        """The principal that last authorized the schedule or recipient may still do so: the owner, Ordubashy, or the agent
-        itself for its own reminder, and not denied. ``creator_id`` is origin only and grants nothing over a new recipient."""
+        """The principal that last authorized the schedule or recipient may still do so: the owner, Ordubashy (while it may still
+        set message schedules), or an agent for its own reminder. ``creator_id`` is origin only and grants nothing over a new
+        recipient."""
         authority = row["authority_principal_id"]
         principal = uow.connection.execute("SELECT kind,active FROM principals WHERE id=?", (authority,)).fetchone()
         if principal is None or not principal["active"]:
@@ -237,9 +179,10 @@ class ReminderService:
             return is_active_installation_owner(uow, authority, "human")
         if principal["kind"] != "agent":
             return False
-        if authority != row["recipient_id"] and authority != configured_ordubashy(uow):
-            return False
-        return self.permitted(uow, authority, row["project_id"], CREATE)
+        if authority == configured_ordubashy(uow):
+            return self.permitted(uow, authority, row["project_id"], AUTHORITY)
+        # An agent reminds only itself (its own reminder from before the move, or a snooze it set).
+        return authority == row["recipient_id"]
 
     def link_ok(self, uow, row):
         """The saved linked item, when there is one, is readable *now* by the authorizing principal and the recipient."""
@@ -329,9 +272,26 @@ class ReminderService:
     def memo():
         return {"names": {}, "links": {}, "recipients": {}}
 
+    def decode(self, raw, now=None):
+        """A joined row as a plain dict with the derived time fields: ``schedule``/``timezone`` (cron only), ``when`` and, while the
+        engine has not yet computed the first slot of a new or changed schedule, the ``next_at`` it will compute."""
+        row = dict(raw)
+        when = json.loads(row.pop("when_text"))
+        row["when"] = when
+        row["schedule"], row["timezone"] = (when["cron"], when["timezone"]) if when.get("kind") == "cron" else (None, None)
+        if row["next_at"] is None and row["sched_status"] == "active":
+            try:
+                if when["kind"] == "once":
+                    row["next_at"] = timing.stamp(timing.parse_at(when["at"]))
+                else:
+                    row["next_at"] = timing.stamp(timing.first_slot_after(when["cron"], when["timezone"], now or self.clock()))
+            except DomainError:
+                pass
+        return row
+
     def load(self, uow, reminder_id):
-        row = uow.connection.execute("SELECT * FROM reminders WHERE id=?", (reminder_id,)).fetchone()
-        return dict(row) if row else None
+        row = uow.connection.execute(f"SELECT * FROM ({ROWS}) WHERE id=?", (reminder_id,)).fetchone()
+        return self.decode(row) if row else None
 
     def required(self, access, reminder_id, uow):
         row = self.load(uow, reminder_id)
@@ -341,7 +301,7 @@ class ReminderService:
 
     @staticmethod
     def revision(row, expected):
-        if row["revision"] != expected:
+        if expected is not None and row["revision"] != expected:
             raise DomainError("revision_conflict", "Reminder changed; read it again and use the current revision",
                               current_revision=row["revision"])
 
@@ -361,7 +321,7 @@ class ReminderService:
         recipient = args.get("recipient_id") or ctx.principal_id
         if (everyone or recipient != ctx.principal_id) and not access.manager:
             raise DomainError("forbidden", "Agents may list only their own reminders")
-        states = list(args.get("states") or ACTIVE)
+        states = list(args.get("states") or ("scheduled", "due"))
         where, values = ["state IN (" + ",".join("?" for _ in states) + ")"], list(states)
         if not everyone:
             where.append("recipient_id=?")
@@ -369,7 +329,7 @@ class ReminderService:
         if not args.get("all_scopes"):
             where.append("project_id IS ?")
             values.append(ctx.project_id)
-        binding, after = page_position(args, self.namespace(ctx) + "/" + ctx.principal_id, LIST)
+        binding, after = page_position(args, self.namespace(ctx) + "/" + ctx.principal_id, "reminders_list")
         memo = self.memo()
         items, cursor = self.scan(uow, " AND ".join(where), values, DUE_SORT, False, binding, after, args.get("limit", DEFAULT_PAGE),
                                   lambda row: self.reachable(access, row, uow, memo["recipients"]))
@@ -386,7 +346,7 @@ class ReminderService:
         recipients = self.memo()["recipients"]
         args, found = {"states": ["due"], "all_scopes": True, "limit": MAX_PAGE}, []
         while True:
-            binding, after = page_position(args, scope, LIST)
+            binding, after = page_position(args, scope, "reminders_list")
             items, cursor = self.scan(uow, "state IN (?) AND recipient_id=?", ["due", ctx.principal_id], DUE_SORT, False, binding, after,
                                       MAX_PAGE, lambda row: self.reachable(access, row, uow, recipients))
             found.extend({"reminder_id": row["id"], "occurrence_id": row["current_occurrence_id"], "revision": row["revision"],
@@ -396,7 +356,7 @@ class ReminderService:
             args = {**args, "cursor": cursor}
 
     def scan(self, uow, where, values, key, descending, binding, after, want, accept):
-        """A bounded keyset page over ``reminders``: at most SCAN_LIMIT rows are examined, whatever the visibility filter drops."""
+        """A bounded keyset page over the reminders: at most SCAN_LIMIT rows are examined, whatever the visibility filter drops."""
         if after is not None and (len(after) != 2 or any(not isinstance(item, str) for item in after)):
             raise DomainError("validation_error", "Invalid or differently scoped reminder cursor")
         order, comparison = ("DESC", "<") if descending else ("ASC", ">")
@@ -406,13 +366,15 @@ class ReminderService:
             if last is not None:
                 clause += f" AND ({key} {comparison} ? OR ({key} = ? AND id {comparison} ?))"
                 parameters += [last[0], last[0], last[1]]
-            rows = uow.connection.execute(f"SELECT *, {key} AS sort_at FROM reminders WHERE {clause} ORDER BY {key} {order}, id {order} LIMIT ?",
-                                          [*parameters, SCAN_CHUNK]).fetchall()
+            rows = uow.connection.execute(
+                f"SELECT *, {key} AS sort_at FROM ({ROWS}) WHERE {clause} ORDER BY {key} {order}, id {order} LIMIT ?",
+                [*parameters, SCAN_CHUNK]).fetchall()
             for row in rows:
                 scanned += 1
                 last = [row["sort_at"], row["id"]]
-                if accept(row):
-                    found.append(dict(row))
+                decoded = self.decode(row)
+                if accept(decoded):
+                    found.append(decoded)
                 if len(found) > want:
                     break
             if len(rows) < SCAN_CHUNK and len(found) <= want:
@@ -429,61 +391,11 @@ class ReminderService:
                   if end is not None else None)
         return page, cursor
 
-    # ----- writes ------------------------------------------------------------------------------------------------------
+    # ----- writes: the service functions the tools call, inside the caller's write unit ------------------------------------
 
-    def prepare(self, operation, ctx, args, uow):
-        access = self.caller(ctx, uow)
-        self.mutate(operation, access, args, uow, apply=False)
-        return PlanBuilder(access.ctx, operation, args, "Manage reminder", namespace=self.namespace(access.ctx)).build()
-
-    def apply(self, ctx, plan, uow):
-        return self.mutate(plan.operation_name, self.caller(ctx, uow), plain(plan.arguments), uow, apply=True)
-
-    def mutate(self, operation, access, args, uow, *, apply):
-        """Validate against current state; with ``apply`` also write. The same checks run at prepare and at apply."""
-        now = self.clock()
-        if operation == CREATE:
-            row = self.new_row(access, args, now, uow)
-            if apply:
-                self.insert(uow, row)
-            return {"reminder": self.view(access.ctx, row, uow, self.memo())} if apply else None
-        row = self.required(access, args["reminder_id"], uow)
-        self.revision(row, args["revision"])
-        if operation == DISMISS:
-            changes = self.dismissal(row, args)
-        elif operation == CANCEL:
-            changes = self.cancellation(row)
-        elif operation == SNOOZE:
-            changes = self.snoozing(row, args, now, access.ctx.principal_id)
-        else:
-            changes = self.edit(access, row, args, now, uow)
-        if not apply or not changes:
-            return {"reminder": self.view(access.ctx, row, uow, self.memo())} if apply else None
-        close = changes.pop("close", None)
-        if close and row["current_occurrence_id"]:
-            self.close_occurrence(uow, row["current_occurrence_id"], close, timing.stamp(now))
-        row = self.save(uow, row, changes, timing.stamp(now))
-        return {"reminder": self.view(access.ctx, row, uow, self.memo())}
-
-    def new_row(self, access, args, now, uow):
-        ctx = access.ctx
-        recipient = args.get("recipient_id") or ctx.principal_id
-        self.require_recipient(access, recipient)
-        self.refuse_watcher(uow, recipient)
-        if not self.recipient_ok(uow, recipient, ctx.project_id):
-            raise DomainError("validation_error", "That recipient cannot receive reminders in this scope")
-        text = self.clean_text(args["text"])
-        schedule, name, upcoming = self.first_boundary(args, now)
-        link = args.get("linked_item")
-        if link is not None:
-            self.check_link(access, recipient, link, uow)
-        stamp = timing.stamp(now)
-        return {"id": new_id(), "revision": 1, "project_id": ctx.project_id, "creator_id": ctx.principal_id,
-                "authority_principal_id": ctx.principal_id, "recipient_id": recipient, "text": text,
-                "linked_item_json": json.dumps(link, sort_keys=True) if link is not None else None,
-                "time_critical": int(bool(args.get("time_critical"))), "schedule": schedule, "timezone": name, "state": "scheduled",
-                "generation": 1, "next_at": timing.stamp(upcoming), "snoozed_until": None, "due_at": None,
-                "current_occurrence_id": None, "defer_until": None, "created_at": stamp, "updated_at": stamp}
+    def target(self, uow, recipient_id):
+        """``owner`` when the recipient is the installation owner, else ``agent`` (the schedule's ``action_ref_json.target``)."""
+        return "owner" if recipient_id == installation_owner(uow) else "agent"
 
     @staticmethod
     def clean_text(value):
@@ -499,24 +411,97 @@ class ReminderService:
             raise DomainError("validation_error", "Choose a time in the future")
         return when
 
-    def first_boundary(self, args, now):
-        """(schedule, timezone, first future boundary). A recurrence wins over a stray ``at``."""
-        if args.get("recurrence"):
-            schedule, name = timing.normalize_recurrence(args["recurrence"])
-            return schedule, name, timing.first_slot_after(schedule, name, now)
-        if not args.get("at"):
-            raise DomainError("validation_error", "Give at for a one-off reminder or recurrence to repeat it")
-        return None, None, self.future(args["at"], now)
+    def normalize_when(self, when, now):
+        """The canonical ``when_json`` of a reminder: ``{"kind":"once","at":<future instant with offset>}`` (stored with
+        ``timezone`` UTC) or ``{"kind":"cron","cron":<five fields>,"timezone":<IANA name>}``. Nothing else is a reminder."""
+        if not isinstance(when, dict):
+            raise DomainError("validation_error", "Give when: once at a time, or cron with a timezone")
+        if when.get("kind") == "once":
+            return {"kind": "once", "at": timing.stamp(self.future(when.get("at") or "", now)), "timezone": "UTC"}
+        if when.get("kind") == "cron":
+            cron, name = timing.normalize_recurrence({"schedule": when.get("cron"), "timezone": when.get("timezone")})
+            timing.first_slot_after(cron, name, now)
+            return {"kind": "cron", "cron": cron, "timezone": name}
+        raise DomainError("validation_error", "A reminder is once at a time, or cron with a timezone")
 
-    def edit(self, access, row, args, now, uow):
-        if row["state"] not in ACTIVE:
+    def create(self, uow, ctx, payload, when, now=None):
+        """Make a reminder: the ``reminders`` payload row and the ``schedules`` row with the same id; returns the id.
+
+        ``payload``: ``text`` (1-240), optional ``recipient_id`` (default: the caller), ``time_critical``, ``linked_item`` and
+        optionally ``id`` (kept when given: the id a tool made in prepare, or a calendar alert's deterministic one).
+        ``when``: ``{"kind":"once","at":ISO with offset, strictly future}`` or ``{"kind":"cron","cron":"m h dom mon dow",
+        "timezone":IANA}``. The schedule starts ``active`` with ``next_at`` NULL: the engine computes the first slot."""
+        uow.require_write()
+        access = self.caller(ctx, uow)
+        ctx, now = access.ctx, (now if now is not None else self.clock())
+        recipient = payload.get("recipient_id") or ctx.principal_id
+        self.require_recipient(access, recipient)
+        self.refuse_watcher(uow, recipient)
+        if not self.recipient_ok(uow, recipient, ctx.project_id):
+            raise DomainError("validation_error", "That recipient cannot receive reminders in this scope")
+        text = self.clean_text(payload["text"])
+        when = self.normalize_when(when, now)
+        link = payload.get("linked_item")
+        if link is not None:
+            self.check_link(access, recipient, link, uow)
+        identity = payload.get("id") or new_id()
+        if uow.connection.execute("SELECT 1 FROM schedules WHERE id=? UNION SELECT 1 FROM reminders WHERE id=?", (identity, identity)).fetchone():
+            raise DomainError("conflict", "A reminder with that id already exists")
+        stamp = timing.stamp(now)
+        uow.connection.execute(
+            "INSERT INTO reminders(id,project_id,creator_id,authority_principal_id,recipient_id,text,linked_item_json,time_critical,"
+            "generation,due_at,current_occurrence_id,defer_until,created_at) VALUES(?,?,?,?,?,?,?,?,1,NULL,NULL,NULL,?)",
+            (identity, ctx.project_id, ctx.principal_id, ctx.principal_id, recipient, text,
+             json.dumps(link, sort_keys=True) if link is not None else None, int(bool(payload.get("time_critical"))), stamp))
+        uow.connection.execute(
+            "INSERT INTO schedules(id,revision,scope,project_id,name,created_by,created_at,updated_by,updated_at,when_json,"
+            "occurrence_count,next_at,last_slot,action_kind,action_ref_json,status,paused_reason,paused_by,approval_json,legacy_ref) "
+            "VALUES(?,1,?,?,?,?,?,?,?,?,0,NULL,NULL,'message',?,'active',NULL,NULL,NULL,NULL)",
+            (identity, "project" if ctx.project_id else "global", ctx.project_id, text[:NAME_LIMIT], ctx.principal_id, stamp,
+             ctx.principal_id, stamp, when_text(when),
+             when_text({"reminder_id": identity, "target": self.target(uow, recipient)})))
+        return identity
+
+    def schedule_update(self, uow, row, changes, actor, now):
+        """One CAS write of ``changes`` on the reminder's schedule row, bumping its revision."""
+        changes = {**changes, "revision": row["revision"] + 1, "updated_at": timing.stamp(now), "updated_by": actor}
+        for key in ("when_json", "action_ref_json"):
+            if key in changes:
+                changes[key] = when_text(changes[key])
+        cursor = uow.connection.execute(
+            "UPDATE schedules SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=? AND revision=?",
+            [*changes.values(), row["id"], row["revision"]])
+        if cursor.rowcount != 1:
+            raise DomainError("revision_conflict", "Reminder changed; read it again and use the current revision")
+
+    @staticmethod
+    def payload_update(uow, reminder_id, changes):
+        if changes:
+            uow.connection.execute("UPDATE reminders SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
+                                   [*changes.values(), reminder_id])
+
+    def edit(self, uow, ctx, reminder_id, payload, when, expected_revision):
+        """Change text, recipient, urgency, link and/or time of an active reminder; returns the reminder id.
+
+        ``payload``: any of ``text``, ``recipient_id``, ``time_critical``, ``linked_item``. ``when``: a new time (see ``create``)
+        or None to keep it. A new time or a recipient move closes the open occurrence (``rescheduled`` / ``recipient_changed``),
+        bumps the generation and sends the schedule back to the engine (``next_at`` NULL, status active). Raises
+        ``revision_conflict`` when ``expected_revision`` (the schedule revision) is not current, ``invalid_transition`` for an
+        ended reminder, ``not_found`` for one the caller cannot reach."""
+        uow.require_write()
+        access = self.caller(ctx, uow)
+        row = self.required(access, reminder_id, uow)
+        self.revision(row, expected_revision)
+        if row["sched_status"] == "ended":
             raise DomainError("invalid_transition", "Only an active reminder can be changed")
-        changes, retime, stamp = {}, False, timing.stamp(now)
-        if "text" in args:
-            changes["text"] = self.clean_text(args["text"])
-        if "time_critical" in args:
-            changes["time_critical"] = int(bool(args["time_critical"]))
-        recipient = args.get("recipient_id", row["recipient_id"])
+        now = self.clock()
+        stamp = timing.stamp(now)
+        changes, schedule_changes, close = {}, {}, None
+        if "text" in payload:
+            changes["text"] = self.clean_text(payload["text"])
+        if "time_critical" in payload:
+            changes["time_critical"] = int(bool(payload["time_critical"]))
+        recipient = payload.get("recipient_id", row["recipient_id"])
         moved = recipient != row["recipient_id"]
         if moved:
             self.require_recipient(access, recipient)
@@ -524,64 +509,112 @@ class ReminderService:
             if not self.recipient_ok(uow, recipient, row["project_id"]):
                 raise DomainError("validation_error", "That recipient cannot receive reminders in this scope")
             changes["recipient_id"] = recipient
-        link = args["linked_item"] if "linked_item" in args else stored_link(row)
-        if link is not None and ("linked_item" in args or moved):
+        link = payload["linked_item"] if "linked_item" in payload else stored_link(row)
+        if link is not None and ("linked_item" in payload or moved):
             self.check_link(access, recipient, link, uow)
-        if "linked_item" in args:
+        if "linked_item" in payload:
             changes["linked_item_json"] = json.dumps(link, sort_keys=True) if link is not None else None
-        schedule, name = row["schedule"], row["timezone"]
-        if args.get("recurrence"):
-            wanted = timing.normalize_recurrence(args["recurrence"])
-            if wanted != (schedule, name):
-                schedule, name, retime = wanted[0], wanted[1], True
-        elif "recurrence" in args:
-            if schedule is not None:
-                if not args.get("at"):
-                    raise DomainError("validation_error", "A one-off reminder needs at")
-                schedule, name, retime = None, None, True
-        if not args.get("recurrence") and args.get("at"):
-            if schedule is not None:
-                raise DomainError("validation_error", "Snooze a repeating reminder, or set recurrence to null with at to make it one-off")
-            when = timing.stamp(self.future(args["at"], now))
-            if when != row["next_at"] or row["state"] == "due":
-                changes["next_at"], retime = when, True
+        retime = False
+        if when is not None:
+            same_once = (when.get("kind") == "once" and row["when"].get("kind") == "once" and isinstance(when.get("at"), str)
+                         and timing.parse_at(when["at"]) == timing.parse_at(row["when"]["at"]))
+            wanted = row["when"] if same_once else self.normalize_when(when, now)
+            if wanted != row["when"]:
+                retime = True
+                schedule_changes.update(when_json=wanted, next_at=None, last_slot=None, status="active", paused_reason=None,
+                                        paused_by=None)
         if retime or moved:
             # Origin stays creator_id; the actor who authorized this schedule or recipient is the one delivery rechecks.
             changes["authority_principal_id"] = access.ctx.principal_id
         if retime:
-            changes.update(schedule=schedule, timezone=name, state="scheduled", current_occurrence_id=None, snoozed_until=None,
-                           generation=row["generation"] + 1, close="rescheduled")
-            if schedule is not None:
-                changes["next_at"] = timing.stamp(timing.first_slot_after(schedule, name, now))
+            changes.update(current_occurrence_id=None, generation=row["generation"] + 1)
+            close = "rescheduled"
         elif moved:
             changes["generation"] = row["generation"] + 1
             if row["state"] == "due":
-                changes.update(state="scheduled", current_occurrence_id=None, next_at=stamp, close="recipient_changed")
-        if not any(key != "close" and row.get(key) != value for key, value in changes.items()):
-            return {}
+                changes["current_occurrence_id"] = None
+                close = "recipient_changed"
+                schedule_changes.update(self.fire_now(row, now))
+        if "text" in changes:
+            schedule_changes["name"] = changes["text"][:NAME_LIMIT]
+        if moved:
+            schedule_changes["action_ref_json"] = {"reminder_id": row["id"], "target": self.target(uow, recipient)}
+        if not any(row.get(key) != value for key, value in changes.items()) and not schedule_changes:
+            return reminder_id
+        if close and row["current_occurrence_id"]:
+            close_occurrence(uow.connection, row["current_occurrence_id"], close, stamp)
+        self.payload_update(uow, row["id"], changes)
+        self.schedule_update(uow, row, schedule_changes, access.ctx.principal_id, now)
+        return reminder_id
+
+    @staticmethod
+    def fire_now(row, now):
+        """Schedule changes that make the engine fire the reminder at ``now`` and then resume its own calendar."""
+        stamp = timing.stamp(now)
+        changes = {"next_at": stamp, "last_slot": None, "status": "active", "paused_reason": None, "paused_by": None}
+        if row["when"].get("kind") == "once":
+            changes["when_json"] = {**row["when"], "at": stamp}
         return changes
 
-    @staticmethod
-    def snoozing(row, args, now, actor):
-        if row["state"] not in ACTIVE:
+    def snooze(self, uow, ctx, reminder_id, until, *, occurrence_id=None):
+        """Defer a scheduled or due reminder to ``until`` (ISO with offset, strictly future); returns the reminder id.
+
+        The open occurrence closes ``snoozed``, the generation moves on and the schedule fires once at ``until`` (a one-off's
+        time becomes ``until``; a recurring schedule keeps its cron, resumes it after that firing, and the slot it replaced is
+        not fired). The recipient and the managers may snooze. ``invalid_transition`` for an ended reminder, or when
+        ``occurrence_id`` (the one the caller saw) is no longer the current one."""
+        uow.require_write()
+        access = self.caller(ctx, uow)
+        row = self.required(access, reminder_id, uow)
+        if row["sched_status"] == "ended":
             raise DomainError("invalid_transition", "Only an active reminder can be snoozed")
-        until = ReminderService.future(args["at"], now, "Snooze time")
-        return {"state": "scheduled", "snoozed_until": timing.stamp(until), "next_at": timing.stamp(until),
-                "current_occurrence_id": None, "generation": row["generation"] + 1, "defer_until": None,
-                "authority_principal_id": actor, "close": "snoozed"}
+        if occurrence_id is not None and row["current_occurrence_id"] != occurrence_id:
+            raise DomainError("invalid_transition", "That reminder occurrence is no longer current; refresh before snoozing")
+        now = self.clock()
+        stamp = timing.stamp(now)
+        until = self.future(until, now, "Snooze time")
+        if row["current_occurrence_id"]:
+            close_occurrence(uow.connection, row["current_occurrence_id"], "snoozed", stamp)
+        self.payload_update(uow, row["id"], {"current_occurrence_id": None, "generation": row["generation"] + 1,
+                                             "defer_until": None, "authority_principal_id": access.ctx.principal_id})
+        changes = self.fire_now(row, until)
+        self.schedule_update(uow, row, changes, access.ctx.principal_id, now)
+        return reminder_id
 
-    @staticmethod
-    def dismissal(row, args):
-        if row["state"] != "due" or row["current_occurrence_id"] != args["occurrence_id"]:
+    def dismiss(self, uow, ctx, reminder_id, *, occurrence_id=None):
+        """Clear the current due occurrence; returns the reminder id.
+
+        A recurring reminder stays scheduled for its next slot; a one-off is finished (schedule ``ended``). Pass the
+        ``occurrence_id`` the caller saw to refuse a stale one. ``invalid_transition`` when nothing is due (or the occurrence is
+        no longer current)."""
+        uow.require_write()
+        access = self.caller(ctx, uow)
+        row = self.required(access, reminder_id, uow)
+        if (row["state"] != "due" or (occurrence_id is not None and row["current_occurrence_id"] != occurrence_id)):
             raise DomainError("invalid_transition", "That reminder occurrence is no longer current; refresh before dismissing")
-        # Only this occurrence clears: a repeating reminder keeps its next boundary, a one-off is finished.
-        return {"state": "scheduled" if row["next_at"] else "dismissed", "current_occurrence_id": None, "close": "dismissed"}
+        now = self.clock()
+        close_occurrence(uow.connection, row["current_occurrence_id"], "dismissed", timing.stamp(now))
+        self.payload_update(uow, row["id"], {"current_occurrence_id": None})
+        changes = {"status": "ended", "next_at": None} if row["when"].get("kind") == "once" else {}
+        self.schedule_update(uow, row, changes, access.ctx.principal_id, now)
+        return reminder_id
 
-    @staticmethod
-    def cancellation(row):
-        if row["state"] not in ACTIVE:
+    def cancel(self, uow, ctx, reminder_id):
+        """Stop the whole reminder or series and close its open occurrence; the schedule is ``ended``. Returns the id.
+        ``invalid_transition`` when it is already finished."""
+        uow.require_write()
+        access = self.caller(ctx, uow)
+        row = self.required(access, reminder_id, uow)
+        self.cancel_row(uow, row, access.ctx.principal_id, self.clock())
+        return reminder_id
+
+    def cancel_row(self, uow, row, actor, now):
+        if row["sched_status"] == "ended":
             raise DomainError("invalid_transition", "This reminder is already finished")
-        return {"state": "cancelled", "current_occurrence_id": None, "snoozed_until": None, "defer_until": None, "close": "cancelled"}
+        if row["current_occurrence_id"]:
+            close_occurrence(uow.connection, row["current_occurrence_id"], "cancelled", timing.stamp(now))
+        self.payload_update(uow, row["id"], {"current_occurrence_id": None, "defer_until": None})
+        self.schedule_update(uow, row, {"status": "ended", "next_at": None}, actor, now)
 
     def release_task(self, uow, project_id, task_id):
         """Cancel the live reminders agents set for agents about a Task that has just closed; returns how many.
@@ -589,37 +622,15 @@ class ReminderService:
         Such a reminder exists to come back to the work, and the work is over. A reminder addressed to a person is left
         alone whoever created it: the owner may have asked for it for a reason the Task's state does not show."""
         rows = uow.connection.execute(
-            "SELECT r.* FROM reminders r JOIN principals c ON c.id=r.creator_id JOIN principals t ON t.id=r.recipient_id "
-            f"WHERE r.state IN ({','.join('?' for _ in ACTIVE)}) AND c.kind='agent' AND t.kind='agent' "
+            "SELECT r.id FROM reminders r JOIN schedules s ON s.id=r.id JOIN principals c ON c.id=r.creator_id "
+            "JOIN principals t ON t.id=r.recipient_id "
+            "WHERE s.status!='ended' AND c.kind='agent' AND t.kind='agent' "
             "AND json_extract(r.linked_item_json,'$.type')='task' AND json_extract(r.linked_item_json,'$.id')=? "
-            "AND json_extract(r.linked_item_json,'$.project_id') IS ? ORDER BY r.id", (*ACTIVE, task_id, project_id)).fetchall()
-        stamp = timing.stamp(self.clock())
-        for row in rows:
-            row = dict(row)
-            changes = self.cancellation(row)
-            close = changes.pop("close")
-            if row["current_occurrence_id"]:
-                self.close_occurrence(uow, row["current_occurrence_id"], close, stamp)
-            self.save(uow, row, changes, stamp)
+            "AND json_extract(r.linked_item_json,'$.project_id') IS ? ORDER BY r.id", (task_id, project_id)).fetchall()
+        now = self.clock()
+        for found in rows:
+            self.cancel_row(uow, self.load(uow, found["id"]), None, now)
         return len(rows)
-
-    def insert(self, uow, row):
-        columns = list(row)
-        uow.connection.execute(f"INSERT INTO reminders({','.join(columns)}) VALUES({','.join('?' for _ in columns)})", list(row.values()))
-
-    def save(self, uow, row, changes, stamp):
-        changes = {**changes, "revision": row["revision"] + 1, "updated_at": stamp}
-        cursor = uow.connection.execute(
-            "UPDATE reminders SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=? AND revision=?",
-            [*changes.values(), row["id"], row["revision"]])
-        if cursor.rowcount != 1:
-            raise DomainError("revision_conflict", "Reminder changed; read it again and use the current revision")
-        return self.load(uow, row["id"])
-
-    @staticmethod
-    def close_occurrence(uow, occurrence_id, reason, stamp):
-        uow.connection.execute("UPDATE reminder_occurrences SET closed_at=?, close_reason=? WHERE id=? AND close_reason IS NULL",
-                               (stamp, reason, occurrence_id))
 
     # ----- occurrence validity, for delivery ---------------------------------------------------------------------------
 
@@ -652,76 +663,36 @@ class ReminderService:
             return None
         try:
             ctx = self.app.current_context(ctx, uow)
-            if ctx.delegation_assignment_id is not None:
-                return None
             project = None if ctx.principal_kind == "human" else payload["project_id"]
             selected = self.app.current_context(replace(ctx, project_id=project, review_project_id=project), uow)
-            decision = self.app.authorize(selected, self.app.registry.get(GET), (), uow,
-                                          namespace="project:" + project if project else "global")
+            decision = self.act_decision(selected, uow, "project:" + project if project else "global")
         except DomainError:
             return None
-        if decision.mode != "allow":
+        if decision is not None and decision.mode != "allow":
             return None
         link = payload["linked_item"]
         if link is not None and self.read_link(ctx, link, uow) is None:
             return None
         return {**payload, "link_available": True}
 
-    # ----- the bounded reconcile pass -------------------------------------------------------------------------------------
+    def act_decision(self, ctx, uow, namespace):
+        """The policy decision for the recipient's own snooze/dismiss tool, or None where that tool is not registered."""
+        try:
+            descriptor = self.app.registry.get(ACT)
+        except (DomainError, KeyError, LookupError):
+            return None
+        return self.app.authorize(ctx, descriptor, (), uow, namespace=namespace)
+
+    # ----- the bounded reminder pass ---------------------------------------------------------------------------------------
 
     def reconcile(self, uow):
-        """Turn due boundaries into occurrences and publish pending ones, within the caller's write unit and a small budget.
-        Due delivery runs first; default enrollment has its own bounded pass afterwards.
-        A failing row is isolated by a savepoint and deferred; it never aborts the pass."""
+        """Publish pending occurrences within the caller's write unit and a small budget. Due selection is not here: the
+        schedules engine claims a due slot (it makes the occurrence); this only hands the occurrence to delivery. Default
+        enrollment has its own bounded pass afterwards. A failing row is isolated by a savepoint and retried later."""
         stamp = timestamp(self.clock)
-        started = time.monotonic()
-        now = timing.parse_stamp(stamp)
-        fired = self.fire_due(uow, now, stamp, started)
-        published = self.publish_pending(uow, stamp, started) if self.delivery is not None else 0
+        published = self.publish_pending(uow, stamp, time.monotonic()) if self.delivery is not None else 0
         self.defaults.reconcile(uow)
-        return {"fired": fired, "published": published}
-
-    def fire_due(self, uow, now, stamp, started):
-        rows = uow.connection.execute(
-            "SELECT * FROM reminders WHERE state IN ('scheduled','due') AND next_at IS NOT NULL AND next_at <= ? "
-            "AND (defer_until IS NULL OR defer_until <= ?) ORDER BY next_at, id LIMIT ?", (stamp, stamp, FIRE_BATCH)).fetchall()
-        fired = 0
-        for row in map(dict, rows):
-            if time.monotonic() - started > PASS_SECONDS:
-                break
-            try:
-                with savepoint(uow, "reminder_fire"):
-                    self.fire(uow, row, now, stamp)
-                fired += 1
-            except DomainError as error:
-                if error.code in {"authority_invalid", "maintenance"}:
-                    raise
-                self.defer(uow, row["id"], now, error)
-            except Exception as error:
-                self.defer(uow, row["id"], now, error)
-        return fired
-
-    def defer(self, uow, reminder_id, now, error):
-        LOG.warning("Reminder %s could not be made due: %s", reminder_id, getattr(error, "code", type(error).__name__))
-        uow.connection.execute("UPDATE reminders SET defer_until=? WHERE id=?",
-                               (timing.stamp(now + timedelta(seconds=DEFER_SECONDS)), reminder_id))
-
-    def fire(self, uow, row, now, stamp):
-        """Create the one occurrence of the latest eligible due moment, superseding an uncleared earlier one."""
-        due = timing.parse_stamp(row["next_at"])
-        upcoming = None
-        if row["schedule"]:
-            # Latest-only catch-up after downtime or a snooze, then the original calendar resumes after now.
-            due = max(due, timing.latest_slot(row["schedule"], row["timezone"], now))
-            upcoming = timing.stamp(timing.first_slot_after(row["schedule"], row["timezone"], now))
-        if row["current_occurrence_id"]:
-            self.close_occurrence(uow, row["current_occurrence_id"], "superseded", stamp)
-        occurrence_id = new_id()
-        uow.connection.execute(
-            "INSERT INTO reminder_occurrences(id,reminder_id,project_id,recipient_id,generation,due_at,created_at) VALUES(?,?,?,?,?,?,?)",
-            (occurrence_id, row["id"], row["project_id"], row["recipient_id"], row["generation"], timing.stamp(due), stamp))
-        self.save(uow, row, {"state": "due", "current_occurrence_id": occurrence_id, "due_at": timing.stamp(due), "next_at": upcoming,
-                             "snoozed_until": None, "defer_until": None}, stamp)
+        return {"published": published}
 
     def publish_pending(self, uow, stamp, started):
         """Hand pending current occurrences to delivery, a few per recipient so one unconfigured oldest row cannot starve others.
@@ -767,8 +738,3 @@ class ReminderService:
             raise DomainError("invalid_receipt", "Reminder delivery returned an unrecognized receipt")
         uow.connection.execute("UPDATE reminder_occurrences SET receipt_json=?, published_at=?, retry_at=NULL WHERE id=? AND receipt_json IS NULL",
                                (json.dumps(plain(receipt), sort_keys=True), stamp, occurrence_id))
-
-    # ----- shared with the legacy wrapper ---------------------------------------------------------------------------------
-
-    def legacy_view(self, row):
-        return legacy(row)

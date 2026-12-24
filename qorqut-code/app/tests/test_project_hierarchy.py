@@ -292,7 +292,7 @@ class CreationAndMoves(Fixture):
             uow.repository('principals').insert({'id': worker, 'kind': 'agent', 'display_name': 'worker'})
             uow.repository('agent_profiles', project_id=None).insert({'agent_id': worker, 'principal_id': worker,
                 'name': 'Worker', 'workspace': str(self.root / 'worker'), 'status': 'active',
-                'profile_json': {'name': 'Worker', 'status': 'active', 'role': {'id': 'global-worker'}, 'runtime': 'claude-code',
+                'profile_json': {'name': 'Worker', 'status': 'active', 'role': {'id': 'session'}, 'runtime': 'claude-code',
                     'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
         ctx = InvocationContext(Principal(worker, 'agent'), source='mcp', profile_revision=1, global_capabilities={'read_global_context'})
         with self.assertRaises(DomainError) as refusal:

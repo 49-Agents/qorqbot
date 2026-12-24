@@ -38,7 +38,7 @@ or extraction, not agents.
 
 | Concept | Example | Meaning |
 | --- | --- | --- |
-| Role | `global-worker` | The job, default operations and short essential instructions. |
+| Role | `learning-applier` | The job, default operations and short essential instructions. |
 | Plugin | Scoped email | Additional registered tools, procedures and target data. |
 | Scope | Global agent; each project it works in | Which records/resources the caller may operate on. |
 | Permission mode | `allow`, `signoff`, `deny` | Whether a particular operation executes, requires a prepared review, or is refused. |

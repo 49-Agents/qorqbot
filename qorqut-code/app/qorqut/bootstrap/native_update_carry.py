@@ -88,7 +88,13 @@ def _selection(paths):
         raise Refused('store_refused', 'The existing database could not be opened.') from exc
 
 
-def _database(paths, selection):
+def _inspect(connection, paths, selection, version):
+    found = upgrade.inspect(connection, selection)
+    # The upgrade makes archives beside the stores. They are saved as missing, so putting everything back removes them.
+    return {**found, 'new_places': upgrade.new_places(connection, paths, found['pending'], version) if found['pending'] else []}
+
+
+def _database(paths, selection, version):
     """Inspect without creating or changing side files in the instance."""
     database = paths.database
     wal = database.with_name(database.name + '-wal')
@@ -102,10 +108,10 @@ def _database(paths, selection):
                 shutil.copyfile(wal, copy.with_name(copy.name + '-wal'))
                 with closing(sqlite3.connect(copy.as_uri() + '?mode=ro', uri=True)) as connection:
                     connection.execute('PRAGMA query_only=ON')
-                    return upgrade.inspect(connection, selection)
+                    return _inspect(connection, paths, selection, version)
         with closing(sqlite3.connect(database.as_uri() + '?immutable=1', uri=True)) as connection:
             connection.execute('PRAGMA query_only=ON')
-            return upgrade.inspect(connection, selection)
+            return _inspect(connection, paths, selection, version)
     except DomainError as exc:
         if exc.code == 'invalid_database' and 'matches no state' in exc.message:
             raise Refused('database_unrecognised', 'The existing database is not supported by this update.') from exc
@@ -183,15 +189,16 @@ def plan(prepared, instance):
     _, _, components = load_prepared(prepared)
     paths = InstancePaths(instance, components)
     selection = _selection(paths)
-    database = _database(paths, selection)
     version = _version(prepared)
+    database = _database(paths, selection, version)
+    backup = [*backup_paths(instance), *database['new_places']]
     wal = paths.agentic_runtime / 'state.sqlite3-wal'
     if wal.is_symlink():
         raise Refused('instructions_unsupported', 'The instruction files could not be checked.')
     if wal.exists() and wal.stat().st_size:
         return {'needed': True, 'version': version, 'database': {'store': database['store'],
                 'pending': database['pending']}, 'instructions': {'changes': None, 'commit_first': [],
-                'scan_first': False, 'checkpoint_state': True}, 'backup': backup_paths(instance)}
+                'scan_first': False, 'checkpoint_state': True}, 'backup': backup}
     instruction_plan, instructions = _instructions(paths, prepared / 'src')
     changes = instruction_plan.get('changes') or []
     admitted = native_update_check.admissible(instruction_plan) and (
@@ -199,7 +206,7 @@ def plan(prepared, instance):
     if not database['pending'] and database['digest'] == database['target_digest'] and admitted:
         return {'needed': False, 'backup': backup_paths(instance)}
     return {'needed': True, 'version': version, 'database': {'store': database['store'], 'pending': database['pending']},
-            'instructions': instructions, 'backup': backup_paths(instance)}
+            'instructions': instructions, 'backup': backup}
 
 
 def _step(name):
@@ -297,10 +304,10 @@ def apply(prepared, instance):
     owner = InstanceOwnership(paths).acquire()
     try:
         _step('database')
-        database = _database(paths, selection)
+        database = _database(paths, selection, first['version'])
         if database['pending']:
             with closing(sqlite3.connect(paths.database, isolation_level=None, timeout=30)) as connection:
-                upgrade.apply(connection, selection)
+                upgrade.apply(connection, selection, paths, update=first['version'])
 
         _step('instructions')
         checkpointed = _checkpoint(paths)
@@ -329,7 +336,7 @@ def apply(prepared, instance):
         from qorqut.agentic.installation import open_installation
         native_update_check.check_store(paths)
         open_installation(paths, selection.ids)
-        checked = _database(paths, selection)
+        checked = _database(paths, selection, first['version'])
         if checked['pending'] or checked['digest'] != checked['target_digest']:
             raise Refused('store_refused', 'The updated database could not be opened.')
         native_update_check.check(prepared, instance, recorded_store=True)

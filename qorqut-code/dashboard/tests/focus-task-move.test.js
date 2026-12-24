@@ -116,7 +116,7 @@ browserTest('different agent selection and Focus controls await the inline dirty
         const enterComingSoon=()=>{},leaveComingSoon=()=>{},paintSelection=()=>{},disposeChat=()=>{},ls=()=>{};
         const agentWorkspaceCanLeave=async p=>{await p.focusWorkspace.close();return !p.focusWorkspace.isOpen();};
         const agpadRequestView=async(p,v)=>{if(!await agentWorkspaceCanLeave(p))return false;p.view=v;return true;},agpadShownView=p=>p?.view;
-        const mountAgentView=()=>{},agviewboxReveal=()=>{};
+        const mountAgentView=()=>{};
         const agpadMount=(name,el,opts)=>{_agpad={agentId:opts.agentId,view:opts.initialView||'focus'};};
         const $=(selector)=>selector==='.global-agents'?root:{};
         ${select}\n${open}\nreturn {open:(id,opts)=>root.openAgent(id,opts),current:()=>_agpad,view:v=>agpadRequestView(_agpad,v)};`))(ws);

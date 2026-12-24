@@ -13,8 +13,6 @@ INBOX_OPERATIONS = frozenset({
     "inbox_list", "inbox_acknowledge", "inbox_resolve", "inbox_subscribe",
     "inbox_unsubscribe", "inbox_subscriptions_list",
     "agents_message_send", "agents_messages_list", "agents_message_recipients",
-    "broadcasts_create", "broadcasts_update", "broadcasts_pause", "broadcasts_resume", "broadcasts_cancel", "broadcasts_send_now",
-    "broadcasts_list", "broadcasts_get", "broadcast_recipients",
 })
 
 

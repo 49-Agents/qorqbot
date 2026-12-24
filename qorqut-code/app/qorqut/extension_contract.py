@@ -173,11 +173,16 @@ def _setup_tools(value: Any, kind: Any, ext_id: Any) -> list[str]:
     return []
 
 
+# Role ids Qorqbot once had and retired. An installed extension may still name one in `agents`; it is ignored, not refused,
+# and the rest of the list applies. (Keep in step with RETIRED_ROLE_IDS in tools/shipped_roles.py.)
+RETIRED_ROLE_IDS = frozenset({"global-worker"})
+
+
 def _role_findings(where: str, roles: list) -> list[str]:
-    """The role names of ``roles`` that are not role ids Qorqbot has, compared exactly."""
+    """The role names of ``roles`` that are not role ids Qorqbot has, compared exactly; a retired role id is ignored."""
     known = ", ".join(sorted(SUPPORTED_GLOBAL_ROLES))
     return [f"{where} names {role!r}, which is not a role Qorqbot has ({known})." for role in roles
-            if role not in SUPPORTED_GLOBAL_ROLES]
+            if role not in SUPPORTED_GLOBAL_ROLES and role not in RETIRED_ROLE_IDS]
 
 
 def _strings(value: Any, *, nonempty: bool) -> bool:
@@ -468,8 +473,8 @@ def load_manifest(folder: Path) -> Manifest:
         factory=data.get("code", {}).get("factory"), setup_kind=data["setup"]["kind"],
         setup_fields=tuple(SetupField(item["id"], item["label"], item.get("secret", False))
                            for item in data["setup"].get("fields", ())),
-        agents_allowed=tuple(data["agents"]["allowed"]),
-        agents_on_after_setup=tuple(data["agents"].get("on_after_setup", ())),
+        agents_allowed=tuple(r for r in data["agents"]["allowed"] if r not in RETIRED_ROLE_IDS),
+        agents_on_after_setup=tuple(r for r in data["agents"].get("on_after_setup", ()) if r not in RETIRED_ROLE_IDS),
         setup_guide=data["setup"].get("guide"), setup_sign_in=data["setup"].get("sign_in", False),
         setup_tools=tuple(data["setup"].get("tools", ())), runs=data.get("runs"),
         workspace=_workspace(data.get("workspace")))

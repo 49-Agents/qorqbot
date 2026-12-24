@@ -9,8 +9,6 @@ from unittest import mock
 
 from qorqut_operations.contracts import DomainError
 
-from qorqut.agents import unreachable
-from qorqut.agents.terminal_control import TerminalControl
 from qorqut.bootstrap import compaction_opening
 from qorqut.composition.compactions import BLOCKED_TEXT
 from qorqut.domains.compaction_handoff import stamp
@@ -50,6 +48,7 @@ class Gate(SessionOpener):
 class BlockedTests(HandoffCase):
     def setUp(self):
         super().setUp()
+        self.as_role('session')
         self.clock = 1000.0
         self.managed = Managed(self.lead)
         self.managed.snapshot = lambda agent_id: {}
@@ -67,6 +66,12 @@ class BlockedTests(HandoffCase):
         self.runtime.compaction = self.controller
         self.controller._context = lambda agent_id, uow: self.ctx(agent_id)
         self.controller._profile = lambda agent_id, uow: {'agent_id': agent_id}
+
+    def as_role(self, role):
+        """The fixture's agent holds this role (a session by default: the Learning Applier is not offered while Testing mode is off)."""
+        with self.db.transaction() as uow:
+            uow.connection.execute("UPDATE agent_profiles SET profile_json=json_set(profile_json,'$.role.id',?) WHERE agent_id=?",
+                                   (role, self.worker))
 
     # -- what happens ---------------------------------------------------------------------------------------------------
 
@@ -155,17 +160,12 @@ class BlockedTests(HandoffCase):
         self.assertEqual((len(self.fake.replaced), self.managed.hosts, self.notices()), (1, {}, [(self.worker, self.lead)]))
         state = self.chat_state(self.worker)
         self.assertEqual((state['last_turn_status'], state['turn_error'], state['closed_text']), ('error', BLOCKED_TEXT, BLOCKED_TEXT))
-        status = TerminalControl.session_state(NS(_opener=lambda: self.gate, _client=lambda row: 'claude'), {'agent_id': self.worker})
-        self.assertEqual(status['stopped_reason'], BLOCKED_TEXT)
         for source in ('inbox', 'attention', 'broadcast', 'direct_message'):
             with self.assertRaises(DomainError):
                 self.gate.wake({'agent_id': self.worker}, source)
         self.assertFalse(self.gate.wakeable(self.worker))
         self.step(5)
         self.assertEqual((self.gate.opens, len(self.fake.replaced), len(self.notices()), self.pending(self.worker)), ([], 1, 1, 1))
-        with self.db.transaction() as uow, mock.patch.object(unreachable, 'is_worker', return_value=True), \
-                mock.patch.object(unreachable, 'blocked', return_value={'since': stamp(self.now), 'reason': 'host_rejected'}):
-            self.assertNotIn(self.worker, [item['agent_id'] for item in unreachable.reconcile(uow)])
 
     def test_a_completed_turn_in_the_fresh_conversation_resets_the_count(self):
         self.fake.sessions[self.worker] = FRESH[0]
@@ -182,6 +182,8 @@ class BlockedTests(HandoffCase):
         self.assertEqual((self.controller.blocked(self.worker), len(fresh.sent), self.notices()), (False, 1, []))
 
     def test_a_new_owner_message_gets_one_attempt_with_the_bounded_opening(self):
+        self.as_role('learning-applier')
+        self.gate.offered = lambda agent: True
         opened = self.say('Keep the launch date.', 10)
         self.block(self.worker)
         long = self.say('x' * 5000, 120.5)        # after the block, before the next message
@@ -204,7 +206,9 @@ class BlockedTests(HandoffCase):
         self.assertEqual(self.gate.wake({'agent_id': self.worker}, 'telegram'), 'waking')     # an owner source
         self.assertEqual(len(self.fake.replaced), 3)
 
-    def test_a_workers_opening_after_a_block_has_the_section_cap_and_names_no_search(self):
+    def test_an_agent_that_reads_by_id_gets_the_section_cap_after_a_block_and_names_no_search(self):
+        self.as_role('learning-applier')
+        self.gate.offered = lambda agent: True
         for number in range(2000):
             self.say(f'Request {number}. '.ljust(4000, 'x'), number / 100)
         self.block(self.worker)
@@ -216,7 +220,7 @@ class BlockedTests(HandoffCase):
         self.assertIn('older messages are not listed, from ', section)
         self.assertNotIn('conversation_history_search', opening)
 
-    def test_agent_terminal_start_ends_the_block_in_the_same_way(self):
+    def test_ordubashys_forced_wake_ends_the_block_in_the_same_way(self):
         self.block(self.worker)
         self.assertEqual(self.gate.wake({'agent_id': self.worker}, 'ordubashy', wait=True, force=True), 'live')
         self.assertIn('<qorqut-handoff>', self.fake.texts[-1])
@@ -257,6 +261,20 @@ class BlockedTests(HandoffCase):
         self.assertEqual((len(self.fake.texts), self.controller.blocked(self.worker)), (1, False))
         self.assertTrue(self.rows()[0]['opened_json']['expired'])
         self.assertFalse(compaction_opening.waiting(self.fake.workspaces / self.worker, None))
+
+    def test_an_unconfirmed_opening_for_ordubashy_waits_until_520k_to_expire(self):
+        self.say('Keep the launch date.', 10)
+        fresh = self.unconfirmed(self.lead)
+        fresh.usage = {'tokens': 410_000, 'window': 1_000_000, 'at': 'now'}
+        self.now += timedelta(minutes=5)
+        self.step(2)
+        self.assertEqual(fresh.sent, [])
+        self.assertIsNone(self.rows()[0]['opened_at'])
+        fresh.usage = {'tokens': 520_000, 'window': 1_000_000, 'at': 'now'}
+        self.step(2)
+        self.assertEqual(len(fresh.sent), 1)
+        self.assertTrue(self.rows()[0]['opened_json']['expired'])
+        self.assertEqual(self.rows()[1]['request_json']['limit'], 520_000)
 
     def test_a_context_error_in_the_conversation_of_an_unconfirmed_opening_blocks_at_once(self):
         first = self.say('Keep the launch date.', 10)

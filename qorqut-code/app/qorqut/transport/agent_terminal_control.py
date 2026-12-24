@@ -8,7 +8,6 @@ import threading
 import time
 from pathlib import Path
 from uuid import uuid4
-from qorqut.agents import roles
 from qorqut.managed_runtime import clients, mode, models, options
 from qorqut.native_chat.contracts import OwnerInputOutcome
 from qorqut_operations.contracts import DomainError
@@ -60,11 +59,6 @@ def dev_client(row):
     return _launch_client(row, DEV_ROLE)
 
 
-def worker_client(row):
-    """A global worker's launcher from its trusted profile runtime; None for every other role."""
-    return _launch_client(row, roles.GLOBAL_WORKER_ROLE)
-
-
 def runtime_client(row):
     """The client (``claude``) a registered profile's runtime runs; None when it is not Claude Code."""
     value = row.get('profile_json') if isinstance(row, dict) else None
@@ -76,7 +70,7 @@ def agent_client(row):
     """The client a registered agent's trusted profile runtime runs, for every role: Dev and a global worker per their own
     launcher rules, every other agent (Ordubashy and the rest) by its profile runtime. None when the profile names no supported
     runtime; the caller refuses then."""
-    return dev_client(row) or worker_client(row) or runtime_client(row)
+    return dev_client(row) or runtime_client(row)
 
 
 class OwnerInputDeferred(Exception):

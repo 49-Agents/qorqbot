@@ -1,7 +1,7 @@
 """One ordered offline upgrade over every schema transform a store may still owe.
 
 A transform adds its own objects or, where it says so, changes the definition
-of an existing one; a state of the chain differs from the one before it by
+of an existing one or (``REMOVES``, see ``removal``) takes objects out; a state of the chain differs from the one before it by
 exactly that.
 
 The transforms are kept in the order their changes are released. This command
@@ -35,7 +35,12 @@ already applied and still pending, and the rows each applied transform holds.
 
 ``apply`` requires exclusive instance ownership. It runs every pending transform
 and advances the target identity in one transaction, so a failure at any step
-leaves the store exactly as it was.
+leaves the store exactly as it was. Immediately before the first removal transform it runs the retire pre-step
+(``retire_permanent_workers``: hand-over, archive, retired profiles; needs the instance paths) and, after the commit, moves the
+retired agents' folders into the archive (an update of the installed app leaves that to the first start). Before commit it also runs the Task-plan removal step
+(``task_plans_removal``: exports Task plan fields and ``task-plan`` engine runs to the archive, then strips those fields
+and removes those runs; needs the instance paths when any exist). ``apply --dry-run`` prints what the retire step would do
+and changes nothing.
 
 ``revert --to STATE`` requires the same ownership and walks back to ``base`` (no
 transform applied) or to a named transform (that one stays applied), also in
@@ -60,6 +65,7 @@ from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.assembly import CORE_OWNER, StorageContribution
 from qorqut_operations.storage.core_schema import CORE_SCHEMA
 from qorqut_operations.storage.database import APPLICATION_ID
+from qorqut_operations.storage.specs import CORE_TABLES
 from qorqut_operations.storage.inventory import IDENTITY_TABLE, compile_target, describe, differences, read_objects
 from qorqut_operations.storage.sqlfunctions import install_sql_functions
 
@@ -70,18 +76,27 @@ from qorqut.migration import delegation_handover
 from qorqut.migration import (action_digest, attention_state, context_step_aside, delta_proposal_targets, extension_deliveries,
                               installed_extensions, observation_classes, project_hierarchy, rule_checks, workflow_runs, flares, calendar_event_tasks,
                               public_ids, watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks,
-                              signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger)
+                              signoff_recipients, instruction_receipts, outbound_attempts, intake_ledger,
+                              schedules, sessions, session_schedules, delegation_columns, delegation_tables, delegation_leftovers,
+                              viewbox_tables, retire_permanent_workers, terminal_control_removal, worker_current_work_removal,
+                              task_plans_removal, broadcasts_schedules, reminders_schedules, routines_schedules)
 from qorqut.service.changes import ChangeFeed
 from qorqut.service.instance_arguments import add_instance_arguments, instance_paths_from_arguments
 from qorqut.service.ownership import InstanceOwnership
 
+# The retire pre-step and the transforms that follow it (delegation_*, viewbox_tables, terminal_control_removal) go BEFORE the
+# transforms of the scheduled messages, reminders and routines (broadcasts_schedules, reminders_schedules,
+# routines_schedules): the retire step reads the reminder and broadcast tables in the shape they had before those.
 # Release order, oldest first. A new schema transform is appended here; it provides NAME, OBJECTS (what it adds),
 # strip(contribution), forward(connection, objects), backward(connection) and held_rows(connection). One that changes
-# the definition of an existing object also names it in CHANGED.
+# the definition of an existing object also names it in CHANGED; one that removes objects names them in REMOVES and provides
+# restore(contributions) (migration/removal.py).
 TRANSFORMS = (rule_checks, project_hierarchy, context_step_aside, action_digest, installed_extensions, extension_deliveries,
               delta_proposal_targets, observation_classes, workflow_runs, attention_state, flares, calendar_event_tasks, public_ids,
               watcher_runs, signoff_submissions, ordubashy_authority, task_outcomes, signoff_submission_tasks, signoff_recipients,
-              instruction_receipts, outbound_attempts, intake_ledger)
+              instruction_receipts, outbound_attempts, intake_ledger, schedules, sessions, session_schedules, delegation_columns,
+              delegation_tables, viewbox_tables, terminal_control_removal, worker_current_work_removal,
+              broadcasts_schedules, reminders_schedules, routines_schedules)
 BASE = 'base'
 STATES = (BASE, *(transform.NAME for transform in TRANSFORMS))
 
@@ -96,6 +111,17 @@ def _before(contribution, transforms):
     return contribution
 
 
+def _before_all(contributions, transforms):
+    """``contributions`` (in order) as they stood before every one of ``transforms``: each one stripped, and the objects a
+    removal transform took out put back by its ``restore``. Newest first, as ``_before``."""
+    contributions = list(contributions)
+    for transform in reversed(transforms):
+        contributions = [kept for kept in (transform.strip(contribution) for contribution in contributions) if kept is not None]
+        if hasattr(transform, 'restore'):
+            contributions = list(transform.restore(contributions))
+    return contributions
+
+
 def chain(extensions=NO_EXTENSIONS, *, tables):
     """``(assembly, objects)`` for every state, oldest first: entry k is this build's composition with every transform
     after the first k taken out. The last entry is the build's own target. ``tables`` is what the store records of
@@ -104,17 +130,22 @@ def chain(extensions=NO_EXTENSIONS, *, tables):
     for applied in range(len(TRANSFORMS) + 1):
         later = TRANSFORMS[applied:]
         # The engine seeds its own schema, so the transforms see it here and not among the host contributions.
-        builder = HostComposition(core_schema=_before(StorageContribution(CORE_OWNER, schema=CORE_SCHEMA), later).schema)
-        for contribution in host_contributions(ChangeFeed(), extensions, tables=tables):
-            contribution = _before(contribution, later)
-            if contribution is not None:
-                builder.add(contribution)
+        core_tables = CORE_TABLES
+        for transform in reversed(later):
+            core_tables = getattr(transform, 'strip_core_tables', lambda tables: tables)(core_tables)
+        builder = HostComposition(core_schema=_before(StorageContribution(CORE_OWNER, schema=CORE_SCHEMA), later).schema,
+                                  core_tables=core_tables)
+        for contribution in _before_all(host_contributions(ChangeFeed(), extensions, tables=tables), later):
+            builder.add(contribution)
         assembly = builder.freeze()
         states.append((assembly, compile_target(assembly).objects))
     for transform, (_, old), (_, new) in zip(TRANSFORMS, states, states[1:]):
         changed = {key for key, value in old.items() if new.get(key) != value}
-        if set(new) - set(old) != set(transform.OBJECTS) or changed != set(getattr(transform, 'CHANGED', ())):
-            raise DomainError('invalid_database', f'Transform {transform.NAME} must only add or change its own declared objects')
+        # An object that is gone counts as changed (a transform may swap one index for another and names the old one in
+        # CHANGED); one that REMOVES objects names them in REMOVES.
+        if (set(new) - set(old) != set(transform.OBJECTS)
+                or changed != {*getattr(transform, 'CHANGED', ()), *getattr(transform, 'REMOVES', ())}):
+            raise DomainError('invalid_database', f'Transform {transform.NAME} must only add, change or remove its own declared objects')
     return states
 
 
@@ -158,28 +189,79 @@ def inspect(connection, extensions=NO_EXTENSIONS):
     return _report(connection, states, recognise(connection, states))
 
 
-def apply(connection, extensions=NO_EXTENSIONS):
+def new_places(connection, paths, pending, update):
+    """The files and folders, relative to the instance, that ``apply(update=update)`` can leave beside the two stores. None of them
+    exists yet, so an updater that saves them as missing takes no space and removes them when it puts everything back."""
+    places = task_plans_removal.places(paths, update)
+    if delegation_columns.NAME in pending:
+        places += retire_permanent_workers.places(connection, paths, update)
+    return [place.relative_to(paths.instance_root).as_posix() for place in places]
+
+
+def apply(connection, extensions=NO_EXTENSIONS, paths=None, *, dry_run=False, update=None):
     """Caller holds InstanceOwnership. Every pending transform and the target identity advance atomically. The store's
-    record of extension tables is read inside the same transaction."""
+    record of extension tables is read inside the same transaction.
+
+    ``paths`` are the instance paths: the retire pre-step needs them to archive the retired agents (it refuses without them
+    when there is anything to archive). The pre-step runs immediately before ``delegation_columns``, the first schema transform
+    of the removal, after every earlier transform. The retired agents' folders move only after the commit. ``dry_run`` runs the
+    chain as far as the pre-step, returns what the pre-step would do (``result['report']``, markdown) and rolls everything back.
+
+    ``update`` is the version that an update of the installed app brings. Such an update can still fail after this commit and is
+    then taken back as a whole: the archives have the names that ``new_places`` gave the updater, and no folder moves here. The
+    first start of the new version moves them."""
     install_sql_functions(connection)
     connection.execute('BEGIN IMMEDIATE')
+    retirement = None
+    plan_removal = None
     try:
         states = chain(extensions, tables=recorded(connection))
         start = recognise(connection, states)
+        reached = start >= STATES.index(delegation_columns.NAME)
+        if dry_run and reached:
+            connection.execute('ROLLBACK')
+            return {'from': STATES[start], 'dry_run': True, 'report': 'Nothing to retire: this store has already passed the retire step.\n'}
+        if start == STATES.index(delegation_columns.NAME) and not dry_run:
+            delegation_leftovers.acknowledge_assignment_deliveries(connection)   # a store the columns transform already reached
         for position in range(start + 1, len(states)):
-            if TRANSFORMS[position - 1] is instruction_receipts:
-                # A store before this state may hold open delegated assignments, which nothing runs any more.
-                delegation_handover.run(connection)
-            TRANSFORMS[position - 1].forward(connection, states[position][1])
+            transform = TRANSFORMS[position - 1]
+            if transform is delegation_columns:
+                delegation_handover.run(connection)      # first, so that the archive, HANDOVER.md and the dry run show it
+                if dry_run:
+                    report = retire_permanent_workers.render(retire_permanent_workers.plan(connection, paths))
+                    connection.execute('ROLLBACK')
+                    return {'from': STATES[start], 'dry_run': True, 'report': report}
+                retirement = retire_permanent_workers.run(connection, paths, update=update)
+                # Data left by a removed feature is settled once, before any of the removal's schema transforms.
+                delegation_leftovers.acknowledge_assignment_deliveries(connection)
+            transform.forward(connection, states[position][1])
             _settle(connection, states, position)
+        if dry_run:
+            connection.execute('ROLLBACK')
+            return {'from': STATES[start], 'dry_run': True, 'report': 'Nothing to retire: this build has no retire step in its chain.\n'}
+        plan_removal = task_plans_removal.run(connection, paths, update=update)
         if connection.execute('PRAGMA foreign_key_check').fetchone():
             raise DomainError('invalid_database', 'References failed verification after the upgrade; no changes made')
         result = _report(connection, states, len(TRANSFORMS))
         connection.execute('COMMIT')
     except BaseException:
-        connection.execute('ROLLBACK')
+        if connection.in_transaction:
+            connection.execute('ROLLBACK')
+        if plan_removal is not None:
+            plan_removal.discard()
+        if retirement is not None:
+            retirement.discard()
         raise
-    return {'from': STATES[start], 'added': list(STATES[start + 1:]), **result}
+    if plan_removal is not None:
+        plan_removal.finish()
+    problems = []
+    if update is None:
+        problems += retirement.finish() if retirement is not None else []
+        problems += retire_permanent_workers.finish_moves(connection, paths)
+    return {'from': STATES[start], 'added': list(STATES[start + 1:]), **result,
+            'retired': retirement.summary if retirement is not None else None,
+            'task_plans': plan_removal.summary if plan_removal is not None else None,
+            'folder_problems': problems}
 
 
 def revert(connection, extensions=NO_EXTENSIONS, *, to, discard_rows=False):
@@ -219,12 +301,15 @@ def main(argv=None):
     parser.add_argument('command', choices=['inspect', 'apply', 'revert'])
     add_instance_arguments(parser)
     parser.add_argument('--extensions-config', type=Path)
+    parser.add_argument('--dry-run', action='store_true', help='apply only: list what the retire step would do (result.report), then roll back')
     parser.add_argument('--to', choices=STATES, help='revert only: the state to return to')
     parser.add_argument('--discard-rows', action='store_true', help='revert only: allow dropping ordinary retained rows; safety ledgers still refuse')
     options = parser.parse_args(argv)
     try:
         if options.command == 'revert' and options.to is None:
             raise DomainError('validation_error', f'revert needs --to with one of: {", ".join(STATES)}')
+        if options.command != 'apply' and options.dry_run:
+            raise DomainError('validation_error', '--dry-run belongs to apply only')
         if options.command != 'revert' and (options.to is not None or options.discard_rows):
             raise DomainError('validation_error', '--to and --discard-rows belong to revert only')
         paths = instance_paths_from_arguments(options, required=())
@@ -243,7 +328,11 @@ def main(argv=None):
             try:
                 with closing(sqlite3.connect(database, isolation_level=None, timeout=30)) as connection:
                     if options.command == 'apply':
-                        result = apply(connection, extensions)
+                        runtime = getattr(paths, 'runtime', None)
+                        if runtime is not None:
+                            from qorqut.dashboard_preferences import apply_operational_timezone
+                            apply_operational_timezone(runtime)
+                        result = apply(connection, extensions, paths, dry_run=options.dry_run)
                     else:
                         result = revert(connection, extensions, to=options.to, discard_rows=options.discard_rows)
             finally:

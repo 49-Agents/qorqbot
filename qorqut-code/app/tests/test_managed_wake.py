@@ -17,7 +17,7 @@ from qorqut.agents import activity as activity_module
 from qorqut.bootstrap import compaction_opening
 from qorqut.native_chat import briefing, liveness, nudges, store
 from qorqut.native_chat.arbiter import SESSION_STARTING
-from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, TYPE_BROADCAST, TYPE_DIRECT, TYPE_NUDGE, TYPE_TELEGRAM)
+from qorqut.native_chat.contracts import (InputRequest, RESULT_DEFERRED, TYPE_DIRECT, TYPE_NUDGE, TYPE_TELEGRAM)
 from qorqut.managed_runtime import clients
 from qorqut.native_chat.opener import FAILURES, OpenFailures, START_TEXT, WAKE_TEXT
 
@@ -108,13 +108,13 @@ class OpenerUnitTests(WakeCase):
         self.assertEqual(self.managed.opened, [AGENT])
         self.assertTrue(WAKE_TEXT.startswith("<qorqut-wake>"))
         for agent, text, uuid in self.managed.first:
-            self.assertEqual(text, WAKE_TEXT + '\n\n' + briefing.wrap(briefing.POINTER))
+            self.assertEqual(text, WAKE_TEXT)
 
     def test_ordubashys_start_of_an_agent_opens_it_with_the_fixed_line_inside_the_notice_tag(self):
         self.owner_row()
         self.managed.on_open, self.managed.on_first = None, self.bring_up      # the session binds when it is sent its first text
         self.assertEqual(self.opener.wake(self.profile(), "ordubashy", wait=True, force=True), "live")
-        self.assertEqual([text for _, text, _ in self.managed.first], [START_TEXT + '\n\n' + briefing.wrap(briefing.POINTER)])
+        self.assertEqual([text for _, text, _ in self.managed.first], [START_TEXT])
         self.assertTrue(START_TEXT.startswith("<qorqut-wake>"), "Chat shows it as an internal notice, not as the owner's words")
         self.assertIn(clients.TAKE_UP_WORK, START_TEXT)
         self.assertEqual(clients.TAKE_UP_WORK, "Take up your work: read your Todo and inbox and continue.")
@@ -123,7 +123,7 @@ class OpenerUnitTests(WakeCase):
         self.owner_row()
         self.managed.on_open, self.managed.on_first = None, self.bring_up      # the session binds when it is sent its first text
         self.opener.wake(self.profile(), "inbox", wait=True)
-        self.assertEqual([text for _, text, _ in self.managed.first], [WAKE_TEXT + '\n\n' + briefing.wrap(briefing.POINTER)])
+        self.assertEqual([text for _, text, _ in self.managed.first], [WAKE_TEXT])
         self.assertNotIn("role", WAKE_TEXT.lower())
         self.assertEqual(len(self.managed.first), 1)
 
@@ -133,8 +133,7 @@ class OpenerUnitTests(WakeCase):
         self.opener.wake(self.profile(), "attention", wait=True)
         self.assertEqual([text for _, text, _ in self.managed.first], [
             '<qorqut-wake>\nQorqut started this session because you hold unfinished work on your Todo. '
-            'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'
-            + '\n\n' + briefing.wrap(briefing.POINTER)])
+            'The reminder is delivered next; handle it when it arrives. This notice needs no reply.\n</qorqut-wake>'])
 
     def test_a_wake_of_an_open_agent_opens_nothing(self):
         self.open()
@@ -356,7 +355,7 @@ class NotOfferedTests(WakeCase):
         self.make_overseer()
         self.assertFalse(self.opener.offered(AGENT))
         self.assertFalse(self.opener.wakeable(AGENT))
-        for source in ("inbox", "attention", TYPE_DIRECT, TYPE_BROADCAST, TYPE_NUDGE, "ordubashy-unrelated"):
+        for source in ("inbox", "attention", TYPE_DIRECT, TYPE_NUDGE, "ordubashy-unrelated"):
             with self.subTest(source=source), self.assertRaises(DomainError) as refused:
                 self.opener.wake(self.profile(), source)
             self.assertEqual(refused.exception.code, "session_closed")
@@ -377,7 +376,7 @@ class NotOfferedTests(WakeCase):
         self.assertEqual(self.managed.opened, [])
 
     def test_another_agent_is_always_offered_and_wakeable(self):
-        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "global-worker"}}'))
+        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "session"}}'))
         self.db.connection.execute("INSERT INTO installation VALUES('service', ?)", (OWNER,))
         self.db.connection.commit()
         self.assertTrue(self.opener.wakeable(AGENT, owner=True))
@@ -438,7 +437,7 @@ class NotOfferedTests(WakeCase):
         self.assertEqual(self.opener.desired(AGENT), "running")  # the recorded intent is untouched
 
     def test_a_worker_that_was_never_started_is_still_woken_by_delegated_work(self):
-        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "global-worker"}}'))
+        self.db.connection.execute("INSERT INTO agent_profiles VALUES(?,?)", (AGENT, '{"role": {"id": "session"}}'))
         self.db.connection.execute("INSERT INTO installation VALUES('service', ?)", (OWNER,))
         self.db.connection.commit()
         self.assertTrue(self.opener.offered(AGENT))
@@ -476,8 +475,8 @@ class SourceTests(WakeCase):
         self.assertEqual((result.state, result.reason), (RESULT_DEFERRED, "resume_failed"))
         self.assertEqual((self.delivered, self.inputs()), ([], 0))
 
-    def test_a_broadcast_and_a_direct_message_wait_for_the_open_and_are_delivered_once(self):
-        for kind, key in ((TYPE_BROADCAST, "k-broadcast-000001"), (TYPE_DIRECT, "k-direct-00000001")):
+    def test_a_direct_message_waits_for_the_open_and_is_delivered_once(self):
+        for kind, key in ((TYPE_DIRECT, "k-direct-00000001"),):
             with self.subTest(kind=kind):
                 self.owner_row()
                 self.opener._cool.clear()
@@ -485,12 +484,6 @@ class SourceTests(WakeCase):
                 result = self.arbiter.submit(self.request(kind, key, f"text for {kind}"))
                 self.assertEqual(result.state, "submitted")
                 self.assertEqual(self.delivered, [f"text for {kind}"])
-
-    def test_a_broadcast_for_an_off_agent_is_not_opened(self):
-        self.owner_row("stopped")
-        result = self.arbiter.submit(self.request(TYPE_BROADCAST, "k-broadcast-000002"))
-        self.assertEqual((result.state, result.reason), (RESULT_DEFERRED, "session_closed"))
-        self.assertEqual((self.managed.opened, self.delivered), ([], []))
 
     def test_a_failed_open_is_not_a_delivery_for_a_direct_message(self):
         self.owner_row()
@@ -702,60 +695,6 @@ class FailureStreakTests(unittest.TestCase):
             failures.failed("a", code)
             failures.failed("a", code)
         self.assertIsNone(failures.streak("a"))
-
-
-class OrdubashyToolTests(WakeCase):
-    """``agents/terminal_control`` for a managed worker: start = on and open, restart = close and open, kill = close and off."""
-
-    def control(self):
-        from qorqut.agents.terminal_control import TerminalControl as AgentTerminalControl
-        control = AgentTerminalControl.__new__(AgentTerminalControl)
-        control.runtime = SimpleNamespace(native_chat=self.chat, database=self.db, paths=self.paths, application=self.runtime.application)
-        return control
-
-    def target(self):
-        return {"agent_id": AGENT}
-
-    def profile_patch(self):
-        return mock.patch.object(store, "active_profile", lambda connection, agent_id, paths: self.profile())
-
-    def test_start_turns_a_worker_on_and_opens_it_even_from_off(self):
-        self.owner_row("stopped")
-        with self.profile_patch():
-            detail = self.control()._execute(self.target(), "start", None, "k")
-        self.assertEqual((self.desired(), self.managed.opened, detail), ("running", [AGENT], "Managed session open"))
-
-    def test_restart_closes_and_opens_again(self):
-        self.owner_row("running")
-        self.managed.handle = lambda agent_id: None
-        with self.profile_patch():
-            detail = self.control()._execute(self.target(), "restart", None, "k")
-        self.assertIn(("close", AGENT, "graceful"), self.managed.calls)
-        self.assertEqual((self.managed.opened, detail), ([AGENT], "Managed session restarted"))
-
-    def test_kill_closes_the_session(self):
-        self.owner_row("running")
-        detail = self.control()._execute(self.target(), "kill", None, "k")
-        self.assertIn(("close", AGENT, "now"), self.managed.calls)
-        self.assertIn("off", detail)
-
-    def test_a_start_that_cannot_open_is_a_failed_action(self):
-        self.owner_row("running")
-        from qorqut.managed_runtime.manager import ManagedError
-        self.managed.open_error = ManagedError("cli_unavailable", "no")
-        with self.profile_patch(), self.assertRaises(DomainError) as failed:
-            self.control()._execute(self.target(), "start", None, "k")
-        self.assertEqual(failed.exception.code, "not_delivered")
-
-    def test_status_says_on_off_asleep_open_and_working(self):
-        control = self.control()
-        self.owner_row("running")
-        self.assertEqual({k: v for k, v in control.session_state(self.target()).items() if k in ("on", "off", "open", "asleep", "working")},
-                         {"on": True, "off": False, "open": False, "asleep": True, "working": False})
-        self.owner_row("stopped")
-        self.assertTrue(control.session_state(self.target())["off"])
-        self.managed.view = {**OPEN_VIEW, "phase": "working"}
-        self.assertTrue(control.session_state(self.target())["working"])
 
 
 if __name__ == "__main__":

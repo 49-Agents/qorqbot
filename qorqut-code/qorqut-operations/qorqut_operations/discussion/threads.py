@@ -155,7 +155,7 @@ def attribution(ctx, uow, relay: Mapping | None) -> tuple[str, dict]:
         return ctx.principal_id, dict(SELF)
     relay = dict(relay)
     kind = relay.get("kind")
-    if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id
+    if (ctx.principal_kind != "agent"
             or not _registered_coordinator(uow, ctx.principal_id)):
         raise DomainError("forbidden", "Only the registered coordinator may relay a statement")
     text = relay_text(relay)

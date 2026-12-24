@@ -159,7 +159,7 @@ class BrowserActionTests(unittest.TestCase):
     # -- who files it, and the tab ----------------------------------------------------------------------------------
 
     def test_only_ordubashy_files_one(self):
-        for ctx in (self.agent('global-worker'), self.ctx):
+        for ctx in (self.agent('session'), self.ctx):
             error = self.refused(self.post(ctx), 'forbidden')
             self.assertIn('give Ordubashy the tab reference', error['message'])
         self.assertEqual(self.tabs.checks, 0)
@@ -295,7 +295,7 @@ class AttentionQueueTests(unittest.TestCase):
         self.tabs = Tabs()
         ports = lambda **values: SignoffPorts(**{**values, 'tabs': self.tabs})
         with mock.patch.object(chats, 'SignoffPorts', ports):
-            self.runtime = chats.build_runtime(Path(directory.name))
+            self.runtime = chats.with_schedules(chats.build_runtime(Path(directory.name)))
         self.addCleanup(self.runtime.database.close)
 
     def test_the_queue_row_asks_for_a_browser_action_without_asking_the_browser(self):

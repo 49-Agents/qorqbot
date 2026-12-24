@@ -274,7 +274,7 @@ class FreshTest(OpenRouterCase):
         data = plain(status(self.base.coordinator).data)
         self.assertEqual((data["status"], data["key"]["remaining_usd"]), ("connected", 7.5))
         self.assertNotIn(KEY, json.dumps(data))
-        self.profile.data["role"]["id"] = "global-worker"          # the profile the tool reads for the caller
+        self.profile.data["role"]["id"] = "session"          # the profile the tool reads for the caller
         refused = status(self.base.worker)
         self.assertEqual((refused.status, plain(refused.error)["code"]), ("error", "forbidden"))
 
@@ -295,7 +295,7 @@ class FreshTest(OpenRouterCase):
         self.assertFalse(listed(ordubashy, "ordubashy"))               # not set up: nobody has it
         self.card({"action": "accept", "values": {"key": KEY}})
         self.assertTrue(listed(ordubashy, "ordubashy"))                # on for him as soon as it is ready
-        self.assertFalse(listed(worker, "global-worker"))
+        self.assertFalse(listed(worker, "session"))
 
         def switch(agent, on):
             with self.base.database.transaction() as uow:
@@ -308,7 +308,7 @@ class FreshTest(OpenRouterCase):
         with self.assertRaises(DomainError) as refused:                # a general worker may not have it
             switch(worker, True)
         self.assertEqual(refused.exception.code, "forbidden")
-        self.assertFalse(listed(worker, "global-worker"))
+        self.assertFalse(listed(worker, "session"))
 
 
 class TranscribeRouteTest(OpenRouterCase):

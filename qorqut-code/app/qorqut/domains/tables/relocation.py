@@ -5,7 +5,7 @@ host knows about, exactly as the Task adapter does for a Task:
 
 * **followed** - the owner-Ordubashy private conversation of a Table, its Focus cards (by source key) and the Signoff input
   links that name it are rewritten to the destination in the same transaction;
-* **blocking** - pending approvals, queued or running jobs, active routines and delegated assignments whose stored request
+* **blocking** - pending approvals, queued or running jobs and active routines whose stored request
   names a moved Table. A Table id is a UUID, so any occurrence of it in such a request is that Table; the move waits until
   that work is finished or cancelled.
 
@@ -17,15 +17,14 @@ from __future__ import annotations
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.tasks.relocation import AdapterReport, blocker, digest, existing_tables, marks
 
-from qorqut.domains.tasks.relocation import (ACTIVE_ASSIGNMENT_STATES, ACTIVE_JOB_STATES, ACTIVE_ROUTINE_STATUSES,
-                                             ACTIVE_SIGNOFF_STATES, MAXIMUM_ROWS, decoded, source_key, strings)
+from qorqut.domains.tasks.relocation import (ACTIVE_JOB_STATES, ACTIVE_ROUTINE_STATUSES,
+                                             ACTIVE_SIGNOFF_STATES, MAXIMUM_ROWS, decoded, source_key, state_sql, strings)
 
 # Active work, by table: its state column, active states and the stored request columns that may name a Table.
 ACTIVE_WORK = (
     ("signoffs", "state", ACTIVE_SIGNOFF_STATES, ("change_set", "expected_targets_json"), "approval proposals"),
     ("jobs", "state", ACTIVE_JOB_STATES, ("arguments_json",), "background jobs"),
     ("routines", "status", ACTIVE_ROUTINE_STATUSES, ("arguments_json",), "routines"),
-    ("operational_assignments", "state", ACTIVE_ASSIGNMENT_STATES, ("scope_json", "links_json", "plan_json"), "delegated assignments"),
 )
 
 
@@ -100,7 +99,7 @@ class TableHostRelocation:
             selected = [column for column in columns if column in present]
             if not selected:
                 continue
-            rows = connection.execute(f'SELECT "id", ' + ", ".join(f'"{column}"' for column in selected) + f' FROM "{table}" WHERE "{state}" IN '
+            rows = connection.execute(f'SELECT "id", ' + ", ".join(f'"{column}"' for column in selected) + f' FROM "{table}" WHERE {state_sql(table, state)} IN '
                                       + marks(states) + ' ORDER BY "id" LIMIT ?', (*states, MAXIMUM_ROWS + 1)).fetchall()
             if len(rows) > MAXIMUM_ROWS:
                 raise DomainError("result_too_large", f"Too many active {label} to check them for these tables; finish or cancel some first")

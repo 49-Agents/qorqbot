@@ -163,7 +163,7 @@ class AccessTests(ClassCase):
                                 ('experience_class_add', {'label': 'A label', 'definition': 'A definition of it.'})):
             self.assertIn(operation, EXPERIENCE_WORK)
             self.assertNotIn(operation, EXPERIENCE_READS | EXPERIENCE_FILING)
-            for role, expected in (('learning-applier', 'allow'), ('ordubashy', 'deny'), ('global-worker', 'deny'), (None, 'deny')):
+            for role, expected in (('learning-applier', 'allow'), ('ordubashy', 'deny'), ('session', 'deny'), (None, 'deny')):
                 self.assertEqual(self.decision(operation, role), expected, (operation, role))
             # Nobody gives it to another role, and a deny is respected.
             self.assertEqual(self.decision(operation, 'ordubashy', overrides={operation: 'allow'}), 'deny')

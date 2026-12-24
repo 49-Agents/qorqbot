@@ -13,7 +13,6 @@ from unittest.mock import patch
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id
 
 from qorqut.instance_paths import InstancePaths
-from qorqut.agents.step_runner import TASK_WORDS, Home
 from qorqut.managed_runtime.clients import TAKE_UP_WORK
 from qorqut.workflow_runs.steps import WORDS, WorkflowRunHome
 
@@ -29,6 +28,7 @@ entries:
   - {id: lookup, kind: tool, description: Answers., when_to_use: Never., path: tools/lookup.yaml}
   - {id: say, kind: tool, description: Answers with a text., when_to_use: Never., path: tools/say.yaml}
   - {id: verify, kind: tool, description: Verifies., when_to_use: Never., path: tools/verify.yaml}
+  - {id: review-only, kind: workflow, description: One step that waits for Ordubashy., when_to_use: Never., path: workflows/review-only.yaml}
   - {id: release-note, kind: workflow, description: Write the release note and send it for review., when_to_use: Never., path: workflows/release-note.yaml}
   - {id: confirm-format, kind: workflow, description: A workflow that proposes a format., when_to_use: Never., path: workflows/confirm-format.yaml}
   - {id: derive-topic, kind: workflow, description: A workflow that asks the agent to derive a topic., when_to_use: Never., path: workflows/derive-topic.yaml}
@@ -107,6 +107,14 @@ steps:
     hooks:
       skipped: [{text: Left out.}]
 """
+REVIEW_ONLY = """schema_version: 1
+id: review-only
+description: One step that waits for Ordubashy.
+steps:
+  - id: only
+    instructions: Hand it in and wait.
+    check: {kind: review}
+"""
 CONFIRM_FORMAT = """schema_version: 1
 id: confirm-format
 description: A workflow that proposes a format.
@@ -164,7 +172,7 @@ steps:
     instructions: Do the second thing.
     depends_on: [first]
 """
-FILES = {'agentic.yaml': MANIFEST, 'instructions/note.md': NOTE_TEXT, 'workflows/release-note.yaml': RELEASE_NOTE,
+FILES = {'workflows/review-only.yaml': REVIEW_ONLY, 'agentic.yaml': MANIFEST, 'instructions/note.md': NOTE_TEXT, 'workflows/release-note.yaml': RELEASE_NOTE,
          'workflows/confirm-format.yaml': CONFIRM_FORMAT, 'workflows/derive-topic.yaml': DERIVE_TOPIC,
          'workflows/in-chat.yaml': IN_CHAT, 'workflows/checked.yaml': CHECKED, 'workflows/filed.yaml': FILED,
          **{f'tools/{name}.py': code for name, code in CODE.items()}, **{f'tools/{name}.yaml': TOOL.format(name=name) for name in CODE}}
@@ -223,6 +231,23 @@ class StepCase(RunCase):
 
 
 class LifeTests(StepCase):
+    def test_a_sessions_review_step_reaches_the_session_by_its_inbox(self):
+        # The session hands the step in and ends its turn; Ordubashy's decision is a required inbox event for the session agent.
+        # That event is what the nudge engine wakes an idle session with. The engine itself (a gone host, the 15-minute wait, the
+        # opener) is not exercised here: it needs the real nudge backend and chat, which these fakes do not stand in for.
+        agent = self.other.principal_id
+        run = self.session_run('step-flow/review-only', agent)['id']
+        self.ok('workflow_step_done', {'run_id': run, 'step_id': 'only', 'note': 'Look.'}, ctx=self.other)
+        self.assertEqual(self.told(agent, 'workflow_step_approved'), [])
+        self.ok('workflow_step_confirm', {'run_id': run, 'step_id': 'only', 'approved': True}, ctx=self.lead_ctx)
+        approved = self.told(agent, 'workflow_step_approved')
+        self.assertEqual(len(approved), 1)
+        with self.runtime.database.read() as uow:
+            unseen = uow.connection.execute(
+                "SELECT count(*) FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id WHERE d.agent_id=? AND d.required=1 "
+                "AND e.event_type='workflow_step_approved'", (agent,)).fetchone()[0]
+        self.assertEqual(unseen, 1)
+
     def test_a_run_is_worked_from_its_request_to_its_finish(self):
         # The lead asks for the run; the engine run exists and its first step has been begun already.
         run = self.request(FLOW, ctx=self.lead_ctx)['id']
@@ -234,11 +259,8 @@ class LifeTests(StepCase):
         self.assertEqual([kind for kind, _ in self.told(self.worker)], ['workflow_step_started'])
         self.assertEqual(self.told(kind='workflow_step_note'), [])
 
-        # A fresh run starts only once the worker has no Task in progress; its kickoff carries the added text.
+        # A fresh run starts at once, a Task in progress does not hold it back; its kickoff carries the added text.
         task = self.give_task(self.worker)
-        self.pass_(); self.pass_()
-        self.assertEqual((self.opener.opened, self.record(run)['state']), ([], 'queued'))
-        self.end_task(task)
         self.pass_(); self.pass_()
         self.assertEqual(self.record(run)['state'], 'running')
         self.assertIn('Keep the release note short.', self.opener.opened[0]['text'].splitlines())
@@ -344,9 +366,6 @@ class AuthorityTests(StepCase):
         for name, args in decisions:
             self.refused(name, {'run_id': run, **args}, ctx=self.worker_ctx, code='forbidden', says="Ordubashy's or the owner's decision")
             self.refused(name, {'run_id': run, **args}, ctx=self.other, code='forbidden', says="Ordubashy's or the owner's decision")
-        for ctx in (self.delegated(self.worker_ctx), self.delegated(self.lead_ctx)):
-            for name, args in (('workflow_step_done', {'step_id': 'first'}), *decisions):
-                self.assertEqual(self.call(name, {'run_id': run, **args}, ctx=ctx).status, 'error', name)
         self.assertEqual(self.step_of(run, 'first')['state'], 'pending')
         # The run's agent marks its step done; Ordubashy and the owner mark steps done in the same way.
         self.assertEqual(self.done(run, 'first')['steps'][0]['state'], 'completed')
@@ -363,16 +382,16 @@ class AuthorityTests(StepCase):
         run = self.running(CHAT, applier)
         self.assertEqual(self.done(run, 'first', ctx=self.applier)['next_step']['id'], 'second')
         self.refused('workflow_step_confirm', {'run_id': run, 'step_id': 'second', 'approved': True}, ctx=self.applier, code='forbidden')
-        self.refused('workflow_step_done', {'run_id': run, 'step_id': 'second'}, ctx=self.worker_ctx, code='forbidden')
+        self.refused('workflow_step_done', {'run_id': run, 'step_id': 'second'}, ctx=self.other, code='forbidden')
 
     def test_a_run_that_is_not_running_takes_no_step_action_from_anyone(self):
         first = self.running(CHAT, self.other.principal_id)
-        running = self.running(CHAT)
-        queued = self.request(CHAT)['id']                  # waits behind the worker's running run
-        cancelled = self.running(CHAT, self.applier.principal_id)
+        running = first
+        queued = self.request(CHAT, self.other.principal_id)['id']        # its session has not opened yet
+        cancelled = self.request(CHAT, self.other.principal_id)['id']
         self.ok('workflow_run_cancel', {'run_id': cancelled}, ctx=self.lead_ctx)
         self.assertEqual((self.record(queued)['state'], self.record(running)['state']), ('queued', 'running'))
-        for ctx, run in ((self.worker_ctx, queued), (self.lead_ctx, queued), (self.applier, cancelled), (self.lead_ctx, cancelled)):
+        for ctx, run in ((self.other, queued), (self.lead_ctx, queued), (self.other, cancelled), (self.lead_ctx, cancelled)):
             self.refused('workflow_step_done', {'run_id': run, 'step_id': 'first'}, ctx=ctx, code='invalid_transition', says='not running')
             self.refused('workflow_run_supply', {'run_id': run, 'arguments': {'a': 1}}, ctx=ctx, code='invalid_transition', says='not running')
         self.refused('workflow_step_skip', {'run_id': queued, 'step_id': 'first', 'reason': 'x'}, ctx=self.lead_ctx,
@@ -557,11 +576,11 @@ class CheckTests(StepCase):
 
 class WordsTests(StepCase):
     """What the step runner's refusals and notices say to a workflow run's agent and lead: nothing of Tasks or plans, where a
-    run has none. The Task's own phrases stay as they were (the Task plan tests pin them)."""
+    run has none."""
 
     def setUp(self):
         super().setUp()
-        self.home = WorkflowRunHome(self.operations.steps, self.record(self.running(CHAT)))
+        self.home = WorkflowRunHome(self.operations.steps, self.record(self.running(CHAT, self.other.principal_id)))
 
     def verify(self, check, arguments=None, *, row=None, status='working'):
         """What a check of the step runner answers for this run when the Signoff is ``row`` and the other Task is ``status``."""
@@ -575,17 +594,13 @@ class WordsTests(StepCase):
             except DomainError as error:
                 return error.message
 
-    def test_the_task_homes_phrases_are_the_runners_defaults_and_a_run_words_its_own(self):
-        self.assertIs(Home.words, TASK_WORDS)
-        self.assertEqual(TASK_WORDS, {
-            'meanwhile': 'Go on with your next Task meanwhile',
-            'folders': "a file in your own agent folder or the Task's project folder", 'not_in': 'is not in either',
-            'release_named': 'Only the coordinator releases the step: by skipping it, or with a plan that names another Signoff',
-            'go_on': 'Go on with the plan.', 'read_in_full': 'tasks_get'})
+    def test_a_workflow_run_words_its_own_phrases(self):
         self.assertIs(WorkflowRunHome.words, WORDS)
         self.assertEqual(WORDS['read_in_full'], 'workflow_run_get')
-        self.assertEqual(set(WORDS), set(TASK_WORDS))
-        self.assertEqual([key for key in WORDS if WORDS[key] == TASK_WORDS[key]], [])
+        self.assertEqual(set(WORDS), {'meanwhile', 'folders', 'not_in', 'release_named', 'go_on', 'read_in_full'})
+        for value in WORDS.values():
+            self.assertNotIn('plan', value.lower())
+            self.assertNotIn('tasks_get', value)
 
     def test_a_signoff_the_owner_has_not_answered_does_not_send_the_agent_to_its_next_task(self):
         message = self.verify({'kind': 'signoff'}, {'evidence': {'signoff_id': 'S1'}}, row={'superseded_by_id': None, 'state': 'pending'})
@@ -676,20 +691,6 @@ class ArgumentTests(StepCase):
         self.assertEqual((argument['value'], argument['source'], argument['confirmed']), ('long', 'run request', True))
         self.assertEqual(run['arguments'], {'format': {'value': 'long', 'confirmed': True}})
 
-    def test_a_schedule_takes_the_same_records_and_refuses_what_a_request_would(self):
-        self.refused('workflow_schedule_set', {'workflow': FORMAT, 'agent_id': self.worker, 'cron': '0 3 * * *',
-                                               'arguments': {'format': 'short'}}, ctx=self.lead_ctx, says='must be confirmed')
-        self.refused('workflow_schedule_set', {'workflow': FORMAT, 'agent_id': self.worker, 'cron': '0 3 * * *',
-                                               'arguments': {'format': {'value': 'short', 'confirmed': 'yes'}}}, ctx=self.lead_ctx,
-                     says='true or false')
-        made = self.ok('workflow_schedule_set', {'workflow': FORMAT, 'agent_id': self.worker, 'cron': '* * * * *',
-                                                 'arguments': {'format': {'value': 'long', 'confirmed': True}}}, ctx=self.lead_ctx)['schedule']
-        self.assertEqual(made['arguments'], {'format': {'value': 'long', 'confirmed': True}})
-        queued, = self.due()
-        self.step()
-        argument = self.engine(queued)['arguments']['format']
-        self.assertEqual((self.record(queued)['state'], argument['value'], argument['confirmed']), ('queued', 'long', True))
-
     def test_an_argument_to_derive_needs_a_note_and_the_source_says_who_gave_it(self):
         run = self.running(TOPIC)
         self.assertEqual(self.get(run)['argument_requests'], [{'name': 'topic', 'prompt': 'What is the topic?'}])
@@ -750,16 +751,13 @@ class ArgumentTests(StepCase):
 
 class ScheduledStartTests(StepCase):
     def test_the_first_step_of_a_scheduled_run_is_begun_when_its_engine_run_is_started(self):
-        made = self.ok('workflow_schedule_set', {'workflow': FLOW, 'agent_id': self.worker, 'cron': '* * * * *'}, ctx=self.lead_ctx)['schedule']
-        queued, = self.due()
-        self.assertIsNone(self.record(queued)['engine_run_id'])
-        self.step()
+        queued = self.session_run(FLOW, running=False)['id']
+        self.assertIsNotNone(self.record(queued)['engine_run_id'])
         self.assertEqual([kind for kind, _ in self.data(queued, 'gather')], ['context', 'hook'])
-        self.assertEqual([kind for kind, _ in self.told(self.worker)], ['workflow_step_started'])
-        self.assertEqual(made['workflow'], FLOW)
+        self.assertEqual([kind for kind, _ in self.told(self.other.principal_id)], ['workflow_step_started'])
         # The outside pass looks again and runs nothing again.
         self.step()
-        self.assertEqual(([kind for kind, _ in self.data(queued, 'gather')], len(self.told(self.worker))), (['context', 'hook'], 1))
+        self.assertEqual(([kind for kind, _ in self.data(queued, 'gather')], len(self.told(self.other.principal_id))), (['context', 'hook'], 1))
 
 
 class PolicyTests(StepCase):
@@ -768,7 +766,7 @@ class PolicyTests(StepCase):
         return resolve_operation_policy(name, {}, {}, self.runtime.registry, role_id=role, scope='global').mode
 
     def test_the_agents_tools_are_the_agents_and_the_coordinators_and_the_decisions_the_coordinators_alone(self):
-        roles = ('ordubashy', 'global-worker', 'learning-applier', None)
+        roles = ('ordubashy', 'session', 'learning-applier', None)
         for name in ('workflow_step_done', 'workflow_run_supply'):
             self.assertEqual([self.decision(name, role) for role in roles], ['allow', 'allow', 'allow', 'deny'], name)
         for name in ('workflow_step_confirm', 'workflow_step_skip'):
@@ -776,6 +774,6 @@ class PolicyTests(StepCase):
         from qorqut.composition.policy import resolve_operation_policy
         # No role file and no override gives a decision to a worker; a deny is respected.
         self.assertEqual(resolve_operation_policy('workflow_step_confirm', {}, {'workflow_step_confirm': 'allow'}, self.runtime.registry,
-                                                  role_id='global-worker', scope='global').mode, 'deny')
+                                                  role_id='session', scope='global').mode, 'deny')
         self.assertEqual(resolve_operation_policy('workflow_step_done', {}, {'workflow_step_done': 'deny'}, self.runtime.registry,
-                                                  role_id='global-worker', scope='global').mode, 'deny')
+                                                  role_id='session', scope='global').mode, 'deny')

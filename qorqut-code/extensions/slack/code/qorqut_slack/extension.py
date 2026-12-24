@@ -73,7 +73,6 @@ class Slack(Extension):
 
     def visible(self, context, uow):
         return bool(self.operations is not None and context.principal_kind == "agent"
-                    and context.delegation_assignment_id is None
                     and self.operations.bound_agent(uow) == context.principal_id)
 
     def sources(self):

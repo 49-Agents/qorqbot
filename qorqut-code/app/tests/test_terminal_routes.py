@@ -113,7 +113,6 @@ class RouteTest(unittest.TestCase):
         ("GET", "/api/root/workspace-terminal/3/stream"),
         ("GET", "/api/root/agent-trust"),
         ("POST", "/api/root/agent-trust"),
-        ("POST", "/api/root/operations/agent_terminal_start"),
     )
 
     def test_every_terminal_route_in_managed_mode_gives_the_terminal_mode_off_error_and_touches_no_broker(self):

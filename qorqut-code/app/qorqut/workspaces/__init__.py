@@ -61,7 +61,7 @@ class WorkspaceType:
 # The registry only records that the host knows how to render the Focus tab and which role it belongs to. Agents
 # have no operations on it: its content (the attention queue and the owner's notes) belongs to the owner.
 WORKSPACE_TYPES = (
-    WorkspaceType("focus", "Focus", frozenset({roles.ORDUBASHY_ROLE, roles.GLOBAL_WORKER_ROLE}), "focus_board", (),
+    WorkspaceType("focus", "Focus", frozenset({roles.ORDUBASHY_ROLE}), "focus_board", (),
         "Owner area: the owner's attention queue and personal notes."),
 )
 

@@ -80,59 +80,6 @@ def announce(uow, routing, project_id, task: Mapping, actor_id, kinds, *, respon
     return event_id
 
 
-# What happens to one step of a Task's plan. These are told to exactly the principals the host names, never to the
-# Task's followers: ``plan_step_started`` and ``plan_step_done`` (a step tagged for it became the step in hand, or was
-# finished) and ``plan_step_submitted`` (a step waits for confirmation) go to the coordinator; ``plan_step_approved``,
-# ``plan_step_returned`` and ``plan_step_skipped`` (the decision on a submitted step) go to the Task's workers. A step's
-# hooks may tell any of the three sides of any of these six moments. ``plan_step_note`` carries the text a hook hands to
-# the Task's workers when the caller of the operation was not one of them, so it reaches them by their inbox instead of
-# in the answer of the call.
-STEP_EVENTS = ("plan_step_started", "plan_step_done", "plan_step_submitted", "plan_step_approved", "plan_step_returned",
-               "plan_step_skipped", "plan_step_note")
-SETTLED = "Settled: the step no longer waits for confirmation"
-
-
-def announce_step(uow, project_id, task: Mapping, actor_id, kinds, summary: str, recipients: Iterable[str],
-                  marker: Mapping | None = None) -> int | None:
-    """Emit the one event for what an action on a Task's plan did to its steps, to ``recipients`` only.
-
-    A step action does not write the Task, so the event carries the Task's unchanged revision and no thread entry.
-    ``marker`` is kept on the event: ``plan_notice`` names the engine operation and the side that was told, so the host
-    can tell that this was already said, and ``plan_operation`` and ``plan_step`` name the operation and its step."""
-    unknown = [kind for kind in kinds if kind not in STEP_EVENTS]
-    if unknown or not kinds:
-        raise ValueError(f"Unknown plan step event: {unknown}")
-    return emit_event(uow, project_id=project_id, source_type=SOURCE_TYPE, source_id=task["id"],
-                      source_revision=task["revision"], actor_id=actor_id, event_type=",".join(kinds), summary=summary,
-                      required=recipients, visibility=dict(marker) if marker else None)
-
-
-def step_announced(uow, project_id, task_id, notice: str) -> bool:
-    """Whether the plan step event marked ``plan_notice: notice`` was already written for this Task."""
-    return uow.connection.execute(
-        "SELECT 1 FROM inbox_events WHERE source_type=? AND source_id=? AND project_id IS ? "
-        "AND json_extract(visibility_json,'$.plan_notice')=? LIMIT 1", (SOURCE_TYPE, task_id, project_id, notice)).fetchone() is not None
-
-
-def settle_submissions(uow, project_id, task_id, operations: Iterable[str] | None = None, *, at) -> int:
-    """Acknowledge the pending deliveries that say a step of this Task's plan waits for confirmation; returns how many.
-
-    ``operations`` are the engine operations the steps were handed in with: only their events are settled, when the
-    step was decided or skipped. Left out, every such event of the Task is settled: the Task was closed or its plan
-    replaced, so nothing of it waits any more."""
-    chosen = None if operations is None else list(operations)
-    if chosen is not None and not chosen:
-        return 0
-    narrow = "" if chosen is None else (" AND json_extract(e.visibility_json,'$.plan_operation') IN ("
-                                        + ",".join("?" for _ in chosen) + ")")
-    cursor = uow.connection.execute(
-        "UPDATE inbox_deliveries SET acknowledged_at=?,outcome=? WHERE acknowledged_at IS NULL AND event_id IN ("
-        "SELECT e.id FROM inbox_events e WHERE e.source_type=? AND e.source_id=? AND e.project_id IS ? "
-        "AND e.event_type LIKE '%plan_step_submitted%'" + narrow + ")",
-        (at, SETTLED, SOURCE_TYPE, task_id, project_id, *(chosen or ())))
-    return cursor.rowcount
-
-
 def state(uow, project_id, task_id) -> dict | None:
     """Everything a change of the Task can alter, for comparing before and after one operation."""
     row = uow.connection.execute("SELECT * FROM tasks WHERE project_id IS ? AND id=?", (project_id, task_id)).fetchone()
@@ -170,15 +117,14 @@ def _stored(row: Mapping, key: str) -> dict:
 
 
 # Typed attributes that get a sentence of their own; every other stored field is reported as ``Fields changed.``.
-# ``queue_rank`` only orders a worker's queue and is never reported.
-TYPED_NAMED = frozenset({"task_type", "overview", "customer_state", "status_line", "next_step", "plan", "queue_rank",
-                         "plan_template"})
+TYPED_NAMED = frozenset({"task_type", "overview", "customer_state", "status_line", "next_step"})
 
 
 def _typed(fields: Mapping) -> dict:
     """The typed attributes with their defaults, so a Task that stored none compares equal to one that stored defaults."""
     value = fields.get(TYPED_KEY)
-    return {**TYPED_DEFAULTS, **(value if isinstance(value, dict) else {})}
+    stored = {key: item for key, item in value.items() if key in TYPED_DEFAULTS} if isinstance(value, dict) else {}
+    return {**TYPED_DEFAULTS, **stored}
 
 
 def _unnamed(fields: Mapping, typed: Mapping) -> tuple:
@@ -240,11 +186,6 @@ def detail_changes(before: Mapping, after: Mapping, names=None) -> list[tuple[st
     for field, label in (("status_line", "Status line"), ("next_step", "Next step")):
         if (old_typed.get(field) or "") != (new_typed.get(field) or ""):
             add(field, f"{label}: {new_typed[field]}" if new_typed.get(field) else f"{label} cleared.")
-    if ((old_typed.get("plan") or []) != (new_typed.get("plan") or [])
-            or old_typed.get("plan_template") != new_typed.get("plan_template")):
-        count = len(new_typed.get("plan") or [])
-        source = f" from the template {new_typed['plan_template']}" if new_typed.get("plan_template") else ""
-        add("plan", f"Plan set: {count} step{'' if count == 1 else 's'}{source}." if count else "Plan removed.")
     if (old_typed.get("customer_state") or "") != (new_typed.get("customer_state") or ""):
         add("customer_state", f"Customer state set to {new_typed['customer_state']}." if new_typed.get("customer_state")
             else "Customer state cleared.")
@@ -316,6 +257,6 @@ def assignment_targets(uow, before: Mapping | None, after: Mapping) -> set[str]:
     return agents
 
 
-__all__ = ["SETTLED", "STEP_EVENTS", "announce", "announce_step", "assigned", "assignment_targets", "blockers", "change", "changed_details", "dependency_followers",
-           "describe", "detail_changes", "event_kinds", "principal_names", "record_change", "routes", "settle_submissions", "state",
-           "step_announced", "workers"]
+__all__ = ["announce", "assigned", "assignment_targets", "blockers", "change", "changed_details", "dependency_followers",
+           "describe", "detail_changes", "event_kinds", "principal_names", "record_change", "routes", "state",
+           "workers"]

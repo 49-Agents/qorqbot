@@ -29,7 +29,7 @@ from qorqut_fastmail.extension import Fastmail
 from qorqut_google.gmail import hooks as gmail_hooks
 from qorqut_google.gmail.operations import SENDING as GMAIL_SENDING
 
-OTHERS = ("global-worker", "learning-applier", None)
+OTHERS = ("session", "learning-applier", None)
 
 
 def fastmail_registry():
@@ -64,7 +64,7 @@ class TheRuleTests(unittest.TestCase):
     def test_a_worker_still_reads_and_organizes_fastmail_where_its_settings_allow(self):
         registry = fastmail_registry()
         for name in (*fastmail_operations.READS, *(set(fastmail_operations.MUTATIONS) - fastmail_operations.SENDING)):
-            decision = resolve_operation_policy(name, {}, {name: "allow"}, registry, role_id="global-worker", scope="global")
+            decision = resolve_operation_policy(name, {}, {name: "allow"}, registry, role_id="session", scope="global")
             self.assertEqual((decision.mode, decision.provenance), ("allow", "agent_override"), name)
 
     def test_a_worker_cannot_propose_a_gmail_send_whatever_its_settings_say(self):
@@ -86,7 +86,7 @@ class TheRuleTests(unittest.TestCase):
             self.assertEqual((decision.mode, decision.provenance), ("deny", "owner_sends_ordubashy_only"), role)
         self.assertIsNone(policy._owner_sends("calendar_event_invite", {}, {}, None, role_id="ordubashy", scope="global",
                                               resolve=None))
-        self.assertIsNone(policy._owner_sends("calendar_event_create", {}, {}, None, role_id="global-worker", scope="global",
+        self.assertIsNone(policy._owner_sends("calendar_event_create", {}, {}, None, role_id="session", scope="global",
                                               resolve=None))
 
 
@@ -105,7 +105,7 @@ class TheRefusalReachesTheCallerTests(unittest.TestCase):
         return resolver._agent_decision(context, descriptor, SimpleNamespace(writable=True))
 
     def test_the_resolver_keeps_the_refusal_text_of_a_denial_and_adds_none_to_a_grant(self):
-        refused = self.decision("global-worker")
+        refused = self.decision("session")
         self.assertEqual((refused.mode, refused.provenance, refused.binding["refusal"]),
                          ("deny", "owner_sends_ordubashy_only", OWNER_SENDS_REFUSAL))
         held = self.decision("ordubashy")
@@ -114,7 +114,7 @@ class TheRefusalReachesTheCallerTests(unittest.TestCase):
 
     def authorize(self, decision):
         application = SimpleNamespace(policy=SimpleNamespace(resolve=lambda *a: decision))
-        context = SimpleNamespace(delegation_assignment_id=None, owner_session_project_id=None, source="mcp",
+        context = SimpleNamespace(owner_session_project_id=None, source="mcp",
                                   project_id=None, principal_kind="agent", principal_id="agent")
         descriptor = SimpleNamespace(exposure={"mcp"}, owner_only=False, plugin_requirement=None, global_capability="x",
                                      supports_signoff=True, project_policy=None)

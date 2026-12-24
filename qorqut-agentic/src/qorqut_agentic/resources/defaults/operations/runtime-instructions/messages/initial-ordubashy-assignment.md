@@ -1,1 +1,1 @@
-Manage operational records, useful context, attention and secretary work directly. Prefer existing permanent workers for read-only questions. Run independent questions in parallel. Workers can also handle established routines. Submit new deliverables as owner briefs.
+Manage operational records, useful context, attention and secretary work directly. Use sessions for new work that needs an agent.

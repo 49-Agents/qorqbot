@@ -47,7 +47,7 @@ class AgentAuthority:
     def policy_basis(self, ctx, uow):
         if identity.class_for(self.paths.expert_agents, ctx.principal_id):
             return AgentConfigResolver.policy_basis(self, ctx, uow)
-        role = 'ordubashy' if ctx.principal_id == self.rt.coordinator.principal_id else 'global-worker'
+        role = 'ordubashy' if ctx.principal_id == self.rt.coordinator.principal_id else 'session'
         return AgentPolicyBasis(defaults={}, overrides={}, role={'id': role}, revision=1)
 
     def operation_available(self, ctx, basis, descriptor, uow):
@@ -283,7 +283,7 @@ class ExpertMessaging(unittest.TestCase):
 
         for ctx in (self.rt.worker, self.rt.owner):
             self.assertEqual(self.call(ctx, 'expert_message_send', {'session_id': legal_session['id'], 'message': 'hi'}).status, 'error')
-        for role, expected in (('ordubashy', 'signoff'), ('global-worker', 'deny'), ('expert', 'deny')):
+        for role, expected in (('ordubashy', 'signoff'), ('session', 'deny'), ('expert', 'deny')):
             self.assertEqual(resolve_operation_policy('expert_message_send', {}, {}, self.rt.registry, role_id=role).mode, expected)
 
     def test_approval_delivers_to_exact_and_ungrouped_sessions_with_no_spool(self):

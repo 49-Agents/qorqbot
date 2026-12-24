@@ -454,7 +454,7 @@ class InviteSignoffTests(unittest.TestCase):
     def test_only_ordubashy_proposes_an_invitation(self):
         # A worker sends Ordubashy the request; no setting of its own gives it the tool.
         from qorqut.composition.policy import resolve_operation_policy
-        for role in ("global-worker", "learning-applier"):
+        for role in ("session", "learning-applier"):
             for overrides in ({}, {invite.INVITE: "allow"}, {invite.INVITE: "signoff"}):
                 decision = resolve_operation_policy(invite.INVITE, {}, overrides, self.runtime.registry, role_id=role,
                                                     scope="global")

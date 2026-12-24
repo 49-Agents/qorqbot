@@ -11,7 +11,7 @@ from qorqut_operations.projects.archive import ProjectArchive
 from qorqut_operations.storage.database import Database
 from qorqut_operations.tasks.outcomes import read_items, reconcile_outcomes, record_verified
 from qorqut_operations.tasks.writes import TaskWrites
-from test_task_closure_actions import Harness
+from task_harness import Harness
 
 FUTURE = '2099-01-01T00:00:00Z'
 

@@ -46,6 +46,37 @@ class LegacyFieldTests(Fixture):
         self.ok(self.update(self.owner, task, {'status': 'cancelled'}))
         self.assertEqual(json.loads(self.stored(task)), {})
 
+    def test_old_plan_attributes_and_workers_read_and_complete(self):
+        """An old Task row holding plan, plan_template, queue_rank and Workers naming another agent reads and closes."""
+        task = self.task(self.owner, 'Old delegated work')
+        legacy_typed = {
+            '$task': {
+                'task_type': 'task',
+                'plan': ['First step', {'text': 'Second step', 'notify': 'done'}],
+                'plan_template': 'house-plans/old-template',
+                'queue_rank': 12.5,
+            }
+        }
+        with self.db.transaction() as uow:
+            uow.connection.execute(
+                'UPDATE tasks SET fields_json=?, worker_ids_json=? WHERE id=?',
+                (json.dumps(legacy_typed), json.dumps([self.worker]), task['id']))
+        read = self.ok(self.invoke(self.owner, 'tasks_get', {'task_id': task['id']}))['task']
+        self.assertEqual(list(read['worker_ids']), [self.worker])
+        self.assertEqual([worker['id'] for worker in read['workers']], [self.worker])
+        for retired in ('plan', 'plan_template', 'queue_rank', 'plan_steps'):
+            self.assertNotIn(retired, read)
+        closed = self.ok(self.invoke(self.owner, 'tasks_complete', {'task_id': task['id']}))['task']
+        self.assertEqual(closed['status'], 'done')
+        self.assertEqual(list(closed['worker_ids']), [self.worker])
+        for retired in ('plan', 'plan_template', 'queue_rank', 'plan_steps'):
+            self.assertNotIn(retired, closed)
+        # New Tasks do not write or expose the retired plan attributes.
+        fresh = self.task(self.owner, 'New work')
+        for retired in ('plan', 'plan_template', 'queue_rank', 'plan_steps'):
+            self.assertNotIn(retired, fresh)
+        self.assertEqual(json.loads(self.stored(fresh)), {})
+
 
 if __name__ == '__main__':
     unittest.main()

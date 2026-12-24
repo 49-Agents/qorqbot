@@ -124,7 +124,7 @@ class ExpertBriefReadTests(unittest.IsolatedAsyncioTestCase):
             for operation in ("brief_submit", "tasks_create"):
                 denied = await post(self.client.call(operation))
                 self.assertEqual(self.client.wire(denied)["error"]["code"], "forbidden")
-        worker = self.agent("global-worker")
+        worker = self.agent("session")
         for caller, code in ((worker, "not_found"), (self.coordinator, "validation_error")):
             denied = self.app.invoke(caller, "signoffs_get", {"signoff_id": a["id"], "scope": "global",
                                                              "brief_cursor": cursor})

@@ -5,10 +5,9 @@ freezes it before serving; everything here is the generic machinery that runs th
 
 from .authority import BACKGROUND_REQUIRED_TABLES, BackgroundAuthority, storage_contribution
 from .programs import Program, ProgramPending, ProgramRegistry, ProgramResult
-from .routines import RoutineScheduler
 from .schedule import RoutineError, matches, next_slot, parse_cron, prev_slot
 from .service import BackgroundService, JobControl
 
 __all__ = ["BACKGROUND_REQUIRED_TABLES", "BackgroundAuthority", "BackgroundService", "JobControl", "Program", "ProgramPending",
-           "ProgramRegistry", "ProgramResult", "RoutineError", "RoutineScheduler", "matches", "next_slot",
+           "ProgramRegistry", "ProgramResult", "RoutineError", "matches", "next_slot",
            "parse_cron", "prev_slot", "storage_contribution"]

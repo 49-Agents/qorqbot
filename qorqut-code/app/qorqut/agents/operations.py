@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
-import base64
-import difflib
 import json
 from uuid import UUID
 
@@ -13,34 +11,22 @@ from qorqut_operations.application.plans import UUID as ID_SCHEMA
 from qorqut_operations.application.registry import OperationDescriptor
 from qorqut_operations.contracts import (ChangePreview, ChangeSet, DomainError, ExpectedTarget, FieldChange,
                                          PreparedChange, PreviewResource, Principal, ResourceRef, StructuredPreview,
-                                         TextPreview, canonical_bytes, new_id, plain, utc_now)
+                                         canonical_bytes, plain, utc_now)
 from qorqut.composition.locations import agent_workspace, document_root
 from qorqut.composition.policy import WORKER_NOTE_OPERATIONS, WORKER_ROLES
 from qorqut_operations.project_lifecycle import active_project_ids
 from . import plugin_defaults, roles
 from .models import AgentProfile, PLUGIN_GRANT_SCHEMA, PROFILE_SCHEMA, REFERENCE_SCHEMA, GLOBAL_CAPABILITIES, scope_schema
-from qorqut_operations.document_history.files import seed_document
-from qorqut_operations.storage.files import RegisteredFileTarget, file_hash, file_values
-from qorqut.management.identity import configured_ordubashy, installation_owner, require_protected_control
-from .icons import AGENT_ICONS, ICON_IDS
-from .global_scope import active_global
+from qorqut_operations.storage.files import RegisteredFileTarget, file_hash
+from qorqut.management.identity import require_protected_control
+from .icons import AGENT_ICONS
 from .resolver import contract_tools_in_effect, effective_tool_policy
-from .worker_access import require_worker_manager
 
 UUID_SCHEMA = ID_SCHEMA
 EMAIL_MANAGEMENT_PLUGIN_ID = plugin_defaults.EMAIL_PLUGIN
 DEFAULT_EMAIL_MANAGEMENT_CONFIG = plugin_defaults.default_config(EMAIL_MANAGEMENT_PLUGIN_ID)
 EDITABLE = {key: value for key, value in PROFILE_SCHEMA["properties"].items()
             if key in {"name", "display_name", "runtime", "role", "scope", "assignment_brief", "plugins", "tool_policy", "presentation"}}
-# A new worker reads the shared Context and reaches every project like any global; further access is chosen explicitly.
-WORKER_DEFAULT_SCOPE = {"kind": "ecosystem", "global_capabilities": ["read_global_context"]}
-# Agent, role and shared-instruction administration and the old peer authority never pass to a worker; every other
-# capability may be delegated up to what the manager holds.
-WORKER_BARRED_CAPABILITIES = frozenset({"manage_ecosystem_agents", "coordinate_projects",
-                                        "publish_roles", "publish_plugins", "manage_shared_instructions", "manage_agentic_layer"})
-MODE_RANK = {"deny": 0, "signoff": 1, "allow": 2}
-
-
 def published_email_management_pin(connection):
     """Exact reference to the newest published email-management v3 artifact, or None."""
     return plugin_defaults.published_pin(connection, EMAIL_MANAGEMENT_PLUGIN_ID)
@@ -57,30 +43,12 @@ class AgentOperations:
     def __init__(self, resolver):
         self.resolver = resolver
 
-    def _default_grants(self, role_id, scope, uow):
-        return plugin_defaults.default_grants(self.resolver, uow.connection, role_id, scope)
-
-    def _validate_initial_defaults(self, plan, uow):
-        change = plan.changes[0]
-        if "default_plugin_grants" not in change.values:
-            return
-        profile = change.values["profile"]
-        grants = plain(change.values["default_plugin_grants"])
-        if (plan.operation_name != "agents_create" or change.action != "create_profile"
-                or "plugins" in plan.arguments or plain(profile["plugins"]) != grants):
-            raise DomainError("invalid_plan", "Prepared initial grant defaults do not match the initial profile")
-        if self._default_grants(profile["role"]["id"], plain(profile["scope"]), uow) != grants:
-            raise DomainError("revision_conflict", "The published plugin defaults changed; prepare agent creation again")
-
     @staticmethod
     def _validate_role_lifecycle(operation, profile):
         """A profile outside the supported global roles can only be deactivated."""
         role_id = profile.data["role"]["id"]
         if role_id not in roles.SUPPORTED_GLOBAL_ROLES and not (operation == "agents_deactivate" and profile.data["status"] == "inactive"):
             raise DomainError("unsupported_role", "Only the supported global roles operate")
-        if (role_id == roles.GLOBAL_WORKER_ROLE and operation != "agents_deactivate"
-                and "manage_agentic_layer" in profile.scope.global_capabilities):
-            raise DomainError("forbidden", "Toolkit management cannot be granted to a worker")
 
     @staticmethod
     def _validate_roster(operation, profile, before, uow):
@@ -122,85 +90,16 @@ class AgentOperations:
                                   f"A worker always has the note tools: {name} cannot be denied or held for signoff",
                                   details={"operation": name, "mode": overrides[name]})
 
-    @staticmethod
-    def _validate_icon(profile, before):
-        """A worker's newly chosen or changed icon is one of the bundled catalog's; a stored icon is never rewritten."""
-        icon = profile.data["presentation"].get("icon")
-        if (profile.role.id != roles.GLOBAL_WORKER_ROLE or icon is None
-                or (before is not None and before.data["presentation"].get("icon") == icon)):
-            return
-        if icon not in ICON_IDS:
-            raise DomainError("validation_error", "Choose a worker icon listed by agents_icons_list",
-                              field_errors={"presentation.icon": "Not a bundled icon"})
-
-    @staticmethod
-    def _require_creation_authority(ctx, role_id, uow):
-        """The installation owner establishes any global; the configured Ordubashy adds only workers."""
-        if ctx.principal_kind == "human" and ctx.principal_id == installation_owner(uow):
-            return
-        if (role_id == roles.GLOBAL_WORKER_ROLE and ctx.principal_kind == "agent"
-                and ctx.principal_id == configured_ordubashy(uow)):
-            return
-        raise DomainError("forbidden", "Only the owner can establish a missing global agent; Ordubashy adds workers")
-
-    @staticmethod
-    def _default_runtime(role_id, uow):
-        """Ordubashy defaults to Codex; a worker and the Watcher inherit the coordinator's saved runtime."""
-        if role_id == roles.ORDUBASHY_ROLE:
-            return "codex"
-        manager = active_global(uow.connection, configured_ordubashy(uow))
-        return (manager["runtime"] if role_id in (roles.GLOBAL_WORKER_ROLE, roles.WATCHER_ROLE) and manager
-                else "claude-code")
-
-    def _require_manager_authority(self, ctx, operation, profile, before, uow):
-        """An agent manager reaches only workers, and never grants one more core authority than it holds itself.
-
-        The whole proposed effective grant is compared, not the edited field: a core tool or capability may be kept or
-        reduced, but no tool mode may exceed both the manager's own effective mode and what the worker already held, and
-        no capability is added that the manager does not hold. Plugin tools are not compared: a worker needs its own valid
-        pin and keeps the plugin's own source and Signoff rules. The owner is exempt. Called when preparing, applying and
-        executing a queued plan, each time against current profiles."""
-        if ctx.principal_kind != "agent" or profile.data["status"] != "active":
-            return
-        if profile.role.id != roles.GLOBAL_WORKER_ROLE:
-            raise DomainError("forbidden", "A manager agent can only configure global workers")
-        barred = sorted(set(profile.scope.global_capabilities) & WORKER_BARRED_CAPABILITIES)
-        if barred:
-            raise DomainError("forbidden", "A worker cannot hold agent-administration or owner-level capabilities",
-                              details={"capabilities": barred})
-        manager, _ = self.resolver.profile(ctx.principal, connection=uow.connection)
-        added = set(profile.scope.global_capabilities) - set(before.scope.global_capabilities if before else ())
-        if added - set(manager.scope.global_capabilities):
-            raise DomainError("forbidden", "A worker cannot be granted a capability the manager does not hold",
-                              details={"capabilities": sorted(added - set(manager.scope.global_capabilities))})
-        held = self._grants(manager, uow)
-        kept = self._grants(before, uow) if before else {}
-        excess = sorted({key[0] for key, rank in self._grants(profile, uow).items()
-                         if rank > max(held.get(key, 0), kept.get(key, 0))})
-        if excess:
-            raise DomainError("forbidden", "A worker cannot be granted more than the manager's own effective authority",
-                              details={"operations": excess})
-
-    def _grants(self, profile, uow):
-        """Rank of every available core tool mode of a profile, per operation and Global table scope.
-
-        No packages are passed, so plugin-provided tools are left out of the comparison."""
-        role = self.resolver.catalog.get("role", plain(profile.data["role"]), connection=uow.connection)
-        return {(row["canonical_operation"], scope): MODE_RANK[mode]
-                for row in effective_tool_policy(profile, role, self.resolver.registry, contract=contract_tools_in_effect(
-                    getattr(self.resolver, "extensions", None), profile, connection=uow.connection)) if row["available"]
-                for scope, mode in {"": row["effective_mode"], **row.get("scope_modes", {})}.items()}
-
     def _require_target_authority(self, ctx, operation, identity, uow):
-        """Dev stays owner-only; an agent caller manages only an active global worker."""
+        """Profile edits are reserved to the owner."""
         require_protected_control(uow, ctx.principal_id, ctx.principal_kind, [identity])
         if ctx.principal_kind == "agent":
-            require_worker_manager(ctx, uow, identity)
+            raise DomainError("forbidden", "Only the installation owner can configure agents")
 
     def register(self, registry, application=None, *, extension_capabilities=()):
         """Register the agent tools. ``extension_capabilities`` are the global capabilities that the loaded contract
         extensions declare (``ExtensionSet.global_capabilities``): they join the registry's own, so the scope of
-        ``agents_create`` and ``agents_update`` offers them although the registry only takes them when each extension's
+        ``agents_update`` offers them although the registry only takes them when each extension's
         install has succeeded. The profile check at call time (``AgentProfile.from_dict``) reads the registry then, so a
         capability of an extension whose install failed is still refused there."""
         if application:
@@ -223,7 +122,6 @@ class AgentOperations:
         editable = {**EDITABLE, "scope": scope_schema(GLOBAL_CAPABILITIES | frozenset(getattr(registry, "extension_global_capabilities", ()))
                                                       | frozenset(extension_capabilities))}
         mutations = {
-            "agents_create": ({**editable, "runtime": {"enum": ["claude-code", "codex"]}}, []),
             "agents_update": ({"agent_id": UUID_SCHEMA, "changes": {"type": "object", "additionalProperties": False, "properties": editable, "minProperties": 1}}, ["agent_id", "changes"]),
             "agents_deactivate": ({"agent_id": UUID_SCHEMA}, ["agent_id"]),
             "permissions_set": ({"agent_id": UUID_SCHEMA, "overrides": PROFILE_SCHEMA["properties"]["tool_policy"]["properties"]["overrides"]}, ["agent_id", "overrides"]),
@@ -233,8 +131,7 @@ class AgentOperations:
         for name, (properties, required) in mutations.items():
             registry.register(OperationDescriptor(name,
                 {"type": "object", "properties": {**properties, "rationale": {"type": "string", "maxLength": 2000}}, "required": required},
-                description=(instruction_text('operations-establish-a-supported-global-agent-with-ecosystem-scope') if name == "agents_create" else ""),
-                effect_kind="compound" if name == "agents_create" else "records", scope_kinds=frozenset({"project", "global"}),
+                effect_kind="records", scope_kinds=frozenset({"project", "global"}),
                 global_capability="manage_ecosystem_agents",
                 resolve_namespace=self.mutation_namespace,
                 prepare=lambda ctx, args, options, uow, operation=name: self.prepare(operation, ctx, args, options, uow),
@@ -337,86 +234,43 @@ class AgentOperations:
         return {"content_hash": digest} if digest is not None else None
 
     def prepare(self, operation, ctx, args, options, uow):
-        creating = operation == "agents_create"
-        before, old = None, None
-        default_selection = False
-        default_grants = []
-        if creating:
-            # An omitted role is a new worker: the newest published global-worker package.
-            role = args.get("role") or published_role_pin(uow.connection, roles.GLOBAL_WORKER_ROLE)
-            if role is None:
-                raise DomainError("role_unavailable", "No global-worker role package is published")
-            self._require_creation_authority(ctx, role["id"], uow)
-            worker = role["id"] == roles.GLOBAL_WORKER_ROLE
-            scope = args.get("scope") or (WORKER_DEFAULT_SCOPE if worker else None)
-            if role["id"] not in roles.SUPPORTED_GLOBAL_ROLES:
-                raise DomainError("unsupported_role", "Only the supported global roles operate")
-            if scope is None:
-                raise DomainError("validation_error", "A Global agent requires a scope with ecosystem kind")
-            required = {"name", "assignment_brief"} if worker else {"name", "display_name", "assignment_brief"}
-            if not required <= set(args):
-                raise DomainError("validation_error", "A Global agent requires name, display_name and assignment_brief"
-                                  "; a worker requires name and assignment_brief")
-            if not set(scope["global_capabilities"]).issubset(ctx.global_capabilities):
-                raise DomainError("forbidden", "New ecosystem profile cannot exceed current granted scope")
-            name, assignment = args["name"], args["assignment_brief"]
-            display_name = args.get("display_name", name)
-            presentation = dict(args.get("presentation", {}))
-            if role["id"] == "global-worker":
-                presentation.setdefault("icon", "bot")
-            # Omitted plugins select the defaults; an explicit list, even empty, replaces them.
-            default_selection = "plugins" not in args
-            if default_selection:
-                default_grants = self._default_grants(role["id"], scope, uow)
-            plugins = args.get("plugins", json.loads(json.dumps(default_grants)))
-            identity = new_id()
-            # The registered identity selects the workspace; the name never does.
-            workspace = agent_workspace(self.resolver.paths, identity)
-            values = {"schema_version": 2, "agent_id": identity, "profile_revision": 1, "name": name,
-                      "display_name": display_name, "status": "active", "runtime": args.get("runtime") or self._default_runtime(role["id"], uow),
-                      "role": role,
-                      "scope": scope, "assignment_brief": assignment, "plugins": plugins,
-                      "tool_policy": args.get("tool_policy", {"overrides": {}}), "presentation": presentation, "created_at": utc_now()}
+        identity = args["agent_id"]
+        old = uow.connection.execute("SELECT * FROM agent_profiles WHERE agent_id=?", (identity,)).fetchone()
+        self._access(ctx, old)
+        # Profile, grant, runtime and retirement edits can disrupt Dev's session: owner only.
+        self._require_target_authority(ctx, operation, identity, uow)
+        if old["status"] != "active":
+            raise DomainError("inactive_agent", "Inactive profiles cannot be edited through active agent operations")
+        if options.expected_revision != old["revision"]:
+            raise DomainError("revision_conflict", "Current profile revision is required", current_revision=old["revision"])
+        before = AgentProfile.from_dict(json.loads(old["profile_json"]), self.resolver.registry, stored=True)
+        if before.data["status"] != "active":
+            raise DomainError("inactive_agent", "Inactive profiles cannot be edited through active agent operations")
+        values = before.to_dict()
+        values["profile_revision"] += 1
+        workspace = agent_workspace(self.resolver.paths, identity)
+        if operation == "agents_update":
+            values.update(args["changes"])
+        elif operation == "permissions_set":
+            values["tool_policy"] = {"overrides": args["overrides"]}
+        elif operation == "plugins_enable":
+            values["plugins"] = [item for item in values["plugins"] if item["id"] != args["plugin"]["id"]] + [args["plugin"]]
+        elif operation == "plugins_disable":
+            values["plugins"] = [item for item in values["plugins"] if item["id"] != args["plugin_id"]]
         else:
-            identity = args["agent_id"]
-            old = uow.connection.execute("SELECT * FROM agent_profiles WHERE agent_id=?", (identity,)).fetchone()
-            self._access(ctx, old)
-            # Profile, grant, runtime and retirement edits can disrupt Dev's session: owner only.
-            self._require_target_authority(ctx, operation, identity, uow)
-            if old["status"] != "active":
-                raise DomainError("inactive_agent", "Inactive profiles cannot be edited through active agent operations")
-            if options.expected_revision != old["revision"]:
-                raise DomainError("revision_conflict", "Current profile revision is required", current_revision=old["revision"])
-            before = AgentProfile.from_dict(json.loads(old["profile_json"]), self.resolver.registry, stored=True)
-            if before.data["status"] != "active":
-                raise DomainError("inactive_agent", "Inactive profiles cannot be edited through active agent operations")
-            values = before.to_dict()
-            values["profile_revision"] += 1
-            workspace = agent_workspace(self.resolver.paths, identity)
-            if operation == "agents_update":
-                values.update(args["changes"])
-            elif operation == "permissions_set":
-                values["tool_policy"] = {"overrides": args["overrides"]}
-            elif operation == "plugins_enable":
-                values["plugins"] = [item for item in values["plugins"] if item["id"] != args["plugin"]["id"]] + [args["plugin"]]
-            elif operation == "plugins_disable":
-                values["plugins"] = [item for item in values["plugins"] if item["id"] != args["plugin_id"]]
-            else:
-                self._retirement_ready(identity, before, uow)
-                values["status"] = "inactive"
+            self._retirement_ready(identity, before, uow)
+            values["status"] = "inactive"
         profile = AgentProfile.from_dict(values, self.resolver.registry)
         self._validate_role_lifecycle(operation, profile)
         self._validate_roster(operation, profile, before, uow)
         packages = self.resolver.packages_for_profile(profile, connection=uow.connection)
         self._validate_worker_note_overrides(profile, before, packages)
-        self._require_manager_authority(ctx, operation, profile, before, uow)
-        self._validate_icon(profile, before)
         if before and before.scope.to_dict() != profile.scope.to_dict():
             if not set(profile.scope.global_capabilities).issubset(ctx.global_capabilities):
                 raise DomainError("forbidden", "A scope edit cannot exceed current authority")
         namespace = "ecosystem"
-        expected = [ExpectedTarget(ResourceRef("agent_profiles", identity, None, namespace), revision=before.revision if before else None, exists=not creating)]
-        if creating or before.data["name"] != profile.data["name"]:
+        expected = [ExpectedTarget(ResourceRef("agent_profiles", identity, None, namespace), revision=before.revision)]
+        if before.data["name"] != profile.data["name"]:
             name_ref = ResourceRef("agent_names", canonical_bytes([namespace, profile.data["name"]]).decode(), None, namespace)
             if self.resolve_name(ctx, name_ref, uow):
                 raise DomainError("duplicate_agent_name", "An active agent already uses this name in the selected scope")
@@ -433,52 +287,30 @@ class AgentOperations:
         result = {"agent_id": identity, "profile_revision": profile.revision, "overrides": plain(profile.data["tool_policy"]["overrides"]), "effective_config_id": effective.effective_config_id if effective else None}
         resource = ResourceRef("agent_profiles", identity, None, namespace)
         profile_values = {"profile": profile.to_dict(), "workspace": str(workspace), "result": result}
-        if default_selection:
-            profile_values["default_plugin_grants"] = default_grants
-        changes = [PreparedChange("record", resource, "create_profile" if creating else "replace_profile", profile_values)]
+        changes = [PreparedChange("record", resource, "replace_profile", profile_values)]
         principal_ref = ResourceRef("principals", identity, None, namespace)
         principal_row = uow.repository("principals").get(identity)
         expected.append(ExpectedTarget(principal_ref, revision=principal_row["revision"] if principal_row else None, exists=principal_row is not None))
         principal_values = {"display_name": profile.data["display_name"], "active": profile.data["status"] == "active"}
-        if creating:
-            principal_values.update({"id": identity, "kind": "agent", "created_at": profile.data["created_at"]})
-        changes.append(PreparedChange("record", principal_ref, "insert_principal" if creating else "update_principal", principal_values))
+        changes.append(PreparedChange("record", principal_ref, "update_principal", principal_values))
         if profile.data["status"] != "active":
             for credential in uow.repository("credentials").list(filters={"principal_id": identity}, limit=200):
                 if credential["revoked_at"] is None:
                     credential_ref = ResourceRef("credentials", credential["id"], None, namespace)
                     expected.append(ExpectedTarget(credential_ref, revision=credential["revision"]))
                     changes.append(PreparedChange("record", credential_ref, "revoke_credential", {"revoked_at": utc_now()}))
-        if creating:
-            plan_ref = ResourceRef("agent_bootstrap_files", canonical_bytes([identity, "PLAN.md"]).decode(), None, namespace)
-            target = self.resolve_file_target(plan_ref).resolve()
-            if target.exists() or workspace.exists():
-                raise DomainError("workspace_conflict", "A new agent requires an unused registered folder")
-            plan_bytes = b"# Plan\n\n## Goal\nUnknown: first working goal has not been recorded.\n\n## Now\nNo tasks selected yet.\n"
-            document_id = new_id()
-            expected += [ExpectedTarget(plan_ref, exists=False), ExpectedTarget(ResourceRef("documents", document_id, None, namespace), exists=False)]
-            changes += [PreparedChange("file", plan_ref, "write", file_values(plan_bytes, before_hash=None)),
-                PreparedChange("record", ResourceRef("documents", document_id, None, namespace), "register_plan",
-                    {"id": document_id, "project_id": None, "namespace": namespace, "owning_agent_id": identity,
-                     "kind": "plan", "path": f"agents/{identity}/PLAN.md", "content_hash": file_values(plan_bytes, before_hash=None)["after_hash"],
-                     "metadata_json": {"authored": True}})]
-        old_data = before.to_dict() if before else {}
+        old_data = before.to_dict()
         previous_plugins = {item["id"]: item for item in old_data.get("plugins", [])}
         next_plugins = {item["id"]: item for item in profile.to_dict()["plugins"]}
         effects = []
         if old_data.get("tool_policy", {"overrides": {}}) != profile.to_dict()["tool_policy"] and operation != "permissions_set":
             effects.append(("permissions_set", "tool_policy", old_data.get("tool_policy", {"overrides": {}}), profile.to_dict()["tool_policy"]))
-        # Initial published-role selection is inherent in agents_create. Later
-        # role changes still require the separate permissions_set authority.
-        if before and old_data["role"] != profile.to_dict()["role"]:
+        if old_data["role"] != profile.to_dict()["role"]:
             effects.append(("permissions_set", "role", old_data.get("role"), profile.to_dict()["role"]))
-        if before and old_data["scope"] != profile.to_dict()["scope"]:
+        if old_data["scope"] != profile.to_dict()["scope"]:
             effects.append(("permissions_set", "scope", old_data["scope"], profile.to_dict()["scope"]))
         for plugin_id in sorted(previous_plugins.keys() | next_plugins.keys()):
             if previous_plugins.get(plugin_id) != next_plugins.get(plugin_id):
-                # Default grants are inherent in agents_create; explicit selections are not.
-                if next_plugins.get(plugin_id) in default_grants:
-                    continue
                 child = "plugins_enable" if plugin_id in next_plugins else "plugins_disable"
                 if child != operation:
                     effects.append((child, "plugins." + plugin_id, previous_plugins.get(plugin_id), next_plugins.get(plugin_id)))
@@ -491,12 +323,6 @@ class AgentOperations:
             fields.append(FieldChange("credentials", "active scoped credentials", "revoked; history and documents preserved"))
         previews = [StructuredPreview(preview_resource, tuple(fields))]
         resources = [preview_resource]
-        if creating:
-            plan_resource = PreviewResource("documents", document_id, f"{profile.data['name']}/PLAN.md")
-            plan_text = plan_bytes.decode()
-            resources.append(plan_resource)
-            previews.append(TextPreview(plan_resource, "", plan_text,
-                "".join(difflib.unified_diff([], plan_text.splitlines(keepends=True), fromfile="/dev/null", tofile="PLAN.md"))))
         return ChangeSet(operation, 1, ctx.principal_id, "global", args,
             {"kind": "global", "project_ids": [], "agent_id": identity},
             tuple(expected), tuple(changes), ChangePreview(f"{operation.replace('_', ' ').title()}: {profile.data['display_name']}", args.get("rationale", ""),
@@ -517,12 +343,8 @@ class AgentOperations:
     def validate_targets(self, ctx, plan, uow):
         from qorqut.catalog.packages import content_hash, relative_path
         profile = AgentProfile.from_dict(plan.changes[0].values["profile"], self.resolver.registry)
-        if plan.operation_name != "agents_create":
-            self._require_target_authority(ctx, plan.operation_name, profile.agent_id, uow)
-        else:
-            self._require_creation_authority(ctx, profile.role.id, uow)
+        self._require_target_authority(ctx, plan.operation_name, profile.agent_id, uow)
         self._validate_role_lifecycle(plan.operation_name, profile)
-        self._validate_initial_defaults(plan, uow)
         self._recheck(ctx, plan, profile, uow)
         self.resolver.packages_for_profile(profile, connection=uow.connection)
         for expectation in plan.expected_targets:
@@ -557,43 +379,27 @@ class AgentOperations:
         row = uow.connection.execute("SELECT profile_json FROM agent_profiles WHERE agent_id=?", (profile.agent_id,)).fetchone()
         before = AgentProfile.from_dict(json.loads(row["profile_json"]), self.resolver.registry, stored=True) if row else None
         self._validate_roster(plan.operation_name, profile, before, uow)
-        self._require_manager_authority(ctx, plan.operation_name, profile, before, uow)
 
     def apply(self, ctx, plan, uow):
-        self._validate_initial_defaults(plan, uow)
         change = plan.changes[0]
         profile = AgentProfile.from_dict(change.values["profile"], self.resolver.registry)
         identity = profile.agent_id
         repository = uow.repository("agent_profiles")
         expectations = {target.resource: target for target in plan.expected_targets}
-        if change.action != "create_profile":
-            self._require_target_authority(ctx, plan.operation_name, identity, uow)
-        else:
-            self._require_creation_authority(ctx, profile.role.id, uow)
+        self._require_target_authority(ctx, plan.operation_name, identity, uow)
         self._recheck(ctx, plan, profile, uow)
         for effect in plan.changes:
             values = plain(effect.values)
             revision = expectations[effect.resource].revision
-            if effect.action == "insert_principal":
-                uow.repository("principals").insert(values)
-            elif effect.action == "update_principal":
+            if effect.action == "update_principal":
                 uow.repository("principals").update(effect.resource.resource_id, values, expected_revision=revision)
-        if change.action == "create_profile":
-            repository.insert({"agent_id": identity, "principal_id": identity, "name": profile.data["name"], "workspace": change.values["workspace"],
-                "status": profile.data["status"], "profile_json": profile.to_dict(), "revision": profile.revision, "created_at": profile.data["created_at"]})
-        elif change.action == "replace_profile":
+        if change.action == "replace_profile":
             if profile.data["status"] != "active":
                 self._retirement_ready(identity, profile, uow)
             repository.update(identity, {"name": profile.data["name"], "status": profile.data["status"], "profile_json": profile.to_dict()}, expected_revision=profile.revision - 1)
         else:
             raise DomainError("invalid_plan", "Unexpected profile application action")
         for document in plan.changes:
-            if document.action == "register_plan":
-                row = uow.repository("documents", project_id=None).insert(plain(document.values))
-                content = next(effect.values["content_b64"] for effect in plan.changes
-                               if effect.kind == "file" and effect.resource.resource_type == "agent_bootstrap_files")
-                seed_document(uow.connection, row, base64.b64decode(content),
-                                      author="system:" + plan.operation_name, operation=plan.operation_name, plan=plan)
-            elif document.action == "revoke_credential":
+            if document.action == "revoke_credential":
                 uow.repository("credentials").update(document.resource.resource_id, plain(document.values), expected_revision=expectations[document.resource].revision)
         return plain(change.values["result"])

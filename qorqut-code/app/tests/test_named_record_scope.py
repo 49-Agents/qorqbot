@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from qorqut_operations.contracts import Principal, new_id
 from qorqut_operations.inbox.messages import Messages
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 
 import test_signoff_sources as sources
 import test_signoff_acknowledge as acknowledgements
@@ -124,7 +124,7 @@ class NamedMessageScope(unittest.TestCase):
             uow.repository('principals').insert(dict(id=self.peer, kind='agent', display_name='Peer', active=1))
             uow.repository('agent_profiles', project_id=None).insert(dict(agent_id=self.peer, principal_id=self.peer,
                 name='peer', workspace='/tmp/peer', status='active', profile_json={'status': 'active',
-                    'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {'kind': 'ecosystem',
+                    'role': {'id': SESSION_ROLE}, 'scope': {'kind': 'ecosystem',
                     'global_capabilities': ['read_global_context']}}))
         self.peer_ctx = replace(self.agent_ctx, principal=Principal(self.peer, 'agent'))
         self.policy.context_for = lambda identity, project_id=None, review_project_id=None, **_: replace(

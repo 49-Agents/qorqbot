@@ -22,10 +22,7 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [attention-handover](messages/attention-handover.md) | attention prompt | conditional |
 | [attention-oversight](messages/attention-oversight.md) | attention prompt | conditional |
 | [attention-focus-held](messages/attention-focus-held.md) | attention prompt | conditional |
-| [attention-step-returned](messages/attention-step-returned.md) | attention prompt | conditional |
-| [attention-step-waiting](messages/attention-step-waiting.md) | attention prompt | conditional |
 | [attention-team-available](messages/attention-team-available.md) | attention prompt | conditional |
-| [attention-team-awaiting](messages/attention-team-awaiting.md) | attention prompt | conditional |
 | [attention-team-blocked](messages/attention-team-blocked.md) | attention prompt | conditional |
 | [attention-team-stalled](messages/attention-team-stalled.md) | attention prompt | conditional |
 | [background-recovered](messages/background-recovered.md) | activity context | conditional |
@@ -85,12 +82,12 @@ The consolidation preserves existing wording, triggers and delivery order. Condi
 | [startup-repair](messages/startup-repair.md) | claude session | conditional |
 | [startup-session](messages/startup-session.md) | claude session | conditional |
 | [startup-unavailable](messages/startup-unavailable.md) | claude session | conditional |
-| [task-action-missing](messages/task-action-missing.md) | transport/mcp.py | conditional |
-| [task-action-recorded](messages/task-action-recorded.md) | transport/mcp.py | conditional |
 | [tool-validation-recovery](messages/tool-validation-recovery.md) | transport/mcp.py | conditional |
 | [workspace-claude](messages/workspace-claude.md) | trusted workspace preparation | conditional |
+| [workspace-claude-session](messages/workspace-claude-session.md) | trusted workspace preparation | conditional |
 | [workspace-code-roots](messages/workspace-code-roots.md) | trusted workspace preparation | conditional |
 | [workspace-agents](messages/workspace-agents.md) | trusted workspace preparation | conditional |
+| [workspace-agents-session](messages/workspace-agents-session.md) | trusted workspace preparation | conditional |
 | [workspace-delegation-summary](messages/workspace-delegation-summary.md) | trusted workspace preparation | conditional |
 | [workspace-global-coordination](messages/workspace-global-coordination.md) | trusted workspace preparation | conditional |
 | [workspace-identity](messages/workspace-identity.md) | trusted workspace preparation | conditional |

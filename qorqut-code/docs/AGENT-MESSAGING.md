@@ -23,7 +23,7 @@ identifies the configured Ordubashy when that agent is active in the project.
 Object-attached owner conversations remain a separate private channel; direct
 messages are for objectless coordination and replies.
 
-Message bodies sent through these operations contain 1–16,000 characters and cannot be whitespace-only. The stored body maximum is 24,000 characters so Ordubashy's private notice of an accepted owner message to a permanent worker (the complete original, at most 20,000 characters, plus a short wrapper) fits in one row.
+Message bodies sent through these operations contain 1–16,000 characters and cannot be whitespace-only. The stored body maximum is 24,000 characters so Ordubashy's private notice of an accepted owner message to an agent (the complete original, at most 20,000 characters, plus a short wrapper) fits in one row.
 Sender identity comes from the authenticated connection; callers cannot override
 it. Replies keep the project/Global scope and go to the current counterpart.
 Each message has an immutable ID, thread ID, optional parent ID, sender, recipient,
@@ -158,11 +158,11 @@ checks passed. This change does not modify that unrelated import ordering.
 Every active agent reaches every active project. Ordubashy's live bootstrap briefing
 lists the active agents. Refresh with `agents_message_recipients(scope="global")`, or
 with the selected project's scope, and filter with `role_id` (for example
-`global-worker`). Each agent is listed once. Results include agent ID, name, role and
+`learning-applier`). Each agent is listed once. Results include agent ID, name, role and
 the project ID and slug of the selected scope. Use the returned agent ID as
 `to_agent_id` and the returned project ID as the send operation's `project_id` option;
 omit `scope="global"` for a project send.
 To read the conversation with one agent, call `agents_messages_list` with
 `counterpart_id` set to its agent ID in the same scope.
-The local helper supports `--global recipients --role-id global-worker`
+The local helper supports `--global recipients --role-id learning-applier`
 and `history --counterpart-id <agent_id>`.

@@ -6,10 +6,21 @@ record of the host. The owner or Ordubashy asks for it, or a schedule makes it. 
 current conversation or in a fresh one, and the agent finishes it with a summary and the output. The code is in
 `qorqut-code/app/qorqut/workflow_runs/`.
 
+**A run is a session.** Ordubashy starts a run with `sessions_start` (`workflow` + `arguments`, no brief needed) and
+a schedule starts one with a session schedule (`schedules_session_set`). The session is the run's agent: `workflow_runs.agent_id`
+is the session's id (so is the run's id), its toolkits are the workflow's package plus what Ordubashy adds, and its kickoff
+text (`<qorqut-workflow>`, naming `workflow_run_get`, `workflow_step_done` and `workflow_run_finish`) is its brief. The run row is
+written with the session (`queued`, no engine run); the outside pass starts the engine run, and the session opens only once it
+exists (`sessions/store.py::queued`). The run becomes `running` when the session opens. `workflow_run_finish` reports a `done`
+update to Ordubashy and ends the session; a cancelled or ended session abandons its run; a run the engine refuses ends its session
+(`crashed`, reason `refused`) and pauses its schedule. A run of a session has no queue, no choice of agent, no `current` session and
+no "no Task in progress" gate. `workflow_run_request` and the queue, `current`/`fresh` and take-up-work paths below remain only for the
+Learning Applier's own runs.
+
 The steps of a run belong to the workflow engine (`qorqut-agentic/docs/WORKFLOWS.md`). The host starts the engine run when
-the run is made, under one fixed host actor (`workflow-runs`), as it does for a Task's plan (`agents/task_plans.py`), and
+the run is made, under one fixed host actor (`workflow-runs`), and
 the agent acts on the steps only through host operations, which go through the host's step runner
-(`agents/step_runner.py`, described with the Task plans in [TASK-PLANS.md](TASK-PLANS.md)): see
+(`agents/step_runner.py`): see
 [Working the steps](#working-the-steps). The rest of this document is everything around them.
 
 ## States
@@ -29,22 +40,23 @@ workflows and its workflow runs, because they go through one driver (below).
 ## Who may do what
 
 * **Asking for runs and keeping schedules:** the installation owner, and the configured Ordubashy in person (no delegated
-  identity). The tools are `workflow_run_request`, `workflow_runs_list`, `workflow_run_cancel`, `workflow_schedule_set`,
-  `workflow_schedule_pause`, `workflow_schedule_remove` and `workflow_schedules_list`. The host's policy allows them to
+  identity). The run tools are `workflow_run_request`, `workflow_runs_list` and `workflow_run_cancel`; schedule tools are
+  `schedules_session_set` (sign-off required for Ordubashy, direct for the owner), `schedules_pause`, `schedules_remove`,
+  `schedules_list`, `schedules_get` and `schedules_history` (the `workflow_schedule_*` names are gone). The host's policy allows them to
   the role `ordubashy` and denies every other role, whatever a role file or an override says; each handler proves the
   identity again (`access.requester`). The owner reaches them through the dashboard's operation endpoint.
-* **Who can be given a run:** an active permanent worker (role `global-worker`) or the Learning Applier's holder. Never
-  Ordubashy: a request or a schedule that names him is refused with a plain message.
+* **Who can be given a run:** a session (role `session`) or the Learning Applier's holder. Never Ordubashy or a permanent
+  worker; `workflow_run_request` is for the Learning Applier alone.
 * **The run's agent** reads its run with `workflow_run_get`, works its steps (`workflow_step_done`, `workflow_run_supply`) and
   finishes it with `workflow_run_finish`. A run is read, worked and finished by its own agent only. The owner and Ordubashy read
-  any run by id. Policy allows `workflow_run_get` and `workflow_run_finish` to `ordubashy`, `global-worker` and
-  `learning-applier`. Ordubashy is allowed `workflow_run_finish` so that he can create a worker that holds it: no worker he
-  creates may hold a tool beyond his own mode (`agents/operations.py`). The handler still lets only the run's own agent finish it,
+  any run by id. Policy allows `workflow_run_get` and `workflow_run_finish` to `ordubashy` and
+  `learning-applier`. Ordubashy is allowed `workflow_run_finish` so that a session he starts can hold it: no session he
+  starts may hold a tool beyond his own mode. The handler still lets only the run's own agent finish it,
   and tells him and the owner so in plain words. `workflow_run_finish` is an agent's tool only and is not offered to the
   dashboard.
 * **The lead** is the configured Ordubashy in person (no delegated identity) or the owner. The lead may also mark a step done and
   give arguments, and alone confirms and skips steps (`workflow_step_confirm`, `workflow_step_skip`). Policy allows
-  `workflow_step_done` and `workflow_run_supply` to `ordubashy`, `global-worker` and `learning-applier`, and the two decisions to
+  `workflow_step_done` and `workflow_run_supply` to `ordubashy` and `learning-applier`, and the two decisions to
   `ordubashy` only; the owner reaches all four through the dashboard's operation endpoint.
 
 ## Asking for a run
@@ -118,8 +130,8 @@ its handler, refuses a run whose record is not `running`, and answers in the ste
 | `workflow_step_skip(run_id, step_id, reason)` | the lead | Closes a step without doing it. |
 | `workflow_run_supply(run_id, arguments)` | the run's agent, the lead | Gives the arguments the workflow asks for at a step, or asks the agent to derive. Each is a value or a record `{value, note?, confirmed?}`; the engine records the source as `run agent` or `run lead`. The engine's refusals are passed on in plain words. |
 
-No operation adds a step to a workflow run. Checks, notices, context and hooks are the step runner's and behave as they do on a
-Task's plan; the home it is given for a workflow run (`WorkflowRunHome`) says: the title is the workflow's description, the key is
+No operation adds a step to a workflow run. Checks, notices, context and hooks are the step runner's;
+the home it is given for a workflow run (`WorkflowRunHome`) says: the title is the workflow's description, the key is
 the run's id, the actor is the engine actor above, the engine run is the record's `engine_run_id` (never started by the runner),
 there is no project folder (a `file` check looks only in the caller's own agent folder), and the sides are the configured
 Ordubashy (coordinator), the run's agent, and the requesting principal when that is an agent, else the coordinator (starter). The runner's refusals and notices that name what a run is made of use the run's own phrases (`steps.WORDS`): a `file` check
@@ -145,7 +157,7 @@ tools and `started` hooks run when the argument has been supplied (`workflow_run
 then sees the argument. A call that works the step is refused naming what it waits for.
 
 **Notices.** A step handed in for review tells the coordinator by a `workflow_step_submitted` event, and the agent is told of the
-decision by `workflow_step_approved`, `workflow_step_returned` or `workflow_step_skipped`, as for a Task. The notice of a step sent back
+decision by `workflow_step_approved`, `workflow_step_returned` or `workflow_step_skipped`. The notice of a step sent back
 names the step, then gives the feedback and leaves the step's text out, so that the feedback has the room of an inbox summary (500
 characters); a feedback that is cut ends the summary with "The feedback is cut short; `workflow_run_get` shows it in full." The coordinator is told
 to decide with `workflow_step_confirm`. A step that is decided or skipped settles what told the coordinator it waited,
@@ -153,7 +165,7 @@ and so does cancelling the run. Hook texts reach an agent that is not the caller
 
 ### The first step
 
-For a Task the plan run starts at the first step action. The engine run of a workflow run exists from the request, so the request
+The engine run of a workflow run exists from the request, so the request
 (in its outside stage) and the outside pass that starts a scheduled run's engine run begin the first step: they run its `context`
 tool sources, then its `started` hooks (`StepRunner.begin_current`). That is idempotent: what was recorded is looked up first, so a
 repeat runs nothing again. A `notify` action of those hooks is written as an inbox event (to the agent, the coordinator or the
@@ -189,51 +201,32 @@ confirmation no longer does: what told the coordinator of it is settled.
 
 ## Schedules
 
-A schedule makes runs: a workflow, an agent, a cron of five fields, a time zone (an IANA name, or the owner's own zone when
-it names none, resolved as the experience runs resolve it) and the arguments each run is given. `workflow_schedule_set` makes
-one, or replaces the one named by `schedule_id`; the workflow, agent and arguments get the same checks as a request, made
-against the workflow's definition without starting an engine run. A replaced or resumed schedule is looked at as for the first
-time.
+A schedule is a saved `sessions_start` (title, brief, type, workflow, arguments, toolkits, client, model, effort) and a trigger
+(`cron`, `interval` or `once`) with a time zone. `schedules_session_set` makes one, or replaces the one named by `schedule_id`; Ordubashy's
+call needs an owner card (its preview says agent type, brief or workflow, inputs, toolkits, model and when), and the card is the only
+approval: a run starts with no Signoff. Pause, resume and remove take effect at once and leave a to-read card. A replaced or resumed
+schedule resets its slot cursor (`next_at` and `last_slot` set to `NULL`).
 
-On the reconcile pass, at most once a minute, each active schedule takes the latest time at or before now in its zone:
+On the reconcile pass (`schedules/engine.py`, handler `handlers/session.py`), each active schedule takes the latest time at or before now:
 
-* **First look** (no `last_slot`): the time is recorded and nothing starts, unless it is within the last hour, in which case
-  it runs.
-* **Later:** a time newer than `last_slot` queues one run (only the latest time missed while the service was down is caught
-  up), unless a run of the schedule is still queued or running. The time is recorded either way.
-* A schedule whose agent can no longer be given a run is paused, with the reason kept on the schedule (`paused_reason`), and
-  the coordinator gets one inbox event, `workflow_schedule_paused`.
+* **First look** (no `last_slot`): the time is recorded and nothing starts, unless it is within the last hour, in which case it runs.
+* **Later:** a time newer than `last_slot` inserts one queued session (and the run of its workflow), unless a session of this schedule has not
+  ended; then the time is recorded as `skipped_overlap`.
+* A saved start that is no longer valid (type gone, toolkit no longer allowed) pauses the schedule with the reason, and the coordinator gets one
+  inbox event, `schedule_paused`. A workflow that is gone is found when the engine run is started: the run is abandoned, its session ends
+  as refused, and the schedule is paused the same way.
 
-A run a schedule makes is a queued record with no engine run: the engine run is started on the engine pass. A schedule's run
-takes the workflow's own session, which only the engine run says, so `session` is empty until it is started.
-
-## The two passes
-
-Each part of the work happens where it may:
-
-* `WorkflowRuns.due` runs on the host's inbox reconcile pass, inside its write unit, and does database work only: the
-  schedules' times, queuing a scheduled run, pausing a schedule, giving a current run to its agent, and the inbox events. It
-  is paced to once a minute and each schedule is looked at in a savepoint of its own, so one that cannot be read never
-  stops the others.
-* `WorkflowRuns.step` runs on the native Chat backend's pass, outside any unit of work, paced to about once every 20
-  seconds, and never raises. It makes the engine calls the other pass cannot, because the engine takes the instruction
-  store's lock and that lock must never be waited for inside the database's write transaction:
-  * a queued run with no engine run gets one started (its operation id is the run id), and its first step is begun (see
-    [The first step](#the-first-step)). A run the engine refuses (the
-    workflow is gone or invalid, an argument is missing or wrong) is `abandoned` with the reason, its schedule is paused
-    with the same reason, and the coordinator is told once. Until a run has an engine run it cannot start: the current
-    promotion and the fresh source skip it.
-  * the engine run of every `abandoned` or `cancelled` run is cancelled, once (`engine_settled_at`). A run whose engine run
-    is already finished or cancelled is only marked. A `done` run is marked when it is finished.
+The migration `session_schedules` turns the earlier `workflow` schedules into `session` schedules (type `general`, toolkit = the workflow's
+package, the old agent kept in `legacy_ref` so a revert restores them).
 
 ## Inbox events
 
 All of source `workflow_runs`, required for the one agent they are about, and seen by nobody else
 (`workflow_runs/inbox.py`, `HostInbox.event_visible`): `workflow_run_assigned` (to the agent, a current run began),
 `workflow_run_cancelled` (to the agent, its running run was cancelled), `workflow_run_finished` (to the coordinator) and
-`workflow_schedule_paused` (to the coordinator).
+`schedule_paused` (to the coordinator).
 
-The step runner writes the events of working the steps, named like a Task's plan step events with a `workflow_` prefix:
+The step runner writes the events of working the steps with a `workflow_` prefix:
 `workflow_step_started`, `workflow_step_done`, `workflow_step_submitted`, `workflow_step_approved`, `workflow_step_returned`,
 `workflow_step_skipped` and `workflow_step_note` (a text a hook handed to the agent when the caller was not the agent). Each is
 required for the principals the runner names, is seen only by them, and carries a marker in its visibility (`plan_notice`,

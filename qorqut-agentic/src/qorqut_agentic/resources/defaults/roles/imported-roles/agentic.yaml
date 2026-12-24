@@ -3,11 +3,6 @@ id: imported-roles
 name: imported-roles
 description: Preserved native role assets; metadata does not grant authority.
 entries:
-- id: asset-6b855cc4f4a0e06eca2f
-  kind: instruction
-  description: 'Native role brief: global-worker'
-  when_to_use: 'Native role brief: global-worker'
-  path: native/roles/global-worker/BRIEF.md
 - id: asset-422c9025315fbc793afd
   kind: instruction
   description: 'Native role brief: learning-applier'
@@ -18,6 +13,11 @@ entries:
   description: 'Native role brief: ordubashy'
   when_to_use: 'Native role brief: ordubashy'
   path: native/roles/ordubashy/BRIEF.md
+- id: asset-26130781d0e3dde9bb37
+  kind: instruction
+  description: 'Native role brief: session'
+  when_to_use: 'Native role brief: session'
+  path: native/roles/session/BRIEF.md
 - id: asset-3050b93ae909af0f5ea8
   kind: instruction
   description: 'Native role brief: watcher'

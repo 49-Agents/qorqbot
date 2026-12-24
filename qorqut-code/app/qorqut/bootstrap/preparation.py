@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from qorqut.agents import role_workflow
 from qorqut.agents import cleanup_workflow
-from qorqut.agents.roles import GLOBAL_WORKER_ROLE, ORDUBASHY_ROLE, SUPPORTED_GLOBAL_ROLES
+from qorqut.agents.roles import ORDUBASHY_ROLE, SUPPORTED_GLOBAL_ROLES
 from qorqut.composition.locations import project_code, project_root
 
 from dataclasses import dataclass
@@ -210,15 +210,6 @@ def _absolute_rule(path: Path) -> str:
 class Projection:
     files: dict[str, bytes]
     metadata: dict
-
-
-def _coordinator_workspace(resolver) -> Path | None:
-    """The configured Ordubashy's registered workspace, the source of a new worker's inherited model settings."""
-    with resolver.database.read() as uow:
-        installation = uow.repository("installation").get("service") or {}
-        row = uow.connection.execute("SELECT workspace FROM agent_profiles WHERE agent_id=?",
-                                     (installation.get("management_coordinator_id"),)).fetchone()
-    return Path(row[0]) if row else None
 
 
 def _project_code_root(resolver, data, project) -> Path | None:
@@ -453,6 +444,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     # notes/ holds registered notes only. Codex's sandbox writes only to the roots it is given.
     work_roots = []
     ordubashy = data["role"]["id"] == "ordubashy"
+    # A session has no permanent-worker work loop and no inbox loop: its start file leaves both out.
+    session = data["role"]["id"] == "session"
     with resolver.database.read() as uow:
         # Always-loaded skills are injected only for the configured Ordubashy.
         from qorqut.management.identity import configured_ordubashy
@@ -497,10 +490,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     # Claude bounds initial stdio startup separately from per-server tool execution.
     # This setting is agent-folder-local, never a personal/global CLI setting.
     local.setdefault('env', {})['MCP_TIMEOUT'] = '240000'
-    from .codex_config import add_activity_hooks, configuration, role_model_default, worker_model_default
+    from .codex_config import add_activity_hooks, configuration, role_model_default
     model_default = role_model_default(data["role"]["id"])
-    if model_default is not None and data["role"]["id"] == GLOBAL_WORKER_ROLE:
-        model_default = worker_model_default(workspace, _coordinator_workspace(resolver), model_default)
     # Codex trusts the exact hook definition. Keep release-specific interpreter
     # paths inside the protected prepared helper, not in the hook command: a
     # routine deployment must not invalidate every previously reviewed hook.
@@ -544,7 +535,8 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     software_boundary = render(view, "host", "app/qorqut/agentic/assets/software-ownership.md")
     if not software_boundary.strip():
         raise DomainError("agentic_resource_unavailable", "Managed software ownership guidance is empty")
-    inbox_available = any(tool['canonical_operation'] == 'inbox_list' and tool['available'] for tool in data['tools'])
+    inbox_available = (not session and
+                       any(tool['canonical_operation'] == 'inbox_list' and tool['available'] for tool in data['tools']))
     # The skill files are read before AGENTS.md is composed: it carries the always-loaded skills and their discovery list.
     skill_files, selected = skill_projection(resolver, data)
     instructions = view.runtime_instructions()
@@ -553,11 +545,11 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         extension_orientations=[connection.orientation(server in prepared, ordubashy, agentic_view=view)
                                for server, connection in extension_connections.items()],
         ordubashy=ordubashy, code_roots=code_roots, delegate_operations=ordubashy,
-        inbox_available=inbox_available,
+        inbox_available=inbox_available, session=session,
         guidance="".join(connection.guidance(agentic_view=view)
                          for server, connection in extension_connections.items() if server in prepared),
         **start_parts(resolver, data, instructions, skill_files, always_skills=always_skills,
-                      inbox_available=inbox_available, work_loop=role_workflow.work_loop(view, ordubashy=ordubashy)))
+                      inbox_available=inbox_available, work_loop=role_workflow.work_loop(view, ordubashy=ordubashy, session=session)))
     codex_targets = {
         'bootstrap': [executable, '-I', '-m', 'qorqut.bootstrap.claude_session',
                       '--registration', str(registration_path), '--runtime', 'codex'],
@@ -607,11 +599,12 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     # Claude Code's own memory and the connectors of the owner's Claude account are off for every agent: the file is passed
     # with ``--settings`` at each launch, which outranks the owner's own Claude settings for that launch only and changes
     # none of them.
-    from qorqut.managed_runtime.clients import CLAUDE_COMPACTION_SETTING, CLAUDE_CONNECTORS_SETTING, CLAUDE_MEMORY_SETTING
+    from qorqut.managed_runtime.clients import CLAUDE_CONNECTORS_SETTING, CLAUDE_MEMORY_SETTING, claude_compaction_setting
     claude_permissions = {"defaultMode": "bypassPermissions",
                           "deny": [*DENIED_CLAUDE_TOOLS, *(ORDUBASHY_DENIED_CLAUDE_TOOLS if ordubashy else ())]}
     files[".qorqut/claude-launch-settings.json"] = _bytes({"permissions": claude_permissions, **CLAUDE_MEMORY_SETTING,
-                                                           **CLAUDE_CONNECTORS_SETTING, **CLAUDE_COMPACTION_SETTING})
+                                                           **CLAUDE_CONNECTORS_SETTING,
+                                                           **claude_compaction_setting(ordubashy=ordubashy)})
     if terminal:
         # The prepared shell exists only while terminals are the mode, so a managed projection (and its hash) is untouched.
         from qorqut.agent_trust import marker_path
@@ -698,11 +691,79 @@ def connector_gate_guard(workspace: Path) -> list[str]:
     return [*(f"Edit({_absolute_rule(path)})" for path in files), "Bash(*.claude/settings*)", "Bash(*.qorqut/activity-hook*)"]
 
 
-def _write_file(path: Path, data: bytes, *, private=False, executable=False) -> None:
+def _write_file(path: Path, data: bytes, *, private=False, executable=False) -> bool:
     if path_has_symlink(path):
         raise DomainError("projection_conflict", "Generated projection cannot follow symlinks")
-    safe_io.atomic_write(path, data, mode=0o700 if executable else 0o600 if private else 0o644,
-                         enforce_mode=private or executable)
+    return safe_io.atomic_write(path, data, mode=0o700 if executable else 0o600 if private else 0o644,
+                                enforce_mode=private or executable)
+
+
+class _WorkspaceTransaction:
+    """Track workspace file and directory mutations so a failed preparation restores the previous state."""
+
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
+        self.changed: list[tuple[Path, bytes | None, int | None, str | None]] = []
+        self.created_dirs: list[Path] = []
+        self._seen_dirs: set[Path] = set()
+
+    def _note_missing_dirs(self, target: Path) -> None:
+        missing = []
+        current = target
+        while not (current.exists() or current.is_symlink()):
+            missing.append(current)
+            if current == self.workspace or current.parent == current:
+                break
+            current = current.parent
+        for folder in reversed(missing):
+            if folder not in self._seen_dirs:
+                self._seen_dirs.add(folder)
+                self.created_dirs.append(folder)
+
+    def mkdir(self, path: Path) -> None:
+        self._note_missing_dirs(path)
+        safe_io.mkdir(path)
+
+    def write(self, path: Path, data: bytes, *, private: bool = False, executable: bool = False) -> None:
+        if path_has_symlink(path):
+            raise DomainError("projection_conflict", "Generated projection cannot follow symlinks")
+        original, original_mode = self._snapshot(path)
+        self._note_missing_dirs(path.parent)
+        entry = (path, original, original_mode, hashlib.sha256(data).hexdigest())
+        # Record before writing so a failure after rename (e.g. fsync) still rolls back;
+        # drop when atomic_write sees identical bytes and mode.
+        self.changed.append(entry)
+        if not _write_file(path, data, private=private, executable=executable):
+            self.changed.pop()
+
+    def unlink(self, path: Path) -> None:
+        if path_has_symlink(path) or not path.exists():
+            return
+        original, original_mode = self._snapshot(path)
+        safe_io.unlink(path, missing_ok=True)
+        if original is not None:
+            self.changed.append((path, original, original_mode, None))
+
+    @staticmethod
+    def _snapshot(path: Path) -> tuple[bytes | None, int | None]:
+        if not path.exists():
+            return None, None
+        return safe_io.read_bytes(path), _private_files.mode_of(path.stat(), mask=0o7777)
+
+    def rollback(self) -> None:
+        """Restore modified or removed files newest-first, then remove empty directories we created."""
+        for path, original, original_mode, written in reversed(self.changed):
+            if written is None:
+                if not path.exists():
+                    safe_io.atomic_write(path, original, mode=original_mode, expected_hash=None, enforce_mode=True)
+            elif safe_io.file_hash(path) == written:
+                if original is None:
+                    safe_io.unlink(path, expected_hash=written, missing_ok=True)
+                else:
+                    safe_io.atomic_write(path, original, mode=original_mode, expected_hash=written, enforce_mode=True)
+        for folder in reversed(self.created_dirs):
+            if folder.is_dir() and not path_has_symlink(folder) and not any(folder.iterdir()):
+                safe_io.remove_empty_tree(folder)
 
 
 def prepare_agent(resolver, principal: Principal, *, endpoint: str, versions: dict | None = None,
@@ -787,65 +848,73 @@ def _prepare_agent_locked(resolver, principal: Principal, *, endpoint: str, vers
         if (not credential or credential["revoked_at"] or credential["expires_at"] and credential["expires_at"] <= utc_now()
             or token is None or hashlib.sha256(token.encode()).hexdigest() != credential["token_hash"]):
             token = None
-    if token is None:
+    new_credential = token is None
+    if new_credential:
         token, credential_id = secrets.token_urlsafe(48), new_id()
+    staged = _WorkspaceTransaction(workspace)
+    try:
+        staged.mkdir(workspace)
+        for directory in ("notes", "work", ".qorqut/delivery"):
+            staged.mkdir(workspace / directory)
+        for name in old.get("files", {}):
+            if name not in projection.files and (name == ".qorqut/browser" or name in SHELL_FILES or managed_skill_file(name)
+                                                 or managed_integration_file(name)):
+                target = workspace / relative_path(name)
+                if target.is_symlink():
+                    raise DomainError("projection_conflict", "Managed skill was replaced with a symlink")
+                staged.unlink(target)
+        for path in managed_skill_directories(workspace):
+            if path.name in old.get("selected_skills", {}) and path.name not in projection.metadata["selected_skills"]:
+                safe_io.remove_empty_tree(path)
+        for name, body in projection.files.items():
+            staged.write(workspace / name, body, private=name.startswith(".qorqut/") or name == ".claude/settings.local.json",
+                         executable=name == ".qorqut/agentic")
+        for name in RETIRED_START_FILES:
+            if not path_has_symlink(workspace / name):
+                staged.unlink(workspace / name)
+        for name in RETIRED_SKILL_FILES:
+            folder = workspace / name.rpartition("/")[0]
+            if name in old.get("files", {}) and not path_has_symlink(workspace / name):
+                staged.unlink(workspace / name)
+                if folder.is_dir() and not path_has_symlink(folder) and not any(folder.iterdir()):
+                    safe_io.remove_empty_tree(folder)
+        staged.write(workspace / ".qorqut/credential", (token + "\n").encode(), private=True)
+        ignore = workspace / ".gitignore"
+        try:
+            previous = safe_io.read_bytes(ignore).decode()
+        except FileNotFoundError:
+            previous = ""
+        entries = [".qorqut/", ".mcp.json", ".claude/settings.local.json", ".claude/skills/", ".codex/", ".agents/skills/", "transcripts/"]
+        new = previous.rstrip() + "\n" + "\n".join(entry for entry in entries if entry not in previous.splitlines()) + "\n"
+        staged.write(ignore, new.lstrip("\n").encode())
+        # Commit credential rotation and registration together after files are staged so a busy
+        # storage refusal or revision conflict leaves neither half-written files nor DB changes.
         with resolver.database.transaction() as uow:
             Application.ensure_writes_open(uow)
-            uow.repository("credentials").insert({"id": credential_id, "principal_id": principal.id,
-                "token_hash": hashlib.sha256(token.encode()).hexdigest(), "metadata_json": {"registration_id": registration_id}})
-            if previous_credential_id:
-                previous = uow.repository("credentials").get(previous_credential_id)
-                if previous and not previous["revoked_at"]:
-                    uow.repository("credentials").update(previous_credential_id, {"revoked_at": utc_now()}, expected_revision=previous["revision"])
-    safe_io.mkdir(workspace)
-    for directory in ("notes", "work", ".qorqut/delivery"):
-        safe_io.mkdir(workspace / directory)
-    for name in old.get("files", {}):
-        if name not in projection.files and (name == ".qorqut/browser" or name in SHELL_FILES or managed_skill_file(name)
-                                             or managed_integration_file(name)):
-            target = workspace / relative_path(name)
-            if target.is_symlink():
-                raise DomainError("projection_conflict", "Managed skill was replaced with a symlink")
-            safe_io.unlink(target, missing_ok=True)
-    for path in managed_skill_directories(workspace):
-        if path.name in old.get("selected_skills", {}) and path.name not in projection.metadata["selected_skills"]:
-            safe_io.remove_empty_tree(path)
-    for name, body in projection.files.items():
-        _write_file(workspace / name, body, private=name.startswith(".qorqut/") or name == ".claude/settings.local.json",
-                    executable=name == ".qorqut/agentic")
-    for name in RETIRED_START_FILES:
-        if not path_has_symlink(workspace / name):
-            safe_io.unlink(workspace / name, missing_ok=True)
-    for name in RETIRED_SKILL_FILES:
-        folder = workspace / name.rpartition("/")[0]
-        if name in old.get("files", {}) and not path_has_symlink(workspace / name):
-            safe_io.unlink(workspace / name, missing_ok=True)
-            if folder.is_dir() and not path_has_symlink(folder) and not any(folder.iterdir()):
-                safe_io.remove_empty_tree(folder)
-    _write_file(workspace / ".qorqut/credential", (token + "\n").encode(), private=True)
-    ignore = workspace / ".gitignore"
-    try:
-        previous = safe_io.read_bytes(ignore).decode()
-    except FileNotFoundError:
-        previous = ""
-    entries = [".qorqut/", ".mcp.json", ".claude/settings.local.json", ".claude/skills/", ".codex/", ".agents/skills/", "transcripts/"]
-    new = previous.rstrip() + "\n" + "\n".join(entry for entry in entries if entry not in previous.splitlines()) + "\n"
-    _write_file(ignore, new.lstrip("\n").encode())
-    with resolver.database.transaction() as uow:
-        Application.ensure_writes_open(uow)
-        resolver.check_agentic_revision(data["agentic_catalog_revision"])
-        current, _ = resolver.profile(principal, connection=uow.connection)
-        if current.revision != data["profile_revision"]:
-            raise DomainError("revision_conflict", "Profile changed during preparation; prepare the current revision")
-        values = {"principal_id": principal.id, "workspace": str(workspace), "service_url": service_url(endpoint),
-                  "credential_id": credential_id, "profile_revision": current.revision,
-                  "settings_digest": projection.metadata["settings_digest"], "skills_digest": projection.metadata["skills_digest"],
-                  "projection_json": projection.metadata, "compatibility_json": compatibility}
-        repository = uow.repository("machine_registrations")
-        if registration:
-            repository.update(registration_id, values, expected_revision=registration["revision"])
-        else:
-            repository.insert({"id": registration_id, **values})
+            resolver.check_agentic_revision(data["agentic_catalog_revision"])
+            current, _ = resolver.profile(principal, connection=uow.connection)
+            if current.revision != data["profile_revision"]:
+                raise DomainError("revision_conflict", "Profile changed during preparation; prepare the current revision")
+            if new_credential:
+                uow.repository("credentials").insert({"id": credential_id, "principal_id": principal.id,
+                    "token_hash": hashlib.sha256(token.encode()).hexdigest(), "metadata_json": {"registration_id": registration_id}})
+                if previous_credential_id:
+                    previous_credential = uow.repository("credentials").get(previous_credential_id)
+                    if previous_credential and not previous_credential["revoked_at"]:
+                        uow.repository("credentials").update(previous_credential_id, {"revoked_at": utc_now()},
+                                                             expected_revision=previous_credential["revision"])
+            values = {"principal_id": principal.id, "workspace": str(workspace), "service_url": service_url(endpoint),
+                      "credential_id": credential_id, "profile_revision": current.revision,
+                      "settings_digest": projection.metadata["settings_digest"], "skills_digest": projection.metadata["skills_digest"],
+                      "projection_json": projection.metadata, "compatibility_json": compatibility}
+            repository = uow.repository("machine_registrations")
+            if registration:
+                repository.update(registration_id, values, expected_revision=registration["revision"])
+            else:
+                repository.insert({"id": registration_id, **values})
+    except BaseException:
+        staged.rollback()
+        raise
     result = resolver.resolve_agent_config(principal)
     return {"agent_id": principal.id, "profile_revision": data["profile_revision"], "effective_config_id": result.effective_config_id,
             "workspace": str(workspace), "connection_status": projection.metadata["connection_status"],

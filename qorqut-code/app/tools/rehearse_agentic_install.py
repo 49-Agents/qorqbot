@@ -144,11 +144,14 @@ def run(prepared, scratch):
         preparation.prepare_agent(runtime.resolver, manager, endpoint="http://testserver", versions=VERSIONS,
             interpreter=sys.executable, interpreter_validator=lambda p: Path(p).is_file())
         check(b"Current synthetic software ownership rule." in (workspace / "AGENTS.md").read_bytes(), "Explicit reprepare failed")
-        created = runtime.application.invoke(owner, "agents_create", {"role": receipt["role_pins"]["global-worker"],
-            "plugins": [], "name": "synthetic-worker", "display_name": "Synthetic Worker", "assignment_brief": "Synthetic verification only",
-            "runtime": "codex", "scope": {"kind": "ecosystem", "global_capabilities": ["read_global_context"]}}, InvocationOptions(idempotency_key="rehearsal-worker"))
-        check(created.status == "ok", created.to_dict())
-        worker = Principal(created.data["agent_id"], "agent")
+        # The subject is a session, created through the internal path (there is no create operation).
+        from qorqut.agents.internal_create import ensure_agent
+        session_role = receipt["role_pins"]["session"]
+        session_id = ensure_agent(runtime, name="synthetic-session", display_name="Synthetic Session", role=session_role,
+            assignment_brief="Synthetic verification only", agent_runtime="codex", plugins=[],
+            scope={"kind": "ecosystem", "global_capabilities": ["read_global_context"]})
+        check(session_id, "The synthetic session was not created")
+        worker = Principal(session_id, "agent")
         synthetic_token = token_root / (worker.id + ".token")
         synthetic_token.write_text("synthetic-rehearsal-token-not-a-live-credential")
         synthetic_token.chmod(0o600)

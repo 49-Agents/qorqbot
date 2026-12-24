@@ -53,8 +53,7 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   **Managed sessions (recommended)**, the default, or **Terminals (legacy)**. The owner can switch there or ask
   Ordubashy to switch under the current settings permissions. Explain the effect before switching: active sessions
   end and conversations carry over. Terminals require tmux and a Claude Code roster. Ordubashy can see which applies:
-  `agent_terminal_status` shows `managed: true` for an
-  agent whose session Qorqbot runs itself.
+  the dashboard shows which mode applies.
 - Managed sessions: Ordubashy starts when the owner sends him a message in Chat. Chat has no Start button.
 - Managed sessions: agents wake by themselves when there is something for them to do: an owner message, work handed
   over, a report, a reminder. A session closes after 15 idle minutes; the agent is then asleep, not broken, and the
@@ -62,10 +61,10 @@ few steps. Offer to do the task yourself when you can (creating a project, a rem
   after the computer restarts (open the Qorqbot app, or run `qorqbot`).
 - Terminals: an agent runs only while Claude Code runs in its own Terminal in the dashboard (the terminal icon above
   its Chat), and nothing starts it by itself. If it ends, or the computer restarts, Chat shows the agent as offline
-  until the owner opens that Terminal and runs `claude` there. Ordubashy can start a worker for the owner. Right after
+  until the owner opens that Terminal and runs `claude` there. Right after
   a switch to Terminals, Qorqbot starts each agent that was on and has a conversation to continue.
 - **End session** in the session line of Chat turns a managed agent off. An agent that is off stays off until the owner
-  sends it a message. Ordubashy can also turn a worker off or on.
+  sends it a message.
 - Which client an agent uses (Claude Code or Codex), and its model and effort, is set per agent in **Settings > Model/Provider**.
   A model or effort change applies the next time the session opens. A client change needs the session closed (**End
   session** first) and starts a separate conversation; the old one stays in history.

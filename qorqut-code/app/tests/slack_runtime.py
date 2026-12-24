@@ -94,7 +94,7 @@ class HeldPolicy(Policy):
 
     def resolve(self, ctx, descriptor, targets, uow):
         if descriptor.name == OPERATION:
-            role = "ordubashy" if ctx.principal_id in self.runtime.ordubashi else "global-worker"
+            role = "ordubashy" if ctx.principal_id in self.runtime.ordubashi else "session"
             overrides = {OPERATION: "signoff"} if self.granted else {}
             decision = policy(OPERATION, {}, overrides, self.runtime.application.registry, role_id=role, scope="global",
                               resolve=None)
@@ -169,9 +169,6 @@ class Env:
 
     def project_ctx(self):
         return replace(self.coordinator, project_id=new_id())
-
-    def delegated_ctx(self):
-        return replace(self.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(), delegation_generation=1)
 
     # -- the Signoff path ----------------------------------------------------------------------------------------------
     def propose(self, **args):

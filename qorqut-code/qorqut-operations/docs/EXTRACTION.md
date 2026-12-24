@@ -75,7 +75,7 @@ Requiring `manage_delegated_assignments` in the engine's delegation check is pre
 * `_review_scope`: the exceptions become data (`ReviewScopeException`/`BoundResource`), supplied by
   trusted composition and checked exactly as before; the unlisted case still fails with `invalid_plan`. The host
   registers these two:
-  `({"routines_run","routines_stop"}, {"jobs","routine_runs"})`, and
+  `({"schedules_run_now","schedules_script_stop"}, {"jobs","routine_runs"})`, and
   `({"notes_update","notes_delete"}, bound_resources={"documents": BoundResource("document_id"),
   "managed_document_files": BoundResource("document_id","document_id")}, principal_kinds={"human"}, allow_delegated=False)`.
   A bound resource whose argument is absent never matches (v1 compared `None == None` for a composite ID).
@@ -229,9 +229,9 @@ authority, rewrite a prepared plan, or replace the visibility predicate.
   `signoffs_attention_set`, `signoffs_input_answer_delegated` (installed only with the `management` port);
   owner-only dashboard/worker `signoffs_review`, `signoffs_retry_apply` (metadata only, as in v1: the owner HTTP
   routes call `review`/`retry`; no agent descriptor exists).
-* `RoutineOperations.contribution()` (owner `routines`): reads `routines_list|get|preview|runs|costs`; records
-  `routines_create|update|delete|pause|resume|run|stop`. The host still supplies the review-scope exception for
-  `routines_run`/`routines_stop` (see "Engine changes").
+* `RoutineOperations.contribution()` (owner `routines`): contributes no tools any more (the `routines_*` tools were replaced by
+  `schedules_*` of kind script). The host supplies the review-scope exception for
+  `schedules_run_now`/`schedules_script_stop` (see "Engine changes").
 * Host-owned and not moved: `signoffs_platform_submit`, `signoffs_reddit_approve`, `signoffs_email_approve` (the last two concrete
   `PlatformApproval` subclasses). `signoffs_review`, `signoffs_retry_apply` and `signoffs_respond` are also the
   idempotency-receipt operation names of `review`, `retry` and `respond`; `respond` has no catalog entry in v1.
@@ -292,7 +292,7 @@ Behind ports (not required of the engine, required of the host's port implementa
 ### Retained domain literals (verbatim from v1, in engine code)
 
 * Role ids (`roles.py`, plus inline `'ordubashy'` in `signoffs/inputs.py`, `rejection.py`, the agent-visibility SQL in
-  `signoffs/service.py`): `ordubashy` (plus the global `global-worker` and `learning-applier` ids); runtime `'codex'` and
+  `signoffs/service.py`): `ordubashy` (plus the global `learning-applier` id); runtime `'codex'` and
   scope `'ecosystem'` in the Ordubashy visibility SQL (the former `account_email_%`/`email_%` operation-prefix clause was removed in v1.32).
 * Standing authority and operation set in `signoffs/service.py`: `project_archive` attention in `stage`. The engine
   issues no standing authority (the v1 `ordubashy_mail_control` and `MAIL_OPERATIONS` were removed in v1.32). A proposal
@@ -316,7 +316,7 @@ specifies otherwise.
 
 1. Host composition (`qorqut-code`): the `SignoffPorts` implementations, the concrete `Program` set and
    `ProgramRegistry.freeze()`, `PlatformApproval` subclasses, quiescence controllers (Docker, terminal
-   inventory, browser/sandbox leases) and the `ReviewScopeException`s for `routines_run|stop`.
+   inventory, browser/sandbox leases) and the `ReviewScopeException`s for `schedules_run_now|schedules_script_stop`.
 2. Host tables and triggers listed above (`inbox_changes`, `documents`, the omitted capture/email-history triggers and
    the Context upload index), and the SQL helper functions they call.
 3. Host implementations of ports whose contracts are fixed: `OwnerTaskAttention`/`ReferenceVocabulary` over the new
@@ -705,8 +705,8 @@ flag-gated, and nothing replaces them in the engine:
   run-record definition and the `routines.departments_json` column). Tags are ordinary labels: one entry per
   normalized key, no aliasing. Capabilities, permissions, UUID identity and worker scopes are unchanged and nothing
   derives authority from a tag.
-* **Specialist role rules.** `roles.py` keeps `global-worker`, `learning-applier` and `ordubashy`; the supported global
-  roles are exactly those three. The `marketing_project_execution` standing authority, `MARKETING_PLATFORM_TOOLS`,
+* **Specialist role rules.** `roles.py` keeps `learning-applier` and `ordubashy`; the supported global
+  roles are those two (plus the session and Watcher roles the host adds). The `marketing_project_execution` standing authority, `MARKETING_PLATFORM_TOOLS`,
   `proposer_department`, `_marketing_platform_eligible`, `standing_authority_current`, the `marketing_peer` peer lookup
   and the `PlatformActions.enqueue_binding` member (only that rule called it) are removed. `ordubashy_mail_control`
   is the only standing authority; a stored proposal that records any other authority is refused as `forbidden` and

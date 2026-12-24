@@ -13,7 +13,6 @@ INSTRUCTION_SECTIONS = frozenset(SECTION_ORDER[:10])
 LEADING_ORIENTATION = ("software-ownership", "startup")
 COMMON_ORIENTATION = ("completion-report", "thread-replies", "owner-decisions", "trusted-handoffs")
 CAPABILITIES = (
-    (('viewbox_place',), 'viewbox-guidance'),
     (('operations_batch',), 'operation-batches'),
     (('tasks_overview',), 'task-overview'),
     (('files_link',), 'files-link-guidance'),

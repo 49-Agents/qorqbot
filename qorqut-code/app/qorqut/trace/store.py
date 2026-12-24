@@ -416,7 +416,8 @@ def archive_folder(instance_root, provider: str, conversation_id: str, *, agent_
             names.append(agent_id)
         names.extend(_workspace_names(root, agent_id))
     try:
-        names.extend(name for name in sorted(os.listdir(agents)) if name not in names)
+        # Only agent folders: an agent type's folder (``<type>/sessions/...`` links) holds no transcripts of its own.
+        names.extend(name for name in sorted(os.listdir(agents)) if name not in names and (agents / name / "transcripts").is_dir())
     except OSError:
         return None
     for name in names:

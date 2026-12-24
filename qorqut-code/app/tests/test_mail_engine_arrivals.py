@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import no_real_clients  # noqa: E402,F401 - before every product import
 from private_thread_runtime import build_runtime, invoke  # noqa: E402
-from qorqut_operations.contracts import DomainError, InvocationContext, Principal, new_id  # noqa: E402
+from qorqut_operations.contracts import DomainError, new_id  # noqa: E402
 
 from qorqut.extensions import SourceHandlers  # noqa: E402
 from qorqut.inbox.service import InboxService  # noqa: E402
@@ -98,12 +98,6 @@ class MailArrivalsCase(unittest.TestCase):
 
     def later(self, seconds):
         self.now[0] += seconds
-
-    def delegated(self):
-        ctx = self.runtime.coordinator
-        return InvocationContext(Principal(ctx.principal_id, "agent"), source="mcp", profile_revision=1,
-                                 global_capabilities=ctx.global_capabilities, delegation_assignment_id=new_id(),
-                                 delegation_binding_id=new_id(), delegation_generation=1)
 
 
 class FirstSeen(MailArrivalsCase):
@@ -503,12 +497,11 @@ class InboxVisibility(MailArrivalsCase):
             deliveries = {r["agent_id"] for r in uow.connection.execute("SELECT agent_id FROM inbox_deliveries WHERE event_id=?", (row["id"],))}
         self.assertEqual(deliveries, {self.runtime.coordinator.principal_id})
 
-    def test_a_delegated_or_project_context_of_ordubashy_is_not_listed_it_either(self):
+    def test_a_project_context_of_ordubashy_is_not_listed_it_either(self):
         self.written()
         with self.runtime.database.read() as uow:
             row = uow.connection.execute("SELECT * FROM inbox_events WHERE source_type=?", (SOURCE_TYPE,)).fetchone()
             self.assertTrue(self.inbox.event_visible(self.runtime.application.current_context(self.runtime.coordinator, uow), row, uow))
-            self.assertFalse(self.inbox.event_visible(self.delegated(), row, uow))
             self.assertFalse(self.inbox.event_visible(dataclasses.replace(self.runtime.coordinator, project_id=new_id()), row, uow))
 
     def test_an_ordubashy_who_is_no_longer_the_configured_one_is_not_listed_it(self):

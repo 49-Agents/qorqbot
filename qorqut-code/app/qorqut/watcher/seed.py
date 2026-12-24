@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from qorqut_agentic.behavior.seeds import runtime_text as runtime_seed
 
-from qorqut_operations.contracts import DomainError, InvocationOptions, new_id
+from qorqut_operations.contracts import DomainError
 
 from qorqut.agents.roles import WATCHER_ROLE, profile_role
 
@@ -30,22 +30,14 @@ def holder(connection) -> str | None:
 
 
 def ensure_watcher(runtime, owner_context, *, role_ref) -> str:
-    """The Watcher's agent id: the one active holder there is, or the one just created. Changes nothing when it exists."""
+    """The Watcher's agent id: the one active holder there is, or the one just created. Completes missing files only."""
     if owner_context.principal_kind != "human":
         raise DomainError("forbidden", "Watcher creation requires the owner")
     if role_ref.get("id") != WATCHER_ROLE:
         raise DomainError("validation_error", "Select the published watcher role")
-    with runtime.database.read() as uow:
-        existing = holder(uow.connection)
-    if existing is not None:
-        return existing
-    arguments = {"name": NAME, "display_name": DISPLAY_NAME, "role": role_ref,
-                 "scope": {"kind": "ecosystem", "global_capabilities": list(CAPABILITIES)},
-                 "assignment_brief": ASSIGNMENT, "plugins": []}
-    # The operation is the one every built-in global takes; it refuses a second active holder of the role itself. Its
-    # receipt is this request's own: a Watcher that was retired stays retired, and the role is registered anew.
-    result = runtime.application.invoke(owner_context, "agents_create", arguments,
-                                        InvocationOptions(idempotency_key=new_id()))
-    if result.status != "ok":
-        raise DomainError("bootstrap_failed", f"Creating the Watcher was refused: {result.error}")
-    return result.data["agent_id"]
+    from qorqut.agents.internal_create import ensure_agent
+    # The internal create is create-if-missing and completes the workspace files of a Watcher whose earlier create was
+    # interrupted; a Watcher that was retired stays retired, and the role is registered anew.
+    return ensure_agent(runtime, name=NAME, display_name=DISPLAY_NAME, role=role_ref,
+                        scope={"kind": "ecosystem", "global_capabilities": list(CAPABILITIES)},
+                        assignment_brief=ASSIGNMENT, plugins=[])

@@ -144,7 +144,7 @@ class OwnerMessageTests(unittest.TestCase):
         self.assertEqual(self.one("SELECT project_id FROM tasks WHERE title='New work'")[0], self.project)
 
     def test_a_note_is_a_notification_for_another_agent(self):
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         event = self.event('tasks', 'work', 'updated', to=peer)
         source = self.note('n', event)
         self.refused(self.call([NO_ASK], ctx=peer, event_id=event), 'validation_error')
@@ -214,7 +214,7 @@ class OwnerMessageTests(unittest.TestCase):
         self.assertEqual((receipt['event_state'], self.listed()['items']), ('handled', []))
 
     def test_another_agents_chat_is_recorded_without_a_pending_reply(self):
-        source = self.turn(self.agent('global-worker').principal_id)
+        source = self.turn(self.agent('session').principal_id)
         receipt = self.resolve([{'kind': 'answer', 'text': 'Asked for the price', 'pending_reply': True},
                                 self.work(text='Find the price')], source=source)
         self.assertEqual((receipt['missing'], len(receipt['saved'])),
@@ -228,7 +228,7 @@ class OwnerMessageTests(unittest.TestCase):
         self.refused(self.call([NO_ASK], source=redacted, expected_version=1), 'validation_error')
 
     def test_the_receipt_of_the_tasks_worker_proves_a_result(self):
-        peer, source = self.agent('global-worker'), self.turn(self.worker.principal_id)
+        peer, source = self.agent('session'), self.turn(self.worker.principal_id)
         written = self.app.invoke(peer, 'tasks_create', {'scope': 'global', 'title': 'Sent it'},
                                   {'idempotency_key': new_id()})
         self.ok(written)

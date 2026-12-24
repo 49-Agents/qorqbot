@@ -29,13 +29,8 @@ admission of the Operations ``context_graph_edits`` binding with its queue input
   is ``plan_on(stored plan, attribution, head)``: the stored plan with ``expected_revision`` set to the head, and for a merged
   ``personal_set`` the merged record and support; IDs, explanations, citations and the rationale are never changed, and the
   stored binding, plan and digest are never rewritten.
-* A delegated worker may queue an edit exactly as v1 let it run one. The attribution freezes the closed delegation of the
-  authenticated caller (``null``, or exactly its binding ID, assignment ID and generation; never a credential or a decision);
-  ``apply`` requires it to equal the invoking context's, and ``recheck`` rebuilds the parent's current context, attaches precisely
-  that triplet and authorizes through the same ``Application.authorize`` path (live binding, lease, generation, registration,
-  assignment operation and project scope) in the admission and every target namespace. It never looks up a newer binding,
-  clears the delegation or authorizes as the unrestricted parent: an expired, released, completed or revoked assignment blocks an
-  unpublished edit and its retry, while an exact already-published edit still reconciles first.
+* The attribution keeps a ``delegation`` value, always ``null`` now (the schema requires the key). An edit stored with a
+  delegation by a worker, before delegation was removed, is refused when it is rechecked: no assignment can authorize it.
 
 The supervised variant of ``context_edit`` (a ``qorqut-supervised-edit-v1`` plan with its Markdown document, notes included) is
 not queued and has no binding: ``supervised_edit.py`` publishes it directly through ``GraphEditPorts.supervised_pipeline`` with
@@ -506,17 +501,11 @@ class GraphEditAuthority:
 
     @staticmethod
     def with_delegation(ctx, delegation: dict | None):
-        """``ctx`` carrying exactly the frozen delegation: a direct caller's context carries none, and a delegated one carries the
-        original triplet. A refreshed context can never replace the binding, assignment or generation with another."""
-        refreshed = (ctx.delegation_binding_id, ctx.delegation_assignment_id, ctx.delegation_generation)
-        if delegation is None:
-            if any(value is not None for value in refreshed):
-                raise DomainError("invalid_principal", "A direct caller's context cannot carry a delegation")
-            return ctx
-        frozen = (delegation["binding_id"], delegation["assignment_id"], delegation["generation"])
-        if any(value is not None for value in refreshed) and refreshed != frozen:
-            raise DomainError("invalid_principal", "Context refresh cannot replace a delegated worker binding")
-        return replace(ctx, delegation_binding_id=frozen[0], delegation_assignment_id=frozen[1], delegation_generation=frozen[2])
+        """``ctx`` when the edit was queued by a direct caller. An edit that a delegated worker queued before delegation was
+        removed can no longer be authorized as that worker, so it is refused."""
+        if delegation is not None:
+            raise DomainError("forbidden", "This graph edit was queued by a delegated worker, and delegation no longer exists")
+        return ctx
 
     def caller(self, uow, attribution: dict, project_id: str | None):
         """The original caller's context in one namespace from its current registration (never the driver's identity), carrying
@@ -548,19 +537,17 @@ class GraphEditAuthority:
 
     def check(self, uow, ctx, needed: set, arguments=None) -> None:
         """``ctx`` is the caller in the admission namespace. It must hold the retained authority there, and an agent also in
-        every other namespace in ``needed``; the installation owner keeps full authority. A delegated ``ctx`` is authorized,
-        in every namespace, through the retained delegated checks with the same binding, assignment and generation."""
+        every other namespace in ``needed``; the installation owner keeps full authority."""
         self._namespace(ctx, uow, arguments)
         if ctx.principal_kind == "human":
             return
-        delegation = bindings.delegation_of(ctx)
         for project_id in sorted(needed - {ctx.project_id}, key=lambda item: item or ""):
             other = self.application.policy.refresh_context(replace(ctx, project_id=project_id), uow)
             if other.project_id != project_id:
                 # An agent re-selected to a project is not in the Global namespace; a registration that
                 # resolves elsewhere has no authority in the namespace the object belongs to.
                 raise DomainError("forbidden", "The agent's registration has no authority in the namespace of an object this edit changes")
-            self._namespace(self.with_delegation(other, delegation), uow, arguments)
+            self._namespace(other, uow, arguments)
 
     def recheck(self, uow, binding: dict, snapshot) -> dict:
         """The driver's gate before any fresh execution or explicit retry. Raises ``GraphEditRefused`` and changes nothing.
@@ -697,12 +684,11 @@ class GraphEdits:
         actor = uow.connection.execute("SELECT display_name FROM principals WHERE id=?", (ctx.principal_id,)).fetchone()
         return {"principal_id": ctx.principal_id, "principal_kind": ctx.principal_kind, "display_name": actor["display_name"] if actor else None,
                 "agent_id": ctx.agent_id, "role_id": getattr(ctx.role_artifact_ref, "id", None), "project_id": admission,
-                "operation": operation, "delegation": bindings.delegation_of(ctx)}
+                "operation": operation, "delegation": None}
 
     def application_context(self, ctx, uow):
-        """The invoking caller's context refreshed from its current registration inside this transaction, still carrying the
-        delegation it was authenticated with."""
-        return self.authority.with_delegation(self.authority.application.policy.refresh_context(ctx, uow), bindings.delegation_of(ctx))
+        """The invoking caller's context refreshed from its current registration inside this transaction."""
+        return self.authority.application.policy.refresh_context(ctx, uow)
 
     @staticmethod
     def _pair(plan) -> tuple[dict, dict]:
@@ -730,8 +716,8 @@ class GraphEdits:
         companion, queued = self._pair(plan)
         stored, attribution = companion["plan_json"], companion["attribution_json"]
         if (attribution["principal_id"] != ctx.principal_id or attribution["principal_kind"] != ctx.principal_kind
-                or attribution.get("delegation") != bindings.delegation_of(ctx)):
-            raise DomainError("forbidden", "A prepared graph edit belongs to the caller, and the delegation, that prepared it")
+                or attribution.get("delegation") is not None):
+            raise DomainError("forbidden", "A prepared graph edit belongs to the caller that prepared it")
         fresh, content, digest = normalized(stored, self.ports.source_bytes)
         if fresh != stored or digest != companion["plan_digest"] or queued["payload_json"]["content"] != content:
             raise DomainError("revision_conflict", "The prepared graph edit no longer matches its plan")

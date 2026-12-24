@@ -38,7 +38,7 @@ class DocumentSourceTests(unittest.TestCase):
         self.db.executemany('INSERT INTO documents VALUES(?,?,?)', [
             (ASSET, PROJECT, 'asset'), (NOTE, OTHER, 'agent_note'), (GLOBAL, None, 'content'), (PLAN, PROJECT, 'plan')])
         self.uow = NS(connection=self.db)
-        self.ctx = NS(owner_session_project_id=None, delegation_assignment_id=None)
+        self.ctx = NS(owner_session_project_id=None)
         Reach.operations = []
         patcher = patch('qorqut_operations.records.references.ScopeReach', Reach)
         patcher.start()
@@ -91,7 +91,7 @@ class DocumentSourceTests(unittest.TestCase):
         self.assertEqual(self.complete(source), source)
 
     def test_a_delegated_or_bound_session_gets_only_its_own_project(self):
-        self.ctx = NS(owner_session_project_id=OTHER, delegation_assignment_id=None)
+        self.ctx = NS(owner_session_project_id=OTHER)
         source = {'type': 'document', 'document_id': ASSET}
         self.assertEqual(self.complete(source), source)
 

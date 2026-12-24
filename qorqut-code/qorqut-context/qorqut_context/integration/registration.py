@@ -1,5 +1,5 @@
 """The feature declarations Context contributes to a host composition: storage, authority metadata, history exports, policy
-fragments and the delegated creation group.
+fragments.
 
 A host splices these at the positions its own aggregate keeps (storage after Actions, catalog entries beside its own, history
 beside its other contributions, policy rules between its phases); nothing here registers a handler or touches a database.
@@ -15,7 +15,6 @@ from qorqut_context.integration.filing import source_operations
 from qorqut_context.integration.graph_edits import personal_edit
 from qorqut_context.integration.questions import operations as question_operations
 from qorqut_context.integration.reading import operations as reading_operations
-from qorqut_operations.application import DelegatedCreationGroup
 from qorqut_operations.contracts import PolicyDecision
 from qorqut_operations.history_exports import (Integer, HistoryContribution, PRIVATE_EXCLUDED, SEPARATE_HISTORY, TECHNICAL_EXCLUDED,
                                                TableClassification, TableExport, Text)
@@ -35,12 +34,6 @@ CONTEXT_ENTRIES = (*queue.QUEUE_ENTRIES, *reading_operations.ENTRIES, *source_op
                    *filing_operations.ENTRIES)
 
 
-# -- delegation -----------------------------------------------------------------------------------------------------------
-
-CONTEXT_CREATION_GROUPS = (
-    # An explicit Context graph edit: its queue input and the graph-edit binding that carries it, created together.
-    DelegatedCreationGroup("context_edit", frozenset({"context_graph_edits", "context_inputs"})),
-)
 PERSONAL_EDIT = personal_edit.NAME
 
 

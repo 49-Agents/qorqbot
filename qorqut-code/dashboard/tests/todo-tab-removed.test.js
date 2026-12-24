@@ -13,9 +13,9 @@ function pane() {
   return context;
 }
 
-test('neither Ordubashy nor a permanent worker is offered the Todo tab', () => {
+test('Ordubashy is not offered the Todo tab', () => {
   const context = pane();
-  for (const [role, browser] of [['ordubashy', false], ['global-worker', false], ['global-worker', true]]) {
+  for (const [role, browser] of [['ordubashy', false], ['ordubashy', true]]) {
     for (const agentId of [null, 'agent-1']) {
       const views = [...context.agentPaneViews('global', role, [], browser, agentId)];
       assert.ok(views.includes('focus'), `${role} keeps Focus`);
@@ -23,12 +23,11 @@ test('neither Ordubashy nor a permanent worker is offered the Todo tab', () => {
     }
   }
   assert.equal(context.agentPaneViewAllowed('ordubashy', 'attentionBoard'), false);
-  assert.equal(context.agentPaneViewAllowed('global-worker', 'attentionBoard'), false);
 });
 
 test('a remembered or linked Todo view falls back to Focus', () => {
   const context = pane();
-  for (const role of ['ordubashy', 'global-worker']) {
+  for (const role of ['ordubashy']) {
     const views = [...context.agentPaneViews('global', role, [], false, 'agent-1')];
     // The pane's first view, where a refused initial view lands, is Focus.
     assert.equal(views[0], 'focus');

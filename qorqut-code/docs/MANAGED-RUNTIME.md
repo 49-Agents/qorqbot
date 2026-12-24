@@ -157,7 +157,7 @@ At most four sessions start at the same time (`open_busy` beyond that; the
 open is tried again). There is no limit on how many are open. One open runs per
 agent at a time. Non-owner wakes are paced, and a failing open backs off. When
 opens keep failing with `cli_unavailable`, `resume_failed`, `resume_unavailable`
-or `driver_unavailable`, `agents/unreachable.py` tells Ordubashy.
+or `driver_unavailable`, the failure is recorded and the next input tries again.
 
 Qorqbot's own compaction replaces an agent's conversation through the same
 opener (`replace`): close, then a fresh conversation, as one open. It is not an
@@ -335,8 +335,8 @@ every upgrade. The owner chooses under Settings > Model/Provider > "How agents r
 - **What changes in Terminals mode.** Each agent runs the interactive client in its own tmux terminal, started with the
   same prepared settings file the managed client gets and the agent's stored model and effort. The dashboard shows a Terminal
   view beside Chat and the owner's own Workspace shell. Nothing starts an agent by itself: there is no idle close and no wake,
-  so an agent that is not running in its terminal receives nothing until it is started. The six `agent_terminal_*` tools act
-  on the terminal (see [the session control reference](AGENT-TERMINAL-CONTROL.md)). The routes under `/api/root/terminal*`
+  so an agent that is not running in its terminal receives nothing until it is started; the owner starts and attaches it
+  from the dashboard. The routes under `/api/root/terminal*`
   and `/api/root/workspace-terminal*` answer only in Terminals mode, and the managed opener refuses.
 - **The owner's routes** are `GET /api/root/agents/runtime` (the mode, whether Terminals are available, the agents in a turn
   and the progress of a switch) and `POST /api/root/agents/runtime` with `{"mode": "managed" | "terminal", "force": bool}`.
@@ -354,6 +354,3 @@ every upgrade. The owner chooses under Settings > Model/Provider > "How agents r
 - **Updates.** An update or an extension install does not start while agent terminals run.
 - **Managed is unchanged.** With the setting on managed, or without the file, Chat payloads, prepared agent folders and the
   answers of every existing route are as described in this document, and no tmux process is started.
-
-For the tools Ordubashy uses to control sessions, see
-[the session control reference](AGENT-TERMINAL-CONTROL.md).

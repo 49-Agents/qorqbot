@@ -104,6 +104,9 @@ class OperationDescriptor:
     scope_kinds: frozenset[str] = field(default_factory=lambda: frozenset({"project"}))
     exposure: frozenset[str] = field(default_factory=lambda: frozenset({"mcp", "dashboard", "worker"}))
     owner_only: bool = False
+    # The human installation owner may name a record of an ARCHIVED project in this operation's plan (to keep or release it). Every
+    # other operation leaves archived projects out of the owner's reach.
+    owner_reaches_archived: bool = False
     # Selected dashboard/worker routes may be callable through the
     # authenticated owner route without becoming ordinary agent MCP tools.
     owner_session: bool = False

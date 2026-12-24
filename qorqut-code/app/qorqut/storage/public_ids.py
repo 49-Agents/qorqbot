@@ -48,10 +48,9 @@ RECORDS = (
     ("relationships", "id"), ("context_reviews", "id"),
     ("context_inputs", "id"), ("context_filings", "id"), ("context_source_versions", "id"),
     ("tags", "id"),
-    ("terminal_commands", "id"), ("terminal_actions", "id"),
     ("owner_conversations", "id"), ("owner_conversation_messages", "id"),
     ("browser_turns", "id"),
-    ("workflow_runs", "id"), ("workflow_schedules", "id"),
+    ("workflow_runs", "id"), ("schedules", "id"),
 )
 # An extension's record table is named only while that extension is installed: a table (or column) the store does not hold
 # is skipped, never created.

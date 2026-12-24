@@ -1,8 +1,8 @@
 # Explicit Chrome control
 
-Global agents whose role selects the `browser-control` procedure (Ordubashy, Learning
-Applier and the permanent workers) use it; browser use itself needs an authorized `browser_turn`
-operation, which a permanent worker has only when Ordubashy grants it. Its short native
+Global agents whose role selects the `browser-control` procedure (Ordubashy and the Learning
+Applier) use it; browser use itself needs an authorized `browser_turn`
+operation, which a session has only when Ordubashy's toolkit grant includes it. Its short native
 skill description is discoverable in Claude Code and Codex; the body is read only
 for an explicit owner request to use Chrome/the qocaat browser. A URL, ordinary
 research or a single web request is insufficient. This is a semantic instruction,
@@ -31,7 +31,7 @@ registered agent workspace. It uses the installation's prepared Python runtime,
 so no shell activation or global CLI installation is needed. Re-preparation after
 removing the skill/role removes the managed launcher and both native skill copies.
 
-The launcher reads `.qorqut/browser.json` in that exact agent workspace. For Ordubashy and the permanent workers
+The launcher reads `.qorqut/browser.json` in that exact agent workspace. For Ordubashy and sessions
 `agent_browser_manage` writes it, naming the Shared browser, and replaces a hand-written one
 ([BROWSER-MANAGEMENT.md](BROWSER-MANAGEMENT.md)); for any other agent the operator supplies it:
 

@@ -94,9 +94,9 @@ def compose_terminals(runtime, *, paths, endpoint, local, shell, broker, capture
     terminals = TerminalService(runtime, broker or TerminalBroker(paths), service_url=endpoint, shell=shell,
         environment=local.environment, global_environment=local.environment, agent_environment=local.agent_environment,
         capture_transcripts=capture_transcripts, workspace=terminal_workspace, execution_provider=execution_provider)
-    # The native binding adapter and Ordubashy's terminal tools reach the terminals through these two.
+    # The native binding adapter reaches terminals through the backend.
     runtime.terminals = terminals
-    runtime.terminal_control.backend = AgentTerminalBackend(terminals)
+    runtime.terminal_backend = AgentTerminalBackend(terminals)
     return terminals
 
 

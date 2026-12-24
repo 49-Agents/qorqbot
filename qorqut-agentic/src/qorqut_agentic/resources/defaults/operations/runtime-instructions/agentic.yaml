@@ -117,31 +117,10 @@
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "attention-step-returned",
-      "kind": "instruction",
-      "path": "messages/attention-step-returned.md",
-      "description": "Attention step returned",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-step-waiting",
-      "kind": "instruction",
-      "path": "messages/attention-step-waiting.md",
-      "description": "Attention step waiting",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
       "id": "attention-team-available",
       "kind": "instruction",
       "path": "messages/attention-team-available.md",
       "description": "Attention team available",
-      "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
-    },
-    {
-      "id": "attention-team-awaiting",
-      "kind": "instruction",
-      "path": "messages/attention-team-awaiting.md",
-      "description": "Attention team awaiting",
       "when_to_use": "attention prompt; conditional; selected by the registered runtime policy."
     },
     {
@@ -593,20 +572,6 @@
       "when_to_use": "claude session; conditional; selected by the registered runtime policy."
     },
     {
-      "id": "task-action-missing",
-      "kind": "instruction",
-      "path": "messages/task-action-missing.md",
-      "description": "task action missing",
-      "when_to_use": "transport/mcp.py; the configured coordinator reads or closes a done Task that has no Action"
-    },
-    {
-      "id": "task-action-recorded",
-      "kind": "instruction",
-      "path": "messages/task-action-recorded.md",
-      "description": "task action recorded",
-      "when_to_use": "transport/mcp.py; the configured coordinator reads or closes a done Task that has its Action"
-    },
-    {
       "id": "tool-validation-recovery",
       "kind": "instruction",
       "path": "messages/tool-validation-recovery.md",
@@ -621,6 +586,13 @@
       "when_to_use": "trusted workspace preparation"
     },
     {
+      "id": "workspace-claude-session",
+      "kind": "instruction",
+      "path": "messages/workspace-claude-session.md",
+      "description": "workspace claude of a session",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
       "id": "workspace-code-roots",
       "kind": "instruction",
       "path": "messages/workspace-code-roots.md",
@@ -632,6 +604,13 @@
       "kind": "instruction",
       "path": "messages/workspace-agents.md",
       "description": "workspace agents",
+      "when_to_use": "trusted workspace preparation"
+    },
+    {
+      "id": "workspace-agents-session",
+      "kind": "instruction",
+      "path": "messages/workspace-agents-session.md",
+      "description": "workspace agents of a session",
       "when_to_use": "trusted workspace preparation"
     },
     {

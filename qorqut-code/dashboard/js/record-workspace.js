@@ -1454,8 +1454,9 @@ function rwFormatTime(value) {
   try { return new Intl.DateTimeFormat('en-US', {weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false}).format(new Date(value)); }
   catch (_) { return String(value); }
 }
-// The shared reminder detail (js/reminders.js): the same view and controls as the owner strip. A legacy result without an
-// id/revision stays read-only there; without that module this falls back to the plain text/time/state view.
+// The shared reminder detail (js/reminders.js): the same view and controls as the owner strip, read with schedules_get; the
+// only controls are Snooze and Dismiss (no edit, no cancel: the owner asks Ordubashy). A result without an id/revision stays
+// read-only there; without that module this falls back to the plain text/time/state view.
 function rwReminderReader(host, record, item, reminder) {
   const box = rwNode('section', 'rw-reader rw-reminder');
   box.append(rwNode('h3', '', 'Reminder'));
@@ -1526,10 +1527,10 @@ function rwRoutineReader(host, record, ctx, routine) {
     more.disabled = true; retry.hidden = true; error.hidden = true;
     if (!append) { empty.hidden = false; empty.textContent = 'Loading runs…'; }
     try {
-      const data = coreData(await post(`${base}/operations/routines_runs`, {...scopeArgs, routine_id: routineId, limit: 25,
+      const data = coreData(await post(`${base}/operations/schedules_history`, {...scopeArgs, schedule_id: routineId, runs: true, limit: 25,
         ...(append && cursor ? {cursor} : {})}));
       if (disposed || own !== generation || !ctx.alive()) return;
-      for (const run of data.items || []) list.append(runRow(run));
+      for (const run of data.runs || []) list.append(runRow(run));
       cursor = data.next_cursor || null;
       more.hidden = !cursor;
       empty.textContent = 'No runs yet.';

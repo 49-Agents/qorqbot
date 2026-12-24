@@ -20,7 +20,7 @@ association. No Project, folder or company implies a sender. Every `fastmail_*` 
 account (`account_id`, as reported by `fastmail_capabilities_get`).
 
 Login and verification follow browser-control's website sign-in: Ordubashy signs in and asks the
-owner for a password or code it does not have; other agents ask Ordubashy. Consent is the owner's.
+owner for a password or code it does not have; other agents ask Ordubashy (a session with `session_report`, kind `question`). Consent is the owner's.
 Never record a password or code.
 
 ## Reading and organizing

@@ -1,4 +1,4 @@
-"""Shared Todo boards for the configured Ordubashy and permanent workers.
+"""Shared Todo boards for the configured Ordubashy.
 
 A board is not a second record of who does what. The Task says that: its recorded workers. A board entry exists for
 each recorded worker that keeps a board, for as long as the Task is open and not archived, and it is written by
@@ -10,7 +10,6 @@ to one of the board's Tasks, and focusing on an open, waiting or blocked Task ma
 
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 from dataclasses import replace
-from datetime import datetime, timedelta
 import json
 
 from qorqut_operations.application import OperationDescriptor
@@ -19,7 +18,6 @@ from qorqut_operations.contracts import DomainError, InvocationOptions, Principa
 from qorqut_operations.discussion import emit_event
 from qorqut_operations.records.references import KINDS, Ref, References
 from qorqut_operations.signoffs.lookup import reference_kind
-from qorqut_operations.tasks.events import STEP_EVENTS
 from qorqut_operations.tasks.workers import People, project_workers
 from qorqut.management.identity import configured_ordubashy, is_active_installation_owner
 
@@ -28,11 +26,7 @@ REF = schema({'type': ID, 'id': ID, 'project_id': {'type': ['string', 'null']}},
 TASK = schema({'type': {'const': 'task'}, 'id': ID, 'project_id': {'type': ['string', 'null']}}, ('type', 'id'))
 REV = {'type': 'integer', 'minimum': 0}
 OPEN_WORK_LIMIT = 50
-# Delegated work the coordinator's reminder calls quiet, and how many such Tasks it lists.
-STALLED_AFTER = timedelta(minutes=10)
 STALLED_LIMIT = 10
-# How many delegated Tasks' plans one reminder reads from the workflow store, longest untouched first.
-PLAN_READ_LIMIT = 30
 OPEN_WORK = ("SELECT t.project_id,t.id,t.title,t.status,t.created_at,t.updated_at,t.due,t.snoozed_until,t.worker_ids_json,"
              "t.fields_json "
              "FROM tasks t WHERE t.archived=0 AND t.status NOT IN ('done','cancelled') "
@@ -48,67 +42,27 @@ UNREADABLE = frozenset({'forbidden', 'policy_denied', 'invalid_policy', 'not_fou
 
 
 def board_agent(uow, agent_id):
-    """An agent that keeps a Todo board: the configured Ordubashy or an active permanent worker."""
-    if not agent_id:
-        return False
-    if agent_id == configured_ordubashy(uow):
-        return True
-    from qorqut.agents.worker_access import is_worker
-    return is_worker(uow.connection, agent_id)
+    """Only the configured Ordubashy keeps a Todo board."""
+    return bool(agent_id and agent_id == configured_ordubashy(uow))
 
 
 def enrolled_board(uow, agent_id):
-    """A board that adopted Todo: Ordubashy, or a worker whose first explicit membership created its state row.
-
-    The existing ``agent_attention`` row is the enrollment marker, so an empty-board read and an agent that never chose a
-    Todo item keep their previous current-work behaviour and gain no reminder state.
-    """
-    if not board_agent(uow, agent_id):
-        return False
-    if agent_id == configured_ordubashy(uow):
-        return True
-    return uow.connection.execute('SELECT 1 FROM agent_attention WHERE agent_id=?', (agent_id,)).fetchone() is not None
+    return board_agent(uow, agent_id)
 
 
 def enrolled_boards(uow):
-    """Every board that currently owns reminder state, in a stable order."""
-    from qorqut.agents.worker_access import is_worker
     coordinator = configured_ordubashy(uow)
-    found = [coordinator] if coordinator else []
-    for row in uow.connection.execute('SELECT agent_id FROM agent_attention ORDER BY agent_id'):
-        if row[0] != coordinator and is_worker(uow.connection, row[0]):
-            found.append(row[0])
-    return found
+    return [coordinator] if coordinator else []
 
 
 def acts_on(task, agent_id, coordinator):
-    """Whether a board Task is this agent's to move.
-
-    Ordubashy answers for everything on his board. A worker moves a Task only while it is one of its Workers (who must
-    act next); a Task that names someone else is waiting on them and one that names nobody is not assigned work,
-    however long either stays listed, so it neither drives that worker's reminders nor is offered to it as a candidate."""
-    if agent_id == coordinator:
-        return True
-    workers = task.get('worker_ids_json') or []
-    if isinstance(workers, str):
-        workers = json.loads(workers)
-    return agent_id in workers
+    return agent_id == coordinator
 
 
 def task_workers(row):
     """The recorded workers of a stored Task row, whichever way the row was read."""
     value = row.get('worker_ids_json') or []
     return set(json.loads(value) if isinstance(value, str) else value)
-
-
-def queue_rank(row):
-    """Where a Task stands in its worker's queue: the rank its hand-over gave it, or zero for a Task that has none."""
-    fields = row.get('fields_json') or {}
-    if isinstance(fields, str):
-        fields = json.loads(fields)
-    typed = fields.get('$task') if isinstance(fields, dict) else None
-    value = typed.get('queue_rank') if isinstance(typed, dict) else None
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
 def on_boards(row):
@@ -192,40 +146,24 @@ class Attention:
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
         agent = self.board_target(ctx, args, uow)
         if ctx.principal_kind == 'agent':
-            if ctx.delegation_assignment_id is not None:
-                raise DomainError('forbidden', 'Delegated identities cannot change Attention')
             owner = self.inbox.session_owner(ctx, ctx.inbox_session_id, uow)
             if not ctx.session_registration_id or json.loads(owner['binding_json']).get('registration_id') != ctx.session_registration_id:
                 raise DomainError('inbox_generation_stale', 'Native registration does not match the current binding')
         return ctx, agent
 
     def board_target(self, ctx, args, uow):
-        """Resolve the selected board from the actor's own identity and the existing worker-management authority."""
-        from qorqut.agents.worker_access import require_worker_manager
+        """Resolve the configured Ordubashy's board for him or the owner."""
         coordinator = configured_ordubashy(uow)
-        requested = args.get('agent_id')
+        if not coordinator:
+            raise DomainError('not_found', 'Configured Ordubashy is unavailable')
         if ctx.principal_kind == 'agent':
-            actor = ctx.principal_id
-            if requested is None or requested == actor:
-                target = actor
-            elif actor != coordinator:
-                raise DomainError('forbidden', 'A worker reads and maintains only its own Todo board')
-            else:
-                require_worker_manager(ctx, uow, requested)
-                target = requested
-        else:
-            if not is_active_installation_owner(uow, ctx.principal_id, ctx.principal_kind):
-                raise DomainError('forbidden', 'Attention requires the installation owner or Ordubashy')
-            if requested is None or requested == coordinator:
-                if not coordinator:
-                    raise DomainError('not_found', 'Configured Ordubashy is unavailable')
-                target = coordinator
-            else:
-                require_worker_manager(ctx, uow, requested)
-                target = requested
-        if not board_agent(uow, target):
-            raise DomainError('not_found', 'Todo is available for the configured Ordubashy and active permanent workers')
-        return target
+            if ctx.principal_id != coordinator:
+                raise DomainError('forbidden', 'Todo belongs to the configured Ordubashy')
+        elif not is_active_installation_owner(uow, ctx.principal_id, ctx.principal_kind):
+            raise DomainError('forbidden', 'Attention requires the installation owner or Ordubashy')
+        if args.get('agent_id') not in (None, coordinator):
+            raise DomainError('not_found', 'Todo belongs to the configured Ordubashy')
+        return coordinator
 
     def board_context(self, ctx, agent, uow):
         """The board agent's own invocation context when a manager acts on another agent's board."""
@@ -364,50 +302,6 @@ class Attention:
                 self.clear_focus(uow, agent, 'membership_removed')
             uow.connection.execute('UPDATE agent_attention SET revision=revision+1,updated_at=? WHERE agent_id=?', (now, agent))
         return len(rows)
-
-    def workers_named(self, ctx, ref, task, worker_ids, uow):
-        """Naming a permanent worker as a Task's Worker is the assignment, so the same write lists the Task on that
-        worker's Todo; returns the boards it filled.
-
-        The caller must be someone ``todo_add`` already lets fill that board: the installation owner or Ordubashy for any
-        worker, or the worker for its own, and its policy must allow the board write. Ordubashy's own board, a closed or
-        archived Task, a delegated identity and a worker that cannot read the Task are left alone, and nothing is ever
-        removed here. No event of its own is sent: the Task write's event follows, and board membership makes the
-        worker one of its required recipients."""
-        if task.get('archived') or task.get('status') in ('done', 'cancelled') or ctx.delegation_assignment_id is not None:
-            return []
-        from qorqut.agents.worker_access import is_worker
-        coordinator = configured_ordubashy(uow)
-        manager = (is_active_installation_owner(uow, ctx.principal_id, ctx.principal_kind)
-                   or (ctx.principal_kind == 'agent' and ctx.principal_id == coordinator))
-        targets = [agent for agent in worker_ids if agent != coordinator and is_worker(uow.connection, agent)
-                   and (manager or (ctx.principal_kind == 'agent' and ctx.principal_id == agent))
-                   and not self.task_membership(uow, agent, ref)]
-        if not targets:
-            return []
-        try:
-            actor = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
-            self.app.authorize(actor, self.app.registry.get('attention_add'), (), uow, namespace='global')
-        except DomainError as error:
-            if error.code not in UNREADABLE: raise
-            return []
-        now, filled = timestamp(self.clock), []
-        for agent in targets:
-            try:
-                self.task(self.app.policy.context_for(agent, project_id=None, review_project_id=None, uow=uow),
-                          ref, uow, lifecycle_only=True)
-            except DomainError as error:
-                if error.code not in UNREADABLE: raise
-                continue
-            self.ensure(uow, agent)
-            membership_id = new_id()
-            uow.connection.execute('INSERT INTO attention_memberships(id,agent_id,task_project_id,task_id,task_created_at,created_at) VALUES(?,?,?,?,?,?)',
-                (membership_id, agent, ref['project_id'], ref['id'], task['created_at'], now))
-            self.membership_event(uow, agent, membership_id, ref, task['created_at'], ctx.principal_id, 'added', now,
-                                  rationale='Named as Worker')
-            uow.connection.execute('UPDATE agent_attention SET revision=revision+1,updated_at=? WHERE agent_id=?', (now, agent))
-            filled.append(agent)
-        return filled
 
     def task_membership(self, uow, agent_id, task_ref):
         row = uow.connection.execute('SELECT * FROM attention_memberships WHERE agent_id=? AND task_project_id IS ? AND task_id=?',
@@ -600,10 +494,6 @@ class Attention:
         # authorization; field-only changes to other items still wait. Nothing here changes focus or any task.
         if (event.get('source_type') == 'signoffs'
                 or 'note_added' in (event.get('event_type') or '').split(',')): return True
-        # A plan step event is addressed to exactly the agent that must know: the coordinator of a step that waits for
-        # his confirmation or that he tagged to hear of, the worker of the decision on a step it handed in. The worker
-        # has gone on to another Task by then and the coordinator keeps a Focus of his own, so it passes like a note.
-        if event.get('source_type') == 'tasks' and set((event.get('event_type') or '').split(',')) & set(STEP_EVENTS): return True
         if event.get('source_type') == 'agent_messages':
             message = uow.connection.execute('SELECT current_sender_id,current_recipient_id FROM agent_messages WHERE id=?', (event.get('source_id'),)).fetchone()
             if message and message['current_recipient_id'] == agent_id and message['current_sender_id'] in (
@@ -613,20 +503,6 @@ class Attention:
         if focus['type'] == 'workflow':
             row = uow.connection.execute('SELECT related_refs_json FROM attention_workflows WHERE agent_id=? AND run_id=?', (agent_id,focus['id'])).fetchone()
             if row: refs.extend(json.loads(row[0]))
-        if event.get('source_type') == 'operational_assignments':
-            row = uow.connection.execute('SELECT project_id,scope_json,links_json FROM operational_assignments WHERE id=? AND parent_principal_id=?', (event.get('source_id'),agent_id)).fetchone()
-            if row:
-                links = json.loads(row['links_json'])
-                scope = json.loads(row['scope_json'])
-                def matches(ref):
-                    return (ref and ref['type'] == 'task' and ref['id'] in links.get('tasks', []) and
-                        (ref['project_id'] == row['project_id'] or
-                         (row['project_id'] is None and ref['project_id'] in scope.get('allowed_project_ids', []))))
-                if any(matches(ref) for ref in refs): return True
-        if event.get('source_type') == 'agent_messages':
-            message = uow.connection.execute('SELECT delegation_assignment_id FROM agent_messages WHERE id=?', (event.get('source_id'),)).fetchone()
-            if message and message['delegation_assignment_id']:
-                return self.related_event(uow, agent_id, {'source_type':'operational_assignments','source_id':message['delegation_assignment_id']})
         source_map = {'tasks':'task', 'actions':'action', 'signoffs':'signoff', 'documents':'material', 'data_tables':'table'}
         kind = source_map.get(event.get('source_type'), event.get('source_type'))
         work = state['work_task_json']
@@ -682,8 +558,7 @@ class Attention:
             except DomainError as error:
                 if error.code not in UNREADABLE: raise
                 continue
-            items.append({'membership_id':row['id'], 'membership_revision':row['revision'], 'task_ref':ref, 'task':task, 'added_at':row['created_at'],
-                          'queue_rank':queue_rank(task)})
+            items.append({'membership_id':row['id'], 'membership_revision':row['revision'], 'task_ref':ref, 'task':task, 'added_at':row['created_at']})
         if items:
             projected = self.app.signoffs.sources.project_tasks(ctx, [item['task'] for item in items], uow)
             for item, task in zip(items, projected):
@@ -695,8 +570,8 @@ class Attention:
             completed = task.get('latest_completed_at') or '' if status == 'done' else ''
             # Fixed-width UTC timestamps sort in reverse through their inverted character values.
             inverted = ''.join(chr(127-ord(char)) for char in completed) if completed else '\x7f'
-            # Within one state the queue order set at hand-over comes first; a Task without one keeps its place by date.
-            return (rank, inverted, item['queue_rank'], item['added_at'], item['membership_id'])
+            # Within one state a Task keeps its place by date.
+            return (rank, inverted, item['added_at'], item['membership_id'])
         selected, next_cursor = page(items, args, None, 'attention_get:'+agent, key=ordering, reverse=False)
         # Existing callers retain full Tasks. The board opts into compact rows,
         # and the workflow header opts into focus only instead of reading a board.
@@ -756,64 +631,9 @@ class Attention:
         return {'held_by_others': {'count': len(held), 'tasks': held[:OPEN_WORK_LIMIT]},
                 'unowned': {'count': len(unowned), 'tasks': unowned[:OPEN_WORK_LIMIT]}}
 
-    def team(self, uow, coordinator, now, plans=None):
-        """What the coordinator oversees, for his reminder: who is free and which delegated work has gone quiet.
-
-        ``available``: active workers that no open or working Task names. ``stalled``: open or working Tasks held by an
-        active worker (not only by a person) and not by the coordinator, not snoozed, with no update for STALLED_AFTER, oldest first.
-        ``blocked``: blocked Tasks held the same way, whenever they were last updated, so one that stays blocked keeps
-        being shown. Read from the
-        Tasks like ``open_work``; nothing here is written.
-
-        ``plans`` reads where a Task's plan stands (``TaskPlans.standing``), or answers ``None`` when it cannot. With it,
-        ``awaiting`` lists every Task that is not closed or archived whose step in hand waits for the coordinator's
-        confirmation, with the step and the note it was handed in with: also a Task that is snoozed, parked in another
-        state or held by the coordinator too, because the step waits for him all the same. Such a Task is not stalled,
-        however long ago it was updated: its worker is rightly on other work. A stalled or blocked Task that has a plan
-        says where the plan stands. At most PLAN_READ_LIMIT plans are read, longest untouched first; ``plans_unread``
-        counts the Tasks whose plan was not read, which are listed by the Task alone."""
-        from qorqut.agents.task_plans import position
-        from qorqut.agents.global_scope import active_role_holders
-        from qorqut.agents.roles import GLOBAL_WORKER_ROLE
-        names = {row[0]: row[1] for row in uow.connection.execute('SELECT id, display_name FROM principals')}
-        workers = active_role_holders(uow.connection, GLOBAL_WORKER_ROLE)
-        cutoff = timestamp(lambda: datetime.fromisoformat(now.replace('Z', '+00:00')) - STALLED_AFTER)
-        busy, stalled, blocked, awaiting, reads, unread = set(), [], [], [], 0, 0
-        for row in uow.connection.execute(OPEN_WORK):
-            held = json.loads(row['worker_ids_json'] or '[]')
-            live = row['status'] in ('open', 'working', 'blocked')
-            if live and row['status'] != 'blocked':
-                busy.update(held)
-            # What the stalled and blocked lists show; a step that waits for confirmation is listed beyond it.
-            overseen = (live and bool(set(held) & set(workers)) and coordinator not in held
-                        and not (row['snoozed_until'] or '') > now)
-            entry = {'id': row['id'], 'project_id': row['project_id'], 'title': row['title'], 'status': row['status'],
-                     'workers': [names.get(worker) or '' for worker in held], 'updated_at': row['updated_at']}
-            fields = json.loads(row['fields_json'] or '{}') if plans is not None else {}
-            found = None
-            if isinstance(fields.get('$task'), dict) and fields['$task'].get('plan'):
-                if reads < PLAN_READ_LIMIT:
-                    reads += 1
-                    found = plans({'id': row['id'], 'project_id': row['project_id'], 'created_at': row['created_at'],
-                                   'fields_json': fields})
-                else:
-                    unread += 1
-            if found:
-                entry['plan'] = position(found)
-            if found and found.get('awaiting_review'):
-                awaiting.append({**{key: entry[key] for key in ('id', 'project_id', 'title', 'workers')},
-                                 'step': found['id'], 'position': entry['plan'], 'text': found['text'],
-                                 **({'note': found['note']} if found.get('note') else {})})
-            if not overseen:
-                continue
-            if row['status'] == 'blocked':
-                blocked.append(entry)
-            elif row['updated_at'] <= cutoff and not (found and found.get('awaiting_review')):
-                stalled.append(entry)
-        return {'available': [names.get(agent) or agent for agent in workers if agent not in busy],
-                'stalled': stalled[:STALLED_LIMIT], 'stalled_count': len(stalled),
-                'blocked': blocked[:STALLED_LIMIT], 'blocked_count': len(blocked),
-                'awaiting': awaiting[:STALLED_LIMIT], 'awaiting_count': len(awaiting), 'plans_unread': unread}
+    def team(self, uow, coordinator, now):
+        """Empty oversight team summary (Task-plan review reminders were removed)."""
+        return {'available': [], 'stalled': [], 'stalled_count': 0, 'blocked': [], 'blocked_count': 0}
 
     def prepare(self, op, ctx, args, uow):
         self.validate(op, ctx, args, uow)

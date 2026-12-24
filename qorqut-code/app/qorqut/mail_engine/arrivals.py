@@ -83,7 +83,7 @@ def source_handler():
     from qorqut.management.identity import configured_ordubashy
 
     def event_visible(service, ctx, row, uow):
-        return bool(row["project_id"] is None and ctx.principal_kind == "agent" and ctx.delegation_assignment_id is None
+        return bool(row["project_id"] is None and ctx.principal_kind == "agent"
                     and ctx.project_id is None and ctx.principal_id == configured_ordubashy(uow))
 
     def pointer(ctx, row, uow):

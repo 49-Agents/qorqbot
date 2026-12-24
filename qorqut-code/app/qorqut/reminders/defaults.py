@@ -1,4 +1,5 @@
-"""Enroll registered agents in browser cleanup once; never undo reminder edits.
+"""Enroll registered agents in browser cleanup once; never undo reminder edits. A new daily cleanup is a cron ``message``
+schedule made through ``ReminderService.create`` (a system creator: no card). Sessions are never enrolled.
 
 Runs only inside the owned inbox writer, not during runtime construction. The
 enrollment survives cancellation, readdressing and text/link edits. This is a
@@ -19,10 +20,10 @@ from qorqut_operations.roles import LEARNING_APPLIER_ROLE, ORDUBASHY_ROLE
 from qorqut_operations.storage.assembly import StorageContribution
 from qorqut_operations.storage.specs import TableSpec
 
-from qorqut.agents.roles import is_watcher
+from qorqut.agents.roles import SESSION_ROLE, is_watcher
 from qorqut.management.identity import is_active_installation_owner
 from . import timing
-from .service import CREATE, savepoint
+from .service import savepoint
 
 LOG = logging.getLogger(__name__)
 OWNER = "host-browser-cleanup-defaults"
@@ -87,6 +88,8 @@ class BrowserCleanupDefaults:
                 continue      # the Overseer has no browser and no reminder tools: a cleanup reminder would only pile up
             if is_watcher(uow.connection, row["agent_id"]):
                 continue      # the Watcher receives nothing: a reminder for it is refused
+            if role == SESSION_ROLE:
+                continue      # a session is an on-demand run: it gets an inbox note at its end, never a daily reminder
             coordinator = role == ORDUBASHY_ROLE
             try:
                 with savepoint(uow, "browser_cleanup_default"):
@@ -108,8 +111,6 @@ class BrowserCleanupDefaults:
         # Recover the registered owner's current policy, rather than inventing
         # an agent identity or widening the recipient's browser/tool grants.
         ctx = service.app.policy.context_for(owner, project_id=None, review_project_id=None, uow=uow)
-        service.authorize_operation(ctx, CREATE, uow)
-        access = service.caller(ctx, uow)
         # Adopt the previously owner-configured series, including cancelled or
         # snoozed series, without rewriting its schedule, link or provenance.
         existing = uow.connection.execute(
@@ -128,8 +129,8 @@ class BrowserCleanupDefaults:
         else:
             # UTC gives an actual 24-hour interval; a stable minute spreads load
             # without moving existing agents when someone joins or retires.
-            args = {"recipient_id": agent_id, "text": COORDINATOR_TEXT if coordinator else TEXT,
-                    "recurrence": {"schedule": f"{UUID(agent_id).int % 60} 4 * * *", "timezone": "UTC"}}
+            args = {"recipient_id": agent_id, "text": COORDINATOR_TEXT if coordinator else TEXT}
+            when = {"kind": "cron", "cron": f"{UUID(agent_id).int % 60} 4 * * *", "timezone": "UTC"}
             # Keep new agents on the installation's existing shared cleanup
             # instructions when there is one unambiguous, readable task.
             tasks = uow.connection.execute(
@@ -142,8 +143,6 @@ class BrowserCleanupDefaults:
                 if (peer is not None and service.read_link(ctx, link, uow) is not None
                         and service.read_link(peer, link, uow) is not None):
                     args["linked_item"] = link
-            reminder = service.new_row(access, args, now, uow)
-            service.insert(uow, reminder)
-            identity = reminder["id"]
+            identity = service.create(uow, ctx, args, when)
         uow.connection.execute("INSERT INTO browser_cleanup_enrollments(agent_id,reminder_id,created_at) VALUES(?,?,?)",
                                (agent_id, identity, timing.stamp(now)))

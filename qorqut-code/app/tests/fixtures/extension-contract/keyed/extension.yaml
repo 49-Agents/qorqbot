@@ -17,5 +17,5 @@ setup:
       secret: true
   guide: instructions/set-up.md
 agents:
-  allowed: [ordubashy, global-worker]
+  allowed: [ordubashy, session]
   on_after_setup: [ordubashy]

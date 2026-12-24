@@ -1,0 +1,877 @@
+"""Session schema, offline migration and non-overridable role boundaries."""
+from pathlib import Path
+import json
+import sqlite3
+import tempfile
+import unittest
+
+from types import SimpleNamespace as NS
+
+from qorqut_operations.application import OperationDescriptor
+from qorqut_operations.application.plans import schema
+from qorqut_operations.contracts import DomainError
+from qorqut_operations.global_agents import REPEATABLE_GLOBAL_ROLES, SUPPORTED_GLOBAL_ROLES
+from qorqut_operations.storage.database import Database
+from qorqut_operations.storage.sqlfunctions import install_sql_functions
+
+from qorqut.composition.catalog import builtin_registry
+from qorqut.composition.policy import SESSION_MANAGER_OPERATIONS, SESSION_SIGNOFF_OPERATIONS, resolve_operation_policy
+from qorqut.migration import upgrade
+
+
+class SessionMigrationTests(unittest.TestCase):
+    def test_upgrade_closes_only_pending_cards_for_removed_tools(self):
+        from qorqut.retired_operations import REMOVED
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'operations.sqlite3'
+            before = upgrade.chain(tables=())[upgrade.STATES.index('schedules')][0]
+            database = Database(path, assembly=before).initialize_target()
+            database.close()
+            with sqlite3.connect(path, isolation_level=None) as connection:
+                install_sql_functions(connection)
+                connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
+                                   "VALUES('manager','agent','Manager','now','now')")
+                names = ('workflow_schedule_set', 'workflow_schedule_pause', 'workflow_schedule_remove',
+                         'workflow_schedules_list', 'schedules_workflow_set', 'cloudflare_api_request')
+                self.assertTrue(set(names) <= REMOVED)
+                cards = [(name, name, 'pending') for name in names]
+                cards += [('pending-kept', 'schedules_pause', 'pending'), ('approved-kept', 'workflow_schedule_set', 'approved')]
+                for sequence, (identity, name, state) in enumerate(cards, 1):
+                    connection.execute(
+                        "INSERT INTO signoffs(id,review_scope_kind,proposer_principal_id,operation_name,operation_version,"
+                        "proposal_revision,payload_hash,change_set,preview_json,expected_targets_json,policy_binding_json,"
+                        "affected_scope_json,state,updated_sequence,created_at,updated_at) "
+                        "VALUES(?,'global','manager',?,1,1,'hash',x'00','{}','[]','{}','{}',?,?,'old','old')",
+                        (identity, name, state, sequence))
+                connection.execute("UPDATE change_sequences SET value=? WHERE name='signoffs'", (len(cards),))
+                upgrade.apply(connection)
+                for name in names:
+                    state, revision, sequence, error, execution = connection.execute(
+                        'SELECT state,status_revision,updated_sequence,error_json,execution_json FROM signoffs WHERE id=?', (name,)).fetchone()
+                    self.assertEqual((state, revision), ('conflicted', 2))
+                    self.assertGreater(sequence, len(cards))
+                    self.assertEqual(json.loads(error)['message'], 'the tool was replaced; ask again')
+                    self.assertEqual(json.loads(execution)['error'], json.loads(error))
+                for identity, state in (('pending-kept', 'pending'), ('approved-kept', 'approved')):
+                    self.assertEqual(connection.execute('SELECT state,status_revision,error_json FROM signoffs WHERE id=?',
+                                                        (identity,)).fetchone(), (state, 1, None))
+                snapshot = connection.execute('SELECT * FROM signoffs ORDER BY id').fetchall()
+                upgrade.apply(connection)
+                self.assertEqual(connection.execute('SELECT * FROM signoffs ORDER BY id').fetchall(), snapshot)
+
+    def test_offline_upgrade_and_revert_preserve_the_existing_store(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'operations.sqlite3'
+            before = upgrade.chain(tables=())[upgrade.STATES.index('schedules')][0]
+            database = Database(path, assembly=before).initialize_target()
+            database.close()
+            with sqlite3.connect(path, isolation_level=None) as connection:
+                install_sql_functions(connection)
+                connection.execute('PRAGMA foreign_keys=ON')
+                connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
+                                   "VALUES('manager','agent','Manager','now','now')")
+                connection.execute("INSERT INTO principals(id,kind,display_name,created_at,updated_at) "
+                                   "VALUES('session','agent','Session','now','now')")
+                connection.execute("INSERT INTO agent_profiles(agent_id,principal_id,name,workspace,profile_json,created_at,updated_at) "
+                                   "VALUES('session','session','Session','/session','{}','now','now')")
+                result = upgrade.apply(connection)
+                added = ['sessions', 'session_schedules', 'delegation_columns', 'delegation_tables', 'viewbox_tables',
+                         'terminal_control_removal', 'worker_current_work_removal', 'broadcasts_schedules', 'reminders_schedules', 'routines_schedules']
+                self.assertEqual((result['from'], result['added']), ('schedules', added))
+                connection.execute("INSERT INTO sessions(id,type,title,manager_id,state,task_ids_json,arguments_json,"
+                                   "toolkits_json,client,model,folder,created_at) "
+                                   "VALUES('session','general','Task','manager','queued','[]','{}','[]',"
+                                   "'claude','sonnet','agents/general/sessions/one','now')")
+                connection.execute("INSERT INTO session_updates(id,session_id,kind,text,created_at) "
+                                   "VALUES('update','session','done','complete','now')")
+                with self.assertRaises(DomainError):
+                    upgrade.revert(connection, to='schedules')
+                self.assertEqual(connection.execute('SELECT count(*) FROM session_updates').fetchone()[0], 1)
+                reverted = upgrade.revert(connection, to='schedules', discard_rows=True)
+                self.assertEqual(reverted['dropped_rows'], {'sessions': 2, 'session_schedules': 0,
+                                                            'delegation_columns': 0, 'delegation_tables': 0,
+                                                            'viewbox_tables': 0, 'terminal_control_removal': 0,
+                                                            'worker_current_work_removal': 0, 'broadcasts_schedules': 0, 'reminders_schedules': 0, 'routines_schedules': 0})
+                self.assertEqual(connection.execute("SELECT display_name FROM principals WHERE id='manager'").fetchone(), ('Manager',))
+                self.assertEqual(upgrade.apply(connection)['added'], added)
+
+
+class SessionPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.registry = builtin_registry()
+        for name in (*SESSION_MANAGER_OPERATIONS, 'session_report'):
+            self.registry.register(OperationDescriptor(
+                name, schema({}), effect_kind='records', supports_signoff=name in SESSION_SIGNOFF_OPERATIONS,
+                scope_kinds=frozenset({'global'}), prepare=lambda *a: None, apply=lambda *a: None))
+
+    def decision(self, name, role, overrides=None):
+        return resolve_operation_policy(name, {}, overrides or {}, self.registry, role_id=role, scope='global').mode
+
+    def test_role_is_supported_and_repeatable(self):
+        self.assertIn('session', SUPPORTED_GLOBAL_ROLES)
+        self.assertIn('session', REPEATABLE_GLOBAL_ROLES)
+        self.assertNotIn('global-worker', REPEATABLE_GLOBAL_ROLES)
+
+    def test_manager_tools_and_report_are_role_restricted(self):
+        for name in SESSION_MANAGER_OPERATIONS:
+            expected = 'signoff' if name in SESSION_SIGNOFF_OPERATIONS else 'allow'
+            self.assertEqual(self.decision(name, 'ordubashy'), expected, name)
+            self.assertEqual(self.decision(name, 'global-worker'), 'deny', name)
+            self.assertEqual(self.decision(name, 'session'), 'deny', name)
+        with self.assertRaises(DomainError):
+            self.decision('sessions_start', 'ordubashy', {'sessions_start': 'signoff'})
+        self.assertEqual(self.decision('sessions_start', 'ordubashy', {'sessions_start': 'allow'}), 'allow')
+        for name in SESSION_SIGNOFF_OPERATIONS:
+            self.assertEqual(self.decision(name, 'ordubashy', {name: 'allow'}), 'signoff')
+        self.assertEqual(self.decision('session_report', 'session'), 'allow')
+        self.assertEqual(self.decision('session_report', 'ordubashy'), 'deny')
+
+    def test_a_session_never_raises_a_card_and_never_uses_the_forbidden_tools(self):
+        # Whatever would be held for the owner is denied; an override cannot make it a card either.
+        self.assertEqual(self.decision('sessions_start', 'session'), 'deny')
+        for name in ('signoffs_input_create', 'telegram_send', 'agents_message_send', 'owner_conversation_send', 'tasks_complete',
+                     'todo_add', 'reminders_create', 'attention_focus_set'):
+            if self.registry.known(name):
+                self.assertEqual(self.decision(name, 'session', {name: 'allow'}), 'deny', name)
+
+    def test_a_session_cannot_message_or_schedule_anyone_through_the_inbox(self):
+        from qorqut_operations.inbox.policy import INBOX_OPERATIONS
+        self.assertTrue({'inbox_subscribe', 'inbox_unsubscribe'} <= set(INBOX_OPERATIONS))
+        sends = ['inbox_subscribe', 'inbox_unsubscribe', 'schedules_message_set', 'schedules_run_now']
+        for name in sends:
+            if not self.registry.known(name):
+                self.registry.register(OperationDescriptor(name, schema({}), effect_kind='records', scope_kinds=frozenset({'global'}),
+                                                           prepare=lambda *a: None, apply=lambda *a: None))
+            self.assertEqual(self.decision(name, 'session', {name: 'allow'}), 'deny', name)
+            self.assertNotEqual(self.decision(name, 'ordubashy'), 'deny', name)
+
+    def test_the_inbox_recipient_check_refuses_a_session_sending_to_anyone_but_its_manager(self):
+        from qorqut.inbox.messages import session_guard
+        rows = {'s1': {'manager_id': 'boss'}}
+        connection = NS(execute=lambda sql, params: NS(fetchone=lambda: rows.get(params[0])))
+        uow = NS(connection=connection)
+        session_guard(NS(principal_id='s1'), 'boss', uow)
+        session_guard(NS(principal_id='boss'), 's1', uow)
+        session_guard(NS(principal_id='other'), 'anyone', uow)
+        with self.assertRaises(DomainError):
+            session_guard(NS(principal_id='s1'), 'other', uow)
+        with self.assertRaises(DomainError):
+            session_guard(NS(principal_id='other'), 's1', uow)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+# ----- the service, over the real Signoff test runtime -------------------------------------------------------------------
+
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from qorqut_operations.contracts import InvocationContext, InvocationOptions, Principal, new_id, plain
+
+from qorqut.instance_paths import InstancePaths
+from qorqut.sessions import folder as session_folder, store as session_store, types as session_types
+from qorqut.sessions.service import BROWSER_NOTE, CRASH_LINE, Sessions
+from qorqut.sessions.view import sessions_view
+
+from test_experience import SUNDAY, ExperienceCase
+
+
+class FakeChat:
+    """The Chat parts a session touches: opener, managed host, arbiter, locks and the last reply."""
+
+    def __init__(self):
+        self.opened, self.sent, self.views, self.hosts, self.closed, self.forgotten = [], [], {}, set(), [], []
+        self.managed = NS(snapshot=lambda agent: dict(self.views.get(agent, {'open': False, 'phase': 'closed'})),
+                          handle=lambda agent: object() if agent in self.hosts else None,
+                          close=lambda agent, mode='graceful': self.closed.append(agent) or True,
+                          forget=lambda agent: self.forgotten.append(('managed', agent)))
+        self.opener = NS(open=self.open, turn_on=lambda agent: True, turn_off=lambda agent: True, managed=self.managed,
+                         forget=lambda agent: self.forgotten.append(('opener', agent)))
+        self.arbiter = NS(submit=self.submit)
+        self.locks = NS(forget=lambda agent: self.forgotten.append(('locks', agent)))
+        self.reply = 'It is finished.'
+
+    def open(self, profile, text, key, new_conversation=False, **_):
+        self.opened.append({'agent': profile['agent_id'], 'text': text, 'new': new_conversation})
+        self.hosts.add(profile['agent_id'])
+        self.views[profile['agent_id']] = {'open': True, 'phase': 'working', 'turn_finished_at': None}
+        return 'binding'
+
+    def submit(self, request):
+        self.sent.append((request.agent_id, request.text))
+        return NS(state='submitted')
+
+    def state(self, owner, agent, limit=10):
+        return {'entries': [{'speaker': 'agent', 'text': self.reply}]}
+
+    def end_turn(self, agent, at='2026-11-22T03:05:00Z'):
+        self.views[agent] = {'open': True, 'phase': 'idle', 'turn_finished_at': at}
+
+
+class SessionCase(ExperienceCase):
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.runtime.paths = InstancePaths(self.root / 'instance', {})
+        self.runtime.paths.operations.mkdir(parents=True, exist_ok=True)
+        (self.runtime.paths.operations / 'agents').mkdir(exist_ok=True)
+        self.chat = self.runtime.native_chat = FakeChat()
+        self.clock = lambda: self.now
+        self.sessions = Sessions(self.runtime, clock=lambda: self.now, monotonic=lambda: self.tick,
+                                 spawn=lambda target, *args: target(*args), sleep=self.advance, step_seconds=0).register()
+        self.manager = self.runtime.coordinator
+        known = {ctx.principal_id: ctx for ctx in (self.runtime.owner, self.runtime.coordinator, self.runtime.worker, self.applier)}
+        previous = self.runtime.application.policy.context_for
+
+        def context_for(agent, **kwargs):
+            if agent not in known:
+                known[agent] = InvocationContext(Principal(agent, 'agent'), source='mcp', profile_revision=1,
+                                                 global_capabilities={'read_global_context'})
+            return known[agent]
+        self.runtime.application.policy.context_for = context_for
+        patcher = patch('qorqut.native_chat.store.active_profile', lambda conn, agent, *a, **k: {'agent_id': agent})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.options = patch('qorqut.managed_runtime.options.write', lambda *a, **k: None)
+        self.options.start()
+        self.addCleanup(self.options.stop)
+
+    def advance(self, seconds):
+        self.tick += seconds
+
+    def start(self, **values):
+        args = {'title': 'Draft the note', 'brief': 'Write the note.', **values}
+        return self.ok('sessions_start', args, ctx=self.manager)['session']
+
+    def row(self, identity):
+        with self.runtime.database.read() as uow:
+            return session_store.get(uow.connection, identity)
+
+    def ctx_of(self, identity):
+        return self.runtime.application.policy.context_for(identity)
+
+    def tickle(self, count=1):
+        for _ in range(count):
+            self.tick += 10
+            self.sessions.step()
+
+
+class SessionServiceTests(SessionCase):
+    def setUp(self):
+        super().setUp()
+        self.sessions.booted = True          # the first pass of a process is tested on its own, below
+    def test_start_writes_a_queued_row_the_agent_the_folder_and_the_link(self):
+        view = self.start(task_ids=[])
+        row = self.row(view['id'])
+        self.assertEqual((row['state'], row['type'], row['model'], row['client']), ('queued', 'general', 'sonnet', 'claude'))
+        real = self.runtime.paths.operations / 'agents' / view['id']
+        self.assertEqual((real / 'BRIEF.md').read_text(), 'Write the note.')
+        self.assertEqual(json.loads((real / 'session.json').read_text())['state'], 'queued')
+        link = self.runtime.paths.operations / row['folder']
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), real.resolve())
+        self.assertTrue(row['folder'].startswith('agents/general/sessions/'))
+        with self.runtime.database.read() as uow:
+            profile = uow.repository('agent_profiles').get(view['id'])
+        self.assertEqual(profile['status'], 'active')
+        self.assertEqual(self.chat.opened, [])            # nothing opens before the pass
+
+    def test_start_applies_directly_without_signoff_and_clamps_toolkits(self):
+        from dataclasses import replace
+        with self.runtime.database.transaction() as uow:
+            row = uow.repository('agent_profiles').get(self.manager.principal_id)
+            profile_json = json.loads(row['profile_json']) if isinstance(row['profile_json'], str) else dict(row['profile_json'])
+            profile_json['plugins'] = [{'id': 'held-kit', 'version': '1.0.0'}]
+            uow.repository('agent_profiles').update(
+                self.manager.principal_id, {'profile_json': profile_json}, expected_revision=row['revision'])
+            self.manager = replace(self.manager, profile_revision=row['revision'] + 1)
+            for task_id, title in (('q7m4xk', 'Find book fairs with stands'), ('ab12cd', 'Draft follow-up note')):
+                uow.connection.execute(
+                    'INSERT INTO tasks(project_id,id,title,status,created_by,created_at,updated_at) '
+                    'VALUES(NULL,?,?,\'open\',?,\'2026-11-22T00:00:00Z\',\'2026-11-22T00:00:00Z\')',
+                    (task_id, title, self.runtime.owner.principal_id))
+        long_brief = 'Find book fairs with stands that I can sign up for now. ' * 8
+        args = {'title': 'Find book fair dates', 'brief': long_brief, 'task_ids': ['q7m4xk', 'ab12cd'],
+                'toolkits': ['held-kit', 'unheld-kit'], 'effort': 'high'}
+        result = self.call('sessions_start', args, ctx=self.manager)
+        self.assertEqual(result.status, 'ok', result.error and plain(result.error))
+        self.assertIsNone(result.signoff)
+        session = plain(result.data)['session']
+        self.assertEqual(session['state'], 'queued')
+        row = self.row(session['id'])
+        self.assertEqual(json.loads(row['task_ids_json']), ['q7m4xk', 'ab12cd'])
+        self.assertEqual(json.loads(row['toolkits_json']), ['held-kit'])
+        self.assertEqual(row['effort'], 'high')
+        self.assertEqual((self.runtime.paths.operations / 'agents' / session['id'] / 'BRIEF.md').read_text(), long_brief)
+        with self.runtime.database.read() as uow:
+            self.assertEqual(uow.connection.execute("SELECT COUNT(*) FROM signoffs").fetchone()[0], 0)
+            stored = uow.repository('agent_profiles').get(session['id'])['profile_json']
+        stored_profile = json.loads(stored) if isinstance(stored, str) else stored
+        self.assertEqual(stored_profile['plugins'], [{'id': 'held-kit', 'version': '1.0.0'}])
+
+    def test_a_model_client_mismatch_and_an_unknown_type_are_refused(self):
+        self.refused('sessions_start', {'title': 'T', 'brief': 'B', 'model': 'sonnet', 'client': 'codex'}, ctx=self.manager,
+                     says='not codex')
+        self.refused('sessions_start', {'title': 'T', 'brief': 'B', 'type': 'nope-type'}, ctx=self.manager, says='nope-type')
+
+    def test_only_the_manager_starts_and_a_session_may_not(self):
+        self.refused('sessions_start', {'title': 'T', 'brief': 'B'}, ctx=self.worker_ctx(), code='forbidden')
+        view = self.start()
+        self.refused('sessions_start', {'title': 'T', 'brief': 'B'}, ctx=self.ctx_of(view['id']), code='forbidden')
+
+    def worker_ctx(self):
+        return self.runtime.worker
+
+    def test_the_pass_opens_a_queued_session_and_sends_the_brief_first(self):
+        view = self.start()
+        self.tickle()
+        self.assertEqual([(item['agent'], item['text'], item['new']) for item in self.chat.opened],
+                         [(view['id'], 'Write the note.', True)])
+        row = self.row(view['id'])
+        self.assertEqual(row['state'], 'running')
+        self.assertIsNotNone(row['started_at'])
+
+    def test_the_ninth_session_queues_until_one_ends(self):
+        ids = [self.start(title=f'Work {number}')['id'] for number in range(9)]
+        self.tickle(2)                   # the pass begins at most OPEN_BATCH sessions at a time
+        states = {identity: self.row(identity)['state'] for identity in ids}
+        self.assertEqual(list(states.values()).count('running'), 8)
+        waiting = [identity for identity, state in states.items() if state == 'queued']
+        self.assertEqual(len(waiting), 1)
+        self.ok('sessions_stop', {'session_id': next(i for i in ids if i not in waiting)}, ctx=self.manager)
+        self.tickle()
+        self.assertEqual(self.row(waiting[0])['state'], 'running')
+
+    def test_a_report_reaches_the_manager_as_a_message_and_wait_returns_and_settles_it(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.ok('session_report', {'kind': 'question', 'text': 'Which tone?'}, ctx=self.ctx_of(identity))
+        self.assertEqual(self.row(identity)['state'], 'waiting')
+        with self.runtime.database.read() as uow:
+            message = uow.connection.execute('SELECT * FROM agent_messages WHERE sender_id=?', (identity,)).fetchone()
+            event = uow.connection.execute("SELECT * FROM inbox_events WHERE id=?", (message['event_id'],)).fetchone()
+        self.assertIn('Which tone?', message['body'])
+        self.assertEqual((message['recipient_id'], event['source_type'], event['event_type']), (self.manager.principal_id, 'agent_messages', 'direct_message'))
+        waited = self.ok('sessions_wait', {'seconds': 1}, ctx=self.manager)
+        self.assertEqual((waited['update']['kind'], waited['update']['text']), ('question', 'Which tone?'))
+        with self.runtime.database.read() as uow:
+            delivery = uow.connection.execute('SELECT acknowledged_at FROM inbox_deliveries WHERE event_id=?', (message['event_id'],)).fetchone()
+        self.assertIsNotNone(delivery['acknowledged_at'])
+        again = self.ok('sessions_wait', {'seconds': 1}, ctx=self.manager)
+        self.assertIsNone(again['update'])
+        self.assertEqual(again['pending'][0]['session_id'], identity)
+
+    def test_acknowledging_the_inbox_event_marks_the_update_read(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.ok('session_report', {'kind': 'blocked', 'text': 'No access.'}, ctx=self.ctx_of(identity))
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute('UPDATE inbox_deliveries SET acknowledged_at=? WHERE agent_id=?', ('2026-11-22T03:01:00Z', self.manager.principal_id))
+        self.assertIsNone(self.ok('sessions_wait', {'seconds': 1}, ctx=self.manager)['update'])
+        self.tickle()
+        with self.runtime.database.read() as uow:
+            unread = uow.connection.execute('SELECT count(*) FROM session_updates WHERE read_at IS NULL').fetchone()[0]
+        self.assertEqual(unread, 0)
+
+    def test_a_turn_that_ends_without_a_report_gives_a_reply_update_once(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.chat.end_turn(identity)
+        self.tickle(2)
+        with self.runtime.database.read() as uow:
+            updates = session_store.updates_of(uow.connection, identity)
+        self.assertEqual([(item['kind'], item['text']) for item in updates], [('reply', 'It is finished.')])
+        self.assertEqual(self.row(identity)['state'], 'waiting')
+
+    def test_a_reported_turn_gives_no_second_update(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.ok('session_report', {'kind': 'question', 'text': 'Which?'}, ctx=self.ctx_of(identity))
+        self.chat.end_turn(identity)
+        self.tickle()
+        with self.runtime.database.read() as uow:
+            kinds = [item['kind'] for item in session_store.updates_of(uow.connection, identity)]
+        self.assertEqual(kinds, ['question'])
+
+    def test_done_ends_the_session_at_turn_end_with_the_browser_note_and_forgets_its_locks(self):
+        identity = self.start()['id']
+        self.tickle()
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute('PRAGMA foreign_keys=OFF')
+            uow.connection.execute("INSERT INTO browser_turns(id,browser_key,parent_principal_id,requester_kind,requester_id,state,created_at,updated_at) "
+                                   "VALUES('t1','k',?, 'agent',?,'released','2026-11-22T03:00:00Z','2026-11-22T03:00:00Z')", (identity, identity))
+        self.ok('session_report', {'kind': 'done', 'text': 'Written.', 'output': {'file': 'note.md'}}, ctx=self.ctx_of(identity))
+        self.assertEqual(self.row(identity)['state'], 'running')              # not ended before its turn is
+        self.chat.end_turn(identity)
+        self.tickle()
+        row = self.row(identity)
+        self.assertEqual((row['state'], row['end_reason'], row['uses_browser']), ('ended', 'done', 1))
+        with self.runtime.database.read() as uow:
+            update = session_store.last_update(uow.connection, identity)
+        self.assertTrue(update['text'].endswith(BROWSER_NOTE))
+        self.assertIn(identity, self.chat.closed)
+        self.assertIn(('locks', identity), self.chat.forgotten)
+        self.assertIn(('opener', identity), self.chat.forgotten)
+
+    def test_a_killed_process_gives_crashed_with_the_line_and_no_restart(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.chat.hosts.discard(identity)
+        self.chat.views[identity] = {'open': False, 'phase': 'closed', 'closed_reason': 'host_gone'}
+        self.tickle()
+        self.assertEqual(self.row(identity)['state'], 'running')              # one absence is not a crash
+        self.tickle()
+        row = self.row(identity)
+        self.assertEqual((row['state'], row['end_reason']), ('crashed', 'crashed'))
+        with self.runtime.database.read() as uow:
+            update = session_store.last_update(uow.connection, identity)
+        self.assertEqual(update['kind'], 'crashed')
+        self.assertTrue(update['text'].endswith(CRASH_LINE))
+        self.tickle(3)
+        self.assertEqual(len(self.chat.opened), 1)                             # never restarted
+        self.assertIn(('locks', identity), self.chat.forgotten)
+
+    def test_a_waiting_session_whose_host_closed_idle_stays_waiting(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.chat.end_turn(identity)
+        self.tickle()
+        self.chat.hosts.discard(identity)
+        self.chat.views[identity] = {'open': False, 'phase': 'closed'}
+        self.tickle(3)
+        self.assertEqual(self.row(identity)['state'], 'waiting')
+
+    def test_send_steers_a_live_session_and_reopens_an_ended_one_with_its_agent_active_again(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.ok('sessions_send', {'session_id': identity, 'text': 'Use a formal tone.'}, ctx=self.manager)
+        self.assertEqual(self.chat.sent[-1][0], identity)
+        self.assertIn('Use a formal tone.', self.chat.sent[-1][1])
+        self.ok('sessions_stop', {'session_id': identity}, ctx=self.manager)
+        self.assertEqual(self.row(identity)['state'], 'ended')
+        self.chat.hosts.discard(identity)
+        self.tickle()
+        self.chat.hosts.discard(identity)
+        with self.runtime.database.read() as uow:
+            self.assertEqual(uow.repository('agent_profiles').get(identity)['status'], 'inactive')
+        self.sessions.paused.clear()
+        with patch('qorqut.sessions.service.CAPTURE_GRACE_SECONDS', 0):
+            pass
+        self.ok('sessions_send', {'session_id': identity, 'text': 'One more thing.'}, ctx=self.manager)
+        with self.runtime.database.read() as uow:
+            self.assertEqual(uow.repository('agent_profiles').get(identity)['status'], 'active')
+        self.assertEqual(self.row(identity)['state'], 'queued')
+        self.tickle()
+        self.assertEqual((self.chat.opened[-1]['new'], 'One more thing.' in self.chat.opened[-1]['text']), (False, True))
+        self.assertEqual(self.row(identity)['state'], 'running')
+
+    def test_model_set_changes_a_running_session_through_the_host_and_stores_it(self):
+        identity = self.start()['id']
+        self.tickle()
+        calls = []
+
+        def command(name, model=None, effort=None, timeout=None):
+            calls.append((name, model, effort))
+            return {'status': 'ok', 'accepted': True}
+        self.chat.managed.handle = lambda agent: NS(client=NS(command=command)) if agent in self.chat.hosts else None
+        out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'haiku', 'effort': 'low'}, ctx=self.manager)
+        self.assertEqual(calls, [('model', 'claude-haiku-5-5', 'low')])
+        self.assertTrue(out['applied_live'])
+        self.assertEqual((self.row(identity)['model'], self.row(identity)['effort']), ('haiku', 'low'))
+
+    def test_model_set_on_a_session_without_a_host_only_stores_and_refuses_unknown_or_other_client(self):
+        identity = self.start()['id']                                # queued: no host yet
+        out = self.ok('sessions_model_set', {'session_id': identity, 'model': 'haiku'}, ctx=self.manager)
+        self.assertFalse(out['applied_live'])
+        self.assertEqual(self.row(identity)['model'], 'haiku')
+        self.refused('sessions_model_set', {'session_id': identity, 'model': 'no-such-model'}, ctx=self.manager)
+        self.refused('sessions_model_set', {'session_id': identity}, ctx=self.manager)
+        self.refused('sessions_model_set', {'session_id': identity, 'model': 'haiku'}, ctx=self.ctx_of(identity), code='forbidden')
+
+    def test_an_ended_session_is_deactivated_after_its_capture(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.ok('sessions_stop', {'session_id': identity}, ctx=self.manager)
+        self.chat.hosts.discard(identity)
+        self.now += timedelta(seconds=600)
+        self.tickle()
+        with self.runtime.database.read() as uow:
+            self.assertEqual(uow.repository('agent_profiles').get(identity)['status'], 'inactive')
+
+    def test_a_session_cannot_message_start_or_close_a_task_and_policy_denies_cards(self):
+        identity = self.start()['id']
+        ctx = self.ctx_of(identity)
+        for operation, args in (('sessions_wait', {}), ('sessions_list', {}), ('sessions_send', {'session_id': identity, 'text': 'x'})):
+            self.refused(operation, args, ctx=ctx, code='forbidden')
+
+    def test_list_and_get_and_types(self):
+        identity = self.start()['id']
+        listed = self.ok('sessions_list', {}, ctx=self.manager)['sessions']
+        self.assertEqual([item['id'] for item in listed], [identity])
+        got = self.ok('sessions_get', {'session_id': identity}, ctx=self.manager)['session']
+        self.assertEqual(got['brief'], 'Write the note.')
+        saved = self.ok('sessions_type_save', {'type': {'id': 'writer', 'title': 'Writer', 'description': 'Writes.',
+                                                        'instructions': 'Write well.', 'toolkits': []}}, ctx=self.manager)
+        self.assertEqual(saved['type']['id'], 'writer')
+        ids = [item['id'] for item in self.ok('sessions_types_list', {}, ctx=self.manager)['types']]
+        self.assertEqual(ids, ['general', 'writer'])
+        view = self.start(type='writer')
+        self.assertTrue(self.row(view['id'])['folder'].startswith('agents/writer/sessions/'))
+        self.assertTrue((self.runtime.paths.operations / 'agents' / view['id'] / 'BRIEF.md').read_text().startswith('Write well.'))
+
+    def test_type_save_preview_covers_new_creation_and_existing_edit(self):
+        self.held.add('sessions_type_save')
+        long_instructions = 'Produce a short garden tour film with calm voiceover breaks. ' * 8
+        created_args = {'type': {
+            'id': 'garden-tour-film',
+            'title': 'Garden tour film',
+            'description': 'Cuts garden tour videos for spring visitors.',
+            'toolkits': ['video', 'slides'],
+            'client': 'claude',
+            'model': 'sonnet',
+            'instructions': long_instructions,
+        }}
+        created = self.call('sessions_type_save', created_args, ctx=self.manager)
+        self.assertEqual(created.status, 'signoff_required', created.error and plain(created.error))
+        again = self.call('sessions_type_save', created_args, ctx=self.manager)
+        self.assertEqual(again.status, 'signoff_required', again.error and plain(again.error))
+        with self.runtime.database.read() as uow:
+            card = uow.repository('signoffs', project_id=None).get(created.signoff['id'])
+            repeat_card = uow.repository('signoffs', project_id=None).get(again.signoff['id'])
+        self.assertEqual(card['preview_json'], repeat_card['preview_json'])
+        change, = card['preview_json']['changes']
+        self.assertEqual(change['resource'], {'resource_type': 'agent_type', 'resource_id': 'new', 'label': 'Agent type'})
+        self.assertTrue(all(field['before'] is None for field in change['fields']))
+        fields = {field['path']: field['after'] for field in change['fields']}
+        self.assertEqual(set(fields), {'id', 'title', 'description', 'toolkits', 'client', 'model', 'instructions'})
+        self.assertEqual(fields['instructions'], long_instructions)
+        self.assertGreater(len(fields['instructions']), 300)
+        self.assertEqual(card['preview_json']['effects'], [
+            'Writes operations/agents/garden-tour-film/type.yaml. Toolkits: video, slides.',
+        ])
+
+        # Save the type on disk, then verify a subsequent sessions_type_save previews the edit diffs.
+        session_types.save(self.runtime.paths, created_args['type'])
+        edited = self.call('sessions_type_save', {'type': {
+            'id': 'garden-tour-film',
+            'title': 'Garden tour film v2',
+            'description': 'Cuts and captions garden visit videos.',
+            'toolkits': ['video'],
+            'model': 'sonnet',
+            'effort': 'high',
+            'workflow': 'flows/tour-cut',
+            'instructions': 'Updated instructions.',
+        }}, ctx=self.manager)
+        self.assertEqual(edited.status, 'signoff_required', edited.error and plain(edited.error))
+        with self.runtime.database.read() as uow:
+            edit_card = uow.repository('signoffs', project_id=None).get(edited.signoff['id'])
+        edit_change, = edit_card['preview_json']['changes']
+        self.assertEqual(edit_change['resource'], {
+            'resource_type': 'agent_type', 'resource_id': 'garden-tour-film', 'label': 'Agent type: garden-tour-film',
+        })
+        diffs = {field['path']: (field['before'], field['after']) for field in edit_change['fields']}
+        self.assertEqual(diffs, {
+            'client': ('claude', None),
+            'description': ('Cuts garden tour videos for spring visitors.', 'Cuts and captions garden visit videos.'),
+            'effort': (None, 'high'),
+            'instructions': (long_instructions, 'Updated instructions.'),
+            'title': ('Garden tour film', 'Garden tour film v2'),
+            'toolkits': (['video', 'slides'], ['video']),
+            'workflow': (None, 'flows/tour-cut'),
+        })
+        self.assertEqual(edit_card['preview_json']['effects'], [
+            'Writes operations/agents/garden-tour-film/type.yaml. Toolkits: video.',
+        ])
+
+    def test_the_owner_listing_has_the_contract_shape_and_order(self):
+        first = self.start(title='First')['id']
+        second = self.start(title='Second')['id']
+        self.tickle()
+        self.ok('sessions_stop', {'session_id': first}, ctx=self.manager)
+        data = sessions_view(self.runtime, 'all')['sessions']
+        self.assertEqual([item['id'] for item in data], [second, first])
+        self.assertEqual(sorted(data[0]), sorted(['id', 'title', 'type', 'state', 'manager_id', 'task_ids', 'client', 'model',
+                                                 'created_at', 'started_at', 'ended_at', 'end_reason', 'last_update']))
+        self.assertEqual([item['id'] for item in sessions_view(self.runtime, 'active')['sessions']], [second])
+        from qorqut.sessions.view import require_not_session
+        with self.assertRaises(DomainError) as caught:
+            require_not_session(self.runtime.database, first)
+        self.assertEqual(caught.exception.code, 'session_read_only')
+        require_not_session(self.runtime.database, self.worker)
+
+    def test_the_session_transcript_folder_is_the_agent_folder_and_the_scanner_skips_the_type_folder(self):
+        view = self.start()
+        paths = self.runtime.paths
+        from qorqut.composition.locations import agent_workspace
+        self.assertEqual(agent_workspace(paths, view['id']), paths.operations / 'agents' / view['id'])
+        self.assertEqual(paths.agent_transcripts(view['id']), paths.operations / 'agents' / view['id'] / 'transcripts')
+
+    def test_the_session_transcript_is_found_by_the_trace_past_the_type_folder_and_link(self):
+        from qorqut.trace.store import archive_folder
+        view = self.start()
+        root = self.runtime.paths.operations.parent
+        archive = self.runtime.paths.operations / 'agents' / view['id'] / 'transcripts' / 'claude' / 'conv1'
+        archive.mkdir(parents=True)
+        (archive / 'payload.raw').write_bytes(b'{}')
+        self.assertEqual(archive_folder(root, 'claude', 'conv1'), archive)
+        self.assertEqual(archive_folder(root, 'claude', 'conv1', agent_id=view['id']), archive)
+        link = self.runtime.paths.operations / self.row(view['id'])['folder']
+        self.assertTrue((link / 'transcripts' / 'claude' / 'conv1' / 'payload.raw').is_file())     # the owner's view reaches it
+
+    def test_session_gets_table_tools_and_clamps_managers_signoff_or_deny(self):
+        from dataclasses import replace
+        import yaml
+        import qorqut_agentic
+        from qorqut_operations.tables import TableOperations
+        from qorqut.agents.models import AgentProfile
+        from qorqut.agents.resolver import effective_tool_policy
+        from qorqut.browser.operations import register_browser_operation
+        from qorqut.catalog.packages import load_package
+
+        defaults = Path(qorqut_agentic.__file__).resolve().parent / 'resources/defaults'
+        registry = self.runtime.application.registry
+        TableOperations(self.runtime.database, self.root, lambda project: self.root, clock=lambda: self.now).register(registry)
+        register_browser_operation(NS(registry=registry))
+        session_role = load_package(defaults, 'roles/imported-roles/native/roles/session/role.yaml', 'role', registry)
+        ordubashy_manifest = yaml.safe_load((defaults / 'roles/imported-roles/native/roles/ordubashy/role.yaml').read_text(encoding='utf-8'))
+        known = {entry.name for entry in registry.entries()}
+        ordubashy_manifest['default_tool_policy'] = {
+            tool: mode for tool, mode in ordubashy_manifest['default_tool_policy'].items() if tool in known
+        }
+        roles = {
+            'session': session_role,
+            'ordubashy': NS(manifest=ordubashy_manifest, ref={'id': 'ordubashy', 'version': ordubashy_manifest['version'], 'digest': 'sha256:' + '0' * 64}),
+        }
+        self.runtime.resolver = NS(
+            registry=registry,
+            catalog=NS(get=lambda kind, ref, connection=None: roles[ref['id'] if isinstance(ref, dict) else ref]),
+        )
+        pin = {'id': 'session', 'version': session_role.version, 'digest': session_role.digest}
+        granted_tools = ('tables_list', 'tables_get', 'tables_rows_list', 'tables_rows_write', 'browser_turn')
+
+        def set_manager_profile(overrides=None):
+            with self.runtime.database.transaction() as uow:
+                row = uow.repository('agent_profiles').get(self.manager.principal_id)
+                revision = row['revision'] + 1
+                uow.repository('agent_profiles').update(
+                    self.manager.principal_id,
+                    {'profile_json': {
+                        'schema_version': 2, 'agent_id': self.manager.principal_id, 'profile_revision': revision,
+                        'name': 'ordubashy', 'display_name': 'Ordubashy', 'status': 'active', 'runtime': 'claude-code',
+                        'role': roles['ordubashy'].ref,
+                        'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']},
+                        'assignment_brief': 'Coordinate work.', 'plugins': [],
+                        'tool_policy': {'overrides': overrides or {}}, 'presentation': {},
+                        'created_at': '2026-11-22T03:00:00Z',
+                    }},
+                    expected_revision=row['revision'],
+                )
+            self.manager = replace(self.manager, profile_revision=revision)
+
+        def tools_for(identity):
+            with self.runtime.database.read() as uow:
+                raw = uow.repository('agent_profiles').get(identity)['profile_json']
+            stored = json.loads(raw) if isinstance(raw, str) else raw
+            profile = AgentProfile.from_dict(stored, registry, stored=True)
+            rows = effective_tool_policy(profile, roles['session'], registry)
+            return stored, {row['canonical_operation']: row for row in rows if row['canonical_operation'] in granted_tools}
+
+        set_manager_profile()
+        with patch('qorqut.sessions.service.published_role_pin', lambda connection, role: dict(pin)):
+            open_session = self.start(title='Table and browser work')['id']
+            open_stored, open_tools = tools_for(open_session)
+            for name in granted_tools:
+                self.assertNotIn(name, open_stored['tool_policy']['overrides'])
+                self.assertEqual((open_tools[name]['effective_mode'], open_tools[name]['available']), ('allow', True), name)
+
+            set_manager_profile({'tables_rows_write': 'signoff', 'tables_get': 'deny', 'browser_turn': 'deny'})
+            clamped_session = self.start(title='Clamped table and browser work')['id']
+            clamped_stored, clamped_tools = tools_for(clamped_session)
+            self.assertEqual(clamped_stored['tool_policy']['overrides'],
+                             {'tables_get': 'deny', 'tables_rows_write': 'signoff', 'browser_turn': 'deny'})
+            for name in ('tables_list', 'tables_rows_list'):
+                self.assertEqual((clamped_tools[name]['effective_mode'], clamped_tools[name]['available']), ('allow', True), name)
+            for name in ('tables_get', 'tables_rows_write', 'browser_turn'):
+                self.assertEqual((clamped_tools[name]['effective_mode'], clamped_tools[name]['available']), ('deny', False), name)
+
+
+class SessionRepairTests(SessionCase):
+    """Further cases: restarts, compare-and-set writes, busy opens, links, the wait."""
+
+    def setUp(self):
+        super().setUp()
+        self.sessions.booted = True
+
+    def updates(self, identity):
+        with self.runtime.database.read() as uow:
+            return session_store.updates_of(uow.connection, identity)
+
+    def test_a_restart_never_crashes_a_running_session(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.chat.hosts.discard(identity)                                    # a restart closes every host on purpose
+        self.chat.views[identity] = {'open': False, 'phase': 'closed'}       # a requested close leaves no closed_reason
+        self.tickle(4)
+        self.assertEqual(self.row(identity)['state'], 'waiting')
+        self.assertNotIn('crashed', [item['kind'] for item in self.updates(identity)])
+
+    def test_the_first_pass_of_a_new_process_resumes_without_telling_anyone(self):
+        running, starting = self.start(title='One')['id'], self.start(title='Two')['id']
+        self.tickle()
+        with self.runtime.database.transaction() as uow:
+            session_store.change(uow.connection, starting, state='starting')
+        for identity in (running, starting):
+            self.chat.hosts.discard(identity)
+            self.chat.views[identity] = {'open': False, 'phase': 'closed', 'closed_reason': 'host_gone'}
+        self.sessions.booted = False
+        self.sessions.paused.clear()
+        self.sessions.step()
+        self.assertEqual((self.row(running)['state'], self.row(starting)['state']), ('waiting', 'queued'))
+        self.assertEqual((self.updates(running), self.updates(starting)), ([], []))
+        self.tickle()
+        self.assertEqual(self.row(starting)['state'], 'running')             # opened again, brief intact
+        self.ok('sessions_send', {'session_id': running, 'text': 'Carry on.'}, ctx=self.manager)
+        self.assertEqual(self.row(running)['state'], 'queued')               # its host is gone: the message reopens it
+        self.tickle()
+        self.assertEqual((self.chat.opened[-1]['new'], 'Carry on.' in self.chat.opened[-1]['text']), (False, True))
+
+    def test_a_starting_row_nobody_opens_is_queued_again_and_does_not_use_the_cap(self):
+        ids = [self.start(title=f'W{number}')['id'] for number in range(2)]
+        with self.runtime.database.transaction() as uow:
+            for identity in ids:
+                session_store.change(uow.connection, identity, state='starting')
+        self.tickle(2)
+        self.assertEqual({self.row(identity)['state'] for identity in ids}, {'running'})
+
+    def test_a_stop_during_the_open_stays_stopped(self):
+        identity = self.start()['id']
+        original = self.chat.open
+
+        def open_then_stop(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.ok('sessions_stop', {'session_id': identity}, ctx=self.manager)
+            return result
+        self.chat.opener.open = open_then_stop
+        self.tickle()
+        self.assertEqual(self.row(identity)['state'], 'ended')
+        self.assertIn(identity, self.chat.closed)
+
+    def test_a_report_during_the_open_is_not_overwritten_and_the_turn_is_not_lost(self):
+        identity = self.start()['id']
+        original = self.chat.open
+
+        def open_then_report(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.ok('session_report', {'kind': 'question', 'text': 'Which tone?'}, ctx=self.ctx_of(identity))
+            return result
+        self.chat.opener.open = open_then_report
+        self.tickle()
+        self.assertEqual(self.row(identity)['state'], 'waiting')
+        self.chat.end_turn(identity)
+        self.tickle(2)
+        self.assertEqual([item['kind'] for item in self.updates(identity)], ['question'])
+
+    def test_a_send_to_an_idle_closed_session_reopens_it_and_it_is_never_crashed(self):
+        identity = self.start()['id']
+        self.tickle()
+        self.chat.end_turn(identity)
+        self.tickle()
+        self.chat.hosts.discard(identity)
+        self.chat.views[identity] = {'open': False, 'phase': 'closed'}
+        self.ok('sessions_send', {'session_id': identity, 'text': 'Again.'}, ctx=self.manager)
+        self.assertEqual(self.row(identity)['state'], 'queued')
+        self.assertEqual(self.chat.sent, [])
+        self.tickle()
+        self.assertEqual(self.row(identity)['state'], 'running')
+        self.assertNotIn('crashed', [item['kind'] for item in self.updates(identity)])
+
+    def test_open_busy_is_retried_and_never_counts_toward_the_crash(self):
+        from qorqut_operations.contracts import DomainError as Refusal
+        identity = self.start()['id']
+        original, calls = self.chat.open, []
+
+        def busy_then_open(*args, **kwargs):
+            calls.append(1)
+            if len(calls) <= 6:
+                raise Refusal('open_busy', 'Several sessions are starting right now', retryable=True)
+            return original(*args, **kwargs)
+        self.chat.opener.open = busy_then_open
+        for _ in range(8):
+            self.sessions.paused.clear()
+            self.tickle()
+        self.assertEqual(self.row(identity)['state'], 'running')
+        self.assertEqual(self.updates(identity), [])
+
+    def test_the_pass_opens_at_most_one_batch_and_writes_nothing_when_nothing_changed(self):
+        ids = [self.start(title=f'B{number}')['id'] for number in range(8)]
+        self.tickle()
+        from qorqut.sessions.service import OPEN_BATCH
+        self.assertEqual([self.row(identity)['state'] for identity in ids].count('running'), OPEN_BATCH)
+        self.tickle()
+        self.assertEqual([self.row(identity)['state'] for identity in ids].count('running'), 8)
+        labels = []
+        original = self.runtime.database.transaction
+
+        def watching(*args, **kwargs):
+            labels.append(kwargs.get('operation'))
+            return original(*args, **kwargs)
+        self.runtime.database.transaction = watching
+        try:
+            self.tickle(2)
+        finally:
+            self.runtime.database.transaction = original
+        self.assertNotIn('sessions.settle', labels)
+
+    def test_a_wait_survives_a_change_of_the_managers_own_row_meanwhile(self):
+        identity = self.start()['id']
+        self.tickle()
+        slept = []
+
+        def sleeping(seconds):
+            slept.append(seconds)
+            with self.runtime.database.transaction() as uow:
+                uow.connection.execute("UPDATE principals SET display_name=display_name||'x', revision=revision+1 WHERE id=?",
+                                       (self.manager.principal_id,))
+            if len(slept) == 2:
+                self.ok('session_report', {'kind': 'question', 'text': 'Late.'}, ctx=self.ctx_of(identity))
+            self.tick += seconds
+        self.sessions.sleep = sleeping
+        waited = self.ok('sessions_wait', {'seconds': 5}, ctx=self.manager)
+        self.assertEqual(waited['update']['text'], 'Late.')
+
+    def test_the_owners_links_are_made_again_after_a_restore(self):
+        identity = self.start()['id']
+        row = self.row(identity)
+        link = self.runtime.paths.operations / row['folder']
+        link.unlink()
+        self.sessions.booted = False
+        self.sessions.step()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), (self.runtime.paths.operations / 'agents' / identity).resolve())
+
+    def test_a_backup_walk_skips_the_session_links_and_still_refuses_other_links(self):
+        from qorqut.storage import recovery
+        identity = self.start()['id']
+        agents = self.runtime.paths.operations / 'agents'
+        found = {path.name for path in recovery._walk(agents)}
+        self.assertIn('BRIEF.md', found)
+        self.assertEqual(sum(1 for path in recovery._walk(agents) if path.name == 'BRIEF.md'), 1)    # the folder, not its link
+        (agents / 'general' / 'sessions' / 'stray').symlink_to(self.root)
+        with self.assertRaises(DomainError):
+            list(recovery._walk(agents))
+
+
+class SessionModelListTests(unittest.TestCase):
+    def test_one_bad_entry_disables_only_that_entry_when_reading(self):
+        from qorqut.managed_runtime import session_models
+        document = {'default': 'sonnet', 'models': [{'name': 'sonnet', 'client': 'claude', 'model': 'claude-sonnet-5-5'},
+                                                    {'name': 'gone', 'client': 'claude', 'command': '/nonexistent/wrapper'}]}
+        with self.assertRaises(DomainError):
+            session_models.validate(document)
+        read = session_models.validate(document, strict=False)
+        self.assertEqual([item['name'] for item in read['models']], ['sonnet'])

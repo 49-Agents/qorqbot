@@ -407,7 +407,6 @@ class AccessTest(Base):
         agent = self.runtime.coordinator
         refusals = (("owner", self.runtime.owner, self.ops), ("other agent", self.runtime.worker, self.ops),
                     ("project scope", replace(agent, project_id="0b9a3c1e-5d2f-4a7b-8c6d-1e2f3a4b5c6d"), self.loose),
-                    ("delegated", replace(agent, delegation_assignment_id=AGENT, delegation_binding_id=AGENT, delegation_generation=1), self.loose),
                     ("a human with the agent's id", InvocationContext(Principal(self.agent, "human"), source="dashboard"), self.loose))
         for label, ctx, ops in refusals:
             with self.subTest(label):
@@ -500,13 +499,13 @@ class RegistrationTest(Base):
         self.assertEqual(set(descriptor.input_schema["required"]), {"chat_id", "message_id"})
         def mode(role, scope="global", overrides=None):
             return resolve_operation_policy(media.OPERATION, {}, overrides or {}, registry, role_id=role, scope=scope).mode
-        for role, expected in (("ordubashy", "allow"), ("global-worker", "deny"), ("learning-applier", "deny")):
+        for role, expected in (("ordubashy", "allow"), ("session", "deny"), ("learning-applier", "deny")):
             self.assertEqual(mode(role), expected, role)
         # Tool discovery evaluates the project rule first: it must allow Ordubashy or the tool is never listed for him.
         self.assertEqual(mode("ordubashy", scope="project"), "allow")
-        self.assertEqual(mode("global-worker", scope="project"), "deny")
+        self.assertEqual(mode("session", scope="project"), "deny")
         self.assertEqual(mode("ordubashy", overrides={media.OPERATION: "deny"}), "deny")
-        self.assertEqual(mode("global-worker", overrides={media.OPERATION: "allow"}), "deny")
+        self.assertEqual(mode("session", overrides={media.OPERATION: "allow"}), "deny")
 
 
 class TextsTest(unittest.TestCase):

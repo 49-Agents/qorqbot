@@ -32,8 +32,6 @@ from qorqut.composition.locations import agent_workspace, project_code, project_
 from qorqut.inbox.defaults import legacy_inbox_skill
 from qorqut.instance_paths import InstancePaths
 
-# Active workers an agent may create without the owner's approval, counted in total.
-FREE_WORKERS = 3
 from . import cleanup_workflow
 from .context import MAX_CONTEXT_CHARACTERS, ContextSource, compose_context
 from .models import AgentProfile, EffectiveAgentConfig
@@ -433,13 +431,6 @@ class AgentConfigResolver:
         profile, _ = self.profile(context.principal, connection=uow.connection)
         role = self.catalog.get("role", plain(profile.data["role"]), connection=uow.connection)
         defaults, overrides = role.manifest["default_tool_policy"], profile.data["tool_policy"]["overrides"]
-        if overrides.get("agents_create", defaults.get("agents_create")) == "allow":
-            # An agent that may create agents does so freely up to FREE_WORKERS active workers in all; past that
-            # each creation is staged for the owner's approval. The count is read in the caller's transaction.
-            from .global_scope import active_role_count
-            from .roles import GLOBAL_WORKER_ROLE
-            if active_role_count(uow.connection, GLOBAL_WORKER_ROLE) >= FREE_WORKERS:
-                overrides = {**overrides, "agents_create": "signoff"}
         return AgentPolicyBasis(defaults=defaults, overrides=overrides,
                                 role=profile.data["role"], revision=profile.revision)
 
@@ -520,8 +511,7 @@ class AgentConfigResolver:
             return ctx
         from qorqut.expert_agents.identity import class_for
         if class_for(self.paths.expert_agents, ctx.principal_id) is not None:
-            if (ctx.source != 'mcp' or ctx.project_id is not None or ctx.review_project_id is not None
-                    or ctx.delegation_assignment_id is not None):
+            if (ctx.source != 'mcp' or ctx.project_id is not None or ctx.review_project_id is not None):
                 raise DomainError('forbidden', 'Expert messages are limited to the global expert session')
             return replace(ctx, allowed_project_ids=frozenset(), global_capabilities=frozenset({'read_global_context'}),
                            profile_revision=1, policy_revision=1, role_artifact_ref=None, enabled_plugin_refs=())
@@ -542,8 +532,7 @@ class AgentConfigResolver:
         return (class_for(self.paths.expert_agents, ctx.principal_id) is not None and ctx.source == 'mcp'
                 and ctx.project_id is None and ctx.review_project_id is None and not ctx.allowed_project_ids
                 and ctx.global_capabilities == frozenset({'read_global_context'}) and ctx.profile_revision == 1
-                and ctx.role_artifact_ref is None and not ctx.enabled_plugin_refs
-                and ctx.delegation_assignment_id is None)
+                and ctx.role_artifact_ref is None and not ctx.enabled_plugin_refs)
 
     def _snapshot(self, principal: Principal, project_id: str | None, *, proposed: tuple[AgentProfile, dict] | None = None,
                   agentic_revision: str | None = None) -> dict:

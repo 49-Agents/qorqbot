@@ -94,8 +94,7 @@ class ServiceBoundary:
         # Exact paths and prefixes the selected extensions may be framed on, each with its one allowed origin.
         self.frame_rules = tuple(frame_rules)
 
-    # The standalone owner viewers the Viewbox shows in a same-origin frame. Owner APIs, downloads and every other path
-    # stay unframeable, and there is no prefix rule for either viewer.
+    # Owner APIs, downloads and other paths stay unframeable, with no viewer prefix rule.
     # The PDF and page routes are framed by the dashboard's own pages so a file shows in place.
     SAME_ORIGIN_FRAMED = frozenset({FILE_VIEWER_PATH, "/tables/view", "/api/root/files/pdf", "/api/root/files/page"})
 
@@ -218,9 +217,6 @@ def create_app(runtime, *, origins, bootstrap_token="", dashboard_root=None,
                authentication=None, compatibility=None, terminals=None, manage_lifecycle=True,
                agent_only=False):
     origins = OriginPolicy(origins)
-    viewbox = getattr(getattr(runtime, "domains", None), "viewbox", None)
-    if viewbox is not None:
-        viewbox.configure_origins(origins.origins)
     authentication = authentication or Authentication(runtime.database, runtime.paths, bootstrap_token=bootstrap_token,
                                                       integration_adapter=runtime.selection.integration_adapter)
     api = HTTPAPI(runtime, authentication, origins, compatibility=compatibility, terminals=terminals)

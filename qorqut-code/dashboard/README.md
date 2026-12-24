@@ -114,20 +114,12 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   or linked `attentionBoard` view opens Focus, and task links open the task record in
   Focus. The server's todo operations are unchanged for agents.
   Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k todo-tab-removed.test.js` and `-k task-focus-routing.test.js`.
-- **Chat focus.** The top strip of the chat input, above a thin line, shows Ordubashy's
-  icon and recorded focus; input and focus are one box. Click the strip to expand or
-  collapse; the button also works with Enter and Space. Expanded, it shows his intent
-  and the names and focus of other active agents with a recorded focus; agents without
-  one are hidden, and a long list scrolls inside a fixed maximum height. Icons, working
-  dots and the arrow centre on the middle of the capitals of their text line (on the
-  line box where the browser cannot trim text). The pane requests only focus
-  projections and does not display Todo lists or workflow steps. A workflow focus is
-  titled by the agent's intent for the run (not repeated below), else by the last part
-  of its reference in plain words ("get-set-up" shows as "Get set up"); a workflow
-  reference is never shown. Other-agent reads
-  stop while collapsed, and all focus reads stop when the chat is hidden.
-  Working dots remain tied to the chat's
-  own session. Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-focus.test.js` (requires Playwright Chromium).
+- **Chat sessions.** The top strip of the chat input shows Ordubashy's sessions.
+  Click the strip or use its button to expand or collapse the list. Running and
+  queued sessions appear before ended and crashed sessions, newest first within each
+  group. A session title opens its conversation in the existing read-only Chat view;
+  Back returns to the main conversation and its draft. Working dots remain tied to
+  the main chat. Check: `python3 qorqut-code/tools/run_tests.py --suite dashboard -k chat-focus.test.js` (requires Playwright Chromium).
 - **No main menu.** The Agents navigation (roster, Walkthrough and Settings below it)
   is the only navigation. A non-Agent top-level page such as Settings offers one
   **Back to agents** action. First visits open Global → Agents with the registered
@@ -151,7 +143,7 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   `POST /api/root/project-restore`). Checks:
   `tests/test_project_archive_browser.js`, `tests/test_project_restore_browser.js`.
 - **Global roster.** Agents lists the active Global agents (Ordubashy, the
-  Learning Applier and any number of `global-worker` agents) from
+  Learning Applier and the Watcher) from
   `/api/root/agents`, then Walkthrough and Settings below a rule. There
   are no lookup or pin controls. A saved or linked agent that is not an active
   Global agent shows "This agent is no longer active. Its history is kept." and
@@ -186,8 +178,8 @@ rollback contract is in the host's [`docs/INSTALLATION.md`](../docs/INSTALLATION
   `tests/test_overview_drawer_browser.js`.
 - **Global Routines and Signoffs** read root-scoped routine and `/api/root/signoffs`
   records, refresh every 12 seconds while open and use the same review cards as
-  project Signoffs. Routines take registered program ids and typed arguments,
-  never shell strings. Check: `node tests/test_global_routines_browser.js`.
+  project Signoffs. Routines (script schedules) are read-only here: they take registered program ids and typed arguments,
+  never shell strings, and are managed through the `schedules_*` tools. Check: `node tests/test_global_routines_browser.js`.
 
 ## Focus, attention and conversations
 
@@ -244,7 +236,7 @@ reads or writes the notes, and agents cannot place anything on Focus. Check:
   unlinks only explicit associations.
   Canonical Action/document/table readers and Project per-family envelopes stay in the
   pane. Reminders open as a safe text/schedule/state reader; automation items are routines
-  whose runs page through the scoped `routines_runs`, with job detail only through
+  whose runs page through the scoped `schedules_history` (`runs: true`), with job detail only through
   `jobs_get`. A typed Project chat reference keeps its chip and adds an Open Project
   action. Checks:
   `tests/test_global_tasks_browser.js`, `tests/test_project_tasks_browser.js`,
@@ -284,15 +276,6 @@ the persistent native Chat (`js/global-chat.js`) over
 Checks: `tests/test_global_chat_browser.js`, `tests/test_chat_view_browser.js`,
 `tests/test_chat_parity_browser.js`, `node tests/test_safe_links.js`.
 
-### Retained components
-
-No normal Broadcast entry point is currently exposed in the
-navigation. Its modules (`js/broadcast.js`, `css/broadcast.css`)
-and draft lifecycle are retained, and they are covered only
-as components mounted directly in a test page, not as reachable features. Checks:
-`tests/test_broadcast_browser.js` and
-`tests/test_broadcast_real_browser.js` (direct `renderBroadcast` mounts).
-
 Shift+Tab cycles agents on Global → Agents; hold Tab and press O to jump to
 Ordubashy on Global → Agents (not while typing or with a dialog open). Check: `tests/test_agent_shortcuts_browser.js`.
 
@@ -304,7 +287,7 @@ presentation actions, and the pane derives its views from the selected agent's r
 Renderers register with `window.registerWorkspaceRenderer(name, {mount, tick?,
 dispose?, leading?, views:{key:{label,icon}}})`; duplicate names and malformed
 definitions throw. Core registers the `focus_board` renderer (Focus, first tab). The
-built-in Focus declaration, which supports the `ordubashy` and `global-worker` roles,
+built-in Focus declaration, which supports the `ordubashy` role,
 is only a fallback for the time before a server declaration is available (the
 best-effort `workspace_types` read is pending, unavailable or malformed). Once the
 server returns a list of types, that declaration replaces the fallback entirely,

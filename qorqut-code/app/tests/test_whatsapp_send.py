@@ -17,9 +17,7 @@ from qorqut_whatsapp.operations import NOT_SET_UP
 
 def other_contexts(env):
     return (("owner", env.owner), ("general worker", env.worker), ("other ordubashy", env.rt.other),
-            ("project scope", replace(env.coordinator, project_id=new_id())),
-            ("delegated", replace(env.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                                  delegation_generation=1)))
+            ("project scope", replace(env.coordinator, project_id=new_id())))
 
 
 class AccessTest(unittest.TestCase):
@@ -113,7 +111,7 @@ class ReadTest(unittest.TestCase):
     def test_the_policy_keeps_the_read_to_ordubashy(self):
         from qorqut_whatsapp.extension import read_policy
         self.assertIsNone(read_policy(READ, {}, {}, None, role_id="ordubashy", scope="global", resolve=None))
-        for role in ("global-worker", "learning-applier"):
+        for role in ("session", "learning-applier"):
             decision = read_policy(READ, {READ: "allow"}, {READ: "allow"}, None, role_id=role, scope="global", resolve=None)
             self.assertEqual(decision.mode, "deny", role)
 

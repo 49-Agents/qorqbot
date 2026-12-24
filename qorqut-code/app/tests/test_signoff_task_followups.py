@@ -234,7 +234,7 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(self.count('task_outcomes'), 1)
 
         # A project worker reads the reference and never the owner's text.
-        worker = replace(self.agent('global-worker'), project_id=self.project, review_project_id=self.project,
+        worker = replace(self.agent('session'), project_id=self.project, review_project_id=self.project,
                          global_capabilities=frozenset())
         read = self.app.invoke(worker, 'tasks_get', {'scope': 'project', 'task_id': 'project-work'})
         seen = str(self.ok(read))
@@ -307,7 +307,7 @@ class FollowupTests(unittest.TestCase):
         self.assertEqual(handled['submission']['processing']['status'], 'handled')
 
     def test_only_ordubashy_answers_through_a_task_in_another_scope(self):
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         signoff = self.ok(self.app.invoke(peer, 'signoffs_input_create', {'scope': 'global', 'request_key': 'peer-ask',
             'form': {'title': 'Ask', 'explanation': 'Anything?', 'kind': 'question', 'selection_mode': 'none',
                      'notes_required': True}}, {'idempotency_key': new_id()}))['signoff']

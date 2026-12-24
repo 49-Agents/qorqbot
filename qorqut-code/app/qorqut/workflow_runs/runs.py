@@ -1,7 +1,11 @@
 """The queue of workflow runs: what makes a run due, what starts it, and what is settled with the engine afterwards.
 
-A workflow run is made by a request (``operations.py``) or by a schedule. Two passes serve the queue, and each does only what
-its place allows:
+A workflow run is a session: ``sessions_start`` with a workflow, or a session schedule, makes the session and its run together
+(``sessions/service.py``), and the session opens once the engine run below exists. Such a run has no queue of its own: it
+belongs to its session, which starts in parallel with the others, needs no free agent and no idle Tasks, and ends when it
+reports done (``workflow_run_finish`` does) or is stopped. What follows about the queue, the current conversation and the
+fresh-conversation driver is the Learning Applier's only, the one agent a run is still requested for (``workflow_run_request``).
+Two passes serve the queue, and each does only what its place allows:
 
 ``WorkflowRuns.due`` runs on the host's inbox reconcile pass, inside its write unit, so it reaches nothing outside the
 database. For each active schedule it takes the latest time at or before now in the schedule's zone: the first time a schedule
@@ -23,29 +27,29 @@ both. A run in the agent's current conversation is never the driver's: it has no
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import logging
 import time
 
-from qorqut_operations.background.schedule import RoutineError, prev_slot
-from qorqut_operations.contracts import DomainError, new_id
+from qorqut_operations.contracts import DomainError
+from qorqut_operations.storage.repositories import decode_row
 
 from qorqut.experience.runs import TAG, zone_name
 from qorqut.managed_runtime.clients import TAKE_UP_WORK
 from qorqut.native_chat.fresh_runs import FreshRuns, RunSource, stamp
 from qorqut.native_chat.nudges import isolated
+from qorqut.schedules.schema import SCHEDULES
 from qorqut_operations.storage.database import labelled
 
 from . import access, inbox
 from .engine import Engine, needs
-from .schema import RUNS, SCHEDULES
+from .schema import RUNS
 from .steps import HOST
 
 LOG = logging.getLogger(__name__)
 
-DUE_SECONDS = 60.0                        # how often the reconcile pass looks at the schedules and the waiting current runs
+DUE_SECONDS = 60.0                        # how often the reconcile pass looks at the waiting current runs
 STEP_SECONDS = 20.0                       # how often the outside pass looks at the engine runs
-FIRST_SLOT_GRACE = timedelta(hours=1)     # a schedule looked at for the first time runs only a time this recent
 ENGINE_BATCH = 5                          # engine runs one pass starts or settles
 REQUESTED_BY = {'owner': 'the owner', 'coordinator': 'Ordubashy', 'schedule': 'a schedule'}
 STARTED_BEFORE = 'This run was started before and its conversation was lost; continue from the step workflow_run_get shows.'
@@ -64,13 +68,6 @@ def kickoff(run: dict, add: str | None = None) -> str:
     if run['attempts'] > 1:
         lines.append(STARTED_BEFORE)
     return f'<{TAG}>\n' + '\n'.join(lines) + f'\n</{TAG}>'
-
-
-def task_in_progress(conn, agent_id) -> bool:
-    """Whether a Task with status ``working`` names the agent among its recorded workers: nothing
-    open means no Task in progress. The Learning Applier holds no Tasks, so it never has one."""
-    return conn.execute("SELECT 1 FROM tasks WHERE status='working' AND EXISTS "
-                        "(SELECT 1 FROM json_each(tasks.worker_ids_json) WHERE value=?) LIMIT 1", (agent_id,)).fetchone() is not None
 
 
 def running_run(conn, agent_id) -> dict | None:
@@ -114,72 +111,31 @@ class WorkflowRuns:
     # ----- the reconcile pass: database work only ---------------------------------------------------------------------
 
     def due(self, uow, *, force: bool = False) -> list[str]:
-        """Queue the runs that schedules make due and give waiting current runs to their agents. The caller owns the write
-        transaction, and nothing here reaches outside the database. Returns the ids of the runs it queued or started. Paced
-        like the experience runs: the time is kept once the look has finished or failed."""
+        """Give waiting current-session workflow runs to their agents. The caller owns the write transaction, and nothing
+        here reaches outside the database. Returns the ids of the runs it started. Paced like the experience runs: the time
+        is kept once the look has finished or failed."""
         tick = self._monotonic()
         if not force and tick - self._due_at < DUE_SECONDS:
             return []
         try:
-            changed = self._due(uow)
+            changed = []
+            isolated(uow, 'Workflow runs given', lambda: changed.extend(self._promote(uow, self._clock())),
+                     savepoint='workflow_promote')
         except Exception:
             self._due_at = tick
             raise
         self._due_at = tick
         return changed
 
-    def _due(self, uow) -> list[str]:
-        now, changed = self._clock(), []
-        for row in uow.connection.execute(f"SELECT id FROM {SCHEDULES} WHERE status='active' ORDER BY created_at, id").fetchall():
-            # One schedule that cannot be looked at must not stop the others, nor the runs waiting to be given.
-            isolated(uow, 'Workflow schedule', lambda identity=row['id']: changed.extend(self._schedule(uow, identity, now)),
-                     savepoint='workflow_schedule')
-        isolated(uow, 'Workflow runs given', lambda: changed.extend(self._promote(uow, now)), savepoint='workflow_promote')
-        return changed
-
-    def _schedule(self, uow, identity, now) -> list[str]:
-        schedules = uow.repository(SCHEDULES)
-        schedule = schedules.get(identity)
-        refused = access.refusal(uow.connection, schedule['agent_id'])
-        if refused:
-            self.pause(uow, schedule, refused)
-            return []
-        try:
-            slot = prev_slot(schedule['cron'], now, schedule['timezone'] or self.zone)
-        except RoutineError as error:
-            self.pause(uow, schedule, f'Its time cannot be read: {error}')
-            return []
-        text, last = stamp(slot), schedule['last_slot']
-        if last is not None and text <= last:
-            return []
-        # The first time a schedule is looked at, only a time that has just passed runs; later, the latest missed time does.
-        # A run of the schedule that is still queued or running holds the next one back.
-        made = []
-        if (last is not None or now - slot <= FIRST_SLOT_GRACE) and not uow.connection.execute(
-                f"SELECT 1 FROM {RUNS} WHERE schedule_id=? AND state IN ('queued','running') LIMIT 1", (identity,)).fetchone():
-            made.append(self._queue(uow, schedule, now))
-        schedules.update(identity, {'last_slot': text})
-        return made
-
-    def _queue(self, uow, schedule, now) -> str:
-        """A queued run for the schedule, with no engine run yet: starting it is the outside pass's (``step``). Its session is
-        the workflow's own, which only the engine run says."""
-        identity = new_id()
-        uow.repository(RUNS).insert({
-            'id': identity, 'workflow_ref': schedule['workflow_ref'], 'description': '', 'agent_id': schedule['agent_id'],
-            'session': None, 'state': 'queued', 'requested_by': None, 'requested_kind': 'schedule', 'schedule_id': schedule['id'],
-            'arguments_json': schedule['arguments_json'], 'engine_run_id': None, 'engine_settled_at': None,
-            'conversation_id': None, 'attempts': 0, 'queued_at': stamp(now), 'started_at': None, 'seen_at': None,
-            'finished_at': None, 'closed_at': None, 'result_json': None})
-        return identity
-
     def pause(self, uow, schedule, reason: str) -> bool:
         """Pause an active schedule with the reason, and tell the coordinator once. False when it was paused already."""
         if schedule['status'] != 'active':
             return False
-        uow.repository(SCHEDULES).update(schedule['id'], {'status': 'paused', 'paused_reason': reason, 'updated_at': self.now()})
+        uow.repository(SCHEDULES, project_id=schedule['project_id']).update(
+            schedule['id'], {'status': 'paused', 'paused_reason': reason, 'paused_by': None, 'next_at': None},
+            expected_revision=schedule['revision'])
         inbox.tell_coordinator(uow, inbox.SCHEDULE_PAUSED, schedule['id'],
-                               f'The schedule {schedule["id"]} of {schedule["workflow_ref"]} was paused: {reason}')
+                               f'The schedule {schedule["id"]} ({schedule["name"]}) was paused: {reason}')
         return True
 
     def _promote(self, uow, now) -> list[str]:
@@ -188,7 +144,7 @@ class WorkflowRuns:
         started, runs = [], uow.repository(RUNS)
         agents = [row[0] for row in uow.connection.execute(
             f"SELECT DISTINCT agent_id FROM {RUNS} WHERE state='queued' AND session='current' AND engine_run_id IS NOT NULL "
-            'ORDER BY agent_id')]
+            'AND agent_id NOT IN (SELECT id FROM sessions) ORDER BY agent_id')]
         for agent_id in agents:
             if running_run(uow.connection, agent_id) is not None or access.refusal(uow.connection, agent_id):
                 continue
@@ -273,9 +229,12 @@ class WorkflowRuns:
             now = self.now()
             uow.repository(RUNS).update(run['id'], {'state': 'abandoned', 'finished_at': now, 'engine_settled_at': now,
                                                     'result_json': {'reason': reason, 'code': error.code}})
-            schedule = uow.repository(SCHEDULES).get(run['schedule_id']) if run['schedule_id'] else None
+            schedule = (decode_row(uow.connection.execute(f'SELECT * FROM {SCHEDULES} WHERE id=?', (run['schedule_id'],)).fetchone())
+                        if run['schedule_id'] else None)
             if schedule is not None:
                 self.pause(uow, schedule, reason)
+            if getattr(self.runtime, 'sessions', None) is not None:
+                self.runtime.sessions.refuse_in_uow(uow, run['agent_id'], reason)       # a session's run: the session never opens
         LOG.warning('Workflow run %s was abandoned: %s', run['id'], reason)
 
     def _settle_engine_runs(self) -> None:
@@ -304,8 +263,8 @@ class WorkflowSource(RunSource):
     the agent's current conversation is not shown to it: it has no conversation of its own to start or to watch.
 
     A run is shown only once it has an engine run. A waiting run may start when the agent has no running workflow run of
-    either session and no Task in progress. A finished run's conversation is replaced by a fresh one with the fixed line the
-    managed runtime starts agents with, unless the agent has a Task in progress."""
+    either session. A finished run's conversation is replaced by a fresh one with the fixed line the managed runtime starts
+    agents with. The runs of sessions are not shown: a session is its own conversation, which ends with it."""
 
     name = 'workflow'
     label = 'Workflow run'
@@ -322,7 +281,7 @@ class WorkflowSource(RunSource):
         return [row[0] for row in conn.execute(
             f"SELECT DISTINCT agent_id FROM {RUNS} WHERE session='fresh' AND ((state IN ('queued','running') "
             "AND engine_run_id IS NOT NULL) OR (state IN ('done','cancelled','abandoned') AND conversation_id IS NOT NULL "
-            'AND closed_at IS NULL)) ORDER BY agent_id')]
+            'AND closed_at IS NULL)) AND agent_id NOT IN (SELECT id FROM sessions) ORDER BY agent_id')]
 
     def running(self, conn, agent_id):
         return self._row(conn.execute(f"SELECT * FROM {RUNS} WHERE state='running' AND session='fresh' AND agent_id=? "
@@ -333,7 +292,7 @@ class WorkflowSource(RunSource):
                                       'AND agent_id=? ORDER BY queued_at, rowid LIMIT 1', (agent_id,)).fetchone())
 
     def may_start(self, conn, run, agent_id):
-        return running_run(conn, agent_id) is None and not task_in_progress(conn, agent_id)
+        return running_run(conn, agent_id) is None
 
     def mark_running(self, uow, run, agent_id, now):
         current = uow.repository(RUNS).get(run['id'])
@@ -369,8 +328,6 @@ class WorkflowSource(RunSource):
         return f'workflow:{run["id"]}:{run["attempts"]}'
 
     def after_finish(self, conn, agent_id):
-        if task_in_progress(conn, agent_id):
-            return None                               # the agent holds work: its conversation is left alone
         found = conn.execute(
             f"SELECT * FROM {RUNS} WHERE agent_id=? AND session='fresh' AND state IN ('done','cancelled','abandoned') "
             'AND conversation_id IS NOT NULL AND closed_at IS NULL ORDER BY finished_at, id LIMIT 1', (agent_id,)).fetchone()
@@ -395,4 +352,4 @@ class WorkflowSource(RunSource):
         return True
 
 
-__all__ = ['WorkflowRuns', 'WorkflowSource', 'kickoff', 'running_run', 'task_in_progress']
+__all__ = ['WorkflowRuns', 'WorkflowSource', 'kickoff', 'running_run']

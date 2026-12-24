@@ -112,9 +112,7 @@ class ChatCodexCommandTest(unittest.TestCase):
         self.runtime = SimpleNamespace(database=self.db, paths=None, application=SimpleNamespace(ensure_writes_open=lambda uow: None))
         self.probe, self.registry, self.adapter = Probe(), Registry(), Adapter()
         self.arbiter = InputArbiter(self.runtime, self.probe, self.registry, self.adapter)
-        self.forwarded = mock.Mock()
         for patcher in (mock.patch.object(InputArbiter, "_profile", lambda arbiter, agent_id: PROFILE),
-                        mock.patch.object(arbiter_module, "forward_owner_message", self.forwarded),
                         mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                         mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                         mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER)):
@@ -131,7 +129,6 @@ class ChatCodexCommandTest(unittest.TestCase):
                 result = self.arbiter.submit(request(text, key=f"key-{index:04d}"))
                 self.assertEqual((result.state, result.reason, result.input_id), (RESULT_REJECTED, MANAGED_COMMAND, None))
         self.assertEqual((self.db.count("native_inputs"), self.adapter.typed), (0, []))
-        self.forwarded.assert_not_called()
 
     def test_the_model_command_and_ordinary_text_are_admitted_and_delivered(self):
         texts = ["/model gpt-x high", "/tmp/foo", "/compact:more", "/unknown", "//compact", "hello /compact", "/exit"]

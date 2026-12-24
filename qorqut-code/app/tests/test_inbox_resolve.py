@@ -257,7 +257,7 @@ class InboxResolveTests(unittest.TestCase):
         for version in (None, self.version + 1):
             error = self.refused(self.call(items, expected_version=version), 'stale_version')
             self.assertEqual((error['details']['current_version'], error['details']['cause']), (self.version, 'revision_conflict'))
-        self.refused(self.call(items, ctx=self.agent('global-worker')), 'not_found')
+        self.refused(self.call(items, ctx=self.agent('session')), 'not_found')
         self.refused(self.call([{'kind': 'information'}]), 'validation_error')
         self.refused(self.call([{'kind': 'information', 'text': 'A fact', 'blocker': 'No'}]), 'validation_error')
         self.refused(self.call(items, source={'kind': 'owner_chat', 'id': 'chat:x'}), 'validation_error')
@@ -268,7 +268,7 @@ class InboxResolveTests(unittest.TestCase):
     # ----- another agent -------------------------------------------------------------------------------------------
 
     def test_a_worker_answers_its_own_signoff_and_is_refused_a_track(self):
-        peer = self.agent('global-worker')
+        peer = self.agent('session')
         signoff = self.posted(peer, form={'kind': 'question', 'title': 'Which copy?', 'explanation': 'Choose one.'})
         self.ok(self.submit(signoff, notes='The signed one. Is it scanned?'))
         row = next(row for row in self.ok(self.app.invoke(peer, 'inbox_list', {'scope': 'global'}))['items']

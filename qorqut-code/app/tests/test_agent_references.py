@@ -52,18 +52,6 @@ class AgentReferenceTests(Fixture):
 
     # -- the Todo board -------------------------------------------------------------------------------------------
 
-    def test_a_task_without_a_project_is_added_with_the_project_that_holds_it(self):
-        for identity in (self.in_alpha, self.in_global):
-            self.ok(self.put({'type': 'task', 'id': identity}))
-        self.assertEqual(sorted(self.memberships()), sorted([(self.in_alpha, self.alpha), (self.in_global, None)]))
-
-    def test_the_stored_membership_is_the_same_as_when_the_project_is_stated(self):
-        first = self.ok(self.put({'type': 'task', 'id': self.in_alpha}))
-        again = self.ok(self.put({'type': 'task', 'id': self.in_alpha, 'project_id': self.alpha}))
-        self.assertEqual(again, first)
-        self.assertEqual(first['task'], {'type': 'task', 'id': self.in_alpha, 'project_id': self.alpha})
-        self.assertEqual(self.memberships(), [(self.in_alpha, self.alpha)])
-
     def test_a_task_outside_the_reach_is_answered_like_an_unknown_id(self):
         unknown = self.put({'type': 'task', 'id': str(uuid4())})
         self.assertEqual(unknown.status, 'error')

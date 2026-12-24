@@ -1,4 +1,4 @@
-"""Registered browser access: the agents' configured browser, Ordubashy's managed Global desktops and assignment turns.
+"""Registered browser access: the agents' configured browser, and Ordubashy's managed Global desktops.
 
 Projects have no browsers. Every target is an agent's configured browser (``configured:<agent>``: the agent's tabs in the
 Shared browser) or a managed Global desktop (``desktop:<surface>``). The configured Ordubashy may also select a permanent
@@ -6,11 +6,13 @@ worker's tabs by the worker's agent ID, for example to see the page that worker 
 
 from contextlib import contextmanager
 import hashlib
+import logging
 import mimetypes
 import re
-import secrets
 import base64
+import threading
 import time
+import uuid
 from pathlib import Path
 
 from qorqut_operations.contracts import DomainError
@@ -39,6 +41,8 @@ _STDOUT_PER_BATCH = 65_536
 _STDERR_PER_COMMAND = 16_384
 _TIMEOUT_MESSAGE = ("Browser command timed out; inspect the page before repeating a state-changing action. "
                     "Nothing is locked.")
+_SESSION_ENSURE_BACKOFF = 30.0
+logger = logging.getLogger(__name__)
 
 
 class BrowserAccess:
@@ -50,6 +54,9 @@ class BrowserAccess:
         self.turns = getattr(runtime, "browser_turns", None) or BrowserTurnQueue()
         self.targets = BrowserTargets(runtime)
         self.clock = time.monotonic
+        self._session_ensure_lock = threading.Lock()
+        self._session_ensure_epoch = 0
+        self._session_ensure_until = 0.0
 
     def runtime_directory(self):
         from qorqut.installation import installation_config, component, app_manifest
@@ -104,13 +111,13 @@ class BrowserAccess:
                 or next((agent for agent in self.worker_browsers(principal_id) if names(agent)), None))
 
     def worker_browsers(self, principal_id):
-        """The active permanent workers whose tabs the configured Ordubashy may select, as ``{agent ID: name}``.
-        Read afresh on every call, so a worker who left is no longer selectable and an issued handle stops resolving."""
+        """The active sessions whose tabs the configured Ordubashy may select, as ``{agent ID: name}``.
+        Read afresh on every call, so a session that ended is no longer selectable and an issued handle stops resolving."""
         from . import setup
-        from qorqut.agents.roles import GLOBAL_WORKER_ROLE
+        from qorqut.agents.roles import SESSION_ROLE
         _owner, agents = setup.targets(self.runtime)
         return {agent["agent_id"]: agent["name"] for agent in agents
-                if agent["role"] == GLOBAL_WORKER_ROLE and agent["agent_id"] != principal_id}
+                if agent["role"] == SESSION_ROLE and agent["agent_id"] != principal_id}
 
     @staticmethod
     def _browser_owner(actor, browser_key):
@@ -141,9 +148,94 @@ class BrowserAccess:
         if action == "acquire":
             owner = self._browser_owner(actor, browser_key)
             with self._selected_worker(actor, owner):
-                self._worker_target(browser_key, owner)
+                self._acquire_target(actor, browser_key, owner)
             return {"status": "owning", "handle": handle}
         return {"status": "released" if action == "release" else "owning"}
+
+    def _acquire_target(self, actor, browser_key, owner):
+        """Resolve the target on acquire; for an unconnected session agent, run owner-side ensure once and retry once."""
+        try:
+            return self._worker_target(browser_key, owner)
+        except DomainError as error:
+            if (error.code != "browser_not_configured" or owner != actor.principal.id
+                    or getattr(self.runtime, "browser_manager", None) is None
+                    or not self._is_session_agent(actor.principal.id)):
+                raise
+            if not self._ensure_session_browser():
+                raise
+            try:
+                target = self._worker_target(browser_key, owner)
+            except DomainError:
+                self._set_session_ensure_backoff(failed=True)
+                raise error from None
+            self._set_session_ensure_backoff(failed=False)
+            return target
+
+    def _is_session_agent(self, principal_id):
+        from qorqut.agents.global_scope import active_global
+        from qorqut.agents.roles import SESSION_ROLE
+        with self.runtime.database.read() as uow:
+            data = active_global(uow.connection, principal_id)
+        return data is not None and data["role"]["id"] == SESSION_ROLE
+
+    def _ensure_lock(self):
+        lock = getattr(self, "_session_ensure_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._session_ensure_lock = lock
+        return lock
+
+    def _set_session_ensure_backoff(self, *, failed):
+        clock = getattr(self, "clock", time.monotonic)
+        with self._ensure_lock():
+            self._session_ensure_until = clock() + _SESSION_ENSURE_BACKOFF if failed else 0.0
+
+    def _ensure_session_browser(self):
+        """Run owner-side browser ensure once at a time with short failure backoff; returns True when acquire should retry."""
+        manager = getattr(self.runtime, "browser_manager", None)
+        if manager is None:
+            return False
+        clock = getattr(self, "clock", time.monotonic)
+        seen_epoch = getattr(self, "_session_ensure_epoch", 0)
+        with self._ensure_lock():
+            epoch = getattr(self, "_session_ensure_epoch", 0)
+            if seen_epoch != epoch:
+                return True
+            if clock() < getattr(self, "_session_ensure_until", 0.0):
+                return False
+            try:
+                ran = self._run_owner_ensure(manager)
+            except Exception as exc:
+                if isinstance(exc, DomainError):
+                    logger.debug("Automatic session browser ensure failed (%s)", exc.code)
+                else:
+                    logger.warning("Automatic session browser ensure failed", exc_info=True)
+                self._session_ensure_until = clock() + _SESSION_ENSURE_BACKOFF
+                return False
+            if not ran:
+                self._session_ensure_until = clock() + _SESSION_ENSURE_BACKOFF
+                return False
+            self._session_ensure_epoch = epoch + 1
+            self._session_ensure_until = 0.0
+            return True
+
+    def _run_owner_ensure(self, manager):
+        from qorqut.management.identity import installation_owner
+        from . import setup
+        with self.runtime.database.read() as uow:
+            owner = installation_owner(uow)
+        if not owner:
+            return False
+        status = manager.manage(owner, {"action": "status"}, owner_control=True)
+        if status.get("state") not in setup.SETUP_STATES or status.get("stop_requested"):
+            return False
+        manager.manage(
+            owner,
+            {"action": "ensure"},
+            owner_control=True,
+            idempotency_key="session-browser-" + str(uuid.uuid4()),
+        )
+        return True
 
     def _native_command(self, actor, body, browser_key, handle):
         from qorqut.bootstrap import browser
@@ -315,7 +407,7 @@ class BrowserAccess:
     def authorize_ordubashy(self, actor):
         """Fresh proof that this call is the configured Ordubashy's current registered session, whose role selects browser
         control and may use ``browser_turn``. Selecting a browser other than one's own is his alone."""
-        if not actor.registration_id or not actor.credential_id or actor.delegation_assignment_id is not None:
+        if not actor.registration_id or not actor.credential_id:
             raise DomainError("forbidden", "Browser selection requires a registered agent session")
         from qorqut.bootstrap.browser import SKILL_NAME
         from qorqut.management.identity import configured_ordubashy
@@ -347,7 +439,7 @@ class BrowserAccess:
 
     def catalog(self, actor):
         """The browsers the configured Ordubashy can select by id, as ``{id, label}``: the managed Global desktops, then each
-        permanent worker's tabs in the Shared browser under the worker's agent ID. Read only: it takes no turn, lease or handle and returns no URL or endpoint."""
+        session's tabs in the Shared browser under the session's agent ID. Read only: it takes no turn, lease or handle and returns no URL or endpoint."""
         self.authorize_ordubashy(actor)
         with self.runtime.database.read() as uow:
             browsers = self.targets.catalog(uow, actor.principal.id)
@@ -405,116 +497,28 @@ class BrowserAccess:
         return target is not None and browser_id == target
 
     def worker(self, actor, action, body, *, handle=None):
-        """Assignment-bound browser operations over the authenticated MCP connection."""
-        assignment_id = actor.delegation_assignment_id
-        generation = actor.delegation_generation
-        native = assignment_id is None
-        if not native and type(generation) is not int:
-            raise DomainError("forbidden", "Browser access requires a current worker generation")
+        """Browser operations over the authenticated MCP connection: the caller's configured browser or a managed desktop."""
         if action not in {"acquire", "status", "command", "checkpoint", "renew", "release", "artifact", "reconcile"}:
             raise DomainError("validation_error", "Unsupported browser action")
         if body.get("project_id") is not None:
             raise DomainError("validation_error", "browser_turn takes no project_id; projects have no browsers")
-        turn_id = body.get("turn_id")
-        lease_id = body.get("lease_id")
-        requester = assignment_id
-        if not native and body.get("browser_id") is not None:
-            raise DomainError("forbidden", "Assignments use their approved browser scope; browser_id is not accepted")
-        if native:
-            import uuid
-            if not actor.registration_id or not actor.credential_id:
-                raise DomainError("forbidden", "Native MCP browser access requires a registered agent's configured browser")
-            browser_id = body.get("browser_id")
-            selected = self._selected(actor, action, handle, body)
-            browser_key = ("configured:" + actor.principal.id if selected is None
-                           else DESKTOP_KEY + selected if selected in DESKTOP_TARGETS else "configured:" + selected)
-            if body.get("browser_key") not in {None, browser_key}:
-                raise DomainError("forbidden", "Native browser access is limited to this agent's configured target")
-            if handle is None:
-                try:
-                    consumer = "default" if body.get("consumer_id") is None else str(uuid.UUID(body["consumer_id"]))
-                except (ValueError, TypeError, AttributeError):
-                    raise DomainError("validation_error", "consumer_id must be a UUID") from None
-                handle = self.native_handle(actor.principal.id, consumer, selected)
-            receipt = self._native(actor, action, body, browser_key, handle)
-            return receipt if browser_id is None or action != "acquire" else {**receipt, "browser_id": browser_id}
-        else:
-            with self.runtime.database.read() as uow:
-                assignment = uow.repository("operational_assignments").get(assignment_id, required=True)
-                if (assignment["parent_principal_id"] != actor.principal.id
-                        or assignment["state"] != "running" or assignment["execution_generation"] != generation):
-                    raise DomainError("stale_worker", "Assignment generation is no longer current")
-                if not {"browser_use", "browser_control"}.intersection(assignment["allowed_operations_json"]):
-                    raise DomainError("forbidden", "Browser access is outside the approved assignment operations")
-                scope = assignment["scope_json"]
-                browser_key = body.get("browser_key") or scope.get("browser_key")
-                if not isinstance(browser_key, str) or browser_key != scope.get("browser_key"):
-                    raise DomainError("forbidden", "Browser access requires the assignment's exact configured browser scope")
-                if not browser_key.startswith("configured:"):
-                    raise DomainError("forbidden", "Browser target is not an approved configured target")
-        if action == "acquire":
-            with self.runtime.database.transaction(operation="browser.turn.acquire") as uow:
-                assignment = uow.repository("operational_assignments").get(assignment_id, required=True)
-                result = self.turns.acquire(uow, browser_key=browser_key, project_id=None,
-                    parent_principal_id=actor.principal.id, requester_kind="assignment", requester_id=requester,
-                    assignment_id=assignment_id, generation=generation)
-                if result["state"] != "owning":
-                    waited, _assignment = self.turns.wait(uow, result["id"],
-                        parent_principal_id=actor.principal.id, requester_id=requester, generation=generation,
-                        lease_id=None, checkpoint=assignment["checkpoint_json"],
-                        next_action="Waiting for the exclusive browser turn; dispatcher will resume automatically")
-                    return {"turn": waited, "status": "waiting"}
-                token = secrets.token_hex(32)
+        import uuid
+        if not actor.registration_id or not actor.credential_id:
+            raise DomainError("forbidden", "Native MCP browser access requires a registered agent's configured browser")
+        browser_id = body.get("browser_id")
+        selected = self._selected(actor, action, handle, body)
+        browser_key = ("configured:" + actor.principal.id if selected is None
+                       else DESKTOP_KEY + selected if selected in DESKTOP_TARGETS else "configured:" + selected)
+        if body.get("browser_key") not in {None, browser_key}:
+            raise DomainError("forbidden", "Native browser access is limited to this agent's configured target")
+        if handle is None:
             try:
-                target = self._worker_target(browser_key, actor.principal.id)
-            except Exception:
-                with self.runtime.database.transaction(operation="browser.turn.acquire.recover") as uow:
-                    self.turns.release(uow, result["id"], parent_principal_id=actor.principal.id,
-                        requester_id=requester, generation=generation, lease_id=result["lease_id"],
-                        reason="browser target resolution failed")
-                raise
-            return {"turn": result, "status": "owning", "target": target, "turn_token": token}
-        if not isinstance(turn_id, str):
-            raise DomainError("validation_error", "turn_id is required")
-        if action == "status":
-            with self.runtime.database.transaction(operation="browser.turn.status") as uow:
-                return {"turn": self.turns.status(uow, turn_id, parent_principal_id=actor.principal.id,
-                    requester_id=requester)}
-        if action == "renew":
-            with self.runtime.database.transaction(operation="browser.turn.renew") as uow:
-                result = self.turns.renew(uow, turn_id, parent_principal_id=actor.principal.id,
-                    requester_id=requester, lease_id=lease_id, generation=generation,
-                    lease_seconds=body.get("lease_seconds"))
-                return {"turn": result}
-        if action == "checkpoint":
-            with self.runtime.database.transaction(operation="browser.turn.checkpoint") as uow:
-                result = self.turns.checkpoint(uow, turn_id, parent_principal_id=actor.principal.id,
-                    requester_id=requester, lease_id=lease_id, generation=generation,
-                    checkpoint=body.get("checkpoint", {}), last_action=body.get("last_action"),
-                    pending_outcome=body.get("pending_outcome"), next_action=body.get("next_action"))
-                return {"turn": result}
-        if action == "release":
-            with self.runtime.database.transaction(operation="browser.turn.release") as uow:
-                result = self.turns.release(uow, turn_id, parent_principal_id=actor.principal.id,
-                    requester_id=requester, generation=generation, lease_id=lease_id,
-                    reason=body.get("reason", "worker released browser"))
-                return {"turn": result}
-        if action in {"artifact", "reconcile"}:
-            with self.runtime.database.transaction(operation="browser.turn." + action) as uow:
-                if action == "reconcile":
-                    outcome = body.get("pending_outcome") or {"status": "reconciled"}
-                    return {"action": self.turns.reconcile_action(uow, turn_id,
-                        parent_principal_id=actor.principal.id, requester_id=requester, generation=generation,
-                        lease_id=lease_id, action_id=body.get("action_id"), outcome=outcome)}
-                self.turns._owned(uow, turn_id, parent_principal_id=actor.principal.id,
-                    requester_id=requester, generation=generation, lease_id=lease_id)
-                return self._read_artifact(assignment_id, turn_id, body)
-        if action == "command":
-            token = body.get("turn_token")
-            if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{64}", token):
-                raise DomainError("forbidden", "Browser turn token is invalid")
-            return self._turn_command(actor, body, turn_id=turn_id, lease_id=lease_id, requester=requester,
-                generation=generation, browser_key=browser_key, owner_id=assignment_id)
+                consumer = "default" if body.get("consumer_id") is None else str(uuid.UUID(body["consumer_id"]))
+            except (ValueError, TypeError, AttributeError):
+                raise DomainError("validation_error", "consumer_id must be a UUID") from None
+            handle = self.native_handle(actor.principal.id, consumer, selected)
+        receipt = self._native(actor, action, body, browser_key, handle)
+        return receipt if browser_id is None or action != "acquire" else {**receipt, "browser_id": browser_id}
 
     @contextmanager
     def _managed_use(self, browser_key):
@@ -526,64 +530,6 @@ class BrowserAccess:
         from .agent_browsers import command_use
         with command_use(self.runtime.paths, browser_key.split(":", 1)[1]):
             yield
-
-    def _turn_command(self, actor, body, *, browser_key, **kwargs):
-        # Refused before any durable intent exists when the browser is being restarted, so nothing is left uncertain.
-        with self._managed_use(browser_key):
-            return self._leased_command(actor, body, browser_key=browser_key, **kwargs)
-
-    def _leased_command(self, actor, body, *, turn_id, lease_id, requester, generation, browser_key, owner_id):
-        """One leased command with a durable intent; never retried after an uncertain outcome."""
-        command = body.get("command")
-        action_id = body.get("action_id") or body.get("idempotency_key")
-        from qorqut.bootstrap import browser
-        if body.get("commands") is not None:
-            raise DomainError("validation_error", "A delegated assignment runs one command per call, because each browser "
-                              "action there has its own durable record that can be reconciled. Send command, not commands.")
-        if not isinstance(command, list) or not command or any(not isinstance(item, str) for item in command):
-            raise DomainError("validation_error", "command must be a non-empty list of strings")
-        run = self._runner(actor, command)
-        with self.runtime.database.transaction(operation="browser.turn.intent") as uow:
-            intent, fresh = self.turns.begin_action(uow, turn_id, parent_principal_id=actor.principal.id,
-                requester_id=requester, generation=generation, lease_id=lease_id,
-                action_id=action_id, command=command)
-        if not fresh:
-            if intent["state"] in {"pending", "running", "uncertain"}:
-                raise DomainError("browser_reconcile", "This browser action has an unsettled durable intent; reconcile it before retrying", retryable=True)
-            return {"action": intent, "replayed": True}
-        workspace = self._artifact_root(owner_id, turn_id)
-        before = self._artifact_state(workspace)
-        try:
-            target = self._worker_target(browser_key, actor.principal.id)
-            code, stdout, errors = run(workspace, command, target=(target["cdp_endpoint"],
-                browser.runtime_executable(target["runtime_dir"])), instance=target["instance"], capture=True,
-                        pinned=bool(target.get("shared")))
-            outcome_state = "succeeded" if code == 0 else "failed"
-            outcome = {"exit_code": code, "stdout": stdout[-65_536:], "stderr": errors[-16_384:]}
-            with self.runtime.database.transaction(operation="browser.turn.settle") as uow:
-                settled = self.turns.settle_action(uow, turn_id, parent_principal_id=actor.principal.id,
-                    requester_id=requester, generation=generation, lease_id=lease_id, action_id=action_id,
-                    state=outcome_state, outcome=outcome, error=None if code == 0 else "browser command failed")
-                current = uow.connection.execute("SELECT * FROM browser_turns WHERE id=?", (turn_id,)).fetchone()
-                if current["state"] == "owning" and current["lease_until"] and \
-                        self.turns._timestamp(current["lease_until"]) > self.turns._timestamp(self.turns.clock()):
-                    checkpoint = body.get("checkpoint") or ({"completed": [command[0]]} if code == 0 else {})
-                    result = self.turns.checkpoint(uow, turn_id, parent_principal_id=actor.principal.id,
-                        requester_id=requester, lease_id=lease_id, generation=generation, checkpoint=checkpoint,
-                        last_action=command[0], pending_outcome=None if code == 0 else outcome,
-                        next_action=body.get("next_action"))
-                else:
-                    result = self.turns._compact(uow, current)
-            return {"action": settled, "turn": result, "artifacts": self._artifact_handles(workspace, owner_id, turn_id, before), **outcome}
-        except Exception as exc:
-            with self.runtime.database.transaction(operation="browser.turn.uncertain") as uow:
-                try:
-                    settled = self.turns.settle_action(uow, turn_id, parent_principal_id=actor.principal.id,
-                        requester_id=requester, generation=generation, lease_id=lease_id, action_id=action_id,
-                        state="uncertain", outcome={"error": str(exc)[:1000]}, error=str(exc)[:1000])
-                except DomainError:
-                    settled = {"action_id": action_id, "state": "pending", "reconcile_required": True}
-            return {"action": settled, "outcome": "uncertain"}
 
     def _read_artifact(self, owner_id, turn_id, body):
         handle = body.get("artifact_handle")

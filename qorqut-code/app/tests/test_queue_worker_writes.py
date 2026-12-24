@@ -19,13 +19,13 @@ class QueueWorkerWrites(unittest.TestCase):
         self.background = self.fixture.background
         self.identity = routine(self.fixture)
         self.other = routine(self.fixture, program=OTHER_PROGRAM)
-        self.fixture.scheduler.tick(START)
+        self.fixture.tick(START)
         self.units = WriteUnits(self.fixture.database)
 
     def queue_jobs(self):
         """One due job on each queue: the general one first."""
         self.now += timedelta(minutes=1)
-        queued = self.fixture.scheduler.tick(self.now)
+        queued = self.fixture.tick(self.now)
         self.units.take()
         kinds = {row['id']: row['kind'] for row in rows(self.fixture.database, 'SELECT id,kind FROM jobs')}
         return sorted(queued, key=lambda job: kinds[job] == OTHER_PROGRAM)

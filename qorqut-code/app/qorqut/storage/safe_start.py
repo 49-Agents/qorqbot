@@ -22,7 +22,7 @@ INSIDE = {name: reason for reason, names in (
      "crm_entries_add crm_entries_remove crm_entries_update tags_create relationships_create relationships_remove "
      "relationships_update"),
     ("Writes Tasks, their messages to agents and the timeline here; the agents are off",
-     "tasks_assign tasks_comment tasks_complete tasks_config_update tasks_create tasks_delegate tasks_update timeline_file"),
+     "tasks_assign tasks_comment tasks_complete tasks_config_update tasks_create tasks_update timeline_file"),
     ("Writes tables and their rows here",
      "tables_archive tables_comment tables_create tables_history_retry tables_rows_write tables_update"),
     ("Writes documents, notes and files of this installation",
@@ -34,12 +34,14 @@ INSIDE = {name: reason for reason, names in (
      "context_queue_retry context_queue_submit context_retract context_retry context_review context_review_reopen "
      "context_topics_create context_topics_move context_upload journal_upload_to_filer"),
     ("Changes agents, their instructions, plugins and permissions here",
-     "agents_create agents_deactivate agents_update permissions_set plugins_disable plugins_enable plugins_publish "
+     "agents_deactivate agents_update permissions_set plugins_disable plugins_enable plugins_publish "
      "roles_publish shared_instructions_update"),
     ("Changes Projects and their Settings here",
      "environment_set project_archive project_config_patch project_config_update project_create"),
     ("Changes or runs routines of this installation; a routine sends nothing to anyone",
-     "routines_create routines_delete routines_pause routines_resume routines_run routines_stop routines_update"),
+     "schedules_script_set"),
+    ("Changes session schedules of this installation; agents are off",
+     "schedules_session_set"),
     ("Records learnings and rule checks here",
      "experience_rule_check learnings_extract learnings_record_batch"),
     ("Records the owner's answer on spending; a lookup is made later by an agent", "paid_lookups_spend_approval"),
@@ -127,9 +129,10 @@ def _facts(connection, text) -> dict:
         # Counted by the text, so a restore that was cut off and runs again says the same number.
         "stopped_actions": sum(count(table + " WHERE json_extract(error_json,'$.message')=?", text) for table in ("signoffs", "jobs")),
         "waiting_approvals": count("signoffs WHERE state='pending' AND category<>'input_request' AND superseded_by_id IS NULL"),
-        "active_schedules": count("routines WHERE status='active'") + count("workflow_schedules WHERE status='active'"),
+        "active_schedules": count("schedules WHERE status='active'"),
         # A reminder whose time has come, or one that is due and was not handed over yet.
         "due_reminders": count(
-            "reminders r WHERE r.state IN ('scheduled','due') AND (r.next_at<=? OR EXISTS (SELECT 1 FROM reminder_occurrences o "
+            "reminders r JOIN schedules s ON s.id=r.id WHERE s.status<>'ended' AND ((s.status='active' AND s.next_at<=?) "
+            "OR EXISTS (SELECT 1 FROM reminder_occurrences o "
             "WHERE o.id=r.current_occurrence_id AND o.receipt_json IS NULL AND o.close_reason IS NULL))", now),
     }

@@ -290,16 +290,16 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
     const respond='.sg-detail-footer [data-sg="respond"]:not([disabled])';
     await page.waitForSelector('[data-signoff-group="read"]');
     await page.click('[data-signoff-group="read"]');
-    await page.waitForSelector('.focus-queue-row[data-queue-id="r1"]');
+    await page.waitForSelector('.focus-queue-row[data-queue-id="r3"]');
     await page.waitForFunction(()=>['r1','r2','r3'].every(id=>sgDetails.has(id) &&
       rig.log.some(r=>r.method==='GET' && r.path==='/root/signoffs/'+id && r.status===200)));
     const {copy,etag}=await page.evaluate(()=>({copy:sgDetails.get('r2'),etag:etagCache.get('/api/root/signoffs/r2').etag}));
-    await page.click('.focus-queue-row[data-queue-id="r1"]');
-    await page.waitForSelector('.sg-row[data-id="r1"] '+respond);
-    assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Report r1');
-    await page.waitForFunction(()=>rig.log.some(r=>r.path==='/root/signoffs/r1' && r.status===304));
+    await page.click('.focus-queue-row[data-queue-id="r3"]');
+    await page.waitForSelector('.sg-row[data-id="r3"] '+respond);
+    assert.equal(await page.locator('.agfocus-surface-title').textContent(),'Report r3');
+    await page.waitForFunction(()=>rig.log.some(r=>r.path==='/root/signoffs/r3' && r.status===304));
 
-    // Deciding r1 opens r2 automatically. Count from before the click so an extra read cannot escape.
+    // Deciding r3 opens r2, the most recent one older than it, automatically. Count from before the click so an extra read cannot escape.
     await hold(page,/^\/root\/signoffs\/r2$/);
     const from=await mark(page);
     await page.click(respond);
@@ -312,10 +312,10 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
     assert.equal(typeof during[0].ifNoneMatch,'string');
     assert.equal(during[0].ifNoneMatch,etag);
     assert.equal(during[0].status,undefined);
-    await page.waitForFunction(()=>rig.signoffs.r1.state==='answered' && storeVersion('signoffs',null)>0);
+    await page.waitForFunction(()=>rig.signoffs.r3.state==='answered' && storeVersion('signoffs',null)>0);
     const actions=await page.evaluate(from=>rig.log.slice(from).filter(r=>r.path.startsWith('/root/signoffs/'))
       .map(r=>[r.method,r.path,r.status,r.body?.expected_status_revision]),from);
-    assert.deepEqual(actions,[['POST','/root/signoffs/r1/respond',200,1],['GET','/root/signoffs/r2',undefined,undefined]]);
+    assert.deepEqual(actions,[['POST','/root/signoffs/r3/respond',200,1],['GET','/root/signoffs/r2',undefined,undefined]]);
 
     // The list and card have separate debounced listeners. Wait for the list response and for the
     // card to look up the very same in-flight GET before letting either reader have its answer.
@@ -334,7 +334,7 @@ browserTest('in a queue list, after a row is decided and its change has arrived,
     await page.waitForFunction(start=>rig.joined && rig.log.slice(start).some(r=>
       r.method==='GET' && r.path.startsWith('/root/signoffs?') && [200,304].includes(r.status)),eventFrom);
     assert.deepEqual((await gets(page,/^\/root\/signoffs\/r2$/,from)).map(r=>r.status),[undefined]);
-    assert.equal(await page.evaluate(()=>sgDetails.has('r1')),false);
+    assert.equal(await page.evaluate(()=>sgDetails.has('r3')),false);
     assert.deepEqual(await page.evaluate(()=>sgDetails.get('r2')),copy);
     assert.equal(await page.locator('.sg-row[data-id="r2"] '+respond).isVisible(),true);
     await page.evaluate(()=>gate.release());
@@ -581,8 +581,9 @@ browserTest('queue cancellation leaves the shared first read to the opened card 
   assert.deepEqual(opened.wire,detailRequests(['r1']));
   assert.deepEqual(opened.cached,['r1']);
   assert.deepEqual(after.view,opened.view);
-  assert.deepEqual(after.wire,detailRequests(['r1','r2']));
-  assert.deepEqual(after.cached,['r1','r2']);
+  // Nothing is older than r1, so the card's own next report is the newest one, r5, and not the r2 that the closed list had queued.
+  assert.deepEqual(after.wire,detailRequests(['r1','r5']));
+  assert.deepEqual(after.cached,['r1','r5']);
   assert.equal(await page.locator(respond).isVisible(),true);
 });
 

@@ -18,7 +18,7 @@ def at_global(app, ctx, uow):
 def applier(app, ctx, uow):
     """The active Learning Applier in person, at Global: never the owner, another agent or a delegated identity."""
     ctx = at_global(app, ctx, uow)
-    if (ctx.principal_kind != 'agent' or ctx.delegation_assignment_id is not None
+    if (ctx.principal_kind != 'agent'
             or ctx.principal_id != active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)):
         raise DomainError('forbidden', 'This tool belongs to the Learning Applier')
     return ctx
@@ -29,7 +29,7 @@ def trace_reader(app, ctx, uow):
     only two. Never the owner, another agent or a delegated identity."""
     ctx = at_global(app, ctx, uow)
     holders = {active_role_holder(uow.connection, role) for role in (LEARNING_APPLIER_ROLE, WATCHER_ROLE)} - {None}
-    if (ctx.principal_kind != 'agent' or ctx.delegation_assignment_id is not None
+    if (ctx.principal_kind != 'agent'
             or ctx.principal_id not in holders):
         raise DomainError('forbidden', 'This tool belongs to the Learning Applier and the Watcher')
     return ctx
@@ -52,10 +52,9 @@ def filer(app, ctx, uow):
 def reader(app, ctx, uow):
     """Whoever may read observations, clusters and delta proposals: the Learning Applier, the owner, or Ordubashy in person."""
     ctx = at_global(app, ctx, uow)
-    personal = ctx.delegation_assignment_id is None
-    if personal and ctx.principal_kind == 'human' and ctx.principal_id == installation_owner(uow):
+    if ctx.principal_kind == 'human' and ctx.principal_id == installation_owner(uow):
         return ctx
-    if personal and ctx.principal_kind == 'agent' and ctx.principal_id in {
+    if ctx.principal_kind == 'agent' and ctx.principal_id in {
             configured_ordubashy(uow), active_role_holder(uow.connection, LEARNING_APPLIER_ROLE)} - {None}:
         return ctx
     raise DomainError('forbidden', 'Observations and delta proposals are read by the owner, Ordubashy and the Learning Applier')

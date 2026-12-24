@@ -31,10 +31,10 @@ TEXT = "Stopped by the restore of 2026-12-01. It may already be done. Check, the
 PAST = "2020-01-01T00:00:00.000000Z"
 # Every operation that can be approved and is not on the inside list. A new operation belongs to one of the two.
 KNOWN_OUTSIDE = {
-    "agent_terminal_kill", "agent_terminal_restart", "agent_terminal_start", "calendar_event_invite", "expert_message_send", "extensions_install", "extensions_remove",
+    "calendar_event_invite", "expert_message_send", "extensions_install", "extensions_remove",
     "fastmail_forward", "fastmail_reply",
     "fastmail_send", "google_gmail_forward", "google_gmail_reply", "google_gmail_send", "google_setup_start",
-    "slack_send", "whatsapp_send", "whatsapp_send_file",
+    "sessions_type_save", "slack_send", "whatsapp_send", "whatsapp_send_file",
 }
 # What a second call must leave as it is.
 KEPT = ("signoffs", "jobs", "signoff_notes", "native_session_owners", "native_inputs", "telegram_owner_inputs",
@@ -187,10 +187,17 @@ class SafeStartTests(unittest.TestCase):
                    message_id=message, agent_id=agent, owner_principal_id=owner, config_generation=1,
                    binding_fingerprint="a" * 64, target_fingerprint="b" * 64, state="queued", created_at=PAST,
                    updated_at=PAST, **extra)
-        insert(connection, "workflow_schedules", id="schedule", workflow_ref="standin/flow", agent_id=agent,
-               cron="0 9 * * 1", status="active", created_by=owner, created_at=PAST, updated_at=PAST)
+        insert(connection, "schedules", id="schedule", scope="global", name="standin/flow",
+               created_by=owner, created_at=PAST, updated_by=owner, updated_at=PAST,
+               when_json='{"cron":"0 9 * * 1","kind":"cron","timezone":"UTC"}',
+               action_kind="session",
+               action_ref_json='{"arguments":{},"title":"flow","type":"general","workflow":"standin/flow"}',
+               status="active")
         insert(connection, "reminders", id="reminder", creator_id=owner, authority_principal_id=owner, recipient_id=owner,
-               text="Due", state="scheduled", next_at=PAST, created_at=PAST, updated_at=PAST)
+               text="Due", due_at=PAST, created_at=PAST)
+        insert(connection, "schedules", id="reminder", scope="global", name="Due", created_by=owner, created_at=PAST,
+               updated_by=owner, updated_at=PAST, when_json='{"kind":"once","at":"2020-01-01T00:00:00Z","timezone":"UTC"}',
+               next_at=PAST, action_kind="message", action_ref_json='{"reminder_id":"reminder","target":"owner"}', status="active")
 
     @classmethod
     def contents(cls):
@@ -222,12 +229,11 @@ class SafeStartTests(unittest.TestCase):
         self.assertEqual(one(self.runtime, "signoffs", self.waiting)["state"], "pending")
 
     def test_facts(self):
-        routines = self.rows("SELECT COUNT(*) FROM routines WHERE status='active'")[0][0]
         names = [row[0] for row in self.rows(
             "SELECT p.display_name FROM agent_profiles a JOIN principals p ON p.id=a.agent_id "
             "WHERE a.agent_id NOT IN (?,?) ORDER BY p.display_name",
             self.seeded["coordinator_id"], self.seeded["agents"]["learning-applier"])]     # not offered: Testing mode is off
-        self.assertEqual(self.first, {"stopped_actions": 2, "waiting_approvals": 1, "active_schedules": routines + 1,
+        self.assertEqual(self.first, {"stopped_actions": 2, "waiting_approvals": 1, "active_schedules": 2,
                                       "due_reminders": 1, "agents_without_record": names})
 
     def test_a_second_call_changes_nothing(self):

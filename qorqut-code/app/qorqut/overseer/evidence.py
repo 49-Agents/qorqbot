@@ -262,8 +262,7 @@ class OperationsReaders:
         elif namespace.startswith("project:") and ctx.project_id is None:
             options = replace(options, project_id=namespace.removeprefix("project:"))
             ctx = self.app._options_context(ctx, options)
-        self.app.authorize(ctx, descriptor, (), uow, namespace=namespace,
-                           arguments=arguments if ctx.delegation_assignment_id is not None else None)
+        self.app.authorize(ctx, descriptor, (), uow, namespace=namespace)
         result = descriptor.validate_output(self.app.result(ctx, descriptor.read(ctx, arguments, options, uow)))
         return plain(result.data)
 

@@ -365,8 +365,8 @@ class SupervisedEdits:
         request, value = self.prepared(plan)
         attribution = value["attribution"]
         if (attribution["principal_id"] != ctx.principal_id or attribution["principal_kind"] != ctx.principal_kind
-                or attribution.get("delegation") != bindings.delegation_of(ctx) or ctx.project_id != value["project_id"]):
-            raise DomainError("forbidden", "A prepared supervised edit belongs to the caller, scope and delegation that prepared it")
+                or attribution.get("delegation") is not None or ctx.project_id != value["project_id"]):
+            raise DomainError("forbidden", "A prepared supervised edit belongs to the caller and scope that prepared it")
         with self.guard:
             outcome = self.outcomes.pop(plan.payload_hash, None)
         if outcome is None:

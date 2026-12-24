@@ -108,20 +108,20 @@ class BackupCase(extension_runtime.RuntimeCase):
 
     def routine(self, runtime, name="Nightly"):
         """Monthly: the last time of a schedule is searched minute by minute, which for a yearly one takes seconds in December."""
-        self.call(runtime, "routines_create", {"definition": {
-            "name": name, "program": "maintenance.nightly", "arguments": {}, "schedule": "0 3 1 * *", "timezone": "UTC",
-            "status": "active", "target": "root"}})
-        return next(item for item in self.call(runtime, "routines_list", {})["items"] if item["name"] == name)
+        self.call(runtime, "schedules_script_set", {
+            "name": name, "program": "maintenance.nightly", "arguments": {}, "target": "root",
+            "when": {"kind": "cron", "cron": "0 3 1 * *", "timezone": "UTC"}})
+        return next(item for item in self.call(runtime, "schedules_list", {"kind": "script"})["schedules"] if item["name"] == name)
 
     def routine_act(self, runtime, operation, routine, **extra):
-        args = {"routine_id": routine["id"]}
-        current = self.call(runtime, "routines_get", args)["routine"]
+        args = {"schedule_id": routine["id"]}
+        current = self.call(runtime, "schedules_get", args)["schedule"]
         self.call(runtime, operation, {**args, **extra}, revision=current["revision"])
 
     def request(self, runtime, routine):
         """Run the nightly routine as the owner and wait for the capture request of its job; the generation."""
         known = set(self.generations(runtime))
-        self.routine_act(runtime, "routines_run", routine)
+        self.routine_act(runtime, "schedules_run_now", routine)
         return self.wait("the capture request", lambda: next(
             (name for name in self.generations(runtime) if name not in known and self.captured(runtime, name)), None))
 
@@ -447,7 +447,7 @@ class Retries(BackupCase):
         routine = self.routine(runtime)
         generation = self.request(runtime, routine)
         self.try_once(runtime, generation)
-        self.routine_act(runtime, "routines_stop", routine, job_id=generation)
+        self.routine_act(runtime, "schedules_script_stop", routine, job_id=generation)
         self.assertEqual(self.finished_job(runtime, generation)["state"], "cancelled")
         capture = self.try_once(runtime, generation)  # no time has passed: the next look ends the request
         self.assertEqual((capture["state"], capture["attempts"]), ("failed", 1))

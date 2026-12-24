@@ -75,8 +75,7 @@ class AgenticAccess:
         if not isinstance(operation, str) or operation not in OPERATIONS:
             raise DomainError("invalid_request", "Unknown or installer-only toolkit operation")
         context = validate_context({key: value for key, value in arguments.items() if key != "operation"})
-        if (ctx.principal_kind != "agent" or ctx.source != "mcp" or not ctx.session_registration_id
-                or ctx.delegation_binding_id is not None or ctx.delegation_assignment_id is not None):
+        if (ctx.principal_kind != "agent" or ctx.source != "mcp" or not ctx.session_registration_id):
             raise DomainError("forbidden", "A current full native agent registration is required")
         profile, row = self.resolver.profile(ctx.principal, connection=uow.connection)
         registration = uow.connection.execute("SELECT * FROM machine_registrations WHERE id=?",

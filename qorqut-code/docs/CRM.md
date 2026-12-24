@@ -63,8 +63,8 @@ for the Table-based names, so what an agent is told it may do matches what the c
 Table **write** authority; it never borrows Task comment, schema or archive authority. Membership changes and
 recorded events keep the Normal Signoff policy of the operation they build on.
 
-The roles repository grants the nine names by default only to Ordubashy; the permanent worker receives
-`crm_activity_list` and `crm_activity_record` alone. Source defaults grant nothing live.
+The roles repository grants the nine names by default only to Ordubashy; sessions receive
+`crm_activity_list` and `crm_activity_record` alone when their toolkit includes it. Source defaults grant nothing live.
 
 ## Aggregate activity: `crm_activity_list`
 

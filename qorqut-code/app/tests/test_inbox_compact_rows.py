@@ -191,7 +191,7 @@ class InboxCompactRowTests(unittest.TestCase):
         shown = self.rows(event(source_type='reminders', reminder={'reminder_id': 'r-1', 'occurrence_id': 2,
             'revision': 3, 'due_at': '2026-12-10T09:00:00Z', 'time_critical': True, 'project_id': 'project-1',
             'payload': 'x' * 5000}))['data']['items'][0]
-        self.assertEqual(shown['reminder'], {'reminder_id': 'r-1', 'occurrence_id': 2, 'revision': 3,
+        self.assertEqual(shown['reminder'], {'reminder_id': 'r-1', 'occurrence_id': 2,
             'due_at': '2026-12-10T09:00:00Z', 'time_critical': True, 'project_id': 'project-1'})
 
     def test_presentation_does_not_change_the_canonical_result(self):

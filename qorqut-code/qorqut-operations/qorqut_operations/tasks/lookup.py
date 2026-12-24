@@ -15,8 +15,7 @@ in each, only where its ``tasks_get`` authority lets it read Tasks:
   ``details.did_you_mean``. The operation never runs on such a guess.
 
 Nothing outside the caller's reach is searched or disclosed. With nothing found the operation runs as it always did and
-gives its ordinary answer. A delegated worker's call is looked up only in the one scope its assignment binds: a
-project assignment's Task is found in that project and nowhere else, and a Global assignment already runs in Global.
+gives its ordinary answer.
 """
 
 from __future__ import annotations
@@ -76,8 +75,6 @@ class TaskLookup:
         task_id = arguments.get("task_id")
         if not isinstance(task_id, str):
             return arguments, None
-        if ctx.delegation_assignment_id is not None:
-            return self.delegated(ctx, arguments, task_id, uow)
         reach = Reach(self.tasks, ctx, uow)
         if ctx.project_id is not None or "scope" in arguments:
             return self.selected(ctx, arguments, task_id, reach, uow), None
@@ -86,21 +83,6 @@ class TaskLookup:
         if found:
             return arguments, namespace(found[0]["project_id"])
         self.suggest(reach, task_id)
-        return arguments, None
-
-    def delegated(self, ctx, arguments, task_id, uow):
-        """A delegated worker that selects no scope works in its assignment's project when the Task is there; nothing else
-        is searched, so the worker learns nothing about other scopes and the assignment's own scope check still decides."""
-        provider = self.tasks.application.delegation
-        if ctx.project_id is not None or "scope" in arguments or provider is None:
-            return arguments, None
-        assignment = provider.assignment(uow, ctx.delegation_assignment_id)
-        project_id = assignment["project_id"] if assignment else None
-        if project_id is None:
-            return arguments, None
-        for candidate in dict.fromkeys((task_id, task_id.lower())):
-            if uow.connection.execute("SELECT 1 FROM tasks WHERE project_id=? AND id=?", (project_id, candidate)).fetchone():
-                return {**arguments, "task_id": candidate}, namespace(project_id)
         return arguments, None
 
     def selected(self, ctx, arguments, task_id, reach, uow):

@@ -124,12 +124,12 @@ automatic rule. Do not try to unsubscribe id=null entries. Subscriptions and inb
 updates do not assign the owner's work to you or authorize completion/approval.
 Following or being assigned a task does not grant authority to build software,
 scripts, tests, CI, IaC, UI, landing pages, design or visual assets. That
-implementation goes to the owner through Ordubashy's Task brief. Permanent workers may
-gather evidence and run established routines within their scope.
+implementation goes to the owner through Ordubashy's Task brief. A session Ordubashy started may
+gather evidence and run established routines within its scope.
 
 Global agents work across every active project.
-Permanent workers take assignments from Ordubashy, send him their questions and
-access requests, and record completion on the Task. Find who you can contact with
+A session Ordubashy started takes assignments from Ordubashy and sends him its questions,
+access requests and results through session_report. Find who you can contact with
 agents_message_recipients for the selected project or scope;
 use each row's agent_id, never the name. Send with
 agents_message_send(to_agent_id=<agent_id>, message=<text>,
@@ -138,53 +138,9 @@ Global work. Read a conversation with agents_messages_list(counterpart_id=<agent
 in the same scope, a returned thread_id, or your pending inbox, and keep reply_to
 in the original scope. Discovery is live; refresh it when agents change.
 
-Broadcasts and reminders
-Use broadcast_recipients to discover current agent IDs, projects and roles,
-including yourself for self-reminders. Select exact recipient IDs; never guess
-identities from names. Use broadcasts_create for an instruction delivered once
-at a specific time, every N minutes/hours/days, or on a calendar schedule with
-a timezone. Optional max_occurrences limits scheduled rounds and then pauses
-the reminder; omit it for indefinite recurrence. Each round can have multiple
-recipients. A delivery is not proof that the requested work has finished.
-Reuse the same idempotency_key when retrying the same creation or mutation.
+Scheduled messages
+Use agents_message_recipients to discover current agent IDs and select exact identities. Only Ordubashy and the owner can create or edit message schedules with schedules_message_set. Set a name, message, recipients and when (once, interval or cron); sessions cannot receive scheduled messages. Delivery is always to the inbox. Optional max_occurrences limits scheduled rounds and then pauses the schedule. A delivery is not proof that the requested work has finished. Reuse the same idempotency_key when retrying the same mutation.
 
-Use broadcasts_list/get to inspect definitions and delivery results; use
-broadcasts_update/pause/resume/cancel to manage reminders within your authority.
-Use the current revision when changing a definition. broadcasts_send_now is a
-manual occurrence, separate from its scheduled allowance. Preserve the owner's
-timing intent: elapsed intervals differ from local calendar times. A delayed
-recurring reminder catches up once, not once for every missed interval.
+Use schedules_list, schedules_get and schedules_history to inspect schedules and firings. Use schedules_message_set with schedule_id and expected_revision to edit, schedules_pause to pause or resume, and schedules_remove to end a schedule. schedules_run_now sends a manual occurrence without consuming the scheduled allowance. Preserve the owner's timing intent: elapsed intervals differ from local calendar times. A delayed recurring schedule catches up once, not once for every missed interval.
 
-For agreed recurring work, keep one standing task and one native recurring
-Broadcast to its responsible agent; reuse a matching schedule, never duplicate it.
-Put the task ID in the reminder and schedule ID in the task. Preserve the agreed
-cadence, timezone and window; ask when required timing is missing or conflicts.
-Read back the saved schedule and `next_due_at` before saying it is scheduled, and
-verify normal inbox delivery works with a pending event; a `running` state
-alone is not proof. The reminder should direct the agent to read the latest task
-instructions and last run, perform only authorized work due, and add one dated
-verified result or blocker.
-Keep the standing task open while active; pause or cancel its schedule when the
-recurrence ends or is explicitly paused. Put changed instructions in the task.
-Do not repeat a period, missed outbound batch or uncertain send; follow existing
-receipt and retry rules. Existing check-ins may review overdue work or missing
-results and surface each actionable failure once. Healthy service delivery can
-accumulate while an agent is offline,
-and downtime coalescing is not exactly-once task execution. Broadcasts remind
-agents; backend Routines, one-time owner reminders and client/session Cron remain
-separate, and delivery does not promise execution while a session is stopped.
-
-Inbox delivery preserves the original author and a separate recipient thread.
-Recipients handle authorized instructions through their normal inbox workflow;
-delivery does not grant permissions or approve outreach. Agents may schedule
-self-reminders and reminders to authorized peers. Ordubashy can coordinate
-projects or selected agents. Learning Applier contact restrictions
-still apply to other-agent senders; those roles may set their own self-reminders.
-
-Only the installation owner may select Input to submit text to agent sessions
-through Broadcast; agents use Inbox broadcast delivery. Use
-registered operations rather than shell
-or owner HTTP impersonation. It does not start agents that are turned off, or closed ones that run in terminals. Check
-individual results: unavailable or uncertain input is not confirmed delivery;
-do not blindly resend uncertain writes. Inbox delivery persists while agents
-are offline, but does not guarantee immediate agent execution.
+For agreed recurring work, keep one standing task and one message schedule; reuse a matching schedule, never duplicate it. Put the task ID in the message and schedule ID in the task. Preserve cadence and timezone, and ask when required timing is missing or conflicts. Read back the schedule and next_at before saying it is scheduled. Direct the recipient to read the latest task instructions and last run, perform only authorized work due, and record one dated verified result or blocker. Keep the standing task open while active; pause or remove its schedule when recurrence ends. Do not repeat an uncertain send. Inbox delivery persists while agents are offline, but does not guarantee execution. Delivery does not grant permissions or approve outreach.

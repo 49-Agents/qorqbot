@@ -237,9 +237,9 @@ class ClientTable(base.Fixture):
 
     def test_claude_code_starts_each_role_on_its_owner_chosen_model_and_effort(self):
         self.assertEqual(clients.CLAUDE_ROLE_DEFAULTS, {"ordubashy": ("opus", "medium"), "learning-applier": ("fable", "medium"),
-                                                        "global-worker": ("sonnet", "high"), "watcher": ("haiku", "medium")})
+                                                        "session": ("sonnet", "high"), "watcher": ("haiku", "medium")})
         for role, expected in (("ordubashy", ("opus", "medium")), ("learning-applier", ("fable", "medium")),
-                               ("global-worker", ("sonnet", "high")), ("watcher", ("haiku", "medium")),
+                               ("session", ("sonnet", "high")), ("watcher", ("haiku", "medium")),
                                ("dev", (None, None)), (None, (None, None))):
             with self.subTest(role=role):
                 self.assertEqual(clients.role_defaults("claude", role), expected)
@@ -277,6 +277,16 @@ class ClientTable(base.Fixture):
         self.assertTrue(clients.compacted_here(clients.CODEX))
         for other in ("gemini", None, 3):
             self.assertFalse(clients.compacted_here(other))
+
+    def test_handoff_limits_and_claude_auto_compact_window_give_ordubashy_the_larger_window(self):
+        self.assertEqual(clients.HANDOFF_TOKENS, 400_000)
+        self.assertEqual(clients.ORDUBASHY_HANDOFF_TOKENS, 520_000)
+        self.assertEqual(clients.CLAUDE_COMPACTION_SETTING, {"autoCompactWindow": 460_000})
+        self.assertEqual(clients.ORDUBASHY_CLAUDE_COMPACTION_SETTING, {"autoCompactWindow": 580_000})
+        self.assertEqual(clients.claude_compaction_setting(), {"autoCompactWindow": 460_000})
+        self.assertEqual(clients.claude_compaction_setting(ordubashy=True), {"autoCompactWindow": 580_000})
+        clients.claude_compaction_setting(ordubashy=True)["autoCompactWindow"] = 0
+        self.assertEqual(clients.ORDUBASHY_CLAUDE_COMPACTION_SETTING, {"autoCompactWindow": 580_000})
 
     def test_claude_codes_own_memory_is_off_in_every_session_and_codex_gets_nothing(self):
         self.assertEqual(clients.launch_environment(clients.CLAUDE)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
@@ -380,8 +390,7 @@ class ManagerLaunch(base.ManagerFixture):
 
     def test_a_fresh_agent_of_each_role_starts_on_its_role_default(self):
         settings = ["--settings", str(self.workspace / ".qorqut/claude-launch-settings.json"), "--thinking-display", "summarized"]
-        for role, model, effort in (("ordubashy", "opus", "medium"), ("learning-applier", "fable", "medium"),
-                                    ("global-worker", "sonnet", "high")):
+        for role, model, effort in (("ordubashy", "opus", "medium"), ("learning-applier", "fable", "medium")):
             with self.subTest(role=role):
                 spec = self.open_role(role)
                 self.assertEqual(spec["args"], settings + ["--model", model, "--effort", effort])
@@ -570,7 +579,7 @@ class ManagerLaunch(base.ManagerFixture):
     def test_every_supported_role_opens_alike(self):
         # Ordubashy, a global worker, the learning applier: the manager does not ask the role. What differs is what the prepared
         # workspace says: bypass, or deny (and the allowed tools on the command line).
-        for role, mode_text, expected in (("ordubashy", "bypassPermissions", "bypass"), ("global-worker", "dontAsk", "deny"),
+        for role, mode_text, expected in (("ordubashy", "bypassPermissions", "bypass"), ("session", "dontAsk", "deny"),
                                           ("learning-applier", "dontAsk", "deny")):
             with self.subTest(role=role):
                 self.launcher.started.clear()
@@ -702,7 +711,7 @@ class Routes(base.Fixture):
 
     def test_the_view_reports_the_default_that_applies_when_nothing_is_stored(self):
         for role, model, effort in (("ordubashy", "opus", "medium"), ("learning-applier", "fable", "medium"),
-                                    ("global-worker", "sonnet", "high"), ("dev", None, None)):
+                                    ("session", "sonnet", "high"), ("dev", None, None)):
             with self.subTest(role=role):
                 self.chat.role = role
                 data = self.get().json()["data"]
@@ -721,7 +730,7 @@ class Routes(base.Fixture):
         from qorqut.bootstrap import codex_config
         for role, expected in (("ordubashy", codex_config.ROLE_MODEL_DEFAULTS["ordubashy"]),
                                ("learning-applier", codex_config.ROLE_MODEL_DEFAULTS["learning-applier"]),
-                               ("global-worker", codex_config.ROLE_MODEL_DEFAULTS["ordubashy"]), ("dev", (None, None))):
+                               ("session", codex_config.ROLE_MODEL_DEFAULTS["ordubashy"]), ("dev", (None, None))):
             with self.subTest(role=role):
                 self.chat.role = role
                 data = self.post({"client": "codex"}).json()["data"]

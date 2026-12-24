@@ -124,11 +124,9 @@ class Entries:
     def list_entries(self, ctx, table, args, uow, operation="crm_entries_list"):
         """One bounded page. Authorization precedes every projection, filter and sort of a Task-sourced value."""
         if operation != "crm_entries_list":
-            # The generic row read of a CRM is this same read: the dedicated operation's effective policy (and a delegated
-            # assignment's allowance of it) applies too, so the alias can never open what a deny on it would close.
+            # The generic row read of a CRM is this same read: the dedicated operation's effective policy applies too, so the alias can never open what a deny on it would close.
             application = self.crm.application
-            application.authorize(ctx, application.registry.get("crm_entries_list"), (), uow, namespace=table_namespace(ctx, args),
-                                  arguments=args if ctx.delegation_assignment_id is not None else None)
+            application.authorize(ctx, application.registry.get("crm_entries_list"), (), uow, namespace=table_namespace(ctx, args))
         equals, order_by = args.get("equals", {}), args.get("order_by")
         local, projected = self._checked_local(table, equals, "Filter on local columns only; these columns show Task fields")
         if order_by is not None:

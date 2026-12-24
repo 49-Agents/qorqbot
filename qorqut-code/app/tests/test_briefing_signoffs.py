@@ -19,7 +19,7 @@ from qorqut_agentic.behavior.seeds import runtime_defaults
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError, Principal, plain
 from qorqut_operations.records import public_ids
-from qorqut_operations.roles import GLOBAL_WORKER_ROLE
+from qorqut_operations.roles import SESSION_ROLE
 from test_signoff_scope_lookup import STAMP, Harness
 
 SIGNOFF_READS = ('signoffs_list', 'signoffs_get')
@@ -52,7 +52,7 @@ class BriefingSignoffTests(Harness):
                                                  'created_at': STAMP, 'updated_at': STAMP})
             uow.repository('agent_profiles', project_id=None).insert({
                 'agent_id': self.peer, 'principal_id': self.peer, 'name': 'peer', 'workspace': '/tmp/peer',
-                'status': 'active', 'profile_json': {'status': 'active', 'role': {'id': GLOBAL_WORKER_ROLE}, 'scope': {
+                'status': 'active', 'profile_json': {'status': 'active', 'role': {'id': SESSION_ROLE}, 'scope': {
                     'kind': 'ecosystem', 'project_id': None, 'global_capabilities': ['read_global_context']}},
                 'created_at': STAMP, 'updated_at': STAMP})
         self.peer_ctx = replace(self.agent_ctx, principal=Principal(self.peer, 'agent'))
@@ -63,7 +63,7 @@ class BriefingSignoffTests(Harness):
     def config(self, principal_id, project_id):
         def mode(name):
             return self.reported.get(name) or self.policy.modes.get((principal_id, project_id, name), 'allow')
-        return {'role': {'id': GLOBAL_WORKER_ROLE}, 'project_id': project_id,
+        return {'role': {'id': SESSION_ROLE}, 'project_id': project_id,
                 'mandatory_context': {'rendered': self.mandatory},
                 'tools': [{'canonical_operation': name, 'available': True, 'effective_mode': mode(name)} for name in SIGNOFF_READS]}
 
@@ -278,8 +278,7 @@ class BriefingSignoffTests(Harness):
             agent_context=lambda principal, *, diagnostic=False, project_id=None, session_registration_id=None,
             review_project_id=None: replace(base, project_id=project_id, review_project_id=review_project_id))
         transport = mcp.MCPTransport(runtime, None, None)
-        actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()),
-                   delegation_binding_id=None, delegation_assignment_id=None, delegation_generation=None)
+        actor = NS(principal=base.principal, registration_id=None, credential_id=str(uuid4()))
         for scope, project in self.scopes().items():
             with self.subTest(scope=scope):
                 selected = {'project_id': project} if project else {}

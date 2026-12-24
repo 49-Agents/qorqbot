@@ -370,7 +370,7 @@ class QuestionSubmissionTests(unittest.TestCase):
             uow.repository('principals').insert({'id': worker, 'kind': 'agent', 'display_name': 'Example worker'})
             uow.repository('agent_profiles', project_id=None).insert({'agent_id': worker, 'principal_id': worker,
                 'name': 'example-worker', 'workspace': 'example-worker',
-                'profile_json': {'status': 'active', 'role': {'id': 'global-worker'},
+                'profile_json': {'status': 'active', 'role': {'id': 'session'},
                                  'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}})
         ctx = replace(self.ctx, principal=Principal(worker, 'agent'), source='mcp', profile_revision=1)
         self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(

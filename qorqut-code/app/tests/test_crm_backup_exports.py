@@ -78,7 +78,7 @@ class CRMBackupExports(unittest.TestCase):
             uow.repository("principals").insert(dict(id=AGENT, kind="agent", display_name="Worker", active=1))
             self.profile = uow.repository("agent_profiles").insert(dict(
                 agent_id=AGENT, principal_id=AGENT, name="Worker", workspace=f"agents/{AGENT}",
-                profile_json={"status": "active", "scope": {"kind": "ecosystem"}, "role": {"id": "global-worker"}}))
+                profile_json={"status": "active", "scope": {"kind": "ecosystem"}, "role": {"id": "session"}}))
             for i, scope in enumerate(SCOPES):
                 uow.repository("data_tables", project_id=scope).insert(dict(
                     id=uid(10 + i), title="Accounts", table_kind="crm", created_by=OWNER,

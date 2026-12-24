@@ -36,7 +36,7 @@ class Fixture(unittest.TestCase):
         self.probe = SimpleNamespace(observe=lambda profile: (self.probed.append(profile), ProbeResult(REASON_NO_MARKER))[1])
         self.backend = SimpleNamespace(pane_observation=lambda profile, client: (self.pane_reads.append(client), {"state": "absent"})[1])
         self.runtime = SimpleNamespace(database=SimpleNamespace(read=read), paths=self.paths,
-                                       terminal_control=SimpleNamespace(backend=self.backend))
+                                       terminal_backend=self.backend)
         self.service = attachment.AttachmentService(self.runtime, self.probe, lambda agent: nullcontext())
         for name, value in (("active_profile", {"agent_id": "ordubashy", "workspace": str(self.base)}),):
             patched = mock.patch.object(attachment.store, name, lambda *args, _value=value: _value)
@@ -117,7 +117,7 @@ class ResumeTest(Fixture):
     def test_an_agent_with_a_role_default_resumes_on_it_and_a_stored_choice_wins_per_field(self):
         resume = "claude --resume " + CONVERSATION
         for role, flags in (("ordubashy", " --model opus --effort medium"), ("learning-applier", " --model fable --effort medium"),
-                            ("global-worker", " --model sonnet --effort high"), ("dev", "")):
+                            ("session", " --model sonnet --effort high"), ("dev", "")):
             with self.subTest(role=role):
                 self.assertEqual(self.command(profile_of(role)), resume + flags)
         options.write(self.paths, "ordubashy", model="sonnet")

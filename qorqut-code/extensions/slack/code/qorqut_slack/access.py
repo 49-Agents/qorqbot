@@ -36,7 +36,7 @@ def require(app, paths, ctx, uow) -> dict:
     """The stored record, for exactly the bound, active, Global, non-delegated Ordubashy. Anyone else is ``forbidden``;
     with no record the fixed ``NOT_SET_UP`` refusal (``operation_unavailable``)."""
     ctx = app.current_context(ctx, uow)
-    if ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None or ctx.project_id is not None:
+    if ctx.principal_kind != "agent" or ctx.project_id is not None:
         raise DomainError("forbidden", REFUSED)
     record = _record(paths)
     if record is None:

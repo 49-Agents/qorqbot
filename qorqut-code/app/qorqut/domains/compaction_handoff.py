@@ -209,7 +209,7 @@ class CompactionHandoff:
     def agent(self, ctx, uow):
         """The agent in person, at Global: never a delegated identity or the owner. What it reads and files is its own."""
         ctx = self.app.current_context(replace(ctx, project_id=None, review_project_id=None), uow)
-        if ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None:
+        if ctx.principal_kind != "agent":
             raise DomainError("forbidden", "A compaction handoff is filed by the agent in person")
         return ctx
 

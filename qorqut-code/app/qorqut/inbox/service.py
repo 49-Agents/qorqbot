@@ -3,18 +3,16 @@
 Nothing here polls or leases. New work is announced by the native-chat nudge backend, which reads this service's pending view and
 authorization; a read or a nudge never acknowledges anything. The generic reads, acknowledgements, follows and subscriptions are
 Operations' ``InboxService``; ``HostInbox`` answers the calls it makes at fixed points (managed workers, private owner channels,
-integrated sources, Focus cards, delegated assignments and the automatic owner-task follows), and this service
+integrated sources, Focus cards and the automatic owner-task follows), and this service
 keeps the owner inspection and the native session ownership, which are host behavior."""
 import json
 from dataclasses import replace
 
 from qorqut_operations.contracts import DomainError, Principal, new_id
-from qorqut_operations.application.plans import timestamp, utc_clock
+from qorqut_operations.application.plans import utc_clock
 from qorqut_operations.inbox import InboxService as OperationsInboxService
 from qorqut_operations.inbox.events import source_summary
 from qorqut.agents.roles import is_watcher
-from qorqut.agents.worker_access import require_worker_manager
-from qorqut.management.identity import configured_ordubashy
 from qorqut.extensions import NO_SOURCES
 from .events import ITEM_TYPES
 from .messages import Messages
@@ -29,8 +27,7 @@ class HostInbox:
         self.inbox = inbox
 
     def managed_subject(self, ctx, target, uow):
-        require_worker_manager(ctx, uow, target)
-        return self.inbox.resolver.runtime_context(Principal(target, 'agent'), project_id=ctx.project_id)
+        raise DomainError('forbidden', 'An agent can consume only its own inbox')
 
     def reaches_project(self, ctx, project, uow):
         """Current project access: the installation owner or a system worker in an active project, or an active supported global's derived access."""
@@ -56,14 +53,7 @@ class HostInbox:
             bridge = getattr(self, 'agentic_inbox_bridge', None)
             return bridge is not None and bridge.visible_reference(ctx, row, uow) is not None
         if row['source_type'] == 'operational_assignments':
-            if ctx.delegation_assignment_id is not None:
-                return False
-            assignment = uow.repository('operational_assignments').get(row['source_id'])
-            # The parent sees its own assignment's notices, and the configured coordinator every parent's.
-            if (assignment is None or assignment['project_id'] != row['project_id']
-                    or ctx.principal_id not in {assignment['parent_principal_id'], configured_ordubashy(uow)}):
-                return False
-            return True  # no tool reads an assignment any more; its notices stay readable by the same two agents
+            return False  # Delegation is gone; its old notices stay in the store and are never shown.
         if row['source_type']=='focus_cards':
             board=getattr(app,'attention',None)
             if board is None: return False
@@ -120,11 +110,7 @@ class HostInbox:
                 item['reminder'] = pointer(payload)
 
     def decorate_after_extensions(self, ctx, row, item, uow):
-        if row['source_type'] == 'operational_assignments':
-            assignment = uow.repository('operational_assignments').get(row['source_id'])
-            if assignment is not None and ctx.principal_id in {assignment['parent_principal_id'], configured_ordubashy(uow)}:
-                item['assignment'] = {key: assignment[key] for key in (
-                    'id', 'state', 'dispatch_reason', 'next_step', 'wake_at', 'result_json', 'updated_at')}
+        return None
 
     def owner_thread_message(self, row, uow):
         if row['event_type'] != 'private_message':
@@ -137,20 +123,6 @@ class HostInbox:
             "ORDER BY m.sequence DESC LIMIT 1", (row['source_id'], row['actor_id'], row['created_at'])).fetchone()
         return None if message is None else {'id': 'thread:' + message['id'], 'text': message['body'],
             'record': {'type': message['source_type'], 'id': message['source_id']}}
-
-    def active_event_claim(self, agent_id, event_id, uow):
-        row = uow.connection.execute(
-            "SELECT c.assignment_id,c.execution_generation,c.lease_until,a.state,a.execution_generation current_generation,"
-            "a.lease_until assignment_lease_until FROM operational_event_claims c "
-            "JOIN operational_assignments a ON a.id=c.assignment_id "
-            "WHERE c.event_id=? AND c.state='claimed'", (event_id,)).fetchone()
-        now = timestamp(self.inbox.clock)
-        return bool(row and row['state'] == 'running'
-            and row['execution_generation'] == row['current_generation']
-            and row['lease_until'] is not None and row['lease_until'] > now
-            and row['assignment_lease_until'] is not None and row['assignment_lease_until'] > now
-            and uow.connection.execute('SELECT parent_principal_id FROM operational_assignments WHERE id=?',
-                (row['assignment_id'],)).fetchone()[0] == agent_id)
 
     def augment_subscriptions(self, service, ctx, result, uow):
         from .owner_tasks import ordubashies, tasks
@@ -334,17 +306,8 @@ class InboxService(OperationsInboxService):
                 if not same and row and not owner_selection:
                     raise DomainError('inbox_selection_required',
                         "The agent's conversation is awaiting host verification")
-            if rebound and row:
-                delegation = getattr(self.app, 'operational_delegation', None)
-                if delegation is not None:
-                    delegation.fence_parent_runtime(uow, ctx.principal_id,
-                        actor_principal_id=ctx.principal_id, reason='Native process binding renewed with a new generation')
             if not same:
                 generation += 1
-                delegation = getattr(self.app, 'operational_delegation', None)
-                if row and delegation is not None:
-                    delegation.fence_parent_runtime(uow, ctx.principal_id,
-                        actor_principal_id=ctx.principal_id, reason='Parent native binding was replaced')
                 sessions = uow.repository('session_registrations')
                 existing = sessions.list(filters={'registration_id':registration_id,'session_id':consumer},limit=1)
                 values = {'principal_id':ctx.principal_id,'registration_id':registration_id,

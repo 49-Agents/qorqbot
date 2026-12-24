@@ -1,6 +1,6 @@
 """The ``treg_*`` operations: treg's catalog of outside tools, offered through the central Qorqut MCP.
 
-Every operation is a Global read available to the configured Ordubashy and to general workers. ``treg_lookup`` runs one
+Every operation is a Global read available to the configured Ordubashy and to sessions started with them. ``treg_lookup`` runs one
 tool with the owner's key and is limited to what treg's own catalog labels a lookup (``data``, ``routed`` or
 ``utility``): it reads outside data and changes nothing. The service, not the agent, sets treg's cost ceiling on every
 lookup, so no single lookup can cost more than the ceiling; treg refuses the call instead. A tool the catalog labels an
@@ -186,15 +186,15 @@ class TregOperations:
     def access(self, ctx, uow):
         """The configured Ordubashy or an active general worker, in the Global scope. Resolved from the authoritative
         profile, never from a caller field; a role grant or a policy override cannot widen this."""
-        refusal = DomainError("forbidden", "treg tools are for Ordubashy and general workers")
+        refusal = DomainError("forbidden", "treg tools are for Ordubashy and sessions started with them")
         if ctx.principal_kind != "agent" or ctx.project_id is not None:
             raise refusal
-        from qorqut.agents.worker_access import is_worker
+        from qorqut.agents.session_access import is_session
         from qorqut.management import ManagementService
         profile, _ = self.runtime.resolver.profile(ctx.principal, connection=uow.connection)
         coordinator = profile.data["role"]["id"] == "ordubashy" and ManagementService._coordinator(uow) == ctx.principal_id
         if (profile.data["status"] != "active" or profile.scope.kind != "ecosystem"
-                or not (coordinator or is_worker(uow.connection, ctx.principal_id))):
+                or not (coordinator or is_session(uow.connection, ctx.principal_id))):
             raise refusal
 
     def key(self):

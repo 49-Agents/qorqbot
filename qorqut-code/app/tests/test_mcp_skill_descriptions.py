@@ -56,13 +56,13 @@ class ManagedSkillDescriptions(unittest.TestCase):
         self.addCleanup(coordinator.stop)
 
     def agent(self, identity, skills, *, runtime="claude-code", session_runtime=None,
-              role="global-worker", tools=("personal_set",)):
+              role="session", tools=("personal_set",)):
         self.configs[identity] = {"agent_id": identity, "role": {"id": role}, "runtime": runtime,
                                   "skills": skills, "tools": [
             {"canonical_operation": name, "exposed_aliases": [], "available": True} for name in tools]}
         self.connection.execute("INSERT INTO native_session_owners VALUES (?, ?, ?, ?, ?)",
                                 (identity, "session", json.dumps({"runtime": session_runtime or runtime}), 1, "running"))
-        return SimpleNamespace(principal=SimpleNamespace(id=identity), delegation_assignment_id=None)
+        return SimpleNamespace(principal=SimpleNamespace(id=identity))
 
     def descriptions(self, agent):
         return {tool.name: tool.description for tool in self.transport._discover_tools(agent)}
@@ -132,15 +132,6 @@ class ManagedSkillDescriptions(unittest.TestCase):
     def test_unrecognized_session_runtime_keeps_the_prefix(self):
         actor = self.agent("worker", [skill("qorqut-role-personal-record", "`personal_set`")],
                            runtime="codex", session_runtime="unknown")
-        self.assertTrue(self.descriptions(actor)["personal_set"].startswith(prefix("qorqut-role-personal-record")))
-
-    def test_delegated_worker_uses_the_parent_session_client(self):
-        actor = self.agent("parent", [skill("qorqut-role-personal-record", "`personal_set`")],
-                           runtime="codex", session_runtime="claude-code")
-        actor.delegation_assignment_id = "assignment"
-        actor.delegation_generation = 1
-        self.assignments["assignment"] = {"parent_principal_id": "parent", "execution_generation": 1,
-                                           "state": "running", "allowed_operations_json": ["personal_set"]}
         self.assertTrue(self.descriptions(actor)["personal_set"].startswith(prefix("qorqut-role-personal-record")))
 
     def test_prefix_matching_and_the_gate_order(self):

@@ -153,7 +153,7 @@ class NativeChat:
         ``managed`` adapter (``adapter``, when given) delivers to it, and the backend pass reads its host state. The terminal
         backend is read late: it is attached to the runtime after construction."""
         def terminal_backend():
-            return getattr(getattr(runtime, "terminal_control", None), "backend", None)
+            return getattr(runtime, "terminal_backend", None)
 
         locks = AgentLocks()
         probe = probe or SessionProbe(managed=managed, terminal_backend=terminal_backend,
@@ -220,7 +220,9 @@ class NativeChat:
         principal = uow.repository("principals").get(principal_id)
         if not principal or principal["kind"] != "human" or not principal["active"] or installation_owner(uow) != principal_id:
             raise DomainError("forbidden", "Agent chat is for the installation owner")
-        profile = store.active_profile(uow.connection, agent_id, self.runtime.paths)
+        # A session's conversation stays readable after it ended: its agent is then inactive (``sessions/service.py``).
+        from qorqut.sessions.view import is_session
+        profile = store.active_profile(uow.connection, agent_id, self.runtime.paths, any_status=is_session(uow.connection, agent_id))
         if profile is None:
             raise DomainError("not_found", "Select an active registered agent")
         return profile
@@ -799,7 +801,10 @@ class NativeChat:
         code, message = _OPEN_REFUSALS.get(error.code, _OPEN_FAILED)
         if error.code in _OWN_MESSAGE and getattr(error, "message", None):
             message = error.message
-        return DomainError(code, message, retryable=bool(error.retryable))
+        mapped = DomainError(code, message, retryable=bool(error.retryable))
+        # The mapped refusal is all the owner sees; the real one stays on the error so the sessions pass can log it.
+        mapped.original_code, mapped.original_message = error.code, str(getattr(error, "message", "") or "")[:300]
+        return mapped
 
     # ----- managed session controls ----------------------------------------------------------------------------------
 

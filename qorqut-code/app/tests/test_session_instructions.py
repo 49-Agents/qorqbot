@@ -1,0 +1,81 @@
+"""The shipped session role and Ordubashy's session-management instructions."""
+
+from pathlib import Path
+import unittest
+
+import yaml
+
+from qorqut_agentic.behavior.instructions import skill_gate_covers, skill_gate_tools
+
+
+ROOT = (Path(__file__).resolve().parents[3]
+        / "qorqut-agentic/src/qorqut_agentic/resources/defaults")
+ROLES = "roles/imported-roles/native/roles"
+
+
+def role(name):
+    return yaml.safe_load((ROOT / ROLES / name / "role.yaml").read_text(encoding="utf-8"))
+SKILL = ROOT / "operations/imported-role-skills/native/skills/session-management/SKILL.md"
+
+
+class SessionPackageTest(unittest.TestCase):
+    def test_session_policy_excludes_signoffs_todo_reminders_attention_and_task_completion(self):
+        # No cards, no Todo, no reminders (no `schedules_message_*` tool), no attention, no Task completion; the one added
+        # tool is session_report. A session never receives a reminder or any scheduled message.
+        session = role("session")
+        policy = session["default_tool_policy"]
+        self.assertEqual(policy.get("session_report"), "allow")
+        self.assertEqual(policy.get("browser_turn"), "allow")
+        self.assertFalse(any(name.startswith(("signoffs_", "todo_", "reminders_", "schedules_message_", "attention_"))
+                             or name == "tasks_complete" for name in policy))
+        self.assertEqual((session["id"], session["version"]), ("session", "1.0.3"))
+        self.assertNotIn("reminders", {skill["id"] for skill in session["skills"]})
+        for skill in session["skills"]:
+            self.assertTrue((ROOT / skill["path"]).is_file(), skill["path"])
+        brief = (ROOT / session["brief"]).read_text(encoding="utf-8")
+        for part in ("BRIEF.md", "project `work/`", "comments on the linked Tasks", "session_report",
+                     "Ordubashy owns the Tasks", "cannot contact the owner",
+                     "important or irreversible step", "Work only in tabs you opened"):
+            self.assertIn(part, brief)
+        self.assertNotIn("todo", brief.lower())
+        self.assertNotIn("inbox", brief.lower())
+
+    def test_ordubashy_package_contains_the_management_skill(self):
+        ordubashy = role("ordubashy")
+        self.assertEqual(ordubashy["version"], "1.128.0")
+        self.assertIn("session-management", {skill["id"] for skill in ordubashy["skills"]})
+        text = SKILL.read_text(encoding="utf-8")
+        metadata = yaml.safe_load(text.split("---", 2)[1])
+        gated = skill_gate_tools(metadata["read_for"])
+        for operation in ("sessions_start", "sessions_wait", "sessions_send", "sessions_stop", "sessions_list", "sessions_get"):
+            self.assertTrue(any(skill_gate_covers(pattern, operation) for pattern in gated), operation)
+        self.assertFalse(any(skill_gate_covers(pattern, "session_report") for pattern in gated))
+        for part in ("Task id", "your own text", "saved workflow", "with no Signoff", "owner's Signoff",
+                     "does not need its own card", "`crashed`", "to-read Signoff", "no automatic restart", "browser tab",
+                     "close those Tasks", "browser-helper", "single quick page reads"):
+            self.assertIn(part, text)
+
+    def test_browser_work_uses_a_type_that_does_not_ship_only_when_it_is_listed(self):
+        from qorqut.sessions import types
+        self.assertEqual(types.BUILTIN["id"], "general")  # the only type of a new installation
+        work = " ".join(SKILL.read_text(encoding="utf-8").split("## Browser work", 1)[1].split())
+        self.assertIn("of type `browser-helper` when `sessions_types_list` shows it and `general` otherwise", work)
+
+    def test_ordubashy_guidance_uses_sessions_after_retirement(self):
+        messages = ROOT / "operations/runtime-instructions/messages"
+        paths = [messages / (name + ".md") for name in
+                 ("ordubashy-core", "attention-oversight", "initial-ordubashy-assignment")]
+        paths.append(SKILL)
+        for path in paths:
+            text = path.read_text(encoding="utf-8").lower()
+            for obsolete in ("permanent worker", "tasks_delegate", "tasks_step_", "attention_workflow_update", "delegation",
+                             "agent_terminal_", "viewbox", "agents_create"):
+                self.assertNotIn(obsolete, text, path)
+        core = paths[0].read_text(encoding="utf-8")
+        for instruction in ("Own all Tasks", "sessions_start(task_ids)", "session_report", "checks the result and closes the Task",
+                            "sessions_send", "sessions_wait", "sessions_stop"):
+            self.assertIn(instruction, core)
+
+
+if __name__ == "__main__":
+    unittest.main()

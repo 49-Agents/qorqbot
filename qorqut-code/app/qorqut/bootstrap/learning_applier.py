@@ -10,7 +10,7 @@ from qorqut_agentic.behavior.seeds import runtime_text as runtime_seed
 
 import json
 
-from qorqut_operations.contracts import DomainError, InvocationOptions, Principal, canonical_hash, plain
+from qorqut_operations.contracts import DomainError, Principal, plain
 from .preparation import prepare_agent
 
 CAPABILITIES = ("read_global_context", "read_agent_experience", "manage_shared_instructions", "publish_roles",
@@ -33,9 +33,6 @@ def prepare_learning_applier(runtime, owner_context, *, role_ref, endpoint, clau
         ctx = runtime.application.current_context(owner_context, uow)
         if not set(CAPABILITIES) <= ctx.global_capabilities:
             raise DomainError("forbidden", "Learning-applier scope exceeds current owner grants")
-        descriptor = runtime.registry.get("agents_create")
-        namespace = runtime.application.namespace(ctx, descriptor, arguments)
-        runtime.application.authorize(ctx, descriptor, (), uow, namespace=namespace)
         existing = [row for row in uow.connection.execute(
             "SELECT * FROM agent_profiles WHERE status='active' ORDER BY agent_id")
             if json.loads(row["profile_json"]).get("role", {}).get("id") == "learning-applier"]
@@ -48,11 +45,9 @@ def prepare_learning_applier(runtime, owner_context, *, role_ref, endpoint, clau
             raise DomainError("bootstrap_conflict", "Existing learning-applier profile differs; review its configuration explicitly")
         identity = existing[0]["agent_id"]
     else:
-        result = runtime.application.invoke_or_raise(owner_context, "agents_create", arguments,
-            InvocationOptions(idempotency_key="prepare-learning-applier:" + canonical_hash(arguments)))
-        if result.status != "ok":
-            return result.to_dict()
-        identity = result.data["agent_id"]
+        from qorqut.agents.internal_create import ensure_agent
+        identity = ensure_agent(runtime, name=arguments["name"], display_name=arguments["display_name"], role=role_ref,
+                                scope=scope, assignment_brief=ASSIGNMENT, plugins=[])
     if versions is None and claude_version:
         versions = {"claude-code": claude_version}
     return prepare_agent(runtime.resolver, Principal(identity, "agent"), endpoint=endpoint, versions=versions)

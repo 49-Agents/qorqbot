@@ -206,7 +206,7 @@ test('resolving a reminder reads the reminders and the attention queue again onc
   const before = {reminders:r.reads.reminders, queue:r.queueReads};
   // The reminder is read as no longer due (done elsewhere): the open card resolves, and nothing else reads the reminders for it.
   r.data.reminders.length = 0;
-  r.reminderHooks.onChange({reminder_id:'rem1', state:'done', occurrence_id:'o1'}, 'reminders_get'); await flush();
+  r.reminderHooks.onChange({reminder_id:'rem1', state:'done', occurrence_id:'o1'}, 'schedules_get'); await flush();
   assert.equal(r.reads.reminders - before.reminders, 1);
   assert.equal(r.queueReads - before.queue, 1);
   assert.doesNotMatch(host.innerHTML, /data-reminder-group/);

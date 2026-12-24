@@ -276,80 +276,10 @@ class SignoffSourceTests(unittest.TestCase):
         self.assertEqual(summary['input_requests'], task['input_requests'])
         self.assertEqual(summary['input_version'], task['input_version'])
 
-    def test_board_mode_leaves_out_tasks_in_an_archived_project(self):
-        # A project archived while its Tasks were still on a worker's board made every timed pass raise
-        # ``project_archived``, which discarded every agent's reminders. Those Tasks are retained, not current work.
-        from qorqut.agents.attention import Attention
-        from qorqut_operations.project_lifecycle import require_active_project
-        worker = new_id()
-        profile = {'status': 'active', 'role': {'id': 'global-worker'},
-                   'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}
-        with self.db.transaction() as uow:
-            uow.repository('principals').insert({'id': worker, 'kind': 'agent', 'display_name': 'Example worker'})
-            uow.repository('agent_profiles', project_id=None).insert({'agent_id': worker, 'principal_id': worker,
-                'name': 'example-worker', 'workspace': 'example-worker', 'profile_json': profile})
-            task = uow.repository('tasks', project_id=self.project).get('project-work')
-            uow.connection.execute('INSERT INTO attention_memberships(id,agent_id,task_project_id,task_id,task_created_at,'
-                'created_at) VALUES(?,?,?,?,?,?)', (new_id(), worker, self.project, 'project-work', task['created_at'], task['created_at']))
-            # A worker is reminded only of a Task that names it.
-            uow.connection.execute('UPDATE tasks SET worker_ids_json=? WHERE project_id=? AND id=?', (json.dumps([worker]), self.project, 'project-work'))
-        ctx = replace(self.ctx, principal=Principal(worker, 'agent'), source='mcp', profile_revision=1)
-        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
-            ctx if principal_id == worker else self.ctx, project_id=project_id, review_project_id=review_project_id)
-
-        def refresh(context, uow):
-            require_active_project(uow.connection, context.project_id)
-            return context
-        self.app.context_resolver = refresh
-        board = Attention(NS(application=self.app, focus=NS(inbox=NS())))
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'normal')
-        with self.db.transaction() as uow:
-            uow.connection.execute('UPDATE projects SET archived_at=? WHERE id=?', (task['created_at'], self.project))
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'empty')
-
-    def test_worker_creation_response_delivery_and_board_mode(self):
-        from qorqut.agents.attention import Attention
-        worker = new_id()
-        profile = {'status': 'active', 'role': {'id': 'global-worker'},
-                   'scope': {'kind': 'ecosystem', 'global_capabilities': ['read_global_context']}}
-        with self.db.transaction() as uow:
-            uow.repository('principals').insert({'id': worker, 'kind': 'agent', 'display_name': 'Example worker'})
-            uow.repository('agent_profiles', project_id=None).insert({'agent_id': worker, 'principal_id': worker,
-                'name': 'example-worker', 'workspace': 'example-worker', 'profile_json': profile})
-            task = uow.repository('tasks', project_id=None).get('work')
-            uow.connection.execute('INSERT INTO attention_memberships(id,agent_id,task_id,task_created_at,created_at) VALUES(?,?,?,?,?)',
-                                   (new_id(), worker, 'work', task['created_at'], task['created_at']))
-            # A worker is reminded only of a Task that names it.
-            uow.connection.execute('UPDATE tasks SET worker_ids_json=? WHERE project_id IS NULL AND id=?', (json.dumps([worker]), 'work'))
-        ctx = replace(self.ctx, principal=Principal(worker, 'agent'), source='mcp', profile_revision=1)
-        self.policy.context_for = lambda principal_id, project_id=None, review_project_id=None, **_: replace(
-            ctx if principal_id == worker else self.ctx, project_id=project_id, review_project_id=review_project_id)
-        board = Attention(NS(application=self.app, focus=NS(inbox=NS())))
-        result = self.app.invoke(ctx, 'signoffs_input_create', {'scope': 'global', 'request_key': 'worker',
-            'form': self.form, 'source': self.source}, {'idempotency_key': new_id()})
-        self.assertEqual(result.status, 'ok', result.error)
-        # Work that waits on the owner's answer is not ready for the worker's attention: the board stays
-        # quiet whatever the snooze says, until the answer comes.
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'empty')
-        for until in ('2999-01-01T00:00:00.000000Z', '2000-01-01T00:00:00.000000Z'):
-            with self.db.transaction() as uow:
-                uow.connection.execute("UPDATE tasks SET snoozed_until=? WHERE project_id IS NULL AND id='work'", (until,))
-            with self.db.read() as uow:
-                self.assertEqual(board.board_mode(uow, worker), 'empty')
-        self.answer(result.data['signoff'])
-        with self.db.read() as uow:
-            self.assertEqual(board.board_mode(uow, worker), 'normal')
-            delivered = uow.connection.execute('SELECT e.event_type FROM inbox_deliveries d JOIN inbox_events e ON e.id=d.event_id '
-                'WHERE d.agent_id=? AND e.source_type=\'signoffs\' AND e.source_id=?', (worker, result.data['signoff']['id'])).fetchall()
-            self.assertTrue(any('response_submitted' in row[0] for row in delivered))
-
     def test_the_coordinator_unlinks_and_withdraws_another_agents_request_and_a_peer_cannot(self):
         worker, peer, coordinator = new_id(), new_id(), new_id()
         with self.db.transaction() as uow:
-            for identity, role in ((worker, 'global-worker'), (peer, 'global-worker'), (coordinator, 'ordubashy')):
+            for identity, role in ((worker, 'session'), (peer, 'session'), (coordinator, 'ordubashy')):
                 uow.repository('principals').insert({'id': identity, 'kind': 'agent', 'display_name': role})
                 uow.repository('agent_profiles', project_id=None).insert({'agent_id': identity, 'principal_id': identity,
                     'name': identity, 'workspace': identity, 'profile_json': {'status': 'active',

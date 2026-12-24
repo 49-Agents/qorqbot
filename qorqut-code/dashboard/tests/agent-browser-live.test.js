@@ -388,11 +388,11 @@ async function launcher(browser, live) {
       throw Object.assign(new Error('This agent has no browser'), {code: live === 'stopped' ? 'browser_not_ready' : 'not_found'});
     };
   }, live);
-  for (const name of ['agent-viewbox.js', 'agent-browser-live.js', 'agent-browser.js']) await page.addScriptTag({path: path.join(__dirname, '../js', name)});
+  for (const name of ['agent-focus-surfaces.js', 'agent-browser-live.js', 'agent-browser.js']) await page.addScriptTag({path: path.join(__dirname, '../js', name)});
   await page.evaluate(() => {
     const pane = window.pane = {agentId: 'agent-1', workspaceScope: 'global', workspaceRole: 'global-worker'};
     _agpad = pane;
-    pane.focusSurfaces = agviewboxSurfacesMount(pane, document.querySelector('#row'));
+    pane.focusSurfaces = agfocusSurfacesMount(pane, document.querySelector('#row'));
     agbrowserDiscover(pane);
   });
   return page;

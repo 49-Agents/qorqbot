@@ -140,6 +140,25 @@ class StartFile(PreparationFixture):
                 flat = " ".join(agents.split())
                 self.assertEqual(flat.count("This work loop applies from the start of every conversation and after a handoff opening."), 1)
 
+    def test_a_sessions_start_file_has_no_work_loop_and_no_inbox_text(self):
+        self.real_work_loop()
+        self.coordinator = str(uuid4())
+        self.data["tools"] = [{"canonical_operation": "inbox_list", "available": True, "exposed_aliases": []}]
+        worker = self.agents(role="worker")
+        self.assertIn("# Work loop", worker)
+        session = self.agents(role="session")
+        for part in ("# Work loop", "Agent inbox", "queued responsibilities", NOTE, "agent_work_update", "todo_get"):
+            self.assertNotIn(part, session)
+        self.assertEqual(session.count(RULES), 1)
+        self.assertEqual(session.count(FACTS), 1)
+        self.assertIn("BRIEF.md", session)
+        files = preparation.build_projection(self.resolver, self.config, registration_id="reg-1",
+                                             endpoint="http://127.0.0.1:1096", interpreter=sys.executable).files
+        claude = files["CLAUDE.md"].decode()
+        self.assertIn("\n@AGENTS.md\n", claude)
+        for part in ("work loop", "Inbox", "inbox"):
+            self.assertNotIn(part, claude)
+
     def test_the_work_loop_for_ordubashy_leaves_out_what_is_addressed_to_the_other_agents(self):
         self.real_work_loop()
         self.coordinator = AGENT

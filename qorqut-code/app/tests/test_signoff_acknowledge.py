@@ -68,7 +68,7 @@ class AcknowledgeTests(unittest.TestCase):
         # It is the owner's alone and announces itself without being asked to.
         self.assertEqual(signoff['input']['response_policy'], 'owner_only')
         self.assertEqual((signoff['attention']['notify'], signoff['attention']['urgent'], signoff['attention']['blocking']), (1, 0, 0))
-        self.refused(self.post(self.agent('global-worker')), 'forbidden')
+        self.refused(self.post(self.agent('session')), 'forbidden')
         self.refused(self.post(self.ctx), 'forbidden')
 
     def test_it_asks_nothing_and_blocks_nothing(self):
@@ -221,7 +221,6 @@ class AcknowledgeTests(unittest.TestCase):
         _, second, _ = self.answered(ctx, 'partial-two')
         unknown, absent = 900001, 900002
         self.inbox.event_visible = lambda caller, row, uow: row['id'] != hidden
-        self.inbox.host.active_event_claim = lambda agent, identity, uow: identity == hidden
         result = self.clear(ctx, [unknown, second, hidden, absent, first], [{'event_id': hidden}, {'event_id': unknown}])
         self.assertEqual(result.status, 'ok', result.error)
         self.assertEqual(plain(result.data), {'acknowledged': [second, first], 'unavailable': [unknown, hidden, absent]})
@@ -242,10 +241,6 @@ class AcknowledgeTests(unittest.TestCase):
         self.assertEqual(self.pending(ctx), {blank, commented})
         bad_reference = self.clear(ctx, [unknown, blank], [{'event_id': unknown + 1}])
         self.refused(bad_reference, 'validation_error')
-        self.assertEqual(self.pending(ctx), {blank, commented})
-        self.inbox.host.active_event_claim = lambda agent, identity, uow: identity == blank
-        owned = self.clear(ctx, [unknown, blank, commented], [{'event_id': commented, 'message_id': note}])
-        self.refused(owned, 'event_owned_by_assignment')
         self.assertEqual(self.pending(ctx), {blank, commented})
 
     def test_a_returned_report_needs_its_own_new_note(self):
@@ -337,7 +332,7 @@ class AcknowledgeCommentTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.runtime = chats.build_runtime(Path(directory.name))
+        self.runtime = chats.with_schedules(chats.build_runtime(Path(directory.name)))
         self.addCleanup(self.runtime.database.close)
 
     def test_commenting_and_acknowledging_are_independent(self):

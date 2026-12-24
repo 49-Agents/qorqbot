@@ -211,6 +211,7 @@ test('a changed script becomes one complete new generation; the next load mixes 
   const first = await waitGeneration(page);
   assert.deepEqual(await page.evaluate(() => window.__notes), [], 'the first check is silent');
   await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
+  await page.locator('#app').click();
   await stopWorker(page);
   await postCheck(page);
   const note = await waitFor(() => page.evaluate(() => window.__notes.find(note =>
@@ -386,6 +387,7 @@ test('a script the index does not name is revalidated and updated', browserOnly,
   }, {message: 'the late script to be stored in the current generation'});
 
   await fsp.writeFile(path.join(root, 'js', 'late.js'), LATE_V2);
+  await page.locator('#app').click();
   await stopWorker(page);
   await postCheck(page);
   await waitFor(() => page.evaluate(() => window.__notes.some(note =>
@@ -419,6 +421,7 @@ test('a page keeps its own generation for lazy loads; a reload and a new page ta
 
   await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
   await fsp.writeFile(path.join(root, 'js', 'late.js'), LATE_V2);
+  await pageA.locator('#app').click();
   await stopWorker(pageA);
   await postCheck(pageA);
   await waitFor(() => pageA.evaluate(() => window.__notes.some(note =>
@@ -463,6 +466,7 @@ test('the first complete generation is silent; a later real change is announced'
   assert.deepEqual(await page.evaluate(() => window.__notes), [], 'the first check has nothing new to announce');
 
   await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
+  await page.locator('#app').click();
   await stopWorker(page);
   await postCheck(page);
   await waitFor(() => page.evaluate(() => window.__notes.some(note =>
@@ -470,4 +474,118 @@ test('the first complete generation is silent; a later real change is announced'
   const second = await waitGeneration(page);
   assert.notEqual(second.generation, first.generation);
   assert.match(await cached(page, '/js/one.js'), /v2/);
+});
+
+test('an early shell-updated without interaction reloads automatically into the new generation', browserOnly, async t => {
+  const {base, root} = await site(t);
+  const page = await open(await browserContext(t), base);
+  await ready(page);
+  await controlled(page);
+  await postCheck(page);
+  const first = await waitGeneration(page);
+
+  await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
+  await stopWorker(page);
+  await page.reload({waitUntil: 'load'});
+  assert.equal(await page.evaluate(() => window.__one), 'v1', 'initial reload draws the old generation');
+
+  // The post-load check finds the new generation within 15 s without interaction and reloads automatically once.
+  await page.waitForFunction(() => window.__one === 'v2');
+  const second = await generation(page);
+  assert.notEqual(second.generation, first.generation);
+  assert.deepEqual(await page.evaluate(() => window.__notes), [], 'no update card is shown after auto-reload');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('qorqbot.shellReloadedGeneration')), second.generation);
+});
+
+test('an early shell-updated after keydown, pointerdown, or input keeps the card instead of reloading', browserOnly, async t => {
+  const {base, root} = await site(t);
+  for (const interact of [
+    page => page.locator('#app').click(),
+    page => page.keyboard.press('KeyA'),
+    page => page.evaluate(() => document.body.dispatchEvent(new Event('input', {bubbles: true}))),
+  ]) {
+    const context = await browserContext(t);
+    const page = await open(context, base);
+    await ready(page);
+    await controlled(page);
+    await postCheck(page);
+    await waitGeneration(page);
+
+    await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
+    await stopWorker(page);
+    await page.reload({waitUntil: 'load'});
+    await interact(page);
+    await waitFor(() => page.evaluate(() => window.__notes.some(note =>
+      note.text === 'A new version of the app is ready')), {message: 'the update card after interaction'});
+    assert.equal(await page.evaluate(() => window.__one), 'v1', 'interaction prevented automatic reload');
+    assert.equal(await page.evaluate(() => sessionStorage.getItem('qorqbot.shellReloadedGeneration')), null);
+    await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V1);
+  }
+});
+
+test('the same generation is never auto-reloaded a second time', browserOnly, async t => {
+  const {base, root} = await site(t);
+  const page = await open(await browserContext(t), base);
+  await ready(page);
+  await controlled(page);
+  await postCheck(page);
+  await waitGeneration(page);
+
+  await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
+  await stopWorker(page);
+  await page.reload({waitUntil: 'load'});
+  await page.waitForFunction(() => window.__one === 'v2');
+  const reloadedGen = await page.evaluate(() => sessionStorage.getItem('qorqbot.shellReloadedGeneration'));
+  assert.ok(reloadedGen);
+
+  await page.evaluate(() => { window.__sameDocument = true; });
+  await page.evaluate(generation => {
+    navigator.serviceWorker.dispatchEvent(new MessageEvent('message', {data: {type: 'shell-updated', generation}}));
+  }, reloadedGen);
+  await page.waitForTimeout(200);
+  assert.equal(await page.evaluate(() => window.__sameDocument), true, 'did not reload a second time');
+  await waitFor(() => page.evaluate(() => window.__notes.some(note =>
+    note.text === 'A new version of the app is ready')), {message: 'falls back to update card when reload already happened'});
+});
+
+test('becoming visible after more than 60 s checks for updates and shows the card without auto-reloading', browserOnly, async t => {
+  const {base, root, state} = await site(t);
+  const context = await browserContext(t);
+  await context.addInitScript(() => {
+    const realNow = Date.now.bind(Date);
+    window.__timeOffset = 0;
+    Date.now = () => realNow() + window.__timeOffset;
+  });
+  const page = await open(context, base);
+  await ready(page);
+  await controlled(page);
+  await waitGeneration(page);
+
+  await fsp.writeFile(path.join(root, 'js', 'one.js'), ONE_V2);
+  await stopWorker(page);
+  state.requests.length = 0;
+
+  // Before 60 s, returning to the tab does not run the visibility check.
+  await page.evaluate(() => {
+    window.__timeOffset = 30 * 1000;
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'});
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'visible'});
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(200);
+  assert.deepEqual(state.requests, [], 'no visibility check before 60 s');
+
+  // After 60 s, becoming visible runs the check and shows the card (no automatic reload even without interaction).
+  await page.evaluate(() => {
+    window.__timeOffset = 65 * 1000;
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'});
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'visible'});
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await waitFor(() => page.evaluate(() => window.__notes.some(note =>
+    note.text === 'A new version of the app is ready')), {message: 'the update card from visibility check'});
+  assert.equal(await page.evaluate(() => window.__one), 'v1', 'visibility check does not auto-reload');
+  assert.ok(state.requests.includes('/js/one.js'), 'visibility check revalidated the shell');
 });

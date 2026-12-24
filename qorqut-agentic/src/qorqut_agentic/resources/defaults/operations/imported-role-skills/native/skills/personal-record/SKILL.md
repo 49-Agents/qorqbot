@@ -46,7 +46,7 @@ matter. `missing` lists the names you asked for that the record does not hold.
 ## A new or missing fact, for every agent except Ordubashy
 
 You cannot change the record. Pass a clear new personal fact to Ordubashy through
-the existing inbox, with the owner's own words, where and when they said it, and
+the existing inbox (a session: in a `session_report` of kind `question`), with the owner's own words, where and when they said it, and
 whether it corrects something the record holds. Do not keep a second profile in a
 note, a document or a table. If the record is unavailable, report that; do not
 create a replacement.

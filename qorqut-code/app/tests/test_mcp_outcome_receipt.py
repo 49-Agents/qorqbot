@@ -12,7 +12,7 @@ from qorqut.transport import mcp, mcp_presentation as presentation
 from qorqut_operations.application import batches
 from qorqut_operations.application.registry import OperationRegistry
 from qorqut_operations.contracts import DomainError
-from test_task_closure_actions import Caller, Harness
+from task_harness import Caller, Harness
 
 REPORT = "tasks_outcome_report"
 FUTURE = "2099-01-01T00:00:00.000000Z"
@@ -88,6 +88,7 @@ class OutcomeReceiptTests(Harness):
         self.assertEqual(siblings, [{key: o[key] for key in ("id", "revision", "state")}
                                     for o in full["outcomes"] if o["id"] != item["id"]])
         follow = receipt["next_read"]
+        self.assertTrue(follow["arguments"]["include_settled_outcomes"])
         reread = self.call(follow["operation"], follow["arguments"])["data"]["task"]
         self.assertEqual(reread["outcomes"], full["outcomes"])
         # Even when presentation cannot map the id, a successful replay stays successful and retains all evidence.

@@ -13,8 +13,7 @@ def current_manager(runtime, context, uow):
     """Shared proposal authority, without granting the Overseer role or evidence reader."""
     from qorqut.management.identity import configured_ordubashy
     ctx = runtime.application.current_context(context, uow)
-    if (ctx.principal_kind != 'agent' or ctx.source != 'mcp' or not ctx.session_registration_id
-            or ctx.delegation_binding_id is not None or ctx.delegation_assignment_id is not None):
+    if (ctx.principal_kind != 'agent' or ctx.source != 'mcp' or not ctx.session_registration_id):
         raise DomainError('forbidden', 'A current full manager registration is required')
     profile, row = runtime.resolver.profile(ctx.principal, connection=uow.connection)
     if (profile.agent_id not in {configured_ordubashy(uow),
@@ -34,8 +33,7 @@ def current_manager(runtime, context, uow):
 def current_overseer(runtime, context, uow, *, capability=None):
     """Resolve the current holder and its actual native credential on every use."""
     ctx = runtime.application.current_context(context, uow)
-    if (ctx.principal_kind != 'agent' or ctx.source != 'mcp' or not ctx.session_registration_id
-            or ctx.delegation_binding_id is not None or ctx.delegation_assignment_id is not None):
+    if (ctx.principal_kind != 'agent' or ctx.source != 'mcp' or not ctx.session_registration_id):
         raise DomainError('forbidden', 'A current full Overseer native registration is required')
     profile, row = runtime.resolver.profile(ctx.principal, connection=uow.connection)
     if profile.agent_id != active_role_holder(uow.connection, LEARNING_APPLIER_ROLE):

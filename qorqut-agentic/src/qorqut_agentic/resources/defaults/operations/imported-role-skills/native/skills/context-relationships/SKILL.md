@@ -62,7 +62,7 @@ own notes in its place, and a copy in your workspace does not count as filed. On
 transcript per upload; if one is over the size limit, upload it in consecutive parts
 whose titles say "part N of M". Your own notes on the call may go in a separate,
 untagged upload. If you cannot call `context_upload`, save the complete transcript and
-ask Ordubashy to upload that file's full text with `transcript: true`.
+ask Ordubashy to upload that file's full text with `transcript: true` (a session asks in a `session_report`).
 
 For a concrete,
 source-backed correction use `context_instruct` with the exact text, the people involved

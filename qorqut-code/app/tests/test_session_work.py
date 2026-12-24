@@ -614,16 +614,6 @@ class StopTests(Case):
         self.assertEqual(chat.opener.wake(profile, 'attention', wait=True, force=True), 'live')
         self.assertTrue(runtime.stop().clean)
 
-    def test_a_restart_by_an_agent_is_refused_during_a_stop_with_its_session_left_open(self):
-        runtime = self.boot()
-        agent_id = self.created['agents']['ordubashy']
-        self.hosts.seed(agent_id, 'old')
-        runtime.native_chat.stop_observer(LIMIT)
-        with self.assertRaises(DomainError) as refused:
-            runtime.terminal_control._execute({'agent_id': agent_id}, 'restart', None, None, 'key')
-        self.assertEqual(refused.exception.code, 'not_delivered')
-        self.assertEqual((self.hosts.calls, self.hosts.sessions[agent_id].conversation), ([], 'old'))
-
     def test_a_replacement_is_refused_before_its_close_once_the_service_takes_no_new_writes(self):
         runtime = self.boot()
         self.agent = self.created['agents']['ordubashy']

@@ -1,17 +1,54 @@
 """A real Tasks -> authenticated Signoff -> local SQLite effect, never a provider call."""
 from dataclasses import replace
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace as NS
 from uuid import uuid4
 
 from qorqut.inbox.private_conversations import PrivateConversations
+from qorqut.signoffs.ports import HostExecution, HostInputSources, HostPeers, HostReferences, HostTasks
 from qorqut_operations.authority import AuthorityGate, AuthorityLedger, TaskTitleAdapter
-from qorqut_operations.contracts import ChangeSet, DomainError
+from qorqut_operations.contracts import ChangeSet, DomainError, PolicyDecision
+from qorqut_operations.signoffs import ABSENT, SignoffPorts
+from qorqut_operations.signoffs.service import SignoffService
 from qorqut_operations.storage.database import Database
-from test_task_plans import PlanFixture
+from qorqut_operations.storage.locks import LockPaths
+from test_single_source import Fixture
 
 
-class TaskTitleAdapterTests(PlanFixture):
+class Policy:
+    """Allows every operation unless a test names another mode for it."""
+    def __init__(self, context_for):
+        self.modes, self.context_for = {}, context_for
+
+    def resolve(self, ctx, descriptor, targets, uow):
+        return PolicyDecision(self.modes.get(descriptor.name, 'allow'), 'test',
+                              {'global_capability': descriptor.global_capability} if descriptor.global_capability else {})
+
+
+class TitleAdapterFixture(Fixture):
+    def setUp(self):
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        base = Path(folder.name).resolve()
+        self.policy = self.app.policy = Policy(self.app.policy.context_for)
+        ports = SignoffPorts(execution=HostExecution(), peers=HostPeers(), tasks=HostTasks(), references=HostReferences(),
+                             platform=ABSENT, email=ABSENT, management=ABSENT, focus=ABSENT, sources=HostInputSources())
+        self.signoffs = self.app.signoffs = SignoffService(self.db, ports, locks=LockPaths.under(base / 'locks'))
+        self.signoffs.bind(self.app)
+        contribution = self.signoffs.contribution()
+        for entry in contribution.entries:
+            self.registry.declare(entry)
+        for descriptor in contribution.descriptors:
+            self.registry.register(descriptor)
+
+    def deciding_owner(self):
+        return replace(self.ctx(self.owner), source='dashboard')
+
+
+class TaskTitleAdapterTests(TitleAdapterFixture):
     def setUp(self):
         super().setUp()
         self.task_row = self.task(self.owner, 'Before')
@@ -257,7 +294,7 @@ class TaskTitleAdapterTests(PlanFixture):
         self.assertEqual(self.title(), 'Before')
 
 
-class DefaultOffTitleTests(PlanFixture):
+class DefaultOffTitleTests(TitleAdapterFixture):
     def test_legacy_stale_target_keeps_followup_and_refuses_application(self):
         self.policy.modes['tasks_update'] = 'signoff'
         task = self.task(self.owner, 'Before')

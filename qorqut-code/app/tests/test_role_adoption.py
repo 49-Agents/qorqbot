@@ -130,14 +130,13 @@ class RoleAdoptionTest(unittest.TestCase):
         owner_publishes(self.paths, self.export, "ordubashy", version, **options)
 
     def helper(self):
-        """An agent of the owner, with the release's role for a worker."""
-        ref, = sql(self.paths, "SELECT artifact_id, version, digest FROM artifacts WHERE kind='role' AND artifact_id='global-worker'")
+        """A session-role agent of the owner, created through the internal path (there is no create operation)."""
+        from qorqut.agents.internal_create import ensure_agent
+        ref, = sql(self.paths, "SELECT artifact_id, version, digest FROM artifacts WHERE kind='role' AND artifact_id='session'")
         with opened(self.paths, self.export) as (runtime, owner):
-            result = runtime.application.invoke(owner, "agents_create", {
-                "name": "helper", "display_name": "Helper", "role": dict(zip(("id", "version", "digest"), ref)), "plugins": [],
-                "assignment_brief": "Help the owner.", "scope": {"kind": "ecosystem", "global_capabilities": ["read_global_context"]}},
-                InvocationOptions(idempotency_key=new_id()))
-        self.assertEqual(result.status, "ok", result.error)
+            ensure_agent(runtime, name="helper", display_name="Helper", role=dict(zip(("id", "version", "digest"), ref)),
+                         plugins=[], assignment_brief="Help the owner.",
+                         scope={"kind": "ecosystem", "global_capabilities": ["read_global_context"]})
 
     def summary(self, done):
         return {item["name"]: item["summary"] for item in done["profiles"]}
@@ -158,7 +157,9 @@ class RoleAdoptionTest(unittest.TestCase):
         self.assertEqual(list(problems), ["ordubashy"], "the agent cannot be started with a skill that is gone")
         self.release(self.v(1, 0), journal_entry_archive="deny")
         done = self.step()
-        self.assertEqual(done["published"], [f"role ordubashy@{self.v(1, 0)}", "role ordubashy@2.0.1"])
+        # The release also publishes the new role `session`; the test is about the role the owner changed.
+        self.assertEqual([item for item in done["published"] if item != "role session@1.0.0"],
+                         [f"role ordubashy@{self.v(1, 0)}", "role ordubashy@2.0.1"])
         self.assertEqual(self.summary(done), {"ordubashy": [
             f"role ordubashy 2.0.0 -> 2.0.1, release {self.v(1, 0)} with the owner's changes", "kept: tools tasks_comment",
             "could not be kept: skills old-habit"]})
@@ -201,7 +202,8 @@ class RoleAdoptionTest(unittest.TestCase):
         self.owner_publishes(self.v(1, 0), rules={"tasks_comment": "deny"})
         self.release(self.v(1, 0), journal_entry_archive="deny")
         done = self.step()
-        self.assertEqual(done["published"], [f"role ordubashy@{self.v(1, 1)}"])
+        self.assertEqual([item for item in done["published"] if item != "role session@1.0.0"],
+                         [f"role ordubashy@{self.v(1, 1)}"])
         rules = pinned(self.paths, "ordubashy")[1]["default_tool_policy"]
         self.assertEqual([rules[name] for name in ("learnings_extract", "tasks_comment", "journal_entry_archive")],
                          ["allow", "deny", "deny"])
@@ -209,7 +211,7 @@ class RoleAdoptionTest(unittest.TestCase):
 
     def test_an_agent_that_its_role_stops_fails_the_step_with_its_name(self):
         self.helper()
-        owner_publishes(self.paths, self.export, "global-worker", "1.0.0", gone_skill=True, named="old-helper")
+        owner_publishes(self.paths, self.export, "session", "1.0.0", gone_skill=True, named="old-helper")
         with self.assertRaises(DomainError) as refused:
             self.step()
         self.assertEqual(refused.exception.code, "agent_unusable")
@@ -232,16 +234,16 @@ class RoleAdoptionTest(unittest.TestCase):
 
     def test_an_agent_that_something_else_stopped_is_only_named_and_stays_as_it_was(self):
         self.helper()
-        owner_publishes(self.paths, self.export, "global-worker", "2.0.0", rules={"tasks_comment": "deny"})
+        owner_publishes(self.paths, self.export, "session", "2.0.0", rules={"tasks_comment": "deny"})
         sql(self.paths, "UPDATE agent_profiles SET profile_json=json_set(profile_json, '$.plugins', json(?)) "
-                        "WHERE json_extract(profile_json, '$.role.id')='global-worker'",
+                        "WHERE json_extract(profile_json, '$.role.id')='session'",
             (json.dumps([{"id": "gone-plugin", "version": "1.0.0", "digest": "sha256:" + "0" * 64, "config": {}}]),))
-        path = self.export / ROLES / "global-worker/role.yaml"
+        path = self.export / ROLES / "session/role.yaml"
         path.write_text(path.read_text().replace("\nversion: 1.", "\nversion: 11."))
         named, = self.step()["named"]
         self.assertEqual(named, "The agent helper cannot be started with this release: its plugin gone-plugin is not published any "
                                 "more. Its role was not updated. The next update tries again.")
-        self.assertEqual(pinned(self.paths, "global-worker")[0]["version"], "2.0.0")
+        self.assertEqual(pinned(self.paths, "session")[0]["version"], "2.0.0")
 
 
 if __name__ == "__main__":

@@ -351,7 +351,7 @@ class GlobalBriefIdentity(BriefIdentity, unittest.TestCase):
         self.assertEqual(old['decision']['notes'], visibility.ANSWER)
 
     def test_legacy_original_precedes_a_visible_duplicate_but_keeps_individual_receipts(self):
-        former = self.agent('global-worker')
+        former = self.agent('session')
         with self.db.transaction() as uow:
             repo = uow.repository('signoffs', project_id=None)
             row = repo.get(self.brief['id'])

@@ -28,7 +28,7 @@ class AccessTest(unittest.TestCase):
         env = Env(self)
         self.assertEqual(env.require(env.coordinator)["team_id"], "T1")
         for who, ctx in (("owner", env.owner), ("worker", env.worker), ("other ordubashy", env.rt.other),
-                         ("project scope", env.project_ctx()), ("delegated", env.delegated_ctx())):
+                         ("project scope", env.project_ctx())):
             with self.subTest(who):
                 with self.assertRaises(DomainError) as raised:
                     env.require(ctx)
@@ -92,7 +92,7 @@ class AccessTest(unittest.TestCase):
         self.assertEqual(policy(OPERATION, {}, {OPERATION: "signoff"}, rules, role_id="ordubashy", scope="global", resolve=None).mode, "signoff")
         self.assertEqual(policy(OPERATION, {}, {OPERATION: "allow"}, rules, role_id="ordubashy", scope="global", resolve=None).mode, "signoff")
         self.assertEqual(policy(OPERATION, {}, {OPERATION: "deny"}, rules, role_id="ordubashy", scope="global", resolve=None).mode, "deny")
-        for role in ("global-worker", "learning-applier", "project-worker"):
+        for role in ("session", "learning-applier", "project-worker"):
             self.assertEqual(policy(OPERATION, {OPERATION: "allow"}, {OPERATION: "signoff"}, rules, role_id=role, scope="global",
                                     resolve=None).mode, "deny", role)
         self.assertEqual(policy(OPERATION, {}, {OPERATION: "signoff"}, rules, role_id="ordubashy", scope="project", resolve=None).mode, "deny")
@@ -204,9 +204,8 @@ class ApprovalTest(unittest.TestCase):
         narrowing = PrivateSignoffVisibility(slack.private_signoffs())
         with env.rt.database.read() as uow:
             hidden = {who: OPERATION in narrowing.narrow(ctx, uow)[1] for who, ctx in (
-                ("bound", env.coordinator), ("owner", env.owner), ("other ordubashy", env.rt.other), ("worker", env.worker),
-                ("delegated", env.delegated_ctx()))}
-        self.assertEqual(hidden, {"bound": False, "owner": False, "other ordubashy": True, "worker": True, "delegated": True})
+                ("bound", env.coordinator), ("owner", env.owner), ("other ordubashy", env.rt.other), ("worker", env.worker))}
+        self.assertEqual(hidden, {"bound": False, "owner": False, "other ordubashy": True, "worker": True})
 
     def test_approval_queues_exactly_one_job_and_posts_nothing(self):
         env = Env(self)

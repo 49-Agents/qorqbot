@@ -3,7 +3,7 @@
 Every family is read through its own canonical reader (or its domain's authorized neutral item read), never through
 an arbitrary content reader: Tasks through ``tasks_get``/``tasks_list``, Signoffs through ``signoffs_get``, Actions
 through ``actions_get``, documents/people/topics through the neutral resolver, tables through ``tables_get``, routines
-through ``routines_get`` (Global included), and stored reminders through ``owner_reminders_list``.
+through the routine's script schedule (Global included; read as a host read, gated by ``schedules_get``), and stored reminders through the reminder's own row and its schedule (a host read, no tool).
 
 The page is a real bounded keyset window over one SQL union of *identities and sort metadata only*: each family
 selects ``(updated_at, type, true owning scope, canonical id)``, owned and explicitly linked rows are merged by that
@@ -30,6 +30,7 @@ from qorqut_operations.contracts import DomainError, InvocationOptions, canonica
 from qorqut_operations.documents.journal_access import JOURNAL_KINDS
 from qorqut_operations.items import UNAVAILABLE as ITEM_UNAVAILABLE
 from qorqut_operations.projects.links import ProjectTarget
+from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.tasks.schema import CLOSED_STATES
 
 from . import access
@@ -145,6 +146,24 @@ class Inventory:
         self.application.authorize(ctx, descriptor, (), uow, namespace=namespace)
         return descriptor.read(ctx, arguments, InvocationOptions(), uow)
 
+    def _script(self, ctx, identity, arguments, uow):
+        """One routine (a script schedule joined to its definition), for a caller who may read schedules in exactly that scope."""
+        descriptor = self.application.registry.get("schedules_get")
+        namespace = "global" if arguments.get("scope") == "global" else "project:" + (ctx.project_id or "")
+        self.application.authorize(ctx, descriptor, (), uow, namespace=namespace)
+        row = uow.connection.execute(
+            "SELECT r.*, s.revision, s.status, s.paused_reason, s.when_json, s.next_at, s.updated_at FROM routines r "
+            "JOIN schedules s ON s.id = r.id WHERE r.id = ?", (identity,)).fetchone()
+        if row is None:
+            raise DomainError("not_found", "Routine does not exist in this scope")
+        value = decode_row(row)
+        if value["project_id"] is None and "manage_global_routines" not in ctx.global_capabilities:
+            # A Global routine's program, arguments and metadata are the owner's, as every routines_* tool held them.
+            raise DomainError("forbidden", "Global routines need the manage_global_routines capability")
+        when = value.pop("when_json")
+        return {**value, "when": when, "schedule": when.get("cron"), "timezone": when.get("timezone"),
+                "program": value["job_kind"], "arguments": value["arguments_json"]}
+
     @staticmethod
     def scope_context(ctx, scope):
         return replace(ctx, project_id=scope, review_project_id=scope)
@@ -199,7 +218,7 @@ class Inventory:
                          label=row.get("name") or row["id"], revision=row.get("revision") or 1,
                          resource_type="routines", state=row.get("status"), summary=row.get("schedule"),
                          created_at=row.get("created_at"), updated_at=row.get("updated_at"),
-                         archived=bool((row.get("metadata_json") or {}).get("retired")))
+                         archived=row.get("status") == "ended" or bool((row.get("metadata_json") or {}).get("retired")))
 
     def from_reminder(self, uow, row, project_id):
         return self.base(uow, type="reminder", id=row["reminder_id"], project_id=project_id,
@@ -259,8 +278,8 @@ class Inventory:
             add("SELECT updated_at ts,'table' type,COALESCE(project_id,'') scope,id,1 owned,0 linked,NULL link_id,"
                 "NULL link_revision FROM data_tables WHERE project_id IS ?", (scan,))
         if enabled("automation") and (not wanted or wanted == "routine"):
-            add("SELECT updated_at ts,'routine' type,COALESCE(project_id,'') scope,id,1 owned,0 linked,NULL link_id,"
-                "NULL link_revision FROM routines WHERE project_id IS ?", (scan,))
+            add("SELECT s.updated_at ts,'routine' type,COALESCE(r.project_id,'') scope,r.id,1 owned,0 linked,NULL link_id,"
+                "NULL link_revision FROM routines r JOIN schedules s ON s.id=r.id WHERE r.project_id IS ?", (scan,))
         if enabled("other"):
             if not wanted or wanted == "reminder":
                 # The owner's reminders in this one scope; the caller's identity gate (owner or configured Ordubashy) already ran.
@@ -331,7 +350,7 @@ class Inventory:
                                 WHERE x.project_id IS l.target_project_id AND x.id=l.target_id)
             WHEN 'table' THEN (SELECT COALESCE(x.updated_at,x.created_at) FROM data_tables x
                                WHERE x.project_id IS l.target_project_id AND x.id=l.target_id)
-            WHEN 'routine' THEN (SELECT COALESCE(x.updated_at,x.created_at) FROM routines x
+            WHEN 'routine' THEN (SELECT COALESCE(s.updated_at,x.created_at) FROM routines x JOIN schedules s ON s.id=x.id
                                  WHERE x.project_id IS l.target_project_id AND x.id=l.target_id)
             WHEN 'reminder' THEN (SELECT x.created_at FROM reminders x WHERE x.id=l.target_id)
             WHEN 'project' THEN (SELECT COALESCE(x.updated_at,x.created_at) FROM projects x WHERE x.id=l.target_id)
@@ -405,7 +424,7 @@ class Inventory:
             arguments = {"routine_id": identity}
             if scope is None:
                 arguments["scope"] = "global"
-            row = self.read(owned_ctx, "routines_get", arguments, uow)["routine"]
+            row = self._script(owned_ctx, identity, arguments, uow)
             if row.get("project_id") != scope or row.get("namespace") != ("global" if scope is None else scope):
                 raise DomainError("not_found", "Routine does not exist in this scope")
             return self.from_routine(uow, row)
@@ -456,10 +475,23 @@ class Inventory:
             raise DomainError("not_found", "Action does not exist")
         return source_ctx, stored
 
+    @staticmethod
+    def reminder_row(uow, identity, scope):
+        """The owner's reminder in exactly one scope, from its row and its schedule; None when it is not there. The caller's
+        identity gate (owner or configured Ordubashy) already ran."""
+        row = uow.connection.execute(
+            "SELECT r.id,r.text,r.due_at,r.current_occurrence_id,s.revision,s.status,s.next_at FROM reminders r "
+            "JOIN schedules s ON s.id=r.id WHERE r.id=? AND r.project_id IS ? "
+            "AND r.recipient_id=(SELECT owner_principal_id FROM installation WHERE id='service')", (identity, scope)).fetchone()
+        if row is None:
+            return None
+        due = row["current_occurrence_id"] is not None
+        state = "ended" if row["status"] == "ended" else ("due" if due else "scheduled")
+        return {"reminder_id": row["id"], "revision": row["revision"], "text": row["text"], "state": state,
+                "at": row["due_at"] if due else row["next_at"]}
+
     def _reminder(self, ctx, identity, scope, uow):
-        result = self.read(ctx, "owner_reminders_list",
-                           {"scope": "project" if scope else "global", "reminder_id": identity}, uow)
-        row = next((value for value in result.get("reminders", []) if value["reminder_id"] == identity), None)
+        row = self.reminder_row(uow, identity, scope)
         if row is None:
             raise DomainError("not_found", "Reminder does not exist in this scope")
         return row
@@ -746,14 +778,9 @@ class Inventory:
         if kind == "table":
             return self.read(own, "tables_get", {"table_id": identity, **({"scope": "global"} if scope is None else {})}, uow)
         if kind == "routine":
-            return self.read(own, "routines_get", {"routine_id": identity, **({"scope": "global"} if scope is None else {})}, uow)
+            return {"routine": self._script(own, identity, {"routine_id": identity, **({"scope": "global"} if scope is None else {})}, uow)}
         if kind == "reminder":
-            result = self.read(own, "owner_reminders_list",
-                               {"scope": "project" if scope else "global", "reminder_id": identity}, uow)
-            stored = next((value for value in result.get("reminders", []) if value["reminder_id"] == identity), None)
-            if stored is None:
-                raise DomainError("not_found", "Reminder does not exist in this scope")
-            return {"reminder": stored}
+            return {"reminder": self._reminder(own, identity, scope, uow)}
         if kind == access.PROJECT_TYPE:
             _, row = access.guard(ctx, self.application, uow, project_id=identity)
             return {"project": access.project_view(row, uow)}

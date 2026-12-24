@@ -31,8 +31,7 @@ class RoutineCostRepairTest(unittest.TestCase):
             uow.repository("projects").insert({"id": self.project, "slug": "harbor", "name": "Harbor", "workspace": "harbor"})
             uow.repository("routines", project_id=self.project).insert({
                 "namespace": self.project, "id": routine, "project_id": self.project, "name": "Learnings", "scope": "project",
-                "target": "root", "schedule": "0 9 * * *", "timezone": "UTC", "status": "active",
-                "job_kind": "learnings.extract", "arguments_json": {}, "timeout_seconds": 60, "metadata_json": {}})
+                "target": "root", "job_kind": "learnings.extract", "arguments_json": {}, "timeout_seconds": 60, "metadata_json": {}})
             uow.repository("routine_runs", project_id=self.project).insert({
                 "id": self.run_id, "namespace": self.project, "routine_id": routine, "project_id": self.project,
                 "trigger": "schedule", "state": "succeeded", "started_at": START, "finished_at": END,

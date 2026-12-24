@@ -112,7 +112,7 @@ class ExtensionTools:
     def caller(self, ctx, uow):
         """Exactly the configured Ordubashy in person, in Global."""
         ctx = self.app.current_context(ctx, uow)
-        if (ctx.principal_kind != "agent" or ctx.delegation_assignment_id is not None or ctx.project_id is not None
+        if (ctx.principal_kind != "agent" or ctx.project_id is not None
                 or configured_ordubashy(uow) != ctx.principal_id):
             raise DomainError("forbidden", ONLY_ORDUBASHY)
         return ctx

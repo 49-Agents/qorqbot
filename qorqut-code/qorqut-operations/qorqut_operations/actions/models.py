@@ -92,7 +92,7 @@ REF_KEY = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 
 def refs(values) -> dict:
-    """Named string references kept with an Action (typed evidence, the linked task, delegation provenance, source facts)."""
+    """Named string references kept with an Action (typed evidence, the linked task, source facts)."""
     if not isinstance(values, dict) or any(not isinstance(key, str) or not REF_KEY.fullmatch(key) or not isinstance(value, str)
                                            or not value or len(value) > 4000 for key, value in values.items()):
         invalid("Action references must be named non-empty strings")

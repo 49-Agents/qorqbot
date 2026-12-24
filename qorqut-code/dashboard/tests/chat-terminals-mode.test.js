@@ -39,10 +39,10 @@ test('only execution "terminal" is a terminal agent; anything else is a managed 
 // ---- the wording of a terminal agent, through the real Chat code
 function chatParts({session, entries = 0, inputs = 0, viewing = true, local = false, withModule = true, openTerminal = true}) {
   const body = between('  const hasHistory = ', '  // ---- slash commands') + between('  function emptyState() {', '  // ---- managed runtime') + between('  const sessionLineText = ', '  // One repaint');
-  return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'agentTerminalView', 'options', 'earlier', 'shownInChat',
+  return new Function('session', 'label', 'agentRuntime', 'viewingLive', 'entries', 'shownInputs', 'hasLocal', 'GLOBAL_CHAT_INFLIGHT', 'composerScope', 'GLOBAL_CHAT_OPENING', 'agentId', 'agentTerminalView', 'options', 'earlier', 'shownInChat', 'readOnly',
     `${body}; return {sessionSummary, emptyState, sessionLineText, hasHistory};`)(session, 'Ada', runtime, () => viewing,
     new Map(Array.from({length: entries}, (_, i) => [`e${i}`, {id: `e${i}`, speaker: 'user'}])), {length: inputs}, local,
-    {has: () => false}, 'scope', {has: () => false}, 'agent-1', withModule ? terminalView : undefined, openTerminal ? {openTerminal() {}} : {}, [], () => true);
+    {has: () => false}, 'scope', {has: () => false}, 'agent-1', withModule ? terminalView : undefined, openTerminal ? {openTerminal() {}} : {}, [], () => true, false);
 }
 const words = options => { const chat = chatParts(options), summary = chat.sessionSummary(), empty = chat.emptyState(); return {key: summary.key, summaryLine: summary.line, empty, shown: terminalView.isTerminal(options.session) ? terminalView.sessionLineText(summary, empty) : chat.sessionLineText(summary, empty)}; };
 
@@ -106,7 +106,7 @@ test('a managed payload reads exactly as without the module', () => {
 test('canSend: a terminal agent takes a message only when live and the conversation shown is the live one; a closed managed one still opens', () => {
   const canSendSource = between('  const canSend = () =>', '  const selectedFiles');
   const make = (session, viewing, withModule = true) => new Function('session', 'viewingLive', 'pairedHost', 'finished', 'agentRuntime', 'agentTerminalView',
-    `${canSendSource}; return canSend;`)(session, () => viewing, null, false, runtime, withModule ? terminalView : undefined)();
+    `const readOnly = false; ${canSendSource}; return canSend;`)(session, () => viewing, null, false, runtime, withModule ? terminalView : undefined)();
   assert.equal(make(terminal(), true), true);
   assert.equal(make(terminal(), false), false, 'live, but another conversation is shown');
   assert.equal(make(offline(), false), false, 'offline: can_send is false');
@@ -124,7 +124,7 @@ test('no Stop block and no question cards for a terminal agent', () => {
     const fakeRuntime = {createBar: () => { calls.bars++; return {el: {}, update() {}, dispose() {}}; }};
     const sessionLine = {parentNode: {insertBefore() {}}};
     new Function('agentRuntime', 'label', 'sessionLine', 'liveBinding', 'paintSession', 'load', 'showBanner', 'cleanups', 'coreData', 'post', 'base', 'contextStatus', 'agentTerminalView', 'session', 'view',
-      `const viewingLive = () => true; let managedBar = null; let conversationMenu = null; let finished = false; ${sync}; syncManaged();`)(
+      `const readOnly = false, viewingLive = () => true; let managedBar = null; let conversationMenu = null; let finished = false; ${sync}; syncManaged();`)(
       fakeRuntime, 'Ada', sessionLine, () => null, () => {}, () => {}, () => {}, [], r => r, async () => ({}), '/chat', null, terminalView, session, null);
     return calls;
   };

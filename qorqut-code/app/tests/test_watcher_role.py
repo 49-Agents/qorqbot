@@ -15,7 +15,6 @@ import yaml
 
 import no_real_clients  # noqa: F401 - before every product import
 import qorqut_agentic
-from qorqut_operations.contracts import InvocationOptions, new_id, plain
 from qorqut_operations.global_agents import REPEATABLE_GLOBAL_ROLES, SUPPORTED_GLOBAL_ROLES
 
 from qorqut.agents.roles import WATCHER_ROLE, profile_role
@@ -31,7 +30,7 @@ BRIEF = ROLE_SOURCE / "roles/imported-roles/native/roles/watcher/BRIEF.md"
 CONTRACT = REPOSITORY / "qorqut-code/docs/WATCHER.md"
 # What the fresh installation stores as the Watcher's assignment: the packaged line, not the role brief.
 ASSIGNMENT = "Every 4 hours, find work that was dropped and tell Ordubashy. Read only."
-ROLES_IN_THE_RELEASE = {"ordubashy", "global-worker", "learning-applier", "watcher"}
+ROLES_IN_THE_RELEASE = {"ordubashy", "session", "learning-applier", "watcher"}
 
 
 class RolePackageTest(unittest.TestCase):
@@ -56,7 +55,7 @@ class RolePackageTest(unittest.TestCase):
         from qorqut.agentic.inventory import ROLE_IDS
         from qorqut.bootstrap.initialize import ROLES
 
-        self.assertEqual(set(ROLE_IDS), ROLES_IN_THE_RELEASE)
+        self.assertEqual(set(ROLE_IDS) - {"global-worker"}, ROLES_IN_THE_RELEASE)  # the retired role stays readable in older witnessed sources
         self.assertEqual(set(ROLES), ROLES_IN_THE_RELEASE)
         sources = json.loads((REPOSITORY / "qorqut-code/app/package-sources.json").read_text(encoding="utf-8"))
         self.assertEqual({name for name, entry in sources.items() if entry["kind"] == "role"}, ROLES_IN_THE_RELEASE)
@@ -139,16 +138,38 @@ class SeededWatcherTest(unittest.TestCase):
             published = self.runtime.resolver.catalog.get("role", profile["role"], connection=uow.connection)
         self.assertEqual((published.id, published.skills), (WATCHER_ROLE, ()))
 
-    def test_a_second_watcher_is_refused(self):
-        pin = self.profile(self.created["agents"]["watcher"])["role"]
-        arguments = {"name": "watcher-two", "display_name": "Watcher Two", "role": pin,
-                     "scope": {"kind": "ecosystem", "global_capabilities": ["read_global_context"]},
-                     "assignment_brief": ASSIGNMENT, "plugins": []}
+    def test_a_fresh_install_has_the_three_global_agents_and_no_create_operation(self):
+        from qorqut.bootstrap.initialize import AGENTS, AGENT_CAPABILITIES
+
+        self.assertEqual(set(self.created["agents"]), {"ordubashy", "learning-applier", "watcher"})
+        self.assertFalse(self.runtime.registry.known("agents_create"))
+        for role, name, display_name, assignment in AGENTS:
+            with self.subTest(role=role):
+                identity = self.created["agents"][role]
+                profile = self.profile(identity)
+                self.assertEqual(profile["role"]["id"], role)
+                self.assertEqual((profile["name"], profile["display_name"], profile["assignment_brief"]),
+                                 (name, display_name, assignment))
+                self.assertEqual(set(profile["scope"]["global_capabilities"]), set(AGENT_CAPABILITIES[role]))
+                self.assertEqual(profile["status"], "active")
+                self.assertTrue((self.paths.operations / "agents" / identity / "PLAN.md").is_file())
+
+    def test_an_interrupted_create_is_completed_by_the_next_ensure_watcher(self):
+        from qorqut.watcher.seed import ensure_watcher
+
+        watcher = self.created["agents"]["watcher"]
+        plan = self.paths.operations / "agents" / watcher / "PLAN.md"
+        # The state a crash leaves between the profile transaction and the files: the profile row, no PLAN.md, no record.
+        plan.unlink()
+        with self.runtime.database.transaction() as uow:
+            uow.connection.execute("DELETE FROM documents WHERE owning_agent_id=?", (watcher,))
         with self.runtime.owned_preparation():
-            result = self.runtime.application.invoke(self.context, "agents_create", arguments,
-                                                     InvocationOptions(idempotency_key=new_id()))
-        self.assertEqual(result.status, "error")
-        self.assertEqual(plain(result.error)["code"], "roster_conflict")
+            self.assertEqual(ensure_watcher(self.runtime, self.context, role_ref=self.profile(watcher)["role"]), watcher)
+            self.assertEqual(ensure_watcher(self.runtime, self.context, role_ref=self.profile(watcher)["role"]), watcher)
+        self.assertTrue(plan.is_file())
+        with self.runtime.database.read() as uow:
+            rows = uow.connection.execute("SELECT path FROM documents WHERE owning_agent_id=?", (watcher,)).fetchall()
+        self.assertEqual([row["path"] for row in rows], [f"agents/{watcher}/PLAN.md"])
 
     def test_the_offline_adoption_step_creates_the_watcher_once_and_then_nothing(self):
         from qorqut.migration import package_adoption as adoption

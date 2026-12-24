@@ -12,7 +12,7 @@ function roster(){
  const current=()=>true,overseerRole=()=>false,testingModeEnabled=()=>true;
  const enterComingSoon=()=>{},leaveComingSoon=()=>{},paintSelection=()=>{},disposeChat=()=>{},ls=()=>{};
  const agentWorkspaceCanLeave=p=>api.guard(p),agpadRequestView=(p,v)=>api.request(p,v),agpadShownView=p=>p?.view;
- const mountAgentView=()=>{},agviewboxReveal=()=>{};
+ const mountAgentView=()=>{};
  const agpadMount=(name,el,opts)=>{_agpad={agentId:opts.agentId,view:opts.initialView||'focus'};};
  const $=(selector)=>selector==='.global-agents'?root:{};
  ${selectCode}\n${openCode}

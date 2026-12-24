@@ -230,7 +230,6 @@ class Stack:
                 mock.patch.object(NativeChat, "_target", lambda chat, uow, principal_id, agent_id: self.target(principal_id, agent_id)),
                 mock.patch.object(chat_module, "require_protected_control", lambda uow, principal, kind, agents: None),
                 mock.patch.object(chat_module, "installation_owner", lambda uow: OWNER),
-                mock.patch.object(arbiter_module, "forward_owner_message", mock.Mock()),
                 mock.patch("qorqut.management.identity.configured_ordubashy", return_value=None),
                 mock.patch("qorqut.agents.attention.enrolled_board", return_value=False),
                 mock.patch("qorqut.management.identity.installation_owner", return_value=OWNER)):

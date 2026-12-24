@@ -7,7 +7,6 @@ from uuid import uuid4
 from qorqut_operations.records import public_ids
 
 import test_signoff_scope_lookup as fixture
-from test_task_project_lookup import Delegation
 
 
 class SignoffIdPrefixes(unittest.TestCase):
@@ -113,19 +112,6 @@ class SignoffIdPrefixes(unittest.TestCase):
             missing = self.call('signoffs_get', {'signoff_id': 'fedcba'})
         self.assertEqual(len(missing.error['details']['options']), 10)
         self.assertLessEqual(authorize.call_count, 11)
-
-    def test_a_bound_worker_searches_only_assigned_signoffs(self):
-        allowed = self.named('aabbcc11-1111-4111-8111-111111111111', self.alpha, 'Allowed')
-        hidden = self.named('aabbcc22-2222-4222-8222-222222222222', self.alpha, 'Unassigned')
-        delegation = Delegation(self.agent, self.alpha, ('signoffs_get',), ())
-        worker = fixture.SignoffScopeLookupTests.worker(self, delegation)
-        delegation.assignment_row['scope_json']['record_ids']['signoffs'] = {allowed['id']}
-        result = self.call('signoffs_get', {'signoff_id': 'aabbcc'}, ctx=worker)
-        self.assertEqual(result.status, 'ok', result.to_dict())
-        self.assertEqual(result.data['signoff']['id'], allowed['id'])
-        missing = self.call('signoffs_get', {'signoff_id': 'fedcba'}, ctx=worker)
-        self.assertNotIn(hidden['id'], str(missing.error))
-        self.assertNotIn('Unassigned', str(missing.error))
 
     def test_owner_session_search_is_limited_to_its_project(self):
         own = self.named('babbcc11-1111-4111-8111-111111111111', self.alpha, 'Own project')

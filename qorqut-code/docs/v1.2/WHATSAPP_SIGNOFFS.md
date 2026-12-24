@@ -62,7 +62,7 @@ Nothing else can send:
 * The owner calling `whatsapp_send` directly is refused (`_access`): the operation exists only to propose.
 * Every other agent, role, delegated identity, project scope or unbound Ordubashy is refused by the operation and, one
   layer earlier, by policy.
-* The program behind it, `whatsapp.send`, cannot be scheduled: `routines_create` refuses it (new engine flag
+* The program behind it, `whatsapp.send`, cannot be scheduled: `schedules_script_set` refuses it (new engine flag
   `Program.routine_allowed=False`), and a job row written without a matching applied owner Signoff is refused at dispatch.
 * The connector's `whatsapp_read` MCP and its read socket have no send path; a send request on the read socket is refused
   as before.
@@ -157,7 +157,7 @@ Both are additive, generic and default to the previous behavior:
 
 * `SignoffPorts.narrowing` (commit `2975533`): a host-supplied predicate that can only *remove* rows from every Signoff read
   (`AND (<one balanced predicate>)`, validated: no `;`, `--` or `/*`, placeholders match parameters). It grants nothing.
-* `Program.routine_allowed` (commit `4dbaebc`): a program that is not routine-allowed cannot be named by `routines_create`;
+* `Program.routine_allowed` (commit `4dbaebc`): a program that is not routine-allowed cannot be named by `schedules_script_set`;
   it is not part of the program definition digest.
 
 ## Transport and the same-UID limitation

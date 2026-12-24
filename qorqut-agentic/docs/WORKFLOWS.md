@@ -211,12 +211,11 @@ or a move of the store to another computer. In a Qorqut installation, marking th
 step done and skipping it are then both refused (`s1` is the step's ID):
 
 ```text
-The plan refused this change: step 's1' is not ready
-The plan refused this change: step 's1' is being verified; it can be skipped once its check has ended
+The run refused this change: step 's1' is not ready
+The run refused this change: step 's1' is being verified; it can be skipped once its check has ended
 ```
 
-A workflow run's answers begin with `The run refused this change:` instead. The
-same answers are given while a check really runs. The person who owns the
+The same answers are given while a check really runs. The person who owns the
 computer ends a stuck check:
 
 1. Make sure that the old tool is no longer running, also on the old computer if
@@ -256,7 +255,7 @@ The engine stores and returns them; it never acts on them.
 - The view's `run` is `{session, add?, add_ref?}`: `session` is `current` when the
   definition does not say, and `add` is the text to add to the run's first
   message, resolved from the frozen entry when the definition used `add_ref`.
-  Every run has this block, plan runs with the default session only.
+  Every run has this block.
 - `output_schema` is the schema a result must match, or `null`, and
   `output_description` the `description` its `output` block carries, or `null`
   (the schema and the description are as frozen when the run started); `output`
@@ -272,12 +271,12 @@ is completed (every step completed or skipped); any other state is
 `state_conflict`, as is a second result under another operation ID. `summary`
 is text of at most 4000 characters. When the workflow has an `output.schema`
 the value must match it, else `invalid_request` with the validation message and
-the issues in its details; a plan run has no schema and accepts any JSON value.
+the issues in its details.
 The same operation ID with the same request returns the stored result.
 
 ## Step fields
 
-A step of a saved workflow or a plan carries `check`, `notify`, `context` and
+A step of a saved workflow carries `check`, `notify`, `context` and
 `hooks` when it declares them. The view returns each on every step: `check` (a
 `verifier` shows as its tool check, no check is `null`), `notify` (`null` when
 absent), `context` as declared (`[]` when absent), `hooks` (`{}` when absent) and
@@ -286,9 +285,7 @@ absent), `context` as declared (`[]` when absent), `hooks` (`{}` when absent) an
 When the run starts, the engine freezes the text of every `ref`, `text_ref` and
 `add_ref` with its revision, and pins the definition and code revision of every
 tool a `check`, `context` source or hook names, as it does for instructions and
-verifiers. Later edits to the entries affect later runs only. A plan that names
-an entry it cannot use (missing, of the wrong kind, or outside its selection) is
-an `invalid_request`.
+verifiers. Later edits to the entries affect later runs only.
 
 A **ready** step in `ready_steps` adds `context`, the resolved sources in
 declared order:
@@ -345,34 +342,8 @@ take data. A repeated call under the same operation ID returns the stored result
 and does not run the tool again, even after an interruption: a retry reads the
 tool's receipt first.
 
-## Plan runs
+## Skipping and review
 
-A plan run has no catalog entry. The host hands over an ordered list of step
-instructions and the run is stored like any other, with `workflow_ref` set to
-`task-plan` (no slash, so it can never name a catalog entry):
-
-- `start_plan(steps, actor, origin, operation_id, selection=None)` starts it.
-  Steps get the IDs `s1`, `s2`, ... and each depends on the one before. `origin`
-  names the host record the plan belongs to and is only stored. The operation ID
-  is the host's key for the run: the same steps under the same ID return the
-  same run. A step is its instruction text, or an object with `instructions` and
-  any of `meta` (see below) and the step fields `check`, `notify`, `context` and
-  `hooks`, written as in a saved workflow (see [Plan steps with fields](#plan-steps-with-fields)).
-- `plan_run(operation_id)` returns that run as it stands now, or `None` before
-  it was started. It only reads.
-- `check_plan(steps, selection=None)` checks a list of step items as `start_plan`
-  would, and starts nothing: the items are validated and the entries they name are
-  looked up in the catalog under `selection`, with the same rules and the same
-  `invalid_request` refusals. It writes and freezes nothing and returns nothing
-  on success. A host uses it to refuse a plan when the plan is written, not when
-  its first step is worked.
-- `add_step(run_id, instructions, actor, operation_id, after=None, meta=None, *,
-  check=None, notify=None, context=None, hooks=None, selection=None)` adds one step
-  to a running plan, right after `after` (default: after the last step). The step
-  that followed `after` then follows the new one, so it must still be pending.
-  Step IDs are never reused. `meta` is the new step's metadata; the other
-  arguments are its step fields. Adding a step is the one step call that only a
-  plan run takes.
 - `skip_step(run_id, step_id, actor, operation_id, reason)` closes an unfinished
   step without doing it. The step's state becomes `skipped`, with the reason as
   its completion note and the actor as who closed it.
@@ -381,10 +352,8 @@ instructions and the run is stored like any other, with `workflow_ref` set to
 - `review_step(run_id, step_id, actor, operation_id, passed, feedback="")`
   decides on a submitted step.
 
-`skip_step`, `submit_step` and `review_step` work on a run started from a
-catalog entry exactly as on a plan run. Each of these returns
-`{run, operation_id}` and is idempotent under its operation ID, like the other
-progress calls.
+Each of these returns `{run, operation_id}` and is idempotent under its operation
+ID, like the other progress calls.
 
 `skip_step` is refused with `state_conflict` while the receipt of the step's open
 check is `in_flight`, so the tool may still be running. Nothing is stored, and the
@@ -399,30 +368,6 @@ A step that an older version skipped while its check was open stays skipped. The
 late completion records its outcome on the attempt only and raises
 `verification_blocked` with `step_skipped`, or with `control_changed` when that
 skip finished the run.
-
-### Step metadata
-
-A plan step may carry `meta`, a JSON object that belongs to the host: for
-example whom to tell when the step is done, or a check the host runs itself.
-The engine stores it in the run's snapshot and returns it as `meta` on the step
-in the run view. It never reads it. The only rules are that it is an object of
-JSON values and serializes to at most 2000 characters. A step without metadata,
-or with an empty object, has no `meta` key. Metadata is part of the request, so
-the same operation ID with different metadata is a conflict; a plan made only of
-text is stored and fingerprinted exactly as it was before metadata existed.
-
-### Plan steps with fields
-
-A plan step takes the same `check`, `notify`, `context` and `hooks` as a definition
-step and is checked by the same rules, with the plan's own order: a `from_step`
-must name an earlier step (for an added step, one at or before the step it was
-added after). The entries they name are looked up in the catalog under
-`selection` (`start_plan`) or, for `add_step`, under its `selection` or else the
-run's own, and frozen like a workflow's. The run keeps the selection it was
-started with. A step with a tool check is completed through the same verifier
-path as a saved-workflow step. A plan made only of text, or of text and `meta`,
-is stored and fingerprinted exactly as before; fields and a given selection are
-part of the request, so the same operation ID with different ones is a conflict.
 
 ### Review
 
@@ -461,28 +406,14 @@ by the host's reviewer; it runs no tool. A step may have a tool check as well, w
 `complete_step` runs; whether such a step may be handed in for review instead is
 the host's rule.
 
-### Templates and limits
-
-A saved workflow can serve as a template for a plan. `plan_template(ref, selection=None)`
-returns its step instructions in an order that respects their dependencies, as
-`{ref, revision, steps}`. It only reads: the host copies the steps into its own
-record and starts a plan run from them, so the plan no longer depends on the
-workflow. A workflow that takes arguments or has a step with a verifier (or a
-tool check, which is the same) is refused. A template carries instruction text
-only: the other step fields and the run block of the workflow are not copied.
-
 A skipped step counts as finished: steps that depend on it become ready, and a
-run whose steps are all completed or skipped is completed. `add_step` is refused
-for a run started from a catalog entry; it and `skip_step`, `submit_step` and
-`review_step` are refused for a run that is not running. A plan has at most 50
-steps of at most 4000 characters. These calls (`start_plan`, `plan_run`,
-`add_step`, `skip_step`, `submit_step`, `review_step`, `plan_template`, `check_plan`,
-`record_step_data`, `run_step_tool`, `set_output`) are not part of the JSON CLI;
-the host decides who may use them.
+run whose steps are all completed or skipped is completed. `skip_step`,
+`submit_step` and `review_step` are refused for a run that is not running. These
+calls (`skip_step`, `submit_step`, `review_step`, `record_step_data`,
+`run_step_tool`, `set_output`) are not part of the JSON CLI; the host decides who
+may use them.
 
-In Qorqut a delegated Task carries its plan and the host starts the plan run on
-the first step action: see `qorqut-code/app/qorqut/agents/task_plans.py`. A
-workflow run starts the engine run of a saved workflow when it is requested and
+A workflow run starts the engine run of a saved workflow when it is requested and
 the agent works it through host operations: see `qorqut-code/docs/WORKFLOW-RUNS.md`.
 
 See the synthetic [example walkthrough](../examples/packages/example-project-workflow/README.md)

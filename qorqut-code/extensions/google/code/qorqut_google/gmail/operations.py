@@ -240,7 +240,7 @@ class GmailOperations:
     def access(self, ctx, uow):
         """The one account gate: the installation owner, the configured ecosystem Ordubashy or an explicitly granted global
         worker, each holding the Global ``manage_gmail`` capability."""
-        from qorqut.agents.worker_access import is_worker
+        from qorqut.agents.session_access import is_session
         if ctx.project_id is not None or CAPABILITY not in ctx.global_capabilities:
             raise DomainError("forbidden", "Gmail requires the explicit Global account grant")
         installation = uow.repository("installation").get("service")
@@ -258,8 +258,8 @@ class GmailOperations:
         from qorqut.management import ManagementService
         coordinator = profile.data["role"]["id"] == "ordubashy" and ManagementService._coordinator(uow) == ctx.principal_id
         if (profile.data["status"] != "active" or profile.scope.kind != "ecosystem"
-                or not (coordinator or is_worker(uow.connection, ctx.principal_id))):
-            raise DomainError("forbidden", "Gmail requires the configured ecosystem Ordubashy or an authorized global worker")
+                or not (coordinator or is_session(uow.connection, ctx.principal_id))):
+            raise DomainError("forbidden", "Gmail requires the configured ecosystem Ordubashy or a session started with it")
 
     def client(self) -> GmailClient:
         """The engine client for the connected account; refuses with the one fixed message while Gmail is not connected."""

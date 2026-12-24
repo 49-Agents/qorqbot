@@ -6,7 +6,7 @@ authorization; a read or a nudge never acknowledges anything.
 The generic algorithms live here: the inbox operations and their schemas, the current-context and subject checks, the visibility
 of a subscription and of a delivered event, the pending page and its cursor, the exact acknowledgement rows, the sticky Task and
 Action follows and the related-work subscription. Everything that depends on the host (managed workers, private owner channels,
-integrated sources, Focus cards, delegated assignments and the automatic owner-task follows) is a named call on a
+integrated sources, Focus cards and the automatic owner-task follows) is a named call on a
 required host adapter, made at the point the flow always made it. There is no default adapter, and the selected extensions'
 source handlers are an explicit required argument: this module neither imports nor builds a registry of its own."""
 
@@ -81,9 +81,6 @@ class InboxHost(Protocol):
         """The owner message of a private-thread event as ``{id, text, record}``, or None when it is not the owner's
         message in a thread with no peer agent."""
 
-    def active_event_claim(self, agent_id, event_id, uow) -> bool:
-        """Whether a live delegated assignment of ``agent_id`` currently owns ``event_id``."""
-
     def augment_subscriptions(self, service, ctx, result, uow):
         """``result`` (the listed subscriptions) with the host's automatic follows merged in."""
 
@@ -95,7 +92,7 @@ class InboxHost(Protocol):
 
 
 HOST_METHODS = ('managed_subject', 'reaches_project', 'private_visible', 'integration_visible', 'event_visible',
-                'decorate_before_extensions', 'decorate_after_extensions', 'owner_thread_message', 'active_event_claim',
+                'decorate_before_extensions', 'decorate_after_extensions', 'owner_thread_message',
                 'augment_subscriptions', 'named_tasks', 'status_counts')
 
 
@@ -401,7 +398,7 @@ class InboxService:
         began = timestamp(self.clock)
         with self.app.database.read() as uow:
             result = self.read('inbox_list', ctx, args, uow)
-        if 'event_id' not in args and ctx.delegation_assignment_id is None:
+        if 'event_id' not in args:
             try:
                 with self.app.database.transaction() as uow:
                     self.app.ensure_writes_open(uow)
@@ -431,10 +428,6 @@ class InboxService:
                 events.append(row)
             if not events:
                 raise DomainError('not_found', 'Inbox item is unavailable')
-            for row in events:
-                if self.host.active_event_claim(ctx.principal_id, row['id'], uow):
-                    raise DomainError('event_owned_by_assignment',
-                        'A live delegated assignment owns this event; the parent cannot acknowledge it')
             refs = args.get('note_refs', [])
             for ref in refs:
                 if ref['event_id'] not in args['event_ids']:

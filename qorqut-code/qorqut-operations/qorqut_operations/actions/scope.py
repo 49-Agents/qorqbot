@@ -140,7 +140,7 @@ def may_change(ctx, uow, row) -> bool:
     if row is None or row["project_id"] != ctx.project_id:
         return False
     return (row["recorded_by"] == ctx.principal_id or is_owner(ctx, uow)
-            or ctx.principal_kind == 'agent' and not ctx.delegation_assignment_id
+            or ctx.principal_kind == 'agent'
             and is_coordinator(uow.connection, ctx.principal_id))
 
 

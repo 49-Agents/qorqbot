@@ -1,8 +1,7 @@
 """The host's step runner: what is the same for every run of the workflow engine that the host owns.
 
 The engine only records steps. Who may act on a step, what finishes it, whom to tell, what to hand the agent and which
-tools to run are the host's, and they are the same for a delegated Task's plan and for any other run the host works
-(``qorqut.agents.task_plans`` is the first user, ``qorqut.workflow_runs.steps`` the second). A user gives the runner a
+tools to run are the host's (``qorqut.workflow_runs.steps`` uses this runner). A user gives the runner a
 **home**, which describes one run: how the engine run is started or found and who owns it, who is on the agent side and on
 the lead side, who the notice recipients are, where a ``file`` check looks, a title for notices and how an inbox event is
 written (see ``Home``).
@@ -86,21 +85,6 @@ STAYING = ('started', 'returned')
 # A context item's text or value is cut to this many characters in an answer, with a mark.
 CONTEXT_CUT = 8000
 NOTE_KIND = 'plan_step_note'
-# The phrases of the runner's refusals and notices that name what a run is made of, which a home may word for its own kind of
-# run (``Home.words``). These are a Task's plan's, exactly as they have always been.
-TASK_WORDS = {
-    # What to do while a check holds the step: a Signoff the owner has not answered, another Task that is not done.
-    'meanwhile': 'Go on with your next Task meanwhile',
-    # Where a ``file`` check looks, and how a path outside it is refused ("<path> <not_in>").
-    'folders': "a file in your own agent folder or the Task's project folder",
-    'not_in': 'is not in either',
-    # How a step whose own definition names its Signoff is released.
-    'release_named': 'Only the coordinator releases the step: by skipping it, or with a plan that names another Signoff',
-    # What a worker is told to do once a step it handed in was confirmed or skipped.
-    'go_on': 'Go on with the plan.',
-    # The tool that shows a step's feedback in full, which a notice of a step sent back names when it had to cut the feedback.
-    'read_in_full': 'tasks_get',
-}
 
 
 def field_of(step, name):
@@ -281,8 +265,7 @@ def in_hand(run, operation_id):
     """The step the engine operation ``operation_id`` made the step in hand, or ``None``.
 
     That is the next unfinished step when the operation finished or skipped the step that was in hand (every step before
-    it is finished), and a step the operation added when it is the first unfinished one. Skipping a later step leaves
-    the step in hand where it was."""
+    it is finished). Skipping a later step leaves the step in hand where it was."""
     events = {}
     for event in run.get('events', ()):
         if (event.get('payload') or {}).get('operation_id') == operation_id:
@@ -291,8 +274,6 @@ def in_hand(run, operation_id):
     following = next((step for step in steps if step['state'] not in FINISHED), None)
     if following is None:
         return None
-    if 'step_added' in events:
-        return following['id'] if following['id'] == events['step_added']['step_id'] else None
     changed = events.get('step_completed') or events.get('step_skipped')
     if changed is None:
         return None
@@ -308,7 +289,7 @@ def starting(run, operation_id):
     return not touched or (touched[0].get('payload') or {}).get('operation_id') == operation_id
 
 
-def notices(title, run, operation_id, confirm='tasks_step_confirm', go_on=TASK_WORDS['go_on'], read=TASK_WORDS['read_in_full']):
+def notices(title, run, operation_id, confirm, go_on, read):
     """What the engine operation ``operation_id`` did that somebody is told about: ``{to, kinds, summary, step}`` entries,
     ``to`` the coordinator or the workers. ``confirm`` is the tool the coordinator is told to confirm a step with, ``go_on``
     what a worker is told to do once a step it handed in was confirmed or skipped, ``read`` the tool that shows the feedback a
@@ -410,19 +391,18 @@ class Home:
     * ``project_id``: the project whose folder a ``file`` check may name a file in, or ``None``.
     * ``record_id``: the record a ``task`` check may not name, or ``None``.
     * ``confirm_tool``: the tool the coordinator is told to decide a step handed in for review with.
-    * ``words``: the phrases of the refusals and notices that name what the run is made of (see ``TASK_WORDS``, the Task's
-      plan's own, which a home leaves alone); a home gives its own for a run that is not a Task's plan.
+    * ``words``: the phrases of the refusals and notices that name what the run is made of (``meanwhile``, ``folders``,
+      ``not_in``, ``release_named``, ``go_on``, ``read_in_full``), provided by the home.
     * ``begins``: whether the home runs the first step's context and ``started`` hooks itself, when it starts the run
-      (``StepRunner.begin_current``), so that the first action does not begin that step again. A Task's plan is started by
-      its first action; a workflow run's engine run exists from the request.
+      (``StepRunner.begin_current``), so that the first action does not begin that step again.
     """
     title = ''
     key = ''
     actor = {'actor_id': 'host', 'actor_kind': 'host'}
     project_id = None
     record_id = None
-    confirm_tool = 'tasks_step_confirm'
-    words = TASK_WORDS
+    confirm_tool = ''
+    words = {}
     begins = False
 
     def open(self, workflows):
@@ -452,7 +432,7 @@ class Home:
         raise NotImplementedError
 
     def announce(self, uow, ctx, kinds, summary, recipients, marker):
-        """Write one inbox event of the kinds ``kinds`` (names of ``qorqut_operations.tasks.events.STEP_EVENTS``) with
+        """Write one inbox event of the kinds ``kinds`` (names from ``EVENT_KINDS`` or ``NOTE_KIND``) with
         ``summary``, to ``recipients`` only, carrying ``marker`` (a dict with ``plan_notice``, ``plan_operation`` and
         ``plan_step``). The acting principal is never delivered to; nobody eligible writes nothing."""
         raise NotImplementedError
@@ -555,7 +535,7 @@ class StepRunner:
                                                           f"{other['status']}. {home.words['meanwhile']}")
         return {'check': kind, name: target}
 
-    def verify_signoff(self, scoped, uow, this, target, named, words=TASK_WORDS):
+    def verify_signoff(self, scoped, uow, this, target, named, words):
         """Hold a ``signoff`` step to its Signoff: one the caller may read as ``signoffs_get`` would let it, that decides
         something, was not replaced, and that the owner has responded to. What the owner answered is not read."""
         signoffs = getattr(self.app, 'signoffs', None)
@@ -607,7 +587,7 @@ class StepRunner:
             raise DomainError('operation_unavailable', 'Files cannot be read here, so this step cannot be checked') from None
         return scopes
 
-    def verify_file(self, this, target, scopes, words=TASK_WORDS):
+    def verify_file(self, this, target, scopes, words):
         """The operations-root-relative path of the existing, non-empty regular file ``target`` names.
 
         The path is held to the owner's file viewer rules: beneath the operations root, no ``..``, no symbolic link.
@@ -654,14 +634,13 @@ class StepRunner:
 
     # -- the first stage: outside any transaction ---------------------------------------------------------------------
 
-    def act(self, home, ctx, action, arguments, *, lead, name=None, fields=None):
-        """Carry out ``action`` (``done``, ``add``, ``skip`` or ``confirm``) on the run, outside any database transaction.
+    def act(self, home, ctx, action, arguments, *, lead, name=None):
+        """Carry out ``action`` (``done``, ``skip`` or ``confirm``) on the run, outside any database transaction.
 
         ``lead`` says whether the caller is on the lead side: a worker's ``done`` on a ``review`` step only hands it in.
-        ``arguments`` are the caller's: ``step_id``, ``note``, ``evidence``, ``text``, ``after``, ``reason``,
-        ``approved``, ``feedback``, and for ``add`` the step fields ``notify``, ``check``, ``context`` and ``hooks`` in
-        ``fields``. ``name`` is how the caller calls the action, for its refusals. Answers an ``Outcome``; raises
-        ``DomainError`` for a refusal."""
+        ``arguments`` are the caller's: ``step_id``, ``note``, ``evidence``, ``reason``, ``approved``, ``feedback``.
+        ``name`` is how the caller calls the action, for its refusals. Answers an ``Outcome``; raises ``DomainError`` for a
+        refusal."""
         name = name or action
         workflows = self.workflows()
         actor = {'actor_id': ctx.principal_id, 'actor_kind': 'agent' if ctx.principal_kind == 'agent' else 'owner'}
@@ -697,15 +676,15 @@ class StepRunner:
                     raise unready()
                 output = {'check': 'tool'} if kind == 'tool' else self.verify(home, ctx, arguments, step)
         else:
-            engine = {'add': 'add', 'skip': 'skip', 'confirm': 'review'}[action]
+            engine = {'skip': 'skip', 'confirm': 'review'}[action]
         if given is not None and engine in ('complete', 'submit') and not (finished and kind not in (None, 'review')):
             # What the caller says the step produced is the step's output, in place of the evidence the check records. The
             # check was looked up above; a tool check is handed this value. A step that was finished by a check keeps its own.
             output = given
-        said = {item: arguments.get(item) for item in ('step_id', 'note', 'text', 'after', 'reason')}
+        said = {item: arguments.get(item) for item in ('step_id', 'note', 'reason')}
         # What steps could not carry before is named only when given, so an action said in the old words keeps its key.
-        said.update({item: arguments[item] for item in ('evidence', 'output', 'notify', 'check', 'context', 'hooks', 'approved',
-                                                        'feedback') if arguments.get(item) is not None})
+        said.update({item: arguments[item] for item in ('evidence', 'output', 'approved', 'feedback')
+                     if arguments.get(item) is not None})
         # A step that was sent back is handed in again, and decided again, in the same words: each round is its own change.
         rounds = (rejected if engine in ('submit', 'complete')
                   else len(step['attempts']) if step and engine in ('approve', 'review') else 0)
@@ -738,9 +717,6 @@ class StepRunner:
             elif engine == 'review':
                 run = workflows.review_step(run_id, step_id, actor, operation_id, arguments['approved'],
                                             arguments.get('feedback') or '')['run']
-            elif engine == 'add':
-                run = workflows.add_step(run_id, arguments['text'], actor, operation_id, after=arguments.get('after'),
-                                         **(fields or {}))['run']
             else:
                 run = workflows.skip_step(run_id, step_id, actor, operation_id, arguments['reason'])['run']
         except VerificationBlockedError as error:
@@ -943,5 +919,5 @@ class StepRunner:
                       {'plan_notice': marker, 'plan_operation': operation_id, 'plan_step': step})
 
 
-__all__ = ['AWAITING', 'FINISHED', 'Home', 'Outcome', 'REJECTED', 'Sides', 'StepRunner', 'TASK_WORDS', 'field_of', 'hand', 'handed_in',
+__all__ = ['AWAITING', 'FINISHED', 'Home', 'Outcome', 'REJECTED', 'Sides', 'StepRunner', 'field_of', 'hand', 'handed_in',
            'notices', 'run_views', 'sent_back', 'settled']

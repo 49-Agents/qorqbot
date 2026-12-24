@@ -6,8 +6,6 @@ import uuid
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.tasks import CLOSED_STATES
 from qorqut_operations.application.plans import timestamp, utc_clock
-from qorqut.agents.attention import enrolled_board
-from qorqut.agents.worker_access import is_worker
 from qorqut.bootstrap.activity_hook import read_used, safe_path
 from qorqut.composition.locations import agent_workspace_of
 
@@ -77,21 +75,6 @@ class AgentCheckpoints:
         from qorqut.management.identity import configured_ordubashy
         coordinator = ctx.principal_id == configured_ordubashy(uow)
         items = row['items_json']  # Repository rows already decode JSON columns.
-        # One enrollment predicate selects the source here and in the activity read: an adopting worker's current
-        # assignment is its Todo focus, so these checks never demand a second agent_work_update. The coordinator's
-        # existing session-based review is unchanged.
-        worker = is_worker(uow.connection, ctx.principal_id)
-        attention = getattr(self.app, 'ordubashy_attention', None)
-        todo = (attention.state(uow, ctx.principal_id)
-                if worker and attention is not None and enrolled_board(uow, ctx.principal_id) else None)
-        if todo is not None:
-            work = todo.get('work_task_json')
-            items = ([{'project_id': work['project_id'], 'task_id': work['id']}]
-                     if todo.get('focus_json') and isinstance(work, dict) and work.get('id') else [])
-        elif worker:
-            # A worker's one shared assignment, not its observed session list, is the work these checks look at.
-            assignment = uow.repository('agent_current_work').get(ctx.principal_id)
-            items = [assignment['item_json']] if assignment and assignment['item_json'] else []
         issues = {}
         for item in ([] if coordinator else items[:10]):
             task_id, project = item.get('task_id'), item['project_id']
@@ -113,10 +96,8 @@ class AgentCheckpoints:
             if code:
                 issues[key] = {'code': code, 'message': message, 'project_id': project,
                                'task_id': task_id}
-        # A Todo focus with its Intent is declared through the board and focus operations, so it stays reviewed
-        # without a repeated maintenance write at every turn.
-        reviewed = (todo is not None or (row['work_reviewed_turn'] == native['root_turn_id']
-                    and row['work_reviewed_sequence'] >= native['dirty_sequence']))
+        reviewed = (row['work_reviewed_turn'] == native['root_turn_id']
+                    and row['work_reviewed_sequence'] >= native['dirty_sequence'])
         if completion_policy.review_required(coordinator=coordinator,
                 dirty_sequence=native['dirty_sequence'], reviewed=reviewed):
             # One reminder episode per substantive root turn, never per Stop or continuation.

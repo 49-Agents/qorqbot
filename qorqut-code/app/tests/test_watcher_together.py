@@ -21,6 +21,7 @@ export of this checkout's last commit (``tools/export-unified.py``), composed by
 so the Watcher's and the Trace's operations are registered by the service's own composition rather than declared by
 hand. Without a Git checkout the file is skipped.
 """
+import json
 import subprocess
 import tempfile
 import unittest
@@ -205,13 +206,60 @@ class WatcherTogether(unittest.TestCase):
                 ("trace_overview", {"scope": "global", **hour}),
                 ("trace_read", {"scope": "global", **hour}),
                 ("tasks_list", {"scope": "global"}),
-                ("reminders_list", {}),
+                ("schedules_list", {"shape": "reminder"}),
                 ("signoffs_list", {"scope": "global", "states": ["pending"]}),
                 ("agents_messages_list", {"scope": "global"})):
             with self.subTest(operation=operation):
                 result = self.invoke(operation, arguments)
                 self.assertEqual(result.status, "ok",
                                  f"{operation}: {plain(result.error) if result.error else ''}")
+
+    def make_schedules(self):
+        from qorqut_operations.contracts import new_id as nid
+        ids = {}
+        with self.runtime.database.transaction() as uow:
+            for kind, ref in (("session", {"title": "t", "brief": "b", "type": "general"}), ("message", {"reminder_id": "r"}),
+                              ("message", {"broadcast_id": "b"})):
+                key = nid()
+                ids[kind if "reminder_id" not in ref and "broadcast_id" not in ref else next(iter(ref))] = key
+                uow.connection.execute(
+                    "INSERT INTO schedules(id,revision,scope,name,created_by,created_at,updated_by,updated_at,when_json,occurrence_count,"
+                    "action_kind,action_ref_json,status) VALUES(?,1,'global','x',?,?,?,?,?,0,?,?,'active')",
+                    (key, self.ordubashy, "2026-11-22T00:00:00Z", self.ordubashy, "2026-11-22T00:00:00Z",
+                     json.dumps({"kind": "cron", "cron": "0 9 * * 1", "timezone": "UTC"}), kind, json.dumps(ref)))
+        return ids
+
+    def test_the_watcher_lists_and_gets_reminder_schedules(self):
+        ids = self.make_schedules()
+        self.assertEqual(self.invoke("schedules_list", {"shape": "reminder"}).status, "ok")
+        self.assertEqual(self.invoke("schedules_get", {"schedule_id": ids["reminder_id"]}).status, "ok")
+
+    def test_the_watcher_is_refused_session_schedules(self):
+        ids = self.make_schedules()
+        self.assertEqual(self.invoke("schedules_list", {"kind": "session"}).status, "error")
+        self.assertEqual(self.invoke("schedules_get", {"schedule_id": ids["session"]}).status, "error")
+
+    def test_the_watcher_is_refused_broadcast_schedules(self):
+        ids = self.make_schedules()
+        self.assertEqual(self.invoke("schedules_get", {"schedule_id": ids["broadcast_id"]}).status, "error")
+        for arguments in ({}, {"shape": "broadcast"}, {"shape": "reminder", "kind": "session"}, {"shape": "reminder", "scope": "project"}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.invoke("schedules_list", arguments).status, "error")
+        self.assertEqual(self.invoke("schedules_history", {}).status, "error")
+
+    def test_the_watcher_is_refused_every_schedules_write(self):
+        ids = self.make_schedules()
+        for operation, arguments in (
+                ("schedules_message_set", {"shape": "reminder", "target": "owner", "text": "x",
+                                           "when": {"kind": "once", "at": "2031-01-01T00:00:00Z"}}),
+                ("schedules_message_snooze", {"reminder_id": ids["reminder_id"], "until": "2031-01-01T00:00:00Z"}),
+                ("schedules_message_dismiss", {"reminder_id": ids["reminder_id"]}),
+                ("schedules_session_set", {"title": "T", "brief": "b", "when": {"kind": "cron", "cron": "0 9 * * 1", "timezone": "UTC"}}),
+                ("schedules_pause", {"schedule_id": ids["session"], "paused": True}),
+                ("schedules_remove", {"schedule_id": ids["session"]}),
+                ("schedules_run_now", {"schedule_id": ids["broadcast_id"]})):
+            with self.subTest(operation=operation):
+                self.assertNotEqual(self.invoke(operation, arguments, write=True).status, "ok")
 
     # ----- 3. the writes are refused ---------------------------------------------------------------------------------
 

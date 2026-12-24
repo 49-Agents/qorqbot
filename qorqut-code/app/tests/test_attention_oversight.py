@@ -36,8 +36,8 @@ class OversightTextTests(unittest.TestCase):
             text = attention.render(kind, self.snapshot(team, focus), instructions=self.instructions)
             self.assertTrue(text.startswith('Oversight pass.'), kind)
             self.assertNotIn('create more agents', text)
-            self.assertIn('existing permanent workers for read-only checks', text)
-            self.assertIn('in parallel for independent questions', text)
+            self.assertIn('Use sessions for new work that needs an agent', text)
+            self.assertIn('independent work in parallel when useful', text)
             self.assertNotIn('Continue the Task your todo_focus points at', text)
             self.assertNotIn('signoff', text.lower())
             self.assertIn('Available agents (active workers with no open or working Task): ["Harbor","Cedar"]', text)
@@ -117,25 +117,6 @@ class TeamDataTests(unittest.TestCase):
     def task(self, identity, status, workers, updated, snoozed=None):
         self.conn.execute('INSERT INTO tasks(id,title,status,updated_at,snoozed_until,worker_ids_json,fields_json) '
                           'VALUES(?,?,?,?,?,?,?)', (identity, identity, status, updated, snoozed, json.dumps(workers), '{}'))
-
-    def test_free_agents_and_quiet_delegated_work(self):
-        old, recent = '2026-11-18T09:00:00.000000Z', '2026-11-18T11:55:00.000000Z'
-        self.task('quiet', 'working', ['scout'], old)
-        self.task('older', 'open', ['scout'], '2026-11-18T07:00:00.000000Z')
-        self.task('fresh', 'working', ['scout'], recent)
-        self.task('snoozed', 'open', ['scout'], old, '2026-11-19T00:00:00.000000Z')
-        self.task('shared', 'working', ['coordinator', 'scout'], old)       # the coordinator holds it himself
-        self.task('paused', 'blocked', ['harbor'], old)                     # blocked work keeps nobody busy
-        self.task('unnamed', 'open', [], old)
-        self.task('owners', 'open', ['owner'], old)                         # a person's Task is not delegated work
-        team = Attention.team(None, NS(connection=self.conn), 'coordinator', NOW)
-        self.assertEqual(team['available'], ['Cedar', 'Harbor'])
-        self.assertEqual([task['id'] for task in team['stalled']], ['older', 'quiet'])
-        self.assertEqual(team['stalled'][0]['workers'], ['Scout'])
-        self.assertEqual(team['stalled_count'], 2)
-        self.assertEqual([task['id'] for task in team['blocked']], ['paused'])      # shown however old the block is
-        self.assertEqual(team['blocked_count'], 1)
-
 
 if __name__ == '__main__':
     unittest.main()

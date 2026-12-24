@@ -10,21 +10,21 @@ const available=!!chromium && fs.existsSync(executable);
 const browserTest=(name,run)=>test(name,{skip:!available && 'Local Playwright Chromium is unavailable'},run);
 const root=path.join(__dirname,'..');
 
-async function fixture({mobile=false,many=false,terminals=false}={}) {
+async function fixture({mobile=false,withWatcher=false,terminals=false}={}) {
   const browser=await chromium.launch({headless:true,executablePath:executable});
   const page=await browser.newPage({viewport:{width:mobile?390:1200,height:800},hasTouch:mobile,isMobile:mobile});
   const errors=[];page.on('pageerror',error=>errors.push(error.message));
   await page.setContent('<meta name="viewport" content="width=device-width, initial-scale=1"><body class="agent-workspace-app"><main id="host" style="display:flex;height:100vh;min-width:0"></main></body>');
   for(const file of ['app.css','css/context.css','css/global.css','css/global-chat.css','css/agentpane.css','css/agent-workspace.css','css/agent-workspace-nav.css','css/agent-timeline.css'])await page.addStyleTag({path:path.join(root,file)});
-  await page.evaluate(many=>{
+  await page.evaluate(withWatcher=>{
     window.$=(selector,host=document)=>host.querySelector(selector);
     window.esc=value=>String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    window.state={scope:'global',globalTab:'agents'};
-    window.saved=new Map([['ag:scope:global','atlas'],['agent-nav:global','0']]);
+    window.state={scope:'global',globalTab:'agents'};window.toast=()=>{};
+    window.saved=new Map([['ag:scope:global','applier'],['agent-nav:global','0']]);
     window.ls=(key,value)=>value===undefined?saved.get(key):saved.set(key,value);
     window.globalAgentProfiles=[{agent_id:'ord',display_name:'Ordubashy',role:{id:'ordubashy'},scope:{kind:'ecosystem'}},
-      {agent_id:'atlas',display_name:'Atlas',role:{id:'global-worker'},scope:{kind:'ecosystem'}}];
-    if(many)for(let i=0;i<40;i++)globalAgentProfiles.push({agent_id:'worker-'+i,display_name:'Worker '+i,role:{id:'global-worker'},scope:{kind:'ecosystem'}});
+      {agent_id:'applier',display_name:'Learning Applier',role:{id:'learning-applier'},scope:{kind:'ecosystem'}}];
+    if(withWatcher)globalAgentProfiles.push({agent_id:'watcher',display_name:'Watcher',role:{id:'watcher'},scope:{kind:'ecosystem'}});
     window.agentRole=agent=>agent?.role?.id || agent?.role_id || agent?.kind;
     window.primaryAgent=agent=>agent?.role?.id==='ordubashy';
     window.agentGlyph=(agent,size)=>'<svg data-profile="'+esc(agent.agent_id)+'" width="'+size+'" height="'+size+'" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="currentColor"/></svg>';
@@ -45,7 +45,7 @@ async function fixture({mobile=false,many=false,terminals=false}={}) {
       pane.closest('.agsplit').classList.toggle('pad-off',!options.open);
     };
     window.goGlobalTab=tab=>{window.destination=tab;};window.onboarding={open(){window.walkthrough=true;}};
-  },many);
+  },withWatcher);
   if(terminals)await page.evaluate(()=>{window.agentMode={terminals:()=>true};window.mountTerminal=(_id,pane)=>{pane.textContent='Workspace terminal';};});
   await page.addScriptTag({path:path.join(root,'js/san-juan-time.js')});
   await page.clock.setFixedTime(new Date('2026-11-11T18:00:00Z'));
@@ -73,8 +73,8 @@ browserTest('navigation is hidden by default and hover overlays without resizing
   try {
     const trigger=page.locator('[data-agent-nav-trigger]'),nav=page.locator('.agent-nav-overlay');
     assert.equal(await nav.isVisible(),false);
-    assert.equal(await trigger.getAttribute('data-selected-agent'),'atlas');
-    assert.equal(await trigger.locator('[data-profile]').getAttribute('data-profile'),'atlas');
+    assert.equal(await trigger.getAttribute('data-selected-agent'),'applier');
+    assert.equal(await trigger.locator('[data-profile]').getAttribute('data-profile'),'applier');
     const before=await page.locator('.global-agent-session').boundingBox();
     assert.equal(before.x,0);
     { const box=await trigger.boundingBox(); await page.mouse.move(box.x+box.width/2,box.y+box.height/2); }
@@ -101,7 +101,7 @@ browserTest('navigation is hidden by default and hover overlays without resizing
     await page.mouse.move(420,780);await page.waitForFunction(()=>!document.querySelector('.agent-nav-overlay').matches(':popover-open'));
     assert.equal(await nav.isVisible(),false);
     assert.equal(await trigger.getAttribute('aria-expanded'),'false');
-    assert.deepEqual(await page.evaluate(()=>mounts),['atlas']);
+    assert.deepEqual(await page.evaluate(()=>mounts),['applier']);
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}
 });
@@ -151,15 +151,14 @@ browserTest('the trigger follows agent selection and mouse focus never keeps the
   } finally {await browser.close();}
 });
 
-browserTest('keyboard opens the menu, Escape restores the trigger, and long rosters scroll',async()=>{
-  const {browser,page,errors}=await fixture({many:true});
+browserTest('keyboard opens the menu and Escape restores the trigger',async()=>{
+  const {browser,page,errors}=await fixture({withWatcher:true});
   try {
     const trigger=page.locator('[data-agent-nav-trigger]'),nav=page.locator('.agent-nav-overlay');
     await trigger.focus();await page.keyboard.press('ArrowDown');
     assert.equal(await nav.isVisible(),true);
-    assert.equal(await page.evaluate(()=>document.activeElement.dataset.globalAgent),'atlas');
+    assert.equal(await page.evaluate(()=>document.activeElement.dataset.globalAgent),'applier');
     assert.equal((await nav.boundingBox()).height,page.viewportSize().height);
-    assert.ok(await nav.locator('.global-primary').evaluate(el=>el.scrollHeight>el.clientHeight));
     await page.keyboard.press('Escape');
     assert.equal(await nav.isVisible(),false);
     assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);
@@ -216,7 +215,7 @@ browserTest('touch opens and dismisses navigation without reserving a mobile sid
     await pane.locator('.agent-nav-events li').waitFor();
     assert.equal(await pane.locator('h2').innerText(),'Weekly Report');
     assert.equal(await pane.locator('[data-agent]').count(),0);
-    assert.equal(await page.evaluate(()=>actionReads[0].body.performer),'atlas');
+    assert.equal(await page.evaluate(()=>actionReads[0].body.performer),'applier');
     const bounds=await pane.boundingBox();assert.ok(bounds.x>=400);assert.ok(bounds.x+bounds.width<=1200);
     await page.mouse.move(bounds.x+30,bounds.y+30);await page.waitForTimeout(450);
     assert.equal(await nav.isVisible(),true);
@@ -280,8 +279,8 @@ browserTest('weekly action totals load every page before showing counts or filte
     assert.equal(await pane.locator('.agent-nav-events li').count(),0);
     assert.equal(await pane.locator('[data-status]').innerText(),'Loading actions…');
     assert.deepEqual(await page.evaluate(()=>weekReads),[
-      {performer:'atlas',since:'2026-11-05',until:'2026-11-11',limit:200},
-      {performer:'atlas',since:'2026-11-05',until:'2026-11-11',limit:200,cursor:'older-actions'},
+      {performer:'applier',since:'2026-11-05',until:'2026-11-11',limit:200},
+      {performer:'applier',since:'2026-11-05',until:'2026-11-11',limit:200,cursor:'older-actions'},
     ]);
     await page.evaluate(()=>finishWeek({actions:[
       {action_id:'today-199',text:'Duplicate from the first page',occurred:{date:'2026-11-11'}},
@@ -310,7 +309,7 @@ browserTest('weekly actions stay anchored to today in the installation timezone,
     await page.mouse.move(34,32);
     const pane=page.locator('.agent-nav-timeline'),chart=pane.locator('.agent-nav-chart').first();await chart.waitFor();
     assert.deepEqual(await page.evaluate(()=>actionReads[0].body),
-      {performer:'atlas',since:'2026-11-05',until:'2026-11-11',limit:200});
+      {performer:'applier',since:'2026-11-05',until:'2026-11-11',limit:200});
     assert.equal(await chart.locator('.agent-nav-chart-day').last().getAttribute('aria-label'),'2026-11-11: 0 recorded actions');
     assert.equal(await chart.locator('[aria-label="2026-11-10: 1 recorded actions"]').count(),1);
     await page.evaluate(()=>{const original=post;window.post=(url,body)=>url.endsWith('/actions_list')?Promise.resolve({actions:[]}):original(url,body);});
@@ -359,7 +358,7 @@ browserTest('switching agents or closing navigation cancels older weekly action 
         weekReads.push(body);
         if(body.cursor)return new Promise(resolve=>weekHeld.push({resolve,signal:options.signal}));
         return Promise.resolve({actions:[{action_id:body.performer,text:body.performer,occurred:{date:'2026-11-11'}}],
-          next_cursor:body.performer==='atlas'?'older-actions':null});
+          next_cursor:body.performer==='applier'?'older-actions':null});
       };
     });
     await page.mouse.move(34,32);await page.waitForFunction(()=>weekHeld.length===1);
@@ -369,7 +368,7 @@ browserTest('switching agents or closing navigation cancels older weekly action 
     await page.evaluate(()=>weekHeld[0].resolve({actions:[{action_id:'stale',text:'Stale action',occurred:{date:'2026-11-10'}}],next_cursor:'never-read'}));
     assert.equal(await page.evaluate(()=>weekReads.length),3);
     assert.equal(await page.locator('.agent-nav-events p').innerText(),'ord');
-    await page.locator('[data-global-agent="atlas"]').click();await page.waitForFunction(()=>weekHeld.length===2);
+    await page.locator('[data-global-agent="applier"]').click();await page.waitForFunction(()=>weekHeld.length===2);
     await page.keyboard.press('Escape');
     await page.waitForFunction(()=>weekHeld[1].signal.aborted);
     assert.equal(await page.evaluate(()=>weekHeld[1].signal.aborted),true);
@@ -456,7 +455,7 @@ browserTest('navigation shows safe focus previews and unread dots follow working
     assert.equal(await page.locator('[data-agent-focus="ord"]').innerText(),await page.evaluate(()=>Array.from(fullFocus).slice(0,50).join('')+'...'));
     assert.equal(await page.locator('[data-agent-focus="ord"]').getAttribute('title'),await page.evaluate(()=>fullFocus));
     assert.equal(await page.locator('[data-agent-focus="ord"] draft').count(),0);
-    assert.equal(await page.locator('[data-agent-focus="atlas"]').innerText(),'-');
+    assert.equal(await page.locator('[data-agent-focus="applier"]').innerText(),'-');
     const row=page.locator('[data-global-agent="ord"]'),dots=row.locator('.agent-nav-working'),unread=row.locator('.chat-unread-dot');
     await dots.evaluate(el=>el.hidden=false);
     const working=await dots.boundingBox(),notification=await unread.boundingBox();
@@ -471,7 +470,7 @@ browserTest('navigation shows safe focus previews and unread dots follow working
 });
 
 browserTest('focus preview reads stop scheduling after navigation closes',async()=>{
-  const {browser,page,errors}=await fixture({many:true});
+  const {browser,page,errors}=await fixture({withWatcher:true});
   try {
     await page.evaluate(()=>{window.focusHeld=[];window.agentFocusRead=id=>new Promise(resolve=>focusHeld.push({id,resolve}));});
     await page.mouse.move(34,32);await page.waitForFunction(()=>focusHeld.length===3);
@@ -484,28 +483,28 @@ browserTest('focus preview reads stop scheduling after navigation closes',async(
   }finally{await browser.close();}
 });
 
-browserTest('a worker created while the page is open joins the menu at once; the selection, the chat and the agent pane stay',async()=>{
+browserTest('an added agent joins the menu without changing the selection, chat or agent pane',async()=>{
   const {browser,page,errors}=await fixture();
   try {
     const before=await page.evaluate(()=>({mounts:mounts.slice(),selected:document.querySelector('[data-global-agent].on')?.dataset.globalAgent,chat:document.querySelector('#global-agent-chat').innerHTML}));
     assert.equal(await page.locator('[data-global-agent]').count(),2);
     await page.evaluate(()=>{
-      globalAgentProfiles.push({agent_id:'orchid',display_name:'Orchid',role:{id:'global-worker'},scope:{kind:'ecosystem'}});
+      globalAgentProfiles.push({agent_id:'watcher',display_name:'Watcher',role:{id:'watcher'},scope:{kind:'ecosystem'}});
       changeHandlers.filter(item=>item.kinds.includes('agents')&&!item.off).forEach(item=>item.handler());
     });
     await page.waitForFunction(()=>document.querySelectorAll('[data-global-agent]').length===3);
     const after=await page.evaluate(()=>({mounts:mounts.slice(),selected:document.querySelector('[data-global-agent].on')?.dataset.globalAgent,chat:document.querySelector('#global-agent-chat').innerHTML,
       names:[...document.querySelectorAll('[data-global-agent] .agent-nav-label')].map(n=>n.textContent)}));
-    assert.deepEqual(after.names,['Ordubashy','Atlas','Orchid']);
+    assert.deepEqual(after.names,['Ordubashy','Learning Applier','Watcher']);
     assert.deepEqual([after.mounts,after.selected,after.chat],[before.mounts,before.selected,before.chat]);
     // The new row opens like any other.
     await page.locator('[data-agent-nav-trigger]').focus();await page.keyboard.press('Enter');
-    await page.locator('[data-global-agent="orchid"]').click();
-    assert.deepEqual(await page.evaluate(()=>mounts.slice(-1)),['orchid']);
-    // A change that does not alter the roster repaints nothing; a retired worker leaves.
-    await page.evaluate(()=>{window.rowsBefore=document.querySelector('[data-global-agent="orchid"]');changeHandlers.forEach(item=>!item.off&&item.handler());});
+    await page.locator('[data-global-agent="watcher"]').click();
+    assert.deepEqual(await page.evaluate(()=>mounts.slice(-1)),['watcher']);
+    // A change that does not alter the roster repaints nothing; a retired agent leaves.
+    await page.evaluate(()=>{window.rowsBefore=document.querySelector('[data-global-agent="watcher"]');changeHandlers.forEach(item=>!item.off&&item.handler());});
     await page.waitForTimeout(100);
-    assert.equal(await page.evaluate(()=>rowsBefore===document.querySelector('[data-global-agent="orchid"]')),true);
+    assert.equal(await page.evaluate(()=>rowsBefore===document.querySelector('[data-global-agent="watcher"]')),true);
     await page.evaluate(()=>{globalAgentProfiles.splice(1,1);changeHandlers.forEach(item=>!item.off&&item.handler());});
     await page.waitForFunction(()=>document.querySelectorAll('[data-global-agent]').length===2);
     assert.deepEqual(errors,[]);

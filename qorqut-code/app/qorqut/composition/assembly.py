@@ -24,6 +24,7 @@ from qorqut_operations.storage.assembly import (Assembly, AssemblyBuilder, Assem
                                                 TransactionContribution)
 from qorqut_operations.contracts import DomainError
 from qorqut_operations.storage.core_schema import CORE_SCHEMA
+from qorqut_operations.storage.specs import CORE_TABLES
 from qorqut_operations.document_history.lifecycle import DocumentLifecycle, RESOURCE_TYPE as DOCUMENTS
 from qorqut_operations.storage.database import Database
 from qorqut_operations.storage.list_indexes import storage_contribution as list_index_storage
@@ -37,7 +38,6 @@ from qorqut.overseer.schema import storage_contribution as overseer_storage
 from qorqut.reminders.schema import storage_contribution as reminders_storage
 from qorqut.reminders.defaults import storage_contribution as browser_cleanup_storage
 from qorqut.storage import history
-from .agent_work import storage_contribution as agent_work_storage
 from .timeline_deliveries import storage_contribution as timeline_deliveries_storage
 from .calendar_event_tasks import storage_contribution as calendar_event_tasks_storage
 from .public_ids import storage_contribution as public_ids_storage
@@ -48,6 +48,8 @@ from .extension_deliveries import storage_contribution as extension_deliveries_s
 from qorqut.experience.schema import storage_contribution as experience_storage
 from qorqut.watcher.schema import storage_contribution as watcher_storage
 from qorqut.workflow_runs.schema import storage_contribution as workflow_runs_storage
+from qorqut.schedules.schema import storage_contribution as schedules_storage
+from qorqut.sessions.schema import storage_contribution as sessions_storage
 from qorqut_operations.storage.record_moves import storage_contribution as record_moves_storage
 from .attention import storage_contribution as attention_storage
 from .records import HostRecordEffects
@@ -62,8 +64,9 @@ TARGET_VERSION = 1
 class HostComposition:
     """Collects contributions, refusing a repeated owner or table before the engine builder sees it."""
 
-    def __init__(self, *, target_name=TARGET_NAME, target_version=TARGET_VERSION, core_schema=CORE_SCHEMA):
-        self._builder = AssemblyBuilder(target_name=target_name, target_version=target_version, core_schema=core_schema)
+    def __init__(self, *, target_name=TARGET_NAME, target_version=TARGET_VERSION, core_schema=CORE_SCHEMA, core_tables=CORE_TABLES):
+        self._builder = AssemblyBuilder(target_name=target_name, target_version=target_version, core_schema=core_schema,
+                                        core_tables=core_tables)
         self._owners: set[tuple[type, str]] = set()
         self._tables: set[str] = set()
 
@@ -95,11 +98,10 @@ def host_contributions(change_feed, extensions=NO_EXTENSIONS, tables=()):
     routine, job and neutral Context relationship/review tables; its Signoff and background machinery state the host
     tables they read (``inbox_changes``, ``documents``) as required-table contributions, checked when the store is
     composed, initialised and validated. The inbox nudge engine owns its three tables and reads ``inbox_events`` and
-    ``inbox_deliveries``. A worker's one current assignment (``agent_current_work``) is its own host table beside the
-    generated ``agent_activity`` observations. Optional connector storage is contributed only by selected extensions."""
+    ``inbox_deliveries``. Optional connector storage is contributed only by selected extensions."""
     selected, tables = retired_storage.storage_of(extensions, tables)
     return (authority_storage(), signoff_sources_storage(), signoff_reports_storage(), timeline_storage(), *storage_contributions(), signoff_storage(), project_links_storage(), background_storage(), native_chat_storage(),
-            inbox_nudges_storage(), agent_work_storage(), timeline_deliveries_storage(), calendar_event_tasks_storage(), outbound_attempts_storage(), record_moves_storage(), public_ids_storage(), compactions_storage(), experience_storage(), workflow_runs_storage(), watcher_storage(), attention_storage(), reminders_storage(), browser_cleanup_storage(), agentic_inbox_storage(), overseer_storage(), installed_extensions_storage(), extension_deliveries_storage(),
+            inbox_nudges_storage(), timeline_deliveries_storage(), calendar_event_tasks_storage(), outbound_attempts_storage(), record_moves_storage(), public_ids_storage(), compactions_storage(), experience_storage(), workflow_runs_storage(), schedules_storage(), sessions_storage(), watcher_storage(), attention_storage(), reminders_storage(), browser_cleanup_storage(), agentic_inbox_storage(), overseer_storage(), installed_extensions_storage(), extension_deliveries_storage(),
             FileEffectContribution("documents", {DOCUMENTS: DocumentLifecycle()}, history.RECEIPTS),
             RecordEffectContribution("records", HostRecordEffects()),
             TransactionContribution("inbox", finalizers=inbox_finalizers(extensions.sources)),

@@ -118,9 +118,7 @@ class AccessTest(unittest.TestCase):
     def test_only_the_bound_global_ordubashy_passes_the_operations_own_check(self):
         env = FileEnv(self)
         refused = (("owner", env.owner), ("general worker", env.worker), ("other ordubashy", env.rt.other),
-                   ("project scope", replace(env.coordinator, project_id=new_id())),
-                   ("delegated", replace(env.coordinator, delegation_binding_id=new_id(), delegation_assignment_id=new_id(),
-                                         delegation_generation=1)))
+                   ("project scope", replace(env.coordinator, project_id=new_id())))
         with env.rt.database.read() as uow:
             self.assertEqual(env.operations._access(env.coordinator, uow)["agent_id"], env.coordinator.principal_id)
             for who, context in refused:
@@ -593,7 +591,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(self.RULE({TEXT_OPERATION: "deny", OPERATION: "signoff"}).mode, "signoff")
         self.assertEqual(self.RULE({}).mode, "deny")
         self.assertEqual(self.RULE({}, defaults={TEXT_OPERATION: "signoff"}).mode, "signoff")
-        self.assertEqual(self.RULE({TEXT_OPERATION: "signoff"}, role="global-worker").mode, "deny")
+        self.assertEqual(self.RULE({TEXT_OPERATION: "signoff"}, role="session").mode, "deny")
         self.assertEqual(self.RULE({TEXT_OPERATION: "signoff"}, scope="project").mode, "deny")
 
     def test_the_real_tool_listing_lists_the_file_tool_with_the_message_grant_only(self):

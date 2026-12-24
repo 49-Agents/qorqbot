@@ -132,7 +132,7 @@ const globalChatNoticeLabel = system => !system ? 'System notice'
   : system.verified ? GLOBAL_CHAT_INPUT_LABEL[system.input_type] || 'System notice'
   : 'Unverified notice';
 const globalChatBase = id => `/root/agents/${encodeURIComponent(id)}/chat`;
-const globalChatHasContext = agent => ['ordubashy','global-worker'].includes(agent.role?.id || agent.role_id);
+const globalChatHasContext = agent => (agent.role?.id || agent.role_id) === 'ordubashy';
 // ---- the mount
 // One Chat for any registered agent, on the Global page and in a project workspace.
 // `agent.agent_id` is the registered id the chat API needs. Navigation/dispose releases its stream.
@@ -195,6 +195,7 @@ function mountAgentView(pane, agent, opts = {}) {
 
 function mountGlobalChat(pane, agent, options = {}) {
   const agentId = agent.agent_id, base = globalChatBase(agentId), label = agent.display_name || agent.name || 'Agent';
+  const readOnly = options.readOnly === true || (agent.role?.id || agent.role_id) === 'session';
   const entries = new Map();                     // entry id -> entry
   // Earlier conversations loaded above this one, oldest first: {conversation, entries: Map, older, since?}. View-only: a compaction closed
   // each of them (`since`: carried over a change of conversation whose link has not arrived yet), and nothing here sends to,
@@ -247,6 +248,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     return newest;
   }
   function scheduleRead() {
+    if (readOnly) return;
     clearTimeout(readTimer);
     readTimer = setTimeout(async () => {
       if (!live() || pairedHost || !session || !globalChatReadable(agentId) || !view.isAtBottom()) return;
@@ -275,7 +277,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   const presentEntry = entry => entry.speaker === 'user' && /^\[Request interrupted by user(?: for tool use)?\]$/.test(String(entry.text ?? '').trim()) ? {key: entry.id, speaker: 'notice', text: 'Stopped.', timestamp: entry.timestamp, partial: false, position: entry.position,
     typedReferences: [], collapsedSource: null, notice: {label: '', inputType: null, markerOnly: false}} : ({
     key: entry.id, speaker: entry.speaker, text: entry.text, timestamp: entry.timestamp, partial: entry.partial === true, position: entry.position,
-    typedReferences: Array.isArray(entry.references) ? entry.references : [],
+    typedReferences: Array.isArray(entry.references) ? entry.references.map(ref => readOnly && ['browser', 'tab', 'signoff', 'delta'].includes(ref.type) ? {...ref, available: false} : ref) : [],
     collapsedSource: ((entry.speaker === 'user' && /^(?:\[telegram\](?:\s|$)|Qorqut owner (?:message|reply) via Telegram\b)/i.test((entry.text || '').trimStart()))
       || (entry.system?.verified && entry.system.input_type === 'telegram')) ? 'telegram' : null,
     ...(entry.speaker === 'notice' ? {notice: {label: globalChatNoticeLabel(entry.system), verified: !!entry.system?.verified, inputType: entry.system?.input_type || null,
@@ -457,7 +459,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   // ---- session status, composer enablement and the empty state
   // A closed managed agent has no binding to pin: sending a message opens its session.
   // A terminal agent that is not running receives nothing: a message goes only to the live conversation.
-  const canSend = () => !pairedHost && !!session?.can_send
+  const canSend = () => !readOnly && !pairedHost && !!session?.can_send
     && (viewingLive() || (!(typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session)) && agentRuntime.canOpen(session))) && !finished;
   const selectedFiles = () => GLOBAL_CHAT_FILES.get(composerScope) || [];
   // What the conversation holds, and whether a message that starts the session is on its way: the wording of the session line.
@@ -490,6 +492,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   }
   function emptyState() {
     if (hasHistory() || !session) return {text: '', action: null};
+    if (readOnly) return {text: 'No messages yet.', action: null};
     const key = sessionSummary().key;
     if (typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session)) return agentTerminalView.emptyState(session, label, key, options.openTerminal);
     if (key === 'live' || key === 'working') return {text: 'Your agent conversation appears here.', action: null};
@@ -502,6 +505,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   const runtimeSend = async (path, body) => coreData(await post(`${base}${path}`, body));
   // `note`: the newest mid-work line ({text, title}, `midWorkNote`), shown in the activity line while the agent works.
   function syncManaged(note = null) {
+    if (readOnly) return;
     // A terminal agent has no managed session: no Stop block, no activity line, no question cards.
     const terminal = typeof agentTerminalView !== 'undefined' && agentTerminalView.isTerminal(session);
     if (session && !terminal && !managedBar && sessionLine.parentNode) {
@@ -554,18 +558,18 @@ function mountGlobalChat(pane, agent, options = {}) {
     const pinned = !!view?.isAtBottom?.();
     syncManaged(working && viewingLive() ? midWorkNote() : null);
     if (options.openTerminal && typeof agentTerminalView !== 'undefined') agentTerminalView.syncChat(root, session, options, terminalSync);
-    sessionLine.hidden = !sessionText.textContent && (workingTag.hidden || workingTag.parentElement !== sessionLine);
+    sessionLine.hidden = readOnly || (!sessionText.textContent && (workingTag.hidden || workingTag.parentElement !== sessionLine));
     const enabled = canSend(), sending = opening.busy(composerScope) || opening.holds();
     // A message that opens the session is on its way: every control that is off says the one thing, "Starting <agent>…", until the
     // session is open. Once it runs, nothing says it is starting, and the composer is free again (see `opening.after`).
     const starting = !terminal && agentRuntime.closed(session) && (GLOBAL_CHAT_OPENING.has(agentId) || GLOBAL_CHAT_INFLIGHT.has(composerScope));
     const unavailable = () => terminal ? agentTerminalView.unavailableText(session, label, {finished, paired: !!pairedHost})
       : agentRuntime.unavailableText(session, label, {finished, paired: !!pairedHost, opening: starting});
-    const pending = presentInputs();
+    const pending = readOnly ? [] : presentInputs();
     view.render({
       ...patch, pending,
-      composer: {inputDisabled: !enabled, sendDisabled: !enabled || sending, filesDisabled: !enabled || sending,
-        stop: !terminal && !finished && !pairedHost && viewingLive() && agentRuntime.activity(session).stop,
+      composer: {hidden: readOnly, inputDisabled: !enabled, sendDisabled: !enabled || sending, filesDisabled: !enabled || sending,
+        stop: !readOnly && !terminal && !finished && !pairedHost && viewingLive() && agentRuntime.activity(session).stop,
         stopDisabled: !!managedBar?.stopping, stopTitle: managedBar?.stopping ? 'Stopping…' : `Stop what ${label} is doing`,
         disabledReason: enabled ? '' : unavailable(),
         sendingReason: starting ? `Starting ${label}…` : 'Sending your message…', filesReason: starting ? `Starting ${label}…` : 'Wait until your message is sent.',
@@ -576,7 +580,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     }, {scroll});
     if (pinned && !view.isAtBottom()) view.scrollToBottom();
     // Load the slash command catalog as soon as the running CLI is known, so "/" lists commands at once.
-    if (session?.provider) commandCatalog();
+    if (!readOnly && session?.provider) commandCatalog();
   }
   const paintEntries = scroll => paint({entries: orderedEntries(loadedParts())}, scroll);
   const paintInputs = () => paint();
@@ -628,6 +632,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   // follow the agent's composer: when the conversation changes (a compaction opens a fresh one, the session closes or reopens, a
   // remount finds another conversation) they move to the one now bound, and only sending or clearing them removes them.
   function bindComposer() {
+    if (readOnly) return;
     const next = globalChatScope(agentId, conversation) || (agentRuntime.canOpen(session) ? `${agentId}\nmanaged` : null);
     if (next === composerScope) return;
     // Unbound for a moment (no conversation yet): what is typed stays in the composer and is kept under the last bound scope.
@@ -655,6 +660,7 @@ function mountGlobalChat(pane, agent, options = {}) {
     });
   }
   const saveDraft = () => {
+    if (readOnly) return;
     const scope = composerScope || GLOBAL_CHAT_COMPOSER.get(agentId);
     if (!scope) return;
     const text = view.getDraft();
@@ -878,10 +884,10 @@ function mountGlobalChat(pane, agent, options = {}) {
       const pending = GLOBAL_CHAT_SENDS.get(composerScope);
       if (pending && pending.text !== view.getDraft() && !GLOBAL_CHAT_INFLIGHT.has(composerScope)) GLOBAL_CHAT_SENDS.delete(composerScope);
     },
-    onSubmit: text => submit(text),
-    onStop: () => { if (!managedBar) return; void managedBar.stop(); paintSession(); },
-    onTask: openReference,
-    onReference: openReference,
+    onSubmit: text => { if (!readOnly) void submit(text); },
+    onStop: () => { if (readOnly || !managedBar) return; void managedBar.stop(); paintSession(); },
+    onTask: readOnly ? null : openReference,
+    onReference: readOnly ? null : openReference,
     onFilePreview: ref => agentFilePreviewOpen(ref),
     onFiles: files => {
       if (!composerScope || !canSend() || opening.busy(composerScope) || opening.holds() || !files.length) return;
@@ -901,19 +907,20 @@ function mountGlobalChat(pane, agent, options = {}) {
     },
     onOlder: () => loadOlder(),
     // A Signoff reference is one row that opens the Signoff in Focus, where it is read and decided.
-    mountSignoff: (ref, host) => sgChatMount(ref, host, {active: () => !disposed}),
+    mountSignoff: readOnly ? null : (ref, host) => sgChatMount(ref, host, {active: () => !disposed}),
     onViewportChange: () => { scheduleRead(); queueTrim(); },
     onEmptyAction: action => { if (action === 'terminal') options.openTerminal?.(); },
     onPendingAction: (action, id) => {
+      if (readOnly) return;
       if (action === 'resend') void resendInput(id);
       else if (action === 'dismiss') { GLOBAL_CHAT_HIDDEN.add(id); paintInputs(); }
     },
   });
   // A new mount shows the agent's unsent draft at once; the conversation it is bound to follows with the first state (`bindComposer`).
-  if (GLOBAL_CHAT_COMPOSER.has(agentId)) view.setDraft(GLOBAL_CHAT_DRAFTS.get(GLOBAL_CHAT_COMPOSER.get(agentId)) || '');
+  if (!readOnly && GLOBAL_CHAT_COMPOSER.has(agentId)) view.setDraft(GLOBAL_CHAT_DRAFTS.get(GLOBAL_CHAT_COMPOSER.get(agentId)) || '');
   paint();
   // Slash commands: the running CLI's catalog, loaded once per provider (native_chat/commands.py).
-  if (view.elements?.input && view.elements?.composer) {
+  if (!readOnly && view.elements?.input && view.elements?.composer) {
     slashMenu = slashCommands.attach({input: view.elements.input, form: view.elements.composer, commands: commandCatalog});
     cleanups.push(() => slashMenu.dispose());
   }
@@ -921,7 +928,7 @@ function mountGlobalChat(pane, agent, options = {}) {
   if (typeof testingModeSubscribe === 'function') cleanups.push(testingModeSubscribe(() => { if (live()) { paintEntries('preserve'); fillShown(); } }));
   // The focus board keeps Ordubashy first without changing this chat's input or session identity.
   if (hasContext && view.elements?.composer) {
-    contextStatus=chatFocusPanelMount(view.elements.composer,agentId,{agent,visible:contextVisible,onChange:paintSession,workingTag});
+    contextStatus=chatSessionsPanelMount(view.elements.composer,agentId,{agent,visible:contextVisible,onChange:paintSession,workingTag,openSession});
     cleanups.push(()=>contextStatus.dispose());
   }
 
@@ -1141,7 +1148,24 @@ function mountGlobalChat(pane, agent, options = {}) {
     if (!t || t.dead) return;
     t.dead = true;
     if (takeover === t) takeover = null;
+    t.chat?.dispose();
     globalChatPairedNotify(null);
+  }
+  function openSession(item) {
+    if (!live() || typeof item?.id !== 'string' || !item.id || !pairedLeavable()) return;
+    endTakeover(takeover);
+    let selected;
+    const shell = takeoverShell(item.title || 'Session', () => {
+      if (takeover !== selected || selected.dead || disposed) return;
+      endTakeover(selected);
+      pane.replaceChildren(root);
+      void load(true);
+      void contextStatus?.refresh(true);
+    });
+    shell.node.dataset.takeover = 'session';
+    takeover = selected = {node: shell.node, dead: false, chat: null};
+    pane.replaceChildren(shell.node);
+    selected.chat = mountGlobalChat(shell.body, {agent_id: item.id, display_name: item.title || 'Session', role: {id: 'session'}}, {readOnly: true});
   }
 
   void load();
