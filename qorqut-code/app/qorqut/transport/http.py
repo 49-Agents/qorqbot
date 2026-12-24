@@ -943,6 +943,16 @@ class HTTPAPI:
                     raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
                 return response(result)
+            if (request.method == "POST" and len(parts) == 3 and parts[:2] == ["root", "operations"]
+                    and parts[2] in {"owner_directive_capture", "owner_directives_list", "instruction_progress_get"}):
+                context = self.require_installation_owner(request, actor, headers="Private instruction review requires the dashboard",
+                                                          others="Only the installation owner can review these changes")
+                args, options = split_options(await read_json(request, limit=8192))
+                if options.project_id is not None or options.review_project_id is not None or args.get("scope", "global") != "global":
+                    raise DomainError("forbidden", "Instruction review requires Global scope")
+                args["scope"] = "global"
+                result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
+                return response(result, statuses=self.statuses)
             if request.method == "POST" and (parts == ["root", "operations", "tasks_outcome_decide"] or
                     (len(parts) == 4 and parts[0] == "project" and parts[2:] == ["operations", "tasks_outcome_decide"])):
                 # This records a human's own verification/waiver/reopen decision, not an agent or integration's
@@ -1665,67 +1675,6 @@ class HTTPAPI:
                 "ready": preparation.get("ready") is True,
                 "effective_config_id": config.effective_config_id,
             }, request_id=new_id()))
-        if request.method == "POST" and parts == ["agent", "delegation", "browser"]:
-            await anyio.to_thread.run_sync(self.runtime.require_authority)
-            actor = await anyio.to_thread.run_sync(lambda: self.authentication.agent(request.headers.get("authorization")))
-            request.scope["qorqut.auth"] = actor
-            if actor.delegation_assignment_id is None:
-                raise DomainError("forbidden", "Only a bound durable worker may use assignment browser access")
-            body = await read_json(request, limit=128 * 1024)
-            checked_fields(body, {"action", "turn_id", "lease_id", "turn_token", "command",
-                                  "checkpoint", "last_action", "pending_outcome", "next_action", "lease_seconds", "reason"},
-                           {"action"})
-            access = self.runtime.browser_access
-            if access is None:
-                raise DomainError("operation_unavailable", "Browser access is not installed", retryable=True)
-            data = await anyio.to_thread.run_sync(access.worker, actor, body["action"], body)
-            result = response(OperationResult.ok(data, request_id=request.scope.get("qorqut.request_id", new_id())))
-            result.headers["Cache-Control"] = "no-store"
-            return result
-        if request.method == "POST" and parts in (["agent", "delegation", "claim"],
-                ["agent", "delegation", "poll"], ["agent", "delegation", "fail"]):
-            await anyio.to_thread.run_sync(self.runtime.require_authority)
-            actor = await anyio.to_thread.run_sync(lambda: self.authentication.agent(request.headers.get("authorization")))
-            request.scope["qorqut.auth"] = actor
-            if actor.delegation_assignment_id is not None:
-                raise DomainError("forbidden", "A delegated worker cannot control the parent dispatcher")
-            body = await read_json(request, limit=8192)
-            fields = {"registration_id", "consumer_id"}
-            if parts[-1] in {"poll", "fail"}:
-                fields |= {"assignment_id", "generation"}
-            if parts[-1] == "fail":
-                fields.add("reason")
-            if parts[-1] == "poll":
-                fields |= {"runtime_thread_id", "turn_number", "turn_usage", "reset_runtime_thread"}
-            optional = ({"reason"} if parts[-1] == "fail" else
-                        {"runtime_thread_id", "turn_number", "turn_usage", "reset_runtime_thread"}
-                        if parts[-1] == "poll" else set())
-            optional |= {"binding_generation"}
-            checked_fields(body, fields | {"binding_generation"}, fields - optional)
-            if body["registration_id"] != actor.registration_id:
-                raise DomainError("forbidden", "Dispatcher registration is not bound to this credential")
-            context = await anyio.to_thread.run_sync(partial(self.runtime.agent_context, actor.principal,
-                session_registration_id=actor.registration_id))
-            if 'binding_generation' in body and (type(body['binding_generation']) is not int or body['binding_generation']<0):
-                raise DomainError('validation_error','Binding generation must be a nonnegative integer')
-            if 'binding_generation' in body:
-                context = replace(context,inbox_session_id=body['consumer_id'],inbox_generation=body['binding_generation'])
-            if parts[-1] == "claim":
-                call = partial(self.runtime.delegation_operations.claim_next_for_dispatch,
-                    context, body["registration_id"], body["consumer_id"])
-            elif parts[-1] == "poll":
-                call = partial(self.runtime.delegation_operations.poll_worker, context,
-                    body["registration_id"], body["consumer_id"], body["assignment_id"], body["generation"],
-                    runtime_thread_id=body.get("runtime_thread_id"), turn_number=body.get("turn_number"),
-                    turn_usage=body.get("turn_usage"), reset_runtime_thread=body.get("reset_runtime_thread", False))
-            else:
-                call = partial(self.runtime.delegation_operations.dispatch_failed, context,
-                    body["registration_id"], body["consumer_id"], body["assignment_id"], body["generation"],
-                    reason=body.get("reason", "Codex worker execution failed"))
-            data = await anyio.to_thread.run_sync(call)
-            result = response(OperationResult.ok(data, request_id=request.scope.get("qorqut.request_id", new_id())))
-            result.headers["Cache-Control"] = "no-store"
-            return result
         if request.method == "POST" and parts == ["agent", "inbox", "recovery"]:
             # The one retained helper wake: a prepared context handoff is announced to its own exact native session through the
             # input arbiter. It is not an inbox event and acknowledges nothing; pending inbox work is announced by the backend.

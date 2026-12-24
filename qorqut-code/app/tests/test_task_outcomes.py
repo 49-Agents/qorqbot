@@ -135,6 +135,27 @@ class OutcomeTests(Harness):
         self.denied(self.report(task, item, label='owner_confirmed'))
         self.assertEqual(self.rows('SELECT * FROM task_outcome_evidence'), [])
 
+    def test_recording_agent_marks_its_own_outcome_verified_and_closes(self):
+        task = self.task(None)
+        item = self.add(task)
+        result = self.invoke(self.lead, 'tasks_outcome_report', dict(task_id=task['id'], outcome_id=item['id'],
+            expected_outcome_revision=item['revision'], evidence_key=item['evidence_key'],
+            reference='Opened the billing page: plan shows Paid', label='verified'), task['project_id'])
+        self.ok(result)
+        current = self.outcome(task, item['id'])
+        self.assertEqual((current['state'], current['evidence_label'], current['next_check_at']), ('satisfied', 'verified', None))
+        self.denied(self.invoke(self.lead, 'tasks_outcome_report', dict(task_id=task['id'], outcome_id=item['id'],
+            expected_outcome_revision=current['revision'], evidence_key=item['evidence_key'],
+            reference='again', label='verified'), task['project_id']))
+        self.ok(self.close(self.lead, task))
+
+    def test_report_without_check_time_needs_one_unless_verified(self):
+        task = self.task(None)
+        item = self.add(task)
+        self.denied(self.invoke(self.worker, 'tasks_outcome_report', dict(task_id=task['id'], outcome_id=item['id'],
+            expected_outcome_revision=item['revision'], evidence_key=item['evidence_key'],
+            reference='started', label='worker_reported'), task['project_id']))
+
     def test_cross_domain_cannot_mint_evidence(self):
         task = self.task(None)
         item = self.add(task)
@@ -222,7 +243,14 @@ class OutcomeTests(Harness):
         with restarted.transaction() as uow:
             self.assertEqual(reconcile_outcomes(uow, self.tasks.ports.routing, now=FUTURE), [])
         current = self.outcome(task, item['id'])
-        self.assertEqual((current['due'], current['next_check_at']), ('2098-12-31', '2099-01-01T00:05:00.000000Z'))
+        # One delivered wake per check time: no back-off re-sends until a new report.
+        self.assertEqual((current['due'], current['next_check_at'], current['state']), ('2098-12-31', None, 'open'))
+        self.assertIn('new check time', current['blocker'])
+        with restarted.transaction() as uow:
+            self.assertEqual(reconcile_outcomes(uow, self.tasks.ports.routing, now='2099-02-01T00:00:00Z'), [])
+        self.ok(self.report(task, current, next_check_at='2099-03-01T00:00:00Z'))
+        with restarted.transaction() as uow:
+            self.assertEqual(len(reconcile_outcomes(uow, self.tasks.ports.routing, now='2099-03-01T00:00:00Z')), 1)
 
     def test_no_delivery_retries_then_surfaces_visible_bounded_blocker(self):
         task = self.task(None)

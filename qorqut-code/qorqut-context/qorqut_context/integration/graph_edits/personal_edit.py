@@ -19,13 +19,15 @@ driver then discards it with a notice, nothing saved, so the caller reads the re
 
 from __future__ import annotations
 
+import json
+
 from qorqut_agentic.behavior.tool_help import text as instruction_text
 
 from qorqut_context.integration.reading.schemas import PERSONAL_HIDDEN
 from qorqut_context import graph_edits as library
 from qorqut_context.schema import value_key
 from qorqut_operations.application.plans import schema
-from qorqut_operations.contracts import DomainError, plain
+from qorqut_operations.contracts import DomainError, canonical_hash, plain
 
 NAME = "personal_set"
 MODES = ("add", "replace", "remove")
@@ -108,13 +110,55 @@ def _words(text: str, limit: int) -> str:
     return text if len(words) <= limit else " ".join(words[:limit - 1]) + " …"
 
 
-def plan_for(snapshot, arguments: dict) -> tuple[dict, list[str]]:
+def pending_removals(snapshot, arguments, uow):
+    """Bind removals to already queued personal writes, never unrelated future edits.
+
+    Store only event IDs, normalized field keys and hashes of selected values. The graph edit
+    still carries a single complete put of the published record. Its attribution allows recovery
+    to reconstruct the withdrawal when a known predecessor publishes first.
+    """
+    wanted = {" ".join(f["field"].split()).casefold(): [canonical_hash(value_key(v)) for v in f.get("values", ())]
+              for f in arguments.get("facts", ()) if f.get("mode") == "remove"}
+    if not wanted or not snapshot.personal_context_node:
+        return {}
+    # A preceding removal can have an empty put at its base and still change this field
+    # when rebased. Bind every earlier personal edit for this node, including those
+    # predecessors, but only create an intent for values actually requested.
+    pending = []
+    relevant = set()
+    rows = uow.connection.execute("""
+        SELECT g.reserved_event_id, json_extract(g.plan_json, '$.operations[0].record.attributes') AS attrs
+          FROM context_graph_edits g JOIN context_inputs i ON i.id=g.input_id
+         WHERE i.state NOT IN ('published','discarded')
+           AND json_extract(g.attribution_json,'$.operation')='personal_set'
+           AND json_extract(g.plan_json, '$.operations[0].record.id')=?
+         ORDER BY i.sequence""", (snapshot.personal_context_node,))
+
+    def consider(attrs):
+        for name, values in attrs.items():
+            key = " ".join(name.split()).casefold()
+            if key in wanted and (not wanted[key] or any(canonical_hash(value_key(v)) in wanted[key] for v in values)):
+                relevant.add(key)
+
+    for row in rows:
+        pending.append(row["reserved_event_id"])
+        consider(json.loads(row["attrs"]))
+    if not pending:
+        return {}
+    consider(snapshot.nodes[snapshot.personal_context_node]["attributes"])
+    return {key: {"events": pending, "values": wanted[key]} for key in sorted(relevant)}
+
+
+def plan_for(snapshot, arguments: dict, *, removals=None) -> tuple[dict, list[str]]:
     """The ``qorqut-graph-edit-v1`` plan that makes ``arguments`` true of the published record, and the changed fields."""
     node_id = snapshot.personal_context_node
     stored = snapshot.nodes.get(node_id) if node_id else None
     if stored is None:
         raise DomainError("operation_unavailable", "This installation has no personal record to update")
     record, changed = merged({"id": node_id, "summary": stored["summary"], "attributes": stored["attributes"]}, arguments)
+    for key in removals or {}:
+        if key not in {field.casefold() for field in changed}:
+            changed.append(key)
     if not changed:
         raise DomainError("no_change", "The record already holds exactly this, so nothing was saved. Read personal_get to see it.")
     origin = "".join((f" Stated {arguments['date']}." if arguments.get("date") else "",
@@ -141,8 +185,11 @@ class PersonalEdits:
         arguments = plain(arguments)
         if not arguments.get("facts") and "summary" not in arguments:
             raise _invalid("facts", "Give at least one fact, or a new summary")
-        plan, _ = plan_for(self.edits._head(), arguments)
-        return self.edits.prepare(ctx, arguments, options, uow, clock, operation=NAME, edit=plan, title="Personal Record Update")
+        snapshot = self.edits._head()
+        removals = pending_removals(snapshot, arguments, uow)
+        plan, _ = plan_for(snapshot, arguments, removals=removals)
+        return self.edits.prepare(ctx, arguments, options, uow, clock, operation=NAME, edit=plan,
+                                  title="Personal Record Update", pending_removals=removals)
 
     def apply(self, ctx, plan, uow) -> dict:
         result = self.edits.apply(ctx, plan, uow)

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from qorqut.bootstrap import supervisor
+from qorqut.bootstrap import binding
 from qorqut.bootstrap.bridge_binding import BridgeBinding
 
 
@@ -28,12 +28,12 @@ class LocalSessionBindingTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         os.environ.pop('QORQUT_INSTALLATION_CONFIG', None)
-        loaded = patch.object(supervisor, 'load_registration', return_value=self.registration)
+        loaded = patch.object(binding, 'load_registration', return_value=self.registration)
         loaded.start()
         self.addCleanup(loaded.stop)
 
     def test_binding_is_written_without_an_installation_configuration(self):
-        self.assertTrue(supervisor.register(self.path, self.native, {'inbox_generation': 7}))
+        self.assertTrue(binding.register(self.path, self.native, {'inbox_generation': 7}))
         receipt = json.loads((self.workspace / '.qorqut/session-binding.json').read_text())
         self.assertEqual((receipt['session_id'], receipt['generation'], receipt['owner'], receipt['runtime']),
                          (self.native['session_id'], 7, '42:99', 'claude-code'))
@@ -45,7 +45,7 @@ class LocalSessionBindingTests(unittest.TestCase):
                                                 'X-Qorqut-Binding-Generation': '7'})
 
     def test_no_generation_writes_nothing(self):
-        self.assertFalse(supervisor.register(self.path, self.native, {}))
+        self.assertFalse(binding.register(self.path, self.native, {}))
         self.assertFalse((self.workspace / '.qorqut/session-binding.json').exists())
 
 

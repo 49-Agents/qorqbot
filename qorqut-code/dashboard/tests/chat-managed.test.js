@@ -692,7 +692,7 @@ function shell({session}) {
   const cleanups = [], banners = [], loads = [], sent = [];
   const state = {session, finished: false};
   const sync = new Function('agentRuntime', 'label', 'sessionLine', 'liveBinding', 'paintSession', 'load', 'showBanner', 'cleanups', 'coreData', 'post', 'base', 'state', 'contextStatus', 'view',
-    `let managedBar = null; let conversationMenu = null; let session = state.session; let finished = false;
+    `const viewingLive = () => true; let managedBar = null; let conversationMenu = null; let session = state.session; let finished = false;
      ${between('  const runtimeSend =', '  // The session line says what the empty')}
      return {syncManaged, bar: () => managedBar, set: value => { session = value; }, finish: () => { finished = true; }};`)(
     runtime, 'Ada', sessionLine, () => state.session?.binding, () => {}, () => loads.push(1), t => banners.push(t), cleanups, r => r, async (url, body) => { sent.push([url, body]); return {}; }, '/chat', state, null, null);

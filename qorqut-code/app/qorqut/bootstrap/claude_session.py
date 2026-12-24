@@ -15,7 +15,7 @@ from qorqut.catalog.packages import content_hash
 from qorqut_operations.contracts import DomainError, utc_now
 from qorqut.agents.context import MAX_CONTEXT_CHARACTERS
 from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, BootstrapClient, load_registration, path_has_symlink,
-                     write_json_private, write_text_private)
+                     receipt_path as delivery_receipt_path, write_json_private, write_text_private)
 from .transcript_snapshot import run as snapshot_transcript
 from .environment import bootstrap_environment_context
 from qorqut_agentic.behavior.instructions import (BOOTSTRAP_BUDGET, EXTENSION_REST_FILE, FIRST_CONVERSATION_SKILLS,
@@ -106,7 +106,7 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         return {"decision": "block", "reason": compaction_opening.WAIT}, None, None
     if runtime not in {"claude-code", "codex"}:
         raise DomainError("unsupported_runtime", "Unsupported agent CLI")
-    receipt_path = Path(registration["workspace"]) / ".qorqut/delivery" / (hashlib.sha256(session_id.encode()).hexdigest() + ".json")
+    receipt_path = delivery_receipt_path(registration, session_id)
     last_id = None
     if not path_has_symlink(receipt_path) and receipt_path.is_file():
         try:
@@ -141,7 +141,7 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
     else:
         response = prepare_with_retry(client, body)
         if native:
-            from .supervisor import register_pending
+            from .binding import register_pending
             register_pending(registration_path,native)
     if hasattr(client, "timeout"):client.timeout = REQUEST_TIMEOUT
     if not isinstance(response, dict):
@@ -151,11 +151,15 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         raise DomainError(error.get("code", "reprepare_required"), error.get("message", "Agent preparation is not ready"))
     binding_error = response.get('inbox_binding_error')
     if not prepared and native and response.get('inbox_generation') is not None:
-        from .supervisor import register
+        from .binding import register
         try:
             register(registration_path,native,response)
         except (OSError,ValueError,DomainError):
             binding_error = 'inbox_delivery_unavailable'
+    elif not prepared and native:
+        # The response is final and there is no binding to record: the pending repair queued above would never be serviced.
+        from .binding import clear_pending
+        clear_pending(registration_path,native)
     config_id = response.get("effective_config_id")
     if not isinstance(config_id, str) or len(config_id) > 100:
         raise DomainError("bootstrap_unavailable", "Bootstrap omitted its configuration digest")
@@ -342,7 +346,7 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
             from .handoff import read as read_state
             native = read_state(Path(selected['workspace'])/'.qorqut/native-binding.json')
             owner = native.get('owner') if native.get('session_id') == hook.get('session_id') else None
-            receipt_path = Path(selected['workspace']) / '.qorqut/delivery' / (hashlib.sha256(hook.get('session_id', '').encode()).hexdigest() + '.json')
+            receipt_path = delivery_receipt_path(selected, hook.get('session_id', ''))
             delivered = False
             # An earlier receipt covers a prompt whose refresh is only slow. A lifecycle event such as a compaction
             # has to deliver again, so it keeps its recovery episode whatever this session received before.

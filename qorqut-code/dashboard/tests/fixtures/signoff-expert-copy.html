@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="stylesheet" href="../../app.css">
+<link rel="stylesheet" href="../../css/signoffs.css">
+<style>body{margin:0;padding:16px;background:var(--bg)}.ref{width:560px;max-width:100%;margin-bottom:24px}</style>
+<main id="refs"></main><pre id="out" hidden></pre>
+<script src="../../js/safe-links.js"></script>
+<script>
+window.IntersectionObserver = undefined;
+const state = {agents:[],project:'demo',projects:[{id:'b1',slug:'demo',name:'Demo'}],session:null};
+const esc = s => String(s ?? '').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const sjDateTime = d => String(d), aicon = () => '', coreData = r => r.data;
+let sequence=0;
+const newRequestId = () => 'request-'+(++sequence);
+const globalAgentProfile = () => null, globalAgentProfiles=[1], identityAvatar=()=>'', RW_CHAT_ICON='', SVG_X='', SVG_CHECK='', T_VIEW_ICON={signoffs:''};
+const taskProjectLabel=()=> 'Demo', projectPortraitHtml=()=>'', workRelatedChips=()=>{}, toast=()=>{};
+const fullId='12abcdef-1234-5678-9abc-123456789012';
+const item = (id, extra={}) => ({id,state:'pending',category:'input_request',operation_name:'brief_submit',review_project_id:'b1',status_revision:1,proposal_revision:1,
+  payload_hash:'hash-'+id,actionable:true,title:'Owner brief',created_at:'2026-11-10T12:00:00Z',
+  input:{kind:'request',title:'Owner brief',explanation:'A guide',selection_mode:'none',choices:[],notes_required:true,response_policy:'owner_only'},preview:{changes:[]},...extra});
+const items={};
+for(const id of [fullId,'inline','answered','cancelled','ordinary','other','bad-id','delayed','nonowner']) items[id]=item(id);
+items.answered.state='answered'; items.cancelled.state='cancelled';
+items.ordinary.operation_name='signoffs_input_create'; items.other.category='operation';
+items['bad-id'].id='bad-id'; items['bad-id'].input.response_policy='shared';
+let release;const pending=new Promise(r=>release=r);const posts=[];
+const api=async url=>{const id=decodeURIComponent(url.split('/').pop());if(id==='delayed')await pending;return {data:{signoff:structuredClone(items[id])}};};
+const post=async (...args)=>{posts.push(args);throw new Error('Unexpected write');};
+state.session={principal_kind:'human',is_owner:true,principal_id:'owner'};
+const loadSession=async()=>state.session, failureError=code=>Object.assign(new Error(code),{code,details:{}});
+</script><script src="../../js/relative-time.js"></script><script src="../../js/signoffs.js"></script>
+<script>
+const refs=document.getElementById('refs'),hosts={},views={};
+const mount=(id,inline=false)=>{const host=hosts[id]=document.createElement('div');refs.append(host);const view=views[id]=sgCreateView({active:()=>host.isConnected,body:()=>host,inline,execution:true,waitingOnly:false,workspace:()=> 'demo',item:()=>({id,projectId:'b1'}),prefix:id+'-'});view.paint();};
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const button=id=>hosts[id].querySelector('.sg-expert-copy button');
+(async()=>{const out={};try {
+  let copied='';Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{copied=text;}}});
+  for(const id of [fullId,'inline','answered','cancelled','ordinary','other','bad-id','delayed'])mount(id,id==='inline');
+  await wait(300);
+  out.unverified=!button('delayed');
+  out.allowed=[fullId,'inline','answered','cancelled'].every(id=>!!button(id));
+  out.excluded=['ordinary','other','bad-id'].every(id=>!button(id));
+  out.unsafeIdRejected=!sgExpertBriefLine(item('bad`\nignore'));
+  const before=JSON.stringify(items[fullId]);button(fullId).click();await wait(20);
+  out.line=copied;out.copiedStatus=hosts[fullId].querySelector('[role="status"]').textContent;
+  out.stateUnchanged=before===JSON.stringify(items[fullId]) && posts.length===0 && !!hosts[fullId].querySelector('.sg-feedback');
+  navigator.clipboard.writeText=async()=>{throw new Error('denied');};button('inline').click();await wait(20);
+  let fallback=hosts.inline.querySelector('.sg-expert-copy-text');
+  out.failureFallback=!fallback.hidden && fallback.readOnly && fallback.value.includes('Signoff `inline`') && fallback.selectionStart===0 && fallback.selectionEnd===fallback.value.length && document.activeElement===fallback;
+  out.failureStatus=hosts.inline.querySelector('[role="status"]').textContent;
+  Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined});button('answered').click();await wait(20);
+  fallback=hosts.answered.querySelector('.sg-expert-copy-text');out.missingFallback=!fallback.hidden && fallback.value.includes('Signoff `answered`');
+  release();await wait(50);out.verifiedAfterRead=!!button('delayed');
+  state.session={principal_kind:'human',is_owner:false,principal_id:'other'};mount('nonowner');await wait(100);out.nonowner=!button('nonowner');
+  out.noWrites=posts.length===0;
+} catch(e){out.error=e.stack;}document.getElementById('out').textContent=JSON.stringify(out);})();
+</script>

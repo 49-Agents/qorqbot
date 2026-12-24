@@ -1,16 +1,16 @@
 # Recording a direct instruction
 
-Every agent raises a flare with `flare_raise` at once for a new direct owner
-instruction about how agents work, as described in `agentic-management/manage`.
-Write nothing about it and propose nothing; tag the relevant item in `items` when
-there is one. Follow the rule from the moment it is said. Neither the flare nor the
-original instruction approves a specific implementation. Do not start extraction just to record a direct
-instruction. During extraction, Overseer
-extracts the original instruction as evidence, not as a command to execute. Inspect
-current relevant instructions, catalog selection/trigger placement and implementation
-receipts before proposing work. Correctly implemented behavior needs no duplicate;
-if partly or wholly missing, record only the remaining direction for review and
-owner-invoked application. Do not automatically repair it.
+Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and proposed_rule.
+Keep personal values in Context. The owner decides on the wording. Only the Learning Applier publishes
+standing instructions through the owner-invoked application with an agreed plan.
+Other agents relay the original reference to Ordubashy. Apply current directions to the work they address.
+Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
+
+Do not start extraction just to record a direct instruction. Check the current catalogue and scope.
+As Learning Applier, use the proposal's implementation status from agentic_delta_proposal_get
+or the approved wording in the accepted queue. Leave private originals with Ordubashy.
+Propose only the remaining change. Publication requires
+the approved owner-invoked application. Never edit active instructions during extraction.
 
 Record the precise owner-authored event, scope, evidence and current implementation
 state. A direct instruction in a task or Signoff remains direct at the scope stated;

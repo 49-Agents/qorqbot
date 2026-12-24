@@ -157,7 +157,14 @@ def _setup_input(inp):
     return _compact({**inp, "values": sorted(values) if isinstance(values, dict) else "not shown"})
 
 
+def _private(tool):
+    return re.split(r"__|\.", tool)[-1] in {"personal_set", "personal_get", "owner_directive_capture",
+                                              "owner_directives_list", "instruction_progress_get", "instruction_receipt_record"}
+
+
 def _digest(tool, operation, inp, command):
+    if _private(tool):
+        return "not shown"
     if re.split(r"__|\.", tool)[-1] == SETUP_TOOL:
         return _clean(_setup_input(inp), ARG_LIMIT)
     value = None
@@ -180,7 +187,7 @@ def _new_call(tool, inp, at, segment, sidechain):
     command = _command(inp) if operation == "execute" else None
     return {
         "index": 0, "at": at, "tool": tool, "operation": operation,
-        "shape": _shape(operation, inp, command),
+        "shape": "private" if _private(tool) else _shape(operation, inp, command),
         "arg": _digest(tool, operation, inp, command),
         "ok": None, "error": None, "interrupted": False,
         "segment": segment, "sidechain": sidechain,
@@ -206,6 +213,8 @@ def _finish(call, failed, error, interrupted=False):
         return
     call["ok"] = not failed
     call["interrupted"] = bool(interrupted)
+    if _private(call["tool"]):
+        error = "private operation failed"
     call["error"] = (_clean(error or "", ERROR_LIMIT) or "failed") if failed else None
 
 
@@ -416,6 +425,10 @@ def repeats(found, *, minimum=3):
     """Runs of the same tool with the same argument, back to back within one segment."""
     out, i = [], 0
     while i < len(found):
+        # Redacted arguments deliberately carry no equality information.
+        if _private(found[i]["tool"]):
+            i += 1
+            continue
         j = i + 1
         while (j < len(found) and found[j]["tool"] == found[i]["tool"] and found[j]["arg"] == found[i]["arg"]
                and found[j]["segment"] == found[i]["segment"]):

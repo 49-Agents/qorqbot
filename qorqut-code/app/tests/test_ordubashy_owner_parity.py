@@ -31,7 +31,7 @@ OWNER_ONLY = frozenset({
 # The owner approves each of these: the coordinator proposes, a Signoff decides.
 NEEDS_APPROVAL = frozenset({
     'project_archive', 'tables_archive', 'owner_action_propose', 'roles_publish', 'plugins_publish',
-    'shared_instructions_update', 'learnings_extract',
+    'shared_instructions_update', 'learnings_extract', 'expert_message_send',
 })
 # The role file denies direct Context writes by name; the coordinator files through context_instruct and context_edit.
 ROLE_DENIES = frozenset({

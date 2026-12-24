@@ -39,7 +39,7 @@ class UnfocusedReminderTest(unittest.TestCase):
     def test_the_focus_reminder_tells_a_waiting_agent_to_set_its_status(self):
         text = attention.render('focus', self.snapshot({'type': 'task', 'id': 'task-1', 'project_id': None}),
                                 instructions=self.instructions)
-        self.assertIn("set the Task's status to blocked or waiting", text)
+        self.assertIn('Waiting is for external parties and blocked is for technical obstacles and dependencies.', text)
         self.assertIn('Your todo_focus must point only at a Task you are actively working on', text)
         self.assertNotIn('not find an out', text)
 

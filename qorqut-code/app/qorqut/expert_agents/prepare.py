@@ -38,6 +38,9 @@ WORK_FOLDER = "{work folder}"
 FILE_LINKS = ("When a reply is about a file in your work folder that the owner should look at (a document, page or sheet you "
               "made or changed), link it as [short name](</absolute/path/to/the/file>), one link per file; the owner clicks it to "
               "see the file beside the chat.")
+EXPERT_MESSAGING = ("You may message Ordubashy with agents_message_send only when the owner asks you to in this conversation, "
+                    "never on your own initiative. Ordubashy's answers reach you only after the owner approves them, "
+                    "with a later owner message.")
 MISSING_NOTE = "missing tools note"
 NAMING_NOTE = "only while the session has no name"
 NAMING_LINE = "Also give this session a short name in SESSION.md."
@@ -75,7 +78,7 @@ def fill_instructions(text: str, work_folder, missing=(), startup="") -> str:
     if note and not found:
         filled = filled.rstrip("\n") + "\n\n" + note + "\n"
     prefix = filled.rstrip("\n")
-    filled = (prefix + "\n\n" if prefix else "") + FILE_LINKS + "\n"
+    filled = (prefix + "\n\n" if prefix else "") + FILE_LINKS + "\n\n" + EXPERT_MESSAGING + "\n"
     if startup:
         prefix = filled.rstrip("\n")
         filled = (prefix + "\n\n" if prefix else "") + str(startup).strip() + "\n"

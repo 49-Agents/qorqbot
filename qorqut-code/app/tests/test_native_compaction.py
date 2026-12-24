@@ -185,7 +185,7 @@ class NativeCompactionTests(HandoffCase):
         self.now += timedelta(seconds=seconds)
         (controller or self.controller).step()
 
-    def fill(self, tokens=310_000, window=1_000_000, session=None):
+    def fill(self, tokens=410_000, window=1_000_000, session=None):
         (session or self.session).usage = {'tokens': tokens, 'window': window, 'at': 'now'}
 
     def ask_owner(self, *, session=OLD, note='Keep the launch decision.'):
@@ -339,19 +339,19 @@ class NativeCompactionTests(HandoffCase):
     # -- when ---------------------------------------------------------------------------------------------------------
 
     def test_the_limit_is_the_earlier_of_seventy_percent_and_45k_before_the_end_of_the_working_window(self):
-        self.assertEqual(limit(), 300_000)
-        self.assertEqual(limit(1_000_000), 300_000)        # the model holds far more: the limit stands
+        self.assertEqual(limit(), 400_000)
+        self.assertEqual(limit(1_000_000), 400_000)        # the model holds far more: the limit stands
         self.assertEqual(limit(200_000), 140_000)          # a smaller model limit wins
         self.assertEqual(limit(100_000), 55_000)           # 45,000 before the end comes before 70% here
-        self.assertEqual(limit('unknown'), 300_000)
+        self.assertEqual(limit('unknown'), 400_000)
 
     def test_nothing_is_asked_below_the_limit_without_a_reading_or_while_it_is_off(self):
         self.say('Pay the creators today.', 10)
         self.step()                                        # the client has reported nothing yet
-        self.fill(249_999)
+        self.fill(349_999)
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
-        self.fill(300_000)
+        self.fill(400_000)
         off = self.make(mode='off')
         off.step()
         self.assertEqual(self.session.sent, [])
@@ -370,10 +370,10 @@ class NativeCompactionTests(HandoffCase):
     def test_a_codex_session_is_asked_at_the_limit_and_not_below_it_in_each_mode_as_claude_codes(self):
         self.say('Pay the creators today.', 10)
         self.session.kind = 'codex'
-        self.fill(249_999, 828_400)                        # Codex's reported window with the raised setting: the limit stays 300,000
+        self.fill(349_999, 828_400)                        # Codex's reported window with the raised setting: the limit stays 400,000
         self.step()
         self.assertEqual((self.session.sent, self.rows()), ([], []))
-        self.fill(300_000, 828_400)
+        self.fill(400_000, 828_400)
         self.step(controller=self.make(mode='off'))
         self.assertEqual(self.session.sent, [])
         for mode, agent_id, session in (('on', self.lead, OLD), ('only', self.worker, WORKER_OLD)):
@@ -381,73 +381,21 @@ class NativeCompactionTests(HandoffCase):
                 self.managed.hosts.clear()
                 host = self.join(agent_id, session)
                 host.kind = 'codex'
-                self.fill(300_000, 828_400, session=host)
+                self.fill(400_000, 828_400, session=host)
                 self.step(controller=self.make(mode=mode))
                 request, = host.sent
                 self.assertTrue(request.startswith('<qorqut-handoff-request>\nYour context is nearly full.'))
-                self.assertEqual(self.rows_of(agent_id)[0]['request_json']['limit'], 300_000)
+                self.assertEqual(self.rows_of(agent_id)[0]['request_json']['limit'], 400_000)
 
-    def test_wrap_thresholds_send_the_exact_notice_without_a_flow(self):
-        self.assertEqual([compaction.wrap_limit(window) for window in (None, 1_000_000, 200_000, 100_000)],
-                         [250_000, 250_000, 90_000, None])
-        notice = ('Your conversation is getting full. Qorqut will soon ask you for a handoff and continue your work in a fresh '
-                  'conversation. Until then:\n'
-                  '- If the owner is waiting for an answer from you and it takes only a few more calls, finish it and answer now.\n'
-                  '- Start no new long piece of work. As you go, put what you found and decided on the Task that holds it.\n'
-                  '- Do not tell the owner about this notice or about the coming handoff.\n'
-                  'This notice needs no reply.')
-        self.fill(89_999, 200_000)
-        self.step()
-        self.assertEqual((self.session.sent, self.rows()), ([], []))
-        self.fill(90_000, 200_000)
-        self.step()
-        self.assertEqual(self.session.sent, [f'<qorqut-handoff-notice>\n{notice}\n</qorqut-handoff-notice>'])
-        self.assertEqual((self.rows(), self.controller._flows), ([], {}))
-
-    def test_wrap_is_once_per_conversation_with_a_fixed_uuid(self):
-        self.fill(250_000)
-        self.step()
-        expected = str(uuid5(NAMESPACE_URL, f'qorqut-compaction-wrap:{OLD}'))
-        self.assertEqual(list(self.session.ledger), [expected])
-        self.step()
-        self.step(controller=self.make())              # the host drops the fixed uuid after a controller restart
-        self.assertEqual(len(self.session.sent), 1)
-        replacement = self.join(self.lead, NEW)
-        self.fill(250_000, session=replacement)
-        self.step()
-        self.assertEqual(list(replacement.ledger), [str(uuid5(NAMESPACE_URL, f'qorqut-compaction-wrap:{NEW}'))])
-        other = self.join(self.worker, WORKER_OLD)
-        self.fill(250_000, session=other)
-        self.step()
-        self.assertEqual(list(other.ledger), [str(uuid5(NAMESPACE_URL, f'qorqut-compaction-wrap:{WORKER_OLD}'))])
-
-    def test_wrap_retries_send_failures_and_respects_the_mode_and_small_windows(self):
-        self.fill(250_000)
-        with mock.patch.object(self.session, 'send', side_effect=RuntimeError('not ready')) as send:
-            self.step(controller=self.make(mode='off'))
-            send.assert_not_called()
+    def test_nothing_is_sent_before_the_limit_then_the_request(self):
+        for tokens in (250_000, 350_000, 399_999):
+            self.fill(tokens)
             self.step()
-            send.assert_called_once()
-        self.session.refuse = True
+            self.assertEqual((self.session.sent, self.rows()), ([], []))
+        self.fill(400_000)
         self.step()
-        self.assertEqual(self.session.sent, [])
-        self.session.refuse = False
-        self.step()
-        self.assertEqual(len(self.session.sent), 1)
-        small = self.join(self.worker, WORKER_OLD)
-        self.fill(54_999, 100_000, session=small)
-        self.step()
-        self.assertEqual(small.sent, [])
-
-    def test_wrap_then_limit_sends_the_request_even_if_a_notice_was_sent(self):
-        self.fill(250_000)
-        self.step()
-        self.assertEqual(len(self.session.sent), 1)
-        self.assertTrue(self.session.sent[0].startswith('<qorqut-handoff-notice>'))
-        self.fill(300_000)
-        self.step()
-        self.assertEqual(len(self.session.sent), 2)
-        self.assertTrue(self.session.sent[1].startswith('<qorqut-handoff-request>'))
+        request, = self.session.sent
+        self.assertTrue(request.startswith('<qorqut-handoff-request>'))
         self.assertEqual(len(self.rows()), 1)
 
     def test_a_codex_conversation_is_replaced_with_the_last_messages_of_its_rollout(self):
@@ -493,7 +441,7 @@ class NativeCompactionTests(HandoffCase):
         self.assertTrue(request.endswith('m1 [2026-11-18 09:10 UTC, chat] Pay the creators today.\n</qorqut-handoff-request>'))
         row, = self.rows()
         self.assertEqual((row['reason'], row['filed_at'], row['request_json']), ('context', None, {
-            'tokens': 310_000, 'window': 1_000_000, 'limit': 300_000, 'session_id': OLD, 'asks': 1}))
+            'tokens': 410_000, 'window': 1_000_000, 'limit': 400_000, 'session_id': OLD, 'asks': 1}))
 
     def test_an_owner_row_starts_below_the_limit_without_usage_and_includes_its_note(self):
         identity, _ = self.ask_owner()

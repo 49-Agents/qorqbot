@@ -1,105 +1,59 @@
-"""One model-free supervisor per execution host; native clients are never restarted.
+"""The host worker of the service: model-free, one per execution host, and it never restarts a native client.
 
-It repairs a session's local binding after a failed hook, delivers queued hook receipts and the one context-recovery wake, and hosts
-the delegated Codex runtime of a session that has one. It does not poll or notify: pending inbox work is announced by the backend's
-nudge dispatcher, which needs nothing on the agent's side."""
+It repairs a session's local binding after a failed hook, delivers queued hook receipts and the one context-recovery wake, keeps
+``state/agent-context`` and the recovery episodes bounded, and retires the pins of exited processes. It does not poll or notify:
+pending inbox work is announced by the backend's nudge dispatcher, which needs nothing on the agent's side.
+
+``HandoffWork`` holds the passes. ``AgentWorker`` runs them on a daemon thread of the service (``service/runtime.py``): it holds
+``state/supervisor-<host>.lock`` while it runs, so that a hook (``handoff.running``) hands its bootstrap to the worker and waits for
+it at most ``handoff.HOOK_WAIT``; without the worker a hook bootstraps synchronously. A failure in the worker is logged and never
+reaches the service."""
 from __future__ import annotations
-import argparse
 import json
-import os
+import logging
 from pathlib import Path
-import signal
-import subprocess
-import sys
+import threading
 import time
 import socket
 from concurrent.futures import ThreadPoolExecutor
 
 from qorqut_operations.contracts import DomainError
 from qorqut_system import locks as _locks
-from qorqut_system import processes as _processes
-from qorqut.installation import installation_config
-from qorqut.release_worker.lifetime import atomic_json, exclusion, identity
 from .client import (BOOTSTRAP_TIMEOUT, REQUEST_TIMEOUT, BootstrapClient,
-                     load_registration, write_json_private)
+                     load_registration, path_has_symlink, receipt_path, write_json_private)
 from .codex_session import owner_alive
+from qorqut.release_worker.lifetime import atomic_json
+from . import handoff as _handoff
 
-# Parent session runtimes whose delegated workers this host runs (see delegated_runtime.RUNTIME_EXECUTABLES).
-DELEGATION_RUNTIMES = frozenset({'codex','claude-code'})
-HELPER_MODULE = 'qorqut.bootstrap.supervisor'  # the stable launcher runs it as __main__, so __name__ is not this allowlisted name
 PERMANENT = {'forbidden','invalid_principal','inactive_agent','invalid_credential',
              'missing_credential','missing_registration','invalid_registration',
              'registration_conflict','inbox_session_superseded','inbox_generation_stale','inbox_selection_required'}
 
 
-def register_pending(registration_path,native):
-    config = installation_config()
-    if config is None: return False
-    root = Path(config['root'])
-    atomic_json(root/'state/agent-recovery'/f"{native['registration_id']}-{native['session_id']}.json",
-        {**native,'registration_path':str(registration_path)})
-    return True
+class HandoffWork:
+    """One ``tick`` is one pass of every job that is due: the request slots always, the follow-ups and the context-recovery seeding
+    every ``SLOW`` seconds, the sweep and the process-pin collection every ``MAINTENANCE`` seconds."""
+    SLOW = 2
+    MAINTENANCE = 300
 
-
-def local_probe(script, arguments):
-    """The standard-library probe, run on this host: the supervisor is the execution host's own process."""
-    return subprocess.check_output([sys.executable, '-I', '-c', script, *map(str, arguments)], text=True, timeout=5)
-
-
-def register(registration_path, native, response):
-    if response.get('inbox_generation') is None:
-        return False
-    config = installation_config()
-    registration = load_registration(registration_path)
-    binding = {'registration_id':registration['registration_id'],'session_id':native['session_id'],
-        'generation':response['inbox_generation'],'owner':native['owner'],'runtime':native['runtime'],
-        'host':native.get('host',socket.gethostname()),'registration_path':str(registration_path),'desired_state':response.get('inbox_desired_state','running')}
-    write_json_private(Path(registration['workspace'])/'.qorqut/session-binding.json',binding)
-    # A folder or desktop installation has no installation configuration and no supervisor: the receipt in the agent's own
-    # folder is its whole binding, and its MCP bridge reads it there. A server installation also records it for its supervisor.
-    if config is None:
-        return True
-    root = Path(config['root'])
-    # Preserve cached command paths against native process start, independent
-    # of configuration rewrites. Observation-based migration releases them.
-    cached = Path(registration['workspace'])/'.qorqut/cached-runtime-references.json'
-    if cached.is_file():
-        values = json.loads(cached.read_text())
-        from .runtime_references import cache
-        cache(root,native['owner'],values['references'],registration_id=registration['registration_id'],
-              session_id=native['session_id'])
-    with exclusion(root,shared=True):
-        atomic_json(root/'state/agent-supervisor'/f"{registration['registration_id']}.json",binding)
-        root.joinpath('state/helper-faults',f"{registration['registration_id']}.json").unlink(missing_ok=True)
-        pending=root/'state/agent-recovery'/f"{native['registration_id']}-{native['session_id']}.json"
-        if pending.is_file():
-            try:
-                if json.loads(pending.read_text()).get('owner')==native['owner']:pending.unlink()
-            except (OSError,ValueError):pass
-    return True
-
-
-class ObservedHelper:
-    """Adopt only a verified helper PID/start after a supervisor restart."""
-    def __init__(self, pid, started): self.pid, self.started = pid, started
-    def poll(self): return None if identity(self.pid) == self.started else 0
-    def terminate(self):
-        if self.poll() is None: os.kill(self.pid, signal.SIGTERM)
-
-
-class Supervisor:
-    def __init__(self, config, *, spawn=_processes.start_in_background, alive=owner_alive, probe=local_probe):
-        self.config, self.spawn, self.alive, self.probe = config, spawn, alive, probe
+    def __init__(self, config, *, alive=owner_alive):
+        self.config, self.alive = config, alive
         self.root = Path(config['root'])
-        self.children = {}
         self.recoveries = {}
         self.retry_at = {}
         self.followups = {}
         self.followup_retry = {}
-        self.context_check_at = 0
+        self.context_check_at = 0  # the seeding of context recovery
+        self.followup_at = 0
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.reference_future = None
         self.reference_check_at = 0
+        from . import handoff
+        self.sweep = handoff.ContextSweep(self.root, alive)
+        self.sweep_future = None
+        self.sweep_at = 0  # the first pass runs at start: it clears the backlog of earlier versions
+        self.slot_seen = {}
+        self.recent_slots = {}  # slots this process published, looked at for an hour even before a binding names them
 
     def recover(self,item):
         registration = load_registration(Path(item['registration_path']))
@@ -168,16 +122,37 @@ class Supervisor:
         from . import handoff, recovery
         # A prepared handoff may wake the existing session once. Its durable
         # notification ID survives supervisor restarts and uncertain submissions.
-        for path in self.root.joinpath('state/agent-context').glob('*.json'):
+        now = time.monotonic()
+        self.recent_slots = {path: until for path,until in self.recent_slots.items() if until > now}
+        slots = list(dict.fromkeys([*handoff.current_slots(self.root), *self.recent_slots]))
+        self.slot_seen = {path: seen for path, seen in self.slot_seen.items() if path in slots}
+        for path in slots:
             try:
+                status = path.stat()
+                signature = (status.st_mtime_ns, status.st_size)
+                if self.slot_seen.get(path) == signature:continue  # unchanged since a pass that finished with it
                 item = handoff.read(path)
                 response = item.get('response') or {}
-                if item.get('consumed') or item.get('wake_queued') or not response.get('inbox_available'):
-                    continue
+                if item.get('consumed') or item.get('wake_queued') or item.get('wake_skipped') or not response.get('inbox_available'):
+                    self.slot_seen[path] = signature;continue
                 registration = load_registration(Path(item['registration_path']))
                 episode = recovery.read(registration,item['session_id'])
+                # No episode yet: the slot is looked at again on the next pass, since the episode may be recorded later.
                 if not episode or episode.get('code') in recovery.DENIALS:continue
                 if episode.get('owner') not in (None,item['owner']):continue
+                held = False  # the session already holds this setup (a compaction or clear empties it): the next prompt's hook clears the episode, no wake turn
+                try:
+                    delivery = receipt_path(registration,item['session_id'])
+                    receipt = {} if path_has_symlink(delivery) else json.loads(delivery.read_text())
+                    held = (item.get('event') not in (None,'compact','clear') and receipt.get('registration_id') == item['registration_id'] and receipt.get('session_id') == item['session_id']
+                            and bool(response.get('effective_config_id')) and receipt.get('effective_config_id') == response['effective_config_id'])
+                except (OSError,ValueError,AttributeError):pass
+                if held:
+                    with recovery.locked(registration,item['session_id']):
+                        current = handoff.read(path)
+                        if current.get('request_id') == item['request_id']:
+                            write_json_private(path,{**current,'wake_skipped':True})
+                    continue
                 handoff.queue(registration,item,'/api/agent/inbox/recovery',{
                     'registration_id':item['registration_id'],'consumer_id':item['session_id'],
                     'notification_id':episode['failure_id'],'runtime':item['runtime'],'owner':item['owner'],
@@ -235,15 +210,22 @@ class Supervisor:
                     'runtime':native['runtime'],'event':'prompt'})
             except (OSError,ValueError,KeyError,DomainError):continue
 
+    def sweep_context(self):
+        """Bound ``state/agent-context`` and the recovery episodes of dead owners, off the tick thread."""
+        if (self.sweep_future is None or self.sweep_future.done()) and time.monotonic() >= self.sweep_at:
+            self.sweep_future = self.pool.submit(self.sweep.run)
+            self.sweep_at = time.monotonic() + self.MAINTENANCE
+
     def tick(self):
+        self.sweep_context()
         if time.monotonic() >= self.context_check_at:
             self.seed_context_recovery()
-            self.context_check_at = time.monotonic()+2
+            self.context_check_at = time.monotonic()+self.SLOW
         # Reference probes run automatically and cannot stall session supervision.
         if (self.reference_future is None or self.reference_future.done()) and time.monotonic() >= self.reference_check_at:
             from qorqut.release_worker.reference_targets import reconcile
             self.reference_future = self.pool.submit(reconcile, self.config, retire_exited=True)
-            self.reference_check_at = time.monotonic() + 30
+            self.reference_check_at = time.monotonic() + self.MAINTENANCE
         for path,future in list(self.recoveries.items()):
             if not path.exists() and future.done():
                 del self.recoveries[path];self.retry_at.pop(path,None)
@@ -278,6 +260,7 @@ class Supervisor:
                         continue  # A later hook queued a new request in the same slot.
                     try:
                         future.result(); discard_pending(path,item); self.retry_at.pop(path,None)
+                        self.recent_slots[_handoff.result_path(self.root,item)] = time.monotonic()+3600
                     except Exception as error:
                         if isinstance(error,DomainError) and error.code in PERMANENT:
                             atomic_json(self.root/'state/agent-recovery-denied'/path.name,
@@ -293,119 +276,114 @@ class Supervisor:
                     self.recoveries[path] = self.pool.submit(self.recover,item)
                     self.recoveries[path].request_id = item.get('request_id')
             except (OSError,ValueError,KeyError,DomainError): continue
-        self.reconcile_followups()
-        # Only a session with delegated workers (Codex or Claude Code) needs a process of its own; nothing else is hosted.
-        wanted = {}
-        for path in sorted(self.root.joinpath('state/agent-supervisor').glob('*.json'))[:1000]:
+        if time.monotonic() >= self.followup_at:
+            self.reconcile_followups()
+            self.followup_at = time.monotonic()+self.SLOW
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+class AgentWorker:
+    """``HandoffWork`` on a daemon thread of the service, holding this host's ``state/supervisor-<host>.lock`` while it runs.
+
+    ``start`` takes the lock before it returns, so that a hook started after the service is up already finds the worker. When
+    another process holds the lock (a supervisor of an earlier release that has not stopped yet) the thread is started all the same
+    and tries again every ``RETRY`` seconds, doing nothing until it holds the lock. ``stop`` ends the thread, drops the jobs that
+    are in flight and releases the lock. An exception in a pass is logged (once a minute at most) and the loop goes on; nothing the
+    worker does reaches the service."""
+    INTERVAL = .25
+    RETRY = 5.0
+
+    def __init__(self, config, *, alive=owner_alive, work=None, interval=None, retry=None):
+        self.config = config
+        self.root = Path(config['root'])
+        self.work = work if work is not None else HandoffWork(config, alive=alive)
+        self.interval = self.INTERVAL if interval is None else interval
+        self.retry = self.RETRY if retry is None else retry
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.lock = None
+        self.failures = 0
+        self._logged_at = None
+        self._guard = threading.Lock()
+
+    @property
+    def lock_path(self):
+        return self.root / 'state' / f'supervisor-{socket.gethostname()}.lock'
+
+    @property
+    def holding(self):
+        return self.lock is not None
+
+    def _acquire(self):
+        """Take the host lock; False when another process holds it or it cannot be opened."""
+        with self._guard:
+            if self.lock is not None:
+                return True
+            handle = None
             try:
-                item = json.loads(path.read_text())
-                if item.get('host',socket.gethostname())!=socket.gethostname() or item.get('mode') is not None:continue
-                registration = load_registration(Path(item['registration_path']))
-                if item['registration_id'] != registration['registration_id']:
-                    continue
-                if item['desired_state'] != 'running' or not self.alive(item['owner']):
-                    continue
-                if item['runtime'] not in DELEGATION_RUNTIMES or registration.get('durable_delegation_enabled') is not True:
-                    continue
-                fault = self.root/'state/helper-faults'/f"{item['registration_id']}.json"
-                if fault.is_file():
-                    denied = json.loads(fault.read_text())
-                    if all(denied.get(name)==item[name] for name in ('owner','session_id','generation')):
-                        continue  # a terminal denial of exactly this binding is never retried by respawning
-                wanted[(item['registration_id'],item['session_id'],item['generation'])] = item
-            except (OSError,ValueError,KeyError,DomainError):
-                continue
-        for key, process in list(self.children.items()):
-            if key not in wanted:
-                if process.poll() is None: process.terminate()
-                del self.children[key]
-        for key,item in wanted.items():
-            process = self.children.get(key)
-            if process is not None and process.poll() is None:
-                continue
-            observation = self.root/'state/watcher-processes'/f"{item['registration_id']}.json"
+                path = self.lock_path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                handle = _locks.open_lock(path.parent, path.name)
+                handle.acquire(wait=False)
+            except (BlockingIOError, OSError, ValueError):
+                if handle is not None:
+                    handle.close()
+                return False
+            self.lock = handle
+            return True
+
+    def _release(self):
+        with self._guard:
+            handle, self.lock = self.lock, None
+        if handle is not None:
             try:
-                seen = json.loads(observation.read_text())
-                if (seen.get('host',socket.gethostname())==socket.gethostname() and seen['session_id'] == item['session_id'] and seen['generation'] == item['generation']
-                        and seen['owner'] == item['owner'] and identity(seen['pid']) == seen['started']
-                        and self._watcher_process(seen['pid'])):
-                    self.children[key] = ObservedHelper(seen['pid'], seen['started'])
+                handle.close()  # closing the descriptor releases the flock
+            except OSError:
+                pass
+
+    def start(self):
+        if self.thread is not None and self.thread.is_alive():
+            return self
+        self.stop_event.clear()
+        self._acquire()
+        self.thread = threading.Thread(target=self._loop, name='qorqut-agent-worker', daemon=True)
+        self.thread.start()
+        return self
+
+    def stop(self, timeout=10):
+        """Void stop (the lifetime's contract): returns nothing, raises ``TimeoutError`` when the thread does not end in time."""
+        self.stop_event.set()
+        thread = self.thread
+        if thread is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                raise TimeoutError('The agent worker is still running')
+            self.thread = None
+        self._release()
+
+    def _report(self, error):
+        self.failures += 1
+        now = time.monotonic()
+        if self._logged_at is None or now - self._logged_at >= 60:
+            self._logged_at = now
+            LOGGER.warning('The agent worker pass failed (%d so far): %s', self.failures, type(error).__name__, exc_info=error)
+
+    def _loop(self):
+        try:
+            while not self.stop_event.is_set():
+                if not self._acquire():
+                    self.stop_event.wait(self.retry)
                     continue
-            except (OSError, ValueError, KeyError): pass
-            with exclusion(self.root,shared=True):
-                self.children[key] = self.spawn([str(self.root/'bin/agent-helper'),HELPER_MODULE,
-                    '--watch',item['registration_path'],'--session',item['session_id'],
-                    '--generation',str(item['generation']),'--owner',item['owner'],'--runtime',item['runtime']],
-                    stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-
-    @staticmethod
-    def _watcher_process(pid):
-        return _processes.cmdline_contains(pid, 'qorqut.bootstrap.supervisor')
-
-
-def run_watch(path, session, generation, owner, runtime):
-    """One supervised delegated-runtime host. ``--watch`` names the process kind the release worker already recognizes; it polls
-    nothing. It runs while its exact session binding and native process are current and stops the delegated runtime when they are
-    not."""
-    registration = load_registration(path)
-    lock_path = Path(registration['workspace'])/'.qorqut/supervised-watcher.lock'
-    held = _locks.open_lock(lock_path.parent, lock_path.name)
-    try:
-        held.acquire(wait=False)
-    except BlockingIOError:
-        held.close(); return 0
-    config = installation_config()
-    def terminal(code):
-        if config:
-            atomic_json(Path(config['root'])/'state/helper-faults'/f"{registration['registration_id']}.json",
-                {'code':code,'owner':owner,'session_id':session,'generation':generation})
-    if config:
-        atomic_json(Path(config['root'])/'state/watcher-processes'/f"{registration['registration_id']}.json",
-            {'pid':os.getpid(),'started':identity(os.getpid()),'session_id':session,'generation':generation,'owner':owner,'host':socket.gethostname()})
-    def alive():
-        try:
-            current = json.loads(Path(registration['workspace']).joinpath('.qorqut/session-binding.json').read_text())
-            return owner_alive(owner) and current['session_id']==session and current['generation']==generation and current['desired_state']=='running'
-        except (OSError,ValueError,KeyError,TypeError): return False
-    def stop(*args): raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM,stop)
-    delegated = None
-    try:
-        if not alive() or registration.get('durable_delegation_enabled') is not True or runtime not in DELEGATION_RUNTIMES: return 0
-        from .delegated_runtime import DelegatedRuntime
-        delegated = DelegatedRuntime(registration,session,alive=alive,runtime=runtime); delegated.start()
-        while alive(): time.sleep(1)
-        return 0
-    except DomainError as error:
-        if error.code in PERMANENT: terminal(error.code)
-        return 0
-    except (KeyboardInterrupt,OSError): return 0
-    finally:
-        if delegated: delegated.stop()
-        held.close()
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config',type=Path)
-    parser.add_argument('--watch',type=Path)
-    parser.add_argument('--session'); parser.add_argument('--generation',type=int)
-    parser.add_argument('--owner'); parser.add_argument('--runtime')
-    args = parser.parse_args()
-    if args.watch: return run_watch(args.watch,args.session,args.generation,args.owner,args.runtime)
-    config = json.loads(args.config.read_text())
-    path = Path(config['root'])/'state'/f'supervisor-{socket.gethostname()}.lock'; path.parent.mkdir(parents=True,exist_ok=True)
-    with path.open('a') as stream, _locks.held(stream, wait=False):
-        supervisor = Supervisor(config)
-        signal.signal(signal.SIGTERM, lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
-        try:
-            while True:
-                supervisor.tick(); time.sleep(.25)
-        except KeyboardInterrupt: return 0
+                try:
+                    self.work.tick()
+                except Exception as error:  # noqa: BLE001 - a pass that fails must not end the worker or touch the service
+                    self._report(error)
+                self.stop_event.wait(self.interval)
         finally:
-            supervisor.pool.shutdown(wait=False, cancel_futures=True)
-            for process in supervisor.children.values():
-                if process.poll() is None: process.terminate()
-
-
-if __name__ == '__main__': raise SystemExit(main())
+            try:
+                self.work.pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
+            self._release()

@@ -106,7 +106,7 @@ _OPEN_REFUSALS = {
 _OWN_MESSAGE = frozenset({"cli_unavailable", "cli_not_signed_in", "resume_unavailable"})
 _OPEN_FAILED = ("driver_unavailable", "The session could not be started")
 # The fields of the managed state Chat shows (the dashboard reads exactly these under ``session.managed``).
-MANAGED_FIELDS = ("open", "phase", "activity", "turn_started_at", "can_stop", "pending", "last_turn_status", "turn_error", "turn_error_kind", "account_problem", "closed_reason", "closed_text", "off")
+MANAGED_FIELDS = ("open", "phase", "activity", "usage", "turn_started_at", "can_stop", "pending", "last_turn_status", "turn_error", "turn_error_kind", "account_problem", "closed_reason", "closed_text", "off")
 # An answer to a permission request, or to a question: ``{"answers": {<question text>: <answer text>}}``.
 ANSWER_DECISIONS = ("allow", "deny")
 

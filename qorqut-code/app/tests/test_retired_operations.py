@@ -223,6 +223,9 @@ class ProfileTest(unittest.TestCase):
 CLOUDFLARE = ("cloudflare_zone_token_ensure", "cloudflare_dns_records_ensure", "cloudflare_api_request")
 TELEGRAM = ("telegram_send", "telegram_send_file", "telegram_history", "telegram_delivery_get", "telegram_notify",
             "telegram_status", "telegram_delivery_resolve")
+DELEGATION = ("delegated_assignments_create", "delegated_assignment_get", "delegated_assignments_list",
+              "delegated_assignments_control", "delegated_assignments_revise", "delegated_assignment_checkpoint",
+              "delegated_assignment_events_claim", "delegated_assignment_event_settle")
 CONTENT = ("content_session_start", "content_sessions_list", "content_session_get", "content_experiences_list",
            "content_session_round_submit", "content_session_complete", "content_session_abandon", "content_session_review",
            "content_session_round_feedback", "content_session_draft_set", "content_session_file_add",
@@ -235,8 +238,8 @@ class RemovedTest(unittest.TestCase):
     def setUp(self):
         retired_operations._LOGGED.clear()
 
-    def test_the_table_names_the_tools_of_the_cloudflare_helper_and_the_content_sessions(self):
-        self.assertEqual(sorted(retired_operations.REMOVED), sorted({*CLOUDFLARE, *CONTENT}))
+    def test_the_table_names_the_tools_of_the_cloudflare_helper_the_content_sessions_and_delegation(self):
+        self.assertEqual(sorted(retired_operations.REMOVED), sorted({*CLOUDFLARE, *CONTENT, *DELEGATION}))
         self.assertFalse(set(TELEGRAM) & retired_operations.REMOVED)
 
     def test_the_documents_tools_of_the_core_are_not_removed_tools(self):

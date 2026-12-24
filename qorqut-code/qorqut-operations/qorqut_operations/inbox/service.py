@@ -469,17 +469,23 @@ class InboxService:
         args = plain(plan.arguments)
         ctx, events, unavailable = self.validate_mutation(plan.operation_name, ctx, args, uow)
         if plan.operation_name == 'inbox_acknowledge':
-            acknowledged = [row['id'] for row in events]
+            named = [row['id'] for row in events]
             unhandled = {row[0] for row in uow.connection.execute(
                 "SELECT event_id FROM signoff_submission_state WHERE status<>'handled' AND event_id IN (" +
-                ','.join('?' for _ in acknowledged) + ')', acknowledged)}
+                ','.join('?' for _ in named) + ')', named)}
+            cleared = [identity for identity in named if identity not in unhandled]
+            still_pending = [identity for identity in named if identity in unhandled]
             # outcome records transport receipt; acknowledged_at remains the handled boundary
             # used by the existing wake backend. No parallel wake/delivery path is introduced.
             uow.connection.executemany('UPDATE inbox_deliveries SET outcome=? WHERE agent_id=? AND event_id=? AND acknowledged_at IS NULL',
-                [(args.get('outcome', ''), ctx.principal_id, identity) for identity in acknowledged if identity in unhandled])
+                [(args.get('outcome', ''), ctx.principal_id, identity) for identity in still_pending])
             uow.connection.executemany('UPDATE inbox_deliveries SET acknowledged_at=?,outcome=? WHERE agent_id=? AND event_id=? AND acknowledged_at IS NULL',
-                [(timestamp(self.clock), args.get('outcome', ''), ctx.principal_id, identity) for identity in acknowledged if identity not in unhandled])
-            return {'acknowledged': acknowledged, **({'unavailable': unavailable} if unavailable else {})}
+                [(timestamp(self.clock), args.get('outcome', ''), ctx.principal_id, identity) for identity in cleared])
+            # An owner response is cleared by handling its submission, never by acknowledging the event: saying so
+            # in the result keeps a caller from reading an uncleared event as cleared work.
+            return {'acknowledged': cleared, **({'still_pending': [{'event_id': identity,
+                'reason': 'an owner response stays until signoffs_submission_handle'} for identity in still_pending]}
+                if still_pending else {}), **({'unavailable': unavailable} if unavailable else {})}
         if plan.operation_name == 'inbox_unsubscribe':
             if 'source_type' in args:
                 return self.unfollow(ctx, args, uow)

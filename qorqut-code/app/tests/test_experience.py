@@ -238,6 +238,103 @@ class ProposalTests(ExperienceCase):
         self.assertEqual(self.ok('experience_run_get')['running']['filed_so_far'], {'delta_proposals_filed': 1})
         self.assertEqual(self.ok('experience_run_finish', {'run_id': review, 'summary': 'One proposal.'})['run']['state'], 'done')
 
+    def test_review_approval_is_not_a_release_or_a_verification(self):
+        _, _, proposal = self.proposed()
+        self.answer(proposal['approval_request']['signoff_id'], selected_choices=['approve'])
+        target = {'subject_kind': 'proposal', 'subject_id': proposal['id']}
+        self.assertEqual(self.proposal(proposal['id'])['implementation'], 'awaiting_application')
+        owner = self.runtime.owner
+        current = self.ok('instruction_progress_get', target, ctx=owner)
+        self.assertEqual(current['state'], 'approved')
+        self.assertTrue(current['approved_at'])
+        self.assertNotIn('published_at', current)
+        self.assertNotIn('receipts', current)
+
+    def test_only_unconditional_plugin_approval_queues_once_and_never_starts_application(self):
+        from qorqut_agentic.layer import AgenticLayer
+        from qorqut.experience.instructions import latest
+        self.installation()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        layer = self.runtime.agentic_layer = AgenticLayer.initialize(root / 'agentic', root / 'state')
+        review, cluster, core = self.proposed()
+        def plugin(title):
+            return self.ok('agentic_delta_proposal_submit', {
+                'run_id': review, 'title': title, 'problem': 'A problem that was observed.',
+                'change': 'A change to make to it.', 'target_kind': 'plugin', 'target_name': 'email-management',
+                'cluster_ids': [cluster]})['proposal']
+        first, second = plugin('Apply this'), plugin('This has conditions')
+        self.answer(core['approval_request']['signoff_id'], selected_choices=['approve'])
+        self.answer(first['approval_request']['signoff_id'], selected_choices=['approve'])
+        self.answer(second['approval_request']['signoff_id'], selected_choices=['approve'], notes='Only if reviewed first.')
+        self.assertTrue(self.proposal(second['id'])['needs_revision'])
+        for _ in range(2):
+            with self.runtime.database.transaction() as uow:
+                self.experience.settle(uow)
+        with self.runtime.database.read() as uow:
+            self.assertIsNone(latest(uow, 'proposal', core['id']))
+            self.assertIsNone(latest(uow, 'proposal', second['id']))
+            approved = latest(uow, 'proposal', first['id'])
+            self.assertEqual(approved['sequence'], 1)
+            self.assertEqual(approved['state'], 'approved')
+            app = layer.overseer.applications.get(approved['evidence_json']['application_id'])
+            self.assertEqual(app['phase'], 'queued')
+            self.assertIsNone(app['run_id'])
+
+    def test_a_signoff_note_can_contain_a_separate_future_instruction(self):
+        _, _, proposal = self.proposed()
+        signoff = proposal['approval_request']['signoff_id']
+        note = 'No. Use bullet points for reports.'
+        self.answer(signoff, selected_choices=['reject'], notes=note)
+        with self.runtime.database.read() as uow:
+            row = uow.connection.execute("SELECT id, json_extract(decision_json,'$.message_id') AS note_id "
+                                         "FROM signoff_submissions WHERE signoff_id=?", (signoff,)).fetchone()
+            submission = row['id']
+        args = {'source_id': 'submission:' + submission, 'scope_hint': 'reports',
+                'clause_start': 4, 'clause_end': len(note)}
+        captured = self.ok('owner_directive_capture', args, ctx=self.runtime.owner)
+        self.assertTrue(captured['created'])
+        alias = {**args, 'source_id': 'signoff-note:' + row['note_id']}
+        duplicate = self.ok('owner_directive_capture', alias, ctx=self.runtime.owner)
+        self.assertEqual(duplicate, {'created': False, 'directive_id': captured['directive_id']})
+        self.refused('owner_directive_capture', {**alias, 'scope_hint': 'unrelated'}, ctx=self.runtime.owner, code='conflict')
+        self.assertEqual(self.proposal(proposal['id'])['implementation'], 'rejected')
+        self.assertEqual(self.ok('owner_directives_list', ctx=self.runtime.owner)['directives'][0]['state'], 'pending')
+
+    def test_capture_uses_the_original_comment_feedback_or_answer_notes(self):
+        _, _, proposal = self.proposed()
+        signoff = proposal['approval_request']['signoff_id']
+        owner, service = self.runtime.owner, self.runtime.signoffs
+        note = 'Use bullet points for reports.'
+        args = {'scope_hint': 'reports', 'clause_start': 0, 'clause_end': len(note)}
+        for kind, payload, selector in (
+                ('comment', {'text': note}, ''),
+                ('decision', {'decision': 'reject', 'feedback': note}, ''),
+                ('response', {'answers': [{'question_id': 'a'}, {'question_id': 'b', 'notes': note}]}, ':answer:1')):
+            with self.subTest(kind=kind):
+                with self.runtime.database.transaction() as uow:
+                    row = uow.repository('signoffs', project_id=None).get(signoff)
+                    message = ('Format? Other. ' if selector else '') + note
+                    note_id = service.notes.decision_message(owner, row, message, uow)
+                    decision = {'message_id': note_id}
+                    if selector:
+                        decision = {'answers': [{}, decision]}
+                    saved = service.submissions.capture(owner, row, payload, decision, uow, kind=kind)
+                source = 'submission:' + saved['submission_id']
+                selection = {**args, 'source_id': source + selector}
+                record = self.ok('owner_directive_capture', selection, ctx=owner)
+                self.assertTrue(record['created'])
+                alias = {**args, 'source_id': 'signoff-note:' + note_id}
+                if selector:
+                    self.refused('owner_directive_capture', alias, ctx=owner)
+                    for suffix in ('', ':answer:0', ':answer:01', ':answer:2'):
+                        self.refused('owner_directive_capture', {**args, 'source_id': source + suffix}, ctx=owner)
+                else:
+                    duplicate = self.ok('owner_directive_capture', alias, ctx=owner)
+                    self.assertEqual(duplicate, {'created': False, 'directive_id': record['directive_id']})
+        self.assertEqual(len(self.ok('owner_directives_list', ctx=owner)['directives']), 3)
+
     def test_the_owners_choice_sets_the_proposal_approved_or_rejected(self):
         _, _, first = self.proposed()
         self.answer(first['approval_request']['signoff_id'], selected_choices=['approve'], notes='Yes, do it.')

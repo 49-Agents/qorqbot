@@ -1,5 +1,25 @@
 # Routine tool compaction
 
+## Owner submissions
+
+`signoffs_submission_claim`, `signoffs_submission_resolve`, `signoffs_submission_track`,
+`signoffs_submission_handle` and `signoffs_submission_block` return short MCP receipts
+by default, including inside `operations_batch`. Claim keeps the owner's exact
+payload and any persisted clauses. Resolve returns the clause IDs, kinds and
+follow-up keys in order. Track keeps the follow-up binding and task identity.
+Handle returns the disposition links. Block keeps the blocker. Successful writes
+omit the frozen proposal. A failure keeps its full error.
+
+`signoffs_get` keeps the owner's answers, decision and revision bindings. The compact
+form marks explanations longer than 500 characters with `explanation_cut`.
+Request `response_detail="full"` for the complete explanation or the submission's
+original proposal. To retrieve a full write receipt, repeat the same call with
+the same idempotency key and `response_detail="full"`. In a batch, set this on
+the individual entry's arguments. Each entry retains its own authorization,
+transaction and error status.
+
+## Other decisions and task updates
+
 The MCP defaults now avoid sending reviewed Signoff proposals back after a
 decision. Successful
 `signoffs_reject`, `signoffs_input_cancel` and

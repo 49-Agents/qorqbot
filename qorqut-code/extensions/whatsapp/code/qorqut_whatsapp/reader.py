@@ -2,7 +2,7 @@
 
 The connector answers four read-only requests on its own private Unix socket, the read socket of the binding: GET
 ``/status``, ``/chats``, ``/messages`` and ``/changes``. This client sends exactly those, with the checks the connector's own
-read tool made before it asked, and returns the connector's JSON answer unchanged. It holds no approval or access logic: the
+read tool made before it asked. The host can narrow a message page and preview long text. It holds no approval or access logic: the
 host operation ``whatsapp_read`` (``operations.py``) decides who may read, and the connector decides what the index holds.
 
 Nothing here reads the session keys, marks a chat read or sends. A request that fails says one fixed sentence and never
@@ -15,6 +15,7 @@ import base64
 from datetime import datetime
 import http.client
 import json
+import re
 from urllib.parse import urlencode
 
 from qorqut_operations.contracts import DomainError
@@ -63,7 +64,7 @@ def check_arguments(args: dict) -> dict:
 
 
 def _since_seconds(value) -> int:
-    """A ``chats`` bound as Unix seconds: an integer of 0 or more, or an ISO-8601 time that carries a UTC offset.
+    """A chat or message bound as Unix seconds: an integer of 0 or more, or an ISO-8601 time that carries a UTC offset.
 
     A naive time, a date alone, a bool, a float or a time before 1970 is refused with the one fixed bounds sentence."""
     if type(value) is int and value >= 0:
@@ -94,6 +95,93 @@ def _page_key(cursor: str) -> bool:
         return False
     named = {name.lower(): value for name, value in key.items() if isinstance(name, str)}
     return all(isinstance(named.get(name), str) and named[name] for name in ("id", "chat"))
+
+
+PREVIEW_CHARS = 180
+
+
+def _position(seconds, chat, identity):
+    """Exclusive (sent_at, chat_id, id) key used by native/store.go, newest first."""
+    raw = json.dumps({"Time": seconds, "Chat": chat, "ID": identity}, ensure_ascii=False, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).rstrip(b"=").decode()
+
+
+def message_request(args):
+    """Translate host-only filters into one native read, using the existing index and access rules."""
+    request = dict(args)
+    action = request.get("action")
+    if "full_text" in request:
+        if action not in ("messages", "changes") or type(request.pop("full_text")) is not bool:
+            raise DomainError("validation_error", BOUNDS)
+    if not {"message_id", "sent_at", "text_offset", "sent_from", "sent_until"}.intersection(request):
+        return request
+    if action != "messages":
+        raise DomainError("validation_error", BOUNDS)
+    if {"message_id", "sent_at", "text_offset"}.intersection(request):
+        offset = request.pop("text_offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise DomainError("validation_error", BOUNDS)
+        chat, identity, sent = request.get("chat_id"), request.pop("message_id", None), request.pop("sent_at", None)
+        if (not isinstance(chat, str) or not chat or not isinstance(identity, str) or not identity
+                or type(sent) is not int or not 0 <= sent < 2**63 or set(request) - {"action", "chat_id"}):
+            raise DomainError("validation_error", "Open one message with chat_id, message_id and sent_at only")
+        # The immediate successor under SQLite BINARY collation includes this exact id even on a tied timestamp.
+        # Always check the resulting triple: if removed, the preceding row must never stand in for it.
+        request.update(before=_position(sent, chat, identity + "\x00"), limit=1)
+    else:
+        start = _since_seconds(request.pop("sent_from", 0))
+        if "sent_until" in request:
+            end = _since_seconds(request.pop("sent_until"))
+            if end <= start or end >= 2**63:
+                raise DomainError("validation_error", BOUNDS)
+            if not request.get("before"):
+                # A nonempty chat id sorts after this sentinel at the exclusive end second.
+                request["before"] = _position(end, "\x00", "\x00")
+    return request
+
+
+def _preview(message, query):
+    text = message.get("text")
+    width = max(PREVIEW_CHARS, len(query))
+    if not isinstance(text, str) or len(text) <= width:
+        return message
+    # The native literal search folds ASCII case. Keep the hit visible even far into a long caption.
+    match = re.search(re.escape(query), text, re.ASCII | re.IGNORECASE) if query else None
+    offset = max(0, min(len(text) - width, match.start() - (width - len(query)) // 2)) if match else 0
+    return {**message, "text": text[offset:offset + width], "text_truncated": True,
+            "text_offset": offset, "text_length": len(text)}
+
+
+def message_view(args, page):
+    """Apply only to the privacy-filtered result. No text is cached across reads."""
+    action = args["action"]
+    if action == "changes" and not args.get("full_text") and isinstance(page.get("changes"), list):
+        return {**page, "changes": [{**row, "message": _preview(row["message"], "")}
+                                    if isinstance(row.get("message"), dict) else row for row in page["changes"]]}
+    if action != "messages" or not isinstance(page.get("messages"), list):
+        return page
+    messages = page["messages"]
+    if "message_id" in args:
+        key = args["chat_id"], args["message_id"], args["sent_at"]
+        for message in messages:
+            if (message.get("chat_id"), message.get("id"), message.get("sent_at")) == key:
+                offset = args.get("text_offset", 0)
+                if offset:
+                    text = message.get("text", "")
+                    if offset > len(text):
+                        raise DomainError("validation_error", BOUNDS)
+                    message = {**message, "text": text[offset:], "text_offset": offset, "text_length": len(text)}
+                return {"messages": [message]}
+        return {"messages": []}
+    result = dict(page)
+    if "sent_from" in args or "sent_until" in args:
+        start = _since_seconds(args.get("sent_from", 0))
+        end = _since_seconds(args.get("sent_until", 2**63))
+        if any(m["sent_at"] < start for m in messages):
+            result.pop("next_before", None)
+        messages = [m for m in messages if start <= m["sent_at"] < end]
+    result["messages"] = messages if args.get("full_text") else [_preview(m, args.get("query", "")) for m in messages]
+    return result
 
 
 class _UnixConnection(http.client.HTTPConnection):

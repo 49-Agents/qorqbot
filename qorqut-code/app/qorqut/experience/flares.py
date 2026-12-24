@@ -23,12 +23,9 @@ RAISED = 'Flare raised. Nothing else to do: carry on with your work.'
 # The fixed title of a service-raised flare for notes an agent's activity hook found written as plain files.
 HOOK_NOTE = 'Notes written as plain files'
 DESCRIPTIONS = {
-    'flare_raise': ('Any agent. Raise a flare at once when the owner is unhappy, corrects you or another agent, or asks for '
-                    'a change in how agents work, and when a tool fails or something is off. The flare marks this moment for '
-                    'the Learning Applier, who reads what happened around it. Write nothing about the problem and propose nothing. '
-                    'In items, tag the Signoff, Task or other item the owner reacted to or that the problem is about, when '
-                    'there is one. Raising a flare changes nothing by itself: follow a rule the owner gave from the moment it '
-                    'is said. Not for work the owner wants done (a Task) or facts about people and companies (Context).'),
+    'flare_raise': ('Any agent. Mark a complaint, failure or misleading tool for the Learning Applier to investigate. '
+                    'Tag the affected items. For a future preference relay the original to Ordubashy for '
+                    'owner_directive_capture. A flare does not activate policy or authorize actions.'),
     'flares_list': 'The Learning Applier, Ordubashy and the owner can list flares with their items and open total.',
     'flare_get': 'The Learning Applier, Ordubashy and the owner can read a flare, its items and the Trace around it.',
     'flare_close': ('The Learning Applier closes a flare with observations or a note. File observations first with '

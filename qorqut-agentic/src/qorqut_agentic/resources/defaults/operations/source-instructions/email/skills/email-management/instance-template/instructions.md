@@ -1,7 +1,7 @@
 # Mail instructions
 
-The rules for mail work. Agents do not add rules here: a rule the owner states is raised as a flare
-and reaches this file only through a change the owner approves. Entries under "Examples" are
+For a recurring mail preference, refer the owner's original instruction to Ordubashy for
+owner_directive_capture. Only an owner-approved change can update this file. Entries under "Examples" are
 illustrations with synthetic data; they are not active until the owner adopts one.
 
 ## Default rules
@@ -48,7 +48,7 @@ Setting: **ask the owner before every send** (the default).
   sends nothing; you send afterward, exactly what was approved. A changed message needs a new request.
   A declined or unanswered one is not sent.
 - Only the owner can turn this off for other access methods, and only by saying so explicitly. A
-  waiver is an instruction: raise a flare with `flare_raise` and follow no wider waiver than the
+  waiver must be authorized. Refer recurring guidance to Ordubashy and limit any waiver to the
   accounts or kinds of message they named. Guest-notifying Calendar actions follow the Calendar skill.
 
 ### Results
@@ -68,13 +68,14 @@ or attachments.
 
 ## Examples (not active)
 
-Each is something an owner might say. Adopt one only when the owner actually says it: an account's
-access method goes into its `inboxes/` file in the owner's wording, and a rule is raised as a flare.
+Wait for the owner's actual direction. Record the chosen account access method in the corresponding
+`inboxes/` file. Relay a recurring rule to Ordubashy with the original message reference and scope.
 
 - Access-method choice: "For my personal Gmail, use the native connector. If it is not available,
   tell me; do not open Gmail in the browser unless I ask." Record it in `inboxes/personal-gmail.md`.
 - Provider choice by account: "Mail for the Bright Widgets alias goes through the provider's own tools
   when they are installed and visible, otherwise the browser." Record it in `inboxes/shared-mailbox.md`.
 - Recording handled mail: "For my personal Gmail, record each handled email as a Task, with sender,
-  decision and next step in its thread." Raise it as a flare; meanwhile create the Task with `tasks_create` and add the context
-  with `tasks_comment`; reuse the Task for the same conversation instead of opening another.
+  decision and next step in its thread." Refer this preference for owner_directive_capture. For
+  mail the owner has asked you to record now, reuse the conversation's Task or create one with
+  `tasks_create`. Add the context with `tasks_comment`.

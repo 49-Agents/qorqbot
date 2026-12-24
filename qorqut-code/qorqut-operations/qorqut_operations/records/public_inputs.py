@@ -11,8 +11,9 @@ Which positions are ids is read from the argument names and from the schema:
 * the Task id fields of the Task operations and the Project moves (``task_id``, ``task_ids``, ``parent_id``, ``blocked_by``,
   ``assignee_ids``, ``assignee_id``, ``worker_ids``, ``worker_id``, ``related_task``) -- an IDENTITY string cannot be told
   from a name by its schema alone, so they are named here;
-* the timeline ids a filing removes, answers or drops (``entry_id``, ``question_id``) and the Signoff ids and references
-  (``signoff_id``, ``previous_review_id``, ``link_id``, ``supersedes_signoff_id``);
+* the timeline ids a filing removes, answers or drops (``entry_id``, ``question_id``), the Signoff ids and references
+  (``signoff_id``, ``previous_review_id``, ``link_id``, ``supersedes_signoff_id``) and the submission an intake operation
+  handles (``submission_id``, which an inbox item and ``signoffs_get`` show as the submission's public id);
 * every field whose schema accepts a ``format: uuid`` (all of them accept a public id too, see ``plans.UUID``), except a
   bare ``id``: that names a record the caller is about to create (a new table row, a new Task) as often as one it read, and
   a chosen id must never be rewritten;
@@ -33,10 +34,13 @@ TASK_ID_FIELDS = frozenset({"task_id", "task_ids", "parent_id", "blocked_by", "a
                             "worker_id", "related_task"})
 TIMELINE_ID_FIELDS = frozenset({"entry_id", "question_id"})
 SIGNOFF_ID_FIELDS = frozenset({"signoff_id", "previous_review_id", "link_id", "supersedes_signoff_id"})
+# A submission is a record of its own: the inbox item and signoffs_get name it by public id, and the handling operations
+# accept that same id, so it is translated wherever an argument calls it ``submission_id``.
+SUBMISSION_ID_FIELDS = frozenset({"submission_id"})
 # A Project is always one the caller read, never one it is creating, so its id is translated wherever it sits -- also inside
 # a reference whose schema types it as a plain string (a focus or source reference: {type, id, project_id}).
 PROJECT_ID_FIELDS = frozenset({"project_id", "review_project_id"})
-ID_FIELDS = TASK_ID_FIELDS | TIMELINE_ID_FIELDS | SIGNOFF_ID_FIELDS | PROJECT_ID_FIELDS
+ID_FIELDS = TASK_ID_FIELDS | TIMELINE_ID_FIELDS | SIGNOFF_ID_FIELDS | SUBMISSION_ID_FIELDS | PROJECT_ID_FIELDS
 # A reference object states the kind it names, so its own ``id`` is an existing record even though its name is bare.
 REFERENCE_FIELDS = ("type", "id")
 
@@ -134,4 +138,5 @@ def _holding(connection, value, path, kind, id_key):
     return value
 
 
-__all__ = ["ID_FIELDS", "PROJECT_ID_FIELDS", "SIGNOFF_ID_FIELDS", "TASK_ID_FIELDS", "TIMELINE_ID_FIELDS", "translate"]
+__all__ = ["ID_FIELDS", "PROJECT_ID_FIELDS", "SIGNOFF_ID_FIELDS", "SUBMISSION_ID_FIELDS", "TASK_ID_FIELDS",
+           "TIMELINE_ID_FIELDS", "translate"]

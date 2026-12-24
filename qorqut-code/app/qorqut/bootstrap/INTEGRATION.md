@@ -131,48 +131,17 @@ plain error, to write an AGENTS.md longer than that. A Codex the owner starts by
 hand in an agent's terminal gets no such argument and reads Codex's own default
 limit.
 
-An ecosystem Ordubashy profile whose adopted, role-owned skills include
-`qorqut-role-operations-delegation` receives a Codex `[agents]` block with
+An ecosystem Ordubashy profile receives a Codex `[agents]` block with
 Luna/low defaults and a three-helper limit. These defaults apply only when the
 owner explicitly requests a native Codex subagent. Ordinary delegation uses the
-permanent global team; durable delegated assignments require explicit selection.
-If dispatch is unavailable, Ordubashy first tries another suitable worker or
-repairs the obstacle, then may perform authorized work directly when useful.
-The parent yields for completion/blocker inbox delivery rather
-than repeatedly polling status. The role skill selects medium worker effort for
-source comparison. Existing Ordubashy pins
-without that exact role skill, plugin lookalikes and every other role retain the
-prior configuration. Native children inherit the parent's scoped MCP and current
+permanent global team. Native children inherit the parent's scoped MCP and current
 approval/sandbox settings; they are bounded helpers, not registered agents, and
 must not bootstrap, own an inbox watcher or consume events.
 Publish the companion role, adopt its immutable pin, reprepare the intended
 workspace and refresh the session before relying on these settings.
 
-Durable work is a separate gate: only the 1.34.0+ ecosystem Ordubashy artifact,
-the role-owned delegation skill and explicit `manage_delegated_assignments`
-profile capability enable it. The parent keeps the Ordubashy role default
-(`gpt-6-luna`, high); the Luna/low native-child defaults are unchanged. The six durable
-operation policies do not grant that capability. Core migrations 078–083 and
-the restricted binding/application checks are present; action receipts retain
-the trusted binding and approved plan revision, assignment-linked messages
-retain worker attribution, and migration 081 provides exact linked-event
-claims and outcome-plus-ack settlement. A local supervisor is attached only to
-the prepared parent Codex watcher and launches a separate `exec`/`resume` child
-only on Codex CLI 0.155.x. It uses a separate private state directory and
-generation-bound credential, ignores user/project config, disables Apps,
-plugins, shell, browser, code mode, web search and native subagents, and exposes
-only the required Qorqut MCP server. The parent remains the sole inbox
-consumer; ambiguous/unlinked events remain visible to it. Waiting work releases
-worker capacity and can be woken by an exact linked event or persisted due
-time. Migration 083 keeps failed-execution retries separate from claim counts,
-so normal wait/resume continuations do not spend the bounded retry budget. A
-parent session replacement fences a live child and queues it for
-checkpoint-based recovery by the next trusted watcher; this is not a standalone
-daemon when no parent watcher is alive. Unsupported CLI versions and
-unprepared registrations remain queued with a visible reason. The source
-implementation has not been activated or live-trialed; do not treat it as
-rollout approval. Limits and recovery boundaries are in
-`../../docs/ORDUBASHY-DURABLE-DELEGATION.md`.
+Durable delegated assignments are retired: no capability, role skill, dispatcher or host process exists for them any more
+(`../../docs/ORDUBASHY-DURABLE-DELEGATION.md` records the retired design).
 
 The shared service issues no provider credentials: GitHub and Git are the upstream
 clients, authenticated the ordinary way inside the agent's shell tools.

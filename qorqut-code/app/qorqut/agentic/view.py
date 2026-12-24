@@ -377,6 +377,13 @@ class HostAgenticView:
 
         return self.consistent(read)
 
+    def plugin_package_id(self, native_id: str) -> str:
+        """Resolve the host's native plugin ID through the authenticated installation."""
+        binding = self._bindings.get(("plugin", native_id))
+        if not binding or not binding["enabled"] or binding["template"]:
+            raise DomainError("agentic_skill_unavailable", "Plugin has no active host-owned binding")
+        return binding["package_id"]
+
     def skill_files(self, kind, native_package, native_skill_id, *, selection) -> dict[str, bytes]:
         if kind != native_package.kind:
             _invalid("Native package kind does not match its requested binding")

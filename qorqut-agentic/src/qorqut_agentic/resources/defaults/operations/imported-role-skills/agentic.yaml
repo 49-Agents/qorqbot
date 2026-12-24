@@ -62,17 +62,6 @@ entries:
     Shared Chrome.
   when_to_use: When the owner asks for browser work or the assignment needs it.
   path: native/skills/managed-browser-control/SKILL.md
-- id: asset-15e8b29ba53f81706f01
-  kind: skill
-  description: Create and supervise an explicitly selected legacy delegated assignment,
-    a saved plan run by a durable Qorqut worker. Ordinary requests to hand work to
-    a worker go to the permanent team; native Codex subagents require an explicit
-    owner request for that runtime.
-  when_to_use: Create and supervise an explicitly selected legacy delegated assignment,
-    a saved plan run by a durable Qorqut worker. Ordinary requests to hand work to
-    a worker go to the permanent team; native Codex subagents require an explicit
-    owner request for that runtime.
-  path: native/skills/operations-delegation/SKILL.md
 - id: asset-9bd7eb5e776294ec8873
   kind: skill
   description: Prepare a portable owner-only research, specification, or general brief with original evidence.

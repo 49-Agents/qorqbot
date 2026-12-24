@@ -1,10 +1,13 @@
 """Canonical owner intake through the actual Signoff, inbox and handling operations."""
+from contextlib import closing
 from dataclasses import replace
 import json
 import sqlite3
 import unittest
 
+from qorqut.composition import public_ids as host_public_ids
 from qorqut_operations.contracts import DomainError, new_id, plain
+from qorqut_operations.records import public_ids
 from qorqut_operations.storage.database import Database
 import test_inbox_signoff_notes as inbox_fixture
 
@@ -150,7 +153,8 @@ class SubmissionTests(unittest.TestCase):
         event = self.item(signoff['id'])
         ack = self.ok(self.app.invoke(self.worker,'inbox_acknowledge',{'scope':'global','event_ids':[event['id']],
             'note_refs':[{'event_id':event['id'],'message_id':result['signoff']['decision']['message_id']}]}, {'idempotency_key':new_id()}))
-        self.assertEqual(ack['acknowledged'],[event['id']])
+        self.assertEqual((ack['acknowledged'],ack['still_pending']),([],[{'event_id':event['id'],
+            'reason':'an owner response stays until signoffs_submission_handle'}]))
         with self.db.read() as uow:
             received = uow.connection.execute('SELECT acknowledged_at,outcome FROM inbox_deliveries WHERE event_id=? AND agent_id=?',
                                                (event['id'],self.worker.principal_id)).fetchone()
@@ -175,6 +179,52 @@ class SubmissionTests(unittest.TestCase):
             dispositions.append({'clause_id':clause['id'],'kind':'tracked','ref':{'type':'task','id':tracked['task']['id']}})
         self.ok(self.handle_op('handle',signoff,submission,generation=generation,dispositions=dispositions))
         self.assertFalse(any(item['id']==event['id'] for item in plain(self.inbox_result().data)['items']))
+
+    def public(self, identity):
+        """The six characters the inbox and signoffs_get show in place of this record's internal id."""
+        with self.db.transaction() as uow:
+            return public_ids.public_id(uow.connection,'record',identity)
+
+    def test_inbox_public_ids_claim_resolve_track_and_handle_the_submission(self):
+        signoff = self.posted(self.worker)
+        result = self.ok(self.submit(signoff,notes='Send the signed lease to the owner.'))
+        submission = self.read_submission(signoff)
+        event = self.item(signoff['id'])
+        # What an agent reads is what it may send back: these are exactly the six characters the transport puts in
+        # place of the internal ids it shows (its own naming pool), and every handling operation below takes them.
+        named = {'signoff_id':self.public(signoff['id']),'submission_id':self.public(submission['id'])}
+        self.assertTrue(public_ids.is_public(named['submission_id']))
+        self.assertEqual(host_public_ids.names(self.db,[('record',submission['id'])]),
+                         {submission['id']:named['submission_id']})
+        read = self.ok(self.app.invoke(self.worker,'signoffs_get',{'scope':'global',**named}))
+        self.assertEqual(read['submission']['id'],submission['id'])
+
+        def run(name, **args):
+            return self.ok(self.app.invoke(self.worker,'signoffs_submission_'+name,{'scope':'global',**named,**args},
+                                           {'idempotency_key':new_id()}))
+
+        # Acknowledging the event does not clear the owner's response, and the result says so instead of listing it.
+        ack = self.ok(self.app.invoke(self.worker,'inbox_acknowledge',{'scope':'global','event_ids':[event['id']],
+            'note_refs':[{'event_id':event['id'],'message_id':result['signoff']['decision']['message_id']}]},
+            {'idempotency_key':new_id()}))
+        self.assertEqual((ack['acknowledged'],[entry['event_id'] for entry in ack['still_pending']]),([],[event['id']]))
+        claim = run('claim',handler_version='public-ids-v1')['submission']
+        generation = claim['processing']['generation']
+        self.assertEqual((claim['id'],claim['processing']['generation']),(submission['id'],1))
+        clause = run('resolve',generation=generation,
+            clauses=[{'kind':'request','text':'Send the signed lease'}])['submission']['processing']['clauses'][0]
+        with self.db.transaction() as uow:
+            uow.connection.execute('UPDATE installation SET management_coordinator_id=? WHERE id=?',(self.worker.principal_id,'service'))
+        tracked = run('track',generation=generation,clause_id=clause['id'],title=clause['text'],
+            evidence_key='public:'+clause['id'],evidence_requirement='Verified result',next_check_at='2030-01-01T00:00:00.000000Z')
+        handled = run('handle',generation=generation,dispositions=[{'clause_id':clause['id'],'kind':'tracked',
+            'ref':{'type':'task','id':tracked['task']['id']}}])['submission']
+        self.assertEqual(handled['processing']['status'],'handled')
+        # Handled by the operations, not by the acknowledgement: now the same call clears it.
+        cleared = self.ok(self.app.invoke(self.worker,'inbox_acknowledge',{'scope':'global','event_ids':[event['id']]},
+            {'idempotency_key':new_id()}))
+        self.assertEqual(cleared['acknowledged'],[event['id']])
+        self.assertNotIn('still_pending',cleared)
 
     def test_claim_takeover_fences_stale_handler_and_keeps_clause_ids(self):
         signoff = self.posted(self.worker)
@@ -235,6 +285,28 @@ class SubmissionTests(unittest.TestCase):
             self.assertEqual(value.classifications[name][1].kind,PRIVATE_EXCLUDED)
             self.assertNotIn(name,value.exports)
 
+    def test_full_detail_replays_the_original_claim_without_advancing_the_generation(self):
+        from qorqut.transport.mcp_presentation import present, split_detail
+        signoff = self.posted(self.worker)
+        self.ok(self.submit(signoff, notes="Please check the deadline."))
+        submission = self.read_submission(signoff)
+        key = new_id()
+        name = "signoffs_submission_claim"
+
+        def replay(detail):
+            args, detail = split_detail(name, {"response_detail": detail, "handler_version": "v1"})
+            result = self.handle_op("claim", signoff, submission, key=key, **args)
+            self.assertEqual(result.status, "ok", result.error)
+            return present(name, result.to_dict(), detail)["data"]["submission"]
+
+        compact = replay("compact")
+        full = replay("full")
+        self.assertNotIn("proposal", compact)
+        self.assertIn("preview_json", full["proposal"])
+        self.assertEqual(compact["payload"], full["payload"])
+        self.assertEqual(compact["processing"]["generation"], full["processing"]["generation"])
+        self.assertEqual(self.read_submission(signoff)["processing"]["generation"], 1)
+
     def test_handling_receipt_rechecks_access_and_delivery(self):
         signoff = self.posted(self.worker)
         self.ok(self.submit(signoff,notes='Private owner request'))
@@ -246,7 +318,7 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(denied.error['code'],'policy_denied')
         self.policy.modes.clear()
         # Simulate an administrator removing this recipient independently of normal finalizers.
-        with sqlite3.connect(self.root/'state.sqlite') as connection:
+        with closing(sqlite3.connect(self.root/'state.sqlite')) as connection, connection:
             connection.execute('DELETE FROM inbox_deliveries WHERE agent_id=? AND event_id=?',
                 (self.worker.principal_id,submission['processing']['event_id']))
         denied = self.handle_op('claim',signoff,submission,key=key,handler_version='v1')

@@ -369,5 +369,7 @@ class OverseerOperations:
             from .executor import acting_as, satisfy_input_need
             with acting_as(context):
                 result = method(application_id, **options)
+                if name in ('overseer_application_publish', 'overseer_application_recover', 'overseer_application_record_checks'):
+                    self.runtime.experience.instructions.published(ctx.principal_id, result.get('application', {}))
                 return satisfy_input_need(self.runtime, context, result)
         raise DomainError('operation_unavailable', 'Unknown Overseer operation')

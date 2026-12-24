@@ -34,45 +34,56 @@ class OwnerInputGateway:
                     or saved['signoff_id'] != row['id'] or saved['review_project_id'] != project
                     or saved['proposal_revision'] != row['proposal_revision'] or saved['payload_hash'] != row['payload_hash']):
                 raise DomainError('stale_revision', 'The Signoff is not the saved binding request')
-            if (scope['kind'] != ('project' if project else 'global') or row['category'] != 'input_request'
-                    or row['review_project_id'] != project or row['request_key'] != binding['request_key']
-                    or row['state'] != 'answered' or row['superseded_by_id'] is not None
-                    or reference != {'provider': 'qorqut_signoff', 'signoff_id': row['id'],
-                                     'proposal_revision': row['proposal_revision'], 'payload_hash': row['payload_hash'],
-                                     'status_revision': row['status_revision']}):
-                raise DomainError('stale_revision', 'The canonical Signoff answer is stale or unavailable')
-            form = row['preview_json'].get('input', {})
-            if (form.get('response_policy') != 'owner_only'
-                    or {c['id'] for c in form.get('choices', [])} != set(binding['choice_actions'])):
-                raise DomainError('invalid_transition', 'The Signoff question no longer matches its binding')
-            decision = row['decision_json'] or {}
-            owner = decision.get('by')
-            principal = uow.connection.execute('SELECT kind,active FROM principals WHERE id=?', (owner,)).fetchone()
-            if decision.get('kind') != 'respond' or principal is None or principal['kind'] != 'human' or not principal['active']:
-                raise DomainError('forbidden', 'The answer was not made by an active owner')
-            if not is_installation_owner(uow.connection, owner):
-                raise DomainError('forbidden', 'The responder is not the current installation owner')
-            if project and not owner_may_act(uow.connection, owner, project):
-                raise DomainError('forbidden', 'The responder no longer has owner authority for this scope')
-            message_id = decision.get('message_id')
-            notes = ''
-            if message_id is not None:
+
+            def read_note(message_id, owner):
                 runtime.application.authorize(ctx, runtime.registry.get('signoffs_notes_list'), (), uow, namespace=namespace)
                 runtime.signoffs.notes.context(ctx, {'signoff_id': row['id']}, uow)
                 note = uow.connection.execute('SELECT body,created_by FROM signoff_notes WHERE id=? AND signoff_id=?',
                                               (message_id, row['id'])).fetchone()
                 if note is None or note['created_by'] != owner:
                     raise DomainError('evidence_unavailable', 'The canonical answer text is unavailable')
-                notes = note['body']
-            notes, choices = validate_response(form, notes, decision.get('selected_choices') or [])
-            if not isinstance(decision.get('at'), str) or not decision['at']:
-                raise DomainError('evidence_unavailable', 'The canonical answer timestamp is unavailable')
-            key = hashlib.sha256(json.dumps([row['id'], row['proposal_revision'], row['payload_hash'], row['status_revision']],
-                                            separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
-            return {'reference': reference, 'state': row['state'], 'superseded_by_id': None,
-                    'owner_principal_id': owner, 'response_key': key,
-                    'message_ref': {'provider': 'operations', 'kind': 'signoff_note', 'id': message_id} if message_id else None,
-                    'selected_choice_ids': choices, 'notes': notes, 'answered_at': decision['at']}
+                return note['body']
+
+            return canonical_response(uow, row, binding, reference, read_note)
+
+
+def canonical_response(uow, row, binding, reference, read_note):
+    """Validate an owner decision against its exact question in the caller's transaction."""
+    scope = binding['owner_scope']
+    project = scope['project_id']
+    if (scope['kind'] != ('project' if project else 'global') or row['category'] != 'input_request'
+            or row['review_project_id'] != project or row['request_key'] != binding['request_key']
+            or row['state'] != 'answered' or row['superseded_by_id'] is not None
+            or reference != {'provider': 'qorqut_signoff', 'signoff_id': row['id'],
+                             'proposal_revision': row['proposal_revision'], 'payload_hash': row['payload_hash'],
+                             'status_revision': row['status_revision']}):
+        raise DomainError('stale_revision', 'The canonical Signoff answer is stale or unavailable')
+    form = row['preview_json'].get('input', {})
+    if (form.get('response_policy') != 'owner_only'
+            or {c['id'] for c in form.get('choices', [])} != set(binding['choice_actions'])):
+        raise DomainError('invalid_transition', 'The Signoff question no longer matches its binding')
+    decision = row['decision_json'] or {}
+    owner = decision.get('by')
+    principal = uow.connection.execute('SELECT kind,active FROM principals WHERE id=?', (owner,)).fetchone()
+    if decision.get('kind') != 'respond' or principal is None or principal['kind'] != 'human' or not principal['active']:
+        raise DomainError('forbidden', 'The answer was not made by an active owner')
+    if not is_installation_owner(uow.connection, owner):
+        raise DomainError('forbidden', 'The responder is not the current installation owner')
+    if project and not owner_may_act(uow.connection, owner, project):
+        raise DomainError('forbidden', 'The responder no longer has owner authority for this scope')
+    message_id = decision.get('message_id')
+    notes = ''
+    if message_id is not None:
+        notes = read_note(message_id, owner)
+    notes, choices = validate_response(form, notes, decision.get('selected_choices') or [])
+    if not isinstance(decision.get('at'), str) or not decision['at']:
+        raise DomainError('evidence_unavailable', 'The canonical answer timestamp is unavailable')
+    key = hashlib.sha256(json.dumps([row['id'], row['proposal_revision'], row['payload_hash'], row['status_revision']],
+                                    separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
+    return {'reference': reference, 'state': row['state'], 'superseded_by_id': None,
+            'owner_principal_id': owner, 'response_key': key,
+            'message_ref': {'provider': 'operations', 'kind': 'signoff_note', 'id': message_id} if message_id else None,
+            'selected_choice_ids': choices, 'notes': notes, 'answered_at': decision['at']}
 
 
 def create_input_request(runtime, context, binding, form, operation_id):

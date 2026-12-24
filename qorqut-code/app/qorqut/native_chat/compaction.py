@@ -1,6 +1,6 @@
 """Qorqut's own compaction of every agent's conversation, in place of the client's.
 
-When an agent's conversation reaches the limit (``limit``: 300,000 tokens, or less for a model whose own window is
+When an agent's conversation reaches the limit (``limit``: 400,000 tokens, or less for a model whose own window is
 small) the agent is told to stop and file its handoff (``domains/compaction_handoff.py``). Once it is
 filed, the conversation is closed and a fresh one is opened. The fresh session's start file gives the agent its
 instructions again; its first message is the opening: the owner's messages in their exact words with where each stands by the
@@ -54,7 +54,6 @@ from qorqut.bootstrap import compaction_opening
 from qorqut.native_chat import briefing as startup_briefing
 from qorqut.composition.compactions import TABLE
 from qorqut.composition.locations import agent_workspace_of
-from qorqut.domains.compaction_handoff import WRAP
 from qorqut.managed_runtime import clients as table
 from qorqut_operations.storage.database import labelled
 
@@ -63,12 +62,9 @@ from . import store
 LOG = logging.getLogger(__name__)
 
 ENVIRONMENT = "QORQUT_OWN_COMPACTION"
-# The owner's choice (2026-11-19). Claude Code's own compaction of this conversation has come at about 330,000 (its
-# ``autoCompactWindow`` of 360,000); the model's own limit is far above both.
-LIMIT_TOKENS = 300_000
+LIMIT_TOKENS = table.HANDOFF_TOKENS
 FULL_PERCENT = 70
 LEFT_TOKENS = 45_000
-WRAP_AHEAD_TOKENS = 50_000
 REASON = "context"
 REASONS = ("context", "owner")
 CHECK_SECONDS = 5.0            # how often the host is read while nothing is going on
@@ -81,7 +77,6 @@ OPEN_TRIES = 3
 RETRY_SECONDS = 30.0
 ABANDON_SECONDS = 30 * 60.0
 REQUEST_TAG, OPENING_TAG = "qorqut-handoff-request", "qorqut-handoff"
-NOTICE_TAG = "qorqut-handoff-notice"
 BRIEFING_TAG, BRIEFING_CHARACTERS, BRIEFING_POINTER = startup_briefing.TAG, startup_briefing.CHARACTERS, startup_briefing.POINTER
 AGAIN = ("Your turn ended and no handoff was filed. File it now with compaction_handoff_file, before anything else: this "
          "conversation is closed after this turn whether or not it is filed.\n\n")
@@ -121,13 +116,6 @@ def limit(window=None) -> int:
     if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
         return LIMIT_TOKENS
     return max(1, min(LIMIT_TOKENS, window * FULL_PERCENT // 100, window - LEFT_TOKENS))
-
-
-def wrap_limit(window=None) -> int | None:
-    """The earlier notice is 50,000 tokens before the limit, unless that is less than half the limit."""
-    maximum = limit(window)
-    earlier = maximum - WRAP_AHEAD_TOKENS
-    return None if earlier * 2 < maximum else earlier
 
 
 def wrapped(tag: str, text: str) -> str:
@@ -319,7 +307,6 @@ class CompactionController:
         self._spawn = spawn or self._thread
         self._flows: dict[str, dict] = {}
         self._compacted: dict[str, tuple] = {}     # agent -> (conversation, count) of the client's own compactions reported
-        self._noticed: dict[str, str] = {}          # agent -> conversation given the earlier notice
         self._checked = float("-inf")
 
     # ----- what it works with -----------------------------------------------------------------------------------------
@@ -581,25 +568,15 @@ class CompactionController:
         tokens = usage.get("tokens")
         if not isinstance(tokens, int):
             return
-        maximum, earlier = limit(usage.get("window")), wrap_limit(usage.get("window"))
+        # No notice goes out before the limit: a "conversation is getting full, start no new long work" notice makes agents
+        # put off owner requests until the handoff, and an agent that stops working stops filling its context, so the
+        # handoff it waits for comes much later.
+        maximum = limit(usage.get("window"))
         if tokens < maximum:
-            if earlier is not None and tokens >= earlier and self._noticed.get(agent_id) != flow["session"]:
-                self._notice(agent_id, flow["session"], host)
             return
         flow["usage"] = {"tokens": tokens, "window": usage.get("window"), "limit": maximum}
         self._flows[agent_id] = flow
         self._send(flow, host)
-
-    def _notice(self, agent_id, session, host) -> None:
-        """Send the earlier notice once to this conversation, retrying a send the host did not accept."""
-        identity = str(uuid.uuid5(uuid.NAMESPACE_URL, f"qorqut-compaction-wrap:{session}"))
-        try:
-            reply = host.client.send(wrapped(NOTICE_TAG, WRAP), identity, True)
-        except Exception:  # noqa: BLE001 - unanswered: the same id is sent again
-            LOG.debug("The wrap-up notice did not reach the session of %s", agent_id, exc_info=True)
-            return
-        if isinstance(reply, dict) and reply.get("status") == "ok":
-            self._noticed[agent_id] = session
 
     def _client_compacted(self, agent_id, status) -> None:
         """One warning line each time the host says the client compacted this conversation by itself (``client_compacted`` in

@@ -18,8 +18,7 @@ from __future__ import annotations
 from qorqut_context.integration.registration import CONTEXT_CREATION_GROUPS
 from qorqut_operations.application.review import BoundResource, ReviewScopeException
 
-from qorqut.agents.operational_delegation import (OperationalDelegation, WORKER_OPERATIONS,
-                                                    supports_durable_delegation_version)
+from qorqut.agents.operational_delegation import OperationalDelegation, WORKER_OPERATIONS
 
 # Record selector argument names a delegated read or write may carry, and the assignment boundary each is checked against.
 SELECTORS = {"task_id": "tasks", "document_id": "documents", "thread_id": "message_threads"}
@@ -40,10 +39,11 @@ class HostDelegationProvider:
         return uow.repository("operational_assignments").get(assignment_id)
 
     def supports_role(self, role):
-        return supports_durable_delegation_version(role.version, role.id)
+        # Durable delegation is retired: no role supports it, so a delegated worker binding is never honoured.
+        return False
 
     def required_capabilities(self, role):
-        return frozenset({"manage_delegated_assignments"})
+        return frozenset()
 
     def selector_kinds(self, operation_name):
         selectors = dict(SELECTORS)

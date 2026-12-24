@@ -35,5 +35,4 @@ These hold even before you open the local files:
 - Record a new fact about an account, address, alias or way of reaching mail in the local `inboxes/`
   or `providers/` files, tell the owner what changed and where, and never put passwords, tokens or
   codes in them. Do not write it into generated skill files or package source.
-- A rule or preference about how mail is handled is an instruction, not a fact: raise a flare with
-  `flare_raise` and follow it from the moment it is said. Do not write it into the local files.
+- Relay a recurring email preference to Ordubashy for owner_directive_capture. Apply current directions only to their stated work. Never edit local files to activate a rule.

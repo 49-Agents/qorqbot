@@ -40,7 +40,9 @@ CLASSES = 'experience_classes'
 FLARES = 'flares'
 FLARE_ITEMS = 'flare_items'
 FLARE_OBSERVATIONS = 'flare_observations'
-TABLES = (RUNS, CLUSTERS, CLASSES, OBSERVATIONS, PROPOSALS, LINKS, FLARES, FLARE_ITEMS, FLARE_OBSERVATIONS)
+DIRECTIVES = 'owner_directives'
+RECEIPTS = 'instruction_receipts'
+TABLES = (DIRECTIVES, RECEIPTS, RUNS, CLUSTERS, CLASSES, OBSERVATIONS, PROPOSALS, LINKS, FLARES, FLARE_ITEMS, FLARE_OBSERVATIONS)
 INDEXES = ('experience_runs_state', 'experience_clusters_label', 'experience_classes_label', 'experience_observations_cluster',
            'experience_observations_run', 'experience_observations_class', 'agentic_delta_proposals_state',
            'agentic_delta_proposals_signoff', 'agentic_delta_proposal_links_target', 'flares_state_raised')
@@ -121,7 +123,30 @@ FLARE_STATEMENTS = (
  PRIMARY KEY (flare_id, observation_id))""",
 )
 
+# References only. The original conversation remains subject to its current read policy.
+INSTRUCTION_SQL = (
+    """CREATE TABLE owner_directives (
+ id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES principals(id),
+ recorded_by TEXT NOT NULL REFERENCES principals(id), recorded_at TEXT NOT NULL,
+ source_id TEXT NOT NULL, source_hash TEXT NOT NULL,
+ clause_start INTEGER NOT NULL CHECK(clause_start >= 0), clause_end INTEGER NOT NULL CHECK(clause_end > clause_start),
+ scope_hint TEXT NOT NULL CHECK(length(scope_hint) BETWEEN 1 AND 200),
+ UNIQUE(owner_id, source_id, source_hash, clause_start, clause_end))""",
+    """CREATE TABLE instruction_receipts (
+ id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL CHECK(subject_kind IN ('directive','proposal')),
+ subject_id TEXT NOT NULL, subject_hash TEXT NOT NULL,
+ sequence INTEGER NOT NULL CHECK(sequence > 0),
+ state TEXT NOT NULL CHECK(state IN ('pending','approved','rejected','published','verified','withdrawn')),
+ actor_id TEXT NOT NULL REFERENCES principals(id), recorded_at TEXT NOT NULL,
+ evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),
+ UNIQUE(subject_kind, subject_id, sequence))""",
+    *(f"""CREATE TRIGGER {table}_no_{operation} BEFORE {operation.upper()} ON {table}
+       BEGIN SELECT RAISE(ABORT, 'Instruction history is immutable'); END"""
+      for table in (DIRECTIVES, RECEIPTS) for operation in ('update', 'delete')),
+)
+
 SCHEMA = (
+    *INSTRUCTION_SQL,
     *FLARE_STATEMENTS,
     '''CREATE TABLE experience_runs (
  id TEXT PRIMARY KEY CHECK(length(id) BETWEEN 1 AND 100),
@@ -205,6 +230,8 @@ SCHEMA = (
 def storage_contribution() -> StorageContribution:
     plain = TableSpec(('id',), mutable=True, revision_column=None)
     return StorageContribution(OWNER, {
+        DIRECTIVES: TableSpec(('id',), mutable=False, revision_column=None),
+        RECEIPTS: TableSpec(('id',), mutable=False, revision_column=None),
         RUNS: plain, CLUSTERS: plain, CLASSES: TableSpec(('id',), mutable=False, revision_column=None), OBSERVATIONS: plain,
         PROPOSALS: plain,
         LINKS: TableSpec(('proposal_id', 'target_type', 'target_id'), mutable=True, revision_column=None),

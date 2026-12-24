@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from qorqut_operations.contracts import DomainError, InvocationOptions, new_id, plain
 
@@ -132,6 +132,235 @@ class OwnerInputsTests(unittest.TestCase):
         result = self.runtime.application.invoke(ctx, operation, {"scope": "global", **(args or {})},
                                                  InvocationOptions(idempotency_key=new_id()))
         return None if result.status == "ok" else plain(result.error)["code"]
+
+    def test_directive_visibility_is_checked_during_commit_listing_and_replay(self):
+        from qorqut.experience.operations import Experience
+        from qorqut.experience.instructions import Instructions
+        now = NOW.replace(hour=12)
+        service = Instructions(Experience(self.runtime, clock=lambda: now))
+        service.register()
+        first, _ = self.turn(self.lead, "Use short sentences", at(12), via="chat")
+        second, _ = self.turn(self.lead, "Use longer sentences", at(13), via="chat")
+        ctx = self.runtime.coordinator
+        op = "owner_directive_capture"
+        args = {"source_id": first, "clause_start": 0, "clause_end": 5, "scope_hint": "first"}
+        self.read(args, operation=op)
+        now = NOW.replace(hour=13)
+        other = {**args, "source_id": second, "scope_hint": "hidden"}
+        with self.runtime.database.read() as uow:
+            prepared = service.capture(ctx, other, None, uow)
+        original = service._original
+
+        def lost(caller, identity, uow):
+            if identity == second:
+                raise DomainError("forbidden", "No longer visible")
+            return original(caller, identity, uow)
+
+        with patch.object(service, "_original", side_effect=lost), self.runtime.database.transaction() as uow:
+            with self.assertRaises(DomainError):
+                service.apply(ctx, prepared, uow)
+        message = self.archives[self.lead].records[-1].value["message"]
+        with patch.dict(message, content="Use shorter phrases"), self.runtime.database.transaction() as uow:
+            with self.assertRaises(DomainError) as stale:
+                service.apply(ctx, prepared, uow)
+            self.assertEqual(stale.exception.code, "stale_revision")
+        nonce = new_id()
+        stored = invoke(self.runtime, op, other, ctx=ctx, key=nonce)
+        target = {"subject_kind": "directive", "subject_id": stored["directive_id"]}
+        with patch.object(service, "_original", side_effect=lost):
+            page = self.read({"limit": 1}, operation="owner_directives_list")
+            self.assertEqual(page, {"directives": [], "next_offset": 1})
+            rest = self.read({"limit": 1, "offset": 1}, operation="owner_directives_list")
+            self.assertEqual([entry["source_id"] for entry in rest["directives"]], [first])
+            self.assertEqual(self.refused(ctx, "instruction_progress_get", target), "forbidden")
+            replay = self.runtime.application.invoke(ctx, op, {"scope": "global", **other},
+                                                      InvocationOptions(idempotency_key=nonce))
+            self.assertEqual(replay.status, "error")
+        self.assertEqual(self.read(target, operation="instruction_progress_get")["state"], "pending")
+
+        with patch.dict(message, content="Use shorter phrases"):
+            page = self.read({}, operation="owner_directives_list")
+            self.assertEqual([entry["source_id"] for entry in page["directives"]], [first])
+            self.assertEqual(self.refused(ctx, "instruction_progress_get", target), "stale_revision")
+
+        def redacted(caller, identity, uow):
+            item = original(caller, identity, uow)
+            return {**item, "redacted": True, "text": None} if identity == second else item
+
+        with patch.object(service, "_original", side_effect=redacted):
+            page = self.read({}, operation="owner_directives_list")
+            self.assertEqual([entry["source_id"] for entry in page["directives"]], [first])
+            self.assertEqual(self.refused(ctx, "instruction_progress_get", target), "validation_error")
+
+    def test_private_directive_intake_and_owner_review(self):
+        from qorqut.experience.operations import Experience
+        from qorqut.experience.instructions import Instructions
+        Instructions(Experience(self.runtime)).register()
+        text = "Keep internal replies short."
+        identity, _ = self.turn(self.lead, text, at(12), via="chat")
+        args = {"source_id": identity, "clause_start": 0, "clause_end": len(text), "scope_hint": "internal replies"}
+        capture = "owner_directive_capture"
+        stored = self.read(args, operation=capture)
+        self.assertTrue(stored["created"])
+        self.assertFalse(self.read(args, operation=capture)["created"])
+        self.assertEqual(self.refused(self.runtime.worker, capture, args), "forbidden")
+        self.assertEqual(self.refused(self.runtime.coordinator, capture, {**args, "clause_end": 200}), "validation_error")
+        secret, _ = self.turn(self.lead, text, at(13), redacted=True)
+        self.assertEqual(self.refused(self.runtime.coordinator, capture, {**args, "source_id": secret}), "validation_error")
+        listed = self.read(operation="owner_directives_list")
+        self.assertEqual(len(listed["directives"]), 1)
+        self.assertNotIn(text, str(listed))
+        from qorqut.transport.mcp import named_result
+        shown = named_result(self.runtime.database, "owner_directives_list",
+                             {"status": "ok", "data": listed}, new_id())
+        public_id = shown["data"]["directives"][0]["id"]
+        self.assertEqual(len(public_id), 6)
+        public_target = {"subject_kind": "directive", "subject_id": public_id}
+        self.assertEqual(self.read(public_target, operation="instruction_progress_get")["subject"]["id"],
+                         stored["directive_id"])
+        target = {"subject_kind": "directive", "subject_id": stored["directive_id"]}
+        pending = self.read(target, operation="instruction_progress_get")
+        self.assertEqual(pending["state"], "pending")
+        self.assertNotIn("receipts", pending)
+        self.assertFalse(self.runtime.registry.known("instruction_receipt_record"))
+
+    def test_a_conditional_approval_can_be_clarified_on_the_same_instruction(self):
+        from qorqut.experience.operations import Experience
+        from qorqut.experience.instructions import Instructions
+        rt = self.runtime
+        service = Instructions(Experience(rt))
+        service.register()
+        source, _ = self.turn(self.lead, "Use short replies.", at(9), via="chat")
+        args = {"source_id": source, "clause_start": 0, "clause_end": 18,
+                "scope_hint": "chat", "proposed_rule": "Use short replies."}
+        first = self.read(args, operation="owner_directive_capture")
+        args["proposed_rule"] = "Use short replies for status updates."
+        self.assertEqual(self.refused(rt.coordinator, "owner_directive_capture", args), "conflict")
+        s = invoke(rt, "signoffs_get", {"signoff_id": first["signoff_id"]})["signoff"]
+        answer = rt.signoffs.respond(rt.owner, s["id"], proposal_revision=s["proposal_revision"],
+            expected_status_revision=s["status_revision"], payload_hash=s["payload_hash"],
+            idempotency_key=new_id(), selected_choices=["approve"], notes="Only for status updates.")
+        self.assertEqual(answer.status, "ok", answer.error)
+        with rt.database.transaction() as uow:
+            service.settle(uow)
+        clarified = self.read(args, operation="owner_directive_capture")
+        self.assertEqual(clarified["directive_id"], first["directive_id"])
+        self.assertNotEqual(clarified["signoff_id"], first["signoff_id"])
+        current = self.read({"subject_kind": "directive", "subject_id": first["directive_id"]},
+                            operation="instruction_progress_get")
+        self.assertEqual((current["state"], current["signoff_id"]), ("pending", clarified["signoff_id"]))
+
+    def test_review_publication_and_correction_update_one_status_automatically(self):
+        from qorqut.experience.operations import Experience
+        from qorqut.experience.instructions import Instructions
+        from qorqut.overseer.operations import OverseerOperations
+        from qorqut_agentic.layer import AgenticLayer
+        from qorqut.experience.instructions import latest
+
+        rt = self.runtime
+        rt.experience = Experience(rt)
+        rt.experience.instructions = Instructions(rt.experience)
+        rt.experience.instructions.register()
+        rt.overseer = OverseerOperations(rt)
+        rt.overseer.executor_ready = True
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        real = AgenticLayer.initialize(root / "agentic", root / "state",
+                                      git_user={"name": "Test", "email": "test@example.org"})
+        # Use the real Signoff, approval queue and delta store. Stub only the native
+        # session and final Git merge, which have their own integration tests.
+        applications = Mock()
+        layer = SimpleNamespace(instance_id=real.instance_id, changes={}, overseer=real.overseer)
+        layer.overseer.applications = applications
+        rt.agentic_layer = layer
+        self.enterContext(patch("qorqut.overseer.operations.current_overseer", return_value=(rt.worker, None)))
+        self.enterContext(patch("qorqut.overseer.continuation.require_run"))
+
+        def mutate(name, **args):
+            return rt.overseer.mutate("overseer_" + name, rt.worker, {**args, "operation_id": new_id()})
+
+        def capture(text, hour, replaces=None):
+            src, _ = self.turn(self.lead, text + " Private detail.", at(hour), via="chat")
+            args = {"source_id": src, "scope_hint": "replies", "clause_start": 0, "clause_end": len(text),
+                    "proposed_rule": text}
+            if replaces:
+                args["replaces_id"] = replaces
+            data = self.read(args, operation="owner_directive_capture")
+            again = self.read(args, operation="owner_directive_capture")
+            self.assertEqual(data["signoff_id"], again["signoff_id"])
+            self.assertFalse(again["created"])
+            return data["directive_id"]
+
+        def status(identity):
+            return self.read({"subject_kind": "directive", "subject_id": identity}, operation="instruction_progress_get")
+
+        def decide(identity, choice):
+            sid = status(identity)["signoff_id"]
+            signoff = invoke(rt, "signoffs_get", {"signoff_id": sid})["signoff"]
+            self.assertNotIn("Private detail.", signoff["input"]["explanation"])
+            self.assertEqual(status(identity)["state"], "pending")
+            answer = rt.signoffs.respond(rt.owner, signoff["id"], proposal_revision=signoff["proposal_revision"],
+                expected_status_revision=signoff["status_revision"], payload_hash=signoff["payload_hash"],
+                idempotency_key=new_id(), selected_choices=[choice])
+            self.assertEqual(answer.status, "ok", answer.error)
+            if choice == "approve":
+                # Simulate interruption between the portable commit and the host commit.
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    with rt.database.transaction() as uow:
+                        rt.experience.settle(uow)
+                        queued = latest(uow, "directive", identity)["evidence_json"]["application_id"]
+                        raise RuntimeError("interrupted")
+            for _ in range(2):
+                with rt.database.transaction() as uow:
+                    rt.experience.settle(uow)
+            with rt.database.read() as uow:
+                evidence = latest(uow, "directive", identity)["evidence_json"]
+            if choice == "reject":
+                self.assertNotIn("application_id", evidence)
+                return
+            self.assertEqual(evidence["application_id"], queued)
+            return {"id": evidence["application_id"], "run_id": new_id(), "delta_id": evidence["delta_id"],
+                    "accepted_revision": 1, "plan_revision": 1}
+
+        def publish(app, checks):
+            path, change_id, revision = "user-preferences/SKILL.md", new_id(), "b"*40
+            app.update(agreement_ref="plan", plan={"changes": [{"path": path}], "checks": checks},
+                       merge={"base": "a"*40, "merged_commit": revision, "change_id": change_id})
+            layer.changes[change_id] = {"change": {"kind": "overseer_publication", "change_id": change_id,
+                "details": {"application_id": app["id"], "delta_id": app["delta_id"], "candidate_commit": revision},
+                "files": [{"path": path, "commit": revision}]}}
+            applications.get.return_value = app
+            applications.publish.return_value = applications.record_checks.return_value = {"application": app}
+            mutate("application_publish", application_id=app["id"], expected_revision=1)
+
+        rejected = capture("Sign with A.", 9)
+        decide(rejected, "reject")
+        self.assertEqual(status(rejected)["state"], "rejected")
+        first = capture("Sign with B.", 10)
+        app = decide(first, "approve")
+        self.assertEqual(status(first)["state"], "approved")
+        applications.publication_checks_passed.return_value = True
+        publish(app, [{"id": "catalog", "kind": "catalog", "phase": "post_merge"}])
+        self.assertEqual(status(first)["state"], "published")
+        second = capture("Replace B with C.", 11, replaces=first)
+        app = decide(second, "approve")
+        self.assertEqual(status(first)["state"], "published")
+        applications.publication_checks_passed.return_value = False
+        publish(app, [{"id": "instruction_" + case, "phase": "post_merge", "kind": "command",
+                       "argv": ["check", case]} for case in ("behavior", "control")])
+        self.assertEqual(status(second)["state"], "published")
+        self.assertEqual(status(first)["state"], "withdrawn")
+        applications.publication_checks_passed.return_value = True
+        for _ in range(2):
+            mutate("application_record_checks", application_id=app["id"], phase="post_merge", expected_revision=2)
+        final = status(second)
+        self.assertEqual(final["state"], "verified")
+        self.assertTrue(all(final[k] for k in ("approved_at", "published_at", "verified_at")))
+        self.assertNotIn("receipts", final)
+        self.assertEqual(self.read({"pending_only": True}, operation="owner_directives_list")["directives"], [])
+        with rt.database.read() as uow:
+            self.assertEqual(uow.connection.execute("SELECT count(*) FROM instruction_receipts").fetchone()[0], 10)
 
     def task(self):
         identity = new_id()

@@ -1,9 +1,9 @@
-"""The read-tool catalog of one expert class, computed from the coordinator's own tools.
+"""The read-tool catalog of one expert class and its one messaging tool.
 
 A class names layers (operational, context) plus single tools to add or leave out; it never carries a hand-kept
 tool list. The catalog is derived on every request from the installed descriptors and the configured
-Ordubashy's effective tool list, so a class can never reach a tool the coordinator itself may not call and a
-write is never part of it. The reads whose handlers answer only the coordinator in person are left out too, since a
+Ordubashy's effective tool list. The sole write is the fixed agents_message_send exception; the expert transport and
+message host restrict it to Ordubashy. The reads whose handlers answer only the coordinator in person are left out, since a
 session calls as the owner and they would refuse every time. With no coordinator configured, the ``ordubashy`` role's
 default policy stands in.
 """
@@ -16,6 +16,7 @@ from qorqut_operations.contracts import DomainError, Principal
 
 # Always offered: the session asks it about the tools it holds.
 ALWAYS_PRESENT = "operations_describe"
+EXPERT_SEND = "agents_message_send"
 # The reads whose handlers answer only the configured Ordubashy in person: a session calls as the owner's principal, so these
 # would refuse on every call. They are left out of every catalog, and a class that adds one is told it does not have it.
 COORDINATOR_ONLY = frozenset({"journal_entries_list", "journal_entry_get", "request_user_input"})
@@ -60,6 +61,8 @@ def catalog_for(class_def, application, resolver) -> Catalog:
         descriptor = _installed(registry, name)
         granted.discard(descriptor.name if descriptor is not None else name)
     granted.add(ALWAYS_PRESENT)
+    if _installed(registry, EXPERT_SEND) is not None:
+        granted.add(EXPERT_SEND)
     return Catalog(frozenset(granted), tuple(dict.fromkeys(missing)))
 
 

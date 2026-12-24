@@ -121,6 +121,16 @@ class Applications(SatisfactionExecutor, CheckExecutor, PublicationExecutor, App
                 return need
         return None
 
+    def publication_checks_passed(self, application_id, change_id):
+        """Use the same commit, tree and reconciliation checks as application completion."""
+        with self.ctx.store.reader() as conn:
+            app = conn.execute('SELECT * FROM delta_applications WHERE id=?', (application_id,)).fetchone()
+            if not app or not app['merge'] or json.loads(app['merge'])['change_id'] != change_id:
+                return False
+            row = conn.execute('SELECT record FROM overseer_plan_revisions WHERE application_id=? AND revision=?',
+                               (application_id, app['plan_revision'])).fetchone()
+            return bool(row and self._post_merge_checks_passed(conn, app, json.loads(row['record'])))
+
     def _post_merge_checks_passed(self, conn, app, plan):
         merge = json.loads(app['merge']) if app['merge'] else None
         definitions = {check['id']: check['kind'] for check in plan['checks'] if check['phase'] == 'post_merge'}
@@ -313,7 +323,7 @@ class Applications(SatisfactionExecutor, CheckExecutor, PublicationExecutor, App
                 git.run(['worktree', 'add', '-b', execution['branch'], str(worktree), execution['base_commit']])
                 self.ctx.hook('overseer_after_worktree_add', application_id=application_id)
             draft_git = GitRunner(self.ctx.git_executable, worktree, state / 'scratch' / 'git-home')
-            if (draft_git.text(['rev-parse', '--show-toplevel']).strip() != str(worktree)
+            if (Path(draft_git.text(['rev-parse', '--show-toplevel']).strip()) != worktree
                 or draft_git.text(['symbolic-ref', '--short', 'HEAD']).strip() != execution['branch']
                 or draft_git.text(['rev-parse', 'HEAD^{commit}']).strip() != execution['base_commit']
                 or draft_git.run(['status', '--porcelain=v1', '-z', '--untracked-files=all']).stdout):

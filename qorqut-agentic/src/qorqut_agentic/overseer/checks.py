@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import selectors
 import subprocess
 import time
 from pathlib import Path
@@ -24,19 +23,19 @@ from .runs import admitted_run
 def _command(argv, cwd, env, timeout, maximum):
     try:
         process = _processes.start_in_background(argv, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL,
-                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except OSError as exc:
         return None, '', f'could not start command: {exc}'
-    selector = selectors.DefaultSelector()
-    for stream in (process.stdout, process.stderr):
-        os.set_blocking(stream.fileno(), False)
-        selector.register(stream, selectors.EVENT_READ)
+    # The receipt stores a single bounded transcript. Use the platform pipe waiter
+    # so command checks also run on Windows, where select only accepts sockets.
+    waiter = _processes.output_waiter(process.stdout)
+    eof = False
     output = bytearray()
     deadline = time.monotonic() + timeout
     diagnostic = None
     exited_at = None
     try:
-        while selector.get_map() or process.poll() is None:
+        while not eof or process.poll() is None:
             now = time.monotonic()
             if now >= deadline:
                 diagnostic = 'command timed out'
@@ -48,26 +47,24 @@ def _command(argv, cwd, env, timeout, maximum):
                 elif now - exited_at > 1:
                     diagnostic = 'command output streams did not close'
                     break
-            for key, _ in selector.select(min(.05, max(deadline - now, .001))):
-                try:
-                    chunk = os.read(key.fd, 65536)
-                except BlockingIOError:
-                    continue
+            interval = min(.05, max(deadline - now, .001))
+            if eof:
+                time.sleep(interval)
+            elif waiter.wait(interval):
+                chunk = os.read(process.stdout.fileno(), 65536)
                 if not chunk:
-                    selector.unregister(key.fileobj)
-                else:
-                    room = maximum * 4 - len(output)
-                    output.extend(chunk[:max(room, 0)])
-                    if len(chunk) > room:
-                        diagnostic = 'command output exceeded bound'
-                        break
-            if diagnostic:
-                break
+                    eof = True
+                    continue
+                room = maximum * 4 - len(output)
+                output.extend(chunk[:room])
+                if len(chunk) > room:
+                    diagnostic = 'command output exceeded bound'
+                    break
     finally:
         if diagnostic or process.poll() is None:
             _kill_group(process.pid)
-        selector.close()
-        process.stdout.close(); process.stderr.close()
+        waiter.close()
+        process.stdout.close()
         process.wait(timeout=5)
     return process.returncode, output.decode('utf-8', 'replace')[:maximum], diagnostic
 

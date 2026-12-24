@@ -15,7 +15,7 @@ Only these names are in the table. Nothing else was renamed: the program ``gmail
 ``manage_gmail`` and the mail kind ``gmail`` keep their names.
 
 ``REMOVED`` is the other kind of retired name: the tools of extensions that are no longer part of the application (the
-Cloudflare helper and the Content sessions). Such a tool has no new name; an agent profile saved before the removal may
+Cloudflare helper, the Content sessions and the durable delegation tools). Such a tool has no new name; an agent profile saved before the removal may
 still hold a per-tool setting for it, and ``without_removed`` reads the profile without that setting."""
 
 from __future__ import annotations
@@ -39,7 +39,12 @@ _CONTENT = ("content_session_start", "content_sessions_list", "content_session_g
             "content_session_round_feedback", "content_session_draft_set", "content_session_file_add",
             "content_session_inputs_add", "content_session_message_add", "content_experience_get")
 
-REMOVED = frozenset({*_CLOUDFLARE, *_CONTENT})
+# The durable delegation tools (the capability ``manage_delegated_assignments`` is retired with them).
+_DELEGATION = ("delegated_assignments_create", "delegated_assignment_get", "delegated_assignments_list",
+               "delegated_assignments_control", "delegated_assignments_revise", "delegated_assignment_checkpoint",
+               "delegated_assignment_events_claim", "delegated_assignment_event_settle")
+
+REMOVED = frozenset({*_CLOUDFLARE, *_CONTENT, *_DELEGATION})
 _LOGGER = logging.getLogger(__name__)
 _LOGGED: set[str] = set()
 _LOGGED_LOCK = threading.Lock()

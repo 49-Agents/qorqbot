@@ -2,7 +2,7 @@
 
 
 def documents(instructions, *, display_name, agent_id, software_boundary, extension_orientations,
-              ordubashy, code_roots, delegate_operations, inbox_available, durable_delegation=False,
+              ordubashy, code_roots, delegate_operations, inbox_available,
               guidance="", rules="", context="", skills="", work_loop=""):
     """The two files a client loads from the agent's folder.
 
@@ -12,7 +12,8 @@ def documents(instructions, *, display_name, agent_id, software_boundary, extens
     paragraph and the inbox guidance, and imports it."""
     inbox_guidance = instructions.render('workspace-inbox') if inbox_available else ""
     orientation = instructions.render('workspace-identity', DISPLAY_NAME=display_name, AGENT_ID=agent_id)
-    policy = software_boundary + "\n"
+    # Full work orientation already includes this policy. Preserve it for minimal preparations.
+    policy = "" if software_boundary.strip() in rules else software_boundary + "\n"
     for text in extension_orientations:
         policy += text
     if ordubashy:
@@ -28,9 +29,6 @@ def documents(instructions, *, display_name, agent_id, software_boundary, extens
                       + instructions.render('workspace-delegation-summary'))
         if delegate_operations:
             delegation += instructions.render('workspace-native-subagents')
-        if durable_delegation:
-            delegation += (instructions.render('workspace-team-queue')
-                           + instructions.render('workspace-completion'))
     workspace = instructions.render('workspace-agents') + delegation + '\n' + policy + '\n' + orientation + guidance
     return {
         'CLAUDE.md': (instructions.render('workspace-claude') + inbox_guidance).encode(),

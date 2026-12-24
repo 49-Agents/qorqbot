@@ -13,7 +13,7 @@ its change lands: Qorqbot itself (``core``), an agent plugin or an installed ext
 created in the same transaction as the proposal. That Signoff is where the owner reads the proposal, and its thread is
 where the owner talks about it. Choosing sets the proposal ``approved`` or ``rejected`` (``signoff_updated``). An answer
 in words alone decides nothing: the proposal stays waiting, and ``agentic_delta_proposal_revise`` files a new request.
-Nothing here applies an approved proposal.
+The periodic pass queues approved plugin changes. Application requires a separate owner invocation.
 
 Agents raise flares (``experience/flares.py``) to mark points for the Learning Applier.
 ``experience_observation_file`` is retired.
@@ -40,7 +40,7 @@ from qorqut_operations.contracts import (DomainError, InvocationOptions, new_id,
 
 from qorqut.trace import instructions as trace_instructions
 
-from . import tools
+from . import tools, instructions
 from .access import applier, is_applier, reader
 from .runs import EXTRACTION, REVIEW, TITLES, Runs
 from .schema import (APPROVED, CLASSES, CLUSTERS, CORE, EXTENSION, LINKS,
@@ -301,6 +301,8 @@ class Experience:
         read('agentic_delta_proposal_get', {'proposal_id': IDENTITY}, ('proposal_id',), self.proposal_get, shared)
         from .flares import Flares
         Flares(self).register()
+        self.instructions = instructions.Instructions(self)
+        self.instructions.register()
         trace_instructions.register(self)       # instruction_at: the Trace's lookup of past instruction texts
         self.runtime.experience = self
         return self
@@ -736,6 +738,8 @@ class Experience:
         head = (f'The Learning Applier proposes this change to the agentic layer (delta proposal {proposal["number"]}). Approve '
                 'or reject it here. To ask for a change, write in this request\'s thread instead: the proposal stays waiting, and '
                 'the Learning Applier revises it in its next review.')
+        if proposal['target_kind'] == 'plugin':
+            head += ' Approve without notes to queue this change. Approval with notes requests clarification.'
         # Plain headings: a Signoff's explanation is shown as written, not as Markdown.
         target = target_label(proposal['target_kind'], proposal['target_name'])
         parts = [*([f'Target: {target}'] if target else []), head, *([f'What changed in this revision\n{note}'] if note else []),
@@ -752,16 +756,18 @@ class Experience:
     def file_request(self, ctx, proposal, links, uow, note=None):
         """Create the proposal's approval request in the caller's transaction, as the caller's own ``signoffs_input_create``
         with the engine's own authorization, policy binding and validation. Returns the Signoff's id."""
+        return self.owner_question(ctx, f'{REQUEST_PREFIX}{proposal["id"]}:{proposal["requests"] + 1}',
+                                   self.form(uow, proposal, links, note), uow)
+
+    def owner_question(self, ctx, request_key, form, uow):
         descriptor = self.app.registry.get('signoffs_input_create')
         arguments = self.app.registry.bind_arguments('signoffs_input_create', {
-            'scope': 'global', 'request_key': f'{REQUEST_PREFIX}{proposal["id"]}:{proposal["requests"] + 1}',
-            'form': self.form(uow, proposal, links, note), 'attention': {'notify': True}})
+            'scope': 'global', 'request_key': request_key, 'form': form, 'attention': {'notify': True}})
         self.app.authorize(ctx, descriptor, (), uow, namespace='global')
         plan = descriptor.prepare(ctx, arguments, InvocationOptions(), uow)
         decisions = self.app._decisions(ctx, descriptor, plan.expected_targets, plan.changes, uow, namespace=plan.target_namespace)
         if any(decision.mode == 'signoff' for decision in decisions.values()):
-            raise DomainError('operation_unavailable', 'The Learning Applier is not allowed to ask the owner for input, so the '
-                                                       'proposal has no approval request and was not filed')
+            raise DomainError('operation_unavailable', 'The caller cannot create the owner approval request')
         plan = replace(plan, policy_binding=self.app._binding(ctx, decisions), review_project_id=None,
                        review_scope=self.app._review_scope(ctx, plan), encoding_version=2, proposer_agent_id=ctx.agent_id,
                        initiated_by_principal_id=ctx.initiated_by_principal_id)
@@ -882,18 +888,20 @@ class Experience:
         """Set every waiting proposal whose approval request was answered with a choice to that choice. Returns the ids."""
         where, params = ('AND p.signoff_id=?', (signoff_id,)) if signoff_id else ('', ())
         rows = uow.connection.execute(
-            f"SELECT p.id, p.signoff_id FROM {PROPOSALS} p JOIN signoffs s ON s.id=p.signoff_id "
+            f"SELECT p.id, p.signoff_id, p.target_kind FROM {PROPOSALS} p JOIN signoffs s ON s.id=p.signoff_id "
             f"WHERE p.state='{WAITING}' AND s.state='answered' {where}", params).fetchall()
         changed = []
         for row in rows:
             decision = (uow.repository('signoffs', project_id=None).get(row['signoff_id']) or {}).get('decision_json') or {}
             state = {('approve',): APPROVED, ('reject',): REJECTED}.get(tuple(decision.get('selected_choices') or ()))
-            if state is None:
-                continue                              # answered in words: the proposal waits for a revision
+            if state is None or (state == APPROVED and row['target_kind'] == 'plugin' and decision.get('message_id')):
+                continue  # Keep conditional plugin approvals open for clarification and revision.
             now = timestamp(self.clock)
             uow.repository(PROPOSALS).update(row['id'], {'state': state, 'decided_at': decision.get('at') or now,
                                                          'decided_by': decision.get('by'), 'updated_at': now})
             changed.append(row['id'])
+        if signoff_id is None:
+            self.instructions.settle(uow)
         return changed
 
     # ----- reading proposals ---------------------------------------------------------------------------------------------
@@ -906,6 +914,7 @@ class Experience:
                 'created_at': row['created_at'], 'updated_at': row['updated_at'], 'decided_at': row['decided_at'],
                 'replaces_id': row['replaces_id'], 'run_id': row['run_id'],
                 'target_kind': row['target_kind'], 'target_name': row['target_name'],
+                'implementation': instructions.progress(uow, row),
                 'addresses': {'observations': len(links['observation']), 'clusters': len(links['cluster'])},
                 'approval_request': {'signoff_id': row['signoff_id'], 'state': request['state'] if request else None,
                                      'open': open_request, 'requests_filed': row['requests']},

@@ -26,6 +26,10 @@ def complete_signoff_id(operation, previous=None, *, timeline_filer=None):
         prefix = value.lower()
         if UUID.fullmatch(prefix):
             return {**arguments, 'signoff_id': prefix} if prefix != value else arguments
+        # A page must identify an exact snapshot. Public names have already been
+        # translated, so a typo that resembles a UUID prefix must not open a different brief.
+        if "brief_cursor" in arguments:
+            return arguments
         # An existing id (an imported word id included) is used as written, and a value that is neither an id nor a
         # prefix keeps the operation's own not_found.
         if uow.connection.execute('SELECT 1 FROM signoffs WHERE id=?', (value,)).fetchone() or not PREFIX.fullmatch(prefix):

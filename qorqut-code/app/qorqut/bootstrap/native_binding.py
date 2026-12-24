@@ -349,7 +349,7 @@ class NativeBindingAdapter:
 
         This never invents a session or generation, or writes through a replaced process.
         """
-        from . import handoff, supervisor
+        from . import binding as local_binding, handoff
         from .codex_session import owner_alive
         binding = selected.binding
         if binding.get('execution_target') != 'local' or not owner_alive(binding['owner']):
@@ -362,7 +362,7 @@ class NativeBindingAdapter:
         native = handoff.observation(registration)
         if not handoff.same(native, binding):
             return False
-        return supervisor.register(path, native, {'inbox_generation': selected.generation,
+        return local_binding.register(path, native, {'inbox_generation': selected.generation,
             'inbox_desired_state': selected.desired_state})
 
     def terminal_session(self, agent_id, profile):

@@ -154,10 +154,11 @@ and the poller-only health advice in diagnostics, activity and resolver. Emitted
 setup note `INBOX_SESSION_NOTE`) now states the final semantics: nothing to start, poll or keep alive; Qorqut may type one
 advisory notice; review with MCP tools at a checkpoint; acknowledge exact events.
 
-The supervisor keeps binding recovery, queued follow-ups (bootstrap receipt, recovery wake), context-recovery seeding,
-reference probes, and a per-session `--watch` host child that only runs the delegated Codex runtime
-(`durable_delegation_enabled` and runtime `codex`); other sessions get no process. Delegation authority formerly implied by a
-live poll lease is now the generation-fenced ownership row plus that host child's liveness.
+The host worker (`bootstrap/handoff_worker.py`, a thread of the service that holds `state/supervisor-<host>.lock`; it was a
+separate supervisor process before) keeps binding recovery, queued follow-ups (bootstrap receipt, recovery wake), context-recovery
+seeding, the bounded handoff state (`agent-context` cleanup, closing the episodes of dead owners) and process-pin collection.
+(The supervisor once also ran a per-session `--watch` host child for the delegated Codex runtime; durable delegation is
+retired and that child no longer exists.)
 
 ## Deliberately retained (not poller behavior)
 

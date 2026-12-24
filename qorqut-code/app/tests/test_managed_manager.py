@@ -218,6 +218,22 @@ class Snapshot(ManagerFixture):
         self.assertEqual(view["pending"][1]["questions"], [{"question": "Sure?"}])
         self.assertEqual(view["last_turn_status"], "completed")
 
+    def test_latest_context_usage_refreshes_without_timestamp_noise(self):
+        self.open()
+        self.manager.refresh(AGENT)
+        usage = {"tokens": 136643, "window": 1_000_000}
+        self.client.status_reply = {**self.STATUS, "usage": {**usage, "at": "earlier"}}
+        self.assertTrue(self.manager.refresh(AGENT))
+        self.assertEqual(self.manager.snapshot(AGENT)["usage"], usage)
+        self.client.status_reply["usage"]["at"] = "later"
+        self.assertFalse(self.manager.refresh(AGENT))
+        self.client.status_reply["usage"]["tokens"] = 85000
+        self.assertTrue(self.manager.refresh(AGENT))
+        for invalid in (None, True, 0, "unknown"):
+            self.client.status_reply["usage"]["window"] = invalid
+            self.manager.refresh(AGENT)
+            self.assertIsNone(self.manager.snapshot(AGENT)["usage"])
+
     def test_refresh_reports_a_change_once(self):
         self.open()
         self.assertTrue(self.manager.refresh(AGENT), "the session appeared")

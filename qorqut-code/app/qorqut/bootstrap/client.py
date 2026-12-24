@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -37,6 +38,11 @@ def path_has_symlink(path: Path) -> bool:
     return path.is_symlink() or any(parent.is_symlink() for parent in path.parents)
 
 
+def receipt_path(registration, session_id) -> Path:
+    """Where a session's last context-delivery receipt lives."""
+    return Path(registration["workspace"]) / ".qorqut/delivery" / (hashlib.sha256(session_id.encode()).hexdigest() + ".json")
+
+
 def service_url(value: str) -> str:
     parsed = urlsplit(value)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -59,8 +65,6 @@ def load_registration(path: Path) -> dict:
         raise DomainError("invalid_registration", "Unsupported prepared local registration")
     if type(registration.get("capture_transcripts", False)) is not bool:
         raise DomainError("invalid_registration", "Transcript capture selection must be a boolean")
-    if type(registration.get("durable_delegation_enabled", False)) is not bool:
-        raise DomainError("invalid_registration", "Durable delegation selection must be a boolean")
     workspace = Path(registration["workspace"])
     if not workspace.is_absolute() or path.resolve() != workspace.resolve() / ".qorqut/registration.json":
         raise DomainError("registration_conflict", "Local registration does not match its prepared workspace")
@@ -112,7 +116,7 @@ class BootstrapClient:
     def post(self, route: str, data: dict) -> dict:
         began = time.monotonic()
         if ('binding_generation' not in data and self.binding is not None
-                and (route.startswith('/api/agent/inbox/') or route.startswith('/api/agent/delegation/') or route == '/api/agent/checkpoint')):
+                and (route.startswith('/api/agent/inbox/') or route == '/api/agent/checkpoint')):
             session=data.get('consumer_id',data.get('session_id'))
             if self.binding['session_id']==session:
                 data={**data,'binding_generation':self.binding['generation']}

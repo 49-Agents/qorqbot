@@ -199,6 +199,11 @@ class TerminalProjection(Fixture):
                 self.assertEqual(json.loads(self.build(terminal).files[name])["permissions"], {
                     "defaultMode": "bypassPermissions", "deny": [*everyone, "ListAgents", "ReportFindings", "ScheduleWakeup"]})
 
+    def test_claude_compaction_window_is_prepared_for_both_modes(self):
+        for terminal in (False, True):
+            settings = json.loads(self.build(terminal).files[".qorqut/claude-launch-settings.json"])
+            self.assertEqual(settings["autoCompactWindow"], 460_000)
+
     def test_the_launch_settings_switch_claude_codes_own_memory_off(self):
         settings = json.loads(self.build(False).files[".qorqut/claude-launch-settings.json"])
         self.assertIs(settings["autoMemoryEnabled"], False)

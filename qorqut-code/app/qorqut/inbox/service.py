@@ -62,12 +62,7 @@ class HostInbox:
             if (assignment is None or assignment['project_id'] != row['project_id']
                     or ctx.principal_id not in {assignment['parent_principal_id'], configured_ordubashy(uow)}):
                 return False
-            try:
-                app.authorize(ctx, app.registry.get('delegated_assignment_get'), (), uow,
-                    namespace='global')
-                return True
-            except DomainError:
-                return False
+            return True  # no tool reads an assignment any more; its notices stay readable by the same two agents
         if row['source_type']=='focus_cards':
             board=getattr(app,'attention',None)
             if board is None: return False

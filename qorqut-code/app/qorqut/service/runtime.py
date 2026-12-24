@@ -111,6 +111,7 @@ class Runtime:
     activity: object = None
     broadcasts: object = None
     broadcast_dispatcher: object = None
+    agent_worker: object = None  # The host worker of a server installation (bootstrap/handoff_worker.py); installed by service composition.
     terminal_control: object = None
     managed_launch: object = None  # Prepares and launches managed sessions; installed once by service composition.
     terminals: object = None  # The assembled TerminalService (every entry point refuses in managed mode); installed once likewise.
@@ -124,7 +125,6 @@ class Runtime:
     workspaces: object = None
     changes: object = None
     delegation: object = None
-    delegation_operations: object = None
     native_chat: object = None
     # The expert sessions' owner surface over their store and runtime (``qorqut/expert_agents/``). Installed once by
     # service composition; its ``start``/``stop`` are the runtime's ``tick`` thread.
@@ -371,6 +371,12 @@ class Runtime:
                  required=True, running=lambda x: bool(x.running)),
             step("terminal_control", self.terminal_control, lambda x: x.start(), stop_with_timeout, "no terminal control",
                  timeout=35, required=True, running=thread_running("thread")),
+            # The host worker that repairs session bindings, delivers hook follow-ups and keeps the handoff state bounded. It holds
+            # the host's supervisor lock while it runs and writes no SQLite row itself (it calls this service over loopback), so it
+            # is a caller of the recovery barrier, never drained by it, and it stops before the services it depends on.
+            step("agent_worker", self.agent_worker, lambda x: x.start(), stop_with_timeout,
+                 "no host worker: this is not a server installation", timeout=15, recovery="caller",
+                 running=thread_running("thread")),
             step("broadcast_dispatcher", self.broadcast_dispatcher, lambda x: x.start(), stop_with_timeout,
                  "no broadcast dispatcher", running=thread_running("thread")),
             # Retain the old ordering boundaries for installed extensions. These
@@ -395,7 +401,7 @@ class Runtime:
                  stopping.capture_service(lambda x, timeout: x.stop(timeout=timeout)), "nightly capture is not bound",
                  recovery="caller", running=lambda x: bool(x.running)))
         # The recovery orchestrators drain first: an in-flight capture or thaw owns the services and resources below it.
-        stop_order = ("recovery_admin", "maintenance_capture", "context", "history", "inbox_nudges",
+        stop_order = ("recovery_admin", "maintenance_capture", "agent_worker", "context", "history", "inbox_nudges",
                       "expert_agents", "native_chat", "terminal_control", "broadcast_dispatcher", "activity", "changes",
                       "previews", "sandbox", "background", "signoffs")
         # A selected extension's services join at the start-before and stop-before anchors they name. Each is a required
@@ -629,10 +635,9 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     spend_approval.register(application.registry)
     agents = AgentOperations(resolver)
     agents.register(registry, application, extension_capabilities=selection.global_capabilities)
-    from qorqut.agents.operational_delegation import OperationalDelegation, OperationalDelegationOperations
+    from qorqut.agents.operational_delegation import OperationalDelegation
     delegation = OperationalDelegation()
     application.operational_delegation = delegation
-    delegation_operations = OperationalDelegationOperations(delegation).register(registry, application)
     publisher = CatalogOperations(catalog, sources=load_sources(workspace, paths=paths))
     publisher.register(registry, application)
     from qorqut.shared_context.service import ContextServices, compose_context
@@ -650,7 +655,6 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
     from qorqut.inbox.service import InboxService
     # The new-mail notes come from the email engine, the built-in extension ``mail``, whose inbox source is in the selection's.
     inbox = InboxService(application, domains, resolver=resolver, sources=selection.sources).register()
-    delegation_operations.inbox = inbox
     from qorqut.management import ManagementService
     management = ManagementService(application, inbox=inbox).register()
     resolver.management = management
@@ -659,7 +663,7 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                    agents, catalog, publisher, domains, file_applier, signoffs, inbox=inbox, management=management,
                    agentic_layer=agentic_layer, agentic_view=agentic_view, extension_registry=extension_registry,
                    programs=job_programs, authority=authority, signoff_domains=signoff_domains,
-                   delegation=delegation, delegation_operations=delegation_operations, paths=paths, locks=locks,
+                   delegation=delegation, paths=paths, locks=locks,
                    browser_turns=BrowserTurnQueue(delegation=delegation),
                    ownership=InstanceOwnership(paths),
                    # The background slot is a zero-writer inventory only while no background service is attached (the
@@ -670,6 +674,8 @@ def compose_runtime(workspace, *, paths, database, selection, agentic_layer, age
                                                      installation_lock=installation_recovery_lock,
                                                      required=RECOVERY_REQUIRED),
                    selection=selection, extensions=selection.instances())
+    from qorqut.expert_agents.messages import ExpertMessages
+    ExpertMessages(runtime).register()
     from qorqut.browser.access import BrowserAccess
     runtime.browser_access = BrowserAccess(runtime)
     from qorqut.browser.operations import register_agent_browser_management, register_browser_operation

@@ -22,6 +22,7 @@ from qorqut_operations.contracts import DomainError, canonical_bytes, canonical_
 from qorqut_operations.application.plans import IDENTITY, PAGE, TEXT, UUID, page, rows
 from qorqut_operations.storage.repositories import decode_row
 from qorqut_operations.documents.serialization import split_document
+from qorqut_operations.records import public_ids
 from .materials import FILTERS as MATERIAL_FILTERS, classification, matches
 from .relationships import projection
 
@@ -245,14 +246,25 @@ class SourceLibrary:
 
     def read(self, operation, ctx, args, uow):
         selected = self.select(ctx, {**args, **({"include_archived": True} if operation == "context_get" else {})}, uow)
+        if operation == "context_get":
+            identity = args["document_id"]
+            # Resolve only names of documents in this authorized selection. A literal legacy ID can
+            # collide with another document's public name; do not silently select either document.
+            tables = uow.database.assembly.tables
+            # The host registry also accepts five-character historical names; standalone source
+            # assemblies may have no registry at all. Long IDs retain their literal meaning.
+            named = (public_ids.resolve(uow.connection, identity)
+                     if 5 <= len(identity) <= 6 and {"public_ids", "tasks"} <= tables.keys() else None)
+            target = named[1] if named and named[0] == "record" else None
+            candidates = [row for row in selected if row["id"] == identity or row["id"] == target]
+            if len(candidates) != 1:
+                raise DomainError("not_found", "Document is not in the selected context library")
+            row = candidates[0]
+            args = {**args, "document_id": row["id"]}
+            return self.get(row, args, self.document_binding(row, ctx, args), ctx, uow)
         binding = canonical_hash({"sources": [(row["id"], self.binding(row)) for row in selected],
             "query": {key: value for key, value in args.items() if key not in {"cursor", "refresh_cursor", "limit", "max_chars"}},
             "project_id": ctx.project_id, "allowed": sorted(ctx.allowed_project_ids), "global": sorted(ctx.global_capabilities)})
-        if operation == "context_get":
-            row = next((row for row in selected if row["id"] == args["document_id"]), None)
-            if row is None:
-                raise DomainError("not_found", "Document is not in the selected context library")
-            return self.get(row, args, self.document_binding(row, ctx, args), ctx, uow)
         if operation == "context_list":
             values = [self.summary(row) for row in selected if self.filtered(row, args)]
             by_id = {row["id"]: row for row in selected}

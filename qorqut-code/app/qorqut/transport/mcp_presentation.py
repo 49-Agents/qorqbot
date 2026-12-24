@@ -18,6 +18,9 @@ from qorqut_operations.contracts import DomainError
 
 
 TASK_WRITES = frozenset({"tasks_create", "tasks_update", "tasks_assign", "tasks_complete", "tasks_comment", "tasks_delegate"})
+SUBMISSION_WRITES = frozenset({
+    "signoffs_submission_claim", "signoffs_submission_resolve", "signoffs_submission_handle",
+    "signoffs_submission_block", "signoffs_submission_track"})
 SIGNOFF_COMPLETION_WRITES = frozenset({
     "signoffs_reject", "signoffs_input_cancel", "signoffs_input_answer_delegated"})
 RECEIPT_WRITES = frozenset({"agents_message_send", "signoffs_input_create", "brief_submit"})
@@ -30,7 +33,7 @@ ELIDE_ONLY_READS = frozenset({"tasks_overview", "assignees_list", "tables_list"}
 # followed-by and a timeline filing's state are each read in full through response_detail=full (and by their own reads).
 CONCISE_RESULT_OPERATIONS = frozenset({"fastmail_capabilities_get", "conversation_history_search", "timeline_file",
                                        "timeline_file_answer"})
-COMPACT_OPERATIONS = (TASK_WRITES | RECEIPT_WRITES | INDEX_READS | SIGNOFF_COMPLETION_WRITES
+COMPACT_OPERATIONS = (TASK_WRITES | SUBMISSION_WRITES | RECEIPT_WRITES | INDEX_READS | SIGNOFF_COMPLETION_WRITES
     | ELIDE_ONLY_READS | CONCISE_RESULT_OPERATIONS | {"tasks_list", "work_review_get", "tables_rows_write", "agent_config_get"})
 SUMMARY_OPERATIONS = frozenset({"agents_activity_list"})
 DETAIL_SCHEMA = {"enum": ["compact", "full", "text"], "default": "compact",
@@ -394,6 +397,9 @@ TIMELINE_ID_FIELDS = frozenset({"id", "removes_id", "question_id", "removed_by",
 
 def _named_id(operation, key, value, *, task):
     """The kind whose public id names ``value`` under ``key``, or None when it is shown as it is."""
+    # An arbitrary page boundary can leave a UUID as the entire final slice of authored prose.
+    if (operation, key) in {("signoffs_get", "brief_text"), ("context_get", "body")}:
+        return None
     if key in TASK_ID_FIELDS or (task and key in TASK_REFERENCE_FIELDS):
         return "task"
     if INTERNAL_ID.fullmatch(value):
@@ -467,8 +473,10 @@ class _TextDumper(yaml.SafeDumper):
 
 def _str_representer(dumper, value):
     # Literal blocks keep multi-line bodies unescaped; the emitter falls back
-    # to quoting when the text cannot be a block scalar.
-    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style="|" if "\n" in value else None)
+    # to quoting when the text cannot be a block scalar. YAML normalizes NEL
+    # to a line break unless it is escaped in a double-quoted scalar.
+    style = '"' if "\x85" in value else "|" if "\n" in value else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
 
 
 _TextDumper.add_representer(str, _str_representer)
@@ -495,7 +503,7 @@ RESULT_NOTICE_ROOM = 2_500
 # Bytes an agent reads by range and reassembles; shortening them would corrupt the file. They are never measured or cut.
 BOUND_PROTECTED_KEYS = frozenset({"content_base64", "_mcp_images"})
 # Arguments that make a read smaller, in the order an agent should reach for them.
-NARROWING_ARGUMENTS = ("limit", "cursor", "position", "offset", "projection", "response_detail", "text_limit",
+NARROWING_ARGUMENTS = ("limit", "cursor", "position", "offset", "projection", "response_detail", "text_limit", "max_chars",
     "text_cursor", "history_limit", "history_cursor", "sections", "tool_names", "columns", "fields", "state", "since",
     "until", "hours", "q", "query", "search")
 BOUND_NOTICE_KEY = "result_cut"
@@ -555,6 +563,21 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
     full = len(serialize(measured))
     if full <= budget:
         return value, None
+    # A brief can exceed the budget even in text detail. Restart from zero
+    # instead of trying to splice a cut marker into the submitted Markdown.
+    data = value.get("data")
+    signoff = data.get("signoff") if isinstance(data, dict) else None
+    brief = isinstance(signoff, dict) and signoff.get("operation_name") == "brief_submit" and "brief_cursor" in narrowing
+    recovery = {"narrow_with": [name for name in NARROWING_ARGUMENTS if name in narrowing],
+                "note": instruction_text('mcp-presentation-result-cut-to-fit-the-size-limit')}
+    if brief:
+        recovery = {"narrow_with": ["brief_cursor"], "retry": {"brief_cursor": "start"},
+                    "note": "Discard the partial brief. Repeat signoffs_get with the same signoff_id and "
+                            "brief_cursor='start', then follow brief_page.next_cursor to the end."}
+    elif "max_chars" in narrowing and isinstance(data, dict) and isinstance(data.get("document"), dict):
+        # next_cursor points beyond the original page, including the part the transport removed.
+        recovery["note"] = ("Repeat this document read with the same input cursor and a smaller max_chars. "
+                            "Use next_cursor only after receiving an uncut page.")
     # Text detail is measured as the YAML it is sent as; cuts are sized on the JSON form and scaled by this ratio.
     ratio = full / max(_json_size(measured), 1)
     work = copy.deepcopy(value)
@@ -593,8 +616,7 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
                       if _at(work, where) is not None],
             "texts": [{"path": _path(where), "returned_characters": len(_at(work, where)) - len(_CUT_MARK), "of_characters": total}
                       for where, total in texts.items() if _at(work, where) is not None],
-            "narrow_with": [name for name in NARROWING_ARGUMENTS if name in narrowing],
-            "note": instruction_text('mcp-presentation-result-cut-to-fit-the-size-limit')}
+            **recovery}
         if "limit" in narrowing and notice["lists"]:
             notice["retry"] = {"limit": min(row["returned"] for row in notice["lists"])}
         notice = {key: item for key, item in notice.items() if item != []}
@@ -605,12 +627,9 @@ def bound(value, *, narrowing=(), budget=RESULT_CHARACTER_BUDGET):
             return result, notice
         target = int(target * 0.8)
     # Nothing left to shorten sensibly: say what the result holds instead of sending something a harness will refuse.
-    data = value.get("data")
     outline = ({key: {"characters": _json_size(_unprotected(item))} for key, item in data.items()}
                if isinstance(data, dict) else {"characters": full})
-    notice = {"reason": "result_too_large", "full_characters": full, "limit": budget, "outline": outline,
-        "narrow_with": [name for name in NARROWING_ARGUMENTS if name in narrowing],
-        "note": instruction_text('mcp-presentation-result-cut-to-fit-the-size-limit')}
+    notice = {"reason": "result_too_large", "full_characters": full, "limit": budget, "outline": outline, **recovery}
     kept = {key: item for key, item in value.items() if key not in ("data", "status")}
     return {**{key: value[key] for key in ("status",) if key in value}, BOUND_NOTICE_KEY: notice, **kept, "data": {}}, notice
 
@@ -790,8 +809,28 @@ def signoff_form(value):
     if isinstance(value.get("draft_fields"), list):
         kept["draft_fields"] = [select(field, SIGNOFF_CHOICES) if isinstance(field, dict) else field
                                 for field in value["draft_fields"]]
+    cut_text(kept, "explanation", 500)
     kept["read"] = SIGNOFF_FORM_MORE
     return kept
+
+
+def submission_receipt(name, submission):
+    """Carry the next write's identifiers, without replaying the frozen proposal on each transition."""
+    receipt = select(submission, ("id", "signoff_id"))
+    state = submission["processing"]
+    processing = select(state, ("status", "generation", "lease_until", "handled_at", "blocker"))
+    if name == "signoffs_submission_claim":
+        # Preserve the exact owner response and previously persisted interpretation on takeover.
+        receipt.update(select(submission, ("input_kind", "payload")))
+        processing.update(select(state, ("clauses",)))
+    elif name == "signoffs_submission_resolve":
+        # In request order. The agent already has the text it submitted.
+        processing["clauses"] = [select(c, ("id", "kind", "followup_key")) for c in state.get("clauses") or ()]
+    elif name == "signoffs_submission_handle":
+        processing["dispositions"] = [select(d, ("clause_id", "kind", "ref", "reply_id"))
+                                       for d in state.get("dispositions") or ()]
+    receipt["processing"] = {k: v for k, v in processing.items() if v is not None}
+    return receipt
 
 
 def signoff_detail(value):
@@ -815,7 +854,11 @@ def signoff_detail(value):
         result["attention"] = signoff_attention(value["attention"])
     if isinstance(value.get("preview"), dict):
         result["preview"] = signoff_preview(value["preview"])
-    if isinstance(value.get("input"), dict):
+    if value.get("operation_name") == "brief_submit" and isinstance(value.get("input"), dict):
+        # For a handoff the explanation is the document. Keep it out of the
+        # generic form preview so only the recoverable wire bound can cut it.
+        result["input"] = {**select(value["input"], ("kind", "title", "explanation")), "read": SIGNOFF_FORM_MORE}
+    elif isinstance(value.get("input"), dict):
         result["input"] = signoff_form(value["input"])
     elif "input" in result:
         # Only an input request carries a submitted form; a prepared proposal has none, and absence says so.
@@ -971,7 +1014,7 @@ def description(name):
         return instruction_text('mcp-presentation-compact-status-attention-index-signoffs-get-reads')
     if name == "signoffs_get":
         return instruction_text('mcp-presentation-decision-bindings-and-approval-evidence-are-complete')
-    if name in SIGNOFF_COMPLETION_WRITES:
+    if name in SIGNOFF_COMPLETION_WRITES or name in SUBMISSION_WRITES:
         return instruction_text('mcp-presentation-returns-a-short-decision-execution-receipt-approval')
     if name == "agents_message_send":
         return instruction_text('mcp-presentation-returns-a-delivery-receipt-message-thread-event')
@@ -1216,12 +1259,15 @@ def _config_summary(config):
 
 def _preserved_keys(name, detail):
     preserved = set(ELIDE_PRESERVED_KEYS)
+    if name == "signoffs_get":
+        # The explicit null cursor marks the end of a submitted brief.
+        preserved.add("brief_page")
     if name in {"signoffs_get", "signoffs_list"}:
         # The owner's answer and the frozen form are authored data: an empty note, an empty choice list and an
         # unanswered question are part of the answer, not platform defaults.
         preserved.update({"input", "decision"})
-    if name == "signoffs_get":
-        # One canonical owner submission: every answer field is read as it was stored, empty ones included.
+    if name == "signoffs_get" or name in SUBMISSION_WRITES:
+        # An empty answer field, or an empty persisted clause list, is meaningful.
         preserved.add("submission")
     # Task custom fields are authored data, but structured signoff previews use
     # a controlled `fields` list whose unchanged entries are intentionally
@@ -1276,7 +1322,12 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
             data["effective_config"] = _config_summary(data["effective_config"])
             data.pop("work_briefing", None)
         return {**value, "data": elide(data, preserved_keys=_preserved_keys(name, detail)), "response_detail": detail}
-    if name in SIGNOFF_COMPLETION_WRITES and isinstance(data.get("signoff"), dict):
+    if name in SUBMISSION_WRITES and isinstance(data.get("submission"), dict):
+        if isinstance(data["submission"].get("processing"), dict):
+            data["submission"] = submission_receipt(name, data["submission"])
+        if name == "signoffs_submission_track" and isinstance(data.get("task"), dict):
+            data["task"] = select(data["task"], ("id", "project_id", "revision", "status"))
+    elif name in SIGNOFF_COMPLETION_WRITES and isinstance(data.get("signoff"), dict):
         data["signoff"] = _signoff_completion(data["signoff"])
     elif name == "signoffs_list":
         # The alert as the flags a list decides by, rather than its stored record.
@@ -1285,6 +1336,12 @@ def present(name, value, detail="compact", *, tool_names=None, sections=None, ar
              if isinstance(item.get("attention"), dict) else {})
     elif name == "signoffs_get" and isinstance(data.get("signoff"), dict):
         data["signoff"] = signoff_detail(data["signoff"])
+        submission = data.get("submission")
+        if isinstance(submission, dict) and isinstance(submission.get("proposal"), dict):
+            proposal = dict(submission["proposal"])
+            if proposal.pop("preview_json", None) is not None:
+                proposal["read"] = "response_detail=full for the frozen proposal"
+            data["submission"] = {**submission, "proposal": proposal}
     elif name == "inbox_list":
         rows("items", INBOX_EVENT_FIELDS, inbox_view)
     elif name == "agents_messages_list" and isinstance(data.get("items"), list):

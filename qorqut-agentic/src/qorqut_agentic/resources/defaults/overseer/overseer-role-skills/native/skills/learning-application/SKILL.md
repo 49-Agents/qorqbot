@@ -13,10 +13,10 @@ invocation. Acceptance alone queues dormant work.
 
 The package's `extract` and `review` entries are no longer started. The scheduled
 experience extraction and the review and application replace them; follow the
-experience-extraction and delta-proposals skills for those. This procedure applies
-only what is in the accepted queue: a change or a delta the owner accepted
-earlier. An approved delta proposal
-of the review and application is not in that queue and is not applied here.
+experience-extraction and delta-proposals skills for those. As Learning Applier you publish
+standing instructions. Use the accepted queue, which includes direct instructions and plugin
+changes after an unconditional owner approval. Never refile a queued change. Leave responses
+with notes for clarification. Core and extension releases stay outside this workflow.
 
 When the owner should decide whether to begin application, use the dedicated
 `overseer_invocation_request` Signoff for exactly that request. Accepting a delta,
@@ -45,5 +45,10 @@ uncertain attempt and agree a revised plan; never replay an interrupted process 
 mark an unknown check passed. A merged failure remains in place and waits for an
 owner Signoff; no automatic repair or revert (revert is a follow-up plan). Record protected or host problems as outside observations when appropriate;
 retrieve them only on owner request. They do not automatically enter the top-five
-review, apply changes or create development tasks. Never push, publish or deploy as part of this workflow.
+review, apply changes or create development tasks. Publish only to the managed local catalogue. Never push or deploy externally.
+
+For a standing instruction, include distinct post-merge checks named `instruction_behavior`
+and `instruction_control` in the owner-approved plan. Use executable commands or tools
+that test the intended behavior and an unaffected case outside its scope. If those checks
+are unavailable, report the publication as unverified. A catalogue check alone cannot verify behavior.
 See [application](references/workflow.md).
