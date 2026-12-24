@@ -41,7 +41,7 @@ INTENT = "overseer_after_publication_intent"
 GIT = "overseer_after_publication_git"
 FINALIZE = "overseer_before_publication_finalize"
 POINTS = (INTENT, GIT, FINALIZE)
-NOTE, TEXT = "user-preferences/probe-note.md", "Synthetic note.\n"
+NOTE, TEXT = "user-preferences/scoped/skills/role/imported-role-skills/calendar.md", "Synthetic note.\n"
 REFUSED = ("Qorqbot cannot start: an interrupted change must be finished first. No data needs to be repaired by hand. "
            "Make sure that Qorqbot is stopped, then run:\n")
 AFTER = ("\nAfter that, start Qorqbot again. If this command has already failed, do what its message says. If the "
@@ -82,7 +82,7 @@ class Gateway:
         self.actor, self.arguments = actor, None
 
     def resolve_invocation(self, kind, ref):
-        return {"invocation_key": "test-owner-request", "reference": ref, "allowed_kinds": [kind], "origin": "owner",
+        return {"invocation_key": "test-owner-request-" + self.arguments["application_id"], "reference": ref, "allowed_kinds": [kind], "origin": "owner",
                 "owner_principal_id": "synthetic-owner", "conversation_id": "synthetic-conversation",
                 "executor": {"actor_id": self.actor, "actor_kind": "agent"}, "arguments": self.arguments,
                 "source_text": "Please apply the accepted change.", "source_hash": "0" * 64}
@@ -98,13 +98,37 @@ def respond(overseer, gateway, purpose, run, targets):
     request = {"provider": "qorqut_signoff", "signoff_id": str(uuid4()), "proposal_revision": 1,
                "payload_hash": "1" * 64}
     binding = {"schema_version": 1, "id": str(uuid4()), "purpose": purpose, "run_id": run, "targets": targets,
-               "owner_scope": {"kind": "global", "project_id": None}, "request_key": "test-" + purpose,
+               "owner_scope": {"kind": "global", "project_id": None}, "request_key": "test-" + purpose + "-" + run,
                "request_ref": request,
                "choice_actions": {"review": {"yes": "accept"}, "plan": {"yes": "proceed"}}[purpose]}
-    overseer.inputs.bind(binding, "test-bind-" + purpose)
+    overseer.inputs.bind(binding, "test-bind-" + binding["id"])
     return overseer.apply_owner_response(
         binding["id"], {"reference": {**request, "status_revision": 1}, "interpretation": None},
-        operation_id="test-answer-" + purpose, gateway=gateway)
+        operation_id="test-answer-" + binding["id"], gateway=gateway)
+
+
+def publishing_layer(root):
+    """A small layer ready for ``prepare_application``: the shipped Overseer workflows, preferences and role
+    skills, and two plugin packages with lookalike names."""
+    import qorqut_agentic
+    layer = AgenticLayer.initialize(root / "agentic", root / "state",
+                                    git_user={"name": "Test", "email": "test@example.invalid"})
+    shipped = Path(qorqut_agentic.__file__).parent / "resources/defaults"
+    for source, target in (("overseer", "overseer"), ("user-preferences", "user-preferences"),
+                           ("operations/imported-role-skills", "operations/imported-role-skills")):
+        shutil.copytree(shipped / source, layer.root / target, dirs_exist_ok=True)
+    for name in ("imported-email-management", "imported-email-management-2"):
+        folder = layer.root / "plugins" / name
+        folder.mkdir(parents=True)
+        (folder / "agentic.yaml").write_text(
+            f"schema_version: 1\nid: {name}\nname: Email\ndescription: Email.\nentries:\n  - id: email\n"
+            "    kind: skill\n    description: Email.\n    when_to_use: Always.\n    path: SKILL.md\n")
+        (folder / "SKILL.md").write_text("---\nname: email\ndescription: Email.\n---\nEmail.\n")
+    for args in (["add", "-A"], ["commit", "-qm", "Seed the packages"]):  # an installer's commit
+        subprocess.run(["git", "-C", str(layer.root), *args], check=True, capture_output=True)
+    layer.overseer.applications.configure_runtime(worktrees_root=root / "worktrees", states_root=root / "states",
+                                                  external_task_gateway=object())
+    return layer
 
 
 def prepare_publication(runtime, actor):
@@ -131,30 +155,44 @@ def prepare_publication(runtime, actor):
         "uncertainties": [], "ranking_reason": "Synthetic", "created_at": NOW, "created_by": "test"}, "test-delta")
     answer = respond(overseer, gateway, "review", "synthetic-review",
                      {"delta_id": delta, "delta_revision": 1, "application_id": None, "plan_revision": None})
-    app = answer["application_id"]
+    return prepare_application(layer, actor, answer["application_id"], {NOTE: TEXT})
+
+
+def prepare_application(layer, actor, app, files):
+    """One queued application brought to ``prepared`` with a draft that writes ``files`` (path to text, or None
+    to delete the file)."""
+    overseer, apps = layer.overseer, layer.overseer.applications
+    gateway = Gateway(actor)
     gateway.arguments = {"application_id": app}
+    delta = apps.get(app)["delta_id"]
     run = overseer.start_run("application", {"reference": {
-        "provider": "synthetic", "kind": "owner_message", "id": "m2", "revision": "1"}},
-        operation_id="test-run", gateway=gateway)["run_id"]
+        "provider": "synthetic", "kind": "owner_message", "id": app, "revision": "1"}},
+        operation_id="test-run-" + app, gateway=gateway)["run_id"]
     base = layer.history.status()["head"]
+    current = {path: layer._ctx.tree.digest(path).sha256 if layer._ctx.tree.kind(path) == "file" else None
+               for path in files}
+    changes = [{"kind": "file", "description": "Write the note", "path": path, "expected_sha256": current[path],
+                "action": "delete" if files[path] is None else "edit" if current[path] else "create"} for path in files]
     plan = {"schema_version": 1, "delta_id": delta, "delta_revision": 1, "replaces_accepted_revision": None,
-            "intended_outcome": "The note exists", "external_requirements": [],
-            "changes": [{"kind": "file", "action": "create", "description": "Add the note", "path": NOTE,
-                         "expected_sha256": None}],
-            "base": {"commit": base, "resource_hashes": {}},
+            "intended_outcome": "The note exists", "external_requirements": [], "changes": changes,
+            "base": {"commit": base, "resource_hashes": {path: value for path, value in current.items() if value}},
             "checks": [{"id": "catalog", "phase": "post_merge", "kind": "catalog", "arguments": {}}]}
     revision = apps.get(app)["revision"]
     revision = apps.save_plan(app, plan, expected_revision=revision,
-                              operation_id="test-plan")["application"]["revision"]
+                              operation_id="test-plan-" + app)["application"]["revision"]
     respond(overseer, gateway, "plan", run, {"delta_id": delta, "delta_revision": 1, "application_id": app,
                                              "application_revision": revision, "plan_revision": 1})
-    result = apps.prepare(app, expected_revision=apps.get(app)["revision"], operation_id="test-prepare")
+    result = apps.prepare(app, expected_revision=apps.get(app)["revision"], operation_id="test-prepare-" + app)
     execution = result["execution"]
     draft = AgenticLayer.open(execution["worktree_path"], execution["state_path"])
     who = {"actor_id": actor, "actor_kind": "agent", "reason": "Synthetic change", "source_refs": ["delta:" + delta]}
-    draft.authoring.apply(who, [{"op": "create", "path": NOTE, "content": TEXT}])
+    draft.authoring.apply(who, [{"op": change["action"], "path": change["path"],
+                                 **({} if files[change["path"]] is None else {"content": files[change["path"]]}),
+                                 **({"expected_sha256": change["expected_sha256"]} if change["expected_sha256"] else {})}
+                                for change in changes])
     draft.history.commit("Synthetic draft", author={"name": "Test", "email": "test@example.invalid"})
-    result = apps.prepare_merge(app, expected_revision=result["application"]["revision"], operation_id="test-merge")
+    result = apps.prepare_merge(app, expected_revision=result["application"]["revision"],
+                                operation_id="test-merge-" + app)
     return {"app": app, "revision": result["application"]["revision"], "base": base, "actor": actor,
             "candidate": result["execution"]["candidate_commit"], "who": who}
 
@@ -351,6 +389,27 @@ class StoppedPublicationRecoveryTest(unittest.TestCase):
             "--overseer-states": str(self.paths.runtime / "agentic-worktrees")})
 
     # ------------------------------------------------------------------ the tests
+    def test_direct_instruction_publishes_a_scoped_rule_and_records_its_commit(self):
+        from qorqut.experience.instructions import Instructions
+
+        runtime = build(self.export, self.paths)
+        try:
+            with runtime.owned_preparation():
+                apps = runtime.agentic_layer.overseer.applications
+                apps.publish(self.prepared["app"], expected_revision=self.prepared["revision"],
+                             operation_id="test-publish-scoped-rule")
+                app = apps.get(self.prepared["app"])
+                evidence = Instructions(runtime.experience).publication(
+                    {"subject_kind": "directive", "application_id": self.prepared["app"],
+                     "revision": self.prepared["candidate"]}, {})
+                self.assertEqual(evidence["change_id"], app["merge"]["change_id"])
+                self.assertEqual(evidence["revision"], self.prepared["candidate"])
+        finally:
+            close(runtime)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.prepared["candidate"])
+        self.assertEqual(self.git("show", "HEAD:" + NOTE), TEXT.strip())
+        self.assertEqual((self.paths.agentic_root / NOTE).read_text(), TEXT)
+
     def check_point(self, point, how):
         self.cut(point, how)
         line = self.refused()
@@ -400,6 +459,7 @@ class StoppedPublicationRecoveryTest(unittest.TestCase):
         """The state a kill inside ``git merge`` leaves, prepared by hand: the file written, perhaps staged, and Git's locks."""
         self.cut(INTENT)
         if staged is not None:
+            (self.paths.agentic_root / NOTE).parent.mkdir(parents=True, exist_ok=True)
             (self.paths.agentic_root / NOTE).write_text(TEXT)
             if staged:
                 self.git("add", NOTE)
@@ -501,7 +561,7 @@ class StoppedPublicationRecoveryTest(unittest.TestCase):
                     self.setUp()
                     self.cut(point)
                     if what == "file":
-                        (self.paths.agentic_root / NOTE).parent.mkdir(exist_ok=True)
+                        (self.paths.agentic_root / NOTE).parent.mkdir(parents=True, exist_ok=True)
                         (self.paths.agentic_root / NOTE).write_text("Someone else's text.\n")
                     elif what == "candidate_commit":
                         self.sql("UPDATE overseer_publications SET candidate_commit=?", (self.prepared["base"],))

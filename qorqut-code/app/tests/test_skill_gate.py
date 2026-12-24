@@ -482,6 +482,10 @@ class ManagedSkillMetadataTests(unittest.TestCase):
         role = SimpleNamespace(kind="role", id="worker", version="1.0.0", digest="role",
                                skills=[{"id": "personal-record", "name": name}])
         view = SimpleNamespace(consistent=lambda read: read(),
+                               _bindings={("role", "worker"): {"enabled": True, "template": False, "skills":
+                                   [{"native_skill_id": "personal-record", "canonical_entry": "test/personal"}]}},
+                               layer=SimpleNamespace(catalog=SimpleNamespace(
+                                   read_entry=lambda ref: {"resources": [], "frontmatter": {"name": name}})),
                                skill_files=lambda *args, **kwargs: {"SKILL.md": PERSONAL.read_bytes()})
         resolver = SimpleNamespace(require_agentic_view=lambda: view, packages_for_profile=lambda profile: [role],
                                    _extension_skills=lambda *args, **kwargs: ())

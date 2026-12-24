@@ -15,9 +15,12 @@ boundary is not an OS sandbox.
 
 ## Raise a flare for review
 
-Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and proposed_rule.
-Keep personal values in Context. The owner decides on the wording. Only the Learning Applier publishes
-standing instructions through the owner-invoked application with an agreed plan.
+For a lasting preference about one skill, Ordubashy takes the key from skill_rules_list and proposes the
+rule file's full new text with skill_rule_set, keeping the rules already in it (skill_rules_list with the
+key shows them); the owner approves the diff on a Signoff. No directive is captured for it.
+For any other, Ordubashy uses owner_directive_capture with the original owner reference, scope_hint and
+proposed_rule. The owner decides on the wording. Only the Learning Applier publishes it, through the
+owner-invoked application with an agreed plan. Keep personal values in Context.
 Other agents relay the original reference to Ordubashy. Apply current directions to the work they address.
 Use flare_raise for a failure, correction of a mistake or tool problem. Evidence and review never grant authority.
 
@@ -36,8 +39,8 @@ universal preference. If the request contradicts another rule or its intended
 scope is genuinely unclear, resolve that conflict with the owner.
 
 Never fabricate a Chat input. Do not edit active files through shell, generated
-instructions or a raw authoring call as a workaround. Application is the
-separately owner-invoked Overseer workflow with its approved plan Signoff.
+instructions or a raw authoring call as a workaround. Apart from skill_rule_set, application
+is the separately owner-invoked Overseer workflow with its approved plan Signoff.
 
 ## Find and update the canonical asset during approved application
 
@@ -45,8 +48,13 @@ separately owner-invoked Overseer workflow with its approved plan Signoff.
    Search is simple text matching; always list when a search misses. Expose
    overlapping instructions rather than inventing a priority rule.
 2. Identify the canonical file already used by the relevant skill. Put universal
-   preferences in `user-preferences/SKILL.md`; use a scoped plugin or skill for
-   narrower guidance. Do not duplicate universal preferences.
+   preferences in `user-preferences/SKILL.md`. For a rule for one skill, use one
+   plain UTF-8 file at `user-preferences/scoped/skills/<key>.md`. Keys are
+   `role/<canonical-package-id>/<native-skill-id>`,
+   `plugin/<canonical-package-id>/<native-skill-id>`,
+   `extension/<extension-id>/<entry-id>`, or `core/cleanup-workflow/qorqut-cleanup`.
+   Each file is at most 2048 bytes; valid rule files total at most 320 KB globally,
+   in sorted key order. Do not duplicate universal preferences.
    If no suitable entry exists, create an entry with an explicit description,
    trigger and applicability. Preserve supporting files and existing frontmatter.
 3. Inspect current hashes and history. Prepare creates expecting absence and

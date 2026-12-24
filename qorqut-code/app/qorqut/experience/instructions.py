@@ -1,13 +1,17 @@
 """Private instruction intake and status derived from owner Signoffs and Overseer publications."""
+import copy
 import json
 import logging
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 from qorqut_operations.application import OperationDescriptor
 from qorqut_operations.application.plans import UUID, apply_records, ref, schema
 from qorqut_operations.contracts import DomainError, canonical_hash, plain, utc_now
 from qorqut_agentic.errors import AgenticError
+from qorqut.catalog.packages import native_skill_frontmatter
+from qorqut.extension_package import package_id as extension_package_id
 from qorqut.inbox.private_conversations import UNAVAILABLE
 from qorqut.management.identity import installation_owner
 from .access import at_global
@@ -41,6 +45,43 @@ def progress(uow, proposal):
         return state
     receipt = latest(uow, 'proposal', proposal['id'])
     return receipt['state'] if receipt else 'awaiting_application'
+
+
+def _delivered_skill(runtime, view, key):
+    """The files of the skill a known skill key names in ``view``, as agents receive them. Raises when no agent would
+    be handed that skill, judged by the checks of whoever hands it out."""
+    from qorqut.agentic import skill_rules
+    from qorqut.agents import cleanup_workflow
+    from qorqut.agents.resolver import retired_skill
+    from qorqut.bootstrap import email_guidance
+    if key == skill_rules.CLEANUP_KEY:
+        files = cleanup_workflow.skill_files(agentic_view=view)
+        native_skill_frontmatter('core', cleanup_workflow.SKILL_NAME, files)
+        return files
+    kind, package, skill_id = key.split('/', 2)
+    if kind == 'extension':
+        # The extension's reader: one refused skill takes every skill of the extension away.
+        identity = extension_package_id(package)
+        skills, problem = view.extension_skills(identity, selection={'package_ids': [identity]})
+        files = next((files for _, _, entry, files in skills if entry['entry_id'] == skill_id), None)
+        if files is None:
+            raise DomainError('invalid_agentic_skill', problem or 'The extension does not offer this skill')
+        return files
+    name = f'qorqut-{kind}-{skill_id}'
+    if retired_skill(kind, {'id': skill_id, 'name': name}):
+        raise DomainError('invalid_agentic_skill', 'This skill is retired and is given to no agent')
+    native_id = next(native_id for (bound, native_id), binding in view._bindings.items()
+                     if bound == kind and binding['enabled'] and not binding['template']
+                     for item in binding.get('skills', ())
+                     if skill_rules.native_key(view, kind, native_id, item['native_skill_id']) == key)
+    native = SimpleNamespace(kind=kind, id=native_id, skills=({'id': skill_id},))
+    files = view.skill_files(kind, native, skill_id, selection={'package_ids': [package]})
+    if kind == 'plugin' and native_id == email_guidance.PLUGIN_ID:
+        # As the resolver gives it out, with the guide's folder in the active layer filled in.
+        files = {path: email_guidance.render(data, runtime.paths, agentic_view=runtime.agentic_view)
+                 for path, data in files.items()}
+    native_skill_frontmatter(kind, name, files)
+    return files
 
 
 class Instructions:
@@ -336,18 +377,91 @@ class Instructions:
             state = 'rejected'
         self._append(uow, link, state, decision['by'], decision['at'], evidence)
 
+    @staticmethod
+    def _approval(uow, application_id):
+        found = uow.connection.execute(
+            """SELECT id FROM instruction_receipts WHERE state='approved'
+               AND json_extract(evidence_json, '$.application_id')=?""", (application_id,)).fetchone()
+        return found and uow.repository(RECEIPTS).get(found['id'])
+
+    def require_publishable(self, application):
+        """Refuse before anything is recorded or merged a publication that could not take effect as approved."""
+        if application['phase'] != 'prepared' or application['merge']:
+            return  # publish itself refuses another phase, and a finished publication is only replayed
+        with self.runtime.database.read() as uow:
+            approval = self._approval(uow, application['id'])
+            if not approval:
+                return
+            subject = self._subject(uow, approval['subject_kind'], approval['subject_id'])
+        changes = application['plan']['changes']
+        if approval['subject_kind'] == 'proposal':
+            self._require_plugin_change(subject, [change['path'] for change in changes])
+        written = [change['path'] for change in changes
+                   if change['action'] != 'delete' and change['path'].startswith('user-preferences/scoped/skills/')]
+        if written:
+            self._require_applied_rules(application, written)
+
+    def _require_applied_rules(self, application, written):
+        """Each skill rule written must reach its skill, and no rule that does now may stop fitting."""
+        from qorqut.agentic import skill_rules
+        view = self.runtime.agentic_view
+        applications = self.runtime.agentic_layer.overseer.applications
+        with applications.ctx.store.lock(exclusive=True):
+            with applications.ctx.store.reader() as conn:
+                execution = applications._last_execution(conn, application['id'], application['plan_revision'])
+            candidate = copy.copy(view)  # the same installation, reading the integrated candidate
+            layer = candidate._layer = applications._check_layer(execution, 'pre_merge')
+
+        def judged_is_published():
+            # A check checkout is reused: it must hold exactly the commit that publication merges.
+            applications._check_clean(layer, execution['candidate_commit'], execution['candidate_tree'])
+
+        judged_is_published()
+        held = {row['path'] for row in skill_rules.rules_status(view)['rules'] if row['status'] == 'applied'}
+
+        def skipped(path, problem):
+            raise DomainError('validation_error', f'Nothing was published: {path} would be skipped. {problem}')
+
+        def check():
+            rows = {row['path']: row for row in skill_rules.rules_status(candidate)['rules']}
+            skills = {}
+            for path in [*written, *sorted(path for path in held if rows.get(path, {}).get('status') == 'over_limit')]:
+                row = rows.get(path)
+                if not row or row['status'] != 'applied':
+                    skipped(path, row['reason'] if row else 'It is not read as a rule')
+                try:
+                    skills[row['key']] = _delivered_skill(self.runtime, candidate, row['key'])
+                except (DomainError, UnicodeDecodeError) as error:
+                    if getattr(error, 'code', None) == 'agentic_revision_conflict':
+                        raise
+                    skipped(path, getattr(error, 'message', str(error)))
+            output, statuses = skill_rules.apply_rules(candidate, skills)
+            for key, (_, applied) in output.items():
+                if not applied:
+                    skipped(statuses[key]['path'], statuses[key]['reason'])
+
+        candidate.consistent(check)
+        judged_is_published()
+
+    def _require_plugin_change(self, subject, paths):
+        view = getattr(self.runtime, 'agentic_view', None)
+        layer = self.runtime.agentic_layer
+        if subject['target_kind'] != 'plugin' or not view or view.layer is not layer:
+            raise DomainError('operation_unavailable', 'Cannot resolve this proposal against the active installation')
+        folder = f"plugins/{view.plugin_package_id(subject['target_name'])}/"
+        if not any(path.startswith(folder) for path in paths):
+            raise DomainError('validation_error',
+                              f'The approved plan must identify the proposed plugin: change a file under {folder}')
+
     def published(self, actor, application):
         """Replay-safe after publish, publication recovery, and post-merge checks."""
         merge = application.get('merge')
         if not merge:
             return
         with self.runtime.database.read() as uow:
-            found = uow.connection.execute(
-                """SELECT id FROM instruction_receipts WHERE state='approved'
-                   AND json_extract(evidence_json, '$.application_id')=?""", (application['id'],)).fetchone()
-            if not found:
+            approval = self._approval(uow, application['id'])
+            if not approval:
                 return
-            approval = uow.repository(RECEIPTS).get(found['id'])
             kind, identity = approval['subject_kind'], approval['subject_id']
             subject = self._subject(uow, kind, identity)
         approved = approval['evidence_json']
@@ -410,12 +524,7 @@ class Instructions:
                 or {f['path'] for f in change['files']} != {c.get('path') for c in plan['changes']}):
             raise DomainError('stale_revision', 'Expected a merged, approved application at the stated revision')
         if args['subject_kind'] == 'proposal':
-            view = getattr(self.runtime, 'agentic_view', None)
-            if subject['target_kind'] != 'plugin' or not view or view.layer is not layer:
-                raise DomainError('operation_unavailable', 'Cannot resolve this proposal against the active installation')
-            package = view.plugin_package_id(subject['target_name'])
-            if not any(f['path'].startswith(f'plugins/{package}/') for f in change['files']):
-                raise DomainError('validation_error', 'The approved plan must identify the proposed plugin')
+            self._require_plugin_change(subject, [f['path'] for f in change['files']])
         # Both checks must be distinct executable cases in the owner-approved plan.
         # publication_checks_passed already verifies all receipts for this commit and tree.
         cases = {check['id']: (check['kind'], check.get('argv'), check.get('tool_ref'),

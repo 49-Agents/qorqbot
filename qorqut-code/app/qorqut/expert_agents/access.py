@@ -32,6 +32,9 @@ GROUP_MODES = ("allow", "signoff")
 # The reads whose handlers answer only the configured Ordubashy in person: a session calls as the owner's principal, so these
 # would refuse on every call. They are left out of every catalog, and a class that adds one is told it does not have it.
 COORDINATOR_ONLY = frozenset({"journal_entries_list", "journal_entry_get", "request_user_input"})
+# Kept out of every expert session catalog because an expert calls as the owner: the rule inventory is reserved for the
+# owner, the coordinator and the Learning Applier, and a rule change for Ordubashy; never an expert session.
+SESSION_EXCLUDED = COORDINATOR_ONLY | frozenset({"skill_rules_list", "skill_rule_set"})
 # The published Context graph reads; everything else that is a read is operational.
 CONTEXT_OPERATIONS = frozenset({"personal_get", "relationships_list", "relationships_get", "relationship_roles_list"})
 CONTEXT_PREFIX = "context_"
@@ -68,7 +71,7 @@ def catalog_for(class_def, application, resolver, *, grant=None) -> Catalog:
         modes = _coordinator_modes(application.database, registry, resolver)
         readable = frozenset(name for name, mode in modes.items() if mode == "allow")
         eligible = frozenset(descriptor.name for descriptor in registry.installed()
-                             if _agent_read(descriptor) and descriptor.name in readable) - COORDINATOR_ONLY
+                             if _agent_read(descriptor) and descriptor.name in readable) - SESSION_EXCLUDED
         context_names = frozenset(name for name in eligible if _is_context(name))
         operational_names = eligible - context_names
         if operational:
@@ -78,7 +81,7 @@ def catalog_for(class_def, application, resolver, *, grant=None) -> Catalog:
     missing = []
     for name in getattr(tools, "add", ()) or ():
         descriptor = _installed(registry, name)
-        if descriptor is None or descriptor.name in COORDINATOR_ONLY or descriptor.effect_kind != "read":
+        if descriptor is None or descriptor.name in SESSION_EXCLUDED or descriptor.effect_kind != "read":
             missing.append(name)
         else:
             granted.add(descriptor.name)
@@ -121,35 +124,82 @@ def is_extension_tool(registry, extensions, name) -> bool:
     return _group_of(registry, extensions, name) is not None
 
 
+class GroupSkills(dict):
+    """The groups' skills by skill name, in ``rules`` the hash of the owner rule inserted into each that has one, and in
+    ``signal`` what this answer was read from, shaped as ``group_signal`` answers it."""
+
+    def __init__(self, skills=(), rules=(), signal=None):
+        super().__init__(skills)
+        self.rules = dict(rules)
+        self.signal = signal
+
+
+def group_signal(class_def, application, resolver):
+    """What moves when the skills written for a class may differ: the layer's marker of authored change, the ids of the
+    ready groups and the class's own revision. None when the marker cannot be read."""
+    marker = _marker(class_def, resolver)
+    ready = group_grant(class_def, application.database, application.registry, resolver).extensions if marker else ()
+    return _signal(class_def, marker, ready)
+
+
+def _marker(class_def, resolver):
+    """The layer's marker of authored change, or None when it cannot be read; () for a class that takes nothing from the
+    layer."""
+    if getattr(resolver, "extensions", None) is None or not _groups_of(class_def):
+        return ()
+    return resolver.require_agentic_view().change_marker()
+
+
+def _signal(class_def, marker, ready):
+    return None if marker is None else (marker, ready, getattr(class_def, "revision", None))
+
+
 def group_skills(class_def, application, resolver) -> dict[str, dict[str, bytes]]:
     """The skills of the extensions the class holds through its groups, by skill name: each one's files.
 
     The text is the installed package's own in the agentic layer, which is what the coordinator's agents are given, so a
     session reads the same instructions they do. A group the catalog reports missing gives no skill, and neither does a
-    package this installation cannot read or one whose skills the layer refuses."""
+    package whose skills the layer refuses or that is disabled or absent in it. A read that may succeed later raises: an
+    answer that lacks a name means the class no longer holds that skill, so a caller keeps what it wrote earlier when
+    there is no answer."""
     extensions = getattr(resolver, "extensions", None)
     if extensions is None:
-        return {}
+        return GroupSkills(signal=_signal(class_def, (), ()))
     from qorqut.extension_package import package_id
-    try:
-        view = resolver.require_agentic_view()
-    except DomainError:
-        return {}
-    skills = {}
-    for ext_id in group_grant(class_def, application.database, application.registry, resolver).extensions:
-        package = package_id(ext_id)
-        try:
-            found, problem = view.extension_skills(package, selection={"package_ids": [package], "project_id": None,
-                                                                       "work_type": None})
-        except DomainError as exc:
-            if exc.code == "agentic_revision_conflict":
-                raise
-            continue
-        if problem:
-            continue
-        for _, _, entry, files in found:
-            skills[entry["entry_id"]] = dict(files)
-    return skills
+    view = resolver.require_agentic_view()
+    from qorqut.agentic import skill_rules
+    marker = _marker(class_def, resolver)    # before the read: a change made while it runs moves the next signal
+
+    def read():
+        skills, keys = {}, {}
+        ready = group_grant(class_def, application.database, application.registry, resolver).extensions
+        for ext_id in ready:
+            package = package_id(ext_id)
+            try:
+                found, problem = view.extension_skills(package, selection={"package_ids": [package], "project_id": None,
+                                                                           "work_type": None})
+            except DomainError as exc:
+                if not _package_gone(exc):
+                    raise
+                continue
+            if problem:
+                continue
+            for _, _, entry, files in found:
+                name = entry["entry_id"]
+                skills[name] = dict(files)
+                keys[name] = skill_rules.extension_key(ext_id, name)
+        applied, _ = skill_rules.apply_rules(view, {keys[name]: files for name, files in skills.items()})
+        return GroupSkills({name: applied[keys[name]][0] for name in skills},
+                           {name: applied[keys[name]][1]["hash"] for name in skills if applied[keys[name]][1]},
+                           _signal(class_def, marker, ready))
+
+    return view.consistent(read)
+
+
+def _package_gone(error) -> bool:
+    """Whether the layer's error means that this one package is disabled or absent, which no retry changes."""
+    return error.code == "agentic_skill_unavailable" or (
+        error.code == "agentic_unavailable" and (error.details or {}).get("agentic_code") in ("not_found", "unavailable"))
 
 
 def _groups_of(class_def) -> tuple:

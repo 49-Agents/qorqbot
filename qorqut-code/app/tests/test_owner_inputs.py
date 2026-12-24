@@ -321,7 +321,7 @@ class OwnerInputsTests(unittest.TestCase):
                 return
             self.assertEqual(evidence["application_id"], queued)
             return {"id": evidence["application_id"], "run_id": new_id(), "delta_id": evidence["delta_id"],
-                    "accepted_revision": 1, "plan_revision": 1}
+                    "accepted_revision": 1, "plan_revision": 1, "phase": "prepared"}
 
         def publish(app, checks):
             path, change_id, revision = "user-preferences/SKILL.md", new_id(), "b"*40
@@ -361,6 +361,193 @@ class OwnerInputsTests(unittest.TestCase):
         self.assertEqual(self.read({"pending_only": True}, operation="owner_directives_list")["directives"], [])
         with rt.database.read() as uow:
             self.assertEqual(uow.connection.execute("SELECT count(*) FROM instruction_receipts").fetchone()[0], 10)
+
+    def test_publication_refuses_a_skill_rule_that_would_be_skipped(self):
+        from qorqut_agentic.errors import AgenticError
+        from qorqut.agentic import skill_rules
+        from qorqut.agentic.view import HostAgenticView
+        from qorqut.experience.instructions import Instructions, latest
+        from qorqut.experience.operations import Experience
+        from qorqut.overseer.operations import OverseerOperations
+        from test_stopped_publication_recovery import prepare_application, publishing_layer
+
+        rt = self.runtime
+        rt.experience = Experience(rt)
+        rt.experience.instructions = Instructions(rt.experience)
+        rt.experience.instructions.register()
+        rt.overseer = OverseerOperations(rt)
+        rt.overseer.executor_ready = True
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        layer = rt.agentic_layer = publishing_layer(Path(directory.name).resolve())
+        view = rt.agentic_view = object.__new__(HostAgenticView)
+        view._layer = layer
+
+        def binding(*skills):
+            return {'enabled': True, 'template': False,
+                    'skills': [{'native_skill_id': skill, 'canonical_entry': ref} for skill, ref in skills]}
+
+        recording = 'imported-role-skills/asset-b6a7a666d69edf128ff0'
+        view._bindings = {
+            ('role', 'ordubashy'): binding(('action-recording', recording),
+                                           ('owner-input', 'imported-role-skills/asset-e7fd82311103ade31a44'),
+                                           ('operations-delegation', recording)),
+            ('plugin', 'notes'): binding(('greet', 'notes/greet')),
+            ('plugin', 'email-management'): binding(('email-management', 'imported-email-management/email-management'))}
+        self.enterContext(patch("qorqut.overseer.operations.current_overseer", return_value=(rt.worker, None)))
+        self.enterContext(patch("qorqut.overseer.continuation.require_run"))
+        folder = "user-preferences/scoped/skills/"
+        rule, earlier = (folder + "role/imported-role-skills/" + name + ".md"
+                         for name in ("owner-input", "action-recording"))
+        unknown = folder + "role/imported-role-skills/missing.md"
+        # A rule that is already skipped and is not touched blocks nothing.
+        old = layer.root / (folder + "extension/gone/send.md")
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"x" * 3000)
+
+        def skill_text(name, description="Text.", extra=""):
+            return f"---\nname: {name}\ndescription: {description}\n{extra}---\nText.\n"
+
+        def package(name, entry, *, source=""):
+            path = layer.root / "plugins" / name / "agentic.yaml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            head = f"schema_version: 1\nid: {name}\nname: {name}\ndescription: Demo.\n{source}entries:\n"
+            text = path.read_text() if path.exists() else head
+            path.write_text(text + f"  - id: {entry}\n    kind: skill\n    description: Text.\n"
+                                   f"    when_to_use: Always.\n    path: skills/{entry}/SKILL.md\n")
+            skill = path.parent / "skills" / entry / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(skill_text("qorqut-plugin-" + entry))
+
+        package("demo", "send", source="source: {kind: extension, extension: demo}\n")
+        package("notes", "greet")
+        package("imported-email-management", "email-management")
+        guide = layer.root / "plugins/imported-email-management/guidance/email/SKILL.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text(skill_text("email-guide"))
+        view.extensions = SimpleNamespace(found=[SimpleNamespace(id="demo")])
+        view._entries = {item['canonical_entry']: {
+                             'kind': 'skill', 'path': layer.catalog.read_entry(item['canonical_entry'])['entry']['path']}
+                         for bound in view._bindings.values() for item in bound['skills']}
+        layer.history.commit("Skills of each kind and an old skipped rule")
+
+        def approve(text, replaces=None):
+            src, _ = self.turn(self.lead, text + " Private detail.", at(9), via="chat")
+            args = {"source_id": src, "scope_hint": "replies", "clause_start": 0, "clause_end": len(text),
+                    "proposed_rule": text, **({"replaces_id": replaces} if replaces else {})}
+            data = self.read(args, operation="owner_directive_capture")
+            signoff = invoke(rt, "signoffs_get", {"signoff_id": data["signoff_id"]})["signoff"]
+            answer = rt.signoffs.respond(rt.owner, signoff["id"], proposal_revision=signoff["proposal_revision"],
+                expected_status_revision=signoff["status_revision"], payload_hash=signoff["payload_hash"],
+                idempotency_key=new_id(), selected_choices=["approve"])
+            self.assertEqual(answer.status, "ok", answer.error)
+            with rt.database.transaction() as uow:
+                rt.experience.settle(uow)
+            with rt.database.read() as uow:
+                return data["directive_id"], latest(uow, "directive",
+                                                    data["directive_id"])["evidence_json"]["application_id"]
+
+        def publisher(application, files):
+            prepared = prepare_application(layer, rt.worker.principal_id, application, files)
+            args = {"application_id": application, "expected_revision": prepared["revision"],
+                    "operation_id": new_id()}
+            return lambda: rt.overseer.mutate("overseer_application_publish", rt.worker, args)
+
+        def receipts(identity):
+            with rt.database.read() as uow:
+                return [row["state"] for row in uow.connection.execute(
+                    "SELECT state FROM instruction_receipts WHERE subject_id=? ORDER BY sequence", (identity,))]
+
+        def refused(files, why, *, replaces=None):
+            identity, application = approve("Change " + new_id(), replaces)
+            publish = publisher(application, files)
+            head, kept = layer.history.status()["head"], (layer.root / rule).read_bytes()
+            history = receipts(replaces) if replaces else None
+            with self.assertRaises(DomainError) as error:
+                publish()
+            self.assertEqual(error.exception.code, "validation_error")
+            self.assertIn(why, error.exception.message)
+            self.assertEqual((layer.history.status()["head"], (layer.root / rule).read_bytes()), (head, kept))
+            self.assertEqual(receipts(identity), ["pending", "approved"])
+            if replaces:
+                self.assertEqual(receipts(replaces), history)
+            self.assertIsNone(layer.overseer.applications.get(application)["merge"])
+
+        first, application = approve("Sign with B.")
+        publisher(application, {rule: "é" * 1024})()  # exactly 2,048 bytes
+        self.assertEqual(receipts(first), ["pending", "approved", "published"])
+
+        refused({rule: "é" * 1024 + "a"}, "exceeds 2048 bytes", replaces=first)
+        refused({rule: "é" * 1500}, "exceeds 2048 bytes", replaces=first)
+        refused({unknown: "Short."}, "No installed skill has this key")
+        with patch.object(skill_rules, "MAX_TOTAL_BYTES", 2048):
+            # The new rule fits by itself and sorts first: the rule that applies now would fall off.
+            refused({earlier: "Short."}, f"{rule} would be skipped")
+        with patch.object(skill_rules, "MAX_TOTAL_BYTES", 100):
+            refused({rule: "b" * 101}, "Global rule text exceeds", replaces=first)
+
+        # A rule counts only when agents would be handed the skill it lands in, with every file of that skill.
+        send, greet, mail = (f"plugins/{name}/skills/{entry}/" for name, entry in (
+            ("demo", "send"), ("notes", "greet"), ("imported-email-management", "email-management")))
+        sent, greeted, mailed = (folder + name + ".md" for name in (
+            "extension/demo/send", "plugin/notes/greet", "plugin/imported-email-management/email-management"))
+        for key, skill, name in ((sent, send, "qorqut-plugin-send"), (greeted, greet, "qorqut-plugin-greet")):
+            refused({key: "Short.", skill + "SKILL.md": skill_text(name, extra="extra: 1\n")},
+                    "unsupported frontmatter")
+            refused({key: "Short.", skill + "notes.md": "!`date`"}, "substitutions are not supported")
+        # The email skill is judged as agents receive it: the placeholder filled in.
+        long = "{{EMAIL_MANAGEMENT_HOME}}".ljust(590, "x")
+        refused({mailed: "Short.", mail + "SKILL.md": skill_text("qorqut-plugin-email-management", f'"{long}"')},
+                "bounded description")
+        refused({folder + "role/imported-role-skills/operations-delegation.md": "Short."}, "retired")
+
+        # The commit that is published is the one judged: a check checkout that holds anything else, from the
+        # start or once the check has begun, refuses before there is a publication intent.
+        consistent = HostAgenticView.consistent
+        for during in (False, True):
+            identity, application = approve("Change " + new_id(), first)
+            publish = publisher(application, {rule: "é" * 1500})
+            apps = layer.overseer.applications
+            with apps.ctx.store.reader() as conn:
+                execution = apps._last_execution(conn, application, 1)
+            copied = apps._check_layer(execution, "pre_merge").root / rule
+            head, history = layer.history.status()["head"], receipts(first)
+
+            def shorten(view, reader, **kwargs):
+                if view is not rt.agentic_view and copied.read_text() != "Short.":
+                    copied.write_text("Short.")
+                return consistent(view, reader, **kwargs)
+
+            if not during:
+                copied.write_text("Short.")
+            with patch.object(HostAgenticView, "consistent", shorten), self.assertRaises(AgenticError) as error:
+                publish()
+            self.assertEqual(error.exception.code, "active_tree_changed")
+            self.assertEqual((layer.history.status()["head"], receipts(identity), receipts(first)),
+                             (head, ["pending", "approved"], history))
+            self.assertIsNone(apps.get(application)["merge"])
+
+        second, application = approve("Sign with C.", first)
+        publish = publisher(application, {rule: "Sign with C."})
+        publish()
+        publish()
+        self.assertEqual((layer.root / rule).read_text(), "Sign with C.")
+        self.assertEqual(receipts(second), ["pending", "approved", "published"])
+        self.assertEqual(receipts(first), ["pending", "approved", "published", "withdrawn"])
+
+        third, application = approve("No signature rule.", second)
+        publisher(application, {rule: None})()
+        self.assertFalse((layer.root / rule).exists())
+        self.assertEqual(receipts(third), ["pending", "approved", "published"])
+
+        fourth, application = approve("Send nothing twice.")
+        publish = publisher(application, {sent: "Send nothing twice.", greeted: "Greet once.", mailed: "Sign mail."})
+        with patch.object(skill_rules, "rules_status", wraps=skill_rules.rules_status) as inventory, \
+                patch.object(skill_rules, "apply_rules", wraps=skill_rules.apply_rules) as applied:
+            publish()
+        # What applies now and what would: one inventory each, and one application of all the written rules.
+        self.assertEqual((inventory.call_count, applied.call_count), (2, 1))
+        self.assertEqual(receipts(fourth), ["pending", "approved", "published"])
 
     def task(self):
         identity = new_id()

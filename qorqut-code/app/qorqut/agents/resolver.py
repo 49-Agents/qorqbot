@@ -18,8 +18,8 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-from qorqut.catalog.packages import (Catalog, content_hash, declared_plugin_tools, files_digest, relative_path,
-                                     visible_plugin_tools)
+from qorqut.catalog.packages import (Catalog, content_hash, declared_plugin_tools, files_digest,
+                                     native_skill_frontmatter, relative_path, visible_plugin_tools)
 from qorqut_operations.contracts import ArtifactRef, DomainError, InvocationContext, Principal, canonical_hash, new_id, plain, utc_now
 from qorqut_system import platform
 from qorqut_operations.project_lifecycle import active_project_ids
@@ -49,6 +49,12 @@ _SNAPSHOT_PROJECTS = local()
 BOOTSTRAP_KEYS = frozenset({"foundation", "ecosystem-agent", "ecosystem"})
 # Private account capabilities: an operation declaring one is available only to a profile holding it.
 EXPLICIT_CAPABILITY_OPERATIONS = frozenset({"manage_calendar"})
+
+
+def retired_skill(kind, skill) -> bool:
+    """A published role version may still list a superseded skill (durable delegation, the old inbox); no agent is
+    given its text."""
+    return legacy_inbox_skill(kind, skill) or (kind == "role" and skill["id"] == "operations-delegation")
 
 
 def contract_tools_in_effect(extensions, profile: AgentProfile, *, connection=None, in_effect=None):
@@ -790,7 +796,7 @@ class AgentConfigResolver:
 
         return view.consistent(read)
 
-    def managed_skills(self, profile, *, selection, in_effect=(), available_operations=()):
+    def managed_skills(self, profile, *, selection, in_effect=(), available_operations=(), originals=None):
         """Current instruction bodies with the immutable native names and grants. ``in_effect`` is what
         ``ExtensionRegistry.in_effect`` gave for the agent in the read that composed its configuration."""
         view = self.require_agentic_view()
@@ -798,38 +804,46 @@ class AgentConfigResolver:
             profile = AgentProfile(profile)
 
         def read():
-            metadata, bodies = [], {}
+            from qorqut.agentic import skill_rules
+            metadata, bodies, keys = [], {}, {}
             item = cleanup_workflow.skill_metadata(agentic_view=view)
             content = cleanup_workflow.skill_files(agentic_view=view)
-            metadata.append({**item, "materialization_hash": files_digest(content)})
+            metadata.append(item)
             bodies[item["name"]] = content
+            keys[item["name"]] = skill_rules.CLEANUP_KEY
             from qorqut.bootstrap import email_guidance
             for package in self.packages_for_profile(profile):
                 for skill in package.skills:
-                    if legacy_inbox_skill(package.kind, skill):
+                    if retired_skill(package.kind, skill):
                         continue
-                    if package.kind == "role" and skill["id"] == "operations-delegation":
-                        continue  # durable delegation is retired; a role version that still lists its skill gets no text for it
                     if email_guidance.is_package(package):
                         content = email_guidance.skill_files(package, self.paths, agentic_view=view)
                     else:
                         content = view.skill_files(package.kind, package, skill["id"], selection=selection)
-                    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", content["SKILL.md"].decode("utf-8"), re.S)
-                    frontmatter = parse_yaml(match[1]) if match else {}
-                    if frontmatter.get("name") != skill["name"] or not isinstance(frontmatter.get("description"), str):
-                        raise DomainError("invalid_agentic_skill", "Managed native skill must retain its registered name and description")
+                    frontmatter = native_skill_frontmatter(package.kind, skill["name"], content)
                     if skill["name"] in bodies:
                         raise DomainError("invalid_agentic_skill", "Multiple managed skills have the same native name")
                     metadata.append({**skill, "description": frontmatter["description"],
                         "read_for": frontmatter.get("read_for"),
-                        "materialization_hash": files_digest(content),
                         "owner": {"kind": package.kind, "id": package.id}, "version": package.version,
                         "digest": package.digest, "generated_path": ".claude/skills/" + skill["name"] + "/SKILL.md",
                         "expected_discoverability": "project_skill_after_preparation"})
                     bodies[skill["name"]] = content
+                    keys[skill["name"]] = skill_rules.native_key(view, package.kind, package.id, skill["id"])
             for item, content in self._extension_skills(view, selection, in_effect, taken=bodies):
                 metadata.append(item)
                 bodies[item["name"]] = content
+                keys[item["name"]] = skill_rules.extension_key(item["owner"]["id"], item["id"])
+            if originals is not None:
+                originals.clear()
+                originals.update(bodies)
+            applied, _ = skill_rules.apply_rules(view, {keys[name]: content for name, content in bodies.items()})
+            for item in metadata:
+                name = item["name"]
+                bodies[name], owner_rules = applied[keys[name]]
+                item["materialization_hash"] = files_digest(bodies[name])
+                if owner_rules:
+                    item["owner_rules"] = owner_rules
             return metadata, bodies
 
         return view.consistent(read)
@@ -860,7 +874,7 @@ class AgentConfigResolver:
                 names.add(name)
                 found.append(({"id": entry["entry_id"], "name": name, "description": frontmatter["description"],
                                "read_for": frontmatter.get("read_for"),
-                               "materialization_hash": files_digest(content), "owner": {"kind": "extension", "id": ext_id},
+                               "owner": {"kind": "extension", "id": ext_id},
                                "version": version, "digest": revision,
                                "generated_path": ".claude/skills/" + name + "/SKILL.md",
                                "expected_discoverability": "project_skill_after_preparation"}, content))
@@ -1115,6 +1129,9 @@ class AgentConfigResolver:
         changed = last_effective_config_id != config.effective_config_id or data["context_refresh_required"]
         result = {"ready": True, "effective_config_id": config.effective_config_id, "agentic_catalog_revision": data["agentic_catalog_revision"], "refresh_required": changed,
                   "reload_skills": event != "prompt", "preparation": data["preparation"]}
+        owner_rules = {skill["name"]: skill["owner_rules"]["hash"] for skill in data.get("skills", [])
+                       if isinstance(skill.get("owner_rules"), dict) and isinstance(skill["owner_rules"].get("hash"), str)}
+        result["owner_rules"] = owner_rules
         result["inbox_available"] = any(tool["canonical_operation"] == "inbox_list" and tool["available"] for tool in data["tools"])
         if result["inbox_available"]:
             result["inbox_session_note"] = data["inbox_session_note"]

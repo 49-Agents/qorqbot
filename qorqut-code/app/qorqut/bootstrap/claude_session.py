@@ -84,6 +84,54 @@ def prepare_with_retry(client, body):
         client.timeout = timeout
 
 
+def clear_skill_gate(workspace, session_id, names):
+    """Forget the Claude skill-read gate entries of these changed skills in this conversation only."""
+    from .activity_hook import skill_gate_record, skill_gate_record_path, skill_gate_save
+    gate = skill_gate_record_path(workspace, session_id)
+    with skill_gate_record(gate) as record:
+        read = record.get('read')
+        refusals = record.get('refusals')
+        if isinstance(read, list):
+            record['read'] = [name for name in read if name not in names]
+        if isinstance(refusals, dict):
+            record['refusals'] = {name: value for name, value in refusals.items() if name not in names}
+        if isinstance(read, list) or isinstance(refusals, dict):
+            skill_gate_save(gate, record)
+
+
+def owner_rules_context(response, workspace, session_id, is_prompt, runtime, client, limit):
+    """Stage this conversation's rule delivery and reset changed Claude skill reads.
+
+    A conversation with no delivered record gets the current-rules line at a start. A start against a saved
+    record announces only the added, changed and removed skills. Either way the Claude gate entries of the skills
+    that differ from the record are reset in the same step: a resumed conversation without a record may have read
+    a skill before it got its first rule. Nothing is staged unless the line was delivered (or a damaged record
+    needs a clean rewrite); otherwise the prompt hook retries the difference."""
+    from .owner_rules import delivery_record, notice, valid_rules
+    rules = valid_rules(response.get('owner_rules'))
+    if rules is None:
+        return ''  # Missing rules metadata is not an empty delivered map.
+    path = workspace / '.qorqut/owner-rules' / (hashlib.sha256(session_id.encode()).hexdigest() + '.json')
+    if not rules and not path.exists():
+        return ''
+    try:
+        with delivery_record(path) as record:
+            previous = record['rules']
+            changed = sorted(name for name in previous.keys() | rules.keys() if previous.get(name) != rules.get(name))
+            fresh = not record.present
+            names = sorted(rules) if fresh and not is_prompt else changed
+            line = notice(names, start=fresh and not is_prompt, limit=limit)
+            if names and not line:
+                return ''
+            if line or record.damaged:
+                client.owner_rules_delivery = (path, rules)
+            if names and runtime == 'claude-code':
+                client.owner_rules_gate = (workspace, session_id, changed)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return ''
+    return line
+
+
 def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", client_factory: Callable = BootstrapClient) -> tuple[dict, dict | None, BootstrapClient | None]:
     event = hook.get("hook_event_name")
     if event not in {"SessionStart", "UserPromptSubmit"}:
@@ -215,7 +263,10 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
             raise DomainError("invalid_bootstrap", "Mandatory bootstrap is missing or exceeds its character budget")
         configuration_hash = content_hash(context.encode())
     if is_prompt:
-        prompt_context = '\n\n'.join(filter(None, (first, intake, reminder)))
+        own = '\n\n'.join(filter(None, (first, intake, reminder)))
+        room = min(hook_limit, BOOTSTRAP_BUDGET) - len(own) - (2 if own else 0)
+        rules_notice = owner_rules_context(response, workspace, session_id, True, runtime, client, room)
+        prompt_context = '\n\n'.join(filter(None, (first, rules_notice, intake, reminder)))
         if len(prompt_context) > BOOTSTRAP_BUDGET:
             raise DomainError("invalid_bootstrap", "Combined bootstrap exceeds its character budget")
         if message:
@@ -227,7 +278,10 @@ def handle_hook(hook: dict, registration_path: Path, *, runtime="claude-code", c
         # While the owner is new, the get-set-up skill is loaded with the line, as it always was.
         skill = render_skills(instructions, workspace, runtime, names=FIRST_CONVERSATION_SKILLS) if coordinator and first else ''
         inventory = bootstrap_environment_context(response.get("environment"), instructions=instructions, max_chars=2400)
-        context = '\n\n'.join(filter(None, (resume_cut, first, skill, setup, inventory)))
+        own = '\n\n'.join(filter(None, (resume_cut, first, skill, setup, inventory)))
+        room = min(hook_limit, BOOTSTRAP_BUDGET) - len(own) - (2 if own else 0)
+        rules_notice = owner_rules_context(response, workspace, session_id, False, runtime, client, room)
+        context = '\n\n'.join(filter(None, (resume_cut, first, rules_notice, skill, setup, inventory)))
         # The start texts of the agent's extensions follow Qorqbot's own: what does not fit the hook's room goes to a file.
         context = extension_texts(response, "start", context, hook_limit, instructions, workspace, client)
         if len(context) > BOOTSTRAP_BUDGET:
@@ -286,6 +340,19 @@ def run(hook: dict, registration_path: Path, *, stream=sys.stdout, diagnostics=s
                 raise
             diagnostics.write("Qorqut could not confirm publication of the admitted compaction opening.\n")
             return 1
+        rules_delivery = getattr(client, 'owner_rules_delivery', None)
+        if rules_delivery:
+            try:
+                from .activity_hook import write_state
+                from .owner_rules import delivery_record
+                gate = getattr(client, 'owner_rules_gate', None)
+                if gate:
+                    clear_skill_gate(*gate)
+                path, rules = rules_delivery
+                with delivery_record(path):
+                    write_state(path, {'rules': rules})
+            except (OSError, ValueError, TypeError, RecursionError):
+                diagnostics.write('Owner rules delivery could not be recorded.\n')
         if opening:
             try:
                 compaction_opening.publish(registration["workspace"], opening["handoff"], hook["session_id"])

@@ -22,6 +22,7 @@ from qorqut.managed_runtime import state as layout
 
 from qorqut.managed_runtime import claude_driver, codex_driver, launcher
 from qorqut.expert_agents import found as found_module
+from qorqut.expert_agents import prepare as prepare_module
 from qorqut.expert_agents import runtime as runtime_module
 from qorqut.expert_agents.store import FOUND_FIELDS
 
@@ -332,6 +333,31 @@ class FoundOpen(unittest.TestCase):
         self.assertTrue((self.state_dir() / ".codex" / "config.toml").is_file())
         self.assertEqual(sorted(str(path) for path in self.root.rglob("*")), before,
                          "nothing is written into the main folder")
+
+    def test_a_class_folder_conversation_reopens_with_the_group_skills_of_its_own_session(self):
+        own = {"id": SESSION, "class": CLASS}
+        self.row = self.found_row(id=OTHER_SESSION)
+        self.store.get = lambda session_id: dict(own if session_id == SESSION else self.row)
+
+        def given(body):
+            return {"send": {"SKILL.md": b"---\nname: send\ndescription: Send.\n---\n" + body}}
+
+        def held():
+            return [(self.work / directory / "send/SKILL.md").read_bytes() for directory in prepare_module.SKILL_FOLDERS]
+
+        prepare_module.session_skills(self.work, SimpleNamespace(), given(b"first"))
+        self.runtime.skills = lambda class_def: given(b"second")
+        self.runtime.open(OTHER_SESSION)
+        self.assertTrue(all(body.endswith(b"second") for body in held()))
+
+        def unreadable(class_def):
+            raise DomainError("agentic_unavailable", "The layer cannot be read")
+
+        self.launcher.hosts.clear()
+        self.runtime.skills = unreadable
+        self.runtime.open(OTHER_SESSION)
+        self.assertEqual(len(self.launcher.specs), 2)
+        self.assertTrue(all(body.endswith(b"second") for body in held()))
 
     # -- what the sessions route says about a row
 

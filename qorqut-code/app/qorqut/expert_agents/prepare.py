@@ -10,8 +10,9 @@ Two files are private exactly as the owner-session preparation writes them: ``.e
 header: a managed client runs headless in a folder it was never asked to trust, so it does not run a header helper there.
 ``.expert/launch-settings.json`` carries the permission mode the host answers the client's permission requests with, and
 ``.claude/settings.local.json`` and ``.codex/hooks.json`` carry the session's hook: with each owner message it gives the
-class's message text to the model. Any client started in the folder reads these files, so a session the owner starts there
-from a terminal gets it too. The conversations themselves are kept by ``recording.py``, not by a hook.
+class's message text to the model, and at a start or with a message it says which skills' owner rules apply or changed. Any
+client started in the folder reads these files, so a session the owner starts there from a terminal gets it too. The
+conversations themselves are kept by ``recording.py``, not by a hook.
 
 Words in braces in a class's files are filled in here: ``{work folder}`` is the session's own folder, a ``{...}`` block that
 begins "missing tools note" holds the tools the class names and this installation does not have, and one that begins "only
@@ -21,8 +22,11 @@ asks for is not a brace word: it is appended after the filled instructions, one 
 The skills the class's groups hold reach the session the same way, in ``.claude/skills/<name>/`` for Claude Code and
 ``.agents/skills/<name>/`` for Codex, and so do the skills of the class's own ``skills/`` folder, which nothing delivered
 until now. A skill is written with front matter both clients read (a ``name`` equal to its folder, and a description); one
-that has none is not written at all. ``.expert/skills.json`` records the names written, so a skill no longer granted is
-removed at the next open while a skill the owner or the session put there itself is never touched.
+that has none is not written at all. ``.expert/skills.json`` records the names written, already before the first file is
+written or removed, so a skill no longer granted is removed at the next open, also after a write that was cut off, while a
+skill the owner or the session put there itself is never touched.
+``.expert/owner-rules.json`` records the hash of the owner rule in each group skill, for the hook's notice. It is written
+after the skill files, so a notice never names a rule its file does not hold yet.
 """
 
 from __future__ import annotations
@@ -68,17 +72,20 @@ LAUNCH_SETTINGS = ".expert/launch-settings.json"
 SKILL_FOLDERS = (".claude/skills", ".agents/skills")
 SKILL_FILE = "SKILL.md"
 SKILLS_RECORD = ".expert/skills.json"
+RULES_SNAPSHOT = ".expert/owner-rules.json"
 # A skill's folder name, which its front matter's ``name`` must equal for both clients.
 SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SKILL_DESCRIPTION_MOST = 600
 HOOK_TIMEOUT = 30
-# The client events the session's hook runs for: the owner's message.
-HOOK_EVENTS = ("UserPromptSubmit",)
+# The client events the session's hook runs for: a start of the conversation and the owner's message.
+HOOK_EVENTS = ("SessionStart", "UserPromptSubmit")
 HOOK_MODULE = "qorqut.expert_agents.hook"
 BASE_ALLOW = ("Read", "Glob", "Grep", "Bash", "Edit", "Write", "mcp__qorqbot__*")
 WEB_ALLOW = ("WebSearch", "WebFetch")
 DENIED_TOOLS = ("AskUserQuestion", "Workflow")
 PRIVATE_FILE_MODE = 0o600
+# Passed as ``extension_skills`` when the groups' skills could not be read: what earlier writes left stays.
+UNREAD = object()
 BLOCK = re.compile(r"^\{[^\n{}]*\}[ \t]*$")
 
 
@@ -175,7 +182,7 @@ def prepare(work_folder, class_def, *, endpoint: str, session_id: str, instance_
     That value is written into both client entries as a fixed ``Authorization`` header. ``missing`` names the tools the class
     names and this installation does not have, ``startup`` is the startup context block appended after the instructions, and
     ``extension_skills`` is what the extensions of the class's groups give it (``expert_agents.access.group_skills``), by
-    skill name, which reaches the client beside the class's own ``skills/`` folder.
+    skill name, which reaches the client beside the class's own ``skills/`` folder; ``UNREAD`` when it could not be read.
     """
     folder = Path(work_folder)
     base = _service_url(endpoint)
@@ -208,16 +215,22 @@ def session_skills(folder, class_def, extension_skills=None) -> list:
 
     What the class's groups give comes first, so a skill of the class's own ``skills/`` folder of the same name wins. A
     skill written at an earlier open and no longer granted is removed; only a name this file wrote is ever removed
-    (``.expert/skills.json``), so a skill the owner or the session put there itself is left alone."""
+    (``.expert/skills.json``), so a skill the owner or the session put there itself is left alone. With ``UNREAD`` the
+    grant is not known, so nothing is removed and the earlier names stay recorded."""
     folder = Path(folder)
+    unread = extension_skills is UNREAD
+    given = {} if unread else extension_skills or {}
+    own = class_skills(class_def)
     granted = {}
-    for name, files in {**(extension_skills or {}), **class_skills(class_def)}.items():
+    for name, files in {**given, **own}.items():
         taken = skill_files(name, files)
         if taken is not None:
             granted[name] = taken
-    for name in _delivered(folder):
-        if name not in granted:
-            _remove_skill(folder, name)
+    earlier = _delivered(folder)
+    # First, so that wherever this stops the next write knows every name it may have left. A name somebody else's skill
+    # already has is not claimed before the write is done.
+    _record(folder, {*earlier, *(name for name in granted if not _present(folder, name))})
+    kept = {name for name in earlier if name not in granted and (unread or not _remove_skill(folder, name))}
     written = []
     for name, files in granted.items():
         for relative, body in files.items():
@@ -225,12 +238,14 @@ def session_skills(folder, class_def, extension_skills=None) -> list:
                 path = Path(directory, name, relative)
                 safe_io.atomic_write(folder / path, body, mode=PRIVATE_FILE_MODE)
                 written.append(path.as_posix())
-    if granted:
-        record = json.dumps({"skills": sorted(granted)}, sort_keys=True).encode("utf-8") + b"\n"
-        safe_io.atomic_write(folder / SKILLS_RECORD, record, mode=PRIVATE_FILE_MODE)
+    _record(folder, kept | set(granted))
+    if granted or kept:
         written.append(SKILLS_RECORD)
-    else:
-        (folder / SKILLS_RECORD).unlink(missing_ok=True)
+    if not unread:
+        rules = {name: digest for name, digest in getattr(given, "rules", {}).items()
+                 if name in granted and name not in own}
+        safe_io.atomic_write(folder / RULES_SNAPSHOT, _json({"rules": rules}), mode=PRIVATE_FILE_MODE, enforce_mode=True)
+        written.append(RULES_SNAPSHOT)
     return written
 
 
@@ -325,10 +340,26 @@ def _delivered(folder) -> tuple:
     return tuple(name for name in names or () if isinstance(name, str) and SKILL_NAME.fullmatch(name))
 
 
-def _remove_skill(folder, name) -> None:
-    """Remove one skill's folder from both client folders, and nothing outside them."""
+def _record(folder, names) -> None:
+    """Keep ``names`` in ``.expert/skills.json``; no names, no file."""
+    if not names:
+        (folder / SKILLS_RECORD).unlink(missing_ok=True)
+        return
+    record = json.dumps({"skills": sorted(names)}, sort_keys=True).encode("utf-8") + b"\n"
+    safe_io.atomic_write(folder / SKILLS_RECORD, record, mode=PRIVATE_FILE_MODE)
+
+
+def _remove_skill(folder, name) -> bool:
+    """Remove one skill's folder from both client folders, and nothing outside them; False when some of it is still
+    there."""
     for directory in SKILL_FOLDERS:
         private_files.remove_tree(Path(folder) / directory, name, ignore_errors=True)
+    return not _present(folder, name)
+
+
+def _present(folder, name) -> bool:
+    """Whether either client folder holds something under this skill name."""
+    return any(os.path.lexists(Path(folder) / directory / name) for directory in SKILL_FOLDERS)
 
 
 def _stored_credential(folder) -> str | None:

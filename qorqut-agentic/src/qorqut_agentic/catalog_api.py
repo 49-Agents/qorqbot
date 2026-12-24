@@ -325,6 +325,71 @@ class CatalogReader:
         return {"package_id": package_id, "path": path, "root_path": root_path, "sha256": sha256_hex(data),
                 "size": len(data), "encoding": encoding, "content": text}
 
+    def read_resources(
+        self,
+        package_id: str,
+        paths: list[str],
+        selection: dict[str, Any] | None = None,
+        max_bytes: int = MAX_RESOURCE_BYTES,
+    ) -> dict[str, dict[str, Any]]:
+        """Read several files of one enabled package in one shared lock and recovery check.
+
+        Each path maps to what ``read_resource`` returns, or to ``{"error": {code, message, details}}`` with the
+        error that read would have raised for that file. Invalid arguments, a disabled or missing package still
+        raise for the whole call."""
+        if not is_id(package_id):
+            raise InvalidRequestError("package_id is not a valid ID", details={"field": "package_id"})
+        if not isinstance(paths, list):
+            raise InvalidRequestError("paths must be a list of strings")
+        for path in paths:
+            split_path(path, field="path")
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or not 1 <= max_bytes <= 64 * 1024 * 1024:
+            raise InvalidRequestError("max_bytes must be an integer between 1 and 67108864")
+        chosen = Selection.from_value(selection)
+        if chosen.package_ids is not None and package_id not in chosen.package_ids:
+            raise UnavailableError(f"package {package_id!r} is not enabled for this selection",
+                                   details={"package_id": package_id,
+                                            "diagnostics": [f"package {package_id!r} is not enabled for this selection"]})
+        found: dict[str, dict[str, Any]] = {}
+        with self.ctx.store.lock(exclusive=False):
+            self.ctx.require_no_recovery(publications_only=True)
+            catalog = self._load()
+            package = catalog.packages.get(package_id)
+            if package is None:
+                raise NotFoundError(f"no valid package {package_id!r}", details={"package_id": package_id})
+            for path in paths:
+                root_path = f"{package.dir}/{path}"
+                try:
+                    if self._active_catalog() is not None and root_path in catalog.source.files:
+                        if catalog.source.files[root_path].size > max_bytes:
+                            raise AgenticError(f"file is larger than {max_bytes} bytes: {root_path}",
+                                               code="limit_exceeded", details={"path": root_path, "limit": max_bytes})
+                        try:
+                            data = catalog.source.read(root_path, max_bytes=max_bytes)
+                        except (StateConflictError, UnsafePathError, OSError) as exc:
+                            raise RevisionConflictError("Authored resource changed during read snapshot") from exc
+                        except AgenticError as exc:
+                            if exc.code != "limit_exceeded":
+                                raise
+                            raise RevisionConflictError("Authored resource changed during read snapshot") from exc
+                    elif self._active_catalog() is not None:
+                        data = None
+                    else:
+                        data = self.ctx.tree.read(root_path, max_bytes=max_bytes)
+                    if data is None:
+                        raise NotFoundError(f"no such resource {path!r} in package {package_id!r}",
+                                            details={"package_id": package_id, "path": path})
+                    try:
+                        text, encoding = data.decode("utf-8"), "utf-8"
+                    except UnicodeDecodeError:
+                        text, encoding = base64.b64encode(data).decode("ascii"), "base64"
+                except AgenticError as exc:
+                    found[path] = {"error": {"code": exc.code, "message": exc.message, "details": exc.details}}
+                    continue
+                found[path] = {"package_id": package_id, "path": path, "root_path": root_path,
+                               "sha256": sha256_hex(data), "size": len(data), "encoding": encoding, "content": text}
+        return found
+
     def validate(self, package_ids: list[str] | None = None) -> dict[str, Any]:
         """Validate the whole catalog; ``package_ids`` only narrows what is reported."""
         if package_ids is not None and (not isinstance(package_ids, list) or not all(is_id(v) for v in package_ids)):

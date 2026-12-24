@@ -82,6 +82,16 @@ const ntOrdered = s => (s.a.i < s.f.i || (s.a.i === s.f.i && s.a.pos <= s.f.pos)
 //   extra    optional {get(), focus(), set(value, focus)}: a host field (the Journal's title) that shares the history
 function ntLinesEditor(o) {
   const es = o.state, locked = () => !!o.locked?.();
+  // Plain files retain their raw characters: no task, divider, bold or soft-break encoding.
+  const blocks = () => o.plain ? es.lines.map(text => ({rule: false, task: false, bold: false, text})) : ntBlocks(es);
+  const compose = block => o.plain ? block.text : ntComposeRaw(block);
+  const blockText = node => o.plain ? node.textContent : ntBlockText(node);
+  const makeBlock = i => {
+    if (!o.plain) return ntMakeBlock(es, i);
+    const el = document.createElement('div'); el.dataset.i = i; el.className = 'ntline';
+    if (es.lines[i]) el.append(es.lines[i]); else el.append(document.createElement('br'));
+    return el;
+  };
   const doc = document.createElement("div"), gutter = document.createElement("div");
   let history = [], historyIndex = 0, restoringHistory = false, shown = "";
   const stamp = () => JSON.stringify([es.lines, es.statuses]);
@@ -97,7 +107,7 @@ function ntLinesEditor(o) {
       if (n.nodeType === 3) { if (n.nodeValue) out.push({ rule: false, task: false, bold: false, text: n.nodeValue }); continue; }
       if (n.nodeType !== 1) continue;
       if (n.classList.contains("ntrule")) { out.push({ rule: true, task: false, bold: false, text: "" }); continue; }
-      out.push({ rule: false, task: n.classList.contains("nttask"), bold: n.classList.contains("bold"), text: ntBlockText(n) });
+      out.push({ rule: false, task: n.classList.contains("nttask"), bold: n.classList.contains("bold"), text: blockText(n) });
     }
     return out.length ? out : [{ rule: false, task: false, bold: false, text: "" }];
   }
@@ -109,13 +119,13 @@ function ntLinesEditor(o) {
     if (node === doc) {
       if (!kids.length) return { i: 0, pos: 0 };
       const i = Math.min(offset, kids.length - 1);
-      return { i, pos: offset >= kids.length ? ntBlockText(kids[i]).length : 0 };
+      return { i, pos: offset >= kids.length ? blockText(kids[i]).length : 0 };
     }
     let b = node; while (b.parentNode !== doc) b = b.parentNode;
     const i = Array.prototype.indexOf.call(kids, b);
     if (b.classList.contains("ntrule")) return { i, pos: 0 };
     const r = document.createRange(); r.setStart(b, 0); r.setEnd(node, offset);
-    return { i, pos: r.toString().replace(/​/g, "").length };
+    return { i, pos: (o.plain ? r.toString() : r.toString().replace(/​/g, "")).length };
   }
   function selection() {
     const s = getSelection(); if (!s.rangeCount) return null;
@@ -131,7 +141,7 @@ function ntLinesEditor(o) {
     e.preventDefault();
     const i = Number(block.dataset.i);
     doc.focus({ preventScroll: true });
-    setSelection({ i, pos: 0 }, { i, pos: ntBlockText(block).length });
+    setSelection({ i, pos: 0 }, { i, pos: blockText(block).length });
   }
   function domPoint(i, pos) {
     const b = doc.children[i];
@@ -146,7 +156,7 @@ function ntLinesEditor(o) {
     const p = domPoint(a.i, a.pos), q = domPoint(f.i, f.pos);
     getSelection().setBaseAndExtent(p.node, p.offset, q.node, q.offset);
   }
-  const clampPoint = p => { const i = Math.min(p.i, es.lines.length - 1); return { i, pos: Math.min(p.pos, ntBlockText(doc.children[i]).length) }; };
+  const clampPoint = p => { const i = Math.min(p.i, es.lines.length - 1); return { i, pos: Math.min(p.pos, blockText(doc.children[i]).length) }; };
   function focusLine(index, pos) {
     if (!doc.children.length) return;
     const n = doc.children.length, isRule = k => doc.children[k].classList.contains("ntrule");
@@ -154,7 +164,7 @@ function ntLinesEditor(o) {
     while (i < n - 1 && isRule(i)) { i++; pos = 0; }
     while (i > 0 && isRule(i)) { i--; pos = Infinity; }
     if (isRule(i)) return;
-    const p = Math.min(pos, ntBlockText(doc.children[i]).length);
+    const p = Math.min(pos, blockText(doc.children[i]).length);
     if (document.activeElement !== doc) doc.focus({ preventScroll: true });
     setSelection({ i, pos: p }, { i, pos: p });
     doc.children[i].scrollIntoView({ block: "nearest" });
@@ -162,7 +172,7 @@ function ntLinesEditor(o) {
 
   function render() {
     setEditable(!locked());
-    doc.replaceChildren(...es.lines.map((_, i) => ntMakeBlock(es, i)));
+    doc.replaceChildren(...es.lines.map((_, i) => makeBlock(i)));
     renderBalls();
     paintOverlay();
     shown = stamp();
@@ -170,6 +180,7 @@ function ntLinesEditor(o) {
   // Status balls live in a layer beside the editable text, not inside it, so they never sit in the
   // selectable flow (a non-editable node at a block start makes triple-click and range ends collapse).
   function renderBalls() {
+    if (o.plain) return;
     gutter.replaceChildren(...es.lines.flatMap((raw, i) => {
       if (!ntIsTaskLine(raw) || ntIsRuleAt(es, i)) return [];
       const w = document.createElement("span");
@@ -208,25 +219,25 @@ function ntLinesEditor(o) {
   }
   // Replace the range [a,f] with `text` (each "\n" starts a new block; soft keeps it inside the block).
   function editRange(a, f, text, soft = false) {
-    const bl = ntBlocks(es), first = bl[a.i], last = bl[f.i];
+    const bl = blocks(), first = bl[a.i], last = bl[f.i];
     const head = first.rule ? "" : first.text.slice(0, a.pos), tail = last.rule ? "" : last.text.slice(f.pos);
     const src = first.rule ? {} : first;
     const mk = t => ({ rule: false, task: !!src.task, bold: !!src.bold, text: t });
     const parts = soft ? [text] : text.split("\n");
     const mid = [];
     let pos;
-    if (parts.length === 1) { mid.push(ntComposeRaw(mk(head + parts[0] + tail))); pos = head.length + parts[0].length; }
+    if (parts.length === 1) { mid.push(compose(mk(head + parts[0] + tail))); pos = head.length + parts[0].length; }
     else {
-      mid.push(ntComposeRaw(mk(head + parts[0])));
+      mid.push(compose(mk(head + parts[0])));
       for (let k = 1; k < parts.length - 1; k++) mid.push(parts[k]);
-      mid.push(parts[parts.length - 1] + tail.replaceAll("\n", NT_SOFT_BREAK));
+      mid.push(parts[parts.length - 1] + (o.plain ? tail : tail.replaceAll("\n", NT_SOFT_BREAK)));
       pos = parts[parts.length - 1].length;
     }
-    commit([...bl.slice(0, a.i).map(ntComposeRaw), ...mid, ...bl.slice(f.i + 1).map(ntComposeRaw)],
+    commit([...bl.slice(0, a.i).map(compose), ...mid, ...bl.slice(f.i + 1).map(compose)],
       { index: a.i + (soft ? 0 : parts.length - 1), pos });
   }
   function rangeText(a, f) {
-    const bl = ntBlocks(es), out = [];
+    const bl = blocks(), out = [];
     for (let i = a.i; i <= f.i; i++) {
       const b = bl[i], s = b.rule ? NT_DIVIDER : b.text;
       const from = i === a.i ? a.pos : 0, piece = s.slice(from, i === f.i ? f.pos : s.length);
@@ -249,28 +260,28 @@ function ntLinesEditor(o) {
     const [a, f] = ntOrdered(s), multi = a.i !== f.i, collapsed = !multi && a.pos === f.pos;
     const take = fn => { e.preventDefault(); rememberSelection(); fn(); };
     if (t === "insertParagraph") return take(() => editRange(a, f, "\n"));
-    if (t === "insertLineBreak") return take(() => editRange(a, f, "\n", true));
+    if (t === "insertLineBreak") return take(() => editRange(a, f, "\n", !o.plain));
     if (t === "insertFromDrop" || t === "deleteByDrag") return e.preventDefault();
     if (t.startsWith("delete")) {
       if (multi) return take(() => editRange(a, f, ""));
       if (!collapsed) return;
-      const bl = ntBlocks(es), b = bl[a.i], n = bl.length;
+      const bl = blocks(), b = bl[a.i], n = bl.length;
       if (t.includes("Backward") && a.pos === 0) {
-        if (b.task) return take(() => { b.task = false; commit(bl.map(ntComposeRaw), { index: a.i, pos: 0 }); });
+        if (b.task) return take(() => { b.task = false; commit(bl.map(compose), { index: a.i, pos: 0 }); });
         if (a.i === 0) return;
         return take(() => {
           const prev = bl[a.i - 1];
-          if (prev.rule) { bl.splice(a.i - 1, 1); commit(bl.map(ntComposeRaw), { index: a.i - 1, pos: 0 }); return; }
+          if (prev.rule) { bl.splice(a.i - 1, 1); commit(bl.map(compose), { index: a.i - 1, pos: 0 }); return; }
           const at = prev.text.length; prev.text += b.text; bl.splice(a.i, 1);
-          commit(bl.map(ntComposeRaw), { index: a.i - 1, pos: at });
+          commit(bl.map(compose), { index: a.i - 1, pos: at });
         });
       }
       if (t.includes("Forward") && a.pos === b.text.length && a.i < n - 1) {
         return take(() => {
           const next = bl[a.i + 1];
-          if (next.rule) { bl.splice(a.i + 1, 1); commit(bl.map(ntComposeRaw), { index: a.i, pos: b.text.length }); return; }
+          if (next.rule) { bl.splice(a.i + 1, 1); commit(bl.map(compose), { index: a.i, pos: b.text.length }); return; }
           const at = b.text.length; b.text += next.text; bl.splice(a.i + 1, 1);
-          commit(bl.map(ntComposeRaw), { index: a.i, pos: at });
+          commit(bl.map(compose), { index: a.i, pos: at });
         });
       }
       return;
@@ -280,17 +291,17 @@ function ntLinesEditor(o) {
   // Native typing inside one block: re-read the surface; typing "-" at the start of a plain line makes it a task.
   function docInput(e) {
     const bl = docBlocks(), s = selection();
-    if (s && s.a.i === s.f.i && !e.isComposing) {
+    if (!o.plain && s && s.a.i === s.f.i && !e.isComposing) {
       const b = bl[s.a.i];
       if (b && !b.rule && !b.task && b.text.startsWith("-")) {
         b.task = true; b.text = b.text.slice(1).replace(/^\s/, "");
-        commit(bl.map(ntComposeRaw), { index: s.a.i, pos: Math.max(0, s.a.pos - 1) });
+        commit(bl.map(compose), { index: s.a.i, pos: Math.max(0, s.a.pos - 1) });
         return;
       }
     }
     const stray = [...doc.childNodes].some(n => n.nodeType !== 1 || !n.classList.contains("ntline"));
-    if (stray) { commit(bl.map(ntComposeRaw), s ? { index: s.a.i, pos: s.a.pos } : null); return; }
-    es.lines = bl.map(ntComposeRaw);
+    if (stray) { commit(bl.map(compose), s ? { index: s.a.i, pos: s.a.pos } : null); return; }
+    es.lines = bl.map(compose);
     placeBalls();
     paintOverlay();
     changed();
@@ -306,11 +317,11 @@ function ntLinesEditor(o) {
       // plaintext-only reports both Enter and Shift+Enter as insertLineBreak, so decide here
       const s = selection(); if (!s) return;
       e.preventDefault(); rememberSelection();
-      const [a, f] = ntOrdered(s); editRange(a, f, "\n", e.shiftKey);
+      const [a, f] = ntOrdered(s); editRange(a, f, "\n", !o.plain && e.shiftKey);
     }
     else if (mod && (k === "s" || k === "S" || k === "Enter")) { e.preventDefault(); o.save?.(); }
-    else if (mod && (k === "b" || k === "B")) { e.preventDefault(); toggleBold(); }
-    else if (mod && e.altKey && !e.isComposing && (k === "=" || k === "+")) { e.preventDefault(); insertDivider(); }
+    else if (mod && (k === "b" || k === "B")) { e.preventDefault(); if (!o.plain) toggleBold(); }
+    else if (mod && e.altKey && !e.isComposing && (k === "=" || k === "+")) { e.preventDefault(); if (!o.plain) insertDivider(); }
   }
   function docClipboard(e, cut) {
     const s = selection(); if (!s) return;
@@ -341,12 +352,12 @@ function ntLinesEditor(o) {
   // "⁣b⁣ " token; patches classes in place so the caret and selection stay put.
   function toggleBold() {
     const sel = selection(); if (!sel || locked()) return;
-    const [a, f] = ntOrdered(sel), bl = ntBlocks(es);
+    const [a, f] = ntOrdered(sel), bl = blocks();
     const idx = []; for (let i = a.i; i <= f.i; i++) if (!bl[i].rule) idx.push(i);
     if (!idx.length) return;
     const on = !idx.every(i => bl[i].bold);
     idx.forEach(i => { bl[i].bold = on; blockClass(i, "bold", on); });
-    es.lines = bl.map(ntComposeRaw);
+    es.lines = bl.map(compose);
     changed();
   }
   const blockClass = (i, cls, on) => doc.children[i]?.classList.toggle(cls, on);
@@ -430,7 +441,7 @@ function ntLinesEditor(o) {
   gutter.onmousedown = e => e.preventDefault();
   const resizeObserver = new ResizeObserver(() => placeBalls());
   resizeObserver.observe(doc);
-  o.host.replaceChildren(doc, gutter);
+  o.host.replaceChildren(...(o.plain ? [doc] : [doc, gutter]));
   // click anywhere in the paper's empty space (not on a line/ball) focuses the end of the last line.
   // A drag that selects text and ends beside it (over the ball gutter) also fires a click on the paper;
   // that selection is kept, not replaced by a caret at the end that scrolls the text away.
@@ -463,7 +474,7 @@ function ntLinesEditor(o) {
     if (!words || locked()) return false;
     if (!(document.activeElement === doc && selection()) && !placeCaret(at)) focusLine(es.lines.length - 1, Infinity);
     const s = selection(); if (!s) return false;
-    const [a, f] = ntOrdered(s), bl = ntBlocks(es);
+    const [a, f] = ntOrdered(s), bl = blocks();
     const head = bl[a.i].rule ? "" : bl[a.i].text.slice(0, a.pos), tail = bl[f.i].rule ? "" : bl[f.i].text.slice(f.pos);
     rememberSelection();
     editRange(a, f, (head && !/\s$/.test(head) ? " " : "") + words + (tail && !/^[\s.,;:!?)]/.test(tail) ? " " : ""));

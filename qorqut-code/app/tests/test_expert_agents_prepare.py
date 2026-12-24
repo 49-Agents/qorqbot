@@ -11,6 +11,7 @@ import tomllib
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from qorqut.expert_agents import prepare
 
@@ -43,7 +44,7 @@ class Prepared(unittest.TestCase):
         written = self.prepare()
         self.assertEqual(sorted(written), sorted([
             "AGENTS.md", "CLAUDE.md", ".mcp.json", ".claude/settings.local.json", ".codex/config.toml",
-            ".codex/hooks.json", ".expert/credential", ".expert/launch-settings.json"]))
+            ".codex/hooks.json", ".expert/credential", ".expert/launch-settings.json", ".expert/owner-rules.json"]))
         for name in written:
             self.assertTrue((self.work / name).is_file(), name)
         self.assertEqual((self.work / "CLAUDE.md").read_text(), "@AGENTS.md\n")
@@ -80,7 +81,7 @@ class Prepared(unittest.TestCase):
         codex = json.loads((self.work / ".codex/hooks.json").read_text())
         self.assertIn(expected, codex["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"])
         for hooks in (claude["hooks"], codex["hooks"]):
-            self.assertEqual(sorted(hooks), ["UserPromptSubmit"])
+            self.assertEqual(sorted(hooks), ["SessionStart", "UserPromptSubmit"])
 
     def test_the_allow_list_follows_the_class_web_grant(self):
         self.prepare(class_def(web="full"))
@@ -180,6 +181,55 @@ class Prepared(unittest.TestCase):
         # The header follows the credential the folder already holds, so a running client keeps its bearer.
         claude = json.loads((self.work / ".mcp.json").read_text())["mcpServers"]["qorqbot"]
         self.assertEqual(claude["headers"], {"Authorization": "Bearer token-1"})
+
+    def test_a_refresh_cut_off_anywhere_leaves_nothing_the_next_one_cannot_remove(self):
+        def skills(*names):
+            return {name: {"SKILL.md": b"---\nname: %s\ndescription: A skill.\n---\nBody.\n" % name.encode()}
+                    for name in names}
+
+        def left():
+            return sorted(path.parent.name for directory in prepare.SKILL_FOLDERS
+                          for path in (self.work / directory).glob("*/SKILL.md"))
+
+        write = prepare.safe_io.atomic_write
+        for cut in range(1, 6):     # every write of a refresh that replaces one skill with another
+            prepare.session_skills(self.work, class_def(), skills("plan"))
+            calls = []
+
+            def cut_off(path, *args, **kwargs):
+                calls.append(path)
+                if len(calls) == cut:
+                    raise OSError("cut off")
+                return write(path, *args, **kwargs)
+
+            with mock.patch.object(prepare.safe_io, "atomic_write", cut_off), self.assertRaises(OSError):
+                prepare.session_skills(self.work, class_def(), skills("send"))
+            prepare.session_skills(self.work, class_def(), {})
+            self.assertEqual(left(), [], "cut off at write %d" % cut)
+        # A folder that could not be removed stays recorded, so a later refresh removes it.
+        prepare.session_skills(self.work, class_def(), skills("plan"))
+        with mock.patch.object(prepare.private_files, "remove_tree"):
+            prepare.session_skills(self.work, class_def(), {})
+        prepare.session_skills(self.work, class_def(), {})
+        self.assertEqual(left(), [])
+
+    def test_a_failed_write_does_not_claim_a_skill_somebody_else_put_there(self):
+        personal = self.work / ".agents/skills/send"
+        personal.mkdir(parents=True)
+        for name in ("SKILL.md", "notes.md"):
+            (personal / name).write_text("my own")
+        given = {"send": {"SKILL.md": b"---\nname: send\ndescription: A skill.\n---\nBody.\n"}}
+        write = prepare.safe_io.atomic_write
+
+        def read_only_client(path, *args, **kwargs):
+            if ".claude" in Path(path).parts:
+                raise OSError("read-only")
+            return write(path, *args, **kwargs)
+
+        with mock.patch.object(prepare.safe_io, "atomic_write", read_only_client), self.assertRaises(OSError):
+            prepare.session_skills(self.work, class_def(), given)
+        prepare.session_skills(self.work, class_def(), {})
+        self.assertEqual([(personal / name).read_text() for name in ("SKILL.md", "notes.md")], ["my own"] * 2)
 
     def test_a_folder_with_no_bearer_at_all_carries_no_header(self):
         self.prepare(credential=None)

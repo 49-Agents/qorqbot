@@ -91,7 +91,7 @@ class Fixture(unittest.TestCase):
         self.config = SimpleNamespace(to_dict=lambda: self.data)
         for target, replacement in (
                 ("qorqut.bootstrap.preparation.external_connections", lambda resolver, data: []),
-                ("qorqut.bootstrap.preparation.skill_projection", lambda resolver, data: ({}, {})),
+                ("qorqut.bootstrap.preparation.skill_projection", lambda resolver, data, originals=None: ({}, {})),
                 ("qorqut.agentic.text.render", lambda view, *names: "boundary"),
                 ("qorqut_agentic.behavior.workspace.documents", lambda *a, **k: {"CLAUDE.md": b"c", "AGENTS.md": b"a"})):
             patch = mock.patch(target, replacement)

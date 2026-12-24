@@ -198,7 +198,9 @@ class RetiredSkillVisibility(unittest.TestCase):
         delegation = {"SKILL.md": f"---\nname: {name}\ndescription: Legacy procedure.\n---\n".encode()}
         role = SimpleNamespace(kind="role", id="ordubashy", version="1.109.0", digest="role",
                                skills=[{"id": "operations-delegation", "name": name}])
-        view = SimpleNamespace(consistent=lambda read: read(), skill_files=lambda *args, **kwargs: delegation)
+        view = SimpleNamespace(consistent=lambda read: read(), _bindings={},
+                               layer=SimpleNamespace(catalog=SimpleNamespace(read_entry=lambda ref: {"resources": []})),
+                               skill_files=lambda *args, **kwargs: delegation)
         resolver = SimpleNamespace(require_agentic_view=lambda: view, packages_for_profile=lambda profile: [role],
                                    _extension_skills=lambda *args, **kwargs: ())
         with (mock.patch.object(cleanup_workflow, "skill_metadata", return_value={"name": "cleanup"}),

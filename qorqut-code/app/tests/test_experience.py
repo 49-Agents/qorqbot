@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
+import subprocess
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
@@ -287,6 +288,83 @@ class ProposalTests(ExperienceCase):
             self.assertEqual(app['phase'], 'queued')
             self.assertIsNone(app['run_id'])
 
+    def test_a_plugin_proposal_publishes_only_with_a_change_to_its_own_plugin(self):
+        from qorqut.agentic.view import HostAgenticView
+        from qorqut.experience.instructions import latest
+        from qorqut.overseer.operations import OverseerOperations
+        from test_stopped_publication_recovery import prepare_application, publishing_layer
+        NOTE, TEXT = 'user-preferences/scoped/skills/role/imported-role-skills/owner-input.md', 'Synthetic note.\n'
+        self.installation()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        rt = self.runtime
+        layer = rt.agentic_layer = publishing_layer(root)
+        view = rt.agentic_view = object.__new__(HostAgenticView)
+        view._layer = layer
+        view._bindings = {
+            ('plugin', 'email-management'): {'package_id': 'imported-email-management', 'enabled': True, 'template': False},
+            ('role', 'ordubashy'): {'enabled': True, 'template': False, 'skills': [
+                {'native_skill_id': 'owner-input', 'canonical_entry': 'imported-role-skills/asset-e7fd82311103ade31a44'}]}}
+        view._entries = {ref: layer.catalog.read_entry(ref)['entry']
+                         for ref in ('imported-role-skills/asset-e7fd82311103ade31a44',)}
+        rt.experience = self.experience
+        rt.overseer = OverseerOperations(rt)
+        rt.overseer.executor_ready = True
+        for target, value in (('qorqut.overseer.operations.current_overseer', (rt.worker, None)),
+                              ('qorqut.overseer.continuation.require_run', None)):
+            patcher = patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        review, cluster, _ = self.proposed()
+
+        def publish(files):
+            made = self.ok('agentic_delta_proposal_submit', {
+                'run_id': review, 'title': 'Change ' + new_id(), 'problem': 'A problem that was observed.',
+                'change': 'A change to make to it.', 'target_kind': 'plugin', 'target_name': 'email-management',
+                'cluster_ids': [cluster]})['proposal']
+            self.answer(made['approval_request']['signoff_id'], selected_choices=['approve'])
+            with rt.database.transaction() as uow:
+                self.experience.settle(uow)
+            with rt.database.read() as uow:
+                application = latest(uow, 'proposal', made['id'])['evidence_json']['application_id']
+            prepared = prepare_application(layer, self.applier.principal_id, application, files)
+            args = {'application_id': application, 'expected_revision': prepared['revision'], 'operation_id': new_id()}
+            return made['id'], args, lambda: rt.overseer.mutate('overseer_application_publish', self.applier, args)
+
+        def receipts(identity):
+            with rt.database.read() as uow:
+                return [row['state'] for row in uow.connection.execute(
+                    "SELECT state FROM instruction_receipts WHERE subject_id=? ORDER BY sequence", (identity,))]
+
+        def git(*args):
+            return subprocess.run(['git', '-C', str(layer.root), *args], capture_output=True, check=True).stdout
+
+        # Neither a skill rule alone nor a lookalike folder is a change to the plugin the owner approved.
+        skill = '---\nname: email\ndescription: Email.\n---\nRead the thread first.\n'
+        for files in ({NOTE: TEXT}, {'plugins/imported-email-management-2/SKILL.md': skill}):
+            identity, args, call = publish(files)
+            head = git('rev-parse', 'HEAD')
+            with self.assertRaises(DomainError) as refused:
+                call()
+            self.assertEqual(refused.exception.code, 'validation_error')
+            self.assertIn('plugins/imported-email-management/', refused.exception.message)
+            self.assertEqual((git('rev-parse', 'HEAD'), git('status', '--porcelain', '--untracked-files=all')), (head, b''))
+            self.assertFalse((layer.root / NOTE).exists())
+            self.assertEqual(receipts(identity), ['approved'])
+            app = layer.overseer.applications.get(args['application_id'])
+            self.assertEqual((app['phase'], app['merge']), ('prepared', None))
+            with layer._ctx.store.reader() as conn:
+                self.assertIsNone(conn.execute('SELECT 1 FROM overseer_publications WHERE application_id=?',
+                                               (args['application_id'],)).fetchone())
+
+        identity, _, call = publish({NOTE: TEXT, 'plugins/imported-email-management/SKILL.md': skill})
+        call()
+        call()  # the same operation again
+        self.assertEqual((layer.root / NOTE).read_text(), TEXT)
+        self.assertEqual(receipts(identity), ['approved', 'published'])
+
     def test_a_signoff_note_can_contain_a_separate_future_instruction(self):
         _, _, proposal = self.proposed()
         signoff = proposal['approval_request']['signoff_id']
@@ -531,9 +609,12 @@ class PolicyTests(ExperienceCase):
                                                 TRACE_READS)
         # ``experience_conversations`` and ``experience_message_get`` are retired: their names stay declared, nothing handles them.
         retired = {'experience_conversations', 'experience_message_get'}
+        # The full service registers skill_rules_list with the other domains; this test runtime does not.
+        from qorqut.domains.skill_rules import SkillRules
+        SkillRules(None).register(self.runtime.registry)
         registered = {entry.name for entry in self.runtime.registry.entries()
                       if (entry.name.startswith(('experience_', 'agentic_delta_proposal', 'instruction_at'))
-                          or entry.name in {'flare_raise', 'flare_close', 'flare_get', 'flares_list'})
+                          or entry.name in {'flare_raise', 'flare_close', 'flare_get', 'flares_list', 'skill_rules_list'})
                       and entry.name not in retired}
         # The four trace_* read tools are in the same set; ``test_trace_tools`` registers and checks them.
         trace_tools = TRACE_READS - {'instruction_at'}

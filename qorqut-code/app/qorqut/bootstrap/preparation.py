@@ -220,7 +220,7 @@ def _project_code_root(resolver, data, project) -> Path | None:
     return code if code.exists() else None
 
 
-def skill_projection(resolver, data) -> tuple[dict, dict]:
+def skill_projection(resolver, data, originals=None) -> tuple[dict, dict]:
     """Managed skill files for both CLIs and each selected skill's materialization hash."""
     view = resolver.require_agentic_view()
 
@@ -228,7 +228,7 @@ def skill_projection(resolver, data) -> tuple[dict, dict]:
         available = frozenset(tool["canonical_operation"] for tool in data["tools"] if tool["available"])
         metadata, bodies = resolver.managed_skills(
             data, selection=data["agentic_selection"], available_operations=available,
-            in_effect=tuple(tuple(item) for item in data.get("extensions_in_effect", ())))
+            in_effect=tuple(tuple(item) for item in data.get("extensions_in_effect", ())), originals=originals)
         files = {directory + name + "/" + relative_path(path): body
                  for name, resources in bodies.items() for path, body in resources.items()
                  for directory in (".claude/skills/", ".agents/skills/")}
@@ -538,7 +538,14 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
     inbox_available = (not session and
                        any(tool['canonical_operation'] == 'inbox_list' and tool['available'] for tool in data['tools']))
     # The skill files are read before AGENTS.md is composed: it carries the always-loaded skills and their discovery list.
-    skill_files, selected = skill_projection(resolver, data)
+    originals = {}
+    skill_files, selected = skill_projection(resolver, data, originals=originals)
+    from qorqut_agentic.behavior.instructions import ALWAYS_SKILLS, SKILL_ROOTS
+    start_skill_files = dict(skill_files)
+    for name in ALWAYS_SKILLS:
+        if name in originals and "SKILL.md" in originals[name]:
+            for root in SKILL_ROOTS.values():
+                start_skill_files[f"{root}/{name}/SKILL.md"] = originals[name]["SKILL.md"]
     instructions = view.runtime_instructions()
     instruction_documents = documents(instructions,
         display_name=data["display_name"], agent_id=data["agent_id"], software_boundary=software_boundary,
@@ -548,7 +555,7 @@ def build_projection(resolver, config, *, registration_id: str, endpoint: str, i
         inbox_available=inbox_available, session=session,
         guidance="".join(connection.guidance(agentic_view=view)
                          for server, connection in extension_connections.items() if server in prepared),
-        **start_parts(resolver, data, instructions, skill_files, always_skills=always_skills,
+        **start_parts(resolver, data, instructions, start_skill_files, always_skills=always_skills,
                       inbox_available=inbox_available, work_loop=role_workflow.work_loop(view, ordubashy=ordubashy, session=session)))
     codex_targets = {
         'bootstrap': [executable, '-I', '-m', 'qorqut.bootstrap.claude_session',

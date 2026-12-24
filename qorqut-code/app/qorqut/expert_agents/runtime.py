@@ -63,6 +63,11 @@ RESUME_RETRY_SECONDS = 20.0
 # A conversation another client holds is taken over from one idle client at a time: one SIGTERM, one wait, no SIGKILL.
 TAKEOVER_SECONDS = 10.0
 TAKEOVER_POLL_SECONDS = 0.1
+# How often the tick reads the group skills again when nothing says whether they changed, and how long a folder that could
+# not be written waits for its next try.
+SKILLS_REFRESH_SECONDS = 15.0
+# How many class folders without a ready host one tick looks at after a change.
+SKILLS_FOLDERS_PER_TICK = 20
 OTHER_CLIENT = {"claude-app": "the Claude app", "terminal": "a terminal"}
 RESUME_TEXT = ('<qorqut-system-input id="expert-resume-after-update" type="resume">\n'
                "Qorqut was updated while you were working, and your turn was cut off. Carry on with what you were doing; "
@@ -126,13 +131,18 @@ class ExpertRuntime:
     ``missing_tools`` (optional) is asked for the class's tools this installation does not have, so the session is told which
     ones those are; a class whose tools are all there, or no callable at all, leaves the note out. ``skills`` (optional) is
     asked for the skills the extensions of the class's groups give it, which the session then finds beside the class's own.
+    ``skills_signal`` (optional) answers what moves when those skills may have changed: the class work folders are then
+    written again, a running host's on the tick and before a message, the other prepared ones over the ticks that follow.
+    The answer of ``skills`` carries as ``signal`` the value it was itself read from, which is what a folder counts as
+    written for.
     ``startup_context`` (optional) is asked for the block a session opens with — the coordinator's copied sections and the live
     snapshot — so the session has its evidence before its first message; a block that cannot be made leaves the session
     opening without one.
     """
 
     def __init__(self, *, operations_root, runtime_root=None, store, classes_root, endpoint, issue_credential, defaults,
-                 launcher=None, clock=None, missing_tools=None, startup_context=None, discovery=None, skills=None):
+                 launcher=None, clock=None, missing_tools=None, startup_context=None, discovery=None, skills=None,
+                 skills_signal=None):
         self.operations_root = Path(operations_root)
         self.runtime_root = (Path(runtime_root) if runtime_root is not None
                              else self.operations_root / ".runtime" / "expert-agents")
@@ -146,6 +156,11 @@ class ExpertRuntime:
         # What a client started beside Qorqbot: ``found.py``'s ``FoundConversations``, or None for one that finds nothing.
         self.discovery = discovery
         self.skills = skills
+        self.skills_signal = skills_signal
+        self._skills_lock = threading.Lock()       # one writer of skill files and their snapshot at a time
+        self._skills_written: dict = {}            # own session id, its folder's name -> (read's signal, time) last written
+        self._skills_read: dict = {}               # class id -> (read's signal, time, skills), shared by the class's folders
+        self._skills_failed: dict = {}             # folder's name -> when writing its skills last failed
         self._launcher_given = launcher
         self._clock = clock or time.monotonic
         self._guard = threading.RLock()
@@ -247,9 +262,7 @@ class ExpertRuntime:
         class_def = load_class(self.classes_root, row.get("class"))
         work_folder = Path(self.store.work_folder(session_id))
         credential = self._credential(work_folder) or self.issue_credential(session_id, str(row.get("class") or ""))
-        prepare_module.prepare(work_folder, class_def, endpoint=self.endpoint, session_id=session_id,
-                               instance_root=self.instance_root, credential=credential, missing=self._missing(class_def),
-                               startup=self._startup(class_def), extension_skills=self._skills(class_def))
+        self._prepare(work_folder, class_def, class_id=row.get("class"), session_id=session_id, credential=credential)
         spec = self._spec(row, work_folder, state_dir)
         try:
             layout.private_directory(state_dir)
@@ -343,12 +356,142 @@ class ExpertRuntime:
         own = self._own_row_in(work_folder.name) if isinstance(class_id, str) and class_id else None
         if own is not None and own.get("class") == class_id:
             class_def = load_class(self.classes_root, class_id)
-            prepare_module.prepare(work_folder, class_def, endpoint=self.endpoint, session_id=own["id"],
-                                   instance_root=self.instance_root,
-                                   credential=self._credential(work_folder) or self.issue_credential(own["id"], class_id),
-                                   missing=self._missing(class_def), startup=self._startup(class_def))
+            self._prepare(work_folder, class_def, class_id=class_id, session_id=own["id"],
+                          credential=self._credential(work_folder) or self.issue_credential(own["id"], class_id))
             return Path(work_folder)
         return self._launch_settings_folder(row)
+
+    def _prepare(self, work_folder, class_def, *, class_id, session_id, credential) -> None:
+        """Write an own session's client files, its group skills and their rule snapshot among them."""
+        missing, startup = self._missing(class_def), self._startup(class_def)
+        with self._skills_lock:
+            skills = self._skills(class_def)
+            prepare_module.prepare(work_folder, class_def, endpoint=self.endpoint, session_id=session_id,
+                                   instance_root=self.instance_root, credential=credential, missing=missing,
+                                   startup=startup, extension_skills=skills)
+            name = Path(work_folder).name
+            self._skills_failed.pop(name, None)
+            if skills is prepare_module.UNREAD:
+                self._skills_written.pop(name, None)    # written for no read: the next tick or message reads
+            else:
+                signal = getattr(skills, "signal", None)
+                self._skills_read[class_id] = (signal, self._clock(), skills)
+                self._skills_written[name] = (signal, self._clock())
+
+    def _refresh_skills(self, session_id, *, before_prompt=False) -> None:
+        """Write a ready host's group skills and rule snapshot again when they may have changed. A failed read changes
+        neither, and nothing here stops a tick or a message.
+
+        ``before_prompt`` does not wait out ``SKILLS_REFRESH_SECONDS`` when no signal can be read."""
+        if not callable(self.skills):
+            return
+        try:
+            row = self._row(session_id)
+            work_folder = self._class_work_folder(row)
+            if work_folder is None:
+                return
+            class_def = load_class(self.classes_root, row["class"])
+            with self._skills_lock:
+                signal = self._signal(class_def)
+                if self._skills_stale(work_folder.name, signal, before_prompt):
+                    self._write_skills(work_folder, row["class"], class_def, signal, before_prompt)
+        except Exception as error:  # noqa: BLE001 - skills are guidance, the next tick or message tries again
+            self._fault("skills", error)
+
+    def _refresh_idle_folders(self, ready) -> None:
+        """Write the prepared class folders no ready host reads when their skills may have changed, at most
+        ``SKILLS_FOLDERS_PER_TICK`` a tick: a conversation started there from a terminal reads them too. Only the skills
+        and their snapshot are written; no host is started. The first tick of a service run finds every folder changed."""
+        if not callable(self.skills):
+            return
+        try:
+            rows = self.store.own_rows()
+        except Exception as error:  # noqa: BLE001 - the next tick reads the index again
+            self._fault("skills", error)
+            return
+        classes, unread, left = {}, set(), SKILLS_FOLDERS_PER_TICK
+        for row in rows:
+            session_id, class_id = row.get("id"), row.get("class")
+            if not left:
+                break
+            if not class_id or session_id in ready or class_id in unread:
+                continue
+            try:
+                if class_id not in classes:
+                    class_def = load_class(self.classes_root, class_id)
+                    classes[class_id] = class_def, self._signal(class_def)
+                class_def, signal = classes[class_id]
+                with self._skills_lock:
+                    if not self._skills_stale(session_id, signal):
+                        continue
+                    left -= 1
+                    work_folder = Path(self.store.work_folder(session_id))
+                    if not (work_folder / prepare_module.LAUNCH_SETTINGS).is_file():    # every prepare writes it
+                        self._skills_written[session_id] = (signal, self._clock())    # never prepared: left as it is
+                    elif not self._write_skills(work_folder, class_id, class_def, signal):
+                        unread.add(class_id)
+            except Exception as error:  # noqa: BLE001 - one class or folder that fails leaves the others to be written
+                unread.add(class_id)
+                self._fault("skills", error)
+
+    def _skills_stale(self, name, signal, before_prompt=False) -> bool:
+        """Whether the folder of own session ``name`` may hold other skills than the class's now, and may be written."""
+        failed = self._skills_failed.get(name)
+        if failed is not None:                       # it waits, whatever moved meanwhile, but a message tries at once
+            return before_prompt or self._clock() - failed >= SKILLS_REFRESH_SECONDS
+        written = self._skills_written.get(name)
+        if written is None:
+            return True
+        if signal is not None:
+            return signal != written[0]
+        return before_prompt or self._clock() - written[1] >= SKILLS_REFRESH_SECONDS
+
+    def _write_skills(self, work_folder, class_id, class_def, signal, before_prompt=False) -> bool:
+        """Write one folder's skills and snapshot from the class's read for ``signal``, reading it first when there is
+        none; False when the skills cannot be read, which changes nothing in the folder. A folder that cannot be written
+        is that folder's own fault, not the class's."""
+        read = self._skills_read.get(class_id)
+        current = read is not None and (read[0] == signal if signal is not None else
+                                        not before_prompt and self._clock() - read[1] < SKILLS_REFRESH_SECONDS)
+        if current:
+            skills = read[2]
+        else:
+            skills = self._skills(class_def)
+            if skills is not prepare_module.UNREAD or signal is None:     # without a signal a failure waits too
+                self._skills_read[class_id] = (getattr(skills, "signal", None), self._clock(), skills)
+        if skills is prepare_module.UNREAD:
+            return False
+        name = work_folder.name
+        try:
+            prepare_module.session_skills(work_folder, class_def, skills)
+        except Exception as error:  # noqa: BLE001 - the class's other folders are still written
+            self._skills_failed[name] = self._clock()
+            self._skills_written.pop(name, None)
+            self._fault("skills", error)
+            return True
+        self._skills_failed.pop(name, None)
+        self._skills_written[name] = (getattr(skills, "signal", None), self._clock())
+        return True
+
+    def _class_work_folder(self, row) -> Path | None:
+        """The class work folder this session's client reads its skills in; None for a conversation in another folder."""
+        class_id = row.get("class")
+        if not isinstance(class_id, str) or not class_id:
+            return None
+        if not is_found(row):
+            return Path(self.store.work_folder(row["id"]))
+        work_folder = Path(row["cwd"])
+        own = self._own_row_in(work_folder.name)
+        return work_folder if own is not None and own.get("class") == class_id else None
+
+    def _signal(self, class_def):
+        """What the class's group skills were last built from, or None when nothing can tell."""
+        if not callable(self.skills_signal):
+            return None
+        try:
+            return self.skills_signal(class_def)
+        except Exception:  # noqa: BLE001 - no signal: read the skills again
+            return None
 
     def _own_row_in(self, session_id):
         """The own session whose folder this is, or None: a found conversation is never one of those."""
@@ -424,6 +567,7 @@ class ExpertRuntime:
         if not isinstance(text, str) or not text.strip():
             raise DomainError("validation_error", "A message needs text")
         self.open(session_id)
+        self._refresh_skills(session_id, before_prompt=True)    # a host that was running never prompts on old files
         client = self._client(session_id)
         try:
             reply = client.send(text, message_uuid, True)
@@ -528,6 +672,11 @@ class ExpertRuntime:
                     self._tick(session_id)
                 except Exception:  # noqa: BLE001 - a session that cannot be read is read again on the next tick
                     continue
+            with self._guard:
+                ready = [session_id for session_id, entry in self._sessions.items() if entry.get("client") is not None]
+            for session_id in ready:
+                self._refresh_skills(session_id)
+            self._refresh_idle_folders(set(ready))
             try:
                 self._release_held()
             except Exception:  # noqa: BLE001 - a session that cannot be read is looked at on the next tick
@@ -720,16 +869,16 @@ class ExpertRuntime:
             return ()
         return tuple(str(name) for name in found or () if str(name).strip())
 
-    def _skills(self, class_def) -> dict:
-        """The skills the extensions of the class's groups give it. Skills that cannot be read are left out: the session
-        still starts, it only starts without them."""
+    def _skills(self, class_def):
+        """The skills the extensions of the class's groups give it. When they cannot be read the session still starts, with
+        the ones its folder already holds (``prepare.UNREAD``)."""
         if not callable(self.skills):
             return {}
         try:
             found = self.skills(class_def)
         except Exception:  # noqa: BLE001 - skills are guidance, never a reason not to start
-            return {}
-        return found if isinstance(found, dict) else {}
+            return prepare_module.UNREAD
+        return found if isinstance(found, dict) else prepare_module.UNREAD
 
     def _startup(self, class_def) -> str:
         """The block the session opens with. A block that cannot be made is left out: the session still starts, it only

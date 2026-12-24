@@ -212,6 +212,14 @@ class SignoffBridge:
             budget.truncated = True
         return lines
 
+    @staticmethod
+    def _marked_lines(diff, budget, limit=12):
+        """The removed (-), added (+) and kept lines of an edit, without the diff's two names and position lines."""
+        marked = [line for line in diff.splitlines()[2:] if line[:1] in ("+", "-", " ")]
+        if len(marked) > limit:
+            budget.truncated = True
+        return [f"  {line[0]} {budget.clip(line[1:], 240)}" for line in marked[:limit]]
+
     def _action_lines(self, dto, budget, share):
         preview = dto["preview"]
         lines = []
@@ -224,7 +232,10 @@ class SignoffBridge:
         for change in (preview.get("changes") or [])[:6]:
             label = (change.get("resource") or {}).get("label", "")
             if change.get("kind") == "text":
-                lines.append(f"- {label}: {budget.clip(change.get('after', ''), 500)}")
+                if change.get("before") and isinstance(change.get("diff"), str):
+                    lines += [f"- {label}:", *self._marked_lines(change["diff"], budget)]
+                else:
+                    lines.append(f"- {label}: {budget.clip(change.get('after', ''), 500)}")
             else:
                 for field in (change.get("fields") or [])[:8]:
                     lines.append(f"- {label} {field.get('path')}: {budget.clip(field.get('after'), 240)}")

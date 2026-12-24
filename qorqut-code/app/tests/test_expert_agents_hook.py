@@ -11,17 +11,24 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from qorqut.expert_agents import hook
+from qorqut.expert_agents import hook, prepare
+from qorqut.expert_agents.access import GroupSkills
 
 SESSION = "abc234"
 CLASS = "business-planner"
 MESSAGE_HOOK = ("Before you answer: update the summary in SESSION.md.\n"
                 "{only while the session has no name: Also give this session a short name in SESSION.md.}\n")
 PROMPT = {"hook_event_name": "UserPromptSubmit", "session_id": "aaaaaaaa-1111-4111-8111-111111111111", "prompt": "hello"}
+FIRST, SECOND = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+APPLY = "Owner rules apply in these skills: send. Open the skill before working in its area."
+CHANGED = "Owner rules changed in: send. Open that skill again before acting in its area."
 
 
-class Hook(unittest.TestCase):
+class Folder(unittest.TestCase):
+    """An installation folder with one class and its index."""
+
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="expert-hook-")).resolve()
         self.addCleanup(shutil.rmtree, self.base, True)
@@ -41,6 +48,8 @@ class Hook(unittest.TestCase):
         row.update(fields)
         return row
 
+
+class Hook(Folder):
     def test_a_session_without_a_name_is_asked_to_name_itself(self):
         self.write_index([self.row()])
         found = hook.text(PROMPT, SESSION, self.base)
@@ -98,6 +107,80 @@ class Hook(unittest.TestCase):
             out = io.StringIO()
             self.assertEqual(hook.run(io.StringIO(broken), session_id=SESSION, instance_root=self.base, out=out), 0)
             self.assertEqual(json.loads(out.getvalue()), {})
+
+
+class OwnerRules(Folder):
+    """The rule line, from the snapshot the service's own skill write leaves in the work folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_index([self.row(name="Q1", name_by="owner")])
+        self.work = self.expert / "work" / CLASS / SESSION
+        self.work.mkdir(parents=True)
+
+    def give(self, **rules):
+        skills = {name: {"SKILL.md": b"---\nname: %s\ndescription: d\n---\n" % name.encode()} for name in rules}
+        prepare.session_skills(self.work, SimpleNamespace(),
+                               GroupSkills(skills, {name: digest for name, digest in rules.items() if digest}))
+
+    def told(self, event="UserPromptSubmit", conversation="one", source=None):
+        given = {"hook_event_name": event, "session_id": conversation, **({"source": source} if source else {})}
+        out = io.StringIO()
+        hook.run(io.StringIO(json.dumps(given)), session_id=SESSION, instance_root=self.base, out=out)
+        found = json.loads(out.getvalue())
+        if not found:
+            return ""
+        self.assertEqual(found["hookSpecificOutput"]["hookEventName"], event)
+        return found["hookSpecificOutput"]["additionalContext"]
+
+    def test_each_conversation_is_told_of_a_change_once(self):
+        message = "Before you answer: update the summary in SESSION.md."
+        self.give(send=FIRST, plan=None)
+        self.assertEqual(self.told("SessionStart", source="startup"), APPLY)
+        self.assertEqual(self.told("SessionStart", "two", "startup"), APPLY)
+        self.assertEqual(self.told(), message)
+        self.give(send=SECOND, plan=None)
+        self.assertEqual(self.told(), message + "\n\n" + CHANGED)
+        self.assertEqual(self.told(), message)
+        self.assertEqual(self.told(conversation="two"), message + "\n\n" + CHANGED)
+        self.give(send=None, plan=None)
+        self.assertEqual(self.told(), message + "\n\n" + CHANGED)
+
+    def test_a_resume_tells_a_change_and_another_start_leaves_it_to_the_message(self):
+        self.give(send=FIRST)
+        self.told("SessionStart", source="startup")
+        self.give(send=SECOND)
+        self.assertEqual(self.told("SessionStart", source="startup"), APPLY)
+        self.assertIn(CHANGED, self.told())
+        self.give(send=FIRST)
+        self.assertEqual(self.told("SessionStart", source="compact"), CHANGED)
+        self.assertNotIn("Owner rules", self.told())
+        self.assertEqual(self.told("SessionStart", source="resume"), APPLY)
+
+    def test_a_skill_no_longer_granted_is_not_named(self):
+        self.give(send=FIRST, plan=FIRST)
+        self.told("SessionStart", source="startup")
+        self.give(send=FIRST)
+        self.assertNotIn("Owner rules", self.told())
+
+    def test_a_record_that_cannot_be_used_never_costs_the_message(self):
+        message = "Before you answer: update the summary in SESSION.md."
+        self.assertEqual(self.told(), message)
+        self.give(send=FIRST)
+        snapshot = self.work / prepare.RULES_SNAPSHOT
+        snapshot.write_text("not json")
+        self.assertEqual(self.told(), message)
+        self.give(send=FIRST)
+        self.told()
+        (record,) = (self.work / hook.DELIVERED_DIRECTORY).iterdir()
+        record.write_text('{"rules": []}')
+        self.assertEqual(self.told(), message + "\n\n" + CHANGED)
+        self.assertEqual(self.told(), message)
+
+    def test_many_names_are_counted_within_the_limit(self):
+        line = hook.notice(["skill-%03d" % number for number in range(100)], start=False)
+        self.assertLessEqual(len(line), 400)
+        self.assertRegex(line, r"\+\d+ more\. ")
 
 
 if __name__ == "__main__":

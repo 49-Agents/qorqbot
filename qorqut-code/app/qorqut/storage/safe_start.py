@@ -35,7 +35,7 @@ INSIDE = {name: reason for reason, names in (
      "context_topics_create context_topics_move context_upload journal_upload_to_filer"),
     ("Changes agents, their instructions, plugins and permissions here",
      "agents_deactivate agents_update permissions_set plugins_disable plugins_enable plugins_publish "
-     "roles_publish shared_instructions_update"),
+     "roles_publish shared_instructions_update skill_rule_set"),
     ("Changes Projects and their Settings here",
      "environment_set project_archive project_config_patch project_config_update project_create"),
     ("Changes or runs routines of this installation; a routine sends nothing to anyone",

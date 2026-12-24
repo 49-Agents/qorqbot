@@ -58,7 +58,7 @@ class StartFile(PreparationFixture):
         self.coordinator = AGENT
         for target, replacement in (
                 ("qorqut_agentic.behavior.workspace.documents", DOCUMENTS),
-                ("qorqut.bootstrap.preparation.skill_projection", lambda resolver, data: (dict(self.files), {})),
+                ("qorqut.bootstrap.preparation.skill_projection", lambda resolver, data, originals=None: (dict(self.files), {})),
                 ("qorqut.management.identity.configured_ordubashy", lambda uow: self.coordinator)):
             patch = mock.patch(target, replacement)
             patch.start()

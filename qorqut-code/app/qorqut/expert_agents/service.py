@@ -53,6 +53,8 @@ def build(runtime_parts, *, endpoint=None) -> ExpertHttp:
         # The skills the extensions in the class's groups give it, from the packages in the agentic layer, so a session
         # reads the same instructions the coordinator's agents do.
         skills=lambda class_def: access.group_skills(class_def, runtime_parts.application, runtime_parts.resolver),
+        # What moves when those skills or the owner rules in them may have changed, asked before reading them again.
+        skills_signal=lambda class_def: access.group_signal(class_def, runtime_parts.application, runtime_parts.resolver),
         # The startup context block the session's instruction file opens with: the coordinator's copied sections and the
         # live snapshot, read when the session opens.
         startup_context=lambda class_def: startup.startup_text(runtime_parts.application, runtime_parts.resolver),

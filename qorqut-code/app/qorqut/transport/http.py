@@ -831,6 +831,12 @@ class HTTPAPI:
                 result = response(OperationResult.ok(data, request_id=request_id))
                 result.headers["Cache-Control"] = "private, no-store"
                 return result
+            from qorqut.agentic import browse_http as agentic_browse_http
+            if agentic_browse_http.matches(parts):
+                context = self.require_installation_owner(request, actor,
+                    headers="Agentic layer requires the owner dashboard identity",
+                    others="Agentic layer is for the installation owner")
+                return await agentic_browse_http.route(self.runtime, request, context, parts, request_id)
             from qorqut.overseer import http as overseer_http
             if overseer_http.matches(parts):
                 if request.headers.get('authorization') is not None:
@@ -983,6 +989,14 @@ class HTTPAPI:
                         parts[2] == "schedules_history" and args.get("runs") and args.get("scope", "global") != "global"):
                     raise DomainError("forbidden", "Global routines and jobs are read with scope=global")
                 result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, parts[2], args, options))
+                return response(result)
+            if request.method == "POST" and parts == ["root", "operations", "skill_rules_list"]:
+                context = self.require_installation_owner(request, actor, headers="Skill rules are for the owner's dashboard",
+                                                          others="Only the installation owner can list skill rules")
+                args, options = split_options(await read_json(request))
+                if options.project_id is not None or options.review_project_id is not None or args.get("scope", "global") != "global":
+                    raise DomainError("forbidden", "This endpoint requires Global scope")
+                result = await anyio.to_thread.run_sync(lambda: self.runtime.application.invoke(context, "skill_rules_list", args, options))
                 return response(result)
             if (request.method == "POST" and len(parts) == 3 and parts[:2] == ["root", "operations"]
                     and parts[2] in {"owner_directive_capture", "owner_directives_list", "instruction_progress_get"}):

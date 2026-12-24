@@ -5,11 +5,13 @@ extension is loaded. Nothing starts a client and nothing leaves this machine.
 """
 
 from contextlib import asynccontextmanager, nullcontext
+import hashlib
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
+from unittest import mock
 from uuid import uuid4
 
 import httpx
@@ -39,10 +41,12 @@ from qorqut.agents.resolver import AgentConfigResolver
 from qorqut.composition import locations
 from qorqut.expert_agents import classes, credentials, identity
 from qorqut.expert_agents import prepare as prepare_module
+from qorqut.expert_agents import runtime as runtime_module
+from qorqut.expert_agents.store import SessionStore
 from qorqut.extension_exports import ExportFolder
 from qorqut.file_viewer import files as viewer_files
 from qorqut.instance_paths import InstancePaths
-from qorqut.expert_agents.access import ALWAYS_PRESENT, catalog_for, group_grant, group_skills
+from qorqut.expert_agents.access import ALWAYS_PRESENT, GroupSkills, catalog_for, group_grant, group_signal, group_skills
 from qorqut.signoffs.ports import (HostExecution, HostPeers, HostReferences, HostTasks, PrivateSignoffVisibility)
 
 STAMP = "2026-11-10T12:00:00Z"
@@ -122,6 +126,14 @@ class Layer:
 
     def __init__(self, skills=None, problem=None):
         self.skills, self.problem, self.asked = skills or {}, problem, []
+        self._bindings, self.extensions = {}, None
+        self.layer = NS(catalog=NS(read_entry=lambda ref: {"resources": []}))
+
+    def consistent(self, reader):
+        return reader()
+
+    def change_marker(self):
+        return (1, 2)
 
     def extension_skills(self, package, *, selection):
         self.asked.append((package, selection))
@@ -254,6 +266,103 @@ class Catalog(Store):
         # A package the layer refuses gives no skill, and never stops the session.
         self.resolver.view = Layer([], problem="The skill cannot be used")
         self.assertEqual(group_skills(class_of(groups=(EXTENSION,)), self.application, self.resolver), {})
+        # A read that fails is not an answer without skills.
+        self.resolver.view.extension_skills = mock.Mock(side_effect=DomainError("agentic_unavailable", "Not readable"))
+        with self.assertRaises(DomainError):
+            group_skills(class_of(groups=(EXTENSION,)), self.application, self.resolver)
+
+    def test_group_skills_say_which_owner_rule_each_holds(self):
+        rule = b"Ask first."
+        view = Layer([("qorqut-plugin-video_studio", {}, {"entry_id": "video_studio"},
+                       {"SKILL.md": b"---\nname: qorqut-plugin-video_studio\ndescription: d\n---\nBody\n"})])
+        path = "scoped/skills/extension/%s/video_studio.md" % EXTENSION
+        view.layer = NS(catalog=NS(
+            read_entry=lambda ref: {"resources": [{"path": path, "size": len(rule)}]},
+            read_resource=lambda package, path, max_bytes: {"encoding": "utf-8", "content": rule.decode(),
+                                                            "sha256": hashlib.sha256(rule).hexdigest()}))
+        self.resolver.view = view
+        found = group_skills(class_of(groups=(EXTENSION,)), self.application, self.resolver)
+        self.assertIn(rule, found["video_studio"]["SKILL.md"])
+        self.assertEqual(found.rules, {"video_studio": "sha256:" + hashlib.sha256(rule).hexdigest()})
+        signal = group_signal(class_of(groups=(EXTENSION,)), self.application, self.resolver)
+        self.assertEqual(signal, ((1, 2), (EXTENSION,), None))
+        self.assertEqual(found.signal, signal)
+        self.extensions.status = "not_set_up"
+        self.assertEqual(group_signal(class_of(groups=(EXTENSION,)), self.application, self.resolver), ((1, 2), (), None))
+
+    def test_a_folder_follows_a_status_that_flips_back_during_the_read_and_the_classs_own_skill(self):
+        rule = b"Ask first."
+        view = Layer([("qorqut-plugin-send", {}, {"entry_id": "send"},
+                       {"SKILL.md": b"---\nname: send\ndescription: Send.\n---\nBody\n"})])
+        path = "scoped/skills/extension/%s/send.md" % EXTENSION
+        view.layer = NS(catalog=NS(
+            read_entry=lambda ref: {"resources": [{"path": path, "size": len(rule)}]},
+            read_resource=lambda package, path, max_bytes: {"encoding": "utf-8", "content": rule.decode(),
+                                                            "sha256": hashlib.sha256(rule).hexdigest()}))
+        self.resolver.view = view
+        klass = class_of(groups=(EXTENSION,))
+        klass.instructions, klass.skills_dir, klass.revision, klass.tools.web = "Work.", None, "one", "none"
+        store = SessionStore(self.root / "expert-agents")
+        session_id = store.create(CLASS, "claude")["id"]
+        folder = Path(store.work_folder(session_id))
+        prepare_module.prepare(folder, klass, endpoint="http://127.0.0.1:1096", session_id=session_id,
+                               instance_root=self.root, credential="token-1", extension_skills=GroupSkills())
+        flips = [True]
+
+        def skills(class_def):
+            # Ready before and after, and not set up exactly while the first read runs.
+            self.extensions.status = "not_set_up" if flips and flips.pop() else "ready"
+            try:
+                return group_skills(class_def, self.application, self.resolver)
+            finally:
+                self.extensions.status = "ready"
+
+        runtime = runtime_module.ExpertRuntime(
+            operations_root=self.root, store=store, classes_root=self.root, endpoint="http://127.0.0.1:1096",
+            issue_credential=None, defaults=None, skills=skills,
+            skills_signal=lambda class_def: group_signal(class_def, self.application, self.resolver))
+        skill = folder / ".claude/skills/send/SKILL.md"
+
+        def rules():
+            return json.loads((folder / prepare_module.RULES_SNAPSHOT).read_text())["rules"]
+
+        with mock.patch.object(runtime_module, "load_class", lambda root, class_id: klass):
+            runtime.tick()
+            self.assertFalse(skill.exists())
+            runtime.tick()
+            self.assertIn(rule, skill.read_bytes())
+            self.assertEqual(rules(), {"send": "sha256:" + hashlib.sha256(rule).hexdigest()})
+            own = self.root / "class-skills/send"
+            own.mkdir(parents=True)
+            (own / "SKILL.md").write_text("---\nname: send\ndescription: Own.\n---\nOwn\n")
+            klass.skills_dir, klass.revision = own.parent, "two"
+            runtime.tick()
+            self.assertIn("Own", skill.read_text())
+            self.assertEqual(rules(), {})
+
+    def test_a_disabled_package_gives_no_skill_and_leaves_the_others(self):
+        self.extensions.extra["skills_only"] = "ready"
+        view = Layer()
+        healthy = [("qorqut-plugin-plan", {}, {"entry_id": "plan"}, {"SKILL.md": b"text"})]
+
+        def fail(code, agentic_code):
+            def extension_skills(package, *, selection):
+                if package == EXTENSION:
+                    raise DomainError(code, "No", details={"agentic_code": agentic_code} if agentic_code else {})
+                return healthy, None
+            view.extension_skills = extension_skills
+
+        self.resolver.view = view
+        both = class_of(groups=(EXTENSION, "skills_only"))
+        for gone in (("agentic_unavailable", "unavailable"), ("agentic_unavailable", "not_found"),
+                     ("agentic_skill_unavailable", None)):
+            fail(*gone)
+            self.assertEqual(sorted(group_skills(both, self.application, self.resolver)), ["plan"], gone)
+        for passing in (("agentic_revision_conflict", None), ("agentic_unavailable", "recovery_required"),
+                        ("agentic_unavailable", "lock_timeout"), ("agentic_unavailable", None)):
+            fail(*passing)
+            with self.assertRaises(DomainError, msg=passing):
+                group_skills(both, self.application, self.resolver)
 
     def test_modes_follow_policy_rules_default_mode_and_undeclared_capabilities(self):
         self.registry.register(change_tool("demo_deny_default", default_mode="deny"))
@@ -679,6 +788,14 @@ class Skills(unittest.TestCase):
         self.assertEqual((self.work / ".claude/skills/demo-making/checklist.md").read_text(), "one page")
         self.assertEqual((self.work / ".agents/skills/demo-making/checklist.md").read_text(), "one page")
 
+    def test_the_snapshot_names_no_rule_for_a_skill_the_classs_own_replaces(self):
+        given = GroupSkills({name: {"SKILL.md": self.package_skill(name)} for name in ("send", "plan")},
+                            {"send": "sha256:" + "a" * 64, "plan": "sha256:" + "b" * 64})
+        self.skill("send", self.package_skill("send", description="The class's own."))
+        self.prepare(given)
+        snapshot = json.loads((self.work / prepare_module.RULES_SNAPSHOT).read_text())
+        self.assertEqual(snapshot, {"rules": {"plan": "sha256:" + "b" * 64}})
+
     def test_a_skill_no_longer_granted_is_removed_and_a_foreign_one_is_kept(self):
         self.prepare({"video_studio": {"SKILL.md": self.package_skill("qorqut-plugin-video_studio")}})
         mine = self.work / ".claude/skills/mine"
@@ -689,6 +806,13 @@ class Skills(unittest.TestCase):
             self.assertFalse((self.work / directory / "video_studio").exists(), directory)
         self.assertEqual((mine / "SKILL.md").read_text(), "the owner's own")
         self.assertFalse((self.work / prepare_module.SKILLS_RECORD).exists())
+
+    def test_skills_that_could_not_be_read_stay_until_a_read_lacks_them(self):
+        self.prepare({"video_studio": {"SKILL.md": self.package_skill("qorqut-plugin-video_studio")}})
+        self.prepare(prepare_module.UNREAD)
+        self.assertEqual(sorted(self.read("video_studio")), [".agents/skills", ".claude/skills"])
+        self.prepare()
+        self.assertEqual(self.read("video_studio"), {})
 
     def test_a_skill_with_no_usable_front_matter_is_not_written(self):
         self.prepare({"unusable": {"SKILL.md": b"No front matter here\n"}})
